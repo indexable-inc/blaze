@@ -348,6 +348,8 @@ fn watch_live(
 /// Why the system appearance could not be read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AppearanceError {
+    /// The global preferences domain could not be synchronized.
+    Synchronize,
     /// CoreFoundation would not make the `AppleInterfaceStyle` key string.
     KeyString,
 }
@@ -355,6 +357,9 @@ pub enum AppearanceError {
 impl Show for AppearanceError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            AppearanceError::Synchronize => {
+                out.str("the system appearance: CoreFoundation could not synchronize global preferences");
+            }
             AppearanceError::KeyString => {
                 out.str("the system appearance: CoreFoundation would not make the AppleInterfaceStyle key string");
             }
@@ -411,17 +416,20 @@ mod mac {
     use super::AppearanceError;
 
     type CFStringRef = *const c_void;
-    // SAFETY: CoreFoundation uses pointer-sized CFIndex/CFTypeID and an unsigned byte for Boolean.
+    // SAFETY: CFPreferences.h and CFString.h use opaque object pointers, pointer-sized
+    // CFIndex/CFTypeID, UInt32 string encodings and unsigned-byte Boolean on macOS.
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFPreferencesAnyApplication: CFStringRef;
+        static kCFPreferencesCurrentUser: CFStringRef;
+        static kCFPreferencesAnyHost: CFStringRef;
         fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFStringRef;
         fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, len: isize, enc: u32) -> u8;
         fn CFStringGetLength(s: CFStringRef) -> isize;
         fn CFGetTypeID(v: *const c_void) -> usize;
         fn CFStringGetTypeID() -> usize;
-        fn CFPreferencesCopyAppValue(key: CFStringRef, app: CFStringRef) -> *const c_void;
-        fn CFPreferencesAppSynchronize(app: CFStringRef) -> u8;
+        fn CFPreferencesCopyValue(key: CFStringRef, app: CFStringRef, user: CFStringRef, host: CFStringRef) -> *const c_void;
+        fn CFPreferencesSynchronize(app: CFStringRef, user: CFStringRef, host: CFStringRef) -> u8;
         fn CFRelease(v: *const c_void);
     }
     const UTF8: u32 = 0x0800_0100;
@@ -430,7 +438,8 @@ mod mac {
 
     impl Drop for OwnedCF {
         fn drop(&mut self) {
-            // SAFETY: each guard owns one non-null Create or Copy reference.
+            // SAFETY: both construction sites check for null. This non-Copy guard
+            // releases the sole +1 Create/Copy reference exactly once on every exit.
             unsafe { CFRelease(self.0) }
         }
     }
@@ -438,17 +447,25 @@ mod mac {
     /// True when the global `AppleInterfaceStyle` is "Dark", false when it is unset (light) or
     /// anything else.
     pub fn interface_style_dark() -> Result<bool, AppearanceError> {
-        // SAFETY: the domain is static and the key is NUL-terminated. Both owned references
-        // stay live through use. Only a CFString is read into the fixed buffer with its exact size.
+        // SAFETY: CoreFoundation exports non-null, immortal domain constants. Only
+        // the explicit-domain APIs accept AnyApplication (CFPreferences.h).
+        // The key uses the default allocator and a static NUL-terminated C string.
+        // Both guards outlive all uses. Short-circuiting checks the copied object's
+        // type before string operations and conversion success before comparing
+        // bytes. The exclusive buffer's capacity includes the terminating NUL.
         unsafe {
             let any = kCFPreferencesAnyApplication;
-            CFPreferencesAppSynchronize(any);
+            let user = kCFPreferencesCurrentUser;
+            let host = kCFPreferencesAnyHost;
+            if CFPreferencesSynchronize(any, user, host) == 0 {
+                return Err(AppearanceError::Synchronize);
+            }
             let key = CFStringCreateWithCString(core::ptr::null(), c"AppleInterfaceStyle".as_ptr(), UTF8);
             if key.is_null() {
                 return Err(AppearanceError::KeyString);
             }
             let key = OwnedCF(key);
-            let v = CFPreferencesCopyAppValue(key.0, any);
+            let v = CFPreferencesCopyValue(key.0, any, user, host);
             if v.is_null() {
                 return Ok(false);
             }

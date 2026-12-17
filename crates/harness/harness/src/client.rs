@@ -110,7 +110,7 @@ pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
     send(s, &Up::Hello { schema: harness_proto::SCHEMA }, a).await?;
     let answer = match tokio::time::timeout(HELLO_WAIT, recv(s, a)).await {
         Ok(answer) => answer?,
-        Err(_) => return Err(NoHello { pid: s.peer_cred().ok().and_then(|c| c.pid()), sock: paths::sock() }.into()),
+        Err(_) => return Err(NoHello { pid: s.peer_cred().context("read daemon peer credentials")?.pid(), sock: paths::sock() }.into()),
     };
     match answer {
         Down::Hello { schema, .. } if schema == harness_proto::SCHEMA => Ok(()),
@@ -120,12 +120,25 @@ pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
     }
 }
 
+/// Only a missing or stale socket means the daemon can be treated as absent.
+async fn connect_daemon(sock: &std::path::Path) -> Result<Option<UnixStream>> {
+    use std::io::ErrorKind;
+    loop {
+        match UnixStream::connect(sock).await {
+            Ok(stream) => return Ok(Some(stream)),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(None),
+            Err(e) => bail!("connect {}: {e}", sock.display()),
+        }
+    }
+}
+
 /// Stop the daemon: `shutdown` (it kills every session first). A daemon this client cannot speak to (no hello in
 /// [`HELLO_WAIT`], or another schema's) is sent SIGTERM, by the pid its socket's peer credentials name, and waited for
 /// a few seconds. The messages are held in `a`.
 pub async fn stop(a: H) -> Result<()> {
     let sock = paths::sock();
-    let Ok(mut s) = UnixStream::connect(&sock).await else {
+    let Some(mut s) = connect_daemon(&sock).await? else {
         println!("harnessd is not running (nothing listens at {})", sock.display());
         return Ok(());
     };
@@ -159,15 +172,16 @@ pub async fn stop(a: H) -> Result<()> {
 /// Connect to harnessd, starting it detached (own session, log file) if nothing is listening.
 pub async fn ensure_daemon() -> Result<UnixStream> {
     let sock = paths::sock();
-    if let Ok(s) = UnixStream::connect(&sock).await {
+    if let Some(s) = connect_daemon(&sock).await? {
         return Ok(s);
     }
     std::fs::create_dir_all(paths::home())?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(paths::log())?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.arg("daemon").stdin(std::process::Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    // SAFETY: the post-fork hook captures nothing and uses only async-signal-safe
-    // setsid and an allocation-free errno read before exec.
+    // SAFETY: the child hook captures nothing and calls only async-signal-safe
+    // setsid (no pointer arguments). On failure it copies errno directly into
+    // an OS error without formatting, allocation, locking or unwinding.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
@@ -177,10 +191,15 @@ pub async fn ensure_daemon() -> Result<UnixStream> {
             Ok(())
         });
     }
-    cmd.spawn().context("start harnessd")?;
+    let mut child = tokio::process::Command::from(cmd).spawn().context("start harnessd")?;
+    tokio::spawn(async move {
+        if let Err(e) = child.wait().await {
+            eprintln!("waiting for harnessd: {e}");
+        }
+    });
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        if let Ok(s) = UnixStream::connect(&sock).await {
+        if let Some(s) = connect_daemon(&sock).await? {
             return Ok(s);
         }
     }
@@ -229,8 +248,17 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
         use std::io::Read;
         let mut stdin = std::io::stdin();
         let mut buf = [0u8; 4096];
-        while let Ok(n) = stdin.read(&mut buf) {
-            if n == 0 || ktx.send(buf[..n].to_vec()).is_err() {
+        loop {
+            let n = match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("reading terminal input: {e}");
+                    break;
+                }
+            };
+            if ktx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }

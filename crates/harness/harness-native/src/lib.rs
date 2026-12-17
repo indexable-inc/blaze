@@ -55,7 +55,7 @@ pub fn main(grants: Grants) {
         if let Err(e) = link::ensure_daemon(&grants.config) {
             eprintln!("harness-native: {e}");
         }
-        if let Err(e) = shot::run(&path, grants) {
+        if let Err(e) = objc2::rc::autoreleasepool(|_| shot::run(&path, grants)) {
             eprintln!("harness-native: {e}");
             std::process::exit(1);
         }
@@ -67,6 +67,11 @@ pub fn main(grants: Grants) {
     let listener = match single::claim(grants.config.harness_home(), ask) {
         Ok(Some(l)) => Some(l),
         Ok(None) => return,
+        Err(e @ single::SingleError::Relay { .. }) => {
+            // A failed handoff does not mean the other instance has exited.
+            eprintln!("harness-native: {e}");
+            std::process::exit(1);
+        }
         Err(e) => {
             eprintln!("harness-native: {e}");
             None

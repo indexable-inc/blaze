@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 /// A shot to `path`, of the app on `grants`.
 pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
+    let _main = objc2::MainThreadMarker::new().ok_or("offscreen rendering requires the main thread")?;
     // What the shot itself reads; the app keeps its own (the same values).
     let cfg = grants.config.clone();
     // HARNESS_NATIVE_SHOT_BACKING: device pixels a point (2, a Retina display, unless set; 1 for a standard one).
@@ -126,9 +127,16 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     // HARNESS_NATIVE_SHOT_ZOOM: steps of cmd-= (negative: cmd--) from the default zoom.
     let zoom: i32 = cfg.parsed(Var::ShotZoom).unwrap_or(0);
     for _ in 0..zoom.unsigned_abs() {
+        let before = app.zoom();
         app.step_zoom(zoom.signum());
+        if app.zoom() == before {
+            break;
+        }
     }
     let secs: f32 = cfg.parsed(Var::ShotSecs).unwrap_or(2.5);
+    if !secs.is_finite() || secs < 0.0 {
+        return Err(format!("HARNESS_NATIVE_SHOT_SECS={secs}: expected a finite, nonnegative duration"));
+    }
     // Pointer input (window points): clicks `x,y;x,y` one every 0.4 s from 1 s in, and a drag `x0,y0,x1,y1` at 0.8 s (or at
     // `x0,y0,x1,y1,t` seconds): pressed, moved in 8 steps, a frame drawn mid-drag, then let go.
     let nums =
@@ -238,7 +246,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     };
     let start = Instant::now();
     let tex = renderer.offscreen(width, height);
-    loop {
+    let mut frame = || -> Result<bool, String> {
         // AVFoundation says its players' status and first frames through the main queue, and a shot runs no run loop.
         harness_native_render::media::Media::pump();
         let t = if seq.is_some() { frames as f32 / 60.0 } else { start.elapsed().as_secs_f32() };
@@ -250,7 +258,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         if let Some((root, tree)) = &genui {
             app.fill_genui_gallery(*root, tree);
         }
-        frames += 1;
+        frames = frames.checked_add(1).ok_or("offscreen frame count overflow")?;
         while calls.first().is_some_and(|c| t >= c.at) {
             let call = calls.remove(0);
             app.world_call(call.call).map_err(|e| format!("shot world call at {}s: {e}", call.at))?;
@@ -355,11 +363,10 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         let floats = floats_in_place(&mut app, &draw);
         if seq.as_ref().is_some_and(|v| t >= v[0] && t <= v[1]) {
             render(&mut renderer, &draw, &floats, &tex)?;
-            let px = renderer.read(&tex);
             write_png(
                 &format!("{path}-{:05}.png", (t * 1000.0).round() as u32),
                 &app,
-                &px,
+                renderer.read(&tex),
                 width as u32,
                 height as u32,
             )?;
@@ -367,16 +374,19 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         }
         if t >= secs {
             render(&mut renderer, &draw, &floats, &tex)?;
-            break;
+            return Ok(true);
         }
         // F3's overlay shown: every frame goes to the GPU, so its GPU time is a real one.
         if app.stats_shown() {
             render(&mut renderer, &draw, &floats, &tex)?;
         }
+        Ok(false)
+    };
+    // No AppKit event loop drains temporary Metal and AVFoundation objects between shots.
+    while !objc2::rc::autoreleasepool(|_| frame())? {
         std::thread::sleep(Duration::from_millis(16));
     }
-    let px = renderer.read(&tex);
-    write_png(path, &app, &px, width as u32, height as u32)?;
+    write_png(path, &app, renderer.read(&tex), width as u32, height as u32)?;
     eprintln!("harness-native: wrote {path}");
     // As the window does when the app quits: the chats' drafts are kept for the next launch.
     app.flush_drafts();
@@ -420,10 +430,15 @@ fn render(renderer: &mut Renderer, draw: &crate::draw::Draw, floats: &[crate::dr
 /// The frame's floats (RGBA, rows top first) as a PFM: `PF`, little-endian (scale -1), RGB, rows bottom first. Logs the
 /// brightest value written and the linear light it is (over SDR white), so a check can read the headroom used.
 fn write_pfm(path: &str, px: &[f32], w: usize, h: usize) -> Result<(), String> {
+    let stride = w.checked_mul(4).filter(|&n| n != 0).ok_or("invalid PFM row width")?;
+    if h == 0 || stride.checked_mul(h) != Some(px.len()) {
+        return Err(format!("{path}: expected a {w}x{h} RGBA readback, got {} samples", px.len()));
+    }
     let mut out = format!("PF\n{w} {h}\n-1.0\n").into_bytes();
-    out.reserve(w * h * 12);
-    for row in (0..h).rev() {
-        for p in px[row * w * 4..(row + 1) * w * 4].chunks_exact(4) {
+    let bytes = px.len().checked_mul(3).ok_or("PFM byte count overflow")?;
+    out.try_reserve_exact(bytes).map_err(|e| format!("{path}: allocating PFM: {e}"))?;
+    for row in px.chunks_exact(stride).rev() {
+        for p in row.chunks_exact(4) {
             for c in &p[..3] {
                 out.extend_from_slice(&c.to_le_bytes());
             }
@@ -449,8 +464,10 @@ fn settle_media(renderer: &Renderer, draw: &crate::draw::Draw) {
 /// How long a shot waits for its Shaders and Videos to settle.
 const SETTLE: Duration = Duration::from_secs(3);
 
-fn write_png(path: &str, app: &App, px: &[u8], w: u32, h: u32) -> Result<(), String> {
-    let mut px = px.to_vec();
+fn write_png(path: &str, app: &App, mut px: Vec<u8>, w: u32, h: u32) -> Result<(), String> {
+    if px.is_empty() || (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) != Some(px.len()) {
+        return Err(format!("{path}: expected a {w}x{h} RGBA readback, got {} bytes", px.len()));
+    }
     // Where the scene paints nothing the window shows what is under it; offscreen there is nothing, so lay the theme's
     // ground under it.
     let g = crate::look::tone(app.world.world_ref(), "ground");

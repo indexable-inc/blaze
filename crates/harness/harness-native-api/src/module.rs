@@ -15,6 +15,8 @@ use harness_native_flecs::WorldRef;
 use hyperion_manifest_types::manifest_u32;
 pub use hyperion_manifest_types::{DEP_REQUIRED, MANIFEST_MAGIC, MANIFEST_SCHEMA, Manifest, ManifestDep};
 
+// SAFETY: call only the versioned symbol from a live image with the compatible
+// host world and callback lifetime described by `init`.
 pub type InitFn = unsafe extern "C" fn(world: *mut c_void) -> c_int;
 pub type TakePanicFn = hyperion_abi::TakePanicFn;
 
@@ -76,6 +78,8 @@ fn abort_on_unwind<R>(entry: impl FnOnce() -> R) -> R {
 /// `world` comes from a layout-compatible host's `World::as_ptr` and stays live on
 /// its world thread outside `progress` for this call. The host must keep this
 /// image mapped until all installed callbacks, hooks and drop glue are retired.
+// SAFETY: only the host can establish the pointer's provenance and ownership.
+// WorldRef checks null and alignment and borrows the host cell for install.
 pub unsafe fn init(world: *mut c_void, install: fn(WorldRef<'_>)) -> c_int {
     abort_on_unwind(|| {
         hyperion_panic::enable_quarantine();
@@ -109,6 +113,8 @@ pub unsafe fn init(world: *mut c_void, install: fn(WorldRef<'_>)) -> c_int {
 /// # Safety
 /// For nonzero `cap`, `buf` must designate `cap` exclusively writable bytes
 /// in a single live allocation. The bytes may be uninitialized.
+// SAFETY: the caller owns the destination. The copy is bounded by both the
+// supplied capacity and the local mailbox, and a zero-byte copy skips buf.
 pub unsafe fn take_panic(buf: *mut u8, cap: usize) -> usize {
     abort_on_unwind(|| {
         // Match hyperion_panic's fixed mailbox. Never form a Rust slice over
@@ -138,6 +144,8 @@ macro_rules! module {
         static DEN_MODULE_DEPS: &[$crate::module::ManifestDep] = &[
             $($crate::module::ManifestDep { flags: $crate::module::DEP_REQUIRED, _pad: 0, layouts: &$layouts }),+
         ];
+        // SAFETY: the module name reserves this unique manifest symbol. The
+        // name and dependency table live for the lifetime of the image.
         #[unsafe(export_name = concat!("den_module_manifest_", $name))]
         pub static DEN_MODULE_MANIFEST: $crate::module::Manifest =
             $crate::module::manifest_with_deps(match ::core::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) {
@@ -149,6 +157,8 @@ macro_rules! module {
         /// Pass the compatible host's live `World::as_ptr` on its world thread
         /// outside progress. Keep this image mapped until all hooks and callbacks
         /// and their destructors are retired.
+        // SAFETY: the unique v2 symbol accepts only the host's borrowed
+        // RefCell world. init contains panics before returning across C.
         #[unsafe(export_name = concat!("den_module_v2_init_", $name))]
         pub unsafe extern "C" fn den_module_init(world: *mut ::core::ffi::c_void) -> ::core::ffi::c_int {
             // SAFETY: the export requires the same world and image lifetime as init.
@@ -158,10 +168,16 @@ macro_rules! module {
         /// # Safety
         /// For nonzero capacity, provide exclusive write access to `cap` bytes
         /// in one live allocation. Null is permitted for zero capacity.
+        // SAFETY: this module's unique panic symbol forwards the host buffer
+        // unchanged to take_panic, which aborts on unwind.
         #[unsafe(export_name = concat!("den_module_take_panic_", $name))]
         pub unsafe extern "C" fn den_module_take_panic(buf: *mut u8, cap: usize) -> usize {
             // SAFETY: the export requires exclusive storage for the forwarded capacity.
             unsafe { $crate::module::take_panic(buf, cap) }
         }
+
+        // The loader resolves raw symbols and cannot type-check them itself.
+        const _: $crate::module::InitFn = den_module_init;
+        const _: $crate::module::TakePanicFn = den_module_take_panic;
     };
 }

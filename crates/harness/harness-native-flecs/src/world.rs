@@ -34,6 +34,8 @@ impl<'a> WorldRef<'a> {
     /// `p` must be the unchanged pointer from [`World::as_ptr`] or [`WorldRef::as_ptr`]
     /// with the same runtime layout. Its owner must stay live and shared for `'a`.
     /// Only the owning thread may use the pointer or the returned handle.
+    // SAFETY: null and alignment checks cannot establish that the erased
+    // pointer names the host's RefCell or bound the returned lifetime.
     #[must_use]
     pub unsafe fn from_ptr(p: *mut core::ffi::c_void) -> Self {
         let cell = p.cast::<RefCell<WorldCore>>();
@@ -267,11 +269,13 @@ impl<'a> WorldRef<'a> {
             };
             (w_alloc, cap)
         };
-        let mut out = blaze_own::Vec::with_capacity_in(cap.len(), alloc);
-        out.extend_from_slice(cap.as_slice());
+        let mut out = blaze_own::Vec::new_in(alloc);
+        let copied = out.try_extend_from_slice(cap.as_slice());
+        // Release the world's response even if the caller's allocation failed.
         with alloc = w_alloc {
             cap.free();
         }
+        copied?;
         Ok(out)
     }
 }

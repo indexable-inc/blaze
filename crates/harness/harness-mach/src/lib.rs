@@ -139,6 +139,8 @@ pub enum Error {
     LookUpUnknown,
     /// `bootstrap_look_up` refused for another reason.
     LookUp { kr: Kern },
+    /// Bootstrap reported success without transferring a usable port name.
+    InvalidBootstrapPort { name: u32 },
     /// `mach_port_insert_right(make send)` on `port` refused.
     MakeSend { port: u32, kr: Kern },
     /// `mach_msg(receive)` on `port` refused.
@@ -161,6 +163,7 @@ impl Show for Error {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             Self::NameNul { at } => _ = out.str("the bootstrap service name has a NUL at byte ").int(at),
+            Self::InvalidBootstrapPort { name } => _ = out.str("bootstrap returned invalid port name ").int(name),
             Self::NameTooLong { len } => {
                 out.str("the bootstrap service name is ").int(len).str(" bytes, past bootstrap's ").int(BOOTSTRAP_MAX_NAME_LEN - 1);
             }
@@ -330,6 +333,7 @@ impl RecvPort {
         // SAFETY: a NUL-terminated name_t and an out-pointer to a local; bootstrap_port is libsystem's, set before main.
         let kr = unsafe { bootstrap_check_in(BOOTSTRAP_PORT, c.as_ptr().cast(), &mut name) };
         match kr {
+            KERN_SUCCESS if name == MACH_PORT_NULL || name == u32::MAX => Err(Error::InvalidBootstrapPort { name }),
             KERN_SUCCESS => {
                 let port = Self(name);
                 set_qlimit(name)?;
@@ -426,6 +430,7 @@ impl SendRight {
         // SAFETY: c is a NUL-terminated name_t, name is writable, and libsystem initialized bootstrap_port.
         let kr = unsafe { bootstrap_look_up(BOOTSTRAP_PORT, c.as_ptr().cast(), &mut name) };
         match kr {
+            KERN_SUCCESS if name == MACH_PORT_NULL || name == u32::MAX => Err(Error::InvalidBootstrapPort { name }),
             KERN_SUCCESS => Ok(Self(name)),
             BOOTSTRAP_UNKNOWN_SERVICE => Err(Error::LookUpUnknown),
             kr => Err(Error::LookUp { kr: Kern(kr) }),
@@ -456,7 +461,7 @@ impl SendRight {
     /// Take ownership of a send right named `raw` (one reference).
     ///
     /// # Safety
-    /// `raw` names a send right of this task whose reference the caller gives up.
+    /// SAFETY: `raw` names a send right of this task whose reference the caller gives up.
     #[must_use]
     pub unsafe fn from_raw(raw: u32) -> Self {
         Self(raw)
@@ -599,7 +604,8 @@ mod tests {
         unsafe extern "C" {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
-        const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+        // Darwin compares this sentinel by address. It names no allocation.
+        const RTLD_DEFAULT: *mut c_void = core::ptr::without_provenance_mut((-2isize) as usize);
         for sym in [c"bootstrap_check_in", c"bootstrap_look_up", c"_dispatch_source_type_mach_recv", c"IOSurfaceCreateMachPort", c"IOSurfaceLookupFromMachPort"] {
             // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name.
             let p = unsafe { dlsym(RTLD_DEFAULT, sym.as_ptr()) };

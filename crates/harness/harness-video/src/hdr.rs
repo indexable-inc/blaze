@@ -33,6 +33,8 @@ pub enum HdrError {
     NoPeakBuffer,
     NoCommandBuffer,
     NoComputeEncoder,
+    InvalidThreadgroup { width: usize, limit: usize },
+    Incomplete { status: usize },
     InvalidDimensions { w: usize, h: usize },
     SourceSize { actual: (usize, usize), w: usize, h: usize },
     InvalidTexture { role: &'static str, reason: &'static str },
@@ -54,6 +56,10 @@ impl Show for HdrError {
             HdrError::NoPeakBuffer => _ = out.str("no peak buffer"),
             HdrError::NoCommandBuffer => _ = out.str("no command buffer"),
             HdrError::NoComputeEncoder => _ = out.str("no compute encoder"),
+            HdrError::InvalidThreadgroup { width, limit } => {
+                out.str("invalid execution width ").int(*width).str(" for threadgroup limit ").int(*limit);
+            }
+            HdrError::Incomplete { status } => _ = out.str("P010 did not complete, Metal status ").int(*status),
             HdrError::InvalidDimensions { w, h } => {
                 out.str("invalid P010 size ").int(*w).byte(b'x').int(*h).str(" (expected positive even i32 dimensions)");
             }
@@ -224,6 +230,11 @@ impl P010 {
                 return Err(HdrError::InvalidTexture { role, reason });
             }
         }
+        let tg = self.pso.threadExecutionWidth();
+        let limit = self.pso.maxTotalThreadsPerThreadgroup();
+        if tg == 0 || tg > limit {
+            return Err(HdrError::InvalidThreadgroup { width: tg, limit });
+        }
         // Serialize all GPU writes and CPU reads through completion, including calls
         // from different threads sharing this P010. Poison prevents reuse after unwind.
         let top = self.top.lock().map_err(|_| HdrError::NoPeakBuffer)?;
@@ -245,16 +256,19 @@ impl P010 {
                 1,
             );
         }
-        let tg = self.pso.threadExecutionWidth();
         enc.dispatchThreads_threadsPerThreadgroup(
             MTLSize { width: (self.w / 2) as usize, height: (self.h / 2) as usize, depth: 1 },
-            MTLSize { width: tg, height: (self.pso.maxTotalThreadsPerThreadgroup() / tg).max(1), depth: 1 },
+            MTLSize { width: tg, height: limit / tg, depth: 1 },
         );
         enc.endEncoding();
         cmd.commit();
         cmd.waitUntilCompleted();
         if let Some(e) = cmd.error() {
             return Err(HdrError::Pass(e));
+        }
+        let status = cmd.status();
+        if status != MTLCommandBufferStatus::Completed {
+            return Err(HdrError::Incomplete { status: status.0 });
         }
         Ok(())
     }

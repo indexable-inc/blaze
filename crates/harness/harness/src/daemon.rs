@@ -11,7 +11,7 @@ use crate::sync::Mutex;
 use crate::{archive, chat, db, messages, paths, profiles, queries, runs};
 use blaze_data::value;
 use harness_proto::frame::{T_CBOR, T_DATA};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,6 +19,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
+
+// portable-pty sets FD_CLOEXEC on both ends after openpty returns. Keep
+// harnessd's other forks outside that interval, never across a child wait.
+pub(crate) static PTY_EXEC: Mutex<()> = Mutex::new(());
 
 /// Only a run started in its own process group may address an entire group.
 #[derive(Clone, Copy)]
@@ -36,11 +40,51 @@ impl SignalTarget {
             Self::Process(pid) => i32::try_from(pid).map_err(|_| invalid())?,
             Self::Group(pid) => -i32::try_from(pid).map_err(|_| invalid())?,
         };
-        // SAFETY: kill takes only scalar arguments. The checked sign selects a single process or group.
-        if unsafe { libc::kill(target, signal) } != 0 {
-            return Err(std::io::Error::last_os_error());
+        loop {
+            // SAFETY: kill borrows no memory. Checked pid_t conversion and exclusion of
+            // 0 and -1 select one process or one group. The kernel validates the signal.
+            if unsafe { libc::kill(target, signal) } == 0 {
+                return Ok(());
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
-        Ok(())
+    }
+}
+
+/// Neither std nor portable-pty reaps a child on drop. Keep ownership across
+/// every fallible setup step, including moving into a failed thread spawn.
+pub(crate) struct WatchedChild<C: portable_pty::Child + ?Sized>(pub(crate) Box<C>);
+
+impl<C: portable_pty::Child + ?Sized> Drop for WatchedChild<C> {
+    fn drop(&mut self) {
+        // Both Unix backends cache a completed wait. Never signal a reaped PID.
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("checking child during cleanup: {e}");
+                    return;
+                }
+            }
+        }
+        if let Err(e) = self.0.kill() {
+            eprintln!("stopping child during cleanup: {e}");
+        }
+        loop {
+            match self.0.wait() {
+                Ok(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("reaping child during cleanup: {e}");
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -146,7 +190,6 @@ pub struct Session {
     writer: Mutex<Box<dyn Write + Send>>,
     /// None for a chat session (no PTY).
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pub tx: broadcast::Sender<Ev>,
     pub exit: Mutex<Option<i32>>,
     /// How and when it ended, once it has: `exited` or `killed` (by a signal), ms since the epoch.
@@ -163,26 +206,16 @@ pub struct Session {
     resuming: Mutex<()>,
 }
 
-/// The stand-in for a chat's agent while none runs (a chat restored from its log, before a resume): writing to it is an
-/// error naming why, and there is nothing to kill.
+/// A session with no live child has no input pipe or signal target.
 #[derive(Debug, Clone, Copy)]
 struct NoAgent;
 
 impl Write for NoAgent {
     fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("this chat's agent is not running (a message resumes it)"))
+        Err(std::io::Error::other("this session's process is not running"))
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-impl ChildKiller for NoAgent {
-    fn kill(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
-        Box::new(*self)
     }
 }
 
@@ -216,7 +249,7 @@ impl Session {
         Ok(Self {
             id, kind: kind.into(), name, label: Mutex::new(label), parent, cwd, argv, created_ms, pid: Mutex::new(None),
             term: Mutex::new(new_term(80, 24, 0, heap)?), heap,
-            writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None), killer: Mutex::new(Box::new(NoAgent)),
+            writer: Mutex::new(Box::new(NoAgent)), master: Mutex::new(None),
             tx, exit: Mutex::new(exit), ended: Mutex::new(ended), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(chat.busy.load(Ordering::Relaxed)), chat: Some(chat),
             resuming: Mutex::new(()),
@@ -225,6 +258,33 @@ impl Session {
 
     pub fn pid(&self) -> Option<u32> {
         *self.pid.lock()
+    }
+
+    pub fn signal(&self, signal: i32) -> Result<()> {
+        let target = self.pid.lock();
+        let pid = (*target).ok_or_else(|| err!("s{} has no pid", self.id))?;
+        SignalTarget::Process(pid).send(signal).with_context(|| format!("signal s{} (pid {pid})", self.id))
+    }
+
+    /// Observe exit without reaping. The kernel reserves the PID until the
+    /// subsequent child.wait(), so a signal holding the same lock finishes
+    /// before the PID can be recycled.
+    fn retire_pid(&self, pid: u32) {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        loop {
+            // SAFETY: the sole waiter owns this child. P_PID selects its ID,
+            // WNOWAIT leaves it waitable, and the aligned writable siginfo_t
+            // is live for the call only. No output bytes are read by Rust.
+            if unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) } == 0 {
+                break;
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                eprintln!("session {}: observing child {pid}: {e}; disabling signals before wait", self.id);
+                break;
+            }
+        }
+        *self.pid.lock() = None;
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
@@ -381,8 +441,20 @@ impl Session {
     }
 
     pub fn kill(&self) {
-        self.killed.store(true, Ordering::Relaxed);
-        let _ = self.killer.lock().kill();
+        let target = self.pid.lock();
+        let Some(pid) = *target else { return };
+        let signal = if self.chat.is_some() { libc::SIGTERM } else { libc::SIGHUP };
+        match SignalTarget::Process(pid).send(signal) {
+            Ok(()) => self.killed.store(true, Ordering::Relaxed),
+            Err(e) => eprintln!("session {}: stopping child: {e}", self.id),
+        }
+    }
+
+    fn release_child(&self) {
+        // portable-pty writes EOF on drop. Never hold a session lock across it.
+        let writer = std::mem::replace(&mut *self.writer.lock(), Box::new(NoAgent));
+        *self.master.lock() = None;
+        drop(writer);
     }
 }
 
@@ -404,6 +476,11 @@ impl Daemon {
         let row = db::session(id, self.heap.shared()).ok_or_else(|| err!("no session {id}"))?;
         if row.mode != "chat" {
             bail!("no session {id}: it ended before this daemon started, and only a chat can be opened again");
+        }
+        // A new chat has an index row before its waiter and reader are ready.
+        // Restoring that row would open a second writer on the same log.
+        if row.status.as_deref() == Some("running") {
+            return self.sessions.lock().get(&id).cloned().ok_or_else(|| err!("chat {id} is still starting"));
         }
         let s = Arc::new(Self::restore_chat(id, &row, self.heap)?);
         Ok(self.sessions.lock().entry(id).or_insert(s).clone())
@@ -496,14 +573,17 @@ impl Daemon {
         let cols = if cols == 0 { 80 } else { cols };
         let rows = if rows == 0 { 24 } else { rows };
         validate_grid(cols, rows)?;
-        let mut cmd = CommandBuilder::new(&launch.program);
+        let mut cmd = {
+            // With SHELL unset the builder consults a shared passwd record.
+            let _guard = PTY_EXEC.lock();
+            CommandBuilder::new(&launch.program)
+        };
         cmd.args(&launch.args);
         cmd.cwd(&cwd);
         // The profile's own variables are set below, over the daemon's less another agent's markers.
         for (k, _) in std::env::vars_os() {
-            let k = k.to_string_lossy();
             if agent_marker(&k) {
-                cmd.env_remove(k.as_ref());
+                cmd.env_remove(&k);
             }
         }
         for (k, v) in launch.env.iter().chain(env) {
@@ -512,51 +592,73 @@ impl Daemon {
         if let Some(p) = parent {
             cmd.env("HARNESS_PARENT", p.to_string());
         }
-        let pair = native_pty_system()
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
-            .map_err(|e| err!("openpty: {e}"))?;
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| err!("spawn {}: {e}", launch.program))?;
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().map_err(|e| err!("{e}"))?;
-        let writer = pair.master.take_writer().map_err(|e| err!("{e}"))?;
-        let killer = child.clone_killer();
-        let pid = child.process_id();
+        let (pair, mut reader, writer) = {
+            let _guard = PTY_EXEC.lock();
+            let pair = native_pty_system()
+                .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+                .map_err(|e| err!("openpty: {e}"))?;
+            // The clone implementation can fall back to dup followed by fcntl.
+            let reader = pair.master.try_clone_reader().map_err(|e| err!("clone PTY reader: {e}"))?;
+            let writer = pair.master.take_writer().map_err(|e| err!("take PTY writer: {e}"))?;
+            (pair, reader, writer)
+        };
         let (tx, _) = broadcast::channel(4096);
         let mut argv = vec![launch.program.clone()];
         argv.extend(launch.args.iter().cloned());
         let raw_path = db::object_dir(&format!("s{id}")).join("pty");
         std::fs::create_dir_all(raw_path.parent().context("session stream path has no parent")?)?;
         let mut raw = std::fs::OpenOptions::new().create(true).append(true).open(&raw_path)?;
+        let term = new_term(cols, rows, SCROLLBACK_ROWS, self.heap)?;
+        let mut child = {
+            let _guard = PTY_EXEC.lock();
+            WatchedChild(pair.slave.spawn_command(cmd).map_err(|e| err!("spawn {}: {e}", launch.program))?)
+        };
+        drop(pair.slave);
+        let pid = child.0.process_id().context("spawned PTY has no pid")?;
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "pty",
         }, a);
         let session = Arc::new(Session {
-            id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(pid),
-            term: Mutex::new(new_term(cols, rows, SCROLLBACK_ROWS, self.heap)?),
+            id, kind: kind.into(), name, label: Mutex::new(None), parent, cwd, argv, created_ms, pid: Mutex::new(Some(pid)),
+            term: Mutex::new(term),
             heap: self.heap,
-            writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)), killer: Mutex::new(killer),
+            writer: Mutex::new(writer), master: Mutex::new(Some(pair.master)),
             tx, exit: Mutex::new(None), ended: Mutex::new(None), killed: AtomicBool::new(false), attached: AtomicUsize::new(0),
             last_out: AtomicU64::new(0), busy: AtomicBool::new(false), chat: None, resuming: Mutex::new(()),
         });
-        self.sessions.lock().insert(id, session.clone());
-        changed();
-
         let s = session.clone();
         let heap = self.heap;
-        std::thread::Builder::new().name(format!("pty-read-{id}")).spawn(move || {
+        let rollback = |e: std::io::Error| {
+            session.release_child();
+            db::session_end(id, -1, "exited", now_ms());
+            err!("session {id}: starting PTY thread: {e}")
+        };
+        // Do not let a reader outlive failed waiter setup, even if another
+        // process inherited the slave as its terminal.
+        let (start, ready) = std::sync::mpsc::channel::<()>();
+        let reader_thread = std::thread::Builder::new().name(format!("pty-read-{id}")).spawn(move || {
+            if ready.recv().is_err() {
+                return;
+            }
             // Made here: the `Look` and the chunk allocator are this thread's (an `Alloc` is not `Send`).
             let alloc = heap.alloc();
             let mut look = match Look::new(heap) {
-                Ok(l) => l,
+                Ok(l) => Some(l),
                 Err(e) => {
-                    eprintln!("session {id}: the Ghostty config: {e:#}; the PTY is not read");
-                    return;
+                    eprintln!("session {id}: the Ghostty config: {e:#}; keeping the built-in theme");
+                    None
                 }
             };
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let n = match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("session {id}: reading PTY: {e}");
+                        s.kill();
+                        break;
+                    }
                     Ok(n) => n,
                 };
                 // Every byte the PTY produced, so the transcript outlives the daemon.
@@ -568,11 +670,14 @@ impl Daemon {
                 let (f, retitled) = {
                     let mut term = s.term.lock();
                     let before = osc.then(|| term.title_bytes().to_vec());
-                    look.apply(&mut term, now_ns());
+                    if let Some(look) = &mut look {
+                        look.apply(&mut term, now_ns());
+                    }
                     let f = match queries::filter(&buf[..n], &mut term, alloc) {
                         Ok(f) => f,
                         Err(e) => {
                             eprintln!("session {id}: the PTY's output could not be held: {e:?}; the PTY is not read further");
+                            s.kill();
                             break;
                         }
                     };
@@ -587,13 +692,19 @@ impl Daemon {
                     changed();
                 }
                 if !f.replies.is_empty() {
-                    let _ = s.write(&f.replies);
+                    if let Err(e) = s.write(&f.replies) {
+                        eprintln!("session {id}: writing PTY replies: {e}");
+                    }
                 }
             }
-        })?;
+        }).map_err(&rollback)?;
         let s = session.clone();
         std::thread::Builder::new().name(format!("pty-wait-{id}")).spawn(move || {
-            let st = child.wait();
+            s.retire_pid(pid);
+            let st = child.0.wait();
+            if let Err(e) = &st {
+                eprintln!("session {id}: waiting for PTY child: {e}");
+            }
             let code = st.as_ref().map(|st| st.exit_code() as i32).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
@@ -603,8 +714,17 @@ impl Daemon {
             changed();
             let _ = s.tx.send(Ev::Exit(code));
             db::session_end(s.id, code, status, ended);
+            // A descendant may hold the slave open. Reap and publish exit
+            // promptly, but never compact while the reader can still append.
+            s.release_child();
+            if reader_thread.join().is_err() {
+                eprintln!("session {id}: PTY reader panicked");
+            }
             archive::compact_bg(format!("s{}", s.id));
-        })?;
+        }).map_err(rollback)?;
+        start.send(()).context("starting PTY reader")?;
+        self.sessions.lock().insert(id, session);
+        changed();
         eprintln!("spawned session {id}: {kind} (parent {parent:?})");
         Ok(id)
     }
@@ -628,14 +748,19 @@ impl Daemon {
         db::session_start(&db::SessionRow {
             id, kind, name: name.as_deref(), parent, cwd: &cwd, argv: &argv, created_ms, meta, stream: "chat",
         }, a);
-        let c = Arc::new(chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)?);
-        let session = Arc::new(Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, c, None, None, self.heap)?);
+        let session = chat::Chat::open(&oid, &db::object_dir(&oid), Box::new(chat::NoAdapter), a)
+            .and_then(|c| Session::chat(id, kind, name, None, parent, cwd, argv, created_ms, Arc::new(c), None, None, self.heap))
+            .map(Arc::new)
+            .map_err(|e| {
+                db::session_end(id, -1, "exited", now_ms());
+                e
+            })?;
         if let (Some((model, effort)), Some(c)) = (codex_choice, &session.chat) {
             let choice = Body::Choice { model: proto::opt_text(model.as_deref(), a), effort: proto::opt_text(effort.as_deref(), a) };
             c.record(choice, &session.tx);
         }
-        self.sessions.lock().insert(id, session.clone());
         self.start_agent(&session, &launch, adapter, env)?;
+        self.sessions.lock().insert(id, session.clone());
         changed();
         if let Some(p) = prompt.filter(|p| !p.trim().is_empty()) {
             session.chat_send(p, &[])?;
@@ -651,25 +776,45 @@ impl Daemon {
     ) -> Result<()> {
         let c = s.chat.clone().ok_or_else(|| err!("session {} is not a chat session", s.id))?;
         let (id, oid) = (s.id, format!("s{}", s.id));
+        let setup_failed = |e: Error| {
+            db::session_end(id, -1, "exited", now_ms());
+            e
+        };
         let dir = db::object_dir(&oid);
         db::index_stream(&oid, "chat", &dir.join("chat"));
         let mut cmd = agent_command(s, launch, env);
-        let stderr = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stderr"))?;
+        let stderr = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stderr"))
+            .with_context(|| format!("{oid}: open agent stderr")).map_err(&setup_failed)?;
         cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
-        let mut child = cmd.spawn().with_context(|| format!("{oid}: spawn {}", launch.program))?;
-        let stdin = child.stdin.take().ok_or_else(|| err!("{oid}: no stdin pipe"))?;
-        let stdout = child.stdout.take().ok_or_else(|| err!("{oid}: no stdout pipe"))?;
-        let pid = child.id();
-        c.set_adapter(&dir, adapter)?;
+        let child = {
+            let _guard = PTY_EXEC.lock();
+            cmd.spawn()
+        }.with_context(|| format!("{oid}: spawn {}", launch.program)).map_err(&setup_failed)?;
+        let mut child = WatchedChild(Box::new(child));
+        let stdin = child.0.stdin.take().ok_or_else(|| setup_failed(err!("{oid}: no stdin pipe")))?;
+        let stdout = child.0.stdout.take().ok_or_else(|| setup_failed(err!("{oid}: no stdout pipe")))?;
+        let pid = child.0.id();
+        c.set_adapter(&dir, adapter).map_err(setup_failed)?;
         *s.writer.lock() = Box::new(stdin);
-        *s.killer.lock() = Box::new(chat::PidKiller(pid));
-        *s.pid.lock() = Some(pid);
         s.killed.store(false, Ordering::Relaxed);
+        let rollback = |e: std::io::Error| {
+            s.release_child();
+            c.ended(&s.tx);
+            let ended = now_ms();
+            *s.exit.lock() = Some(-1);
+            *s.ended.lock() = Some(("exited", ended));
+            db::session_end(id, -1, "exited", ended);
+            err!("{oid}: starting agent thread: {e}")
+        };
         *s.exit.lock() = None;
         *s.ended.lock() = None;
+        let (start, ready) = std::sync::mpsc::channel::<()>();
         let reader = {
             let (s, c) = (s.clone(), c.clone());
             std::thread::Builder::new().name(format!("chat-read-{id}")).spawn(move || {
+                if ready.recv().is_err() {
+                    return;
+                }
                 let mut r = std::io::BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
@@ -695,12 +840,20 @@ impl Daemon {
                         eprintln!("chat session {id}: writing to the agent: {e}");
                     }
                 }
-            })?
+            }).map_err(&rollback)?
         };
         let s2 = s.clone();
+        // A resumed chat is already visible. Publish only once the waiter
+        // owns the child, and serialize publication with immediate exit.
+        let mut publish = s.pid.lock();
         std::thread::Builder::new().name(format!("chat-wait-{id}")).spawn(move || {
             let s = s2;
-            let st = child.wait();
+            s.retire_pid(pid);
+            let st = child.0.wait();
+            s.release_child();
+            if let Err(e) = &st {
+                eprintln!("chat session {id}: waiting for agent: {e}");
+            }
             // Every line it wrote is recorded before the chat says it ended (and before a resume can start another).
             let _ = reader.join();
             let code = st.as_ref().ok().and_then(std::process::ExitStatus::code).unwrap_or(-1);
@@ -710,17 +863,22 @@ impl Daemon {
             if let Some(c) = &s.chat {
                 c.ended(&s.tx);
             }
-            *s.writer.lock() = Box::new(NoAgent);
-            *s.killer.lock() = Box::new(NoAgent);
-            *s.pid.lock() = None;
             s.busy.store(false, Ordering::Relaxed);
-            *s.ended.lock() = Some((status, ended));
+            // Publishing ended permits resume. Finish the old generation's
+            // database and exit writes before another agent can replace it.
+            db::session_end(s.id, code, status, ended);
             *s.exit.lock() = Some(code);
+            *s.ended.lock() = Some((status, ended));
             changed();
             let _ = s.tx.send(Ev::Exit(code));
-            db::session_end(s.id, code, status, ended);
-        })?;
-        s.write_lines(&c.start_lines())?;
+        }).map_err(rollback)?;
+        *publish = Some(pid);
+        drop(publish);
+        start.send(()).context("starting chat reader")?;
+        if let Err(e) = s.write_lines(&c.start_lines()) {
+            s.kill();
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -905,8 +1063,10 @@ impl Daemon {
 
 /// A variable another agent sets in its sessions (Claude Code's, Codex's, an agent marker): the daemon inherits whatever
 /// environment first started it (often another agent's shell), and never passes these on to an agent it starts.
-fn agent_marker(k: &str) -> bool {
-    k == "CLAUDECODE" || k == "AI_AGENT" || k.starts_with("CLAUDE_CODE_") || k.starts_with("CODEX_")
+fn agent_marker(k: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = k.as_bytes();
+    bytes == b"CLAUDECODE" || bytes == b"AI_AGENT" || bytes.starts_with(b"CLAUDE_CODE_") || bytes.starts_with(b"CODEX_")
 }
 
 /// The command that runs `launch` for chat `s` in its directory: the daemon's environment less [`agent_marker`]s, the
@@ -915,9 +1075,8 @@ fn agent_command(s: &Session, launch: &profiles::Launch, env: &BTreeMap<String, 
     let mut cmd = std::process::Command::new(&launch.program);
     cmd.args(&launch.args).current_dir(&s.cwd);
     for (k, _) in std::env::vars_os() {
-        let k = k.to_string_lossy();
         if agent_marker(&k) {
-            cmd.env_remove(k.as_ref());
+            cmd.env_remove(&k);
         }
     }
     cmd.envs(launch.env.iter().chain(env));
@@ -1087,10 +1246,13 @@ fn aside(s: &Session, text: &str) -> Result<String> {
     let stderr = std::fs::File::create(&err_path).with_context(|| format!("{oid}: opening {} for an aside", err_path.display()))?;
     let mut cmd = agent_command(s, &r.launch, &BTreeMap::new());
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(stderr);
-    let mut child = cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdin pipe"))?;
-    let stdout = child.stdout.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdout pipe"))?;
-    let pid = child.id();
+    let mut child = {
+        let _guard = PTY_EXEC.lock();
+        WatchedChild(Box::new(cmd.spawn().with_context(|| format!("{oid}: spawning {} for an aside", r.launch.program))?))
+    };
+    let mut stdin = child.0.stdin.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdin pipe"))?;
+    let stdout = child.0.stdout.take().ok_or_else(|| err!("{oid}: the aside's fork has no stdout pipe"))?;
+    let pid = child.0.id();
     // The bound: past ASIDE_SECS the fork is stopped, its stdout ends, and the aside fails saying so. The watch ends as
     // soon as `done` goes (the aside is over).
     let late = Arc::new(AtomicBool::new(false));
@@ -1100,17 +1262,22 @@ fn aside(s: &Session, text: &str) -> Result<String> {
         std::thread::Builder::new().name(format!("aside-wait-{}", s.id)).spawn(move || {
             if over.recv_timeout(core::time::Duration::from_secs(ASIDE_SECS)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 late.store(true, Ordering::Relaxed);
-                let _ = chat::PidKiller(pid).kill();
+                if let Err(e) = SignalTarget::Process(pid).send(libc::SIGKILL) {
+                    eprintln!("stopping overdue aside {pid}: {e}");
+                }
             }
         })?
     };
     let mut turn = chat::aside::Turn::default();
     let said = ask_fork(adapter.as_mut(), &mut turn, &mut stdin, stdout, text, s.heap.shared());
-    // Done with it either way: stopped (one that already exited refuses the signal, which is fine), reaped, the watch ended.
-    let _ = chat::PidKiller(pid).kill();
-    let _ = child.wait();
+    // Stop the watch before reaping so it can never signal a recycled PID.
+    drop(stdin);
     drop(done);
-    let _ = watch.join();
+    watch.join().map_err(|_| err!("{oid}: aside timer panicked"))?;
+    if child.0.try_wait()?.is_none() {
+        child.0.kill().with_context(|| format!("{oid}: stop aside"))?;
+        child.0.wait().with_context(|| format!("{oid}: reap aside"))?;
+    }
     let kind = &s.kind;
     if late.load(Ordering::Relaxed) {
         bail!("{kind}'s fork of chat {oid} did not answer the aside within {ASIDE_SECS}s, so it was stopped");
@@ -1192,7 +1359,11 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     std::fs::write(paths::info(), json::line(&value!(in a; { "pid": std::process::id(), "sock": sock }), a))?;
     eprintln!("harnessd pid {} socket {}", std::process::id(), sock.display());
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         let d = d.clone();
         tokio::spawn(guarded(d, stream));
     }

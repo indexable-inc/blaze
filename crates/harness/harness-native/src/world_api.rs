@@ -22,7 +22,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use core::time::Duration;
 
@@ -195,21 +194,37 @@ pub fn serve(wake: crate::app::Wake, a: H) -> Result<Receiver<Pending>, String> 
     // The person's own: no other user may ask.
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
     let (tx, rx) = std::sync::mpsc::channel::<Pending>();
-    let live = Arc::new(AtomicUsize::new(0));
+    // Only the acceptor takes new slots. Its own reference plus one per worker
+    // bounds concurrency even if spawning fails or a worker unwinds.
+    let live = Arc::new(());
     std::thread::Builder::new()
         .name("world-api".into())
         .spawn(move || {
             for conn in listener.incoming() {
-                let Ok(mut s) = conn else { continue };
-                if live.fetch_add(1, Ordering::AcqRel) >= CONNS {
-                    live.fetch_sub(1, Ordering::AcqRel);
-                    let _ = answer(&mut s, &Err(format!("the app already serves {CONNS} world connections: close one")), a);
+                let mut s = match conn {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("harness-native: world api: accepting a connection: {e}");
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                };
+                if let Err(e) = s.set_write_timeout(Some(IDLE)) {
+                    eprintln!("harness-native: world api: setting the write timeout: {e}");
                     continue;
                 }
-                let (tx, wake, live) = (tx.clone(), wake.clone(), live.clone());
+                if Arc::strong_count(&live) > CONNS {
+                    let busy = Err(format!("the app already serves {CONNS} world connections: close one"));
+                    if let Err(e) = answer(&mut s, &busy, a) {
+                        eprintln!("harness-native: world api: rejecting a connection: {e}");
+                    }
+                    continue;
+                }
+                let (tx, wake, slot) = (tx.clone(), wake.clone(), live.clone());
                 let spawned = std::thread::Builder::new().name("world-conn".into()).spawn(move || {
                     connection(s, &tx, &wake, a);
-                    live.fetch_sub(1, Ordering::AcqRel);
+                    drop(slot);
                 });
                 if let Err(e) = spawned {
                     eprintln!("harness-native: world api: a connection's thread: {e}");

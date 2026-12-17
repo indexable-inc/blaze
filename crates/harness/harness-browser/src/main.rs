@@ -128,6 +128,7 @@ enum MainError {
     Nul { lib: PathBuf },
     SandboxLoad { lib: PathBuf, why: CString },
     NoSandboxInit { lib: PathBuf },
+    NoSandboxDestroy { lib: PathBuf },
     SandboxRefused { lib: PathBuf },
     NotSubprocess { code: i32 },
     Env { name: &'static str, error: std::env::VarError },
@@ -158,6 +159,7 @@ impl Show for MainError {
             Self::Nul { lib } => path_text(out, lib).str(" has a NUL byte"),
             Self::SandboxLoad { lib, why } => path_text(out.str("loading the sandbox library "), lib).str(": ").show(&Lossy(why.as_bytes())),
             Self::NoSandboxInit { lib } => path_text(out, lib).str(" has no cef_sandbox_initialize"),
+            Self::NoSandboxDestroy { lib } => path_text(out, lib).str(" has no cef_sandbox_destroy"),
             Self::SandboxRefused { lib } => path_text(out.str("cef_sandbox_initialize ("), lib).str(") refused to sandbox this helper"),
             Self::NotSubprocess { code } => {
                 out.str("started with --type= but cef_execute_process returned ").int(*code).str(" (not a CEF sub-process)")
@@ -204,10 +206,21 @@ fn load_framework(exe: &Path, helper: bool) -> Result<library_loader::LibraryLoa
 
 // ---------------------------------------------------------------- helpers
 
-/// The helper's sandbox context (`cef_sandbox_initialize`'s), kept for the process's life.
+/// The helper drops the sandbox after CEF unloads and before returning to main.
 #[cfg(target_os = "macos")]
 struct Sandbox {
-    _ctx: *mut c_void,
+    ctx: *mut c_void,
+    destroy: unsafe extern "C" fn(*mut c_void),
+    _library: SandboxLibrary,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // SAFETY: this owns one successful initialization. Its matching destructor
+        // is resolved from _library, which remains loaded until this call returns.
+        unsafe { (self.destroy)(self.ctx) };
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -216,7 +229,7 @@ struct SandboxLibrary(*mut c_void);
 #[cfg(target_os = "macos")]
 impl Drop for SandboxLibrary {
     fn drop(&mut self) {
-        // SAFETY: we own one successful dlopen and no sandbox context escaped on this path.
+        // SAFETY: we own one successful dlopen. Any initialized context was destroyed before this drop.
         unsafe { libc::dlclose(self.0) };
     }
 }
@@ -243,6 +256,13 @@ fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
     if sym.is_null() {
         return Err(MainError::NoSandboxInit { lib });
     }
+    // SAFETY: the live library handle owns both symbols. Resolve cleanup before creating a context.
+    let destroy = unsafe { libc::dlsym(library.0, c"cef_sandbox_destroy".as_ptr()) };
+    if destroy.is_null() {
+        return Err(MainError::NoSandboxDestroy { lib });
+    }
+    // SAFETY: cef_sandbox_destroy takes the opaque context pointer and returns void (cef_sandbox.h).
+    let destroy: unsafe extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(destroy) };
     // SAFETY: cef_sandbox.h specifies this ABI. The library and CEF's argument storage are live through the call.
     let ctx = unsafe {
         let init: unsafe extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = core::mem::transmute(sym);
@@ -251,9 +271,7 @@ fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
     if ctx.is_null() {
         return Err(MainError::SandboxRefused { lib });
     }
-    // A successful sandbox remains installed until process exit, including after CEF unloads.
-    core::mem::forget(library);
-    Ok(Sandbox { _ctx: ctx })
+    Ok(Sandbox { ctx, destroy, _library: library })
 }
 
 #[cfg(target_os = "macos")]

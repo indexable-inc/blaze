@@ -114,13 +114,20 @@ fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
     let mut pid: libc::pid_t = 0;
     let size = core::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    let mut len = size;
-    // SAFETY: s keeps the descriptor open. The distinct pid and length slots
-    // are writable for the call, and getsockopt writes at most size bytes to pid.
-    let r = unsafe {
-        libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len)
-    };
-    (r == 0 && len == size && pid > 0).then_some(pid)
+    loop {
+        let mut len = size;
+        // SAFETY: s keeps the descriptor open. The distinct pid and length slots
+        // are writable for the call, and getsockopt writes at most size bytes to pid.
+        let r = unsafe {
+            libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len)
+        };
+        if r == 0 {
+            return (len == size && pid > 0).then_some(pid);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
 }
 
 /// A fresh connection: the hello and `first` written together, and the daemon's hello read (an error naming both
@@ -631,8 +638,13 @@ impl Link {
                 return;
             }
         };
-        let _ = s.set_read_timeout(None);
-        let Ok(w) = s.try_clone() else { return };
+        let w = match s.try_clone() {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("harness-native: cloning attach socket for {id}: {e}");
+                return;
+            }
+        };
         // A generation per attach: a stream detached and attached again is not removed by the old reader as it ends.
         static GEN: AtomicU64 = AtomicU64::new(1);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
@@ -643,14 +655,24 @@ impl Link {
             .name(format!("harness-attach-{id}"))
             .spawn(move || {
                 let mut s = std::io::BufReader::with_capacity(256 * 1024, s);
-                // `attached` (or an error) first.
-                match recv(&mut s, a) {
-                    Ok(Down::Reply(Reply::Attached { .. })) => {}
-                    other => eprintln!("harness-native: attach {id}: {}", said(&other, a)),
-                }
+                // Keep the reply deadline until the daemon accepts. A refused or
+                // incomplete handshake must release both descriptors even if the peer stays open.
+                let attached = match recv(&mut s, a) {
+                    Ok(Down::Reply(Reply::Attached { .. })) => match s.get_ref().set_read_timeout(None) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("harness-native: clearing attach timeout for {id}: {e}");
+                            false
+                        }
+                    },
+                    other => {
+                        eprintln!("harness-native: attach {id}: {}", said(&other, a));
+                        false
+                    }
+                };
                 // A chat's events, as whole frames, gathered while more are already read (a history comes as one batch).
                 let mut events = Vec::new();
-                loop {
+                while attached {
                     let got = frame_io::read(&mut s, a);
                     if let Ok(Some((T_EVENT, body))) = &got {
                         events.extend_from_slice(&frame::head(T_EVENT, body.len()));

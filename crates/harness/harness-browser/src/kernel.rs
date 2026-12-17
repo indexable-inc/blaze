@@ -190,7 +190,11 @@ fn accept_loop(listener: &UnixListener, poster: &Poster, alloc: Al) {
             }
             Err(e) => {
                 errors += 1;
-                eprintln!("harness-browser: accept on host.sock failed ({errors} in a row): {e}");
+                // Retry isolated signals quietly, but count them toward the same
+                // bound so a signal storm cannot keep the host in accept forever.
+                if e.kind() != std::io::ErrorKind::Interrupted || errors >= MAX_ERRORS_IN_A_ROW {
+                    eprintln!("harness-browser: accept on host.sock failed ({errors} in a row): {e}");
+                }
                 if errors >= MAX_ERRORS_IN_A_ROW {
                     let why = blaze_text::text_in(alloc, |out| {
                         out.str("accept on host.sock failed ").int(MAX_ERRORS_IN_A_ROW).str(" times in a row, last: ").put_display(&e)

@@ -5,7 +5,7 @@
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
 //! committed just before the frame's, so the frame samples them finished (Metal orders tracked textures on one queue).
-use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, Tex, entry, library, slot_index, texture_2d};
+use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, TEXTURE_EDGE, Tex, entry, library, slot_index, texture_2d};
 use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
@@ -67,6 +67,9 @@ impl Mascots {
     /// MSL emission failure, MSL that Metal does not compile, an entry missing from it, or a pipeline Metal does not make ([`ShaderError`]).
     pub fn new(dev: &Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, ShaderError> {
         const SHADER: &str = "mascot";
+        if !dev.supportsTextureSampleCount(SAMPLES) {
+            return Err(ShaderError { shader: SHADER, why: ShaderWhy::Resource("mascot 4x MSAA") });
+        }
         let mut msl = blaze_own::String::new_in(scratch);
         harness_native_shaders::emit_msl(&shaders::MODULE, &mut msl)
             .map_err(|_| ShaderError { shader: SHADER, why: ShaderWhy::Emit })?;
@@ -119,6 +122,9 @@ impl Mascots {
     }
 
     fn texture(&self, format: MTLPixelFormat, (w, h): (usize, usize), samples: usize) -> Option<Tex> {
+        if !TEXTURE_EDGE.contains(&w) || !TEXTURE_EDGE.contains(&h) {
+            return None;
+        }
         let d = texture_2d(format, w, h);
         if samples > 1 {
             d.setTextureType(MTLTextureType::Type2DMultisample);
@@ -141,11 +147,15 @@ impl Mascots {
             return Some(m.clone());
         }
         let bytes: &[u8] = bytemuck::cast_slice::<Vertex, u8>(&q.mesh);
-        if bytes.is_empty() {
+        if bytes.is_empty() || bytes.len() > self.dev.maxBufferLength() || q.mesh.len() > u32::MAX as usize {
             return None;
         }
-        // SAFETY: the bytes are live for the call and Metal copies them into the new buffer.
-        let buf = unsafe { self.dev.newBufferWithBytes_length_options(NonNull::new(bytes.as_ptr().cast_mut().cast())?, bytes.len(), MTLResourceOptions::StorageModeShared) }?;
+        // SAFETY: Metal copies the nonempty Pod slice synchronously, within the device limit.
+        let buf = unsafe {
+            self.dev.newBufferWithBytes_length_options(
+                NonNull::from(bytes).cast(), bytes.len(), MTLResourceOptions::StorageModeShared,
+            )
+        }?;
         if buf.length() < bytes.len() {
             return None;
         }

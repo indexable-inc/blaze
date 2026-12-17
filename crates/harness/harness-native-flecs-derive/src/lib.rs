@@ -171,6 +171,8 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                         /// # Safety
                         /// `src` must address an aligned, live enum shared through
                         /// the last use of the returned payload pointer.
+                        // SAFETY: each arm borrows its payload in place, including
+                        // ZSTs. Only a unit variant returns a null pointer.
                         unsafe fn which(src: *const ::core::primitive::u8) -> (::core::primitive::usize, *const ::core::primitive::u8) {
                             // SAFETY: the caller lends this enum. Matching a shared
                             // reference projects only its initialized active payload.

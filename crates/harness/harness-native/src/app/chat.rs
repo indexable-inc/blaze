@@ -1200,7 +1200,15 @@ fn item_rows(t: &Transcript, n: usize, shows: Shows<'_>, out: &mut Vec<(String, 
             }
         }
         Item::Text { block, text, done } => match shows.cut.get(block.as_str()) {
-            Some(&k) => blocks(&text[..k.min(text.len())], true, &mut part, shows.fx),
+            Some(&k) => {
+                // A whole block can replace streamed bytes or reuse a block ID.
+                // Only the current text determines which byte offsets are UTF-8 boundaries.
+                let mut end = k.min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                blocks(&text[..end], true, &mut part, shows.fx);
+            }
             None => blocks(text, !done, &mut part, shows.fx),
         },
         Item::Thinking { block, text, done } => {
@@ -2543,10 +2551,7 @@ impl App {
                 st.stream.insert(block.to_owned(), s); // alloc: one entry per text block, kept with the pane
             }
             let Some(s) = st.stream.get_mut(block) else { continue };
-            let mut k = s.paced.step(have, pace, dt);
-            while !text.is_char_boundary(k) {
-                k -= 1;
-            }
+            let k = s.paced.step(have, pace, dt);
             behind |= !s.paced.caught_up(have);
             if k >= text.len() {
                 st.cut.remove(block);

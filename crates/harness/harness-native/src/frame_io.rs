@@ -26,11 +26,17 @@ pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
 /// header `frame::check` refuses (`InvalidData`, with its reason).
 pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Bytes)>> {
     let mut h = [0u8; HEAD];
-    let n = r.read(&mut h)?;
+    let n = loop {
+        match r.read(&mut h) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => break result?,
+        }
+    };
     if n == 0 {
         return Ok(None);
     }
-    r.read_exact(&mut h[n..])?;
+    let tail = h.get_mut(n..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reader exceeded frame header"))?;
+    r.read_exact(tail)?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut payload = Bytes::try_with_capacity_in(len, alloc).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
     payload.resize(len, 0);

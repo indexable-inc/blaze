@@ -196,10 +196,14 @@ define_class!(
                 if !value.contains_encoding::<CGRect>() {
                     return;
                 }
-                // SAFETY: UIKit adds CGRectValue to NSValue and the stored encoding matches CGRect.
+                // SAFETY: UIKit supplies CGRectValue for this encoding. Foundation's
+                // get_rect sends the macOS rectValue selector instead.
                 let end: CGRect = unsafe { msg_send![value, CGRectValue] };
                 let _ = with(|st| {
                     let all = st.window.bounds();
+                    if !end.origin.y.is_finite() || !all.size.height.is_finite() || all.size.height < 0.0 {
+                        return;
+                    }
                     st.keyboard = (all.size.height - end.origin.y).clamp(0.0, all.size.height);
                     fit(st);
                     st.app.poke();
@@ -272,17 +276,21 @@ impl HarnessView {
 
     /// One frame: the app steps and draws at the view's size, the renderer presents it.
     fn draw_frame(&self) {
-        let bounds = self.bounds();
-        let scale = self.contentScaleFactor();
         let now = objc2_quartz_core::CACurrentMediaTime();
         let _ = with(|st| {
             // The safe area moves with the device's turn: the view follows it.
             fit(st);
+            let bounds = self.bounds();
+            let scale = self.contentScaleFactor();
             let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
-            if w < 1.0 || h < 1.0 {
+            let pixels = CGSize::new((bounds.size.width * scale).round(), (bounds.size.height * scale).round());
+            let drawable_edge = 1.0..=16_384.0;
+            if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0
+                || !drawable_edge.contains(&pixels.width) || !drawable_edge.contains(&pixels.height)
+            {
                 return;
             }
-            st.layer.setDrawableSize(CGSize::new(bounds.size.width * scale, bounds.size.height * scale));
+            st.layer.setDrawableSize(pixels);
             let dt = st.last.map_or(1.0 / 120.0, |l| (now - l).clamp(0.0, 0.1)) as f32;
             st.last = Some(now);
             // No title strip: the view begins under the status bar (`fit`).
@@ -378,10 +386,9 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     let controller = UIViewController::new(mtm);
     // A plain root view, in the app's ground, holds the Metal view, so the Metal view can keep to the safe area and end
     // above the keyboard.
-    if let Some(root) = controller.view() {
-        root.setBackgroundColor(Some(&objc2_ui_kit::UIColor::colorWithRed_green_blue_alpha(0.039, 0.043, 0.051, 1.0)));
-        root.addSubview(&view);
-    }
+    let root = controller.view().ok_or("UIViewController returned no root view")?;
+    root.setBackgroundColor(Some(&objc2_ui_kit::UIColor::colorWithRed_green_blue_alpha(0.039, 0.043, 0.051, 1.0)));
+    root.addSubview(&view);
     window.setRootViewController(Some(&controller));
     window.makeKeyAndVisible();
 
@@ -429,6 +436,6 @@ pub fn run(grants: crate::Grants) -> ! {
     LAUNCH.with(|l| *l.borrow_mut() = Some(grants));
     // The classes UIKit makes by name exist before it asks for them.
     let _ = (SceneDelegate::class(), HarnessView::class());
-    let delegate = NSString::from_str(AppDelegate::class().name().to_str().unwrap_or("HarnessAppDelegate"));
+    let delegate = NSString::from_class(AppDelegate::class());
     UIApplication::main(None, Some(&delegate), mtm)
 }

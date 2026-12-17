@@ -267,11 +267,14 @@ pub struct Term {
     changes: Changes,
 }
 
-// SAFETY: new builds the private Terminal exclusively with alloc.local(), a
-// handle to the same static Sync allocator, including for drop on another
-// thread. Terminal has no other thread-affine state. raw only lends &Terminal,
-// so callers cannot swap in a terminal backed by a thread-local allocator.
-// Output allocators supplied to *_in are never retained in the terminal.
+// SAFETY: Terminal stores Alloc (which erases thread safety), but Term::new
+// always supplies SharedAlloc<'static>::local(). SharedAlloc invariant 4
+// guarantees the same Sync allocator remains usable for growth and drop on
+// any thread. Both screens, parser buffers, effects and replies use that
+// handle. Options borrow only static bytes, the theme is copied, and the
+// default NoPlant terminal holds no thread-affine state. raw lends only
+// &Terminal and *_in allocators back outputs only, so no caller can install
+// a local allocator. Moving Term transfers exclusive ownership, not Sync.
 unsafe impl Send for Term {}
 
 /// `t` as `term`'s default colours; colours a program set by OSC stay.

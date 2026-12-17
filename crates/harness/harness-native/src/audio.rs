@@ -360,7 +360,8 @@ impl Mixer {
             }
         }
         for o in out.iter_mut() {
-            *o = o.map(f32::tanh);
+            // A malformed scene must never send NaNs to the device.
+            *o = o.map(|sample| if sample.is_finite() { sample.tanh() } else { 0.0 });
         }
         let frames_u64 = match u64::try_from(out.len()) {
             Ok(v) => v,
@@ -389,7 +390,7 @@ static MOOD_SLOTS: OnceLock<[Option<music::Mood>; 5]> = OnceLock::new();
 static QUEUE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static HAS_MUSIC: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
-static WAKE_REQ: AtomicBool = AtomicBool::new(false);
+static WAKE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Packed scene state `(seq << 16) | (night << 8) | mood_tag` written by UI, read lock-free by RT.
 static SCENE_STATE: AtomicU64 = AtomicU64::new(0);
 static SCENE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -423,6 +424,7 @@ struct QueueBuffer {
     packet_count: u32,
 }
 
+// SAFETY: AudioQueueOutputCallback supplies its context, queue and completed buffer in order.
 type Callback = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut QueueBuffer);
 
 #[link(name = "AudioToolbox", kind = "framework")]
@@ -452,8 +454,8 @@ impl Drop for PendingQueue {
 }
 
 /// # Safety
-/// AudioQueue must supply its own live queue and exclusive completed buffer.
 /// The context is null. The mixer and all shared state live for the process.
+// SAFETY: AudioQueue must supply its own live queue and exclusive completed buffer.
 unsafe extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuffer) {
     // AudioQueueOutputCallback returns void. Record failures without re-enqueuing
     // partially rendered audio. The UI drains failures in scene().
@@ -476,8 +478,8 @@ unsafe extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut Q
 }
 
 /// # Safety
-/// The queue owns this freshly allocated or returned buffer and grants us
-/// exclusive access to it and its storage until enqueue.
+/// Use only freshly allocated or completed buffers from this queue.
+// SAFETY: The queue grants exclusive access to this buffer and its storage until enqueue.
 unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
     if queue.is_null() || buffer.is_null() || !buffer.is_aligned() {
         return -50; // paramErr
@@ -496,7 +498,7 @@ unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
         frames.write_bytes(0, 1);
         &mut *frames
     };
-    let mut should_pause = false;
+    let mut pause_at = None;
     let Some(cell) = MIXER.get() else {
         return -1;
     };
@@ -505,31 +507,31 @@ unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
         Err(TryLockError::WouldBlock) => {}
         Err(TryLockError::Poisoned(_)) => return -1,
         Ok(mut m) => {
-            // Clear pending wake flag BEFORE draining `CUE_RING` and `SCENE_STATE` so a concurrent
-            // `wake_queue()` arriving after we drain will be caught by the Dekker check below.
-            WAKE_REQ.store(false, Ordering::SeqCst);
+            // Snapshot before draining. Another callback cannot erase a wake
+            // that arrives while this callback is pausing the device.
+            let wake = WAKE_SEQ.load(Ordering::SeqCst);
             m.apply_rt_commands();
             m.render(out);
             RT_CLOCK.store(m.clock, Ordering::Relaxed);
             RT_BAND_PLAYING.store(m.band.playing(), Ordering::Relaxed);
             if m.idle > REST * u64::from(SR) && !PAUSED.load(Ordering::Relaxed) {
-                PAUSED.store(true, Ordering::SeqCst);
-                if WAKE_REQ.load(Ordering::SeqCst) {
-                    // A non-RT `cue`/`scene` raced with our pause decision: cancel pause!
-                    PAUSED.store(false, Ordering::SeqCst);
-                } else {
-                    m.idle = 0;
-                    should_pause = true;
-                }
+                m.idle = 0;
+                pause_at = Some(wake);
             }
         }
     }
-    if should_pause {
-        // SAFETY: the queue this callback was called for.
+    if let Some(wake) = pause_at {
+        // SAFETY: the callback's queue stays live until this callback returns.
         let status = unsafe { AudioQueuePause(queue) };
         if status != 0 {
-            PAUSED.store(false, Ordering::Release);
             PAUSE_STATUS.store(status, Ordering::Release);
+        } else {
+            // Publish only once paused. Otherwise a racing Start could complete
+            // before Pause and leave the queue asleep with PAUSED cleared.
+            PAUSED.store(true, Ordering::SeqCst);
+            if WAKE_SEQ.load(Ordering::SeqCst) != wake {
+                wake_queue();
+            }
         }
     }
     // SAFETY: the buffer is this queue's, filled above.
@@ -539,9 +541,8 @@ unsafe fn refill(queue: *mut c_void, buffer: *mut QueueBuffer) -> i32 {
     }
 }
 
-/// One sound of the scene, rendered alone through the soundtrack's room, at `gain`.
-fn render(notes: &[Note], gain: f32, seed: u64) -> Buf {
-    let seconds = notes.iter().map(|n| n.at + n.dur.max(0.1)).fold(0.0, f32::max) + 1.6;
+/// One sound of the scene with the room tail included in its validated length.
+fn render(notes: &[Note], gain: f32, seconds: f32, seed: u64) -> Buf {
     soundtrack(SR, seconds, None, &[], notes, seed).into_iter().map(|f| f.map(|s| s * gain)).collect()
 }
 
@@ -581,6 +582,29 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
 }
 
 fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], cues: Vec<Cue>, mut moods: HashMap<String, music::Mood>, songs: Vec<music::Song>) -> Result<(), String> {
+    // Limit each cached stereo cue to 8 MiB including its reverb tail. The
+    // soundtrack renderer allocates from seconds and Fire also allocates from
+    // duration, so reject negative offsets and invalid lengths before either.
+    const MAX_SECONDS: f32 = (8 * 1024 * 1024 / core::mem::size_of::<[f32; 2]>()) as f32 / music::SR;
+    let mut pending_cues = [const { None }; 3];
+    for (index, Cue(name, gain, notes)) in cues.into_iter().enumerate() {
+        if let Some(slot) = cue_index(&name).and_then(|idx| pending_cues.get_mut(idx)) {
+            let mut end = 0.0f32;
+            for n in &notes {
+                if !n.at.is_finite() || !n.dur.is_finite() || n.at < 0.0 || n.dur < 0.0 {
+                    return Err(format!("audio cue {name}: invalid onset or duration"));
+                }
+                end = end.max(n.at + n.dur.max(0.1));
+            }
+            let seconds = end + 1.6;
+            if seconds > MAX_SECONDS {
+                return Err(format!("audio cue {name}: rendered audio exceeds 8 MiB"));
+            }
+            if slot.is_none() {
+                *slot = Some((notes, gain, seconds, 7 + index as u64));
+            }
+        }
+    }
     let has_rest_mood = music > 0.0 && moods.contains_key("rest");
     let slots = [
         moods.remove(LADDER[0]),
@@ -651,15 +675,10 @@ fn open_output(level: f32, music: f32, ambient: f32, rain: &[music::RainSource],
     std::thread::Builder::new()
         .name("harness-sound".to_owned())
         .spawn(move || {
-            let mut seed = 7u64;
-            for Cue(name, gain, notes) in cues {
-                if let Some(slot) = cue_index(&name).and_then(|idx| CUE_BUFS.get(idx)) {
-                    let buf = render(&notes, gain, seed);
-                    if slot.set(buf).is_err() {
-                        continue;
-                    }
+            for (slot, cue) in CUE_BUFS.iter().zip(pending_cues) {
+                if let Some((notes, gain, seconds, seed)) = cue {
+                    slot.get_or_init(|| render(&notes, gain, seconds, seed));
                 }
-                seed = seed.saturating_add(1);
             }
         })
         .map_err(|e| format!("the sound thread: {e}"))?;
@@ -679,7 +698,7 @@ fn wake_queue() {
     if queue.is_null() {
         return;
     }
-    WAKE_REQ.store(true, Ordering::SeqCst);
+    WAKE_SEQ.fetch_add(1, Ordering::SeqCst);
     if PAUSED.swap(false, Ordering::SeqCst) {
         // SAFETY: the queue start made, never disposed.
         let status = unsafe { AudioQueueStart(queue, core::ptr::null()) };

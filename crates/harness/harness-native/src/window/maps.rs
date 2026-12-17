@@ -220,10 +220,11 @@ define_class!(
 );
 
 impl MapPin {
-    fn new(at: [f64; 2], title: &str, subtitle: &str, here: bool, href: &str, place: &str) -> Retained<Self> {
+    fn new(at: [f64; 2], title: &str, subtitle: &str, here: bool, href: &str, place: &str) -> Option<Retained<Self>> {
         let this = Self::alloc().set_ivars(PinIvars { here, href: href.to_owned(), place: place.to_owned() });
-        // SAFETY: ivars are set before MKPointAnnotation's nonnull designated init. Retained rejects nil.
-        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        // SAFETY: MKPointAnnotation's designated init consumes the allocation with its ivars set.
+        let this: Option<Retained<Self>> = unsafe { msg_send![super(this), init] };
+        let this = this?;
         // SAFETY: MKPointAnnotation's own setters: a CLLocationCoordinate2D by value, and NSStrings it copies.
         unsafe {
             let _: () = msg_send![&*this, setCoordinate: Coordinate { latitude: at[0], longitude: at[1] }];
@@ -234,7 +235,7 @@ impl MapPin {
                 let _: () = msg_send![&*this, setSubtitle: &*NSString::from_str(subtitle)];
             }
         }
-        this
+        Some(this)
     }
 }
 
@@ -412,9 +413,10 @@ impl MapDelegate {
         Some(marker.into_super())
     }
 
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker) -> Option<Retained<Self>> {
         let this = Self::alloc(mtm).set_ivars(DelegateIvars { open: RefCell::new(None) });
-        // SAFETY: ivars are set before NSObject's nonnull designated init. Retained rejects nil.
+        // SAFETY: NSObject's designated init consumes the main-thread allocation
+        // with its ivars already set. Propagate nil to window construction.
         unsafe { msg_send![super(this), init] }
     }
 
@@ -484,6 +486,10 @@ impl MapDelegate {
 
     /// What `mapView:didSelectAnnotationView:` does: a place of Apple Maps shows its card, pointing at its pin.
     fn pin_selected(&self, map: &MKMapView, view: &MKAnnotationView) {
+        // The typed downcast looks up the class, which is absent before macOS 15.
+        if AnyClass::get(c"MKMapItemAnnotation").is_none() {
+            return;
+        }
         // SAFETY: -[MKAnnotationView annotation] is an object or nil.
         let annotation: Option<Retained<AnyObject>> = unsafe { msg_send![view, annotation] };
         let Some(annotation) = annotation else { return };
@@ -548,9 +554,17 @@ impl MapDelegate {
         // with a CLLocationCoordinate2D by value and a view, answering a point in that view.
         let at: NSPoint = unsafe {
             let at: LabelAt = msg_send![&*marker, coordinate];
+            if !(-90.0..=90.0).contains(&at.latitude) || !(-180.0..=180.0).contains(&at.longitude) {
+                eprintln!("harness-native: maps: invalid coordinate from label marker");
+                return;
+            }
             let point: NSPoint = msg_send![map, convertCoordinate: Coordinate { latitude: at.latitude, longitude: at.longitude }, toPointToView: map];
             point
         };
+        if !at.x.is_finite() || !at.y.is_finite() {
+            eprintln!("harness-native: maps: label has no finite position in its view");
+            return;
+        }
         let rect = NSRect::new(NSPoint::new(at.x - LABEL_BOX / 2.0, at.y - LABEL_BOX / 2.0), NSSize::new(LABEL_BOX, LABEL_BOX));
         self.present(map, map, rect, item, Shown::Label(business));
     }
@@ -596,7 +610,9 @@ impl MapDelegate {
             eprintln!("harness-native: maps: a place card was not shown: what it points at is out of sight");
             return;
         }
-        *self.ivars().open.borrow_mut() = Some(Open { map: map.retain(), popover, of });
+        // Releasing a displaced popover can call its delegate synchronously.
+        // Finish the RefCell mutation before releasing any of its objects.
+        drop(self.ivars().open.replace(Some(Open { map: map.retain(), popover, of })));
     }
 
     /// Let go on the map of what the closed card `open` was of: its pin, or its label if that is still the one
@@ -650,11 +666,12 @@ impl MapDelegate {
     /// Have the place card over `map`, if there is one, close on the run loop's next turn: for callers inside the
     /// window's state (a frame), where closing a popover now would hand the keys back unheard.
     fn close_soon_on(&self, map: &MKMapView) {
-        let open = self.ivars().open.borrow();
-        let Some(open) = open.as_ref().filter(|o| core::ptr::eq(&*o.map, map)) else { return };
+        let popover = self.ivars().open.borrow().as_ref()
+            .filter(|o| core::ptr::eq(&*o.map, map)).map(|o| o.popover.clone());
+        let Some(popover) = popover else { return };
         // SAFETY: NSObject's performSelector:withObject:afterDelay: (a selector, an object it retains until then, a
         // double); this delegate implements `closePlaceCard:`, taking the popover.
-        let _: () = unsafe { msg_send![self, performSelector: sel!(closePlaceCard:), withObject: &*open.popover, afterDelay: 0.0_f64] };
+        let _: () = unsafe { msg_send![self, performSelector: sel!(closePlaceCard:), withObject: &*popover, afterDelay: 0.0_f64] };
     }
 }
 
@@ -683,9 +700,9 @@ pub struct Maps {
 }
 
 impl Maps {
-    pub fn new(main: Retained<HarnessView>) -> Self {
-        let delegate = MapDelegate::new(main.mtm());
-        Self { main, delegate, cards: Vec::new() } // alloc: the few maps on screen, kept while their cards are
+    pub fn new(main: Retained<HarnessView>) -> Option<Self> {
+        let delegate = MapDelegate::new(main.mtm())?;
+        Some(Self { main, delegate, cards: Vec::new() }) // alloc: the few maps on screen, kept while their cards are
     }
 
     /// The place `place` of Apple Maps came (`item`, an MKMapItem) for a pin of card `card`: the pin that named it
@@ -694,6 +711,10 @@ impl Maps {
     fn swap(&mut self, card: u64, place: &str, item: &AnyObject) {
         let Some(card) = self.cards.iter_mut().find(|c| c.id == card) else { return };
         let Some(at) = card.pins.iter().position(|p| p.ivars().place == place) else { return };
+        if AnyClass::get(c"MKMapItemAnnotation").is_none() {
+            eprintln!("harness-native: maps: card {}: MKMapItemAnnotation unavailable", card.id);
+            return;
+        }
         // SAFETY: MKMapItemAnnotation's designated initialiser with a live MKMapItem; nil when it has no place for it.
         let annotation: Option<Retained<MKMapItemAnnotation>> = unsafe { msg_send![MKMapItemAnnotation::alloc(), initWithMapItem: item] };
         let Some(annotation) = annotation else {
@@ -742,6 +763,15 @@ impl Maps {
                 }
             };
             let card = &mut self.cards[at];
+            if !z.is_finite() || z <= 0.0 || !m.radius.is_finite() || m.radius < 0.0
+                || !m.rect.iter().chain(m.seen.iter()).all(|v| v.is_finite())
+            {
+                eprintln!("harness-native: maps: card {}: invalid layout geometry", m.id);
+                self.delegate.close_soon_on(&card.map);
+                card.cut.setHidden(true);
+                card.frames = None;
+                continue;
+            }
             // The card's box and the part of it to be seen, in the content view's points (window points: view points at
             // the zoom, from the main view's flipped ones).
             let local = |r: [f32; 4]| {
@@ -841,8 +871,7 @@ impl Maps {
 /// that names its place of Apple Maps is asked for through `delegate`, and is the plain pin until the answer
 /// ([`Maps::swap`]).
 fn show(card: &mut Card, places: &Places, delegate: &MapDelegate) {
-    // SAFETY: MKMapView's removeAnnotation: and addAnnotation: with our own live annotations, and setRegion:animated:
-    // with an MKCoordinateRegion by value.
+    // SAFETY: each drained annotation stays retained through removeAnnotation:.
     unsafe {
         for pin in card.pins.drain(..) {
             let _: () = msg_send![&*card.map, removeAnnotation: &*pin];
@@ -850,14 +879,24 @@ fn show(card: &mut Card, places: &Places, delegate: &MapDelegate) {
         for item in card.items.drain(..) {
             let _: () = msg_send![&*card.map, removeAnnotation: &*item];
         }
-        if let Some(here) = places.here {
-            card.pins.push(MapPin::new(here, "", "", true, "", ""));
+    }
+    if let Some(here) = places.here {
+        match MapPin::new(here, "", "", true, "", "") {
+            Some(pin) => card.pins.push(pin),
+            None => eprintln!("harness-native: maps: card {}: location pin initialization failed", card.id),
         }
-        for p in &places.pins {
-            // A place with only a detail shows it as its title.
-            let (title, subtitle) = if p.label.is_empty() { (p.detail.as_str(), "") } else { (p.label.as_str(), p.detail.as_str()) };
-            card.pins.push(MapPin::new([p.lat, p.lon], title, subtitle, false, &p.href, &p.place));
+    }
+    for p in &places.pins {
+        // A place with only a detail shows it as its title.
+        let (title, subtitle) = if p.label.is_empty() { (p.detail.as_str(), "") } else { (p.label.as_str(), p.detail.as_str()) };
+        match MapPin::new([p.lat, p.lon], title, subtitle, false, &p.href, &p.place) {
+            Some(pin) => card.pins.push(pin),
+            None => eprintln!("harness-native: maps: card {}: place pin initialization failed", card.id),
         }
+    }
+    // SAFETY: the card retains each initialized annotation. Places::parse checked
+    // the coordinates, and region returns bounded deltas for the visible map.
+    unsafe {
         for pin in &card.pins {
             let _: () = msg_send![&*card.map, addAnnotation: &**pin];
         }
@@ -869,8 +908,11 @@ fn show(card: &mut Card, places: &Places, delegate: &MapDelegate) {
         };
         let _: () = msg_send![&*card.map, setRegion: region, animated: false];
     }
-    for p in places.pins.iter().filter(|p| !p.place.is_empty()) {
-        delegate.resolve(&p.place, Want::Pin { card: card.id });
+    for pin in &card.pins {
+        let place = &pin.ivars().place;
+        if !place.is_empty() {
+            delegate.resolve(place, Want::Pin { card: card.id });
+        }
     }
 }
 

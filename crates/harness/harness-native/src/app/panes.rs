@@ -676,11 +676,7 @@ impl App {
         let bytes = term::mouse(b, act, pos, m, &self.input_of(t), &mut tm.reported);
         if !bytes.is_empty() {
             self.put(t, tm);
-            if count == 1 {
-                self.send_to(t, &bytes);
-            } else {
-                self.send_to(t, &bytes.repeat(count));
-            }
+            self.send_repeated(t, &bytes, count);
         }
     }
 
@@ -896,19 +892,21 @@ impl App {
         let (crow, ccol) = (i64::from(input.cursor.0), i64::from(input.cursor.1));
         let cols = i64::from(input.size.0);
         let col = i64::from(col);
-        let mut out = Vec::new();
-        let mut step = |code: u16, n: i64, keys: &mut term::Keys| {
-            out.extend(keys.press(code, &modes).repeat(n.unsigned_abs() as usize))
-        };
+        self.set_sel(t, None);
         if modes.alt_screen {
+            // Each axis spans at most u16::MAX cells. Keep both moves in one frame.
+            let mut out = Vec::new();
+            let mut step = |code: u16, n: i64, keys: &mut term::Keys| {
+                out.extend(keys.press(code, &modes).repeat(n.unsigned_abs() as usize))
+            };
             step(if row > crow { term::DOWN } else { term::UP }, row - crow, &mut self.keys);
             step(if col > ccol { term::RIGHT } else { term::LEFT }, col - ccol, &mut self.keys);
+            self.send_to(t, &out);
         } else {
             let d = (row - crow) * cols + (col - ccol);
-            step(if d > 0 { term::RIGHT } else { term::LEFT }, d, &mut self.keys);
+            let key = self.keys.press(if d > 0 { term::RIGHT } else { term::LEFT }, &modes);
+            self.send_repeated(t, &key, d.unsigned_abs() as usize);
         }
-        self.set_sel(t, None);
-        self.send_to(t, &out);
     }
 
     /// Screen row `s` of `t` (negative: history) as the terminal holds it.
@@ -989,6 +987,10 @@ impl App {
         self.dismiss_tooltip();
         let Some(t) = self.term_at().or_else(|| self.focused_term()) else { return };
         let lines = if precise { dy / self.grid.ch } else { dy };
+        if !lines.is_finite() {
+            eprintln!("harness-native: terminal {t}: invalid wheel delta {dy} at row height {}", self.grid.ch);
+            return;
+        }
         let input = self.input_of(t);
         let modes = input.modes;
         let report = self.reporting(t, m);
@@ -1007,8 +1009,8 @@ impl App {
                 let b = if n > 0.0 { Button::WheelUp } else { Button::WheelDown };
                 self.report_mouse(t, b, MouseAct::Press, m, count);
             } else {
-                let bytes = self.keys.press(if n > 0.0 { term::UP } else { term::DOWN }, &modes).repeat(count);
-                self.send_to(t, &bytes);
+                let key = self.keys.press(if n > 0.0 { term::UP } else { term::DOWN }, &modes);
+                self.send_repeated(t, &key, count);
             }
             return;
         }
@@ -1035,6 +1037,23 @@ impl App {
     pub(super) fn send(&mut self, bytes: &[u8]) {
         if let Some(t) = self.focused_term() {
             self.send_to(t, bytes);
+        }
+    }
+
+    /// A wheel delta or a wrapped cursor move can exceed a PTY frame. Check
+    /// before repeating, even when a float-to-usize conversion saturated.
+    fn send_repeated(&mut self, t: u64, bytes: &[u8], count: usize) {
+        if bytes.is_empty() || count == 0 {
+            return;
+        }
+        if count > harness_proto::frame::MAX_FRAME / bytes.len() {
+            eprintln!("harness-native: terminal {t}: {count} repeats of {} bytes exceed the frame limit", bytes.len());
+            return;
+        }
+        if count == 1 {
+            self.send_to(t, bytes);
+        } else {
+            self.send_to(t, &bytes.repeat(count));
         }
     }
 

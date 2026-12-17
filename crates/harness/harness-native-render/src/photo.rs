@@ -31,11 +31,14 @@ fn format(path: &Path) -> Result<bool, String> {
     use std::io::Read;
     let mut head = [0u8; 8];
     let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let n = f.read(&mut head).map_err(|e| format!("{}: {e}", path.display()))?;
-    if n >= 8 && head == *b"\x89PNG\r\n\x1a\n" {
+    // A single read can return a short prefix or EINTR. read_exact retries both.
+    f.read_exact(&mut head[..3]).map_err(|e| format!("{}: reading image signature: {e}", path.display()))?;
+    if head[..3] == [0xFF, 0xD8, 0xFF] {
+        return Ok(false);
+    }
+    f.read_exact(&mut head[3..]).map_err(|e| format!("{}: reading image signature: {e}", path.display()))?;
+    if head == *b"\x89PNG\r\n\x1a\n" {
         Ok(true)
-    } else if n >= 3 && head[..3] == [0xFF, 0xD8, 0xFF] {
-        Ok(false)
     } else {
         Err(format!("{}: not a PNG or JPEG file (the photos an Image shows)", path.display()))
     }

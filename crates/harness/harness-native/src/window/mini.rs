@@ -132,9 +132,8 @@ impl Mini {
         // SAFETY: kCAFilterNearest is a valid static filter name: texels are shown as squares, never smoothed.
         art.setMagnificationFilter(unsafe { kCAFilterNearest });
         plate.addSublayer(&art);
-        if let Some(root) = view.layer() {
-            root.addSublayer(&plate);
-        }
+        // Do not hide the main window if the return button cannot be drawn.
+        view.layer()?.addSublayer(&plate);
         panel.setContentView(Some(&view));
         let room = window.screen().map_or(rect, |s| s.visibleFrame());
         let home = NSPoint::new(room.origin.x + room.size.width - side - MARGIN, room.origin.y + room.size.height - side - MARGIN);
@@ -189,7 +188,10 @@ impl Mini {
     fn draw(&self, texels: &[u8]) {
         let n = block::SIDE;
         // CoreGraphics takes premultiplied alpha.
-        assert_eq!(texels.len(), block::SIDE * block::SIDE * 4);
+        if texels.len() != n * n * 4 {
+            eprintln!("harness-native: mini: expected {n} by {n} RGBA8 texels, got {} bytes", texels.len());
+            return;
+        }
         let buf: Vec<u8> = texels // alloc: one small picture a step
             .chunks_exact(4)
             .flat_map(|p| {

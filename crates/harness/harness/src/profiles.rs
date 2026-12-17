@@ -484,12 +484,15 @@ fn login_shell() -> Result<String> {
     loop {
         let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut result = std::ptr::null_mut();
-        // SAFETY: getuid has no preconditions. The record, scratch space and result
-        // are disjoint writable outputs valid for the entire synchronous lookup.
+        // SAFETY: getuid has no preconditions. The aligned passwd slot, result
+        // pointer and buf.len() writable bytes are disjoint and live throughout
+        // getpwuid_r. It retains none of them. Only the success path reads record.
         let status = unsafe {
             libc::getpwuid_r(libc::getuid(), record.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result)
         };
-        if status == libc::ERANGE && buf.len() < 1024 * 1024 {
+        if status == libc::EINTR {
+            continue;
+        } else if status == libc::ERANGE && buf.len() < 1024 * 1024 {
             buf.resize(buf.len() * 2, 0);
         } else if status != 0 {
             bail!("look up login shell: {}", std::io::Error::from_raw_os_error(status));
@@ -497,7 +500,12 @@ fn login_shell() -> Result<String> {
             if result.is_null() {
                 break;
             }
-            // SAFETY: success with a non-null result initializes the shell field in record.
+            if result != record.as_mut_ptr() {
+                bail!("login shell lookup returned an unexpected passwd record");
+            }
+            // SAFETY: getpwuid_r returned success and identified this exact
+            // record as initialized. Copy only pw_shell. Never dereference it,
+            // instead bound the NUL search to the still-live scratch buffer.
             let shell = unsafe { (*record.as_ptr()).pw_shell };
             if shell.is_null() {
                 break;
