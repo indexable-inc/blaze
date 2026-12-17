@@ -94,7 +94,7 @@ impl Item<'_, '_, '_> {
                 Kind::Datetime => {
                     let mut text = String::new_in(alloc.clone());
                     if let Some(dt) = item.as_datetime() {
-                        blaze_own::format_into!(&mut text, "{dt}");
+                        blaze_own::text::format_into(&mut text, core::format_args!("{dt}"));
                     } else if let Some(raw) = item.doc.text().get(item.span()) {
                         text.push_str(raw);
                     }

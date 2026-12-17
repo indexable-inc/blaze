@@ -51,7 +51,7 @@ use super::super::{
     test_root,
 };
 use super::{GraceDeadline, LazyOutcome, ListedBacking, Snapshot, SnapshotError, SnapshotPlant};
-use crate::Key;
+use crate::{Key, must_err, must_ok, must_some};
 
 /// Where a read that broke the invariant was made.
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +173,7 @@ fn cfg(process: u64, boot: u64, root: &Frame) -> PlainConfig<&Frame> {
     let mut reads = Vec::new_in(root);
     reads.push(Namespace::LOCAL);
     PlainConfig {
-        dir: FileName::new("plain").expect("a name"),
+        dir: must_some(FileName::new("plain"), "a name"),
         tags: process * TAGS,
         cap_bytes: u64::MAX,
         boot,
@@ -231,7 +231,7 @@ enum Op {
 }
 
 fn draw_key(tape: &Tape) -> u32 {
-    u32::try_from(tape.below(u64::from(KEYS), "key")).unwrap()
+    must_ok(u32::try_from(tape.below(u64::from(KEYS), "key")), "key fits u32")
 }
 
 fn op(tape: &Tape) -> Op {
@@ -244,7 +244,7 @@ fn op(tape: &Tape) -> Op {
         11 => Op::Drop(tape.index(READERS, "reader")),
         12 | 13 => Op::Compact,
         14 => Op::Crash { power: tape.coin("power cut") },
-        _ => Op::CutCommit(tape.int_in(0..=40u32, "cut after")),
+        15.. => Op::CutCommit(tape.int_in(0..=40u32, "cut after")),
     }
 }
 
@@ -435,26 +435,29 @@ fn the_oracle_catches_every_snapshot_plant() {
 #[test]
 fn a_snapshot_is_read_from_eight_threads_at_once() {
     let root = test_root();
-    let lent = open(Sim::new(7, Faults::default()), 1, 1, &root).expect("the store opens");
+    let lent = must_ok(open(Sim::new(7, Faults::default()), 1, 1, &root), "the store opens");
     for phase in 0..4u32 {
         for n in phase * 10..phase * 10 + 10 {
-            lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put");
+            must_ok(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)), "a put");
         }
-        lent.commit().expect("a phase's commit");
+        must_ok(lent.commit(), "a phase's commit");
     }
     // Shared by eight threads, the snapshot's list needs a `Sync` allocator, which a frame is
     // not: blaze-mem's class pools, counted to the store's tag. The one test that names them:
     // the tree has no owned `Sync` allocator yet (the missing piece: `Allocator` for
     // `&blaze_mem::Arena`, or a `Headed + Sync` arena handing out `SharedAlloc`).
-    let snapshot = lent.snapshot_in(blaze_mem::Kept(blaze_mem::Tag::Store)).expect("a snapshot after the commits");
+    let snapshot = must_ok(
+        lent.snapshot_in(blaze_mem::Kept(blaze_mem::Tag::Store)),
+        "a snapshot after the commits",
+    );
     // After the take: put and committed, absent through the snapshot.
     for n in 40..KEYS {
-        lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put after the snapshot");
+        must_ok(lent.put(&key(n), Namespace::LOCAL, TAG, &value(n)), "a put after the snapshot");
     }
-    lent.commit().expect("a commit after the snapshot");
+    must_ok(lent.commit(), "a commit after the snapshot");
     for n in 0..40 {
-        let through = snapshot.get(&key(n)).expect("a snapshot read");
-        let lent_read = lent.get(&key(n)).expect("a lent read").map(|got| got.bytes);
+        let through = must_ok(snapshot.get(&key(n)), "a snapshot read");
+        let lent_read = must_ok(lent.get(&key(n)), "a lent read").map(|got| got.bytes);
         assert_eq!(through, lent_read, "key {n}: the snapshot and the Lent disagree");
     }
     let snapshot = &snapshot;
@@ -465,7 +468,7 @@ fn a_snapshot_is_read_from_eight_threads_at_once() {
                     for round in 0..64u32 {
                         for i in 0..=KEYS {
                             let n = (i + t * 5 + round) % (KEYS + 1);
-                            let got = snapshot.get(&key(n)).expect("a snapshot read");
+                            let got = must_ok(snapshot.get(&key(n)), "a snapshot read");
                             if n < 40 {
                                 assert_eq!(got, Some(value(n).as_slice()), "thread {t}, key {n}");
                             } else {
@@ -477,16 +480,16 @@ fn a_snapshot_is_read_from_eight_threads_at_once() {
             })
             .collect();
         for reader in readers {
-            reader.join().expect("a reader thread");
+            must_ok(reader.join(), "a reader thread");
         }
     });
     println!("snapshot: 8 threads read {} keys 64 times each through one snapshot of {} segments: every committed key's bytes, every later key absent", KEYS + 1, snapshot.segments());
 }
 
 fn host_store<'f>(dir: &TempDir, process: u64, boot: u64, root: &'f Frame) -> Driven<Threads, &'f Frame> {
-    std::fs::create_dir_all(dir.join("plain")).expect("plain dir");
+    must_ok(std::fs::create_dir_all(dir.join("plain")), "plain dir");
     let driver = Threads::new(dir.path(), 1);
-    Driven::with(driver, dir.path(), cfg(process, boot, root), root).expect("host store opens")
+    must_ok(Driven::with(driver, dir.path(), cfg(process, boot, root), root), "host store opens")
 }
 
 /// Each group becomes one segment. The caller can damage the tail after the writer drops.
@@ -494,14 +497,14 @@ fn write_segments(dir: &TempDir, root: &Frame, groups: &[&[u32]]) -> std::path::
     let writer = Lent::new(host_store(dir, 1, 1, root), root);
     for group in groups {
         for &n in *group {
-            writer.put(&key(n), Namespace::LOCAL, TAG, &value(n)).expect("put");
+            must_ok(writer.put(&key(n), Namespace::LOCAL, TAG, &value(n)), "put");
         }
-        writer.commit().expect("commit");
+        must_ok(writer.commit(), "commit");
     }
     writer.store_with(|store| {
         let rows = store.core().named_rows();
         assert_eq!(rows.len(), groups.len());
-        let tail = rows.last().expect("a segment");
+        let tail = must_some(rows.last(), "a segment");
         assert!(!tail.sealed);
         dir.join(store.core().segment_file(tail.id).as_str())
     })
@@ -515,13 +518,13 @@ fn snapshot_rejects_same_boot_entries_pointing_into_framing() {
         let dir = TempDir::for_test("blaze-cas-snapshot-place");
         let root = test_root();
         let file = write_segments(&dir, &root, &[&[0]]);
-        let mut bytes = std::fs::read(&file).expect("read segment");
+        let mut bytes = must_ok(std::fs::read(&file), "read segment");
         let index = bytes.len() - FOOTER - ENTRY;
-        let place = if into_index { u64::try_from(index).unwrap() / ALIGN } else { 0 };
+        let place = if into_index { must_ok(u64::try_from(index), "index fits u64") / ALIGN } else { 0 };
         bytes[index + 32..index + 37].copy_from_slice(&place.to_le_bytes()[..5]);
-        std::fs::write(file, bytes).expect("damage just the place");
+        must_ok(std::fs::write(file, bytes), "damage just the place");
         let reader = Lent::new(host_store(&dir, 2, 1, &root), &root);
-        let snap = reader.open_lazy_snapshot_in(&root).expect("same boot");
+        let snap = must_ok(reader.open_lazy_snapshot_in(&root), "same boot");
         assert!(matches!(snap.get(&key(0)), Err(SnapshotError::LazyMap { why: StoreError::Layout { .. }, .. })));
     }
 }
@@ -533,21 +536,21 @@ fn lazy_snapshot_skips_missing_and_corrupt_earlier_boot_tails() {
         let root = test_root();
         let tail = write_segments(&dir, &root, &[&[0], &[1, 2]]);
         if missing {
-            std::fs::remove_file(tail).expect("lose the tail");
+            must_ok(std::fs::remove_file(tail), "lose the tail");
         } else {
-            let mut bytes = std::fs::read(&tail).expect("read the tail");
+            let mut bytes = must_ok(std::fs::read(&tail), "read the tail");
             bytes[0] ^= 1;
-            std::fs::write(tail, bytes).expect("corrupt without changing length");
+            must_ok(std::fs::write(tail, bytes), "corrupt without changing length");
         }
         let reader = Lent::new(host_store(&dir, 2, 2, &root), &root);
-        let mut snap = reader.open_lazy_snapshot_in(&root).expect("lazy reopen");
+        let mut snap = must_ok(reader.open_lazy_snapshot_in(&root), "lazy reopen");
         assert_eq!(snap.mapped_segments(), 0);
         assert_eq!(snap.listed[0].seg.count, 2);
         // Force the larger row to be probed even on the older key's Ribbon miss.
         snap.listed[0].sidecar = None;
         for _ in 0..2 {
-            assert_eq!(snap.get(&key(0)).expect("probe past the tail"), Some(value(0).as_slice()));
-            assert_eq!(snap.get(&key(1)).expect("lost key"), None);
+            assert_eq!(must_ok(snap.get(&key(0)), "probe past the tail"), Some(value(0).as_slice()));
+            assert_eq!(must_ok(snap.get(&key(1)), "lost key"), None);
             assert_eq!(snap.mapped_segments(), 1);
         }
         let ListedBacking::Lazy { state, .. } = &snap.listed[0].backing else {
@@ -578,9 +581,9 @@ fn lazy_grace_applies_only_to_the_first_unpinned_map() {
 
     // Expire the stored deadline deterministically, before and after first use.
     for map_first in [false, true] {
-        let mut snap = Snapshot::of_lazy(plain, dir.path(), opened, &root).expect("within grace");
+        let mut snap = must_ok(Snapshot::of_lazy(plain, dir.path(), opened, &root), "within grace");
         if map_first {
-            assert_eq!(snap.get(&key(0)).expect("initial map"), Some(value(0).as_slice()));
+            assert_eq!(must_ok(snap.get(&key(0)), "initial map"), Some(value(0).as_slice()));
         }
         let ListedBacking::Lazy { grace_deadline, .. } = &mut snap.listed[0].backing else {
             panic!("expected lazy row");
@@ -591,19 +594,19 @@ fn lazy_grace_applies_only_to_the_first_unpinned_map() {
             wall_ns: opened,
         });
         if map_first {
-            assert_eq!(snap.get(&key(0)).expect("mapping survives grace"), Some(value(0).as_slice()));
+            assert_eq!(must_ok(snap.get(&key(0)), "mapping survives grace"), Some(value(0).as_slice()));
         } else {
             assert!(matches!(snap.get(&key(0)), Err(SnapshotError::LazyMap { why, .. }) if why == lost));
             assert_eq!(snap.mapped_segments(), 0);
         }
     }
     reader.set_session_pinned(true);
-    let pinned = Snapshot::of_lazy(reader.core(), dir.path(), late, &root).expect("pinned");
+    let pinned = must_ok(Snapshot::of_lazy(reader.core(), dir.path(), late, &root), "pinned");
     assert!(matches!(&pinned.listed[0].backing, ListedBacking::Lazy { grace_deadline: None, .. }));
-    assert_eq!(pinned.get(&key(0)).expect("pinned map"), Some(value(0).as_slice()));
+    assert_eq!(must_ok(pinned.get(&key(0)), "pinned map"), Some(value(0).as_slice()));
     reader.set_session_pinned(false);
-    reader.map_all_for_maintenance().expect("map in the owner");
-    let mapped = Snapshot::of_lazy(reader.core(), dir.path(), late, &root).expect("already mapped");
+    must_ok(reader.map_all_for_maintenance(), "map in the owner");
+    let mapped = must_ok(Snapshot::of_lazy(reader.core(), dir.path(), late, &root), "already mapped");
     assert_eq!(mapped.mapped_segments(), 1);
 }
 
@@ -615,18 +618,21 @@ fn snapshot_refuses_broken_and_busy_owners_before_sealing() {
         let mut store = if broken {
             let file = write_segments(&dir, &root, &[&[0]]);
             let mut reader = host_store(&dir, 2, 1, &root);
-            std::fs::remove_file(file).expect("remove a same-boot segment");
-            let snap = Snapshot::of_lazy(reader.core(), dir.path(), reader.core().opened_ns(), &root).expect("same boot");
+            must_ok(std::fs::remove_file(file), "remove a same-boot segment");
+            let snap = must_ok(
+                Snapshot::of_lazy(reader.core(), dir.path(), reader.core().opened_ns(), &root),
+                "same boot",
+            );
             assert!(matches!(snap.get(&key(0)), Err(SnapshotError::LazyMap { why: StoreError::Os { .. }, .. })));
             assert_eq!(snap.mapped_segments(), 0);
-            let why = reader.get(&key(0)).expect_err("missing same-boot file must break the owner");
+            let why = must_err(reader.get(&key(0)), "missing same-boot file must break the owner");
             assert_eq!(reader.core().broken(), Some(&why));
             reader
         } else {
             host_store(&dir, 1, 1, &root)
         };
         let expected = if broken {
-            store.core().broken().expect("recorded segment lost").clone()
+            must_some(store.core().broken(), "recorded segment lost").clone()
         } else {
             assert!(store.core_mut().compact(&mut Vec::new()));
             StoreError::Busy { phase: store.core().what() }
@@ -636,7 +642,10 @@ fn snapshot_refuses_broken_and_busy_owners_before_sealing() {
         let stage = |n| {
             let bytes = value(n);
             let crc = record_crc(&key(n).0, TAG, &bytes);
-            lent.put_batch_with_crc(Namespace::LOCAL, &[(key(n), TAG, &bytes, crc)], &Serial).expect("stage in empty arena");
+            must_ok(
+                lent.put_batch_with_crc(Namespace::LOCAL, &[(key(n), TAG, &bytes, crc)], &Serial),
+                "stage in empty arena",
+            );
         };
         if !broken {
             stage(1);
@@ -650,7 +659,7 @@ fn snapshot_refuses_broken_and_busy_owners_before_sealing() {
         }
         if !broken {
             stage(2);
-            let view = lent.seal_run().expect("seal").expect("shared arena");
+            let view = must_some(must_ok(lent.seal_run(), "seal"), "shared arena");
             assert_eq!(view.seen().0, 1, "both puts must still belong to a single run");
         }
     }
@@ -670,22 +679,23 @@ fn open_lazy_snapshot_maps_only_hit_segments_not_whole_store() {
         for seg in 0..8u32 {
             for k in 0..4u32 {
                 let id = seg * 4 + k;
-                lent.put(&key(id), Namespace::LOCAL, TAG, &value(id)).expect("put");
+                must_ok(lent.put(&key(id), Namespace::LOCAL, TAG, &value(id)), "put");
             }
-            lent.commit().expect("commit segment");
+            must_ok(lent.commit(), "commit segment");
         }
     }
     // Reopen fresh (lazy open: 0 segments mapped).
     let store = host_store(&dir, 2, 7, &root);
     let lent = Lent::new(store, &root);
-    let snap = lent
-        .open_lazy_snapshot_in(blaze_mem::Kept(blaze_mem::Tag::Store))
-        .expect("lazy snapshot");
+    let snap = must_ok(
+        lent.open_lazy_snapshot_in(blaze_mem::Kept(blaze_mem::Tag::Store)),
+        "lazy snapshot",
+    );
     assert!(snap.segments() >= 8, "expected >= 8 segments, got {}", snap.segments());
     assert_eq!(snap.mapped_segments(), 0, "open_lazy_snapshot_in must map 0 segments upfront");
 
     // Reading one key maps only the segment(s) passing Ribbon filtering (strictly fewer than all 8).
-    let got = snap.get(&key(0)).expect("lazy snapshot get");
+    let got = must_ok(snap.get(&key(0)), "lazy snapshot get");
     assert_eq!(got, Some(value(0).as_slice()));
     let mapped_after_one = snap.mapped_segments();
     assert!(

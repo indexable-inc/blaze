@@ -199,15 +199,16 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
 mod tests {
     extern crate alloc;
 
-    use super::*;
-    use blaze_own::{Erased, testing::FailAt};
+    use super::{Error, TOTAL, decode, encode, frequencies};
+    use crate::must_ok;
+    use blaze_own::{DropWith, Erased, LinearGuard, cap::Vec, testing::FailAt};
     use blaze_sim::Config;
 
     fn round_trip(input: &[u8]) -> usize {
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
         let cx = erased.handle();
-        let encoded = with (alloc = cx) { encode(input) }.unwrap();
+        let encoded = must_ok(with (alloc = cx) { encode(input) }, "encode rANS input");
         let encoded = LinearGuard::new(encoded, |v: Vec<u8>| v.drop_with(cx));
         let model = frequencies(input);
         assert_eq!(model.iter().sum::<u32>(), if input.is_empty() { 0 } else { TOTAL });
@@ -215,7 +216,7 @@ mod tests {
             assert_ne!(model[usize::from(symbol)], 0);
         }
         let mut decoded = alloc::vec![0; input.len()];
-        decode(&encoded, &mut decoded).unwrap();
+        must_ok(decode(&encoded, &mut decoded), "decode rANS input");
         assert_eq!(decoded.as_slice(), input);
         encoded.len()
     }
@@ -242,10 +243,10 @@ mod tests {
     #[test]
     fn rans_property_round_trips_varying_alphabets_and_lane_tails() {
         blaze_sim::check(Config::cases(128), |tape| {
-            let len = usize::try_from(tape.below(1025, "rANS input length")).unwrap();
+            let len = must_ok(usize::try_from(tape.below(1025, "rANS input length")), "input length");
             let alphabet = 1 + tape.below(256, "rANS alphabet size");
             let input: alloc::vec::Vec<_> = (0..len)
-                .map(|_| u8::try_from(tape.below(alphabet, "rANS symbol")).unwrap())
+                .map(|_| must_ok(u8::try_from(tape.below(alphabet, "rANS symbol")), "input symbol"))
                 .collect();
             round_trip(&input);
         });
@@ -254,7 +255,7 @@ mod tests {
     #[test]
     fn rans_reports_allocation_refusal_at_header_and_renormalization() {
         let root = crate::plain::test_root();
-        let input: [u8; 1024] = core::array::from_fn(|i| u8::try_from(i % 7).unwrap());
+        let input: [u8; 1024] = core::array::from_fn(|i| must_ok(u8::try_from(i % 7), "input symbol"));
         for at in [0, 1] {
             let alloc = FailAt::at(&root, at);
             let erased = Erased::new(&alloc);
@@ -281,11 +282,11 @@ mod tests {
 
     #[test]
     fn rans_rejects_bad_models_states_and_stream_lengths() {
-        let input: alloc::vec::Vec<_> = (0..1025).map(|i| u8::try_from(i % 7).unwrap()).collect();
+        let input: alloc::vec::Vec<_> = (0..7u8).cycle().take(1025).collect();
         let alloc = crate::plain::test_root();
         let erased = Erased::new(&alloc);
         let cx = erased.handle();
-        let encoded = with (alloc = cx) { encode(&input) }.unwrap();
+        let encoded = must_ok(with (alloc = cx) { encode(&input) }, "encode rANS input");
         let encoded = LinearGuard::new(encoded, |v: Vec<u8>| v.drop_with(cx));
         let mut output = alloc::vec![0; input.len()];
         for len in 0..encoded.len() {

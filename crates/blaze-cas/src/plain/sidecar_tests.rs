@@ -30,7 +30,7 @@ use super::{
     sidecar::{FLAG_SEALED_ACCEL, RECORD_HEADER},
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 const TAG: Tag = Tag(1);
 
@@ -42,18 +42,21 @@ fn value(n: u32) -> FixedVec<u8, 347> {
     let len = 48 + (blaze_int::idx(n) * 29) % 300;
     let mut out = FixedVec::new();
     for i in 0..len {
-        out.push(blaze_int::idx(n).wrapping_mul(19).wrapping_add(i).to_le_bytes()[0]).expect("48 plus at most 299 bytes");
+        must_ok(
+            out.push(blaze_int::idx(n).wrapping_mul(19).wrapping_add(i).to_le_bytes()[0]),
+            "48 plus at most 299 bytes",
+        );
     }
     out
 }
 
 fn read_bytes<'a>(d: &'a mut Driven<Sim, &Frame>, k: &Key) -> Option<&'a [u8]> {
-    let found = d.get(k).expect("get succeeds")?;
+    let found = must_ok(d.get(k), "get succeeds")?;
     Some(d.got(found).bytes)
 }
 
 fn field(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("u32 field"))
+    u32::from_le_bytes(must_ok(bytes[at..at + 4].try_into(), "u32 field"))
 }
 
 fn records(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -82,9 +85,11 @@ fn records(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 pub(super) fn assert_persisted_accel(bytes: &[u8], count: u32, perfect: bool) {
-    let record = records(bytes)
-        .find(|record| field(record, 40) == count && field(record, 56) & FLAG_SEALED_ACCEL != 0)
-        .expect("seal persisted a BLPR accelerator with this entry count");
+    let record = must_some(
+        records(bytes)
+            .find(|record| field(record, 40) == count && field(record, 56) & FLAG_SEALED_ACCEL != 0),
+        "seal persisted a BLPR accelerator with this entry count",
+    );
     assert!(field(record, 44) > 5, "record has Ribbon planes");
     assert_eq!(record[RECORD_HEADER + 4], 0xc8);
     assert_eq!(field(record, 48) != 0, perfect, "PtrHash layout");
@@ -102,32 +107,34 @@ fn root_filter_hashing_tracks_distinct_keys_across_commits_and_reopen() {
 
     let root = test_root();
     let mut store =
-        Driven::with(Sim::new(45, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("open writer");
+        must_ok(
+            Driven::with(Sim::new(45, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "open writer",
+        );
     store.disable_auto_merge();
     reset_root_filter_digest_calls();
     for n in 0..16 {
-        store.put(key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
-        store.root(&format!("root-{n}"), &[key(n)]).unwrap();
+        must_ok(store.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put record");
+        must_ok(store.root(&format!("root-{n}"), &[key(n)]), "set root");
     }
-    store.root("alias", &[key(0)]).unwrap();
-    store.commit_with(&[]).unwrap();
+    must_ok(store.root("alias", &[key(0)]), "set root");
+    must_ok(store.commit_with(&[]), "commit records");
     assert_eq!(root_filter_digest_calls(), 16);
 
     reset_root_filter_digest_calls();
     store.unroot("root-0");
-    store.root("another", &[key(0)]).unwrap();
-    store.commit_with(&[]).unwrap();
-    store.put(key(16), Namespace::LOCAL, TAG, &value(16)).unwrap();
-    store.commit_with(&[]).unwrap();
+    must_ok(store.root("another", &[key(0)]), "set root");
+    must_ok(store.commit_with(&[]), "commit records");
+    must_ok(store.put(key(16), Namespace::LOCAL, TAG, &value(16)), "put record");
+    must_ok(store.commit_with(&[]), "commit records");
     assert_eq!(root_filter_digest_calls(), 0);
 
-    store.root("alias", &[key(16)]).unwrap();
-    store.commit_with(&[]).unwrap();
+    must_ok(store.root("alias", &[key(16)]), "set root");
+    must_ok(store.commit_with(&[]), "commit records");
     assert_eq!(root_filter_digest_calls(), 1);
     let sim = store.into_driver();
     reset_root_filter_digest_calls();
-    let mut reopened = Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root).unwrap();
+    let mut reopened = must_ok(Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root), "open store");
     assert_eq!(root_filter_digest_calls(), 17);
     assert_eq!(read_bytes(&mut reopened, &key(0)), Some(value(0).as_slice()));
 }
@@ -141,38 +148,40 @@ fn one_kib_commit_leaves_a_thousand_unrelated_roots_untouched() {
 
     let root = test_root();
     let mut store =
-        Driven::with(Sim::new(47, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("open writer");
+        must_ok(
+            Driven::with(Sim::new(47, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "open writer",
+        );
     store.disable_auto_merge();
     // The default simulation rotates at 16 KiB, smaller than this checkpoint alone.
     store.core_mut().use_large_log_for_test();
     reset_root_filter_digest_calls();
     for n in 0..1_000 {
         let k = key(n);
-        store.put(k, Namespace::LOCAL, TAG, &value(n)).unwrap();
+        must_ok(store.put(k, Namespace::LOCAL, TAG, &value(n)), "put record");
         // Content-addressed names keep the baseline large even with checkpoint compression.
-        store.root(&format!("{:x}/{:x}", k.0, key(n + 1_000).0), &[k]).unwrap();
+        must_ok(store.root(&format!("{:x}/{:x}", k.0, key(n + 1_000).0), &[k]), "set root");
     }
-    store.commit_with(&[]).unwrap();
+    must_ok(store.commit_with(&[]), "commit records");
     assert_eq!(root_filter_digest_calls(), 1_000);
 
     reset_root_filter_digest_calls();
-    store.put(key(2_000), Namespace::LOCAL, TAG, &[7; 1_024]).unwrap();
-    store.commit_with(&[]).unwrap();
+    must_ok(store.put(key(2_000), Namespace::LOCAL, TAG, &[7; 1_024]), "put record");
+    must_ok(store.commit_with(&[]), "commit records");
     assert_eq!(root_filter_digest_calls(), 0);
 
     // Measure both actual log records through their committed head slots.
-    let head = store.driver().contents(&FileName::new("plain/head").unwrap());
+    let head = store.driver().contents(&must_some(FileName::new("plain/head"), "valid store path"));
     let HeadRead::Committed(delta, Some(full), _) = read_head(&head) else {
         panic!("expected both commits in the head");
     };
     assert_eq!(delta.log, full.log);
     assert_eq!(delta.manifest_at, full.log_end());
-    let file = FileName::new(&format!("plain/manifests-{:016x}", delta.log)).unwrap();
+    let file = must_some(FileName::new(&format!("plain/manifests-{:016x}", delta.log)), "valid store path");
     let log = store.driver().contents(&file);
-    let at = usize::try_from(full.manifest_at).unwrap();
+    let at = must_ok(usize::try_from(full.manifest_at), "store field fits usize");
     assert!(matches!(&log[at..at + 4], b"BLPM" | b"BLPC"));
-    let at = usize::try_from(delta.manifest_at).unwrap();
+    let at = must_ok(usize::try_from(delta.manifest_at), "store field fits usize");
     assert_eq!(&log[at..at + 4], b"BLPD");
     assert!(full.manifest_len > 60_000, "checkpoint was {} bytes", full.manifest_len);
     assert!(delta.manifest_len < 1_024, "delta was {} bytes", delta.manifest_len);
@@ -184,26 +193,28 @@ fn ribbon_maps_alongside_the_head_and_uses_less_space_than_a_twelve_bit_filter()
     use blaze_core::{Effect, Extent};
 
     let root = test_root();
-    let ribbon = FileName::new("plain/ribbon").expect("ribbon path");
-    let legacy = FileName::new("plain/bloom").expect("legacy path");
+    let ribbon = must_some(FileName::new("plain/ribbon"), "ribbon path");
+    let legacy = must_some(FileName::new("plain/bloom"), "legacy path");
     let mut store =
-        Driven::with(Sim::new(44, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("open writer");
+        must_ok(
+            Driven::with(Sim::new(44, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "open writer",
+        );
     let count = 4096u32;
     for n in 0..count {
-        store.put(key(n), Namespace::LOCAL, TAG, &n.to_le_bytes()).expect("put");
+        must_ok(store.put(key(n), Namespace::LOCAL, TAG, &n.to_le_bytes()), "put");
     }
-    store.commit_with(&[]).expect("commit");
+    must_ok(store.commit_with(&[]), "commit");
     assert!(!store.driver().exists(&legacy), "commit must use Ribbon");
     let bytes = store.driver().contents(&ribbon);
     let mut commit = records(&bytes);
-    let filter = commit.next().expect("commit persisted a BLPR record");
+    let filter = must_some(commit.next(), "commit persisted a BLPR record");
     assert_eq!(field(filter, 40), count);
     assert_eq!(field(filter, 56), 0);
     assert!(commit.next().is_none());
-    let bloom_bytes = crate::ceil_ratio(usize::try_from(count).unwrap() * 12, 8);
+    let bloom_bytes = crate::ceil_ratio(must_ok(usize::try_from(count), "store field fits usize") * 12, 8);
     assert!(bytes.len() * 4 <= bloom_bytes * 3, "the framed commit filter must save at least 25%");
-    store.seal_foreground().expect("seal");
+    must_ok(store.seal_foreground(), "seal");
     assert!(!store.driver().exists(&legacy), "seal must use Ribbon");
     assert_persisted_accel(&store.driver().contents(&ribbon), count, true);
     for eager in [false, true] {
@@ -237,8 +248,10 @@ fn ribbon_maps_alongside_the_head_and_uses_less_space_than_a_twelve_bit_filter()
 fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() {
     let root = test_root();
     let mut w =
-        Driven::with(Sim::new(41, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("writer opens");
+        must_ok(
+            Driven::with(Sim::new(41, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "writer opens",
+        );
     // Deliberately build 120 unmerged segments so this test exercises Ribbon skipping and
     // root-generation locality across a high-segment-count store.
     w.disable_auto_merge();
@@ -247,33 +260,33 @@ fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() 
     for seg in 0..118u32 {
         let count = 20 + (seg % 21);
         for _ in 0..count {
-            w.put(key(next_id), Namespace::LOCAL, TAG, &value(next_id)).unwrap();
+            must_ok(w.put(key(next_id), Namespace::LOCAL, TAG, &value(next_id)), "put record");
             next_id += 1;
         }
-        w.commit_with(&[]).unwrap();
+        must_ok(w.commit_with(&[]), "commit records");
     }
     // Segment #119: tiny 3-record answer segment (pointer + lines + answer root).
     let pointer_key = key(next_id);
     let lines_key = key(next_id + 1);
     next_id += 2;
-    w.put(pointer_key, Namespace::LOCAL, TAG, &value(900_001)).unwrap();
-    w.put(lines_key, Namespace::LOCAL, TAG, &value(900_002)).unwrap();
-    w.root("answer", &[pointer_key]).unwrap();
-    w.commit_with(&[]).unwrap();
+    must_ok(w.put(pointer_key, Namespace::LOCAL, TAG, &value(900_001)), "put record");
+    must_ok(w.put(lines_key, Namespace::LOCAL, TAG, &value(900_002)), "put record");
+    must_ok(w.root("answer", &[pointer_key]), "set root");
+    must_ok(w.commit_with(&[]), "commit records");
 
     // Segment #120: tiny 2-record journal checkpoint segment (checkpoint + journal root).
     let checkpoint_key = key(next_id);
-    w.put(checkpoint_key, Namespace::LOCAL, TAG, &value(900_003)).unwrap();
-    w.root("answer.journal", &[checkpoint_key]).unwrap();
-    w.commit_with(&[]).unwrap();
-    w.seal_foreground().unwrap();
+    must_ok(w.put(checkpoint_key, Namespace::LOCAL, TAG, &value(900_003)), "put record");
+    must_ok(w.root("answer.journal", &[checkpoint_key]), "set root");
+    must_ok(w.commit_with(&[]), "commit records");
+    must_ok(w.seal_foreground(), "seal store");
 
     let sim = w.into_driver();
 
     // 1. With `sidecar` intact: absent key maps almost nothing out of 120 segments.
     let sim = {
         let mut r =
-            Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root).expect("reader opens");
+            must_ok(Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root), "reader opens");
         assert_eq!(r.mapped_of_named(), (0, 120));
         assert_eq!(read_bytes(&mut r, &key(u32::MAX - 7)), None);
         let (mapped_absent, named) = r.mapped_of_named();
@@ -294,21 +307,23 @@ fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() 
     //    mapped-first probing STILL maps only the 2 tiny segments for the entire warm no-op sequence!
     {
         let mut sim_no_sidecar = sim;
-        sim_no_sidecar.delete(&FileName::new("plain/ribbon").unwrap());
+        sim_no_sidecar.delete(&must_some(FileName::new("plain/ribbon"), "valid store path"));
         let lent = Lent::new(
-            Driven::with(sim_no_sidecar, "/sim".as_ref(), cfg(2, 1, &root), &root)
-                .expect("reader opens without sidecar"),
+            must_ok(
+                Driven::with(sim_no_sidecar, "/sim".as_ref(), cfg(2, 1, &root), &root),
+                "reader opens without sidecar",
+            ),
             &root,
         );
         assert_eq!(lent.mapped_of_named(), (0, 120));
         // Read answer root -> pointer -> lines (all in segment #119 -> 1 mmap!).
-        let ans_root = lent.get_root("answer").unwrap().expect("answer root");
+        let ans_root = must_some(must_ok(lent.get_root("answer"), "read root"), "answer root");
         assert_eq!(ans_root.bytes, &pointer_key.0.0);
         assert_eq!(
-            lent.get(&pointer_key).unwrap().expect("pointer").bytes,
+            must_some(must_ok(lent.get(&pointer_key), "read record"), "pointer").bytes,
             value(900_001).as_slice()
         );
-        assert_eq!(lent.get(&lines_key).unwrap().expect("lines").bytes, value(900_002).as_slice());
+        assert_eq!(must_some(must_ok(lent.get(&lines_key), "read record"), "lines").bytes, value(900_002).as_slice());
         assert_eq!(
             lent.mapped_of_named(),
             (1, 120),
@@ -316,10 +331,10 @@ fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() 
         );
 
         // Read journal root -> checkpoint (all in segment #120 -> 1 more mmap!).
-        let j_root = lent.get_root("answer.journal").unwrap().expect("journal root");
+        let j_root = must_some(must_ok(lent.get_root("answer.journal"), "read root"), "journal root");
         assert_eq!(j_root.bytes, &checkpoint_key.0.0);
         assert_eq!(
-            lent.get(&checkpoint_key).unwrap().expect("checkpoint").bytes,
+            must_some(must_ok(lent.get(&checkpoint_key), "read record"), "checkpoint").bytes,
             value(900_003).as_slice()
         );
         assert_eq!(
@@ -334,18 +349,21 @@ fn sidecar_skips_non_matching_segments_and_root_hint_maps_two_without_sidecar() 
 fn first_hit_on_a_parked_run_schedules_its_missing_filter() {
     let root = test_root();
     let mut writer =
-        Driven::with(Sim::new(48, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root).unwrap();
-    writer.put(key(1), Namespace::LOCAL, TAG, &value(1)).unwrap();
-    let id = writer.commit_with(&[]).unwrap().segments[0];
-    let file = FileName::new("plain/ribbon").unwrap();
+        must_ok(
+            Driven::with(Sim::new(48, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "open store",
+        );
+    must_ok(writer.put(key(1), Namespace::LOCAL, TAG, &value(1)), "put record");
+    let id = must_ok(writer.commit_with(&[]), "commit records").segments[0];
+    let file = must_some(FileName::new("plain/ribbon"), "valid store path");
     let mut sim = writer.into_driver();
     sim.delete(&file);
 
-    let mut next = Driven::with(sim, "/sim".as_ref(), cfg(1, 2, &root), &root).unwrap();
+    let mut next = must_ok(Driven::with(sim, "/sim".as_ref(), cfg(1, 2, &root), &root), "open store");
     assert_eq!(read_bytes(&mut next, &key(1)), Some(value(1).as_slice()));
     assert!(next.core().fully_checked().contains(&id));
-    next.put(key(2), Namespace::LOCAL, TAG, &value(2)).unwrap();
-    next.commit_with(&[]).unwrap();
+    must_ok(next.put(key(2), Namespace::LOCAL, TAG, &value(2)), "put record");
+    must_ok(next.commit_with(&[]), "commit records");
     let bytes = next.driver().contents(&file);
     assert!(records(&bytes).any(|record| record[8..16] == id.to_le_bytes()));
 }
@@ -357,32 +375,34 @@ fn first_hit_on_a_parked_run_schedules_its_missing_filter() {
 fn sidecar_backfills_existing_store_and_survives_compaction() {
     let root = test_root();
     let mut w =
-        Driven::with(Sim::new(42, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("writer opens");
+        must_ok(
+            Driven::with(Sim::new(42, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "writer opens",
+        );
     // Deliberately keep all 40+ segments separate to verify Ribbon backfill across many segments.
     w.disable_auto_merge();
     for seg in 0..40u32 {
         for j in 0..10u32 {
             let id = seg * 10 + j + 1;
-            w.put(key(id), Namespace::LOCAL, TAG, &value(id)).unwrap();
+            must_ok(w.put(key(id), Namespace::LOCAL, TAG, &value(id)), "put record");
         }
-        w.commit_with(&[]).unwrap();
+        must_ok(w.commit_with(&[]), "commit records");
     }
-    w.seal_foreground().unwrap();
+    must_ok(w.seal_foreground(), "seal store");
     let mut sim = w.into_driver();
 
     // Remove sidecar to simulate an existing pre-sidecar store.
-    let sidecar_file = FileName::new("plain/ribbon").unwrap();
+    let sidecar_file = must_some(FileName::new("plain/ribbon"), "valid store path");
     sim.delete(&sidecar_file);
     assert!(sim.contents(&sidecar_file).is_empty());
 
     // One commit on an eager writer backfills `sidecar` for every live segment.
     let mut w2 =
-        Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root).expect("writer2 opens");
+        must_ok(Driven::with(sim, "/sim".as_ref(), cfg(1, 1, &root), &root), "writer2 opens");
     w2.disable_auto_merge();
-    w2.put(key(9999), Namespace::LOCAL, TAG, &value(9999)).unwrap();
-    w2.commit_with(&[]).unwrap();
-    w2.seal_foreground().unwrap();
+    must_ok(w2.put(key(9999), Namespace::LOCAL, TAG, &value(9999)), "put record");
+    must_ok(w2.commit_with(&[]), "commit records");
+    must_ok(w2.seal_foreground(), "seal store");
 
     let sim = w2.into_driver();
     assert!(!sim.contents(&sidecar_file).is_empty(), "commit must backfill plain/ribbon");
@@ -390,7 +410,7 @@ fn sidecar_backfills_existing_store_and_survives_compaction() {
     // Lazy reader sees the backfilled sidecar: absent key maps <= 3 of 41 segments.
     let sim = {
         let mut r =
-            Driven::with(sim, "/sim".as_ref(), cfg(2, 1, &root), &root).expect("reader opens");
+            must_ok(Driven::with(sim, "/sim".as_ref(), cfg(2, 1, &root), &root), "reader opens");
         assert_eq!(read_bytes(&mut r, &key(888_888)), None);
         let (mapped, named) = r.mapped_of_named();
         assert_eq!(named, 41);
@@ -400,70 +420,74 @@ fn sidecar_backfills_existing_store_and_survives_compaction() {
 
     // Compact the store and verify every key is still found through both `Driven` and `Snapshot`.
     let mut c =
-        Driven::with(sim, "/sim".as_ref(), cfg(3, 1, &root), &root).expect("compactor opens");
-    c.compact_foreground(8).expect("compact the backfilled store");
-    c.seal_foreground().unwrap();
+        must_ok(Driven::with(sim, "/sim".as_ref(), cfg(3, 1, &root), &root), "compactor opens");
+    must_ok(c.compact_foreground(8), "compact the backfilled store");
+    must_ok(c.seal_foreground(), "seal store");
     let sim_after = c.into_driver();
 
     let lent = Lent::new(
-        Driven::with(sim_after, "/sim".as_ref(), cfg(4, 1, &root), &root)
-            .expect("post-compact reader opens"),
+        must_ok(
+            Driven::with(sim_after, "/sim".as_ref(), cfg(4, 1, &root), &root),
+            "post-compact reader opens",
+        ),
         &root,
     );
-    let snap = lent.snapshot_in(&root).expect("snapshot succeeds");
+    let snap = must_ok(lent.snapshot_in(&root), "snapshot succeeds");
     for id in (1..=400u32).chain(core::iter::once(9999)) {
         let k = key(id);
         let want = value(id);
         assert_eq!(
-            lent.get(&k).unwrap().expect("lent hit").bytes,
+            must_some(must_ok(lent.get(&k), "read record"), "lent hit").bytes,
             want.as_slice(),
             "lent key {id}"
         );
         assert_eq!(
-            snap.get(&k).unwrap().expect("snapshot hit"),
+            must_some(must_ok(snap.get(&k), "read record"), "snapshot hit"),
             want.as_slice(),
             "snapshot key {id}"
         );
     }
-    assert_eq!(snap.get(&key(777_777)).unwrap(), None);
+    assert_eq!(must_ok(snap.get(&key(777_777)), "read absent key"), None);
 }
 
 #[test]
 fn seal_backfills_a_deleted_sidecar_for_an_already_sealed_segment() {
     let root = test_root();
-    let file = FileName::new("plain/ribbon").expect("ribbon path");
+    let file = must_some(FileName::new("plain/ribbon"), "ribbon path");
     let mut store =
-        Driven::with(Sim::new(45, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("open writer");
+        must_ok(
+            Driven::with(Sim::new(45, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "open writer",
+        );
     let count = 128u32;
     for n in 0..count {
-        store.put(key(n), Namespace::LOCAL, TAG, &value(n)).expect("put");
+        must_ok(store.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put");
     }
-    store.commit_with(&[]).expect("commit");
-    store.seal_foreground().expect("seal");
+    must_ok(store.commit_with(&[]), "commit");
+    must_ok(store.seal_foreground(), "seal");
     let mut sim = store.into_driver();
     sim.delete(&file);
 
     let mut writer =
-        Driven::with(sim, "/sim".as_ref(), cfg(1, 2, &root), &root).expect("open without Ribbon");
+        must_ok(Driven::with(sim, "/sim".as_ref(), cfg(1, 2, &root), &root), "open without Ribbon");
     assert_eq!(writer.mapped_of_named(), (0, 1));
-    assert!(writer.seal_foreground().expect("backfill by seal"));
+    assert!(must_ok(writer.seal_foreground(), "backfill by seal"));
     let sim = writer.into_driver();
     let bytes = sim.contents(&file);
     assert_eq!(records(&bytes).count(), 1);
     assert_persisted_accel(&bytes, count, false);
 
     let mut reader =
-        Driven::with(sim, "/sim".as_ref(), cfg(2, 2, &root), &root).expect("open with Ribbon");
+        must_ok(Driven::with(sim, "/sim".as_ref(), cfg(2, 2, &root), &root), "open with Ribbon");
     assert_eq!(reader.mapped_of_named(), (0, 1));
     assert_eq!(read_bytes(&mut reader, &key(25)), Some(value(25).as_slice()));
     let probes = reader.core().sealed_index_probes();
     assert_eq!(probes.re_pgm_hits, 1);
     assert_eq!(probes.cold_rebuilds, 0);
     let lent = Lent::new(reader, &root);
-    let snapshot = lent.snapshot_in(&root).expect("snapshot");
+    let snapshot = must_ok(lent.snapshot_in(&root), "snapshot");
     assert_eq!(
-        snapshot.get_proved(&key(100)).expect("snapshot get").expect("present").bytes,
+        must_some(must_ok(snapshot.get_proved(&key(100)), "snapshot get"), "present").bytes,
         value(100).as_slice()
     );
 }
@@ -475,18 +499,20 @@ fn seal_backfills_a_deleted_sidecar_for_an_already_sealed_segment() {
 fn corrupt_or_truncated_sidecar_is_never_trusted_and_plant_is_caught() {
     let root = test_root();
     let mut w =
-        Driven::with(Sim::new(43, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("writer opens");
+        must_ok(
+            Driven::with(Sim::new(43, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "writer opens",
+        );
     for seg in 0..6u32 {
         for j in 0..8u32 {
             let id = seg * 10 + j + 1;
-            w.put(key(id), Namespace::LOCAL, TAG, &value(id)).unwrap();
+            must_ok(w.put(key(id), Namespace::LOCAL, TAG, &value(id)), "put record");
         }
-        w.commit_with(&[]).unwrap();
+        must_ok(w.commit_with(&[]), "commit records");
     }
-    w.seal_foreground().unwrap();
+    must_ok(w.seal_foreground(), "seal store");
     let mut sim = w.into_driver();
-    let sidecar_file = FileName::new("plain/ribbon").unwrap();
+    let sidecar_file = must_some(FileName::new("plain/ribbon"), "valid store path");
     let original = sim.contents(&sidecar_file);
     assert!(!original.is_empty());
 
@@ -507,17 +533,16 @@ fn corrupt_or_truncated_sidecar_is_never_trusted_and_plant_is_caught() {
         let mut s = sim;
         s.change(&sidecar_file, sidecar_bytes);
         let lent = Lent::new(
-            Driven::planted(s, "/sim".as_ref(), cfg(1, 1, &root), &root, plant)
-                .expect("reader opens"),
+            must_ok(Driven::planted(s, "/sim".as_ref(), cfg(1, 1, &root), &root, plant), "reader opens"),
             &root,
         );
         // Take Snapshot first on a fresh open so `Snapshot::get` hits `STATE_UNVERIFIED` directly.
-        let snap = lent.snapshot_in(&root).expect("snapshot opens");
+        let snap = must_ok(lent.snapshot_in(&root), "snapshot opens");
         let mut snap_misses = 0usize;
         for seg in 0..6u32 {
             for j in 0..8u32 {
                 let id = seg * 10 + j + 1;
-                if snap.get(&key(id)).expect("snap get") != Some(value(id).as_slice()) {
+                if must_ok(snap.get(&key(id)), "snap get") != Some(value(id).as_slice()) {
                     snap_misses += 1;
                 }
             }
@@ -527,7 +552,7 @@ fn corrupt_or_truncated_sidecar_is_never_trusted_and_plant_is_caught() {
         for seg in 0..6u32 {
             for j in 0..8u32 {
                 let id = seg * 10 + j + 1;
-                if lent.get(&key(id)).expect("lent get").map(|g| g.bytes)
+                if must_ok(lent.get(&key(id)), "lent get").map(|g| g.bytes)
                     != Some(value(id).as_slice())
                 {
                     misses += 1;
@@ -583,14 +608,14 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
         for _ in 0..rounds {
             actor += 1;
             let mut w =
-                Driven::with(sim, "/sim".as_ref(), durable_cfg(actor, boot), &root).expect("open");
+                must_ok(Driven::with(sim, "/sim".as_ref(), durable_cfg(actor, boot), &root), "open");
             let puts = tape.int_in(1..=6u32, "puts");
             let first_id = next_id;
             for _ in 0..puts {
                 let id = next_id;
                 next_id += 1;
                 let v = value(id);
-                w.put(key(id), Namespace::LOCAL, TAG, &v).unwrap();
+                must_ok(w.put(key(id), Namespace::LOCAL, TAG, &v), "put record");
             }
             let do_cut = tape.int_in(0..=3u32, "cut_coin") == 0;
             let committed = {
@@ -605,12 +630,12 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
             let cut_hit = match committed {
                 Ok(_) => {
                     for id in first_id..next_id {
-                        model.push(id).expect("at most ten rounds of six puts");
+                        must_ok(model.push(id), "at most ten rounds of six puts");
                     }
                     if tape.int_in(0..=2u32, "compact_coin") == 0 {
-                        w.compact_foreground(2).expect("compact after a completed commit");
+                        must_ok(w.compact_foreground(2), "compact after a completed commit");
                     }
-                    w.seal_foreground().expect("seal after a completed commit");
+                    must_ok(w.seal_foreground(), "seal after a completed commit");
                     false
                 }
                 Err(blaze_keyed::store::StoreError::Unfinished { .. }) if do_cut => true,
@@ -625,25 +650,24 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
             // Verify every previously committed key is readable lazily AND via Snapshot.
             actor += 1;
             let lent = Lent::new(
-                Driven::with(sim, "/sim".as_ref(), durable_cfg(actor, boot), &root)
-                    .expect("verify open"),
+                must_ok(Driven::with(sim, "/sim".as_ref(), durable_cfg(actor, boot), &root), "verify open"),
                 &root,
             );
             for &id in model.iter() {
                 let want = value(id);
-                let got = lent
-                    .get(&key(id))
-                    .expect("lent get")
-                    .expect("committed key must not be missed");
+                let got = must_some(
+                    must_ok(lent.get(&key(id)), "lent get"),
+                    "committed key must not be missed",
+                );
                 assert_eq!(got.bytes, want.as_slice(), "lent bytes mismatch for key {id}");
             }
-            let snap = lent.snapshot_in(&root).expect("snapshot");
+            let snap = must_ok(lent.snapshot_in(&root), "snapshot");
             for &id in model.iter() {
                 let want = value(id);
-                let got = snap
-                    .get_proved(&key(id))
-                    .expect("snap get")
-                    .expect("committed key missing in snapshot");
+                let got = must_some(
+                    must_ok(snap.get_proved(&key(id)), "snap get"),
+                    "committed key missing in snapshot",
+                );
                 assert_eq!(got.bytes, want.as_slice(), "snapshot bytes mismatch for key {id}");
             }
             drop(snap);
@@ -655,30 +679,34 @@ fn sidecar_dst_zero_false_negatives_across_cuts_faults_and_compactions() {
 #[test]
 fn short_ribbon_append_leaves_the_committed_keys_readable() {
     let root = test_root();
-    let ribbon = FileName::new("plain/ribbon").expect("ribbon path");
+    let ribbon = must_some(FileName::new("plain/ribbon"), "ribbon path");
     let mut store =
-        Driven::with(Sim::new(46, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root)
-            .expect("open writer");
-    store.put(key(1), Namespace::LOCAL, TAG, &value(1)).expect("put first key");
-    store.commit_with(&[]).expect("commit first key");
+        must_ok(
+            Driven::with(Sim::new(46, Faults::default()), "/sim".as_ref(), cfg(0, 1, &root), &root),
+            "open writer",
+        );
+    must_ok(store.put(key(1), Namespace::LOCAL, TAG, &value(1)), "put first key");
+    must_ok(store.commit_with(&[]), "commit first key");
     let before = store.driver().contents(&ribbon).len();
     assert!(before >= RECORD_HEADER);
     store.driver().fill(ribbon.share(), 31);
-    store.put(key(2), Namespace::LOCAL, TAG, &value(2)).expect("put second key");
-    store.commit_with(&[]).expect("a short optional write cannot stop the data commit");
+    must_ok(store.put(key(2), Namespace::LOCAL, TAG, &value(2)), "put second key");
+    must_ok(store.commit_with(&[]), "a short optional write cannot stop the data commit");
     assert_eq!(store.core().report().sidecar_write_failed, 1);
     assert_eq!(store.driver().contents(&ribbon).len(), before + 31);
 
-    let mut reader = Driven::with(store.into_driver(), "/sim".as_ref(), cfg(1, 1, &root), &root)
-        .expect("open with torn sidecar tail");
+    let mut reader = must_ok(
+        Driven::with(store.into_driver(), "/sim".as_ref(), cfg(1, 1, &root), &root),
+        "open with torn sidecar tail",
+    );
     assert_eq!(reader.mapped_of_named(), (0, 2));
     for n in 1..=2 {
         assert_eq!(read_bytes(&mut reader, &key(n)), Some(value(n).as_slice()));
     }
     let lent = Lent::new(reader, &root);
-    let snapshot = lent.snapshot_in(&root).expect("snapshot");
+    let snapshot = must_ok(lent.snapshot_in(&root), "snapshot");
     for n in 1..=2 {
-        assert_eq!(snapshot.get(&key(n)).expect("snapshot read"), Some(value(n).as_slice()));
+        assert_eq!(must_ok(snapshot.get(&key(n)), "snapshot read"), Some(value(n).as_slice()));
     }
 }
 
@@ -701,30 +729,27 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
     use core::time::Duration;
 
     let root = test_root();
-    let sidecar_file = FileName::new("plain/ribbon").unwrap();
+    let sidecar_file = must_some(FileName::new("plain/ribbon"), "valid store path");
 
     // Part 1: Unsealed segment triggers `needs_housekeeping`; sealing clears it and gives O(1)
     // post-reboot verification with 0 full BLAKE3 segment checks.
     {
-        let mut w = Driven::with(
-            Sim::new(501, Faults::default()),
-            "/sim".as_ref(),
-            cfg(1, 1, &root),
-            &root,
-        )
-        .expect("open");
-        w.put(key(1), Namespace::LOCAL, TAG, &value(1)).expect("put");
-        w.commit_with(&[]).expect("commit");
+        let mut w = must_ok(
+            Driven::with(Sim::new(501, Faults::default()), "/sim".as_ref(), cfg(1, 1, &root), &root),
+            "open",
+        );
+        must_ok(w.put(key(1), Namespace::LOCAL, TAG, &value(1)), "put");
+        must_ok(w.commit_with(&[]), "commit");
         let now = w.driver().wall_ns();
         assert!(w.needs_housekeeping(now), "unsealed local segment must trigger housekeeping");
-        assert!(w.seal_foreground().expect("seal"), "seal must seal the newly committed segment");
+        assert!(must_ok(w.seal_foreground(), "seal"), "seal must seal the newly committed segment");
         let after_seal = w.driver().wall_ns();
         assert!(!w.needs_housekeeping(after_seal), "sealed clean store must not need housekeeping");
         let sim = w.into_driver();
 
         // Reboot (boot = 2): sealed segment is proved by seal with 0 full checks!
         let mut r =
-            Driven::with(sim, "/sim".as_ref(), cfg(2, 2, &root), &root).expect("reboot open");
+            must_ok(Driven::with(sim, "/sim".as_ref(), cfg(2, 2, &root), &root), "reboot open");
         assert_eq!(read_bytes(&mut r, &key(1)), Some(value(1).as_slice()));
         assert_eq!(
             r.core().proved_by_seal().len(),
@@ -749,17 +774,19 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
     let make_bloated = |seed: u64| -> (Sim, usize) {
         let mut c = cfg(1, 1, &root);
         c.durable = true;
-        let mut w = Driven::with(Sim::new(seed, Faults::default()), "/sim".as_ref(), c, &root)
-            .expect("open");
+        let mut w = must_ok(
+            Driven::with(Sim::new(seed, Faults::default()), "/sim".as_ref(), c, &root),
+            "open",
+        );
         w.disable_auto_merge();
         for seg in 0..6u32 {
             for j in 0..8u32 {
                 let id = seg * 10 + j + 1;
-                w.put(key(id), Namespace::LOCAL, TAG, &value(id)).expect("put");
+                must_ok(w.put(key(id), Namespace::LOCAL, TAG, &value(id)), "put");
             }
-            w.commit_with(&[]).expect("commit");
+            must_ok(w.commit_with(&[]), "commit");
         }
-        w.seal_foreground().expect("seal");
+        must_ok(w.seal_foreground(), "seal");
         let mut sim = w.into_driver();
         // Append > 128 KiB of valid framed dead-segment sidecar records so `needs_compact` triggers.
         let mut bloated = sim.contents(&sidecar_file);
@@ -859,9 +886,9 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
             }
         }
         assert!(store.broken().is_none(), "compactor broke: {:?}", store.broken());
-        let staged = staged_file.expect("out-of-lock sidecar staging must have executed");
+        let staged = must_some(staged_file, "out-of-lock sidecar staging must have executed");
         assert!(
-            !sim.exists(&FileName::new("plain/bloom").expect("legacy path")),
+            !sim.exists(&must_some(FileName::new("plain/bloom"), "legacy path")),
             "compaction must use Ribbon"
         );
         assert_eq!(sidecar_renames, 1, "expected exactly 1 atomic rename under flip lock");
@@ -881,16 +908,16 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         }
 
         let lent = Lent::new(
-            Driven::with(sim, "/sim".as_ref(), cfg(3, 1, &root), &root).expect("reopen"),
+            must_ok(Driven::with(sim, "/sim".as_ref(), cfg(3, 1, &root), &root), "reopen"),
             &root,
         );
-        let snap = lent.snapshot_in(&root).expect("snapshot");
+        let snap = must_ok(lent.snapshot_in(&root), "snapshot");
         for seg in 0..6u32 {
             for j in 0..8u32 {
                 let id = seg * 10 + j + 1;
                 let want = value(id);
-                assert_eq!(lent.get(&key(id)).expect("lent").expect("hit").bytes, want.as_slice());
-                assert_eq!(snap.get(&key(id)).expect("snap").expect("hit"), want.as_slice());
+                assert_eq!(must_some(must_ok(lent.get(&key(id)), "lent"), "hit").bytes, want.as_slice());
+                assert_eq!(must_some(must_ok(snap.get(&key(id)), "snap"), "hit"), want.as_slice());
             }
         }
     }
@@ -902,7 +929,7 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         let (sim, bloated_len) = make_bloated(600 + u64::from(cut_at));
         let mut c = cfg(2, 1, &root);
         c.durable = true;
-        let mut comp = Driven::with(sim, "/sim".as_ref(), c, &root).expect("comp open");
+        let mut comp = must_ok(Driven::with(sim, "/sim".as_ref(), c, &root), "comp open");
         comp.cut(Some(Cut::After(cut_at)));
         let finished = match comp.compact_foreground(1) {
             Ok(_) => true,
@@ -917,21 +944,21 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
         let mut verify_cfg = cfg(3, 2, &root);
         verify_cfg.durable = true;
         let lent = Lent::new(
-            Driven::with(sim, "/sim".as_ref(), verify_cfg, &root).expect("reopen after crash"),
+            must_ok(Driven::with(sim, "/sim".as_ref(), verify_cfg, &root), "reopen after crash"),
             &root,
         );
-        let snap = lent.snapshot_in(&root).expect("snap after crash");
+        let snap = must_ok(lent.snapshot_in(&root), "snap after crash");
         for seg in 0..6u32 {
             for j in 0..8u32 {
                 let id = seg * 10 + j + 1;
                 let want = value(id);
                 assert_eq!(
-                    lent.get(&key(id)).expect("lent").expect("hit").bytes,
+                    must_some(must_ok(lent.get(&key(id)), "lent"), "hit").bytes,
                     want.as_slice(),
                     "cut {cut_at} key {id}"
                 );
                 assert_eq!(
-                    snap.get(&key(id)).expect("snap").expect("hit"),
+                    must_some(must_ok(snap.get(&key(id)), "snap"), "hit"),
                     want.as_slice(),
                     "cut {cut_at} snap key {id}"
                 );
@@ -1014,10 +1041,12 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
                 paused_for_writer = true;
                 let mut w_cfg = cfg(3, 1, &root);
                 w_cfg.durable = true;
-                let mut w = Driven::with(sim, "/sim".as_ref(), w_cfg, &root)
-                    .expect("concurrent writer open");
-                w.put(concurrent_key, Namespace::LOCAL, TAG, &value(777_001)).expect("writer put");
-                w.commit_with(&[]).expect("concurrent writer commits without lock contention");
+                let mut w = must_ok(
+                    Driven::with(sim, "/sim".as_ref(), w_cfg, &root),
+                    "concurrent writer open",
+                );
+                must_ok(w.put(concurrent_key, Namespace::LOCAL, TAG, &value(777_001)), "writer put");
+                must_ok(w.commit_with(&[]), "concurrent writer commits without lock contention");
                 sim = w.into_driver();
             }
         }
@@ -1026,14 +1055,14 @@ fn out_of_lock_sidecar_compaction_crash_safety_and_unsealed_housekeeping() {
             "must have interleaved concurrent writer right after sidecar staging"
         );
         assert!(comp.broken().is_none(), "compactor broke: {:?}", comp.broken());
-        let staged = staged_file.expect("staged temp file");
+        let staged = must_some(staged_file, "staged temp file");
         assert!(
             !sim.exists(&staged),
             "stale staged sidecar temp file must be cleaned up after unlock"
         );
 
         let mut check =
-            Driven::with(sim, "/sim".as_ref(), cfg(4, 1, &root), &root).expect("final open");
+            must_ok(Driven::with(sim, "/sim".as_ref(), cfg(4, 1, &root), &root), "final open");
         assert_eq!(read_bytes(&mut check, &concurrent_key), Some(value(777_001).as_slice()));
         for seg in 0..6u32 {
             for j in 0..8u32 {

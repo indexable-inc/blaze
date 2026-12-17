@@ -1285,86 +1285,93 @@ fn read_u64_le(src: &[u8], off: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_own::testing::TestHeap;
-    use bstd::storage::SimBlockVol;
-    use crate::pager::DriverRef;
+    use super::{
+        InternalNode, KIND_INTERNAL, KIND_LEAF, NODE_BODY_LEN, NODE_HEADER_LEN, SEPARATOR_HEADER_LEN,
+        collect_pages, copy_into, count, delete, finalize_btree_page, get, insert, read_verified_page,
+        scan_all, write_internal_node,
+    };
+    use blaze_own::{Erased, cap::Vec, testing::TestHeap};
+    use bstd::storage::{Block4K, SimBlockVol};
+    use crate::{DbError, DriverRef, PageRef, Pager, must_ok};
 
     #[test]
     fn deleting_a_singleton_cannot_expose_a_hidden_duplicate() {
         let mut sim = SimBlockVol::<12, 8>::new();
-        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
+        let mut pager = must_ok(Pager::format(DriverRef(&mut sim), TestHeap), "format pager");
         for key in [b"a", b"b"] {
-            pager.begin_tx().unwrap();
-            let left = insert(&mut pager, PageRef::EMPTY, key, b"left").unwrap().root_pba;
-            let right = insert(&mut pager, PageRef::EMPTY, key, b"right").unwrap().root_pba;
+            must_ok(pager.begin_tx(), "begin transaction");
+            let left =
+                must_ok(insert(&mut pager, PageRef::EMPTY, key, b"left"), "insert key").root_pba;
+            let right =
+                must_ok(insert(&mut pager, PageRef::EMPTY, key, b"right"), "insert key").root_pba;
             let erased = Erased::new(TestHeap);
             let root = with (alloc = erased.handle()) {
-                let mut node = InternalNode::new(1).unwrap();
+                let mut node = must_ok(InternalNode::new(1), "create internal node");
                 node.children.push(left);
                 node.children.push(right);
-                node.keys.push(Vec::try_from_slice(b"b").unwrap());
-                write_internal_node(&mut pager, &node).unwrap()
+                node.keys.push(must_ok(Vec::try_from_slice(b"b"), "copy separator"));
+                must_ok(write_internal_node(&mut pager, &node), "write internal node")
             };
             let hidden = if key == b"a" { right } else { left };
             let expected = DbError::CorruptPage { page: hidden.pba, reason: "invalid leaf key order" };
             assert_eq!(delete(&mut pager, root, key), Err(expected));
             assert_eq!(pager.commit_tx(), Err(expected));
-            pager.rollback_tx().unwrap();
+            must_ok(pager.rollback_tx(), "roll back transaction");
         }
     }
 
     #[test]
     fn walks_reject_an_extra_internal_level_under_one_sibling() {
         let mut sim = SimBlockVol::<12, 8>::new();
-        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
-        pager.begin_tx().unwrap();
-        let left = insert(&mut pager, PageRef::EMPTY, b"a", b"x").unwrap().root_pba;
-        let right = insert(&mut pager, PageRef::EMPTY, b"b", b"y").unwrap().root_pba;
+        let mut pager = must_ok(Pager::format(DriverRef(&mut sim), TestHeap), "format pager");
+        must_ok(pager.begin_tx(), "begin transaction");
+        let left = must_ok(insert(&mut pager, PageRef::EMPTY, b"a", b"x"), "insert key").root_pba;
+        let right = must_ok(insert(&mut pager, PageRef::EMPTY, b"b", b"y"), "insert key").root_pba;
         let erased = Erased::new(TestHeap);
         let (root, extra) = with (alloc = erased.handle()) {
-            let mut child = InternalNode::new(0).unwrap();
+            let mut child = must_ok(InternalNode::new(0), "create internal node");
             child.children.push(right);
-            let extra = write_internal_node(&mut pager, &child).unwrap();
-            let mut node = InternalNode::new(1).unwrap();
+            let extra = must_ok(write_internal_node(&mut pager, &child), "write internal node");
+            let mut node = must_ok(InternalNode::new(1), "create internal node");
             node.children.push(left);
             node.children.push(extra);
-            node.keys.push(Vec::try_from_slice(b"b").unwrap());
-            (write_internal_node(&mut pager, &node).unwrap(), extra)
+            node.keys.push(must_ok(Vec::try_from_slice(b"b"), "copy separator"));
+            (must_ok(write_internal_node(&mut pager, &node), "write internal node"), extra)
         };
         let expected = DbError::CorruptPage { page: extra.pba, reason: "unequal B+Tree leaf depths" };
         assert_eq!(scan_all(&mut pager, root).err(), Some(expected));
         assert_eq!(count(&mut pager, root), Err(expected));
         assert_eq!(collect_pages(&mut pager, root).err(), Some(expected));
         assert_eq!(delete(&mut pager, root, b"a"), Err(expected));
-        pager.rollback_tx().unwrap();
+        must_ok(pager.rollback_tx(), "roll back transaction");
     }
 
     #[test]
     fn path_copy_rejects_a_retired_sibling_before_reusing_its_address() {
         let mut sim = SimBlockVol::<12, 8>::new();
-        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
+        let mut pager = must_ok(Pager::format(DriverRef(&mut sim), TestHeap), "format pager");
         for (sibling, key) in [(1, b"b"), (2, b"a")] {
-            pager.begin_tx().unwrap();
-            let leaf = insert(&mut pager, PageRef::EMPTY, b"a", &[1; 2500]).unwrap().root_pba;
-            let root = insert(&mut pager, leaf, b"b", &[2; 2500]).unwrap().root_pba;
-            let pages = collect_pages(&mut pager, root).unwrap();
+            must_ok(pager.begin_tx(), "begin transaction");
+            let leaf =
+                must_ok(insert(&mut pager, PageRef::EMPTY, b"a", &[1; 2500]), "insert key").root_pba;
+            let root = must_ok(insert(&mut pager, leaf, b"b", &[2; 2500]), "insert key").root_pba;
+            let pages = must_ok(collect_pages(&mut pager, root), "collect tree pages");
             let page = pages.as_slice()[sibling];
-            pager.retire_page(page).unwrap();
+            must_ok(pager.retire_page(page), "retire page");
             let expected = DbError::CorruptPage { page, reason: "free or unstaged page" };
             assert_eq!(get(&mut pager, root, key).err(), Some(expected));
             assert_eq!(insert(&mut pager, root, key, b"new").err(), Some(expected));
-            pager.rollback_tx().unwrap();
+            must_ok(pager.rollback_tx(), "roll back transaction");
         }
     }
 
     #[test]
     fn rechecksummed_noncanonical_nodes_cannot_hide_entries_or_be_published() {
         let mut sim = SimBlockVol::<12, 8>::new();
-        let mut pager = Pager::format(DriverRef(&mut sim), TestHeap).unwrap();
-        pager.begin_tx().unwrap();
-        let left = insert(&mut pager, PageRef::EMPTY, b"a", b"x").unwrap().root_pba;
-        let right = insert(&mut pager, PageRef::EMPTY, b"b", b"y").unwrap().root_pba;
+        let mut pager = must_ok(Pager::format(DriverRef(&mut sim), TestHeap), "format pager");
+        must_ok(pager.begin_tx(), "begin transaction");
+        let left = must_ok(insert(&mut pager, PageRef::EMPTY, b"a", b"x"), "insert key").root_pba;
+        let right = must_ok(insert(&mut pager, PageRef::EMPTY, b"b", b"y"), "insert key").root_pba;
 
         for (kind, count, padding, reason) in [
             (KIND_LEAF, 0, 0, "empty B+Tree leaf"),
@@ -1372,7 +1379,7 @@ mod tests {
             (KIND_INTERNAL, 1, 1, "nonzero B+Tree padding"),
             (KIND_INTERNAL, 1, 0, "invalid separator order"),
         ] {
-            let pba = pager.alloc_page().unwrap();
+            let pba = must_ok(pager.alloc_page(), "allocate page");
             let mut block = Block4K::ZERO;
             let body = &mut block.as_bytes_mut()[NODE_HEADER_LEN..NODE_HEADER_LEN + NODE_BODY_LEN];
             if kind == KIND_INTERNAL {
@@ -1386,7 +1393,7 @@ mod tests {
             }
             body[NODE_BODY_LEN - 1] = padding;
             let root = finalize_btree_page(&mut block, kind, count, pba, pager.active_txg());
-            pager.write_page(root, block).unwrap();
+            must_ok(pager.write_page(root, block), "write page");
             let expected = DbError::CorruptPage { page: pba, reason };
             assert_eq!(get(&mut pager, root, b"a").err(), Some(expected));
             assert_eq!(read_verified_page(&mut pager, root), Err(expected));

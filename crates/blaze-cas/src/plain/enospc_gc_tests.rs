@@ -44,7 +44,7 @@ use super::core::{
 };
 use super::settings::Settings;
 use super::test_root;
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 const PAYLOAD_TAG: Tag = Tag(1);
 /// A future/foreign blaze version's reserved root tag outside `ReservedTag::ALL` (`reach_of` == `Opaque`).
@@ -119,7 +119,7 @@ fn broke(why: IssueBroken) -> Broken<IssueBroken> {
 }
 
 fn dir() -> FileName {
-    FileName::new(DIR_NAME).expect("dir name")
+    must_some(FileName::new(DIR_NAME), "dir name")
 }
 
 fn key_of(id: u32) -> Key {
@@ -130,7 +130,7 @@ fn payload_of(id: u32, len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let seed = id.wrapping_mul(2654435761);
     for i in 0..len {
-        out.push(((seed.wrapping_add(u32::try_from(i).unwrap() * 31)) & 0xff).to_le_bytes()[0]);
+        out.push(((seed.wrapping_add(must_ok(u32::try_from(i), "payload index fits in u32") * 31)) & 0xff).to_le_bytes()[0]);
     }
     out
 }
@@ -431,7 +431,7 @@ fn run_enospc_commit_case(tape: &Tape, root_before_segment: bool, core_plant: Pl
         2 => 2_048,
         3 => 16_384,
         4 => 64_000,
-        _ => 128_000,
+        5.. => 128_000,
     };
     sim.fill(dir(), room);
 

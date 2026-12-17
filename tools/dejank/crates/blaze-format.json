@@ -40,6 +40,21 @@
         "crates/blaze-format/src/wire_codec.rs",
         "crates/blaze-format/src/zero_copy.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Remove three glob imports and 116 unwrap-family calls.",
+      "mechanism": "Keep Put::put_bytes_u32 returning () for existing callers and implementations. The trait default uses let Ok(len) = u32::try_from(bytes.len()) else { panic!(...) } to reject oversized lengths before writing. Return errors for span index overflow and refused span allocations. Cover refusal and use caller-tracked assertions in tests. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-format/src/cursor.rs",
+        "crates/blaze-format/src/cursor/frame.rs",
+        "crates/blaze-format/src/cursor/tests.rs",
+        "crates/blaze-format/src/lib.rs",
+        "crates/blaze-format/src/tests.rs",
+        "crates/blaze-format/src/wire_codec.rs",
+        "crates/blaze-format/src/zero_copy.rs"
+      ]
     }
   ],
   "open": [

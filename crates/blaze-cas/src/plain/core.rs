@@ -1943,6 +1943,7 @@ mod retire_publish_tests {
 
     use super::{ContentId, EffectList, GRACE_NS, Key, Namespace, Plain, SliceMode, Sliced, Tag, Why, format};
     use crate::plain::{lazy_tests::cfg, test_root};
+    use crate::{must_ok, must_some};
 
     // Pause only between submissions, so the other actor can use the same disk
     // without consuming a completion belonging to the paused process.
@@ -2020,23 +2021,23 @@ mod retire_publish_tests {
         let mut sim = Sim::new(912, Faults::default());
         let mut store = open(&mut sim, 1, 1, &root);
         let mut effects = Vec::new_in(Global);
-        let key = store.root_through("union", &[], super::ROOT_LIFE_NS).expect("initial root");
-        store.commit(&[], sim.wall_ns(), &mut effects).expect("publish");
+        let key = must_ok(store.root_through("union", &[], super::ROOT_LIFE_NS), "initial root");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "publish");
         drive(&mut sim, &mut store, &mut effects, |_| false);
-        store.take_committed().expect("outcome").expect("published");
+        must_ok(must_some(store.take_committed(), "outcome"), "published");
         let expiry = store.manifest.roots[0].expires_ns;
         let union = super::IndexedRootUnion { indexes: &[], added: &[], expected_base: Some(key) };
-        store.root_through_union("union", union, super::ROOT_LIFE_NS / 2).expect("fresh");
+        must_ok(store.root_through_union("union", union, super::ROOT_LIFE_NS / 2), "fresh");
         let edits = core::mem::replace(&mut store.roots_relied, Vec::new_in(&root));
         assert_eq!(edits.len(), 1);
         store.restore_root_edits(edits);
         assert!(store.roots_pending.is_empty());
         assert_eq!(store.roots_relied.len(), 1);
-        store.root("other", &[]).expect("unrelated root");
-        store.commit(&[], sim.wall_ns(), &mut effects).expect("commit");
+        must_ok(store.root("other", &[]), "unrelated root");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
         drive(&mut sim, &mut store, &mut effects, |_| false);
-        store.take_committed().expect("outcome").expect("committed");
-        let restored = store.manifest.roots.iter().find(|r| r.name == "union").expect("union");
+        must_ok(must_some(store.take_committed(), "outcome"), "committed");
+        let restored = must_some(store.manifest.roots.iter().find(|r| r.name == "union"), "union");
         assert_eq!(restored.expires_ns, expiry);
     }
 
@@ -2050,7 +2051,7 @@ mod retire_publish_tests {
                 (RecordRef { key: ContentId([2; 32]), tag: Tag(1) }, b"second"),
             ];
             let mut bytes = Vec::new_in(Global);
-            let desc = format::seal_segment(Namespace::LOCAL, &records, &mut bytes).expect("seal orphan");
+            let desc = must_ok(format::seal_segment(Namespace::LOCAL, &records, &mut bytes), "seal orphan");
             let id = format::segment_id(&desc.digest);
             let mut gc = open(&mut sim, 1, 1, &root);
             let mut retire = Vec::new_in(Global);
@@ -2058,10 +2059,10 @@ mod retire_publish_tests {
                 // Two real inputs whose lossless merge has the orphan's digest.
                 gc.release_lease();
                 for (record, value) in records {
-                    gc.put(Key(record.key), Namespace::LOCAL, record.tag, value).expect("put input");
-                    gc.commit(&[], sim.wall_ns(), &mut retire).expect("commit input");
+                    must_ok(gc.put(Key(record.key), Namespace::LOCAL, record.tag, value), "put input");
+                    must_ok(gc.commit(&[], sim.wall_ns(), &mut retire), "commit input");
                     drive(&mut sim, &mut gc, &mut retire, |_| false);
-                    gc.take_committed().expect("input outcome").expect("input committed");
+                    must_ok(must_some(gc.take_committed(), "input outcome"), "input committed");
                 }
             }
             let mut writer = open(&mut sim, 2, 1, &root);
@@ -2073,7 +2074,7 @@ mod retire_publish_tests {
                 let mut inputs = writer.alloc_vec();
                 inputs.extend_from_slice(&writer.manifest.segments);
                 let mut stats = Sliced::default();
-                let (copy, candidates) = writer.copy_live(inputs, false, false, sim.wall_ns(), &mut stats).expect("merge");
+                let (copy, candidates) = must_ok(writer.copy_live(inputs, false, false, sim.wall_ns(), &mut stats), "merge");
                 let why = Why::Compact { candidates, mode: SliceMode::Lossless, stats };
                 writer.stream_segment(copy, why, &mut publish);
                 drive(&mut sim, &mut writer, &mut publish, |op| matches!(op, Effect::Barrier { .. }));
@@ -2082,7 +2083,7 @@ mod retire_publish_tests {
             sim.change(&canonical, &bytes);
             assert!(gc.compact(&mut retire));
             drive(&mut sim, &mut gc, &mut retire, |_| false);
-            assert!(gc.take_sliced().expect("retire orphan").orphans > 0);
+            assert!(must_some(gc.take_sliced(), "retire orphan").orphans > 0);
             sim.advance(Duration::from_nanos(GRACE_NS + 1));
             gc.set_external_reader_since(None, sim.wall_ns());
             assert!(gc.compact(&mut retire));
@@ -2092,9 +2093,9 @@ mod retire_publish_tests {
 
             if !compact {
                 for (record, value) in records {
-                    writer.put(Key(record.key), Namespace::LOCAL, record.tag, value).expect("put");
+                    must_ok(writer.put(Key(record.key), Namespace::LOCAL, record.tag, value), "put");
                 }
-                writer.commit(&[], sim.wall_ns(), &mut publish).expect("start commit");
+                must_ok(writer.commit(&[], sim.wall_ns(), &mut publish), "start commit");
                 drive(&mut sim, &mut writer, &mut publish, |op| matches!(op, Effect::Lock { .. }));
                 assert!(publish.iter().any(|op| matches!(op, Effect::Lock { .. })));
             }
@@ -2105,9 +2106,9 @@ mod retire_publish_tests {
             }
             drive(&mut sim, &mut writer, &mut publish, |_| false);
             if compact {
-                assert!(!writer.take_sliced().expect("merge outcome").aborted);
+                assert!(!must_some(writer.take_sliced(), "merge outcome").aborted);
             } else {
-                writer.take_committed().expect("commit outcome").expect("commit published");
+                must_ok(must_some(writer.take_committed(), "commit outcome"), "commit published");
             }
             drop(writer);
             drop(gc);
@@ -2116,7 +2117,7 @@ mod retire_publish_tests {
             let reader = open(&mut sim, 3, 2, &root);
             assert!(reader.named_rows().iter().any(|row| row.local && row.digest == desc.digest));
             for (record, value) in records {
-                assert_eq!(reader.get(&Key(record.key)).expect("record after power cut").bytes, value);
+                assert_eq!(must_some(reader.get(&Key(record.key)), "record after power cut").bytes, value);
             }
         }
     }
@@ -3591,6 +3592,7 @@ mod directory_io_tests {
         Namespace, Plain, StoreError, StoreFile, Tag, UNLOCK, store_file_in,
     };
     use crate::plain::{root_commit_tests::durable_local, test_root};
+    use crate::{must_ok, must_some};
 
     #[test]
     fn last_effect_tag_range_includes_the_maximum_tag() {
@@ -3609,7 +3611,7 @@ mod directory_io_tests {
         let root = test_root();
         let mut cfg = durable_local(1, 900, &root);
         // The directory's own leaf could even look like one of the store's files.
-        cfg.dir = FileName::new("root/head").expect("directory");
+        cfg.dir = must_some(FileName::new("root/head"), "directory");
         assert_eq!(store_file_in(&cfg.dir, &cfg.dir), Some(StoreFile::Directory));
         for (leaf, role) in [
             (HEAD, StoreFile::Head),
@@ -3620,10 +3622,10 @@ mod directory_io_tests {
             ("stage-00000001-0000000000000002-0000000000000003", StoreFile::Segment { id: 3 }),
             ("seg-stage-00000001-0000000000000002-0000000000000004", StoreFile::Segment { id: 4 }),
         ] {
-            let file = FileName::new(&format!("root/head/{leaf}")).expect("child");
+            let file = must_some(FileName::new(&format!("root/head/{leaf}")), "child");
             assert_eq!(store_file_in(&cfg.dir, &file), Some(role));
         }
-        let sidecar = FileName::new("root/head/ribbon").expect("sidecar");
+        let sidecar = must_some(FileName::new("root/head/ribbon"), "sidecar");
         let failed = Done::Failed(IoError("injected".into()));
         assert!(matches!(
             cfg.io("reading", &sidecar, &failed),
@@ -3635,7 +3637,7 @@ mod directory_io_tests {
     fn nested_directory_sync_failure_releases_the_flip_lock() {
         let root = test_root();
         let mut cfg = durable_local(1, 900, &root);
-        cfg.dir = FileName::new("nested/dir/plain").expect("directory");
+        cfg.dir = must_some(FileName::new("nested/dir/plain"), "directory");
         let mut store = Plain::new(cfg, &root);
         let mut sim = Sim::new(405, Faults::default());
         let mut effects = EffectList::new();
@@ -3644,8 +3646,8 @@ mod directory_io_tests {
         for _ in 0..1_000 {
             if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
                 let key = Key(ContentId::of("directory sync test", b"record"));
-                store.put(key, Namespace::LOCAL, Tag(1), b"value").expect("put");
-                store.commit(&[], sim.wall_ns(), &mut effects).expect("start commit");
+                must_ok(store.put(key, Namespace::LOCAL, Tag(1), b"value"), "put");
+                must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "start commit");
             }
             sim.submit(&mut effects);
             sim.poll(&mut done, Deadline::NEVER);
@@ -15565,7 +15567,7 @@ mod d3_gc_tests {
         DEFAULT_MAX_STORE_BYTES, LARGE_SEGMENT_SWEEP_MIN_BYTES, Liveness, LockStep, Plain, PlainConfig,
         Plant, ROOT_LIFE_NS, TAGS, TOOL_BASE_KEEP_MOST, should_sweep_under_budget, tool_base_prefix,
     };
-    use crate::Key;
+    use crate::{Key, must_ok, must_some};
     use crate::plain::settings::Settings;
     use crate::plain::test_root;
 
@@ -15648,7 +15650,7 @@ mod d3_gc_tests {
     fn config(n: u64, cap_bytes: u64, trusted_writer: bool, root: &Frame) -> PlainConfig<&Frame> {
         let settings = Settings { trusted_writer, ..Settings::default() };
         PlainConfig {
-            dir: FileName::new("plain").expect("dir"),
+            dir: must_some(FileName::new("plain"), "dir"),
             tags: (n + 1) * TAGS,
             cap_bytes,
             boot: 1,
@@ -15678,19 +15680,19 @@ mod d3_gc_tests {
         let mut sim = Sim::new(405, Faults::default());
         let mut store = open_store(&mut sim, 1, 1 << 20, &root);
         let leaf = key(1);
-        store.put(leaf, Namespace::LOCAL, TEST_TAG, b"keep").expect("put");
-        let permanent = store.root("permanent", &[leaf]).expect("permanent root");
-        store.root_for("finite", &[leaf], u64::MAX - 1).expect("finite root");
+        must_ok(store.put(leaf, Namespace::LOCAL, TEST_TAG, b"keep"), "put");
+        let permanent = must_ok(store.root("permanent", &[leaf]), "permanent root");
+        must_ok(store.root_for("finite", &[leaf], u64::MAX - 1), "finite root");
         store.release_lease();
         let mut effects = core::default::Default::default();
-        store.commit(&[], sim.wall_ns(), &mut effects).expect("commit starts");
+        must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit starts");
         settle(&mut sim, &mut store, &mut effects);
         assert!(matches!(store.take_committed(), Some(Ok(_))));
 
         store.now_ns = u64::MAX;
         assert_eq!(store.root_named("permanent"), Some(permanent));
         assert_eq!(store.root_named("finite"), None);
-        let plan = store.plan_gc(u64::MAX).expect("plan GC at the clock limit");
+        let plan = must_ok(store.plan_gc(u64::MAX), "plan GC at the clock limit");
         assert_eq!(plan.expired_roots, 1);
         assert!(plan.live_bytes > 0);
         assert!(store.has_reach(u64::MAX, true));
@@ -15706,8 +15708,8 @@ mod d3_gc_tests {
         let mut store = open_store(&mut sim, 1, 1 << 20, &root);
         let mut effects = super::EffectList::new();
         for n in 1..=2 {
-            store.put(key(n), Namespace::LOCAL, TEST_TAG, b"row").expect("put");
-            store.commit(&[], sim.wall_ns(), &mut effects).expect("commit");
+            must_ok(store.put(key(n), Namespace::LOCAL, TEST_TAG, b"row"), "put");
+            must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "commit");
             settle(&mut sim, &mut store, &mut effects);
             assert!(matches!(store.take_committed(), Some(Ok(_))));
         }
@@ -15721,7 +15723,7 @@ mod d3_gc_tests {
         let order = [rows[0].seg.id, rows[1].seg.id];
         store.materialize_already_named(super::CommitScope::All, rows, sim.wall_ns(), store.alloc_vec(), &mut effects);
         settle(&mut sim, &mut store, &mut effects);
-        let committed = store.take_committed().expect("commit completed").expect("commit accepted");
+        let committed = must_ok(must_some(store.take_committed(), "commit completed"), "commit accepted");
         assert_eq!(committed.segments.as_slice(), &order);
         assert!(store.manifest.segments.iter().map(|s| s.id).eq(order));
     }
@@ -15744,14 +15746,14 @@ mod d3_gc_tests {
             let mut body = [0u8; 512];
             body[0] = id.to_le_bytes()[0];
             if s.get(&shared_key).is_none() {
-                s.put(shared_key, Namespace::LOCAL, TEST_TAG, &shared_payload).expect("put shared");
+                must_ok(s.put(shared_key, Namespace::LOCAL, TEST_TAG, &shared_payload), "put shared");
             }
-            s.put(k, Namespace::LOCAL, TEST_TAG, &body).expect("put");
-            s.root_for(name, &[shared_key, k], ROOT_LIFE_NS).expect("root");
+            must_ok(s.put(k, Namespace::LOCAL, TEST_TAG, &body), "put");
+            must_ok(s.root_for(name, &[shared_key, k], ROOT_LIFE_NS), "root");
             s.release_lease();
             let mut effects = core::default::Default::default();
             let wall = sim.wall_ns();
-            s.commit(&[], wall, &mut effects).expect("commit starts");
+            must_ok(s.commit(&[], wall, &mut effects), "commit starts");
             settle(sim, &mut s, &mut effects);
             assert!(matches!(s.take_committed(), Some(Ok(_))), "commit ok");
         };
@@ -15770,7 +15772,7 @@ mod d3_gc_tests {
 
         let mut gc = open_store(&mut sim, 99, CAP, &root);
         assert!(!gc.over_budget(), "test store must be under budget");
-        let plan = gc.plan_gc(sim.wall_ns()).expect("plan_gc");
+        let plan = must_ok(gc.plan_gc(sim.wall_ns()), "plan_gc");
         assert_eq!(plan.evict_roots, 2, "dry-run must plan pruning 2 superseded tool-base roots: {plan:?}");
 
         let mut effects = core::default::Default::default();
@@ -15779,7 +15781,7 @@ mod d3_gc_tests {
             assert!(gc.compact(&mut effects), "compact starts");
             settle(&mut sim, &mut gc, &mut effects);
             assert!(gc.broken().is_none(), "compact broke: {:?}", gc.broken());
-            let sliced = gc.take_sliced().expect("sliced");
+            let sliced = must_some(gc.take_sliced(), "sliced");
             evicted_total += sliced.evicted_roots;
             if !sliced.more || sliced.aborted || (sliced.segments == 0 && sliced.evicted_roots == 0 && sliced.removed == 0) {
                 break;
@@ -15792,7 +15794,7 @@ mod d3_gc_tests {
         assert!(gc.root_named(tb3).is_some(), "newest tb3 kept");
         assert!(gc.root_named(other).is_some(), "other prefix root kept");
         assert!(gc.root_named("ans.0").is_some(), "regular answer root kept");
-        assert_eq!(gc.get(&shared_key).expect("shared record intact").bytes, shared_payload.as_slice());
+        assert_eq!(must_some(gc.get(&shared_key), "shared record intact").bytes, shared_payload.as_slice());
         assert!(gc.get(&key(3)).is_some() && gc.get(&key(4)).is_some() && gc.get(&key(5)).is_some() && gc.get(&key(6)).is_some());
 
         // Control: add a 3rd root under `aaaa...` (`tb4`), renew/touch `tb2` (now the oldest of the 3),
@@ -15801,7 +15803,7 @@ mod d3_gc_tests {
         write_root(&mut sim, tb4, 7);
         let mut gc2 = open_store(&mut sim, 100, CAP, &root);
         assert!(gc2.renew_root(tb2, ROOT_LIFE_NS, sim.wall_ns()).is_live());
-        let plan2 = gc2.plan_gc(sim.wall_ns()).expect("plan_gc 2");
+        let plan2 = must_ok(gc2.plan_gc(sim.wall_ns()), "plan_gc 2");
         assert_eq!(plan2.evict_roots, 0, "touched oldest tool-base root must remain protected");
     }
 
@@ -15811,7 +15813,7 @@ mod d3_gc_tests {
         use super::{LentRecord, StoreError};
 
         let k = key(7);
-        let max = usize::try_from(u32::MAX).expect("u32 fits usize");
+        let max = must_ok(usize::try_from(u32::MAX), "u32 fits usize");
         assert_eq!(LentRecord::checked_len(TEST_TAG, k, max), Ok(u32::MAX));
         assert_eq!(
             LentRecord::checked_len(TEST_TAG, k, max + 1),
@@ -15829,34 +15831,34 @@ mod d3_gc_tests {
         seed.open_whole(&mut effects);
         settle(&mut sim, &mut seed, &mut effects);
         seed.release_lease();
-        seed.put(leaf, Namespace::PUBLIC, TEST_TAG, b"leaf").expect("public put");
-        seed.commit(&[], sim.wall_ns(), &mut effects).expect("public commit");
+        must_ok(seed.put(leaf, Namespace::PUBLIC, TEST_TAG, b"leaf"), "public put");
+        must_ok(seed.commit(&[], sim.wall_ns(), &mut effects), "public commit");
         settle(&mut sim, &mut seed, &mut effects);
-        seed.take_committed().expect("public outcome").expect("published");
+        must_ok(must_some(seed.take_committed(), "public outcome"), "published");
         let id = seed.named_rows()[0].id;
 
         // The second writer's lease covers only the newer LOCAL segment.
         let mut local = open_store(&mut sim, 2, 1 << 20, &root);
-        local.put(leaf, Namespace::LOCAL, TEST_TAG, b"leaf").expect("local put");
-        local.commit(&[], sim.wall_ns(), &mut effects).expect("local commit");
+        must_ok(local.put(leaf, Namespace::LOCAL, TEST_TAG, b"leaf"), "local put");
+        must_ok(local.commit(&[], sim.wall_ns(), &mut effects), "local commit");
         settle(&mut sim, &mut local, &mut effects);
-        local.take_committed().expect("local outcome").expect("published");
+        must_ok(must_some(local.take_committed(), "local outcome"), "published");
 
         let mut writer = open_store(&mut sim, 3, 1 << 20, &root);
         for ns in [Namespace::PUBLIC, Namespace::LOCAL] {
-            let (at, entry) = writer.find_in(&[ns], &leaf).expect("mapped copy");
+            let (at, entry) = must_some(writer.find_in(&[ns], &leaf), "mapped copy");
             writer.note_relied_mapped(at, leaf.0, entry.tag);
         }
         assert_eq!(writer.relied_reads.len(), 2);
         let mut gc = open_store(&mut sim, 4, 1 << 20, &root);
         assert!(gc.compact(&mut effects));
         settle(&mut sim, &mut gc, &mut effects);
-        assert!(!gc.take_sliced().expect("sweep").aborted);
+        assert!(!must_some(gc.take_sliced(), "sweep").aborted);
         assert_eq!(gc.named_rows().len(), 1);
         assert_eq!(gc.named_rows()[0].namespace, Namespace::LOCAL);
 
-        writer.put(key(2), Namespace::LOCAL, TEST_TAG, b"next").expect("phase put");
-        writer.commit(&[], sim.wall_ns(), &mut effects).expect("attempt carry");
+        must_ok(writer.put(key(2), Namespace::LOCAL, TEST_TAG, b"next"), "phase put");
+        must_ok(writer.commit(&[], sim.wall_ns(), &mut effects), "attempt carry");
         settle(&mut sim, &mut writer, &mut effects);
         assert!(matches!(
             writer.take_committed(),
@@ -15877,22 +15879,22 @@ mod d3_gc_tests {
             settle(&mut sim, &mut seed, &mut effects);
             let leaf = key(1);
             let mut batch = Batch::new(Namespace::PUBLIC).with_temperature(Temperature::Hot);
-            batch.put(leaf, TEST_TAG, b"leaf").expect("put leaf");
-            batch.put(key(2), TEST_TAG, b"dead").expect("put dead sibling");
+            must_ok(batch.put(leaf, TEST_TAG, b"leaf"), "put leaf");
+            must_ok(batch.put(key(2), TEST_TAG, b"dead"), "put dead sibling");
             seed.release_lease();
-            seed.commit(&[&batch], sim.wall_ns(), &mut effects).expect("seed commit");
+            must_ok(seed.commit(&[&batch], sim.wall_ns(), &mut effects), "seed commit");
             settle(&mut sim, &mut seed, &mut effects);
-            seed.take_committed().expect("seed outcome").expect("seed published");
+            must_ok(must_some(seed.take_committed(), "seed outcome"), "seed published");
             let id = seed.named_rows()[0].id;
 
             let mut writer = Plain::new(config(2, 1 << 20, true, &root), &root);
             writer.open(&mut effects);
             settle(&mut sim, &mut writer, &mut effects);
             if indexed {
-                let index = writer.index(&[leaf]).expect("index");
-                writer.root_through("new", &[index], ROOT_LIFE_NS).expect("indexed root");
+                let index = must_ok(writer.index(&[leaf]), "index");
+                must_ok(writer.root_through("new", &[index], ROOT_LIFE_NS), "indexed root");
             } else {
-                writer.root("new", &[leaf]).expect("direct root");
+                must_ok(writer.root("new", &[leaf]), "direct root");
             }
             assert!(writer.find_in(&writer.cfg.reads, &leaf).is_none());
             assert_eq!(writer.map_for_commit_roots(sim.wall_ns(), &mut effects), Ok(CommitRootMap::Mapped));
@@ -15900,18 +15902,18 @@ mod d3_gc_tests {
             assert_eq!(writer.map_for_commit_roots(sim.wall_ns(), &mut effects), Ok(CommitRootMap::Ready));
             let alloc = super::SIDECAR_OWNER.handle();
             let mut sidecars = crate::scratch_vec(0, alloc);
-            let reused = writer.reused_par(&writer.roots_pending, sim.wall_ns(), &Serial, &mut sidecars, alloc).expect("reused keys");
+            let reused = must_ok(writer.reused_par(&writer.roots_pending, sim.wall_ns(), &Serial, &mut sidecars, alloc), "reused keys");
             assert!(reused.contains(&(id, leaf.0)));
 
             let mut local_only = open_store(&mut sim, 5, 1 << 20, &root);
-            local_only.root("local-only", &[leaf]).expect("root using a read-only namespace");
+            must_ok(local_only.root("local-only", &[leaf]), "root using a read-only namespace");
             let mut gc = open_store(&mut sim, 3, 1 << 20, &root);
             assert!(gc.compact(&mut effects));
             settle(&mut sim, &mut gc, &mut effects);
-            assert!(!gc.take_sliced().expect("sweep").aborted);
+            assert!(!must_some(gc.take_sliced(), "sweep").aborted);
             assert!(gc.named_rows().is_empty(), "unrooted public segment swept");
 
-            local_only.commit(&[], sim.wall_ns(), &mut effects).expect("attempt carry");
+            must_ok(local_only.commit(&[], sim.wall_ns(), &mut effects), "attempt carry");
             settle(&mut sim, &mut local_only, &mut effects);
             assert!(matches!(
                 local_only.take_committed(),
@@ -15920,18 +15922,18 @@ mod d3_gc_tests {
 
             // The duplicate put is skipped against the stale mapping, so only carry can save it.
             let mut duplicate = Batch::new(Namespace::PUBLIC);
-            duplicate.put(leaf, TEST_TAG, b"leaf").expect("duplicate");
-            writer.commit(&[&duplicate], sim.wall_ns(), &mut effects).expect("commit");
+            must_ok(duplicate.put(leaf, TEST_TAG, b"leaf"), "duplicate");
+            must_ok(writer.commit(&[&duplicate], sim.wall_ns(), &mut effects), "commit");
             assert_eq!(writer.relied_reads.get(&(Namespace::PUBLIC, leaf.0.0)), Some(&id));
             settle(&mut sim, &mut writer, &mut effects);
-            writer.take_committed().expect("outcome").expect("carried commit");
+            must_ok(must_some(writer.take_committed(), "outcome"), "carried commit");
             assert_eq!(writer.carried(), 1);
 
             let reader = open_store(&mut sim, 4, 1 << 20, &root);
             assert!(reader.root_named("new").is_some());
             assert!(reader.get_in(&[Namespace::LOCAL], &leaf).is_none());
-            assert_eq!(reader.get_in(&[Namespace::PUBLIC], &leaf).expect("public leaf").bytes, b"leaf");
-            let public = reader.named_rows().iter().find(|row| row.namespace == Namespace::PUBLIC).expect("public segment");
+            assert_eq!(must_some(reader.get_in(&[Namespace::PUBLIC], &leaf), "public leaf").bytes, b"leaf");
+            let public = must_some(reader.named_rows().iter().find(|row| row.namespace == Namespace::PUBLIC), "public segment");
             assert_eq!(public.temperature, Temperature::Hot);
             assert_eq!(public.count, 1);
         }

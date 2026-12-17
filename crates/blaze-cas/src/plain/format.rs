@@ -2586,7 +2586,18 @@ pub(crate) fn sorted_run<B: core::alloc::Allocator>(mut entries: Vec<Entry, B>) 
 
 #[cfg(test)]
 mod par_tests {
-    use super::*;
+    use super::{
+        ALIGN, APPEND, COMPRESSED_MANIFEST_MAGIC, CapVec, Chain, ContentId, DELTA_CHAIN_MAX,
+        DELTA_HEADER, ENTRY, Entry, Erased, FOOTER, FORMAT, Global, HEADER, HEAD_LEN, Int, Lease,
+        LostKind, LostMark, MANIFEST_COMPRESSED_HEADER, MANIFEST_COMPRESS_MIN, MANIFEST_HEADER,
+        MANIFEST_PREFIX, Manifest, ManifestDelta, NEVER, Namespace, PAR_HASH_THRESHOLD, PROBE_WINDOW,
+        Par, PlaceName, RecordRef, Retired, Root, RootFifo, Row, RowFields, RowRefused, SEGMENT_FORMAT,
+        SEGMENT_MOST, SEGMENT_ROW, SLOT, SLOT_AT, Sealed, Segment, SegmentId, Slot, SlotRead,
+        StoreError, Tag, Temperature, ZEROS, aligned, check_segment, check_segment_par, crc32c,
+        find_ranged, hash_prefix_par, record_crc, seal_entries, seal_entries_par, seal_into,
+        seal_parts, seal_parts_par, seal_segment, segment_digest, shape, slot_in, u32_at,
+    };
+    use crate::{must_err, must_ok, must_some};
     use crate::plain::{par::{Serial, ShuffledPar}, test_root};
 
     fn delta_slot(generation: u64, manifest_at: u64, bytes: &[u8]) -> Slot {
@@ -2603,7 +2614,7 @@ mod par_tests {
             index_at: HEADER.widen_to::<u64>(), count: 0, flags: 1, namespace: Namespace::LOCAL,
             generation: 1, boot: 2, touched: 0,
         };
-        Row::new(fields, 1, SEGMENT_MOST).unwrap().segment()
+        must_ok(Row::new(fields, 1, SEGMENT_MOST), "segment row").segment()
     }
 
     #[test]
@@ -2670,7 +2681,7 @@ mod par_tests {
     #[test]
     fn ranged_index_rejects_duplicate_across_probe_windows() {
         let segment = SegmentId(ContentId([9; 32]));
-        let count = u32::try_from(PROBE_WINDOW + 1).unwrap();
+        let count = must_ok(u32::try_from(PROBE_WINDOW + 1), "test value fits");
         // All prefixes are zero so the first probe starts at zero. Its
         // final key repeats in the one remaining row.
         let mut target = [0; 32];
@@ -2679,7 +2690,7 @@ mod par_tests {
             for (i, row) in out.chunks_exact_mut(ENTRY).enumerate() {
                 let ordinal = (at / ENTRY.widen_to::<u64>() + i.widen_to::<u64>()).min(PROBE_WINDOW - 1);
                 let mut id = [0; 32];
-                id[30..].copy_from_slice(&u16::try_from(ordinal).unwrap().to_be_bytes());
+                id[30..].copy_from_slice(&must_ok(u16::try_from(ordinal), "test value fits").to_be_bytes());
                 let entry = Entry { key: ContentId(id), tag: Tag(1), at: HEADER.widen_to::<u64>(), len: 0, crc: 0 };
                 row.copy_from_slice(&entry.encode_array());
             }
@@ -2710,7 +2721,7 @@ mod par_tests {
                     Namespace::LOCAL, Temperature::Warm, rows, index_at,
                     payloads.iter().copied().zip(pads.iter().copied()),
                 );
-                let mut bytes = crate::scratch_vec(usize::try_from(sealed.len).unwrap(), alloc);
+                let mut bytes = crate::scratch_vec(must_ok(usize::try_from(sealed.len), "test value fits"), alloc);
                 with (alloc = alloc) {
                     materialize_segment(&sealed, rows, &payloads, pads, &mut bytes);
                 }
@@ -2730,13 +2741,13 @@ mod par_tests {
     fn checkpoint_rejects_ambiguous_rows_and_its_own_retirement() {
         let mut m = Manifest { generation: 1, ..Manifest::default() };
         let read = |manifest: &Manifest| {
-            let bytes = manifest.encode(SEGMENT_MOST).unwrap();
+            let bytes = must_ok(manifest.encode(SEGMENT_MOST), "encode manifest record");
             Manifest::decode_checkpoint(&bytes, delta_slot(1, 0, &bytes), SEGMENT_MOST)
         };
         m.retired.push(Retired { id: 17, log: true, since_ns: 1, lost: None });
         assert!(read(&m).is_err());
         m.retired[0].log = false;
-        assert_eq!(read(&m).unwrap(), m);
+        assert_eq!(must_ok(read(&m), "decode manifest record"), m);
         m.retired.push(m.retired[0]);
         assert!(read(&m).is_err());
         m.retired.clear();
@@ -2746,14 +2757,14 @@ mod par_tests {
         });
         assert!(read(&m).is_err());
         m.roots[0].generation = 1;
-        let mut bytes = m.encode(SEGMENT_MOST).unwrap();
+        let mut bytes = must_ok(m.encode(SEGMENT_MOST), "encode manifest record");
         let mut head = delta_slot(1, 0, &bytes).encode();
         head[40] = 1;
         let crc = crc32c::crc32c(&head[..60]);
         head[60..64].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(Slot::decode(&head), SlotRead::Torn);
         // The four-byte name leaves one byte of canonical zero padding.
-        *bytes.last_mut().unwrap() = 1;
+        *must_some(bytes.last_mut(), "last record byte") = 1;
         assert!(Manifest::decode(&bytes, SEGMENT_MOST).is_err());
         m.roots.push(m.roots[0].clone());
         assert!(read(&m).is_err());
@@ -2769,18 +2780,18 @@ mod par_tests {
         let mut manifest = Manifest { generation: 1, ..Manifest::default() };
         manifest.push_segment(seg);
         manifest.retired.push(Retired { id: seg.id, log: false, since_ns: 1, lost: None });
-        let decode = |m: &Manifest| Manifest::decode(&m.encode(SEGMENT_MOST).unwrap(), SEGMENT_MOST);
+        let decode = |m: &Manifest| Manifest::decode(&must_ok(m.encode(SEGMENT_MOST), "encode manifest record"), SEGMENT_MOST);
         assert!(matches!(
             decode(&manifest),
             Err(StoreError::Manifest { what: "a live local segment is also listed as retired", at, .. })
                 if at == (MANIFEST_HEADER + SEGMENT_ROW).widen_to::<u64>()
         ));
         manifest.retired[0].log = true;
-        assert_eq!(decode(&manifest).unwrap(), manifest);
+        assert_eq!(must_ok(decode(&manifest), "decode manifest record"), manifest);
         manifest.retired[0].log = false;
         manifest.segments[0].local = false;
         manifest.segments[0].published = true;
-        assert_eq!(decode(&manifest).unwrap(), manifest);
+        assert_eq!(must_ok(decode(&manifest), "decode manifest record"), manifest);
     }
 
     #[test]
@@ -2800,17 +2811,17 @@ mod par_tests {
         base.push_segment(delta_segment(1));
         // A compressed checkpoint, then a full chain of small raw row blocks.
         base.retired.extend((100..356).map(|id| Retired { id, log: true, since_ns: 1, lost: None }));
-        let mut log = Log(base.encode(SEGMENT_MOST).unwrap());
+        let mut log = Log(must_ok(base.encode(SEGMENT_MOST), "encode manifest record"));
         assert!(log.0.starts_with(&COMPRESSED_MANIFEST_MAGIC));
         let checkpoint = delta_slot(1, 0, &log.0);
         let mut prev = checkpoint;
         let mut chain = Chain { checkpoint, chain_len: 0 };
         let mut head = [0; HEAD_LEN];
         head[SLOT_AT[1].narrow_or_stop::<usize>()..].copy_from_slice(&checkpoint.encode());
-        let first = inspect_head(&head, &mut log).unwrap();
+        let first = must_some(inspect_head(&head, &mut log), "inspect head");
         assert!(!first.recovered);
-        assert_eq!(first.committed.unwrap().generation, 1);
-        let last = u8::try_from(DELTA_CHAIN_MAX + 1).unwrap();
+        assert_eq!(must_some(first.committed, "committed generation").generation, 1);
+        let last = must_ok(u8::try_from(DELTA_CHAIN_MAX + 1), "test value fits");
         for seed in 2..=last {
             let mut next = base.clone();
             next.generation += 1;
@@ -2820,7 +2831,7 @@ mod par_tests {
                 next.retired.push(Retired { id: delta_segment(1).id, log: false, since_ns: 1, lost: None });
             }
             let delta = ManifestDelta::between(&base, &next, prev, chain);
-            let bytes = delta.encode(SEGMENT_MOST).unwrap();
+            let bytes = must_ok(delta.encode(SEGMENT_MOST), "encode manifest record");
             prev = delta_slot(next.generation, prev.log_end(), &bytes);
             chain = delta.chain;
             log.0.resize(prev.manifest_at.narrow_or_stop::<usize>(), 0);
@@ -2828,9 +2839,9 @@ mod par_tests {
             let at = SLOT_AT[(prev.generation % 2).narrow_or_stop::<usize>()].narrow_or_stop::<usize>();
             head[at..at + SLOT].copy_from_slice(&prev.encode());
             base = next;
-            let whole = inspect_head(&head, &mut log).unwrap();
+            let whole = must_some(inspect_head(&head, &mut log), "inspect head");
             assert!(!whole.recovered);
-            let summary = whole.committed.unwrap();
+            let summary = must_some(whole.committed, "committed generation");
             assert_eq!((summary.generation, summary.log), (base.generation, 17));
             assert!(summary.active_segments().eq(base.segments.iter().map(|s| s.id)));
             assert!(summary.retired_segments().eq(base.retired.iter().filter(|r| !r.log).map(|r| r.id)));
@@ -2839,18 +2850,18 @@ mod par_tests {
         let mut torn = head;
         let tip = SLOT_AT[(prev.generation % 2).narrow_or_stop::<usize>()].narrow_or_stop::<usize>();
         torn[tip + SLOT - 1] ^= 1;
-        let older = inspect_head(&torn, &mut log).unwrap();
+        let older = must_some(inspect_head(&torn, &mut log), "inspect head");
         assert!(older.recovered);
-        assert_eq!(older.committed.unwrap().generation, prev.generation - 1);
-        let end = log.0.pop().unwrap();
-        let older = inspect_head(&head, &mut log).unwrap();
+        assert_eq!(must_some(older.committed, "committed generation").generation, prev.generation - 1);
+        let end = must_some(log.0.pop(), "last record byte");
+        let older = must_some(inspect_head(&head, &mut log), "inspect head");
         assert!(older.recovered);
-        assert_eq!(older.committed.unwrap().generation, prev.generation - 1);
+        assert_eq!(must_some(older.committed, "committed generation").generation, prev.generation - 1);
         log.0.push(end);
         log.0[prev.manifest_at.narrow_or_stop::<usize>()] ^= 1;
-        let older = inspect_head(&head, &mut log).unwrap();
+        let older = must_some(inspect_head(&head, &mut log), "inspect head");
         assert!(older.recovered);
-        assert_eq!(older.committed.unwrap().generation, prev.generation - 1);
+        assert_eq!(must_some(older.committed, "committed generation").generation, prev.generation - 1);
         log.0[prev.manifest_at.narrow_or_stop::<usize>()] ^= 1;
         log.0[0] ^= 1;
         assert!(inspect_head(&head, &mut log).is_none(), "both tips depend on the damaged checkpoint");
@@ -2871,7 +2882,7 @@ mod par_tests {
             base.retired.push(Retired { id: u64::from(i), log: i == 2, since_ns: 3, lost: None });
             base.root_ghosts.push(ContentId([i % 2; 32]));
         }
-        let prev = delta_slot(4, ALIGN, &base.encode(SEGMENT_MOST).unwrap());
+        let prev = delta_slot(4, ALIGN, &must_ok(base.encode(SEGMENT_MOST), "encode manifest record"));
         let chain = Chain { checkpoint: prev, chain_len: 0 };
         let mut next = base.clone();
         next.generation += 1;
@@ -2891,9 +2902,9 @@ mod par_tests {
         assert_eq!(base.delta_segment_checksum(&delta), next.segment_set_checksum());
         assert_eq!(delta.added.segments.len(), 2);
         assert_eq!(delta.added.roots.len(), 1);
-        let bytes = delta.encode(SEGMENT_MOST).unwrap();
+        let bytes = must_ok(delta.encode(SEGMENT_MOST), "encode manifest record");
         let slot = delta_slot(5, prev.log_end(), &bytes);
-        let read = || ManifestDelta::decode(&bytes, slot, SEGMENT_MOST).unwrap();
+        let read = || must_ok(ManifestDelta::decode(&bytes, slot, SEGMENT_MOST), "decode manifest record");
         assert_eq!(read().prev, prev);
         assert_eq!(read().chain, Chain { checkpoint: prev, chain_len: 1 });
         let mut live = base.clone();
@@ -2901,7 +2912,7 @@ mod par_tests {
         bad.ghosts.inserted[0] = 100;
         assert!(live.apply_delta(bad).is_err());
         assert_eq!(live, base);
-        live.apply_delta(read()).unwrap();
+        must_ok(live.apply_delta(read()), "apply delta");
         assert_eq!(live, next);
         assert_eq!(live.segment_set_checksum(), next.segment_set_checksum());
         assert!(live.apply_delta(read()).is_err());
@@ -2929,7 +2940,7 @@ mod par_tests {
             name: "root".to_owned(), key: ContentId([1; 32]),
             generation: 1, expires_ns: NEVER, fifo: RootFifo::default(),
         });
-        let prev = delta_slot(1, 0, &base.encode(SEGMENT_MOST).unwrap());
+        let prev = delta_slot(1, 0, &must_ok(base.encode(SEGMENT_MOST), "encode manifest record"));
         let new = || ManifestDelta::new(prev, Chain { checkpoint: prev, chain_len: 0 });
         let mut segment = new();
         segment.push_segment(delta_segment(1));
@@ -2947,9 +2958,9 @@ mod par_tests {
         active_segment.retired.inserted.push(APPEND);
         active_segment.added.retired.push(Retired { id: base.segments[0].id, log: false, since_ns: 0, lost: None });
         for delta in [segment, repeated, root, active_log, active_segment] {
-            let bytes = delta.encode(SEGMENT_MOST).unwrap();
+            let bytes = must_ok(delta.encode(SEGMENT_MOST), "encode manifest record");
             let slot = delta_slot(2, prev.log_end(), &bytes);
-            let decoded = ManifestDelta::decode(&bytes, slot, SEGMENT_MOST).unwrap();
+            let decoded = must_ok(ManifestDelta::decode(&bytes, slot, SEGMENT_MOST), "decode manifest record");
             assert!(live.apply_delta(decoded).is_err());
             assert_eq!(live, base);
         }
@@ -2965,13 +2976,13 @@ mod par_tests {
             name: "a".repeat(MANIFEST_COMPRESS_MIN), key: ContentId([1; 32]),
             generation: 2, expires_ns: NEVER, fifo: RootFifo::default(),
         });
-        let checkpoint = delta.added.encode(SEGMENT_MOST).unwrap();
+        let checkpoint = must_ok(delta.added.encode(SEGMENT_MOST), "encode manifest record");
         assert!(checkpoint.starts_with(&COMPRESSED_MANIFEST_MAGIC));
-        let mut bytes = delta.encode(SEGMENT_MOST).unwrap();
+        let mut bytes = must_ok(delta.encode(SEGMENT_MOST), "encode manifest record");
         let edits = DELTA_HEADER + checkpoint.len();
         assert_eq!(&bytes[DELTA_HEADER..edits], checkpoint.as_slice());
         let decode = |record: &[u8]| ManifestDelta::decode(record, delta_slot(2, prev.log_end(), record), SEGMENT_MOST);
-        assert_eq!(decode(&bytes).unwrap().added, delta.added);
+        assert_eq!(must_ok(decode(&bytes), "decode manifest record").added, delta.added);
         // Segment and root removal counts, root index and name length, then UTF-8.
         let invalid = edits + 4 + 4 + 4 + 2 + 1;
         bytes[invalid] = 0xff;
@@ -2983,7 +2994,7 @@ mod par_tests {
         let prev = delta_slot(1, 0, &[0; MANIFEST_HEADER]);
         let mut delta = ManifestDelta::new(prev, Chain { checkpoint: prev, chain_len: 0 });
         delta.push_segment(delta_segment(1));
-        let bytes = delta.encode(SEGMENT_MOST).unwrap();
+        let bytes = must_ok(delta.encode(SEGMENT_MOST), "encode manifest record");
         let decode = |record: &[u8]| ManifestDelta::decode(record, delta_slot(2, prev.log_end(), record), SEGMENT_MOST);
         assert!(decode(&bytes).is_ok());
         for end in 0..bytes.len() {
@@ -2996,7 +3007,7 @@ mod par_tests {
         }
         let tip = delta_slot(2, prev.log_end(), &bytes);
         let next = ManifestDelta::new(tip, delta.chain);
-        let mut record = next.encode(SEGMENT_MOST).unwrap();
+        let mut record = must_ok(next.encode(SEGMENT_MOST), "encode manifest record");
         // Keep the child adjacent to its parent but leave a hole after the checkpoint.
         record[36..44].copy_from_slice(&(tip.manifest_at + ALIGN).to_le_bytes());
         let slot = delta_slot(3, tip.log_end() + ALIGN, &record);
@@ -3022,7 +3033,7 @@ mod par_tests {
         let mut manifest = Manifest::default();
         manifest.generation = 1;
         manifest.retired.extend((0..256).map(|id| Retired { id, log: false, lost: None, since_ns: 1 }));
-        let mut blpc = manifest.encode(SEGMENT_MOST).unwrap();
+        let mut blpc = must_ok(manifest.encode(SEGMENT_MOST), "encode manifest record");
         assert_eq!(&blpc[..4], &COMPRESSED_MANIFEST_MAGIC);
         blpc[4..8].copy_from_slice(&(MIN_FORMAT_FOR_BLPC_AND_TEMPERATURE - 1).to_le_bytes());
         assert!(matches!(Manifest::decode(&blpc, SEGMENT_MOST), Err(StoreError::Format { found: 6, wanted: FORMAT, .. })));
@@ -3073,12 +3084,12 @@ mod par_tests {
         let mut manifest = Manifest::default();
         manifest.generation = 17;
         manifest.retired.extend((0..256).map(|id| Retired { id, log: false, lost: None, since_ns: 17 }));
-        let bytes = manifest.encode(SEGMENT_MOST).unwrap();
+        let bytes = must_ok(manifest.encode(SEGMENT_MOST), "encode manifest record");
         assert_eq!(&bytes[..4], &COMPRESSED_MANIFEST_MAGIC);
         assert_eq!(u32_at(&bytes, 4), FORMAT);
         assert_eq!(PlaceName::THIS.as_str(), "f8s4");
         assert!(bytes.len() * 2 < MANIFEST_HEADER + 256 * 24);
-        assert_eq!(Manifest::decode(&bytes, SEGMENT_MOST).unwrap(), manifest);
+        assert_eq!(must_ok(Manifest::decode(&bytes, SEGMENT_MOST), "decode manifest record"), manifest);
         let mut malformed = bytes;
         let last = malformed.len() - 1;
         assert!(matches!(Manifest::decode(&malformed[..last], SEGMENT_MOST), Err(StoreError::Manifest { .. })));
@@ -3107,7 +3118,7 @@ mod par_tests {
                     state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
                     bytes.push(state.to_be_bytes()[0] ^ j.to_le_bytes()[0]);
                 }
-                items.push((key, Tag(u16::try_from(i % 7 + 1).unwrap()), start..bytes.len()));
+                items.push((key, Tag(must_ok(u16::try_from(i % 7 + 1), "test value fits")), start..bytes.len()));
             }
         }
         items.sort_unstable_by_key(|row| row.0);
@@ -3118,13 +3129,13 @@ mod par_tests {
         with (alloc = alloc) {
             for (key, tag, range) in items.iter() {
                 let payload = &bytes[range.clone()];
-                let len = u32::try_from(payload.len()).expect("len fits");
+                let len = must_ok(u32::try_from(payload.len()), "len fits");
                 let end = at + u64::from(len);
                 let padded = aligned(end);
                 let crc = record_crc(key, *tag, payload);
                 entries.push(Entry { key: *key, tag: *tag, at, len, crc });
                 payloads.push(payload);
-                pads.push(u8::try_from(padded - end).expect("pad fits"));
+                pads.push(must_ok(u8::try_from(padded - end), "pad fits"));
                 at = padded;
             }
         }
@@ -3252,7 +3263,7 @@ mod par_tests {
                 assert_eq!(got_par.described, want.described, "case {case_idx} par described");
                 assert_eq!(got_par.len, want.len, "case {case_idx} par len");
 
-                let total = usize::try_from(got_par.len).expect("segment len fits");
+                let total = must_ok(usize::try_from(got_par.len), "segment len fits");
                 let mut seg_bytes = crate::scratch_vec(total, alloc);
                 with (alloc = alloc) {
                     materialize_segment(&got_par, entries, slice_refs, pad_refs, &mut seg_bytes);
@@ -3270,16 +3281,16 @@ mod par_tests {
                 assert_eq!(whole.described, want.described, "case {case_idx} contiguous digest");
                 assert_eq!(contiguous.as_slice(), seg_bytes.as_slice(), "case {case_idx} contiguous layout");
 
-                let checked_serial = check_segment(seg_bytes.as_slice()).expect("serial check passes");
-                let checked_par = check_segment_par(seg_bytes.as_slice(), &par, &root).expect("par check passes");
+                let checked_serial = must_ok(check_segment(seg_bytes.as_slice()), "serial check passes");
+                let checked_par = must_ok(check_segment_par(seg_bytes.as_slice(), &par, &root), "par check passes");
                 assert_eq!(checked_par, checked_serial, "case {case_idx} check_segment_par matches serial");
                 assert_eq!(checked_par, want.described, "case {case_idx} described matches sealed");
 
                 // Negative control: flip one bit in the middle and verify both serial and parallel reject identically.
                 let mid = seg_bytes.len() / 2;
                 seg_bytes[mid] ^= 0x80;
-                let err_serial = check_segment(seg_bytes.as_slice()).expect_err("serial rejects corrupted byte");
-                let err_par = check_segment_par(seg_bytes.as_slice(), &par, &root).expect_err("par rejects corrupted byte");
+                let err_serial = must_err(check_segment(seg_bytes.as_slice()), "serial rejects corrupted byte");
+                let err_par = must_err(check_segment_par(seg_bytes.as_slice(), &par, &root), "par rejects corrupted byte");
                 assert_eq!(err_par, err_serial, "case {case_idx} error matches serial");
             });
         }

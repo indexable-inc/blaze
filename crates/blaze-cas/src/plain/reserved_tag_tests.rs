@@ -25,7 +25,7 @@ use blaze_mem::Frame;
 use super::core::{GRACE_NS, LEASE_NS, Plant, ROOT_LIFE_NS};
 use super::index_tests::{World, key, readable, value};
 use super::test_root;
-use crate::Key;
+use crate::{Key, must_ok};
 
 const MINUTE: Duration = Duration::from_secs(60);
 /// The owner's record, named by a real index.
@@ -128,7 +128,7 @@ fn history(tag: Tag, root: &Frame) -> Result<Walk, String> {
 #[test]
 fn an_expansion_record_is_not_followed_as_an_index() {
     let root = test_root();
-    let walk = history(ReservedTag::Expansion.tag(), &root).expect("the history runs");
+    let walk = must_ok(history(ReservedTag::Expansion.tag(), &root), "the history runs");
     assert_eq!(walk, Walk::Refused, "an expansion record named where an index belongs was not refused");
     std::println!("reserved tags: an expansion named as an index is refused");
 }
@@ -140,7 +140,7 @@ fn an_expansion_record_is_not_followed_as_an_index() {
 #[test]
 fn the_oracle_catches_an_expansion_under_the_index_tag() {
     let root = test_root();
-    let walk = history(SHARED_BEFORE, &root).expect("the history runs");
+    let walk = must_ok(history(SHARED_BEFORE, &root), "the history runs");
     assert_eq!(walk, Walk::Followed, "the shared value was not followed: the oracle cannot see the bug");
     std::println!("reserved tags control: the shared value is followed");
 }
@@ -173,8 +173,12 @@ fn the_walk_follows_exactly_what_the_registry_calls_an_index() {
 fn every_reserved_tag_round_trips_through_the_store() {
     let root = test_root();
     let mut w = World { sim: Sim::new(71, Faults::default()), next: 0, plant: Plant::None, root: &root };
-    let tagged: Vec<(u32, ReservedTag)> = ReservedTag::ALL.iter().enumerate().map(|(at, it)| (40_000 + u32::try_from(at).unwrap(), *it)).collect();
-    w.command(
+    let tagged: Vec<(u32, ReservedTag)> = ReservedTag::ALL
+        .iter()
+        .enumerate()
+        .map(|(at, it)| (40_000 + must_ok(u32::try_from(at), "reserved tag index fits u32"), *it))
+        .collect();
+    must_ok(w.command(
         &[],
         |store| {
             for &(n, tag) in &tagged {
@@ -183,9 +187,8 @@ fn every_reserved_tag_round_trips_through_the_store() {
             Ok(())
         },
         false,
-    )
-    .expect("the command commits");
-    let r = w.open(Plant::None).expect("a reader opens");
+    ), "the command commits");
+    let r = must_ok(w.open(Plant::None), "a reader opens");
     for &(n, tag) in &tagged {
         let got = r.get(&key(n)).unwrap_or_else(|| panic!("the {} record does not read back", tag.name()));
         assert_eq!((got.tag, got.namespace, got.bytes), (tag.tag(), Namespace::LOCAL, &value(n)[..]), "the {} record", tag.name());

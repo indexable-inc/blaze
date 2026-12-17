@@ -20,7 +20,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::{
     AnswerError, AnswerView, CellDigest, CellNo, Commit, DEFINE_BYTES, Effects, Flags, Health, LinesKey, Plant, ROW_FIXED_BYTES, RowIn, SegmentKind, Serial, TaskId, TreeDigest, Write,
-    compact, has_findings, nothing_changed, summary_of,
+    compact, has_findings, must_ok, must_some, nothing_changed, summary_of,
 };
 
 /// The simulation's one heap: what [`alloc`] and [`shared`] hand out.
@@ -57,15 +57,15 @@ const BODIES: usize = 12;
 const TAGS: usize = 3;
 
 fn body(i: usize) -> Name {
-    Name { kind: Kind::BodyCheck, subject: ContentId([u8::try_from(i).expect("body index fits in u8") + 1; 32]) }
+    Name { kind: Kind::BodyCheck, subject: ContentId([must_ok(u8::try_from(i), "body index fits in u8") + 1; 32]) }
 }
 
 fn file(i: usize) -> Name {
-    Name { kind: Kind::FileItems, subject: ContentId([u8::try_from(i).expect("file index fits in u8") + 101; 32]) }
+    Name { kind: Kind::FileItems, subject: ContentId([must_ok(u8::try_from(i), "file index fits in u8") + 101; 32]) }
 }
 
 fn tag(t: usize) -> Cell {
-    Cell([u8::try_from(t).expect("cell tag fits in u8") + 1; 16])
+    Cell([must_ok(u8::try_from(t), "cell tag fits in u8") + 1; 16])
 }
 
 // Every generated value shares its first twenty bytes with absence. A suffix-only change
@@ -160,14 +160,14 @@ fn draw_request(tape: &Tape, model: &Model, serial: u64) -> Request {
         }
         let row = Draft {
             file: tape.index(2, "file"),
-            stage: u8::try_from(tape.below(6, "stage")).expect("stage draw fits in u8"),
-            wave: u16::try_from(tape.below(4, "wave")).expect("wave draw fits in u16"),
+            stage: must_ok(u8::try_from(tape.below(6, "stage")), "stage draw fits in u8"),
+            wave: must_ok(u16::try_from(tape.below(4, "wave")), "wave draw fits in u16"),
             flags,
-            key: u8::try_from(tape.below(250, "key")).expect("key draw fits in u8"),
-            out: u8::try_from(tape.below(250, "out")).expect("output draw fits in u8"),
-            source: u8::try_from(tape.below(250, "source")).expect("source draw fits in u8"),
-            findings: u32::try_from(tape.below(3, "findings")).expect("findings draw fits in u32"),
-            record: 1 + u8::try_from(tape.below(250, "record")).expect("record draw fits in u8"),
+            key: must_ok(u8::try_from(tape.below(250, "key")), "key draw fits in u8"),
+            out: must_ok(u8::try_from(tape.below(250, "out")), "output draw fits in u8"),
+            source: must_ok(u8::try_from(tape.below(250, "source")), "source draw fits in u8"),
+            findings: must_ok(u32::try_from(tape.below(3, "findings")), "findings draw fits in u32"),
+            record: 1 + must_ok(u8::try_from(tape.below(250, "record")), "record draw fits in u8"),
             reads,
             defines,
         };
@@ -175,16 +175,16 @@ fn draw_request(tape: &Tape, model: &Model, serial: u64) -> Request {
     }
     let mut tree = [0u8; 32];
     tree[..8].copy_from_slice(&serial.to_le_bytes());
-    tree[8] = u8::try_from(tape.below(4, "tree")).expect("tree draw fits in u8");
+    tree[8] = must_ok(u8::try_from(tape.below(4, "tree")), "tree draw fits in u8");
     let mut lines = [0u8; 32];
-    lines[0] = u8::try_from(tape.below(256, "lines")).expect("lines draw fits in u8");
-    let summary = (0..u8::try_from(tape.below(9, "summary")).expect("summary draw fits in u8")).collect();
+    lines[0] = must_ok(u8::try_from(tape.below(256, "lines")), "lines draw fits in u8");
+    let summary = (0..must_ok(u8::try_from(tape.below(9, "summary")), "summary draw fits in u8")).collect();
     let owed_cells = match model.cells.is_empty() || !tape.one_in(3, "owe cells") {
         true => None,
         false => {
             let mut set: BTreeMap<u32, u64> = BTreeMap::new();
             for _ in 0..tape.below(4, "owed cells") {
-                let cell = u32::try_from(tape.index(model.cells.len(), "owed cell")).expect("cell index fits in u32");
+                let cell = must_ok(u32::try_from(tape.index(model.cells.len(), "owed cell")), "cell index fits in u32");
                 set.insert(cell, 1 + tape.below(serial, "owed at"));
             }
             Some(set.into_iter().collect())
@@ -234,7 +234,7 @@ impl Model {
     }
 
     fn task_of(&self, name: &Name) -> Option<u32> {
-        self.tasks.iter().position(|one| one == name).map(|at| u32::try_from(at).expect("task index fits in u32"))
+        self.tasks.iter().position(|one| one == name).map(|at| must_ok(u32::try_from(at), "task index fits in u32"))
     }
 
     fn task(&mut self, name: Name) -> u32 {
@@ -242,23 +242,23 @@ impl Model {
             Some(id) => id,
             None => {
                 self.tasks.push(name);
-                u32::try_from(self.tasks.len()).expect("task count fits in u32") - 1
+                must_ok(u32::try_from(self.tasks.len()), "task count fits in u32") - 1
             }
         }
     }
 
     fn cell(&mut self, definer: u32, cell: [u8; 16]) -> u32 {
         match self.cells.iter().position(|one| *one == (definer, cell)) {
-            Some(at) => u32::try_from(at).expect("cell index fits in u32"),
+            Some(at) => must_ok(u32::try_from(at), "cell index fits in u32"),
             None => {
                 self.cells.push((definer, cell));
-                u32::try_from(self.cells.len()).expect("cell count fits in u32") - 1
+                must_ok(u32::try_from(self.cells.len()), "cell count fits in u32") - 1
             }
         }
     }
 
     fn digest(&self, cell: u32) -> [u8; 32] {
-        let (definer, _) = self.cells[usize::try_from(cell).expect("cell index fits in usize")];
+        let (definer, _) = self.cells[must_ok(usize::try_from(cell), "cell index fits in usize")];
         self.rows.get(&definer).and_then(|row| row.defines.get(&cell)).copied().unwrap_or(ABSENT)
     }
 
@@ -282,7 +282,7 @@ impl Model {
             match op {
                 Op::Retire { task } => {
                     let id = self.task(body(*task));
-                    let old = self.rows.remove(&id).expect("a retire is drawn only for a row");
+                    let old = must_some(self.rows.remove(&id), "a retire is drawn only for a row");
                     for (cell, was) in old.defines {
                         if was != ABSENT {
                             self.moved.insert(cell, serial);
@@ -320,7 +320,7 @@ impl Model {
         }
         for id in made {
             let saw = self.rows[&id].reads.iter().map(|cell| self.digest(*cell)).collect();
-            self.rows.get_mut(&id).expect("made above").saw = saw;
+            must_some(self.rows.get_mut(&id), "made above").saw = saw;
         }
         if let Some(cells) = &req.owed_cells {
             self.owed_cells = cells.iter().copied().collect();
@@ -414,16 +414,16 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
     view.verify().map_err(refused("the answer's keys are out of order"))?;
     oracle(view.serial().0 == model.serial, || format!("{at}: serial {} is not the model's {}", view.serial().0, model.serial))?;
     oracle(view.tree().0 == model.tree && view.lines().0 == model.lines && view.summary() == &model.summary[..], || format!("{at}: the root's tree, lines or summary is not the model's"))?;
-    let tasks = u32::try_from(model.tasks.len()).expect("task count fits in u32");
-    let cells = u32::try_from(model.cells.len()).expect("cell count fits in u32");
+    let tasks = must_ok(u32::try_from(model.tasks.len()), "task count fits in u32");
+    let cells = must_ok(u32::try_from(model.cells.len()), "cell count fits in u32");
     oracle(view.tasks() == tasks, || format!("{at}: {} task ids, the model has {tasks}", view.tasks()))?;
     for (i, name) in model.tasks.iter().enumerate() {
-        let task = TaskId(u32::try_from(i).expect("task index fits in u32"));
+        let task = TaskId(must_ok(u32::try_from(i), "task index fits in u32"));
         oracle(view.name(task) == Some(*name) && view.task(name) == Some(task), || format!("{at}: task {i}'s name does not map both ways"))?;
     }
     oracle(view.cells() == cells, || format!("{at}: {} cells, the model has {cells}", view.cells()))?;
     for (i, (definer, cell)) in model.cells.iter().enumerate() {
-        let no = CellNo(u32::try_from(i).expect("cell index fits in u32"));
+        let no = CellNo(must_ok(u32::try_from(i), "cell index fits in u32"));
         oracle(view.cell_key(no) == Some((TaskId(*definer), Cell(*cell))) && view.cell_of(TaskId(*definer), &Cell(*cell)) == Some(no), || format!("{at}: cell {i} does not map both ways"))?;
     }
     for t in 0..tasks {
@@ -603,7 +603,7 @@ fn move_back(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         model.apply(req);
         compare(&store.open(plant).map_err(refused("open"))?, &model, &at)?;
     }
-    let r = model.task_of(&body(1)).expect("R was named");
+    let r = must_some(model.task_of(&body(1)), "R was named");
     oracle(model.stands(r) == Some(false), || String::from("the model lets R stand after X moved back"))?;
     let retire_reader = request(StdVec::from([Op::Retire { task: 1 }]), 6);
     let effects = {
@@ -697,12 +697,12 @@ fn a_scrub_names_the_corrupt_child_of_an_unchanged_root() {
         let effects = commit_request(&AnswerView::empty(Plant::None, shared()), &request, Plant::None).map_err(refused("commit"))?;
         let mut store = Store::default();
         store.write(&effects, effects.writes().len());
-        let root = store.root.as_deref().expect("committed root");
+        let root = must_some(store.root.as_deref(), "committed root");
         let directory = crate::RootView::parse(root).map_err(refused("parse root"))?;
         directory.scrub(|one| store.segments.get(&one.id.0).map(|bytes| &bytes[..]), shared()).map_err(refused("scrub intact answer"))?;
         let index = tape.index(directory.segments().len(), "damaged segment");
-        let child = directory.segments().nth(index).expect("chosen directory entry");
-        let bytes = store.segments.get_mut(&child.id.0).expect("committed child");
+        let child = must_some(directory.segments().nth(index), "chosen directory entry");
+        let bytes = must_some(store.segments.get_mut(&child.id.0), "committed child");
         let at = tape.index(bytes.len(), "damaged byte");
         bytes[at] ^= 1 << tape.below(8, "damaged bit");
         let same_tree = nothing_changed(root, &TreeDigest(request.tree)).map_err(refused("read root"))?;
@@ -777,13 +777,13 @@ impl Mix {
     }
 
     fn below(&mut self, n: usize) -> usize {
-        let value = self.next() % u64::try_from(n).expect("draw bound fits in u64");
-        usize::try_from(value).expect("draw is below the usize bound")
+        let value = self.next() % must_ok(u64::try_from(n), "draw bound fits in u64");
+        must_ok(usize::try_from(value), "draw is below the usize bound")
     }
 }
 
 fn count_as_f64(count: usize) -> f64 {
-    let value = u64::try_from(count).expect("count fits in u64");
+    let value = must_ok(u64::try_from(count), "count fits in u64");
     if value == 0 {
         return 0.0;
     }
@@ -820,14 +820,14 @@ fn size_of_the_answer() {
     let mut tasks = StdVec::with_capacity(ROWS);
     for i in 0..ROWS {
         let mut subject = [0u8; 32];
-        subject[..8].copy_from_slice(&u64::try_from(i).expect("task index fits in u64").to_le_bytes());
-        tasks.push(commit.task(Name { kind: Kind::BodyCheck, subject: ContentId(subject) }).expect("a task id"));
+        subject[..8].copy_from_slice(&must_ok(u64::try_from(i), "task index fits in u64").to_le_bytes());
+        tasks.push(must_ok(commit.task(Name { kind: Kind::BodyCheck, subject: ContentId(subject) }), "a task id"));
     }
-    let file = commit.task(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("a file id");
+    let file = must_ok(commit.task(Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }), "a file id");
     let mut cells = StdVec::with_capacity(CELLS);
     for c in 0..CELLS {
-        let tag = u8::try_from(c / ROWS).expect("cell tag fits in u8") + 1;
-        cells.push(commit.cell(tasks[c % ROWS], Cell([tag; 16])).expect("a cell number"));
+        let tag = must_ok(u8::try_from(c / ROWS), "cell tag fits in u8") + 1;
+        cells.push(must_ok(commit.cell(tasks[c % ROWS], Cell([tag; 16])), "a cell number"));
     }
     let mut seen = StdVec::from_iter(core::iter::repeat(false).take(CELLS));
     for (t, task) in tasks.iter().enumerate() {
@@ -855,13 +855,13 @@ fn size_of_the_answer() {
             defines.push((cells[c], CellDigest(d)));
         }
         let row = RowIn { key: Key(ContentId([1; 32])), out: ContentId([2; 32]), file, stage: 5, wave: 0, flags: Flags(0), source: ContentId([3; 32]), findings: 0, record: Key(ContentId([4; 32])) };
-        commit.put_row(*task, &row, &reads, &defines).expect("a row");
+        must_ok(commit.put_row(*task, &row, &reads, &defines), "a row");
     }
-    let effects = commit.finish(&TreeDigest([9; 32]), b"24000 rows", &LinesKey([8; 32])).expect("the commit");
+    let effects = must_ok(commit.finish(&TreeDigest([9; 32]), b"24000 rows", &LinesKey([8; 32])), "the commit");
     let mut store = Store::default();
     let all = effects.writes().len();
     store.write(&effects, all);
-    let view = store.open(Plant::None).expect("the answer opens");
+    let view = must_ok(store.open(Plant::None), "the answer opens");
     let rows = view.rows_bytes();
     assert_eq!(rows.rows, ROWS);
     assert_eq!(rows.read_count, ROWS * READS);
@@ -880,6 +880,6 @@ fn size_of_the_answer() {
         }
     }
     assert!(total > 0);
-    let r = view.task(&Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }).expect("the file");
+    let r = must_some(view.task(&Name { kind: Kind::FileItems, subject: ContentId([0xEE; 32]) }), "the file");
     assert_eq!(r, file);
 }

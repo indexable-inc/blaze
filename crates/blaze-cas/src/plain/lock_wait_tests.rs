@@ -25,7 +25,7 @@ use super::{
     core::{LockStep, LockWaited, Plain, PlainConfig, TAGS},
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 const FIRST_NS: u64 = 100_000;
 const MOST_NS: u64 = 2_000_000;
@@ -40,7 +40,7 @@ fn cfg(nonce: u64, lock_step: LockStep, root: &Frame) -> PlainConfig<&Frame> {
     let mut reads = Vec::new_in(root);
     reads.push(Namespace::LOCAL);
     PlainConfig {
-        dir: FileName::new("plain").expect("a name"),
+        dir: must_some(FileName::new("plain"), "a name"),
         tags: TAGS,
         cap_bytes: u64::MAX,
         boot: 1,
@@ -55,7 +55,7 @@ fn cfg(nonce: u64, lock_step: LockStep, root: &Frame) -> PlainConfig<&Frame> {
 }
 
 fn flip_file() -> FileName {
-    FileName::new("plain/flip").expect("a name")
+    must_some(FileName::new("plain/flip"), "a name")
 }
 
 /// Runs `store` until nothing of it is in flight, or `polls` polls; whether it settled.
@@ -84,9 +84,9 @@ fn committing_under_a_held_lock<'f>(sim: &mut Sim, nonce: u64, lock_step: LockSt
     store.open_whole(&mut effects);
     assert!(drive(sim, &mut store, &mut effects, 10_000), "the open settles");
     assert!(store.ready(), "the open ends ready: {:?}", store.broken());
-    store.put(Key(ContentId::of("lock wait test", b"one")), Namespace::LOCAL, Tag(1), b"the record").expect("a put");
+    must_ok(store.put(Key(ContentId::of("lock wait test", b"one")), Namespace::LOCAL, Tag(1), b"the record"), "a put");
     sim.hold_lock(&flip_file(), LockMode::Exclusive);
-    store.commit(&[], sim.wall_ns(), &mut effects).expect("a commit is asked");
+    must_ok(store.commit(&[], sim.wall_ns(), &mut effects), "a commit is asked");
     (store, effects)
 }
 
@@ -152,7 +152,7 @@ fn a_commit_lands_within_one_step_of_the_locks_release() {
         assert!(matches!(store.take_committed(), Some(Ok(_))), "seed {seed}: the commit lands: {:?}", store.broken());
         let waited = store.lock_waited();
         assert!(waited.asks >= 5, "seed {seed}: {waited:?}");
-        assert!(waited.ns >= u64::try_from(held.as_nanos()).unwrap() / 2, "seed {seed}: {waited:?} for a hold of {held:?}");
+        assert!(waited.ns >= must_ok(u64::try_from(held.as_nanos()), "hold duration fits in u64 nanoseconds") / 2, "seed {seed}: {waited:?} for a hold of {held:?}");
         // From the release to the end: at most one step, then the flip's own effects.
         let after = sim.now() - released;
         assert!(after < Duration::from_millis(2) + Duration::from_secs(1), "seed {seed}: {after:?} after the release");

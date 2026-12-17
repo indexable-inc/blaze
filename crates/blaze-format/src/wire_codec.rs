@@ -2234,11 +2234,17 @@ fn lz_rans4_decode<A: Allocator + Copy>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Vec as OwnVec;
+    use blaze_own::{Alloc, AllocFailure, Vec as OwnVec};
     use blaze_sim::Config;
 
-    use super::*;
-    use crate::{Own, Record, Slice, Writer, WriterOpts, open, record};
+    use super::{
+        DecodePlant, EncodedMeta, FLAG_AARCH64_BCJ_TRANSPOSE, FLAG_X86_64_BCJ, HEADER_LEN,
+        Method, PayloadKind, VERSION, WireCodecError, decode_fastlanes_u32, decode_fastlanes_u64,
+        decode_payload, decode_payload_inner, decode_record, decode_typed_record, encode_fastlanes_u32,
+        encode_fastlanes_u64, encode_payload, inspect_code_frame, lz_rans4_encode, rans4_encode_into,
+        usize_to_u64,
+    };
+    use crate::{Own, Record, Slice, Writer, WriterOpts, must_ok, open, record};
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
@@ -2246,20 +2252,20 @@ mod tests {
 
     /// Encode an AArch64 `BL` instruction calling `target_word` from `pc_word`.
     fn aarch64_bl(pc_word: usize, target_word: isize) -> u32 {
-        let rel = i32::try_from(target_word - pc_word.cast_signed()).expect("test branch displacement");
+        let rel = must_ok(i32::try_from(target_word - pc_word.cast_signed()), "test branch displacement");
         0x9400_0000 | (rel.cast_unsigned() & 0x03FF_FFFF)
     }
 
     /// Encode an AArch64 `B` instruction jumping to `target_word` from `pc_word`.
     fn aarch64_b(pc_word: usize, target_word: isize) -> u32 {
-        let rel = i32::try_from(target_word - pc_word.cast_signed()).expect("test branch displacement");
+        let rel = must_ok(i32::try_from(target_word - pc_word.cast_signed()), "test branch displacement");
         0x1400_0000 | (rel.cast_unsigned() & 0x03FF_FFFF)
     }
 
     /// Encode an AArch64 `ADRP Xd, target_page` at instruction word index `pc_word`.
     fn aarch64_adrp(pc_word: usize, target_page: isize, rd: u32) -> u32 {
         let pc_page = (pc_word >> 10).cast_signed();
-        let rel_page = i32::try_from(target_page - pc_page).expect("test page delta").cast_unsigned() & 0x1F_FFFF;
+        let rel_page = must_ok(i32::try_from(target_page - pc_page), "test page delta").cast_unsigned() & 0x1F_FFFF;
         let immlo = rel_page & 0x3;
         let immhi = (rel_page >> 2) & 0x7_FFFF;
         0x9000_0000 | (immlo << 29) | (immhi << 5) | (rd & 0x1F)
@@ -2276,7 +2282,7 @@ mod tests {
                 0xA9BF_7BFD_u32,
                 0x9100_03FD_u32,
                 aarch64_adrp(pc + 2, 0x120 + (b % 4).cast_signed(), 0),
-                0x9101_0000_u32 | ((u32::try_from(b).expect("test offset") & 0xF) << 10), // add x0, x0, #imm
+                0x9101_0000_u32 | ((must_ok(u32::try_from(b), "test offset") & 0xF) << 10), // add x0, x0, #imm
                 aarch64_bl(pc + 4, 0x4000 + (b % 3).cast_signed() * 16),
                 aarch64_b(pc + 5, pc.cast_signed() + 7),
                 0xA8C1_7BFD_u32, // ldp x29, x30, [sp], #16
@@ -2298,12 +2304,12 @@ mod tests {
             // push rbp; mov rbp, rsp; sub rsp, 0x20
             raw.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20]);
             // call helper[b % 3]
-            let call_next = i32::try_from(raw.len() + 5).expect("test offset");
+            let call_next = must_ok(i32::try_from(raw.len() + 5), "test offset");
             let rel_call = helpers[b % helpers.len()].wrapping_sub(call_next);
             raw.push(0xE8);
             raw.extend_from_slice(&rel_call.to_le_bytes());
             // jmp target
-            let jmp_next = i32::try_from(raw.len() + 5).expect("test offset");
+            let jmp_next = must_ok(i32::try_from(raw.len() + 5), "test offset");
             let rel_jmp = 0x2_0000_i32.wrapping_sub(jmp_next);
             raw.push(0xE9);
             raw.extend_from_slice(&rel_jmp.to_le_bytes());
@@ -2315,7 +2321,7 @@ mod tests {
 
     fn round_trip_assert(kind: PayloadKind, raw: &[u8], alloc: Alloc<'static>) -> (EncodedMeta, OwnVec<u8, Alloc<'static>>) {
         let mut wire = OwnVec::new_in(alloc);
-        let meta = encode_payload(kind, raw, &mut wire, alloc).expect("encode_payload");
+        let meta = must_ok(encode_payload(kind, raw, &mut wire, alloc), "encode_payload");
         assert_eq!(meta.raw_len, raw.len());
         assert_eq!(meta.wire_len, wire.len());
         assert!(
@@ -2326,11 +2332,11 @@ mod tests {
         );
 
         let mut wire2 = OwnVec::new_in(alloc);
-        encode_payload(kind, raw, &mut wire2, alloc).expect("deterministic re-encode");
+        must_ok(encode_payload(kind, raw, &mut wire2, alloc), "deterministic re-encode");
         assert_eq!(wire.as_slice(), wire2.as_slice(), "encoding must be deterministic");
 
         let mut decoded = OwnVec::new_in(alloc);
-        let hdr = decode_payload(wire.as_slice(), usize_to_u64(raw.len()), &mut decoded, alloc).expect("decode_payload");
+        let hdr = must_ok(decode_payload(wire.as_slice(), usize_to_u64(raw.len()), &mut decoded, alloc), "decode_payload");
         assert_eq!(hdr.kind, kind);
         assert_eq!(hdr.method, meta.method);
         assert_eq!(hdr.flags, meta.flags);
@@ -2347,9 +2353,9 @@ mod tests {
         let mut out = OwnVec::new_in(alloc);
         let raw = &[0x13, 0x37];
         for kind in [PayloadKind::Aarch64Code, PayloadKind::X86_64Code] {
-            let meta = encode_payload(kind, raw, &mut wire, alloc).expect("encode raw");
+            let meta = must_ok(encode_payload(kind, raw, &mut wire, alloc), "encode raw");
             assert_eq!(meta.method, Method::Raw);
-            let frame = inspect_code_frame(wire.as_slice()).expect("inspect raw");
+            let frame = must_ok(inspect_code_frame(wire.as_slice()), "inspect raw");
             assert_eq!(frame.header().kind, kind);
             assert_eq!(frame.wire(), wire.as_slice());
             assert_eq!(frame.body(), raw);
@@ -2366,7 +2372,7 @@ mod tests {
             wire[16] = 1;
             assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
         }
-        encode_payload(PayloadKind::RawBytes, raw, &mut wire, alloc).expect("encode data");
+        must_ok(encode_payload(PayloadKind::RawBytes, raw, &mut wire, alloc), "encode data");
         assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
     }
 
@@ -2378,19 +2384,19 @@ mod tests {
         let mut body = OwnVec::new_in(alloc);
         let mut out = OwnVec::new_in(alloc);
         for method in [Method::Rans4, Method::LzRans4] {
-            encode_payload(PayloadKind::X86_64Code, &raw, &mut wire, alloc).expect("encode header");
+            must_ok(encode_payload(PayloadKind::X86_64Code, &raw, &mut wire, alloc), "encode header");
             // Force both methods independently of the encoder's size heuristic.
             wire.truncate(HEADER_LEN);
             wire[9] = method.to_byte();
             wire[10] = 0;
             assert!(matches!(inspect_code_frame(wire.as_slice()), Err(WireCodecError::Malformed { .. })));
             if method == Method::Rans4 {
-                rans4_encode_into(&raw, &mut body).expect("rANS");
+                must_ok(rans4_encode_into(&raw, &mut body), "rANS");
             } else {
-                with alloc = alloc { lz_rans4_encode(&raw, &mut body) }.expect("LZ");
+                must_ok(with alloc = alloc { lz_rans4_encode(&raw, &mut body) }, "LZ");
             }
             wire.extend_from_slice(body.as_slice());
-            let frame = inspect_code_frame(wire.as_slice()).expect("inspect compressed");
+            let frame = must_ok(inspect_code_frame(wire.as_slice()), "inspect compressed");
             assert!(frame.is_compressed());
             assert_eq!(frame.body(), body.as_slice());
             assert_eq!(frame.verified_raw_payload(), None);
@@ -2398,7 +2404,7 @@ mod tests {
             assert_eq!(out.as_slice(), &raw);
 
             wire[24] ^= 1;
-            let frame = inspect_code_frame(wire.as_slice()).expect("envelope only");
+            let frame = must_ok(inspect_code_frame(wire.as_slice()), "envelope only");
             assert!(matches!(frame.decode_into(256, &mut out, alloc), Err(WireCodecError::DigestMismatch { .. })));
             assert!(out.is_empty());
             wire.as_mut_slice()[24..HEADER_LEN].fill(0);
@@ -2411,7 +2417,7 @@ mod tests {
         let alloc = heap();
         let mut wire = OwnVec::new_in(alloc);
         let mut out = OwnVec::new_in(alloc);
-        let meta = encode_payload(PayloadKind::Aarch64Code, &[], &mut wire, alloc).expect("empty");
+        let meta = must_ok(encode_payload(PayloadKind::Aarch64Code, &[], &mut wire, alloc), "empty");
         assert_eq!(meta.method, Method::Raw);
         for method in [Method::Raw, Method::Rans4, Method::LzRans4] {
             wire.truncate(HEADER_LEN);
@@ -2478,18 +2484,18 @@ mod tests {
         let buf32 = buf32.as_flattened();
         // Directly exercise encode/decode_fastlanes_u32 with bit_width=32!
         let mut fl32 = OwnVec::new_in(alloc);
-        encode_fastlanes_u32(buf32, &mut fl32).expect("fl32");
+        must_ok(encode_fastlanes_u32(buf32, &mut fl32), "fl32");
         let mut dec32 = OwnVec::new_in(alloc);
-        decode_fastlanes_u32(fl32.as_slice(), buf32.len(), &mut dec32).expect("dec32");
+        must_ok(decode_fastlanes_u32(fl32.as_slice(), buf32.len(), &mut dec32), "dec32");
         assert_eq!(dec32.as_slice(), buf32);
 
         let extreme_u64: [u64; 8] = [0, u64::MAX, 1, u64::MAX - 1, 1u64 << 63, (1u64 << 63) - 1, 0, u64::MAX];
         let buf64 = extreme_u64.map(u64::to_le_bytes);
         let buf64 = buf64.as_flattened();
         let mut fl64 = OwnVec::new_in(alloc);
-        encode_fastlanes_u64(buf64, &mut fl64).expect("fl64");
+        must_ok(encode_fastlanes_u64(buf64, &mut fl64), "fl64");
         let mut dec64 = OwnVec::new_in(alloc);
-        decode_fastlanes_u64(fl64.as_slice(), buf64.len(), &mut dec64).expect("dec64");
+        must_ok(decode_fastlanes_u64(fl64.as_slice(), buf64.len(), &mut dec64), "dec64");
         assert_eq!(dec64.as_slice(), buf64);
 
         // Signed negative-delta jitter (non-monotonic spans) packs tightly without overflow.
@@ -2776,7 +2782,7 @@ mod tests {
             alloc: Own(alloc),
             capacity: None,
         });
-        let vals: [u32; 64] = core::array::from_fn(|i| 100 + u32::try_from(i).expect("test offset") * 4);
+        let vals: [u32; 64] = core::array::from_fn(|i| 100 + must_ok(u32::try_from(i), "test offset") * 4);
         let slice_ref = writer.push_slice(&vals);
         let at = writer.next::<WireSampleRecord>();
         let field = at + usize_to_u64(core::mem::offset_of!(WireSampleRecord, offsets));
@@ -2788,14 +2794,15 @@ mod tests {
         let bytes = writer.finish(written);
 
         let mut wire = OwnVec::new_in(alloc);
-        encode_payload(PayloadKind::RawBytes, bytes.as_slice(), &mut wire, alloc).expect("encode record");
+        must_ok(encode_payload(PayloadKind::RawBytes, bytes.as_slice(), &mut wire, alloc), "encode record");
 
-        let (hdr, aligned) =
-            decode_typed_record::<WireSampleRecord, _>(wire.as_slice(), usize_to_u64(bytes.len()), alloc)
-                .expect("decode aligned record");
+        let (hdr, aligned) = must_ok(
+            decode_typed_record::<WireSampleRecord, _>(wire.as_slice(), usize_to_u64(bytes.len()), alloc),
+            "decode aligned record",
+        );
         assert_eq!(hdr.uncompressed_len, usize_to_u64(bytes.len()));
         assert!(aligned.as_ptr().addr().is_multiple_of(crate::ALIGN), "record must be ALIGN-aligned for mmap/zero-copy");
-        let opened = open::<WireSampleRecord>(&aligned).expect("zero-copy open");
+        let opened = must_ok(open::<WireSampleRecord>(&aligned), "zero-copy open");
         assert_eq!(opened.checksum, 0xDEAD_BEEF_CAFE_BABE);
         assert_eq!(opened.offsets.get(&aligned), &vals);
     }
@@ -2813,21 +2820,21 @@ mod tests {
             PayloadKind::RawBytes,
         ];
         blaze_sim::check(Config::cases(96), |tape| {
-            let kind = kinds[usize::try_from(tape.below(usize_to_u64(kinds.len()), "payload kind")).expect("kind index")];
-            let len = usize::try_from(tape.below(1536, "payload len")).expect("bounded draw");
+            let kind = kinds[must_ok(usize::try_from(tape.below(usize_to_u64(kinds.len()), "payload kind")), "kind index")];
+            let len = must_ok(usize::try_from(tape.below(1536, "payload len")), "bounded draw");
             let structured = tape.one_in(2, "structured");
             let mut raw = OwnVec::with_capacity_in(len, alloc);
 
             if structured {
                 match kind {
                     PayloadKind::MonotonicU32 => {
-                        let mut v = u32::try_from(tape.below(10_000, "base u32")).expect("bounded draw");
+                        let mut v = must_ok(u32::try_from(tape.below(10_000, "base u32")), "bounded draw");
                         for _ in 0..(len / 4) {
                             raw.extend_from_slice(&v.to_le_bytes());
-                            v = v.wrapping_add(u32::try_from(tape.below(64, "delta")).expect("bounded draw"));
+                            v = v.wrapping_add(must_ok(u32::try_from(tape.below(64, "delta")), "bounded draw"));
                         }
                         for _ in 0..(len % 4) {
-                            raw.push(u8::try_from(tape.below(256, "tail")).expect("bounded draw"));
+                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
                         }
                     }
                     PayloadKind::MonotonicU64 => {
@@ -2837,17 +2844,17 @@ mod tests {
                             v = v.wrapping_add(tape.below(128, "delta64"));
                         }
                         for _ in 0..(len % 8) {
-                            raw.push(u8::try_from(tape.below(256, "tail")).expect("bounded draw"));
+                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
                         }
                     }
                     PayloadKind::SymbolIds => {
-                        let vocab = 1 + u32::try_from(tape.below(32, "vocab")).expect("bounded draw");
+                        let vocab = 1 + must_ok(u32::try_from(tape.below(32, "vocab")), "bounded draw");
                         for _ in 0..(len / 4) {
-                            let sym = 500 + u32::try_from(tape.below(u64::from(vocab), "sym")).expect("bounded draw") * 17;
+                            let sym = 500 + must_ok(u32::try_from(tape.below(u64::from(vocab), "sym")), "bounded draw") * 17;
                             raw.extend_from_slice(&sym.to_le_bytes());
                         }
                         for _ in 0..(len % 4) {
-                            raw.push(u8::try_from(tape.below(256, "tail")).expect("bounded draw"));
+                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
                         }
                     }
                     PayloadKind::Aarch64Code => {
@@ -2857,37 +2864,37 @@ mod tests {
                             let insn = match pick {
                                 0 => aarch64_bl(pc, 512),
                                 1 => aarch64_b(pc, 256),
-                                2 => aarch64_adrp(pc, 16, u32::try_from(pc).expect("test offset") & 3),
+                                2 => aarch64_adrp(pc, 16, must_ok(u32::try_from(pc), "test offset") & 3),
                                 _ => 0xD65F_03C0_u32,
                             };
                             raw.extend_from_slice(&insn.to_le_bytes());
                         }
                         for _ in 0..(len % 4) {
-                            raw.push(u8::try_from(tape.below(256, "tail")).expect("bounded draw"));
+                            raw.push(must_ok(u8::try_from(tape.below(256, "tail")), "bounded draw"));
                         }
                     }
                     PayloadKind::X86_64Code => {
                         while raw.len() < len {
                             if raw.len() + 5 <= len && tape.one_in(2, "call/jmp") {
                                 raw.push(if tape.one_in(2, "e8") { 0xE8 } else { 0xE9 });
-                                let next = i32::try_from(raw.len() + 4).expect("test offset");
+                                let next = must_ok(i32::try_from(raw.len() + 4), "test offset");
                                 let rel = 0x4000_i32.wrapping_sub(next);
                                 raw.extend_from_slice(&rel.to_le_bytes());
                             } else {
-                                raw.push(u8::try_from(tape.below(16, "x86 byte")).expect("bounded draw"));
+                                raw.push(must_ok(u8::try_from(tape.below(16, "x86 byte")), "bounded draw"));
                             }
                         }
                     }
                     PayloadKind::Tags | PayloadKind::RawBytes => {
                         let alpha = 1 + tape.below(16, "alphabet");
                         for _ in 0..len {
-                            raw.push(u8::try_from(tape.below(alpha, "sym")).expect("bounded draw"));
+                            raw.push(must_ok(u8::try_from(tape.below(alpha, "sym")), "bounded draw"));
                         }
                     }
                 }
             } else {
                 for _ in 0..len {
-                    raw.push(u8::try_from(tape.below(256, "rand byte")).expect("bounded draw"));
+                    raw.push(must_ok(u8::try_from(tape.below(256, "rand byte")), "bounded draw"));
                 }
             }
 

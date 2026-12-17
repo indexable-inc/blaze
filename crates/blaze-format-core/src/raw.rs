@@ -198,7 +198,9 @@ unsafe fn initialize_blocks(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{bytes_of, in_place, try_block_storage, view, view_slice};
+    use crate::{FormatError, Record, Rel, Slice, must_ok};
+    use blaze_own::AllocFailure;
 
     /// 64 bytes at an address aligned to 16, as a buffer is.
     #[repr(C, align(16))]
@@ -215,7 +217,7 @@ mod tests {
     #[test]
     fn views_read_the_words_stored_in_little_endian_order() {
         let values: [u32; 16] = core::array::from_fn(|n| {
-            u32::try_from(n).expect("16 words").wrapping_mul(2_654_435_761)
+            must_ok(u32::try_from(n), "16 words").wrapping_mul(2_654_435_761)
         });
         let bytes = bytes_of(&values);
         assert!(bytes.iter().copied().eq(values.iter().flat_map(|it| it.to_le_bytes())));
@@ -223,24 +225,24 @@ mod tests {
         let buffer = &buffer.0[..];
         for len in [0, 1, 7, 16] {
             assert_eq!(
-                view_slice::<u32, true>(&buffer[..4 * len], len, buffer).unwrap(),
+                must_ok(view_slice::<u32, true>(&buffer[..4 * len], len, buffer), "deep view"),
                 &values[..len]
             );
             assert_eq!(
-                view_slice::<u32, false>(&buffer[..4 * len], len, buffer).unwrap(),
+                must_ok(view_slice::<u32, false>(&buffer[..4 * len], len, buffer), "shallow view"),
                 &values[..len]
             );
         }
-        assert_eq!(*view::<u32, true>(&buffer[8..12], buffer).unwrap(), values[2]);
-        assert_eq!(*view::<u32, false>(&buffer[8..12], buffer).unwrap(), values[2]);
+        assert_eq!(*must_ok(view::<u32, true>(&buffer[8..12], buffer), "deep word"), values[2]);
+        assert_eq!(*must_ok(view::<u32, false>(&buffer[8..12], buffer), "shallow word"), values[2]);
         assert_eq!(
-            *view::<u64, true>(&buffer[8..16], buffer).unwrap(),
-            u64::from_le_bytes(buffer[8..16].try_into().unwrap())
+            *must_ok(view::<u64, true>(&buffer[8..16], buffer), "double word"),
+            u64::from_le_bytes(must_ok(buffer[8..16].try_into(), "eight bytes"))
         );
-        let slice = in_place::<Slice<u32>>(&buffer[16..24], buffer).unwrap();
+        let slice = must_ok(in_place::<Slice<u32>>(&buffer[16..24], buffer), "slice header");
         assert_eq!(
             (slice.offset, slice.len),
-            (i32::from_le_bytes(buffer[16..20].try_into().unwrap()), values[5])
+            (i32::from_le_bytes(must_ok(buffer[16..20].try_into(), "offset bytes")), values[5])
         );
     }
 
@@ -284,11 +286,11 @@ mod tests {
             }
         }
 
-        <[Empty; 17]>::check(&[], &[]).unwrap();
-        <[Empty; 17]>::check_shallow(&[], &[]).unwrap();
-        assert_eq!(view_slice::<Empty, true>(&[], 17, &[]).unwrap().len(), 17);
-        assert_eq!(view_slice::<Empty, false>(&[], 17, &[]).unwrap().len(), 17);
-        assert!(view_slice::<Empty, true>(&[], 0, &[]).unwrap().is_empty());
+        must_ok(<[Empty; 17]>::check(&[], &[]), "deep array check");
+        must_ok(<[Empty; 17]>::check_shallow(&[], &[]), "shallow array check");
+        assert_eq!(must_ok(view_slice::<Empty, true>(&[], 17, &[]), "deep slice").len(), 17);
+        assert_eq!(must_ok(view_slice::<Empty, false>(&[], 17, &[]), "shallow slice").len(), 17);
+        assert!(must_ok(view_slice::<Empty, true>(&[], 0, &[]), "empty slice").is_empty());
         assert_eq!(VISITS.load(Ordering::Relaxed), 4);
     }
 
@@ -312,10 +314,10 @@ mod tests {
 
     #[test]
     fn blocks_give_their_first_bytes() {
-        let bytes: [u8; 256] = core::array::from_fn(|n| u8::try_from(n).expect("byte index"));
+        let bytes: [u8; 256] = core::array::from_fn(|n| must_ok(u8::try_from(n), "byte index"));
         let alloc = blaze_own::testing::heap().alloc();
         for len in [0, 1, 15, 16, 17, 255] {
-            let aligned = crate::AlignedIn::try_copy_from(&bytes[..len], alloc).unwrap();
+            let aligned = must_ok(crate::AlignedIn::try_copy_from(&bytes[..len], alloc), "aligned copy");
             assert_eq!(&*aligned, &bytes[..len]);
             assert!(aligned.as_ptr().addr() % crate::ALIGN == 0 || len == 0);
         }

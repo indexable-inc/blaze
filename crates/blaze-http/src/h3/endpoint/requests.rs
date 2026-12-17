@@ -201,7 +201,7 @@ mod field_tests {
                 lines.extend_from_slice(&[(name, first), ("x", "ok"), (name, second)]);
                 let mut block = Scratch::new(alloc());
                 qpack::encode(lines.as_slice(), &mut block);
-                let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+                let fields = crate::must_ok(qpack::decode(block.as_slice(), alloc()), "decode fields");
                 let rejected = if prefix.is_empty() {
                     !valid_trailers(&fields, false)
                 } else if prefix == &request[..] {
@@ -219,11 +219,11 @@ mod field_tests {
         for field in [("content-type", "text/plain"), ("content-encoding", "gzip"), ("trailer", "etag")] {
             let mut block = Scratch::new(alloc());
             qpack::encode(&[field], &mut block);
-            let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+            let fields = crate::must_ok(qpack::decode(block.as_slice(), alloc()), "decode fields");
             assert!(!valid_trailers(&fields, false), "{field:?}");
             let mut head = Scratch::new(alloc());
             qpack::encode(&[(":status", "200"), field], &mut head);
-            assert!(valid_response(&qpack::decode(head.as_slice(), alloc()).unwrap()).is_some());
+            assert!(valid_response(&crate::must_ok(qpack::decode(head.as_slice(), alloc()), "decode response")).is_some());
         }
     }
 
@@ -231,7 +231,7 @@ mod field_tests {
     fn trailers_can_supply_but_cannot_replace_an_etag() {
         let mut block = Scratch::new(alloc());
         qpack::encode(&[("etag", "\"v1\"")], &mut block);
-        let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+        let fields = crate::must_ok(qpack::decode(block.as_slice(), alloc()), "decode fields");
         assert!(valid_trailers(&fields, false));
         assert!(!valid_trailers(&fields, true));
     }
@@ -249,7 +249,7 @@ mod field_tests {
                 (":method", "GET"), (":scheme", "https"), (":authority", "a"), (":path", "/"),
                 (name, value),
             ], &mut block);
-            let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+            let fields = crate::must_ok(qpack::decode(block.as_slice(), alloc()), "decode fields");
             assert_eq!(valid_request(&fields).is_some(), accepted, "{name}: {value}");
         }
         for (status, length, expected) in [
@@ -259,7 +259,7 @@ mod field_tests {
         ] {
             let mut block = Scratch::new(alloc());
             qpack::encode(&[(":status", status), ("content-length", length)], &mut block);
-            let fields = qpack::decode(block.as_slice(), alloc()).unwrap();
+            let fields = crate::must_ok(qpack::decode(block.as_slice(), alloc()), "decode fields");
             assert_eq!(valid_response(&fields), expected);
         }
     }
@@ -572,20 +572,20 @@ impl<'a> Endpoint<'a> {
     /// Bypass response validation and leave the stream open for the client's STOP_SENDING.
     #[cfg(test)]
     pub(crate) fn raw_response(&mut self, request: RequestId, fields: &[(&str, &str)]) -> StreamId {
-        self.with(request.conn, |conn, cx| {
+        crate::must_ok(self.with(request.conn, |conn, cx| {
             let id = conn.reqs.served.get(&request.n)
                 .ok_or_else(|| conn.error(Step::Request, format_args!("unknown test request {}", request.n)))?.id;
             let mut head = Scratch::new(conn.alloc);
             qpack::encode(fields, &mut head);
             conn.send_frame(id, frame::HEADERS, head.as_slice(), cx);
             Ok(id)
-        }).unwrap()
+        }), "send raw response")
     }
 
     /// Probe the peer's STOP_SENDING code without adding any response bytes.
     #[cfg(test)]
     pub(crate) fn assert_message_error(&mut self, conn: super::ConnId, id: StreamId) {
-        let conn = self.conns.get_mut(&conn).unwrap();
+        let conn = crate::must_some(self.conns.get_mut(&conn), "connection under test");
         assert_eq!(
             conn.quic.send_stream(id).write(&[]),
             Err(blaze_quic::WriteError::Stopped(h3_code(code::H3_MESSAGE_ERROR)))
@@ -596,9 +596,9 @@ impl<'a> Endpoint<'a> {
     #[cfg(test)]
     pub(crate) fn assert_request_message_error(&mut self, conn: super::ConnId, id: StreamId) {
         self.assert_message_error(conn, id);
-        let conn = self.conns.get_mut(&conn).unwrap();
+        let conn = crate::must_some(self.conns.get_mut(&conn), "connection under test");
         let mut recv = conn.quic.recv_stream(id);
-        let mut chunks = recv.read(true).unwrap();
+        let mut chunks = crate::must_ok(recv.read(true), "read rejected request");
         assert_eq!(
             chunks.next(1).err(),
             Some(blaze_quic::ReadError::Reset(h3_code(code::H3_MESSAGE_ERROR)))

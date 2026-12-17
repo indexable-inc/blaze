@@ -743,14 +743,15 @@ mod tests {
     use blaze_mem::Frame;
 
     use super::{ContentId, Key, Namespace, Phase, Plain, Probe, ProofKind, Serial, Tag, Unverified};
+    use crate::must_ok;
     use crate::plain::{format::{Segment, seal_segment}, lazy_tests::cfg, test_root};
 
     fn parked_tail(root: &Frame, corrupt: bool) -> Plain<&Frame> {
         let mut store = Plain::new(cfg(2, 2, root), root);
         let mut bytes = Vec::new_in(Global);
         let record = RecordRef { key: ContentId([1; 32]), tag: Tag(1) };
-        let desc = seal_segment(Namespace::LOCAL, &[(record, b"tail")], &mut bytes).expect("segment");
-        let mut seg = Segment::of(&desc, u64::try_from(bytes.len()).expect("segment length fits"));
+        let desc = must_ok(seal_segment(Namespace::LOCAL, &[(record, b"tail")], &mut bytes), "segment");
+        let mut seg = Segment::of(&desc, must_ok(u64::try_from(bytes.len()), "segment length fits"));
         seg.boot = 1;
         seg.generation = 1;
         assert_eq!(store.boot.proof(&seg), ProofKind::Check);
@@ -762,7 +763,7 @@ mod tests {
             bytes[0] ^= 1;
         }
         let file = store.segment_file(seg.id);
-        store.park(Unverified::new(seg, file, Mapping::copy(&bytes))).expect("park");
+        must_ok(store.park(Unverified::new(seg, file, Mapping::copy(&bytes))), "park");
         assert!(store.unchecked.contains_key(&seg.id));
         store
     }
@@ -796,7 +797,7 @@ mod tests {
             } else {
                 store.find(&[Namespace::LOCAL], &key, 0, &mut effects)
             };
-            assert_eq!(answer.expect("lookup"), Probe::Absent);
+            assert_eq!(must_ok(answer, "lookup"), Probe::Absent);
             assert_eq!(store.dropped.len(), 1);
             assert!(store.view.is_empty());
             assert!(effects.is_empty());
@@ -810,7 +811,7 @@ mod tests {
         store.manifest.generation += 1;
         store.manifest.segments[0].generation += 1;
         let mut effects = Vec::new_in(Global);
-        assert!(store.map_all_for_maintenance(0, &mut effects).expect("request map"));
+        assert!(must_ok(store.map_all_for_maintenance(0, &mut effects), "request map"));
         assert!(!store.whole());
         assert!(store.unchecked.is_empty());
         assert_eq!(effects.len(), 1);

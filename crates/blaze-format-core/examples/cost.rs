@@ -25,7 +25,24 @@ use std::cmp::Ordering;
 use std::hint::black_box;
 use std::time::Instant;
 
-use blaze_format_core::rows;
+use blaze_format_core::{derive_record::usize_to_u64, rows};
+
+#[track_caller]
+fn index(value: impl Into<u128>) -> usize {
+    let n = value.into();
+    match usize::try_from(n) {
+        Ok(i) => i,
+        Err(e) => panic!("index {n} exceeds usize: {e}"),
+    }
+}
+
+#[track_caller]
+fn count32(n: usize) -> u32 {
+    match u32::try_from(n) {
+        Ok(count) => count,
+        Err(e) => panic!("benchmark size {n} exceeds u32: {e}"),
+    }
+}
 
 /// SplitMix64's `i`th output from `start`.
 fn mix(start: u64, i: u64) -> u64 {
@@ -37,11 +54,11 @@ fn mix(start: u64, i: u64) -> u64 {
 
 /// `n` distinct sorted 32-byte digest-like keys.
 fn keys(n: usize, seed: u64) -> Vec<[u8; 32]> {
-    let mut out: Vec<[u8; 32]> = (0..n as u64)
+    let mut out: Vec<[u8; 32]> = (0..usize_to_u64(n))
         .map(|i| {
             let mut key = [0u8; 32];
             for (w, chunk) in key.chunks_mut(8).enumerate() {
-                chunk.copy_from_slice(&mix(seed, i * 4 + w as u64).to_be_bytes());
+                chunk.copy_from_slice(&mix(seed, i * 4 + usize_to_u64(w)).to_be_bytes());
             }
             key
         })
@@ -54,7 +71,10 @@ fn keys(n: usize, seed: u64) -> Vec<[u8; 32]> {
 /// Rows of `width` bytes, each `key` first and filler after.
 fn rows_of(keys: &[[u8; 32]], width: usize) -> Vec<u8> {
     assert!(width >= 32, "each row holds a 32-byte key");
-    let mut out = Vec::with_capacity(keys.len().checked_mul(width).expect("row table too large"));
+    let Some(capacity) = keys.len().checked_mul(width) else {
+        panic!("row table too large");
+    };
+    let mut out = Vec::with_capacity(capacity);
     for key in keys {
         out.extend_from_slice(key);
         out.resize(out.len() + (width - 32), 0x5a);
@@ -65,12 +85,14 @@ fn rows_of(keys: &[[u8; 32]], width: usize) -> Vec<u8> {
 /// The keys in a shuffled order, `count` of them (repeating).
 fn sought(keys: &[[u8; 32]], count: usize, seed: u64) -> Vec<[u8; 32]> {
     assert!(!keys.is_empty(), "held-key queries need a nonempty table");
-    (0..count as u64).map(|i| keys[(mix(seed ^ 0xabcd, i) % keys.len() as u64) as usize]).collect()
+    let n = usize_to_u64(keys.len());
+    (0..usize_to_u64(count)).map(|i| keys[index(mix(seed ^ 0xabcd, i) % n)]).collect()
 }
 
 /// ns a call of `f` over `queries`, best of five rounds.
 fn ns_a_call<Q>(queries: &[Q], mut f: impl FnMut(&Q) -> usize) -> f64 {
     assert!(!queries.is_empty(), "timing requires at least one query");
+    let calls = f64::from(count32(queries.len()));
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();
@@ -79,9 +101,9 @@ fn ns_a_call<Q>(queries: &[Q], mut f: impl FnMut(&Q) -> usize) -> f64 {
             sum = sum.wrapping_add(f(black_box(query)));
         }
         black_box(sum);
-        let elapsed = start.elapsed().as_nanos();
-        assert!(elapsed > 0, "query batch took less than one clock tick");
-        best = best.min(elapsed as f64 / queries.len() as f64);
+        let elapsed = start.elapsed();
+        assert!(!elapsed.is_zero(), "query batch took less than one clock tick");
+        best = best.min(elapsed.as_secs_f64() * 1e9 / calls);
     }
     best
 }
@@ -89,11 +111,11 @@ fn ns_a_call<Q>(queries: &[Q], mut f: impl FnMut(&Q) -> usize) -> f64 {
 /// The old `ItemsRecord::find`: word-first halving over rows of `width`.
 fn find_by_halving(bytes: &[u8], width: usize, count: usize, key: &[u8; 32]) -> Option<usize> {
     let (mut lo, mut hi) = (0usize, count);
-    let want = u64::from_be_bytes(*key.first_chunk::<8>().expect("32 bytes"));
+    let want = u64::from_be_bytes(*key.first_chunk::<8>()?);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let row = mid * width;
-        let word = u64::from_be_bytes(*bytes[row..].first_chunk::<8>().expect("a row holds its key"));
+        let word = u64::from_be_bytes(*bytes.get(row..)?.first_chunk::<8>()?);
         match word.cmp(&want).then_with(|| bytes[row + 8..row + 32].cmp(&key[8..])) {
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
@@ -121,10 +143,10 @@ fn seek_whole_compare(rows: &[u8], width: usize, key: &[u8]) -> Result<usize, us
             let distance = want - least;
             let count = hi - lo;
             let offset = match (most - least).checked_add(1) {
-                None => ((u128::from(distance) * count as u128) >> u64::BITS) as usize,
+                None => index((u128::from(distance) * u128::from(usize_to_u64(count))) >> u64::BITS),
                 Some(span) => match u32::try_from(count) {
-                    Ok(n) => rows::interpolated_offset(distance, span, n) as usize,
-                    Err(_) => ((u128::from(distance) * count as u128) / u128::from(span)) as usize,
+                    Ok(n) => index(rows::interpolated_offset(distance, span, n)),
+                    Err(_) => index(u128::from(distance) * u128::from(usize_to_u64(count)) / u128::from(span)),
                 },
             };
             lo + offset.min(count - 1)
@@ -165,13 +187,17 @@ struct Names {
 fn names(n: usize, seed: u64) -> Names {
     const HEADS: [&str; 10] = ["from_", "try_", "into_", "as_", "is_", "with_", "new", "get_", "Block", "u"];
     const TAILS: [&str; 12] = ["str", "bytes", "number", "hash", "header", "u64", "slice", "Receipt", "inner", "mut", "vec", "len"];
-    let mut drawn: Vec<(u8, String)> = (0..n as u64)
+    let mut drawn: Vec<(u8, String)> = (0..usize_to_u64(n))
         .map(|i| {
             let r = mix(seed, i);
-            let head = HEADS[(r % 10) as usize];
-            let tail = TAILS[((r >> 8) % 12) as usize];
+            let head = HEADS[index(r % 10)];
+            let tail = TAILS[index((r >> 8) % 12)];
             let name = if (r >> 16) % 3 == 0 { head.trim_end_matches('_').to_string() } else { format!("{head}{tail}{}", (r >> 24) % 7) };
-            (((r >> 40) % 3) as u8, name)
+            let namespace = match u8::try_from((r >> 40) % 3) {
+                Ok(ns) => ns,
+                Err(e) => panic!("namespace exceeds u8: {e}"),
+            };
+            (namespace, name)
         })
         .collect();
     drawn.sort_unstable();
@@ -179,9 +205,9 @@ fn names(n: usize, seed: u64) -> Names {
     let mut strings = String::new();
     let mut rows = Vec::with_capacity(drawn.len());
     for (ns, name) in &drawn {
-        let at = u32::try_from(strings.len()).expect("name offset exceeds u32");
+        let at = count32(strings.len());
         strings.push_str(name);
-        let end = u32::try_from(strings.len()).expect("name table exceeds u32");
+        let end = count32(strings.len());
         rows.push((*ns, at, end - at));
     }
     Names { strings, rows }
@@ -227,14 +253,16 @@ fn main() {
         let (strings, found) = (&table.strings, &table.rows);
         let queries: Vec<(u8, String)> = (0..200_000u64)
             .map(|i| {
-                let (ns, at, len) = found[(mix(23, i) % found.len() as u64) as usize];
-                (ns, strings[at as usize..(at + len) as usize].to_string())
+                let (ns, at, len) = found[index(mix(23, i) % usize_to_u64(found.len()))];
+                (ns, strings[index(at)..index(at + len)].to_string())
             })
             .collect();
         let old = ns_a_call(&queries, |(ns, name)| {
             found
                 .binary_search_by(|&(row_ns, at, len)| {
-                    let text = strings.get(at as usize..(at + len) as usize).expect("checked at read");
+                    let Some(text) = strings.get(index(at)..index(at + len)) else {
+                        panic!("invalid name range at {at} with length {len}");
+                    };
                     (row_ns, text).cmp(&(*ns, name.as_str()))
                 })
                 .unwrap_or(0)
@@ -245,7 +273,7 @@ fn main() {
             found
                 .binary_search_by(|&(row_ns, at, len)| {
                     row_ns.cmp(ns).then_with(|| {
-                        let (start, len) = (at as usize, len as usize);
+                        let (start, len) = (index(at), index(len));
                         rows::order_by_prefix(rows::prefix_in(bytes, start, len), &bytes[start..start + len], want, name)
                     })
                 })

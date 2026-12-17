@@ -18,7 +18,7 @@
 ///   is not moved: numbers, `&str`, `String`s, `Option`s (`None` is null), slices, arrays,
 ///   `Vec`s, `Value`s and `Map`s (copied into the allocator);
 /// - a key that is one token: a literal (`"a"`), a variable, or a parenthesised expression
-///   (`(format_in!(a, "{x}"))`), anything with `AsRef<str>`;
+///   (`(blaze_own::text::format(a, core::format_args!("{x}")))`), anything with `AsRef<str>`;
 /// - commas between, and one trailing comma.
 ///
 /// A later key replaces an earlier one, keeping the first one's place. An element that starts

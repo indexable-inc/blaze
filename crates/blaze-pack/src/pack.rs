@@ -1481,16 +1481,16 @@ mod bl_source_tests {
     use blaze_own::Int as _;
 
     use super::{Builder, FOOTER, HEADER, Kind, Limits, Mode, PackRefused, PackView};
-    use crate::{Blake3, Cut, tree::TreeProblem};
+    use crate::{Blake3, Cut, must_ok, must_some, tree::TreeProblem};
 
     const SMALL: Limits = Limits { most_files: 8, most_bytes: 256, most_path: 128 };
 
     #[test]
     fn git_source_padding_is_canonical_even_with_a_valid_footer() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut record = Builder::new(Kind::Git, [7; 32], SMALL, 0, alloc)
-            .expect("builder").finish().expect("record");
-        let view = PackView::open(&record).expect("canonical Git header");
+        let builder = must_ok(Builder::new(Kind::Git, [7; 32], SMALL, 0, alloc), "builder");
+        let mut record = must_ok(builder.finish(), "record");
+        let view = must_ok(PackView::open(&record), "canonical Git header");
         assert!(view.source().starts_with(&[7; 20]));
         assert!(view.source().ends_with(&[0; 12]));
         record[52] = 1;
@@ -1500,19 +1500,19 @@ mod bl_source_tests {
         assert!(matches!(PackView::open(&record), Err(PackRefused::Form { .. })));
         assert!(matches!(PackView::open_verified(&record), Err(PackRefused::Form { .. })));
         for kind in [Kind::Crate, Kind::Tree] {
-            let record = Builder::new(kind, [7; 32], SMALL, 0, alloc)
-                .expect("builder").finish().expect("record");
-            assert_eq!(PackView::open(&record).expect("full digest").source(), &[7; 32]);
+            let builder = must_ok(Builder::new(kind, [7; 32], SMALL, 0, alloc), "builder");
+            let record = must_ok(builder.finish(), "record");
+            assert_eq!(must_ok(PackView::open(&record), "full digest").source(), &[7; 32]);
         }
     }
 
     #[test]
     fn verified_rows_refuse_empty_links_before_reading_payloads() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("a", Mode::File, b"").expect("empty file");
-        let mut record = builder.finish().expect("record");
-        let row = PackView::open_verified(&record).expect("valid empty file").rows_at;
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("a", Mode::File, b""), "empty file");
+        let mut record = must_ok(builder.finish(), "record");
+        let row = must_ok(PackView::open_verified(&record), "valid empty file").rows_at;
         record[row + 6] = super::mode_byte(Mode::Link);
         assert!(matches!(PackView::open_verified(&record), Err(PackRefused::Form { why: "empty link target" })));
     }
@@ -1523,26 +1523,26 @@ mod bl_source_tests {
 
         let mut bytes = [0; 2];
         let mut sink = Fixed::new(&mut bytes);
-        sink.extend(b"a").expect("one byte fits");
+        must_ok(sink.extend(b"a"), "one byte fits");
         assert!(matches!(sink.extend(b"bc"), Err(PackRefused::RoomOver { room: 2 })));
         assert!(matches!(sink.zeros(usize::MAX), Err(PackRefused::RoomOver { room: 2 })));
         assert_eq!(sink.bytes(), b"a");
-        sink.zeros(1).expect("one byte remains");
+        must_ok(sink.zeros(1), "one byte remains");
         assert_eq!(sink.bytes(), b"a\0");
     }
 
     #[test]
     fn submodule_search_narrows_at_component_boundaries() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Git, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("a!", Mode::File, b"").expect("sibling");
-        builder.file("a/é!", Mode::File, b"").expect("nested sibling");
-        builder.file("a/é/v", Mode::Submodule, &[7; 20]).expect("submodule");
-        builder.file("aa", Mode::File, b"").expect("other sibling");
-        let record = builder.finish().expect("complete");
-        let view = PackView::open(&record).expect("valid");
+        let mut builder = must_ok(Builder::new(Kind::Git, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("a!", Mode::File, b""), "sibling");
+        must_ok(builder.file("a/é!", Mode::File, b""), "nested sibling");
+        must_ok(builder.file("a/é/v", Mode::Submodule, &[7; 20]), "submodule");
+        must_ok(builder.file("aa", Mode::File, b""), "other sibling");
+        let record = must_ok(builder.finish(), "complete");
+        let view = must_ok(PackView::open(&record), "valid");
         for path in ["a/é/v", "a/é/v/x"] {
-            assert_eq!(view.submodule_covering(path).expect("covered").path, "a/é/v");
+            assert_eq!(must_some(view.submodule_covering(path), "covered").path, "a/é/v");
         }
         for path in ["a!/é/v", "a/é!/v", "a/é/v2", "a/é/", "aa/é/v", ""] {
             assert!(view.submodule_covering(path).is_none());
@@ -1552,11 +1552,11 @@ mod bl_source_tests {
     #[test]
     fn equal_length_payloads_must_not_alias_even_when_their_digests_match() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("z", Mode::File, b"x").expect("first");
-        builder.file("a", Mode::File, b"x").expect("second");
-        let mut record = builder.finish().expect("complete");
-        let rows = PackView::open(&record).expect("unsorted archive").rows_at;
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("z", Mode::File, b"x"), "first");
+        must_ok(builder.file("a", Mode::File, b"x"), "second");
+        let mut record = must_ok(builder.finish(), "complete");
+        let rows = must_ok(PackView::open(&record), "unsorted archive").rows_at;
         record[rows + 8..rows + 16].fill(0);
         let footer_at = record.len() - FOOTER;
         let (body, footer) = record.as_mut_slice().split_at_mut(footer_at);
@@ -1567,25 +1567,25 @@ mod bl_source_tests {
     #[test]
     fn incomplete_rows_cannot_be_sealed_or_overwritten() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.begin("a", Mode::File, 2).expect("begin");
-        builder.append(b"a").expect("first byte");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.begin("a", Mode::File, 2), "begin");
+        must_ok(builder.append(b"a"), "first byte");
         assert!(matches!(builder.append(b"bc"), Err(PackRefused::Form { .. })));
         assert!(matches!(builder.begin("b", Mode::File, 1), Err(PackRefused::Form { .. })));
-        builder.append(b"b").expect("last byte");
-        let record = builder.finish().expect("complete");
-        let view = PackView::open(&record).expect("valid pack");
-        assert_eq!(view.read_at(0, alloc).expect("read").bytes.as_slice(), b"ab");
+        must_ok(builder.append(b"b"), "last byte");
+        let record = must_ok(builder.finish(), "complete");
+        let view = must_ok(PackView::open(&record), "valid pack");
+        assert_eq!(must_ok(view.read_at(0, alloc), "read").bytes.as_slice(), b"ab");
         assert!(matches!(view.read_at(usize::MAX, alloc), Err(PackRefused::Form { .. })));
     }
 
     #[test]
     fn compressed_size_and_content_must_match_the_entry() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("a", Mode::File, &[b'x'; 256]).expect("file");
-        let record = builder.finish().expect("complete");
-        let view = PackView::open(&record).expect("valid pack");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("a", Mode::File, &[b'x'; 256]), "file");
+        let record = must_ok(builder.finish(), "complete");
+        let view = must_ok(PackView::open(&record), "valid pack");
         let mut entry = view.entry(0);
         assert_eq!(entry.codec, super::Codec::ZstdRustDict);
         entry.raw_len = 255;
@@ -1601,9 +1601,9 @@ mod bl_source_tests {
     #[test]
     fn recomputing_the_footer_does_not_validate_a_forged_tree_or_payload() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("a", Mode::File, b"x").expect("file");
-        let mut record = builder.finish().expect("complete");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("a", Mode::File, b"x"), "file");
+        let mut record = must_ok(builder.finish(), "complete");
         for offset in [64, HEADER] {
             record[offset] ^= 1;
             let footer_at = record.len() - FOOTER;
@@ -1618,12 +1618,12 @@ mod bl_source_tests {
     fn reader_refuses_descendants_even_with_intervening_siblings() {
         let alloc = blaze_own::testing::heap().alloc();
         for mode in [Mode::File, Mode::Link] {
-            let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-            builder.file("a", mode, b"x").expect("parent");
-            builder.file("a!", Mode::File, b"").expect("sibling");
-            builder.file("b/y", Mode::File, b"").expect("child");
-            let mut packed = builder.finish().expect("valid tree");
-            let paths = PackView::open(&packed).expect("valid pack").paths_at;
+            let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+            must_ok(builder.file("a", mode, b"x"), "parent");
+            must_ok(builder.file("a!", Mode::File, b""), "sibling");
+            must_ok(builder.file("b/y", Mode::File, b""), "child");
+            let mut packed = must_ok(builder.finish(), "valid tree");
+            let paths = must_ok(PackView::open(&packed), "valid pack").paths_at;
             packed[paths + 3] = b'a';
             let footer_at = packed.len() - FOOTER;
             let (body, footer) = packed.as_mut_slice().split_at_mut(footer_at);
@@ -1639,12 +1639,12 @@ mod bl_source_tests {
     #[test]
     fn verified_rows_still_require_portable_names_and_link_targets() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("d/l", Mode::Link, b"file").expect("relative link");
-        let mut packed = builder.finish().expect("inside tree");
-        let paths = PackView::open_verified(&packed).expect("valid pack").paths_at;
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("d/l", Mode::Link, b"file"), "relative link");
+        let mut packed = must_ok(builder.finish(), "inside tree");
+        let paths = must_ok(PackView::open_verified(&packed), "valid pack").paths_at;
         packed[HEADER..HEADER + 4].copy_from_slice(b"x/..");
-        let view = PackView::open_verified(&packed).expect("targets checked on read");
+        let view = must_ok(PackView::open_verified(&packed), "targets checked on read");
         assert!(matches!(view.read_at(0, alloc), Err(PackRefused::LinkOut { .. })));
         for name in [b"C:x", b"a\\b", b"x\0y"] {
             packed[paths..paths + 3].copy_from_slice(name);
@@ -1659,9 +1659,9 @@ mod bl_source_tests {
     fn builder_rejects_parent_steps_after_links_and_drive_targets() {
         let alloc = blaze_own::testing::heap().alloc();
         for target in ["..", "../x", "redirect/../x", "C:x", "../../x", ".Git/config", "x\ny", "/x", "\\x", "x\0", ""] {
-            let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-            builder.file("d/redirect", Mode::Link, b".").expect("directory link");
-            builder.file("d/l", Mode::Link, target.as_bytes()).expect("second link");
+            let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+            must_ok(builder.file("d/redirect", Mode::Link, b"."), "directory link");
+            must_ok(builder.file("d/l", Mode::Link, target.as_bytes()), "second link");
             assert!(matches!(builder.finish(), Err(PackRefused::LinkOut { .. })));
         }
     }
@@ -1670,15 +1670,15 @@ mod bl_source_tests {
     fn link_limits_cover_written_and_resolved_targets() {
         let alloc = blaze_own::testing::heap().alloc();
         let limits = Limits { most_path: 5, ..SMALL };
-        let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], limits, 0, alloc), "builder");
         assert!(matches!(builder.begin("l", Mode::Link, 6), Err(PackRefused::PathOver { most: 5 })));
-        builder.file("pkg/l", Mode::Link, b"xx").expect("target fits alone");
+        must_ok(builder.file("pkg/l", Mode::Link, b"xx"), "target fits alone");
         assert!(matches!(builder.finish(), Err(PackRefused::PathOver { most: 5 })));
-        let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
-        builder.file("pkg/l", Mode::Link, b"./x").expect("relative target");
-        builder.file("pkg/m", Mode::Link, b"x").expect("exact limit");
-        let bytes = builder.finish().expect("targets fit");
-        let view = PackView::open(&bytes).expect("reader agrees");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], limits, 0, alloc), "builder");
+        must_ok(builder.file("pkg/l", Mode::Link, b"./x"), "relative target");
+        must_ok(builder.file("pkg/m", Mode::Link, b"x"), "exact limit");
+        let bytes = must_ok(builder.finish(), "targets fit");
+        let view = must_ok(PackView::open(&bytes), "reader agrees");
         let mut entry = view.entry(0);
         entry.codec = super::Codec::Zstd;
         entry.raw_len = u64::from(u16::MAX) + 1;
@@ -1689,22 +1689,22 @@ mod bl_source_tests {
     fn failed_begin_leaves_no_writable_row() {
         let alloc = blaze_own::testing::heap().alloc();
         let limits = Limits { most_files: 1, ..SMALL };
-        let mut builder = Builder::new(Kind::Tree, [0; 32], limits, 0, alloc).expect("builder");
-        builder.file("link", Mode::Link, b"x").expect("link");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], limits, 0, alloc), "builder");
+        must_ok(builder.file("link", Mode::Link, b"x"), "link");
         assert!(matches!(builder.begin("next", Mode::File, 0), Err(PackRefused::FilesOver { .. })));
         assert!(matches!(builder.append(b"/.."), Err(PackRefused::Form { .. })));
-        let packed = builder.finish().expect("sealed link intact");
-        let view = PackView::open(&packed).expect("valid pack");
+        let packed = must_ok(builder.finish(), "sealed link intact");
+        let view = must_ok(PackView::open(&packed), "valid pack");
         assert_eq!(view.entry(0).blake3, Blake3::of(b"x"));
-        assert_eq!(view.read_at(0, alloc).expect("link").bytes.as_slice(), b"x");
+        assert_eq!(must_ok(view.read_at(0, alloc), "link").bytes.as_slice(), b"x");
     }
 
     #[test]
     fn folded_conflicts_keep_byte_order_and_original_spelling() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
         for path in ["a/ß", "a/ss/x", "a!/É/z", "a!/e\u{301}/y"] {
-            builder.file(path, Mode::File, b"").expect("file");
+            must_ok(builder.file(path, Mode::File, b""), "file");
         }
         // Component order visits a before a!, but a! sorts before a/ in the listing.
         assert!(matches!(
@@ -1712,9 +1712,9 @@ mod bl_source_tests {
             Err(PackRefused::Tree(TreeProblem::Twice { path }))
                 if path == Cut::of("a!/É".as_bytes())
         ));
-        let mut builder = Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc).expect("builder");
-        builder.file("ß", Mode::Link, b"x").expect("link");
-        builder.file("ss/y", Mode::File, b"").expect("child");
+        let mut builder = must_ok(Builder::new(Kind::Tree, [0; 32], SMALL, 0, alloc), "builder");
+        must_ok(builder.file("ß", Mode::Link, b"x"), "link");
+        must_ok(builder.file("ss/y", Mode::File, b""), "child");
         assert!(matches!(
             builder.finish(),
             Err(PackRefused::Tree(TreeProblem::Under { path, under }))
@@ -1727,11 +1727,13 @@ mod bl_source_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let limits = Limits { most_bytes: u64::MAX, ..SMALL };
         let mut buf = [0u8; HEADER];
-        let mut builder = Builder::with_sink(Kind::Tree, [0; 32], limits, 0, super::Fixed::new(&mut buf), alloc)
-            .expect("header fits");
+        let mut builder = must_ok(
+            Builder::with_sink(Kind::Tree, [0; 32], limits, 0, super::Fixed::new(&mut buf), alloc),
+            "header fits",
+        );
         assert!(matches!(builder.slot("a", Mode::File, u64::MAX), Err(PackRefused::BytesOver { .. })));
         assert!(matches!(builder.slot("a", Mode::File, 65 << 20), Err(PackRefused::RoomOver { .. })));
-        builder.begin("a", Mode::File, u64::MAX).expect("no payload yet");
+        must_ok(builder.begin("a", Mode::File, u64::MAX), "no payload yet");
         assert!(matches!(builder.append(b"x"), Err(PackRefused::RoomOver { .. })));
         assert!(matches!(builder.finish(), Err(PackRefused::Form { .. })));
     }
@@ -1740,7 +1742,7 @@ mod bl_source_tests {
     fn reservation_must_fit_the_header_too() {
         let alloc = blaze_own::testing::heap().alloc();
         let limits = Limits { most_files: 1, most_bytes: u64::MAX, most_path: 1 };
-        let data = u64::try_from(usize::MAX).expect("pointer size fits in u64");
+        let data = must_ok(u64::try_from(usize::MAX), "pointer size fits in u64");
         assert!(matches!(
             Builder::new(Kind::Crate, [0; 32], limits, data, alloc),
             Err(PackRefused::Form { why: "pack reservation overflow" })
@@ -1756,34 +1758,34 @@ mod bl_source_tests {
         let mod_src = b"pub const FLAG: bool = true;\n";
         let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
 
-        let mut builder = Builder::new(Kind::Crate, [7u8; 32], limits, 4096, alloc).expect("builder");
-        builder.file("Cargo.toml", Mode::File, manifest).expect("manifest");
-        builder.file("src/lib.bl", Mode::File, lib_src).expect("lib.bl");
-        builder.file("src/foo.bl", Mode::File, foo_src).expect("foo.bl");
-        builder.file("src/sub/mod.bl", Mode::File, mod_src).expect("sub/mod.bl");
-        let packed = builder.finish().expect("finish");
+        let mut builder = must_ok(Builder::new(Kind::Crate, [7u8; 32], limits, 4096, alloc), "builder");
+        must_ok(builder.file("Cargo.toml", Mode::File, manifest), "manifest");
+        must_ok(builder.file("src/lib.bl", Mode::File, lib_src), "lib.bl");
+        must_ok(builder.file("src/foo.bl", Mode::File, foo_src), "foo.bl");
+        must_ok(builder.file("src/sub/mod.bl", Mode::File, mod_src), "sub/mod.bl");
+        let packed = must_ok(builder.finish(), "finish");
 
-        let view = PackView::open_verified(packed.as_slice()).expect("open_verified");
+        let view = must_ok(PackView::open_verified(packed.as_slice()), "open_verified");
         assert_eq!(view.len(), 4);
 
-        let lib = view.read("src/lib.bl", alloc).expect("read lib.bl").expect("lib.bl present");
+        let lib = must_some(must_ok(view.read("src/lib.bl", alloc), "read lib.bl"), "lib.bl present");
         assert_eq!(lib.bytes.as_slice(), lib_src);
         assert_eq!(lib.blake3, Blake3::of(lib_src));
 
-        let foo = view.read("src/foo.bl", alloc).expect("read foo.bl").expect("foo.bl present");
+        let foo = must_some(must_ok(view.read("src/foo.bl", alloc), "read foo.bl"), "foo.bl present");
         assert_eq!(foo.bytes.as_slice(), foo_src);
         assert_eq!(foo.blake3, Blake3::of(foo_src));
 
-        let sub = view.read("src/sub/mod.bl", alloc).expect("read sub/mod.bl").expect("sub/mod.bl present");
+        let sub = must_some(must_ok(view.read("src/sub/mod.bl", alloc), "read sub/mod.bl"), "sub/mod.bl present");
         assert_eq!(sub.bytes.as_slice(), mod_src);
         assert_eq!(sub.blake3, Blake3::of(mod_src));
 
         // Identical payload bytes in `.bl` and `.rs` yield identical file BLAKE3 hashes.
-        let mut rs_builder = Builder::new(Kind::Crate, [7u8; 32], limits, 4096, alloc).expect("rs builder");
-        rs_builder.file("src/lib.rs", Mode::File, lib_src).expect("lib.rs");
-        let rs_packed = rs_builder.finish().expect("rs finish");
-        let rs_view = PackView::open_verified(rs_packed.as_slice()).expect("rs open_verified");
-        let rs_lib = rs_view.read("src/lib.rs", alloc).expect("read lib.rs").expect("lib.rs present");
+        let mut rs_builder = must_ok(Builder::new(Kind::Crate, [7u8; 32], limits, 4096, alloc), "rs builder");
+        must_ok(rs_builder.file("src/lib.rs", Mode::File, lib_src), "lib.rs");
+        let rs_packed = must_ok(rs_builder.finish(), "rs finish");
+        let rs_view = must_ok(PackView::open_verified(rs_packed.as_slice()), "rs open_verified");
+        let rs_lib = must_some(must_ok(rs_view.read("src/lib.rs", alloc), "read lib.rs"), "lib.rs present");
         assert_eq!(lib.blake3, rs_lib.blake3);
     }
 }

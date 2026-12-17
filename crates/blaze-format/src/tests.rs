@@ -6,7 +6,7 @@ use blaze_own::{Alloc, SharedAlloc};
 
 use crate::{
     AlignedIn, FormatError, HEADER_LEN, Own, Persist, Record, Rel, Slice, SpanRef, Str,
-    Writer, WriterOpts, buffer_id, header, open, open_as, open_verified, read_verified, record,
+    Writer, WriterOpts, buffer_id, header, must_err, must_ok, must_some, open, open_as, open_verified, read_verified, record,
     schema, to_bytes,
 };
 
@@ -46,7 +46,7 @@ fn plain_records_are_checked_by_their_bounds() {
     const { assert!(!<Leaf as Record>::SHALLOW_PLAIN && !<bool as Record>::SHALLOW_PLAIN) };
     const { assert!(!<[Leaf; 2] as Record>::SHALLOW_PLAIN && !<Counted as Record>::SHALLOW_PLAIN) };
     let buffer = aligned(&written(1));
-    let root = open::<Root>(&buffer).unwrap();
+    let root = must_ok(open::<Root>(&buffer), "open");
     assert_eq!(root.numbers.get(&buffer), &[1, 2, 3]);
     assert!(matches!(
         open::<Root>(&aligned(&written(2))),
@@ -59,7 +59,7 @@ fn a_verified_open_reads_only_the_buffer_its_key_names() {
     let buffer = aligned(&written(1));
     let key = buffer_id(&buffer);
     assert_eq!(key, ContentId::of(crate::BUFFER_DOMAIN, &buffer));
-    let root = open_verified::<Root>(&buffer, Root::SCHEMA, key).unwrap();
+    let root = must_ok(open_verified::<Root>(&buffer, Root::SCHEMA, key), "open_verified");
     assert_eq!(root.numbers.get(&buffer), &[1, 2, 3]);
 
     let mut changed = written(1);
@@ -76,9 +76,9 @@ fn a_verified_open_reads_only_the_buffer_its_key_names() {
     ));
 
     let mut spans = Spans::new_in(ContentId::of("blaze v2 test 1", b"fn main"), shared());
-    spans.push(3, 4);
+    must_ok(spans.push(3, 4), "append span");
     let bytes = aligned(&to_bytes(&spans, Own(heap())));
-    let read = read_verified::<Spans>(&bytes, buffer_id(&bytes)).unwrap();
+    let read = must_ok(read_verified::<Spans>(&bytes, buffer_id(&bytes)), "read_verified");
     assert_eq!(read.to_spans_in(shared()), spans);
     assert!(matches!(read_verified::<Spans>(&bytes, key), Err(FormatError::Hash { .. })));
 }
@@ -116,7 +116,7 @@ fn written_by(mut out: Writer<Own<Alloc<'static>>>, flag: u8) -> Bytes {
         Leaf { value: 2, flag: true, pad: [0; 7] },
     ]);
     if flag != 1 {
-        let at = usize::try_from(leaf).expect("leaf fits in buffer") + offset_of!(Leaf, flag);
+        let at = must_ok(usize::try_from(leaf), "leaf fits in buffer") + offset_of!(Leaf, flag);
         out.bytes[at] = flag;
     }
     let at = out.next::<Root>();
@@ -135,13 +135,13 @@ fn written_by(mut out: Writer<Own<Alloc<'static>>>, flag: u8) -> Bytes {
 #[test]
 fn a_buffer_reads_in_place() {
     let buffer = aligned(&written(1));
-    let root = open::<Root>(&buffer).unwrap();
+    let root = must_ok(open::<Root>(&buffer), "open");
     assert_eq!(root.leaf.get(&buffer), Some(&Leaf { value: 7, flag: true, pad: [0; 7] }));
     assert_eq!(root.numbers.get(&buffer), &[1, 2, 3]);
     assert_eq!(root.name.as_str(&buffer), Ok("blaze"));
     assert_eq!(root.none.get(&buffer), None);
     assert!(root.leaves.get(&buffer).iter().map(|it| it.value).eq([1, 2]));
-    assert_eq!(header(&buffer).unwrap().len, usize_to_u64(buffer.len()));
+    assert_eq!(must_ok(header(&buffer), "read header").len, usize_to_u64(buffer.len()));
     assert_eq!(buffer.len() % crate::ALIGN, 0);
 }
 
@@ -213,7 +213,7 @@ fn a_get_after_open_checks_only_what_it_reaches_directly() {
     const NODES: usize = 50;
     let mut out = Writer::new(WriterOpts { schema: Nodes::SCHEMA, alloc: Own(heap()), capacity: None });
     let parts: [(u64, u64); NODES] = core::array::from_fn(|n| {
-        let n = u32::try_from(n).expect("node index fits in u32");
+        let n = must_ok(u32::try_from(n), "node index fits in u32");
         (
             out.push(&Counted(n)),
             out.push_slice(&[Counted(10 * n), Counted(10 * n + 1), Counted(10 * n + 2)]),
@@ -236,12 +236,12 @@ fn a_get_after_open_checks_only_what_it_reaches_directly() {
     let buffer = aligned(&out.finish(root_at));
 
     checks();
-    let root = open::<Nodes>(&buffer).unwrap();
+    let root = must_ok(open::<Nodes>(&buffer), "open");
     assert_eq!(checks(), 4 * NODES, "open checks every Counted once");
     let nodes = root.nodes.get(&buffer);
     assert_eq!(checks(), 0, "a slice of records holding only references is followed in O(1)");
     for (n, node) in nodes.iter().enumerate() {
-        let n = u32::try_from(n).expect("node index fits in u32");
+        let n = must_ok(u32::try_from(n), "node index fits in u32");
         assert_eq!(node.leaf.get(&buffer), Some(&Counted(n)));
         assert_eq!(
             node.more.get(&buffer),
@@ -265,7 +265,7 @@ fn a_reused_buffer_writes_the_same_bytes_in_its_own_allocation() {
 fn a_buffer_reads_the_same_wherever_it_is() {
     let bytes = written(1);
     let (a, b) = (aligned(&bytes), aligned(&bytes));
-    let (ra, rb) = (open::<Root>(&a).unwrap(), open::<Root>(&b).unwrap());
+    let (ra, rb) = (must_ok(open::<Root>(&a), "open"), must_ok(open::<Root>(&b), "open"));
     assert_eq!(ra.numbers.get(&a), rb.numbers.get(&b));
     assert_eq!(ra.leaf.get(&a), rb.leaf.get(&b));
 }
@@ -274,7 +274,7 @@ fn a_buffer_reads_the_same_wherever_it_is() {
 fn a_reader_of_another_schema_refuses() {
     let buffer = aligned(&written(1));
     assert_eq!(
-        open_as::<Root>(&buffer, schema("root 2")).unwrap_err(),
+        must_err(open_as::<Root>(&buffer, schema("root 2")), "reject invalid record"),
         FormatError::Schema { found: Root::SCHEMA, wanted: schema("root 2") }
     );
     assert!(matches!(open::<Leaf>(&buffer), Err(FormatError::Schema { .. })));
@@ -294,7 +294,7 @@ fn not_a_buffer_is_refused() {
     shifted.extend_from_slice(&bytes);
     let shifted = aligned(&shifted);
     assert_eq!(
-        open::<Root>(&shifted[1..]).unwrap_err(),
+        must_err(open::<Root>(&shifted[1..]), "reject invalid record"),
         FormatError::Header("not at an address aligned to 16 bytes")
     );
 }
@@ -307,7 +307,7 @@ fn an_invalid_value_is_refused() {
 
 fn with_root(edit: impl FnOnce(&mut Bytes, usize)) -> Aligned {
     let mut bytes = written(1);
-    let root = usize::try_from(header(&aligned(&bytes)).unwrap().root).expect("root fits in buffer");
+    let root = must_ok(usize::try_from(must_ok(header(&aligned(&bytes)), "read header").root), "root fits in buffer");
     edit(&mut bytes, root);
     aligned(&bytes)
 }
@@ -321,13 +321,13 @@ fn a_reference_that_leaves_is_refused() {
     let forward = with_root(|bytes, root| set_i32(bytes, root + offset_of!(Root, leaf), 8));
     assert!(matches!(open::<Root>(&forward), Err(FormatError::OutOfBounds { .. })));
     let into_header = with_root(|bytes, root| {
-        let offset = 8 - i32::try_from(root).expect("test root fits in i32");
+        let offset = 8 - must_ok(i32::try_from(root), "test root fits in i32");
         set_i32(bytes, root + offset_of!(Root, leaf), offset)
     });
     assert!(matches!(open::<Root>(&into_header), Err(FormatError::OutOfBounds { .. })));
     let misaligned = with_root(|bytes, root| {
         let at = root + offset_of!(Root, numbers);
-        let offset = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let offset = i32::from_le_bytes(must_ok(bytes[at..at + 4].try_into(), "four-byte offset"));
         set_i32(bytes, at, offset + 1)
     });
     assert!(matches!(open::<Root>(&misaligned), Err(FormatError::OutOfBounds { .. })));
@@ -347,12 +347,12 @@ fn a_reference_that_leaves_is_refused() {
 fn text_that_is_not_utf8_is_refused() {
     let buffer = with_root(|bytes, root| {
         let at = root + offset_of!(Root, name);
-        let offset = i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        let offset = isize::try_from(offset).expect("name offset fits in isize");
-        let name = at.checked_add_signed(offset).expect("name is inside the test buffer");
+        let offset = i32::from_le_bytes(must_ok(bytes[at..at + 4].try_into(), "four-byte offset"));
+        let offset = must_ok(isize::try_from(offset), "name offset fits in isize");
+        let name = must_some(at.checked_add_signed(offset), "name is inside the test buffer");
         bytes[name] = 0xff;
     });
-    let root = open::<Root>(&buffer).unwrap();
+    let root = must_ok(open::<Root>(&buffer), "open");
     assert!(matches!(root.name.as_str(&buffer), Err(FormatError::Invalid { .. })));
 }
 
@@ -360,19 +360,30 @@ fn text_that_is_not_utf8_is_refused() {
 #[should_panic(expected = "leaves the buffer")]
 fn following_into_another_buffer_panics() {
     let (a, b) = (aligned(&written(1)), aligned(&written(1)));
-    let root = open::<Root>(&a).unwrap();
+    let root = must_ok(open::<Root>(&a), "open");
     root.numbers.get(&b);
+}
+
+#[test]
+fn refused_span_leaves_table_empty() {
+    let tiny = blaze_own::Inline::<1>::new();
+    let mut spans = crate::Spans::new_in(ContentId([0; 32]), &tiny);
+    assert!(matches!(
+        spans.push(0, 7),
+        Err(crate::SpanError::Allocation(blaze_own::AllocFailure::Refused { .. }))
+    ));
+    assert!(spans.as_slice().is_empty());
 }
 
 #[test]
 fn spans_round_trip() {
     let anchor = ContentId::of("blaze v2 test 1", b"fn main");
     let mut spans = Spans::new_in(anchor, shared());
-    let a = spans.push(0, 7);
-    let b = spans.push(3, 2);
+    let a = must_ok(spans.push(0, 7), "append span");
+    let b = must_ok(spans.push(3, 2), "append span");
     assert_eq!(b, SpanRef { anchor, index: 1 });
     let bytes = aligned(&to_bytes(&spans, Own(heap())));
-    let read = Spans::read(&bytes).unwrap();
+    let read = must_ok(Spans::read(&bytes), "read spans");
     assert_eq!(read.anchor, anchor);
     assert_eq!(read.spans, spans.as_slice());
     assert_eq!(read.get(a), spans.get(a));
@@ -382,7 +393,7 @@ fn spans_round_trip() {
     assert_eq!(read.to_spans_in(shared()), spans);
     let empty = Spans::new_in(anchor, shared());
     let bytes = aligned(&to_bytes(&empty, Own(heap())));
-    assert_eq!(Spans::read(&bytes).unwrap().spans, &[]);
+    assert_eq!(must_ok(Spans::read(&bytes), "read spans").spans, &[]);
 }
 
 #[test]

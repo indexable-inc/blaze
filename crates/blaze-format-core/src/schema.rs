@@ -296,7 +296,11 @@ const fn derive_key(context: &str, material: Input<'_>) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Input, Part, SCHEMA_DOMAIN, derive_key, schema, schema_hash_of, schema_of, schema_tag_of,
+    };
+    use crate::{SchemaHash, must_ok};
+    use blaze_ids::ContentId;
 
     fn runtime(material: &[u8]) -> [u8; 32] {
         ContentId::of(SCHEMA_DOMAIN, material).0
@@ -308,7 +312,7 @@ mod tests {
             0, 1, 2, 3, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073,
             4096, 4097, 5000, 8192, 8193, 16_385, 31_744, 65_537,
         ];
-        let bytes: [u8; 65_537] = core::array::from_fn(|i| u8::try_from(i % 251).expect("below 251"));
+        let bytes: [u8; 65_537] = core::array::from_fn(|i| must_ok(u8::try_from(i % 251), "below 251"));
         for len in lens {
             let input = &bytes[..len];
             assert_eq!(

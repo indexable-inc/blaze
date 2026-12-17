@@ -8,7 +8,7 @@ use blaze_own::{AllocFailure, Inline, cap::Vec as CapVec, testing::heap};
 
 use crate::{
     AlignedIn, FormatError, Own, Persist, Placed, Record, Rel, RelSpan, SchemaHash, Slice, Str,
-    WriteBuffer, Writer, WriterIn, WriterOpts, open, open_as, record, schema, to_bytes,
+    WriteBuffer, Writer, WriterIn, WriterOpts, must_ok, open, open_as, record, schema, to_bytes,
 };
 
 /// These writers always grow and release their buffers on the same test heap.
@@ -158,14 +158,14 @@ fn a_record_is_the_same_bytes_in_any_allocator() {
 #[test]
 fn aligned_copy_reports_refusal_and_skips_empty_allocations() {
     let tiny = Inline::<1>::new();
-    assert!(AlignedIn::try_copy_from(&[], &tiny).unwrap().is_empty());
+    assert!(must_ok(AlignedIn::try_copy_from(&[], &tiny), "empty copy").is_empty());
     assert!(matches!(
         AlignedIn::try_copy_from(&[1], &tiny),
         Err(AllocFailure::Refused { layout, .. })
             if layout.size() == crate::ALIGN && layout.align() == crate::ALIGN
     ));
     let heap = blaze_own::testing::heap().alloc();
-    let aligned = AlignedIn::try_copy_from(pinned().as_slice(), heap).unwrap();
+    let aligned = must_ok(AlignedIn::try_copy_from(pinned().as_slice(), heap), "pinned copy");
     let expected = note();
     assert_eq!(Note::read(&aligned), Ok((&expected.spans[..], expected.text, expected.id)));
 }
@@ -174,14 +174,14 @@ fn aligned_copy_reports_refusal_and_skips_empty_allocations() {
 fn aligned_clone_releases_each_block_allocation_once() {
     let counting = blaze_own::testing::Counting::new(heap().alloc());
     let bytes = [7; crate::ALIGN + 1];
-    let original = AlignedIn::try_copy_from(&bytes, &counting).unwrap();
+    let original = must_ok(AlignedIn::try_copy_from(&bytes, &counting), "counted copy");
     let copy = original.clone();
     assert_eq!(counting.live(), 2);
     drop(original);
     assert_eq!(counting.live(), 1);
     assert_eq!(&*copy, &bytes[..]);
     drop(copy);
-    counting.check().unwrap();
+    must_ok(counting.check(), "release both allocations");
 }
 
 #[test]
@@ -191,15 +191,15 @@ fn a_standalone_zero_sized_record_can_be_a_root_or_rel_target() {
     let writer = |schema| Writer::new(WriterOpts { schema, alloc: TestHeap, capacity: None });
     let mut out = writer(Empty::SCHEMA);
     let at = out.push(&[0u64; 0]);
-    let root = AlignedIn::try_copy_from(out.finish(at).as_slice(), heap).unwrap();
-    assert!(open::<Empty>(&root).unwrap().is_empty());
+    let root = must_ok(AlignedIn::try_copy_from(out.finish(at).as_slice(), heap), "root copy");
+    assert!(must_ok(open::<Empty>(&root), "empty root").is_empty());
 
     let mut out = writer(Rel::<Empty>::SCHEMA);
     let target = out.push(&[0u64; 0]);
     let at = out.next::<Rel<Empty>>();
     out.push(&Rel::<Empty>::between(at, target));
-    let root = AlignedIn::try_copy_from(out.finish(at).as_slice(), heap).unwrap();
-    assert!(open::<Rel<Empty>>(&root).unwrap().target().is_some());
+    let root = must_ok(AlignedIn::try_copy_from(out.finish(at).as_slice(), heap), "root copy");
+    assert!(must_ok(open::<Rel<Empty>>(&root), "relative reference").target().is_some());
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn zero_sized_columns_have_no_per_item_padding() {
     let at = out.next::<Column>();
     assert_eq!(at, each.at);
     out.push(&each.slice::<[u64; 0]>(at));
-    let bytes = AlignedIn::try_copy_from(out.finish(at).as_slice(), heap).unwrap();
-    let column = open::<Column>(&bytes).unwrap();
+    let bytes = must_ok(AlignedIn::try_copy_from(out.finish(at).as_slice(), heap), "column copy");
+    let column = must_ok(open::<Column>(&bytes), "zero-sized column");
     assert_eq!(column.items().len(), values.len());
 }

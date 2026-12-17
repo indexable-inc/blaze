@@ -1,6 +1,12 @@
+use blaze_ids::ContentId;
+use blaze_own::{Alloc, Vec, cap};
 use blaze_sim::{Config, Tape};
 
-use super::*;
+use super::{
+    Batch, CodedSymbol, Decoder, Difference, Digest, Encoder, Error, Reconciler, batch_len,
+    encode_batch,
+};
+use crate::{must_err, must_ok};
 
 fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
@@ -29,8 +35,8 @@ fn exchange(
     delta: usize,
     chunk: impl Fn() -> usize,
 ) -> Difference<'static> {
-    let mut sender = Encoder::new(remote, alloc()).unwrap();
-    let mut receiver = Reconciler::new(local, alloc()).unwrap();
+    let mut sender = must_ok(Encoder::new(remote, alloc()), "create encoder");
+    let mut receiver = must_ok(Reconciler::new(local, alloc()), "create reconciler");
     let mut sent = 0;
     let mut symbols = crate::scratch_vec(0, alloc());
     let mut bytes = Vec::new_in(alloc());
@@ -40,16 +46,16 @@ fn exchange(
         symbols.clear();
         bytes.clear();
         for _ in 0..n {
-            with (alloc = alloc()) { symbols.push(sender.next_symbol().unwrap()); }
+            with (alloc = alloc()) { symbols.push(must_ok(sender.next_symbol(), "encode symbol")); }
         }
-        encode_batch(&symbols, &mut bytes).unwrap();
-        let batch = Batch::decode(&bytes, n).unwrap();
+        must_ok(encode_batch(&symbols, &mut bytes), "encode batch");
+        let batch = must_ok(Batch::decode(&bytes, n), "decode batch");
         for symbol in batch.symbols() {
-            receiver.push(symbol).unwrap();
+            must_ok(receiver.push(symbol), "accept symbol");
         }
         sent += n;
     }
-    let diff = receiver.finish().unwrap();
+    let diff = must_ok(receiver.finish(), "finish exchange");
     assert_eq!(diff.metrics.symbols_exchanged, sent);
     assert_eq!(diff.metrics.local_only_count, diff.local_only.len());
     assert_eq!(diff.metrics.remote_only_count, diff.remote_only.len());
@@ -102,7 +108,8 @@ fn iblt_disjoint_and_both_one_sided_differences() {
 #[test]
 fn iblt_nonempty_cell_can_have_zero_key_xor() {
     let remote = [[1; 32], [2; 32], [3; 32]];
-    let first = Encoder::new(&remote, alloc()).unwrap().next_symbol().unwrap();
+    let mut sender = must_ok(Encoder::new(&remote, alloc()), "create encoder");
+    let first = must_ok(sender.next_symbol(), "encode first symbol");
     assert_eq!(first.key_sum, [0; 32]);
     assert_ne!(first.hash_sum, 0);
     let diff = exchange(&[], &remote, remote.len(), || 1);
@@ -133,7 +140,7 @@ fn iblt_set_difference_ignores_input_order_and_duplicates() {
                     match (in_local, in_remote) {
                         (true, false) => local_only.push(key),
                         (false, true) => remote_only.push(key),
-                        _ => {}
+                        (true, true) | (false, false) => {}
                     }
                 }
             }
@@ -149,7 +156,8 @@ fn iblt_set_difference_ignores_input_order_and_duplicates() {
 #[test]
 fn iblt_corrupt_symbol_and_truncated_stream_are_refused() {
     let remote = keys(0, 1, 2);
-    let first = Encoder::new(&remote, alloc()).unwrap().next_symbol().unwrap();
+    let mut sender = must_ok(Encoder::new(&remote, alloc()), "create encoder");
+    let first = must_ok(sender.next_symbol(), "encode first symbol");
     for flip in 0..3 {
         let mut symbol = first;
         match flip {
@@ -157,27 +165,29 @@ fn iblt_corrupt_symbol_and_truncated_stream_are_refused() {
             1 => symbol.hash_sum ^= 0x4000,
             _ => symbol.count ^= 2,
         }
-        let mut receiver = Reconciler::new(&[], alloc()).unwrap();
-        receiver.push(symbol).unwrap();
-        assert_eq!(receiver.finish().unwrap_err(), Error::Incomplete);
+        let mut receiver = must_ok(Reconciler::new(&[], alloc()), "create reconciler");
+        must_ok(receiver.push(symbol), "accept symbol");
+        assert_eq!(must_err(receiver.finish(), "reject invalid stream"), Error::Incomplete);
     }
 
-    let mut decoder = Decoder::new(alloc()).unwrap();
-    decoder.push(CodedSymbol::default()).unwrap();
+    let mut decoder = must_ok(Decoder::new(alloc()), "create decoder");
+    must_ok(decoder.push(CodedSymbol::default()), "accept symbol");
     let trailing = CodedSymbol { count: 1, key_sum: remote[0], hash_sum: first.hash_sum };
     assert_eq!(decoder.push(trailing), Err(Error::Corrupt));
-    assert_eq!(decoder.finish().unwrap_err(), Error::Corrupt);
+    assert_eq!(must_err(decoder.finish(), "reject invalid stream"), Error::Corrupt);
 
-    let mut receiver = Reconciler::new(&[], alloc()).unwrap();
+    let mut receiver = must_ok(Reconciler::new(&[], alloc()), "create reconciler");
     assert_eq!(receiver.push(CodedSymbol { hash_sum: 1, ..CodedSymbol::default() }), Err(Error::Corrupt));
-    assert_eq!(receiver.finish().unwrap_err(), Error::Corrupt);
+    assert_eq!(must_err(receiver.finish(), "reject invalid stream"), Error::Corrupt);
 
     let many = keys(1, 10, 2);
-    let first = Encoder::new(&many, alloc()).unwrap().next_symbol().unwrap();
-    let mut receiver = Reconciler::new(&[], alloc()).unwrap();
-    receiver.push(first).unwrap();
-    assert_eq!(receiver.finish().unwrap_err(), Error::Incomplete);
-    assert_eq!(Decoder::new(alloc()).unwrap().finish().unwrap_err(), Error::Incomplete);
+    let mut sender = must_ok(Encoder::new(&many, alloc()), "create encoder");
+    let first = must_ok(sender.next_symbol(), "encode first symbol");
+    let mut receiver = must_ok(Reconciler::new(&[], alloc()), "create reconciler");
+    must_ok(receiver.push(first), "accept symbol");
+    assert_eq!(must_err(receiver.finish(), "reject invalid stream"), Error::Incomplete);
+    let empty = must_ok(Decoder::new(alloc()), "create decoder");
+    assert_eq!(must_err(empty.finish(), "empty stream"), Error::Incomplete);
 }
 
 #[test]
@@ -188,26 +198,26 @@ fn iblt_wire_exact_layout_and_sizing() {
         hash_sum: 0x1234_5678_aabb_ccdd,
     };
     let mut out = Vec::new_in(alloc());
-    encode_batch(&[symbol, CodedSymbol::default()], &mut out).unwrap();
-    assert_eq!(out.len(), batch_len(2).unwrap());
+    must_ok(encode_batch(&[symbol, CodedSymbol::default()], &mut out), "encode batch");
+    assert_eq!(out.len(), must_ok(batch_len(2), "size batch"));
     assert_eq!(&out[..12], b"BRIB\x01\x00\x00\x00\x02\x00\x00\x00");
     assert_eq!(&out[12..20], &(-2i64).to_le_bytes());
     assert_eq!(&out[20..52], &[0x5c; 32]);
     assert_eq!(&out[52..60], &symbol.hash_sum.to_le_bytes());
     {
-        let batch = Batch::decode(&out, 2).unwrap();
+        let batch = must_ok(Batch::decode(&out, 2), "decode batch");
         let mut decoded = batch.symbols();
         assert_eq!(decoded.next(), Some(symbol));
         assert_eq!(decoded.next(), Some(CodedSymbol::default()));
         assert_eq!(decoded.next(), None);
     }
-    assert_eq!(Batch::decode(&out, 1).unwrap_err(), Error::Frame);
+    assert_eq!(must_err(Batch::decode(&out, 1), "reject invalid batch"), Error::Frame);
     for cut in 0..out.len() {
-        assert_eq!(Batch::decode(&out[..cut], 2).unwrap_err(), Error::Frame);
+        assert_eq!(must_err(Batch::decode(&out[..cut], 2), "reject invalid batch"), Error::Frame);
     }
     for at in 0..out.len() {
         out[at] ^= 1;
-        assert_eq!(Batch::decode(&out, 2).unwrap_err(), Error::Frame);
+        assert_eq!(must_err(Batch::decode(&out, 2), "reject invalid batch"), Error::Frame);
         out[at] ^= 1;
     }
 }
@@ -227,11 +237,11 @@ fn iblt_simulated_overlap_chunking_and_faults() {
         same_keys(&diff.local_only, &local[blaze_int::idx(overlap)..]);
         same_keys(&diff.remote_only, &remote_tail);
 
-        let mut sender = Encoder::new(&remote, alloc()).unwrap();
-        let first = sender.next_symbol().unwrap();
-        let second = sender.next_symbol().unwrap();
+        let mut sender = must_ok(Encoder::new(&remote, alloc()), "create encoder");
+        let first = must_ok(sender.next_symbol(), "encode symbol");
+        let second = must_ok(sender.next_symbol(), "encode symbol");
         let mut bytes = Vec::new_in(alloc());
-        encode_batch(&[first, second], &mut bytes).unwrap();
+        must_ok(encode_batch(&[first, second], &mut bytes), "encode batch");
         let at = tape.int_in(0..=bytes.len() - 1, "damaged byte");
         if tape.coin("cut frame") {
             bytes.truncate(at);
@@ -239,7 +249,7 @@ fn iblt_simulated_overlap_chunking_and_faults() {
             let bit = tape.int_in(0..=7u32, "damaged bit");
             bytes[at] ^= 1 << bit;
         }
-        assert_eq!(Batch::decode(&bytes, 2).unwrap_err(), Error::Frame);
+        assert_eq!(must_err(Batch::decode(&bytes, 2), "reject invalid batch"), Error::Frame);
         Ok(())
     });
 }

@@ -21,7 +21,7 @@ use crate::planted::{self, Plant};
 use crate::writer_tests::TestHeap;
 use crate::{
     ColumnError, FormatError, HEADER_LEN, Offset, Part, Record, Rel, SchemaHash, Slice,
-    Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, field, open, record,
+    Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, field, must_ok, must_some, open, record,
     schema, schema_of,
 };
 
@@ -195,15 +195,14 @@ fn write_node(out: &mut Out, aims: &mut Aims, node: &NodeModel) -> u64 {
     let rel = |offset: usize, target: Option<u64>| rel_to::<i32>(field(offset), target);
     let fit = "a test node's references are written to fit";
     let record = Node {
-        words: Slice::between_as(field(offset_of!(Node, words)), words, node.words.len()).expect(fit),
-        leaves: Slice::between_as(field(offset_of!(Node, leaves)), leaves, node.leaves.len())
-            .expect(fit),
-        name: Text::between_as(field(offset_of!(Node, name)), name, node.name.len()).expect(fit),
-        leaf: rel(offset_of!(Node, leaf), leaf).expect(fit),
-        short: Slice::between_as(field(offset_of!(Node, short)), short, node.short.len()).expect(fit),
-        near: rel_to::<i16>(field(offset_of!(Node, near)), near).expect(fit),
-        tiny: Slice::between_as(field(offset_of!(Node, tiny)), tiny, node.tiny.len()).expect(fit),
-        small: Text::between_as(field(offset_of!(Node, small)), small, node.small.len()).expect(fit),
+        words: must_ok(Slice::between_as(field(offset_of!(Node, words)), words, node.words.len()), fit),
+        leaves: must_ok(Slice::between_as(field(offset_of!(Node, leaves)), leaves, node.leaves.len()), fit),
+        name: must_ok(Text::between_as(field(offset_of!(Node, name)), name, node.name.len()), fit),
+        leaf: must_ok(rel(offset_of!(Node, leaf), leaf), fit),
+        short: must_ok(Slice::between_as(field(offset_of!(Node, short)), short, node.short.len()), fit),
+        near: must_ok(rel_to::<i16>(field(offset_of!(Node, near)), near), fit),
+        tiny: must_ok(Slice::between_as(field(offset_of!(Node, tiny)), tiny, node.tiny.len()), fit),
+        small: must_ok(Text::between_as(field(offset_of!(Node, small)), small, node.small.len()), fit),
         pad: [0; 2],
     };
     aim::<i32>(aims, field(offset_of!(Node, words)), true);
@@ -237,7 +236,7 @@ fn write(model: &RootModel) -> (Aligned, Aims) {
             let field_at = rels_at + crate::wire_size(index * size_of::<Rel<Node>>());
             aims.words.push((field_at, 4));
             match node {
-                Some(node) => Rel::between_as(field_at, *node).expect(fit),
+                Some(node) => must_ok(Rel::between_as(field_at, *node), fit),
                 None => Rel::NONE,
             }
         })
@@ -248,14 +247,16 @@ fn write(model: &RootModel) -> (Aligned, Aims) {
     let at = out.next::<Root>();
     let field = |offset: usize| at + crate::wire_size(offset);
     let first = match model.first {
-        Some(_) => Rel::between_as(field(offset_of!(Root, first)), nodes[0].expect(fit)).expect(fit),
+        Some(_) => {
+            let target = must_some(nodes.first().copied().flatten(), "first node must exist");
+            must_ok(Rel::between_as(field(offset_of!(Root, first)), target), fit)
+        }
         None => Rel::NONE,
     };
     let root = Root {
-        nodes: Slice::between_as(field(offset_of!(Root, nodes)), rels_at, rels.len()).expect(fit),
+        nodes: must_ok(Slice::between_as(field(offset_of!(Root, nodes)), rels_at, rels.len()), fit),
         first,
-        title: Text::between_as(field(offset_of!(Root, title)), title, model.title.len())
-            .expect(fit),
+        title: must_ok(Text::between_as(field(offset_of!(Root, title)), title, model.title.len()), fit),
     };
     aim::<i32>(&mut aims, field(offset_of!(Root, nodes)), true);
     aim::<i32>(&mut aims, field(offset_of!(Root, first)), false);
@@ -310,7 +311,7 @@ fn a_zero_sized_root_still_needs_a_position_inside_the_buffer() {
     let mut out = out_of(Empty::SCHEMA);
     let at = out.push(&[0u64; 0]);
     let mut buffer = Aligned::of(out.finish(at).as_slice());
-    let end = i64::try_from(buffer.len).expect("small test buffer");
+    let end = must_ok(i64::try_from(buffer.len), "small test buffer");
     buffer.set_int(offset_of!(crate::Header, root), 8, end);
     assert_eq!(crate::header(buffer.bytes()), Err(FormatError::OutOfBounds { at: crate::wire_size(buffer.len) }));
 }
@@ -333,16 +334,16 @@ fn a_zero_sized_slice_checks_and_follows_at_maximum_count() {
     type EmptyRows = Slice<[bool; 0]>;
     let mut out = out_of(EmptyRows::SCHEMA);
     let at = out.next::<EmptyRows>();
-    let count = usize::try_from(u32::MAX).expect("at least 32-bit target");
+    let count = must_ok(usize::try_from(u32::MAX), "at least 32-bit target");
     out.push(&EmptyRows::between(at, at, count));
     let buffer = Aligned::of(out.finish(at).as_slice());
     let opened = open::<EmptyRows>(buffer.bytes());
     if isize::try_from(count).is_err() {
         assert_eq!(opened.err(), Some(FormatError::OutOfBounds { at }));
     } else {
-        let rows = opened.expect("zero-sized elements occupy no bytes");
+        let rows = must_ok(opened, "zero-sized elements occupy no bytes");
         assert_eq!(rows.items().len(), count);
-        assert_eq!(rows.follow(buffer.bytes()).expect("shallow slice").len(), count);
+        assert_eq!(must_ok(rows.follow(buffer.bytes()), "shallow slice").len(), count);
     }
 }
 
@@ -364,7 +365,7 @@ fn distinct_overlapping_slices_share_one_visit_budget() {
         at: slices + 170 * crate::wire_size(size_of::<Slice<bool>>()),
         what: "record reference graph exceeds check budget",
     });
-    let _scope = crate::check_ctx::enter(bytes, at).expect("outer walk");
+    let _scope = must_ok(crate::check_ctx::enter(bytes, at), "outer walk");
     assert_eq!(open::<Slice<Slice<bool>>>(bytes).err(), expected);
     // Keeping this exhausted walk alive must not exhaust another worker's budget.
     #[cfg(target_thread_local)]
@@ -387,10 +388,10 @@ fn shifted_text_windows_share_validation_and_forget_it_after_open() {
     let at = out.next::<Slice<Text>>();
     out.push(&Slice::<Text>::between(at, texts, 4096));
     let mut buffer = Aligned::of(out.finish(at).as_slice());
-    let root = open::<Slice<Text>>(buffer.bytes()).expect("overlapping UTF-8 windows");
+    let root = must_ok(open::<Slice<Text>>(buffer.bytes()), "overlapping UTF-8 windows");
     assert_eq!(root.items().len(), 4096);
     // Reuse the allocation. The last byte belongs only to the final window.
-    buffer.set(usize::try_from(start).expect("test buffer offset") + payload.len() - 1, 0xff);
+    buffer.set(must_ok(usize::try_from(start), "test buffer offset") + payload.len() - 1, 0xff);
     assert_eq!(
         open::<Slice<Text>>(buffer.bytes()).err(),
         Some(FormatError::Invalid {
@@ -419,7 +420,7 @@ fn cached_text_still_requires_both_utf8_boundaries() {
             at: target,
             what: "text that is not UTF-8",
         }).err();
-        let _scope = crate::check_ctx::enter(buffer.bytes(), at).expect("outer walk");
+        let _scope = must_ok(crate::check_ctx::enter(buffer.bytes(), at), "outer walk");
         for _ in 0..2 {
             assert_eq!(open::<Slice<Text>>(buffer.bytes()).err(), expected);
         }
@@ -460,7 +461,7 @@ fn a_long_reference_chain_exhausts_depth_before_the_stack() {
         open::<DagNode>(buffer.bytes()),
         Err(FormatError::Invalid { what: "too many active record checks on one buffer", .. })
     ));
-    crate::record_at::<DagNode>(buffer.bytes(), leaf).expect("failed walk released its guards");
+    must_ok(crate::record_at::<DagNode>(buffer.bytes(), leaf), "failed walk released its guards");
 }
 
 #[repr(C)]
@@ -497,7 +498,7 @@ fn inline_arrays_do_not_double_reference_depth_in_columns() {
         child = out.push(&ArrayNode { next: [Rel::between(at, child)] });
     }
     let buffer = Aligned::of(out.finish(child).as_slice());
-    let root = open::<ArrayNode>(buffer.bytes()).expect("65 reference edges");
+    let root = must_ok(open::<ArrayNode>(buffer.bytes()), "65 reference edges");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(root)));
     let alloc = blaze_own::testing::heap().alloc();
     assert_eq!(check_columns::<ArrayNode>(bytes, buffer.bytes(), alloc, &[]), Ok(()));
@@ -523,7 +524,7 @@ fn shared_dag(levels: usize) -> (Aligned, u64) {
 fn sibling_fields_share_one_column_budget() {
     // Each root field visits 2^16 - 1 targets, just under the 65,536 visit limit.
     let (buffer, _) = shared_dag(16);
-    let dag = open::<DagNode>(buffer.bytes()).expect("shared children");
+    let dag = must_ok(open::<DagNode>(buffer.bytes()), "shared children");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(dag)));
     let alloc = blaze_own::testing::heap().alloc();
     assert!(matches!(
@@ -537,7 +538,7 @@ fn sibling_fields_share_one_column_budget() {
 #[test]
 fn shared_dag_targets_are_checked_once_per_open() {
     let (mut buffer, leaf) = shared_dag(60);
-    let dag = open::<DagNode>(buffer.bytes()).expect("sixty levels of shared children");
+    let dag = must_ok(open::<DagNode>(buffer.bytes()), "sixty levels of shared children");
     // Validation can memoize a child. Emission must account for both paths to it.
     let alloc = blaze_own::testing::heap().alloc();
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(dag)));
@@ -548,7 +549,7 @@ fn shared_dag_targets_are_checked_once_per_open() {
         }))
     ));
     let at = leaf + crate::wire_size(offset_of!(DagNode, ok));
-    buffer.set(usize::try_from(at).expect("test buffer offset"), 2);
+    buffer.set(must_ok(usize::try_from(at), "test buffer offset"), 2);
     assert_eq!(
         open::<DagNode>(buffer.bytes()).err(),
         Some(FormatError::Invalid { at, what: "a bool that is neither 0 nor 1" })
@@ -566,7 +567,7 @@ fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
         Slice::<u32>::between(at + crate::wire_size(size_of::<Slice<u32>>()), words, 2),
     ]);
     let buffer = Aligned::of(out.finish(root).as_slice());
-    let pair = open::<Pair>(buffer.bytes()).expect("two aliases of the same words");
+    let pair = must_ok(open::<Pair>(buffer.bytes()), "two aliases of the same words");
     let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(pair)));
     let tiny = blaze_own::Inline::<1>::new();
     let limited = Erased::new(&tiny);
@@ -575,7 +576,7 @@ fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
         Err(ColumnError::Alloc(blaze_own::AllocFailure::Refused { .. }))
     ));
     let alloc = blaze_own::testing::heap().alloc();
-    let expected = WordTable { at: usize::try_from(words).expect("test buffer offset"), rows: 2, stride: 1 };
+    let expected = WordTable { at: must_ok(usize::try_from(words), "test buffer offset"), rows: 2, stride: 1 };
     assert_eq!(check_columns::<Pair>(bytes, buffer.bytes(), alloc, &[expected, expected]), Ok(()));
 }
 
@@ -825,7 +826,7 @@ fn fuzz(tape: &Tape) -> Result<bool, Broke> {
             false => {
                 let &(at, width) = tape.one_of(&aims.words, "aim");
                 let value = tape.int_in(-96i64..=96, "value");
-                buffer.set_int(usize::try_from(at).expect("test buffer offset"), width, value);
+                buffer.set_int(must_ok(usize::try_from(at), "test buffer offset"), width, value);
             }
         }
     }
@@ -957,10 +958,10 @@ fn a_narrow_reference_at_its_edge_opens_and_reads() {
     out.push_slice(&[0u8; 124]);
     let at = out.next::<Edge>();
     assert_eq!(at - word, 128);
-    let root = Edge { word: Rel::between_as(at, word).expect("128 bytes back fits an i8") };
+    let root = Edge { word: must_ok(Rel::between_as(at, word), "128 bytes back fits an i8") };
     out.push(&root);
     let buffer = Aligned::of(out.finish(at).as_slice());
-    let root = open::<Edge>(buffer.bytes()).expect("a buffer just written");
+    let root = must_ok(open::<Edge>(buffer.bytes()), "a buffer just written");
     assert_eq!(field!(root, Edge, word).target().map(|it| *Verified::get(it)), Some(0xfeed));
     assert_eq!(Rel::<u32, i8>::between_as(at + 1, word), Err(Unfit::Far { field_at: at + 1, target_at: word, offset: "i8" }));
 }

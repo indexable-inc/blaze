@@ -13,9 +13,9 @@ use core::{
 };
 use std::time::Instant;
 
-use blaze_own::{FixedVec, SharedAlloc, String, format_in, testing::heap};
+use blaze_own::{FixedVec, SharedAlloc, String, testing::heap};
 use blaze_quic::{DatagramEvent, EndpointConfig};
-use crate::Scratch;
+use crate::{Scratch, must_err, must_ok, must_some};
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Event, Identity, SETTINGS_WAIT, ServerConfig,
@@ -36,12 +36,12 @@ pub(super) fn alloc() -> Shared {
 
 /// A finding from its words.
 pub(super) fn why(words: fmt::Arguments<'_>) -> Why {
-    format_in!(alloc(), "{words}")
+    blaze_own::text::format(alloc(), format_args!("{words}"))
 }
 
 /// A finding from an error.
 pub(super) fn shown(it: impl fmt::Display) -> Why {
-    format_in!(alloc(), "{it}")
+    blaze_own::text::format(alloc(), format_args!("{it}"))
 }
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
@@ -67,13 +67,15 @@ pub(super) fn pinned(pin: [u8; 32]) -> Trust {
 /// The server's endpoint, and what a client pins to take its certificate.
 fn server(epoch: Instant) -> (Endpoint<'static>, [u8; 32]) {
     let (identity, hash) = identity();
-    let server = Endpoint::new(
-        epoch,
-        Some(ServerConfig { identity, transport: Transport::default(), requests: false }),
-        None,
-        alloc(),
-    )
-    .unwrap();
+    let server = must_ok(
+        Endpoint::new(
+            epoch,
+            Some(ServerConfig { identity, transport: Transport::default(), requests: false }),
+            None,
+            alloc(),
+        ),
+        "create HTTP/3 endpoint",
+    );
     (server, hash)
 }
 
@@ -117,18 +119,20 @@ struct Mute {
 
 impl Mute {
     fn new(_epoch: Instant, pin: [u8; 32]) -> Mute {
-        let client = config::client(
-            &ClientConfig { trust: pinned(pin), transport: Transport::default() },
-            alloc(),
-        )
-        .unwrap()
-        .quic;
+        let client = must_ok(
+            config::client(
+                &ClientConfig { trust: pinned(pin), transport: Transport::default() },
+                alloc(),
+            ),
+            "configure QUIC client",
+        ).quic;
         let mut endpoint =
             blaze_quic::Endpoint::new(EndpointConfig::default(), None, [0x42; 32], alloc());
-        let now_unix_s = crate::roots::wall_clock_unix_secs().unwrap();
-        let (handle, conn) = endpoint
-            .connect(Duration::ZERO, client, SERVER, "localhost", None, [0x43; 64], now_unix_s)
-            .unwrap();
+        let now_unix_s = must_ok(crate::roots::wall_clock_unix_secs(), "read wall clock");
+        let (handle, conn) = must_ok(
+            endpoint.connect(Duration::ZERO, client, SERVER, "localhost", None, [0x43; 64], now_unix_s),
+            "connect QUIC client",
+        );
         Mute { now: Duration::ZERO, endpoint, conn, handle, lost: None }
     }
 
@@ -157,7 +161,10 @@ impl Peer for Mute {
     fn transmit_to(&mut self, server: &mut Endpoint<'_>) -> bool {
         let mut buf = blaze_quic::Buffer::new(alloc());
         let Some(transmit) = self.conn.poll_transmit(self.now, 1, &mut buf) else { return false };
-        let bytes = buf.as_slice().get(..transmit.size).expect("QUIC reported a datagram larger than its buffer");
+        let bytes = must_some(
+            buf.as_slice().get(..transmit.size),
+            "QUIC reported a datagram larger than its buffer",
+        );
         server.received(CLIENT, bytes);
         true
     }
@@ -219,8 +226,10 @@ impl<C: Peer> Pair<C> {
     }
 
     fn drain(&mut self) {
-        self.server_events.try_extend_from_iter(core::iter::from_fn(|| self.server.next_event()))
-            .expect("record server events");
+        must_ok(
+            self.server_events.try_extend_from_iter(core::iter::from_fn(|| self.server.next_event())),
+            "record server events",
+        );
     }
 
     fn set(&mut self, now: Duration) {
@@ -249,25 +258,32 @@ impl Pair<Endpoint<'static>> {
     fn new() -> Pair<Endpoint<'static>> {
         let epoch = Instant::now();
         let (server, pin) = server(epoch);
-        let client = Endpoint::new(
-            epoch,
-            None,
-            Some(ClientConfig { trust: pinned(pin), transport: Transport::default() }),
-            alloc(),
-        )
-        .unwrap();
+        let client = must_ok(
+            Endpoint::new(
+                epoch,
+                None,
+                Some(ClientConfig { trust: pinned(pin), transport: Transport::default() }),
+                alloc(),
+            ),
+            "create HTTP/3 endpoint",
+        );
         Pair::of(server, client)
     }
 
     fn settle(&mut self) {
         self.pump();
-        self.client_events.try_extend_from_iter(core::iter::from_fn(|| self.client.next_event()))
-            .expect("record client events");
+        must_ok(
+            self.client_events.try_extend_from_iter(core::iter::from_fn(|| self.client.next_event())),
+            "record client events",
+        );
     }
 
     /// A session the server accepted: its ID on each side.
     fn open(&mut self) -> (SessionId, SessionId) {
-        let client = self.client.connect(SERVER, URL, &[("origin", "https://ix.dev")]).unwrap();
+        let client = must_ok(
+            self.client.connect(SERVER, URL, &[("origin", "https://ix.dev")]),
+            "connect session",
+        );
         self.settle();
         let server = self.server_events.as_slice().iter().find_map(|it| {
             let Event::SessionRequest { session, .. } = it else { return None };
@@ -275,7 +291,7 @@ impl Pair<Endpoint<'static>> {
         });
         let server =
             server.unwrap_or_else(|| panic!("no SessionRequest: {:?}", self.server_events));
-        self.server.accept(server).unwrap();
+        must_ok(self.server.accept(server), "accept session");
         self.settle();
         assert!(
             self.client_events.as_slice()
@@ -328,10 +344,10 @@ fn connect_rejects_invalid_extra_fields_before_dialing() {
 #[test]
 fn settings_are_exchanged_and_the_connect_is_accepted() {
     let mut pair = Pair::new();
-    let client = pair
-        .client
-        .connect(SERVER, URL, &[("origin", "https://ix.dev"), ("user-agent", "test")])
-        .unwrap();
+    let client = must_ok(
+        pair.client.connect(SERVER, URL, &[("origin", "https://ix.dev"), ("user-agent", "test")]),
+        "connect session with extra fields",
+    );
     pair.settle();
     let request = pair.server_events.as_slice().iter().find_map(|it| {
         let Event::SessionRequest { request, .. } = it else { return None };
@@ -360,7 +376,8 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
         let Event::SessionRequest { session, .. } = it else { return None };
         Some(*session)
     });
-    pair.server.accept(session.unwrap()).unwrap();
+    let session = must_some(session, "server received a session request");
+    must_ok(pair.server.accept(session), "accept session");
     pair.settle();
     assert!(
         pair.client_events.as_slice()
@@ -368,7 +385,7 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
             .any(|it| matches!(it, Event::SessionOpened { session } if *session == client))
     );
     assert_eq!(
-        session.unwrap().stream,
+        session.stream,
         0,
         "the session is the connection's first bidirectional stream"
     );
@@ -378,10 +395,12 @@ fn settings_are_exchanged_and_the_connect_is_accepted() {
 fn a_bidirectional_stream_is_echoed() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
-    let stream =
-        pair.client.open(client, Direction::Bi).unwrap().expect("the server allows streams");
-    pair.client.send(stream, b"ping").unwrap();
-    pair.client.finish(stream).unwrap();
+    let stream = must_some(
+        must_ok(pair.client.open(client, Direction::Bi), "open stream"),
+        "the server allows streams",
+    );
+    must_ok(pair.client.send(stream, b"ping"), "send stream data");
+    must_ok(pair.client.finish(stream), "finish stream");
     pair.settle();
     assert!(
         pair.client_events.as_slice()
@@ -396,8 +415,8 @@ fn a_bidirectional_stream_is_echoed() {
     assert!(finished(pair.server_events.as_slice(), at));
     pair.server.consumed(at, 4);
 
-    pair.server.send(at, b"ping").unwrap();
-    pair.server.finish(at).unwrap();
+    must_ok(pair.server.send(at, b"ping"), "send stream data");
+    must_ok(pair.server.finish(at), "finish stream");
     pair.settle();
     assert_eq!(data_of(pair.client_events.as_slice(), stream).as_slice(), b"ping");
     assert!(finished(pair.client_events.as_slice(), stream));
@@ -407,10 +426,12 @@ fn a_bidirectional_stream_is_echoed() {
 fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
-    let stream =
-        pair.client.open(client, Direction::Uni).unwrap().expect("the server allows streams");
-    pair.client.send(stream, b"one way").unwrap();
-    pair.client.finish(stream).unwrap();
+    let stream = must_some(
+        must_ok(pair.client.open(client, Direction::Uni), "open stream"),
+        "the server allows streams",
+    );
+    must_ok(pair.client.send(stream, b"one way"), "send stream data");
+    must_ok(pair.client.finish(stream), "finish stream");
     pair.settle();
     let at = opened(pair.server_events.as_slice(), server, Direction::Uni)
         .unwrap_or_else(|| panic!("{:?}", pair.server_events));
@@ -421,10 +442,12 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
         "the peer's unidirectional stream takes no bytes"
     );
 
-    let back =
-        pair.server.open(server, Direction::Uni).unwrap().expect("the client allows streams");
-    pair.server.send(back, b"one way").unwrap();
-    pair.server.finish(back).unwrap();
+    let back = must_some(
+        must_ok(pair.server.open(server, Direction::Uni), "open stream"),
+        "the client allows streams",
+    );
+    must_ok(pair.server.send(back, b"one way"), "send stream data");
+    must_ok(pair.server.finish(back), "finish stream");
     pair.settle();
     let seen = opened(pair.client_events.as_slice(), client, Direction::Uni)
         .unwrap_or_else(|| panic!("{:?}", pair.client_events));
@@ -436,19 +459,22 @@ fn a_unidirectional_stream_is_echoed_on_one_the_server_opens() {
 fn writes_queue_behind_a_blocked_webtransport_send() {
     let mut pair = Pair::new();
     let (_, client) = pair.open();
-    let stream = pair.client.open(client, Direction::Uni).unwrap().unwrap();
+    let stream = must_some(
+        must_ok(pair.client.open(client, Direction::Uni), "open stream"),
+        "the server allows streams",
+    );
     // Exceed QUIC's 512 KiB send buffer without pumping the peer.
     let bytes = Scratch::from_iter_in(core::iter::repeat(0u8).take(513 << 10), alloc());
-    pair.client.send(stream, bytes.as_slice()).unwrap();
-    pair.client.send(stream, b"tail").unwrap();
-    pair.client.finish(stream).unwrap();
+    must_ok(pair.client.send(stream, bytes.as_slice()), "send stream data");
+    must_ok(pair.client.send(stream, b"tail"), "send stream data");
+    must_ok(pair.client.finish(stream), "finish stream");
 }
 
 #[test]
 fn a_datagram_crosses_with_its_session() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
-    pair.client.send_datagram(client, b"dgram").unwrap();
+    must_ok(pair.client.send_datagram(client, b"dgram"), "send datagram");
     pair.settle();
     let got = pair.server_events.as_slice().iter().find_map(|it| {
         let Event::Datagram { session, bytes } = it else { return None };
@@ -460,7 +486,7 @@ fn a_datagram_crosses_with_its_session() {
 #[test]
 fn clean_connection_close_before_connect_answer_fails_the_session() {
     let mut pair = Pair::new();
-    let client = pair.client.connect(SERVER, URL, &[]).unwrap();
+    let client = must_ok(pair.client.connect(SERVER, URL, &[]), "connect session");
     pair.settle();
     assert!(pair.server_events.as_slice().iter().any(|it| matches!(it, Event::SessionRequest { .. })));
     pair.server.close_all(0, "");
@@ -476,13 +502,14 @@ fn clean_connection_close_before_connect_answer_fails_the_session() {
 #[test]
 fn a_refused_session_ends_with_its_status() {
     let mut pair = Pair::new();
-    let client = pair.client.connect(SERVER, "https://localhost:4433/elsewhere", &[]).unwrap();
+    let client = must_ok(pair.client.connect(SERVER, "https://localhost:4433/elsewhere", &[]), "connect session");
     pair.settle();
     let session = pair.server_events.as_slice().iter().find_map(|it| {
         let Event::SessionRequest { session, .. } = it else { return None };
         Some(*session)
     });
-    pair.server.refuse(session.unwrap(), 404).unwrap();
+    let session = must_some(session, "server received a session request");
+    must_ok(pair.server.refuse(session, 404), "refuse session");
     pair.settle();
     let closed = pair.client_events.as_slice().iter().find_map(|it| {
         let Event::SessionClosed { session, closed } = it else { return None };
@@ -490,25 +517,27 @@ fn a_refused_session_ends_with_its_status() {
     });
     assert_eq!(closed, Some(Closed::Refused { status: 404 }), "{:?}", pair.client_events);
     assert_eq!(
-        format_in!(alloc(), "{}", closed.unwrap()),
+        blaze_own::text::format(alloc(), format_args!("{}", must_some(closed, "session closed"))),
         "the server refused the session with status 404"
     );
-    assert!(pair.server.refuse(session.unwrap(), 404).is_err(), "a session is answered once");
+    assert!(pair.server.refuse(session, 404).is_err(), "a session is answered once");
 }
 
 #[test]
 fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
     let epoch = Instant::now();
     let (server, _) = server(epoch);
-    let client = Endpoint::new(
-        epoch,
-        None,
-        Some(ClientConfig { trust: pinned([7; 32]), transport: Transport::default() }),
-        alloc(),
-    )
-    .unwrap();
+    let client = must_ok(
+        Endpoint::new(
+            epoch,
+            None,
+            Some(ClientConfig { trust: pinned([7; 32]), transport: Transport::default() }),
+            alloc(),
+        ),
+        "create HTTP/3 endpoint",
+    );
     let mut pair = Pair::of(server, client);
-    let session = pair.client.connect(SERVER, URL, &[]).unwrap();
+    let session = must_ok(pair.client.connect(SERVER, URL, &[]), "connect session");
     pair.settle();
     let closed = pair.client_events.as_slice().iter().find_map(|it| {
         let Event::SessionClosed { session: at, closed: Closed::Failed(error) } = it else {
@@ -519,7 +548,7 @@ fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
     let error = closed.unwrap_or_else(|| panic!("{:?}", pair.client_events));
     assert_eq!((error.peer, error.step), (Some(SERVER), Step::Handshake), "{error}");
     assert!(
-        format_in!(alloc(), "{error}").starts_with("the QUIC handshake with 127.0.0.1:4433: "),
+        blaze_own::text::format(alloc(), format_args!("{error}")).starts_with("the QUIC handshake with 127.0.0.1:4433: "),
         "{error}"
     );
 }
@@ -528,7 +557,7 @@ fn a_certificate_not_pinned_fails_the_handshake_naming_the_server() {
 fn a_closed_session_tells_the_peer_its_code_and_reason() {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
-    pair.server.close(server, 7, "bye").unwrap();
+    must_ok(pair.server.close(server, 7, "bye"), "close session");
     pair.settle();
     let closed = |events: &[Event<'static>], session: SessionId| {
         events.iter().find_map(|it| {
@@ -546,8 +575,10 @@ fn a_closed_session_tells_the_peer_its_code_and_reason() {
 
     // Then the connection closes, cleanly, and is forgotten by both.
     pair.run_until(pair.now + Duration::from_secs(5));
-    pair.client_events.try_extend_from_iter(core::iter::from_fn(|| pair.client.next_event()))
-        .expect("record client events");
+    must_ok(
+        pair.client_events.try_extend_from_iter(core::iter::from_fn(|| pair.client.next_event())),
+        "record client events",
+    );
     for (side, events) in [("server", pair.server_events.as_slice()), ("client", pair.client_events.as_slice())] {
         assert!(
             events.iter().any(|it| matches!(it, Event::ConnectionClosed { error: None, .. })),
@@ -577,8 +608,9 @@ fn critical_streams_are_unique_and_control_frames_are_exact() {
         let mut pair = Pair::of(server, Mute::new(epoch, pin));
         pair.pump();
         for &bytes in streams {
-            let id = pair.client.conn.streams().open(blaze_quic::Dir::Uni).unwrap();
-            assert_eq!(pair.client.conn.send_stream(id).write(bytes).unwrap(), bytes.len());
+            let id = must_some(pair.client.conn.streams().open(blaze_quic::Dir::Uni), "open QUIC stream");
+            let written = must_ok(pair.client.conn.send_stream(id).write(bytes), "write QUIC stream");
+            assert_eq!(written, bytes.len());
             pair.pump();
         }
         let Some(blaze_quic::ConnectionError::ApplicationClosed(close)) = &pair.client.lost else {
@@ -661,10 +693,12 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
     let mut pair = Pair::new();
     let (server, client) = pair.open();
     pair.server.plant(server.conn, plant);
-    let stream =
-        pair.client.open(client, Direction::Bi).unwrap().expect("the server allows streams");
-    pair.client.send(stream, b"ask").unwrap();
-    pair.client.finish(stream).unwrap();
+    let stream = must_some(
+        must_ok(pair.client.open(client, Direction::Bi), "open stream"),
+        "the server allows streams",
+    );
+    must_ok(pair.client.send(stream, b"ask"), "send stream data");
+    must_ok(pair.client.finish(stream), "finish stream");
     pair.settle();
     let at = opened(pair.server_events.as_slice(), server, Direction::Bi)
         .unwrap_or_else(|| panic!("{:?}", pair.server_events));
@@ -676,8 +710,8 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
         let [byte, ..] = it.to_le_bytes();
         byte
     }), alloc());
-    pair.server.send(at, answer.as_slice()).unwrap();
-    pair.server.finish(at).unwrap();
+    must_ok(pair.server.send(at, answer.as_slice()), "send stream data");
+    must_ok(pair.server.finish(at), "finish stream");
     pair.drain();
     if acks_of(pair.server_events.as_slice(), at) > 0 {
         return Err(why(format_args!("acknowledged before any byte of it left the server")));
@@ -733,13 +767,16 @@ fn an_answer_acknowledged(plant: super::endpoint::Plant) -> Result<(), Why> {
 /// acknowledgement is not.
 #[test]
 fn a_stream_is_acknowledged_once_the_peer_has_its_fin_and_never_before() {
-    an_answer_acknowledged(super::endpoint::Plant::None).unwrap();
+    must_ok(an_answer_acknowledged(super::endpoint::Plant::None), "acknowledge answer");
 }
 
 /// Control: with the acknowledgement told as the FIN is handed to QUIC (the meaning of
 /// `StreamSent`), the test above fails.
 #[test]
 fn the_oracle_catches_an_ack_told_at_sent() {
-    let failed = an_answer_acknowledged(super::endpoint::Plant::AckedAtSent).unwrap_err();
+    let failed = must_err(
+        an_answer_acknowledged(super::endpoint::Plant::AckedAtSent),
+        "premature ack must fail",
+    );
     assert!(failed.contains("before any byte of it left"), "{failed}");
 }

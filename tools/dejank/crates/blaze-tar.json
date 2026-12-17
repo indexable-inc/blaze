@@ -128,6 +128,17 @@
         "crates/blaze-tar/src/write.rs",
         "crates/blaze-tar/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Centralize tar test assertions for fallible operations",
+      "mechanism": "Route 38 test calls through caller-tracked helpers for successes, errors and optional values. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-tar/src/lib.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
     }
   ],
   "open": [],

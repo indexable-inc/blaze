@@ -10,6 +10,8 @@ use std::vec::Vec;
 
 use blaze_pqc::nist_ecc::{P256SigningKey, p256_scalar_from_random};
 
+use crate::must_ok;
+
 static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// Self-signed P-256 certificate + PKCS#8 private key DER for `localhost`.
@@ -24,7 +26,7 @@ pub(crate) fn self_signed_localhost(not_before_s: u64, not_after_s: u64) -> Test
     let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
     let seed = blaze_sha256::digest(&serial.to_le_bytes());
     let scalar = p256_scalar_from_random(seed);
-    let key = P256SigningKey::from_scalar_be(&scalar).expect("valid P-256 scalar");
+    let key = must_ok(P256SigningKey::from_scalar_be(&scalar), "valid P-256 scalar");
 
     // AlgorithmIdentifier: ecdsa-with-SHA256 (1.2.840.10045.4.3.2).
     const ECDSA_WITH_SHA256_ALG: &[u8] = &[
@@ -74,9 +76,7 @@ pub(crate) fn self_signed_localhost(not_before_s: u64, not_after_s: u64) -> Test
 /// Generate a fresh self-signed P-256 certificate for `localhost` valid around the wall clock
 /// (`now - 60s` through `now + 13 days`, satisfying both TLS and WebTransport 14-day pin limits).
 pub(crate) fn self_signed_localhost_now() -> TestCert {
-    let now_s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("wall clock past unix epoch")
+    let now_s = must_ok(SystemTime::now().duration_since(UNIX_EPOCH), "wall clock past unix epoch")
         .as_secs();
     self_signed_localhost(now_s.saturating_sub(60), now_s.saturating_add(13 * 86_400))
 }
@@ -86,12 +86,12 @@ fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     out.push(tag);
     let len = body.len();
     if len < 0x80 {
-        out.push(u8::try_from(len).expect("len < 128"));
+        out.push(must_ok(u8::try_from(len), "len < 128"));
     } else if len <= 0xff {
         out.push(0x81);
-        out.push(u8::try_from(len).expect("len <= 255"));
+        out.push(must_ok(u8::try_from(len), "len <= 255"));
     } else {
-        let len16 = u16::try_from(len).expect("DER test element fits u16");
+        let len16 = must_ok(u16::try_from(len), "DER test element fits u16");
         out.push(0x82);
         out.extend_from_slice(&len16.to_be_bytes());
     }
@@ -127,7 +127,7 @@ fn der_uint(value: u64) -> Vec<u8> {
 }
 
 fn der_time(unix_secs: u64) -> Vec<u8> {
-    let days = i64::try_from(unix_secs / 86_400).expect("days fit i64");
+    let days = must_ok(i64::try_from(unix_secs / 86_400), "days fit i64");
     let rem = unix_secs % 86_400;
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
@@ -136,9 +136,9 @@ fn der_time(unix_secs: u64) -> Vec<u8> {
     // Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian calendar).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = u64::try_from(z.rem_euclid(146_097)).expect("non-negative");
+    let doe = must_ok(u64::try_from(z.rem_euclid(146_097)), "non-negative");
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = i64::try_from(yoe).expect("fits") + era * 400;
+    let y = must_ok(i64::try_from(yoe), "fits") + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
@@ -146,13 +146,13 @@ fn der_time(unix_secs: u64) -> Vec<u8> {
     let year = y + i64::from(month <= 2);
 
     let push_2 = |out: &mut Vec<u8>, v: u64| {
-        out.push(b'0' + u8::try_from((v / 10) % 10).expect("digit"));
-        out.push(b'0' + u8::try_from(v % 10).expect("digit"));
+        out.push(b'0' + must_ok(u8::try_from((v / 10) % 10), "digit"));
+        out.push(b'0' + must_ok(u8::try_from(v % 10), "digit"));
     };
 
     if (1950..=2049).contains(&year) {
         let mut s = Vec::with_capacity(13);
-        let yy = u64::try_from(year % 100).expect("2-digit year");
+        let yy = must_ok(u64::try_from(year % 100), "2-digit year");
         push_2(&mut s, yy);
         push_2(&mut s, month);
         push_2(&mut s, day);
@@ -163,7 +163,7 @@ fn der_time(unix_secs: u64) -> Vec<u8> {
         der_tlv(0x17, &s)
     } else {
         let mut s = Vec::with_capacity(15);
-        let yyyy = u64::try_from(year).expect("positive year");
+        let yyyy = must_ok(u64::try_from(year), "positive year");
         push_2(&mut s, yyyy / 100);
         push_2(&mut s, yyyy % 100);
         push_2(&mut s, month);

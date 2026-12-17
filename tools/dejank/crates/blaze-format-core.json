@@ -3,7 +3,7 @@
   "lane": "H460",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "src/declared.rs exports record! and __record_fields!, src/verified.rs exports field! and src/derive_record.rs exports blaze_record!.",
+    "src/declared.rs exports record! and __record_fields! and src/verified.rs exports field!.",
     "src/lib.rs Record and check_ctx::CheckSlot, src/declared.rs Layout and FieldList, src/raw.rs view and initialize_blocks, and src/verified.rs Verified::assume rely on unsafe code.",
     "src/writer.rs AlignedIn and Aligned and src/verified.rs Verified expose Deref used by external readers.",
     "src/lib.rs imports std for tests. src/planted.rs uses thread_local!, src/rows.rs uses BTreeSet, Vec and println!, and src/verified_tests.rs uses std collections, scoped threads and catch_unwind.",
@@ -157,6 +157,22 @@
         "crates/blaze-format-core/src/leb.rs",
         "crates/blaze-format-core/src/verified.rs",
         "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Remove three glob imports, 66 unwrap-family calls, 24 numeric casts and the unused blaze_record macro.",
+      "mechanism": "Use explicit test fixtures for FieldSpec, schema, preamble and digest checks. Check benchmark conversions and use caller-tracked assertions in tests. Keep field, record and __record_fields for external use. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-format-core/examples/cost.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
       ]
     }
   ],

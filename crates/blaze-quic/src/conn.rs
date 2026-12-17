@@ -904,10 +904,10 @@ mod epoch_tests {
     fn past_crypto_level_only_permits_retransmission() {
         let alloc = blaze_own::testing::heap().shared();
         let mut recv = CryptoRecv::new(alloc);
-        recv.insert(0, b"hello", false).unwrap();
+        crate::must_ok(recv.insert(0, b"hello", false), "receive stream operation");
         let mut bytes = Buffer::new(alloc);
         assert_eq!(recv.drain_contiguous(&mut bytes), Ok(()));
-        recv.insert(2, b"llo", true).unwrap();
+        crate::must_ok(recv.insert(2, b"llo", true), "receive stream operation");
         assert_eq!(recv.insert(4, b"o!", true), Err(TransportErrorCode::PROTOCOL_VIOLATION.into()));
         assert_eq!(recv.insert(77, b"x", true), Err(TransportErrorCode::PROTOCOL_VIOLATION.into()));
         assert_eq!(recv.buffered_bytes, 0);
@@ -4289,9 +4289,11 @@ fn stream_reassembly_slots_are_shared_and_released_once() {
     assert_eq!(second.insert(1, b"y", false, 14, &mut slots), Ok((2, false)));
     assert_eq!(slots, 0);
     assert_eq!(second.insert(1, b"y", false, 12, &mut slots), Ok((0, false)));
-    assert_eq!(first.take_readable(1, &mut slots).unwrap().bytes.as_slice(), b"a");
+    let chunk = crate::must_ok(first.take_readable(1, &mut slots), "read first byte");
+    assert_eq!(chunk.bytes.as_slice(), b"a");
     assert_eq!(slots, 0);
-    assert_eq!(first.take_readable(1, &mut slots).unwrap().bytes.as_slice(), b"b");
+    let chunk = crate::must_ok(first.take_readable(1, &mut slots), "read second byte");
+    assert_eq!(chunk.bytes.as_slice(), b"b");
     assert_eq!(slots, 1);
     // Two holes need two slots. Failing to stage the second commits neither.
     assert!(second.insert(0, b"xyz", true, 12, &mut slots).is_err());
@@ -4300,8 +4302,8 @@ fn stream_reassembly_slots_are_shared_and_released_once() {
     assert_eq!(slots, 1);
     assert_eq!(second.insert(0, b"x", false, 12, &mut slots), Ok((0, true)));
     assert_eq!(slots, 0);
-    second.discard_chunks(&mut slots).unwrap();
-    second.discard_chunks(&mut slots).unwrap();
+    crate::must_ok(second.discard_chunks(&mut slots), "receive stream operation");
+    crate::must_ok(second.discard_chunks(&mut slots), "receive stream operation");
     assert_eq!(slots, 2);
 }
 

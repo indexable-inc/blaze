@@ -1,13 +1,26 @@
 {
   "crate": "blaze-tls",
   "status": "clean",
-  "lane": "H433",
+  "lane": "H522",
   "wave": 4,
   "last_pr": 4173,
   "zero_as_cast": true,
   "blaze_edition_as_cast_ready": true,
   "edition_2026_11_ready": true,
   "fixed": [
+    {
+      "lane": "H522",
+      "summary": "Replace three glob imports and 242 test extractions in TLS.",
+      "mechanism": "Name test dependencies explicitly and use caller-tracked Result and Option assertions in handshake, record, certificate, QUIC key and fuzz tests. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-tls/src/fuzz_tests.rs",
+        "crates/blaze-tls/src/lib.rs",
+        "crates/blaze-tls/src/quic_keys.rs",
+        "crates/blaze-tls/src/record.rs",
+        "crates/blaze-tls/src/tests.rs",
+        "crates/blaze-tls/src/x509.rs"
+      ]
+    },
     {
       "pr": 3912,
       "lane": "H46",

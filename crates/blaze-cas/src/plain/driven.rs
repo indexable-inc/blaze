@@ -1877,7 +1877,13 @@ fn nonce() -> u64 {
 
 #[cfg(test)]
 mod sota10_commit_floor_tests {
-    use super::*;
+    use super::{
+        CommitDurability, ContentId, Deadline, Driven, Driver, Duration, ENTRY, Effect, FOOTER,
+        FileName, Global, HEADER, Key, Liveness, Located, Namespace, OWN_TAGS, Path, Plain,
+        PlainConfig, Range, RecordRef, Refused, SegmentId, SegmentLen, SegmentRef, Share, Source,
+        Statement, StoreError, TAGS, Tag, Verifier, fetch_segments, format,
+    };
+    use crate::{must_ok, must_some};
     use super::super::{
         core::{LockStep, Plant, ROOT_LIFE_NS, TIER_SEGMENTS_MOST},
         test_root,
@@ -1893,7 +1899,7 @@ mod sota10_commit_floor_tests {
         let mut reads = Vec::new_in(root);
         reads.push(Namespace::LOCAL);
         PlainConfig {
-            dir: FileName::new("plain").expect("dir"),
+            dir: must_some(FileName::new("plain"), "dir"),
             tags: n * TAGS,
             cap_bytes,
             boot,
@@ -1918,10 +1924,10 @@ mod sota10_commit_floor_tests {
             let mut cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
             cfg.tags = tags;
             let sim = Sim::new(19, Faults::default());
-            let mut store = Driven::with(sim, Path::new("/sim"), cfg, &root).expect("open");
-            store.put(test_key(1), Namespace::LOCAL, TAG, b"payload").expect("put");
-            let generation = store.commit_with(&[]).expect("commit").generation;
-            assert_eq!(store.head_generation_on_disk().expect("probe"), generation);
+            let mut store = must_ok(Driven::with(sim, Path::new("/sim"), cfg, &root), "open");
+            must_ok(store.put(test_key(1), Namespace::LOCAL, TAG, b"payload"), "put");
+            let generation = must_ok(store.commit_with(&[]), "commit").generation;
+            assert_eq!(must_ok(store.head_generation_on_disk(), "probe"), generation);
         }
     }
 
@@ -1929,10 +1935,10 @@ mod sota10_commit_floor_tests {
     fn directory_at_head_is_not_a_missing_store() {
         let root = test_root();
         let cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
-        let mut store = Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let mut store = must_ok(Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root), "open");
         let head = store.core.head_file().share();
         store.driver.delete(&head);
-        assert_eq!(store.head_identity_on_disk().expect("missing"), None);
+        assert_eq!(must_ok(store.head_identity_on_disk(), "missing"), None);
         store.driver.mkdir(&head);
         assert!(matches!(store.head_identity_on_disk(), Err(StoreError::Other { what: "the store head is a directory" })));
     }
@@ -1941,13 +1947,13 @@ mod sota10_commit_floor_tests {
     fn fetch_deduplicates_only_equal_segment_references() {
         let digest = SegmentId(test_key(1).0);
         let located = |index_at: u64| {
-            let len = index_at + u64::try_from(ENTRY + FOOTER).expect("metadata size");
-            let segment = SegmentRef::new(digest, len, index_at, 1).expect("reference");
-            Some(Located { segment, at: u64::try_from(HEADER).expect("header"), len: 1 })
+            let len = index_at + must_ok(u64::try_from(ENTRY + FOOTER), "metadata size");
+            let segment = must_ok(SegmentRef::new(digest, len, index_at, 1), "reference");
+            Some(Located { segment, at: must_ok(u64::try_from(HEADER), "header"), len: 1 })
         };
         let first = located(4096);
         let second = located(8192);
-        assert_eq!(fetch_segments(&[first, first]).expect("equal references").len(), 1);
+        assert_eq!(must_ok(fetch_segments(&[first, first]), "equal references").len(), 1);
         for pair in [[first, second], [second, first]] {
             assert!(matches!(fetch_segments(&pair), Err(StoreError::Layout { .. })));
         }
@@ -1957,7 +1963,7 @@ mod sota10_commit_floor_tests {
     fn fetch_cannot_hide_a_conflicting_kind_as_a_hit_or_duplicate() {
         let root = test_root();
         let cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
-        let mut store = Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let mut store = must_ok(Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root), "open");
         let key = test_key(1);
         let asks = [RecordRef { key: key.0, tag: TAG }, RecordRef { key: key.0, tag: Tag(2) }];
         let mut source = blaze_keyed::store::NoSource;
@@ -1969,8 +1975,8 @@ mod sota10_commit_floor_tests {
         }
         let verifier = Unexpected;
         assert!(matches!(store.fetch_missing(&mut source, &verifier, Namespace::LOCAL, &asks), Err(StoreError::Other { .. })));
-        store.put(key, Namespace::LOCAL, TAG, b"value").expect("put");
-        store.commit_with(&[]).expect("commit");
+        must_ok(store.put(key, Namespace::LOCAL, TAG, b"value"), "put");
+        must_ok(store.commit_with(&[]), "commit");
         assert!(matches!(store.fetch_missing(&mut source, &verifier, Namespace::LOCAL, &asks), Err(StoreError::TwoValues(_))));
     }
 
@@ -2015,14 +2021,14 @@ mod sota10_commit_floor_tests {
     }
 
     fn pull_fixture(bytes: Vec<u8>) -> (PullSource, SegmentRef) {
-        let desc = format::check_segment(&bytes).expect("valid fixture digest and layout");
-        let len = u64::try_from(bytes.len()).expect("fixture size");
+        let desc = must_ok(format::check_segment(&bytes), "valid fixture digest and layout");
+        let len = must_ok(u64::try_from(bytes.len()), "fixture size");
         let segment = SegmentId(desc.digest);
-        let want = SegmentRef::new(segment, len, desc.index_at, desc.count).expect("reference");
+        let want = must_ok(SegmentRef::new(segment, len, desc.index_at, desc.count), "reference");
         let statement = Statement {
             namespace: Namespace::PUBLIC,
             segment,
-            len: SegmentLen::new(len).expect("segment length"),
+            len: must_ok(SegmentLen::new(len), "segment length"),
             records: desc.count,
             tier: blaze_keyed::kind::Tier::Top,
             toolchain: ContentId([7; 32]),
@@ -2038,20 +2044,20 @@ mod sota10_commit_floor_tests {
         let root = test_root();
         let mut cfg = make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root);
         cfg.reads.push(Namespace::PUBLIC);
-        let mut store = Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root).expect("open");
+        let mut store = must_ok(Driven::with(Sim::new(19, Faults::default()), Path::new("/sim"), cfg, &root), "open");
         let mut bytes = Vec::new_in(Global);
         let records = [(RecordRef { key: test_key(23).0, tag: TAG }, b"payload".as_slice())];
-        format::seal_segment(Namespace::PUBLIC, &records, &mut bytes).expect("seal fixture");
+        must_ok(format::seal_segment(Namespace::PUBLIC, &records, &mut bytes), "seal fixture");
         bytes[HEADER] ^= 1;
         let end = bytes.len() - 32;
         let digest = ContentId::of(format::SEGMENT_DIGEST, &bytes[..end]);
         bytes[end..].copy_from_slice(&digest.0);
         let (mut source, want) = pull_fixture(bytes);
         let verifier = ExpectedStatement(source.statement);
-        let before = store.head_generation_on_disk().expect("probe");
+        let before = must_ok(store.head_generation_on_disk(), "probe");
         assert!(matches!(store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]),
             Err(StoreError::Layout { what: "record CRC-32C mismatch", .. })));
-        assert_eq!(store.head_generation_on_disk().expect("probe"), before);
+        assert_eq!(must_ok(store.head_generation_on_disk(), "probe"), before);
         assert!(store.core().segment(format::segment_id(&digest)).is_none());
     }
 
@@ -2062,7 +2068,7 @@ mod sota10_commit_floor_tests {
         fill_payload(23, &mut payload);
         let mut bytes = Vec::new_in(Global);
         let records = [(RecordRef { key: key.0, tag: TAG }, payload.as_slice())];
-        let desc = format::seal_segment(Namespace::PUBLIC, &records, &mut bytes).expect("seal fixture");
+        let desc = must_ok(format::seal_segment(Namespace::PUBLIC, &records, &mut bytes), "seal fixture");
         let id = format::segment_id(&desc.digest);
         let (mut source, want) = pull_fixture(bytes);
         let verifier = ExpectedStatement(source.statement);
@@ -2071,15 +2077,15 @@ mod sota10_commit_floor_tests {
             let open = |sim: Sim, boot: u64, durable: bool| {
                 let mut cfg = make_cfg(boot, boot, durable, Liveness::Everything, u64::MAX, &root);
                 cfg.reads.push(Namespace::PUBLIC);
-                Driven::with(sim, Path::new("/sim"), cfg, &root).expect("open pull store")
+                must_ok(Driven::with(sim, Path::new("/sim"), cfg, &root), "open pull store")
             };
             let durable = seed % 2 == 0 || !cfg!(unix);
             let mut store = open(Sim::new(seed, Faults::default()), 1, true);
             let file = store.core().segment_file(id);
             let sealed = if seed % 4 >= 2 {
-                store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]).expect("initial pull");
-                assert!(store.seal_foreground().expect("seal fetched segment"));
-                let local = store.core().segment(id).expect("sealed segment").0;
+                must_ok(store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]), "initial pull");
+                assert!(must_ok(store.seal_foreground(), "seal fetched segment"));
+                let local = must_some(store.core().segment(id), "sealed segment").0;
                 assert!(local.sealed);
                 store = open(store.into_driver(), 2, durable);
                 Some((local, store.driver().stamp(&file)))
@@ -2089,9 +2095,9 @@ mod sota10_commit_floor_tests {
                 }
                 None
             };
-            let ids = store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]).expect("pull");
+            let ids = must_ok(store.pull(&mut source, &verifier, Namespace::PUBLIC, &[want]), "pull");
             assert_eq!(ids.as_slice(), &[id]);
-            let row = store.core().segment(id).expect("adopted").0;
+            let row = must_some(store.core().segment(id), "adopted").0;
             assert!(row.local && row.published);
             if let Some((previous, stamp)) = sealed {
                 assert_eq!(row, previous);
@@ -2103,8 +2109,8 @@ mod sota10_commit_floor_tests {
             sim.crash();
             assert_eq!(sim.contents(&file), source.bytes, "seed {seed}");
             let mut reader = open(sim, 3, durable);
-            assert_eq!(reader.core().segment(id).expect("recovered segment").0.sealed, row.sealed);
-            let found = reader.get(&key).expect("read after crash").expect("adopted record");
+            assert_eq!(must_some(reader.core().segment(id), "recovered segment").0.sealed, row.sealed);
+            let found = must_some(must_ok(reader.get(&key), "read after crash"), "adopted record");
             assert_eq!(reader.got(found).bytes, payload.as_slice());
         }
     }
@@ -2142,11 +2148,11 @@ mod sota10_commit_floor_tests {
             fill_payload(2, &mut buf1);
             let k0 = test_key(1);
             let k1 = test_key(2);
-            plain.put(k0, Namespace::LOCAL, TAG, &buf0).expect("put 0");
-            plain.put(k1, Namespace::LOCAL, TAG, &buf1).expect("put 1");
+            must_ok(plain.put(k0, Namespace::LOCAL, TAG, &buf0), "put 0");
+            must_ok(plain.put(k1, Namespace::LOCAL, TAG, &buf1), "put 1");
 
             let wall = sim.wall_ns();
-            plain.commit_records(&[], &[], wall, &mut effects).expect("commit start");
+            must_ok(plain.commit_records(&[], &[], wall, &mut effects), "commit start");
             let mut seg_write_unsynced = 0u32;
             let mut seg_truncate = 0u32;
             let mut seg_write_at = 0u32;
@@ -2195,7 +2201,7 @@ mod sota10_commit_floor_tests {
             assert_eq!(seg_write_unsynced, 1, "small segment must coalesce into 1 Effect::WriteUnsynced");
             assert_eq!(seg_truncate, 0, "coalesced small segment must not emit Effect::Truncate");
             assert_eq!(seg_write_at, 0, "coalesced small segment must not emit Effect::WriteAt");
-            let committed = plain.take_committed().expect("settled").expect("commit ok");
+            let committed = must_ok(must_some(plain.take_committed(), "settled"), "commit ok");
             assert_eq!(committed.segments.len(), 1);
 
             // Verify byte-for-byte equality against `format::seal_segment`.
@@ -2204,14 +2210,14 @@ mod sota10_commit_floor_tests {
                 (RecordRef { key: k1.0, tag: TAG }, &buf1[..]),
             ];
             let mut expected = Default::default();
-            let described = format::seal_segment(Namespace::LOCAL, &refs, &mut expected).expect("seal_segment");
+            let described = must_ok(format::seal_segment(Namespace::LOCAL, &refs, &mut expected), "seal_segment");
             assert_eq!(described.count, 2);
             assert_eq!(written_seg_bytes.as_slice(), expected.as_slice(), "coalesced small segment must match seal_segment byte-for-byte");
-            let mut check = Driven::with(sim, Path::new("/sim"), make_cfg(2, 2, true, Liveness::Everything, u64::MAX, &root), &root).expect("reopen");
-            assert!(check.scrub().expect("scrub").is_empty());
-            let g0 = check.get(&k0).expect("get 0").expect("present 0");
+            let mut check = must_ok(Driven::with(sim, Path::new("/sim"), make_cfg(2, 2, true, Liveness::Everything, u64::MAX, &root), &root), "reopen");
+            assert!(must_ok(check.scrub(), "scrub").is_empty());
+            let g0 = must_some(must_ok(check.get(&k0), "get 0"), "present 0");
             assert_eq!(check.got(g0).bytes, &buf0[..]);
-            let g1 = check.get(&k1).expect("get 1").expect("present 1");
+            let g1 = must_some(must_ok(check.get(&k1), "get 1"), "present 1");
             assert_eq!(check.got(g1).bytes, &buf1[..]);
         }
 
@@ -2223,7 +2229,7 @@ mod sota10_commit_floor_tests {
                 let mut seed_buf = [0u8; 256];
                 fill_payload(100, &mut seed_buf);
                 let seed_k = test_key(100);
-                let seed_n = u32::try_from(seed).expect("seed in 0..4");
+                let seed_n = must_ok(u32::try_from(seed), "seed in 0..4");
                 let mut payload_a = [0u8; 640];
                 let mut payload_b = [0u8; 1024];
                 fill_payload(200 + seed_n, &mut payload_a);
@@ -2232,15 +2238,14 @@ mod sota10_commit_floor_tests {
                 let kb = test_key(300 + seed_n);
 
                 let run_until = |stop_at: Option<u32>| -> (Sim, u32) {
-                    let mut w0 = Driven::with(
+                    let mut w0 = must_ok(Driven::with(
                         Sim::new(9200 + seed, Faults::default()),
                         Path::new("/sim"),
                         make_cfg(1, 1, true, Liveness::Everything, u64::MAX, &root),
                         &root,
-                    )
-                    .expect("seed open");
-                    w0.put(seed_k, Namespace::LOCAL, TAG, &seed_buf).expect("seed put");
-                    w0.commit_with(&[]).expect("seed commit");
+                    ), "seed open");
+                    must_ok(w0.put(seed_k, Namespace::LOCAL, TAG, &seed_buf), "seed put");
+                    must_ok(w0.commit_with(&[]), "seed commit");
                     let mut sim = w0.into_driver();
 
                     let mut plain = Plain::new(make_cfg(2, 1, durable, Liveness::Everything, u64::MAX, &root), &root);
@@ -2259,9 +2264,9 @@ mod sota10_commit_floor_tests {
                             plain.complete(c, wall, &mut effects);
                         }
                     }
-                    plain.put(ka, Namespace::LOCAL, TAG, &payload_a).expect("put a");
-                    plain.put(kb, Namespace::LOCAL, TAG, &payload_b).expect("put b");
-                    plain.commit_records(&[], &[], sim.wall_ns(), &mut effects).expect("commit");
+                    must_ok(plain.put(ka, Namespace::LOCAL, TAG, &payload_a), "put a");
+                    must_ok(plain.put(kb, Namespace::LOCAL, TAG, &payload_b), "put b");
+                    must_ok(plain.commit_records(&[], &[], sim.wall_ns(), &mut effects), "commit");
                     let mut step = 0u32;
                     'drive: loop {
                         sim.submit(&mut effects);
@@ -2279,7 +2284,7 @@ mod sota10_commit_floor_tests {
                         }
                     }
                     if stop_at.is_none() {
-                        plain.take_committed().expect("settled").expect("uncut commit");
+                        must_ok(must_some(plain.take_committed(), "settled"), "uncut commit");
                     }
                     (sim, step)
                 };
@@ -2289,21 +2294,20 @@ mod sota10_commit_floor_tests {
                 for cut_step in 1..=total_steps {
                     let (mut crashed, _) = run_until(Some(cut_step));
                     crashed.crash();
-                    let mut reopened = Driven::with(
+                    let mut reopened = must_ok(Driven::with(
                         crashed,
                         Path::new("/sim"),
                         make_cfg(10 + u64::from(cut_step), 2, durable, Liveness::Everything, u64::MAX, &root),
                         &root,
-                    )
-                    .expect("reopen after crash");
+                    ), "reopen after crash");
                     assert!(
-                        reopened.scrub().expect("scrub after crash").is_empty(),
+                        must_ok(reopened.scrub(), "scrub after crash").is_empty(),
                         "seed {seed} step {cut_step}: corrupt record after crash"
                     );
-                    let base_got = reopened.get(&seed_k).expect("get seed").expect("durable seed must survive crash");
+                    let base_got = must_some(must_ok(reopened.get(&seed_k), "get seed"), "durable seed must survive crash");
                     assert_eq!(reopened.got(base_got).bytes, &seed_buf[..]);
-                    let got_a = reopened.get(&ka).expect("get a").map(|f| reopened.got(f).bytes == &payload_a[..]);
-                    let got_b = reopened.get(&kb).expect("get b").map(|f| reopened.got(f).bytes == &payload_b[..]);
+                    let got_a = must_ok(reopened.get(&ka), "get a").map(|f| reopened.got(f).bytes == &payload_a[..]);
+                    let got_b = must_ok(reopened.get(&kb), "get b").map(|f| reopened.got(f).bytes == &payload_b[..]);
                     assert_eq!(got_a, got_b, "seed {seed} step {cut_step}: coalesced segment commit must be atomic (all or none)");
                     if let Some(eq) = got_a {
                         assert!(eq, "seed {seed} step {cut_step}: recovered payload must match written bytes");
@@ -2324,72 +2328,70 @@ mod sota10_commit_floor_tests {
 
         let build_store = || -> (Sim, [Key; 20], Key, Key, u64) {
             let mut buf = [0u8; 128];
-            let mut w = Driven::with(
+            let mut w = must_ok(Driven::with(
                 Sim::new(9301, Faults::default()),
                 Path::new("/sim"),
                 make_cfg(1, 1, false, Liveness::Reached, u64::MAX, &root),
                 &root,
-            )
-            .expect("boot1 open");
+            ), "boot1 open");
             w.disable_auto_merge();
 
             // 18 unrelated committed segments (must stay unmapped on edit commit).
             for s in 0..18u32 {
                 fill_payload(1_000 + s, &mut buf);
-                w.put(test_key(1_000 + s), Namespace::LOCAL, TAG, &buf).expect("put unrelated");
-                w.commit_with(&[]).expect("commit unrelated");
+                must_ok(w.put(test_key(1_000 + s), Namespace::LOCAL, TAG, &buf), "put unrelated");
+                must_ok(w.commit_with(&[]), "commit unrelated");
             }
 
             // 1 unrooted dead record in its own segment (for resurrection soundness check).
             let dead_k = test_key(50_001);
             fill_payload(50_001, &mut buf);
-            w.put(dead_k, Namespace::LOCAL, TAG, &buf).expect("put dead");
-            let dead_commit = w.commit_with(&[]).expect("commit dead");
+            must_ok(w.put(dead_k, Namespace::LOCAL, TAG, &buf), "put dead");
+            let dead_commit = must_ok(w.commit_with(&[]), "commit dead");
             let dead_seg_id = dead_commit.segments[0];
 
             // 1 indexed reach root with 20 page indexes + answer root.
             let mut indexes = [test_key(0); 20];
             let mut kept_in_page0 = test_key(0);
             for i in 0..20usize {
-                let n = u32::try_from(i).expect("page index in 0..20");
+                let n = must_ok(u32::try_from(i), "page index in 0..20");
                 let ka = test_key(20_000 + n * 2);
                 let kb = test_key(20_000 + n * 2 + 1);
                 fill_payload(20_000 + n * 2, &mut buf);
-                w.put(ka, Namespace::LOCAL, TAG, &buf).expect("put ka");
+                must_ok(w.put(ka, Namespace::LOCAL, TAG, &buf), "put ka");
                 fill_payload(20_000 + n * 2 + 1, &mut buf);
-                w.put(kb, Namespace::LOCAL, TAG, &buf).expect("put kb");
+                must_ok(w.put(kb, Namespace::LOCAL, TAG, &buf), "put kb");
                 if i == 0 {
                     kept_in_page0 = ka;
                 }
-                indexes[i] = w.index(&[ka, kb]).expect("index");
+                indexes[i] = must_ok(w.index(&[ka, kb]), "index");
             }
-            w.root_through("ws.reach", &indexes, ROOT_LIFE_NS).expect("root reach");
-            w.root_for("ws.answer", &[kept_in_page0], ROOT_LIFE_NS).expect("root answer");
-            w.commit_with(&[]).expect("commit roots");
-            let _ = w.seal().expect("seal boot1");
+            must_ok(w.root_through("ws.reach", &indexes, ROOT_LIFE_NS), "root reach");
+            must_ok(w.root_for("ws.answer", &[kept_in_page0], ROOT_LIFE_NS), "root answer");
+            must_ok(w.commit_with(&[]), "commit roots");
+            must_ok(w.seal(), "seal boot1");
             (w.into_driver(), indexes, kept_in_page0, dead_k, dead_seg_id)
         };
 
         // 1. Targeted edit commit in boot 2 (Plant::None): replaces 1 of 20 page indexes.
         let (sim_boot1, mut indexes, kept_in_page0, dead_k, dead_seg_id) = build_store();
-        let mut w2 = Driven::planted(
+        let mut w2 = must_ok(Driven::planted(
             sim_boot1,
             Path::new("/sim"),
             make_cfg(2, 2, false, Liveness::Reached, u64::MAX, &root),
             &root,
             Plant::None,
-        )
-        .expect("boot2 open");
+        ), "boot2 open");
         w2.disable_auto_merge();
         assert_eq!(w2.mapped_of_named().0, 0, "lazy open maps 0 segments");
 
         let fresh_k = test_key(60_001);
         fill_payload(60_001, &mut payload);
-        w2.put(fresh_k, Namespace::LOCAL, TAG, &payload).expect("put fresh");
-        indexes[0] = w2.index(&[kept_in_page0, fresh_k]).expect("new page 0 index");
-        w2.root_through("ws.reach", &indexes, ROOT_LIFE_NS).expect("update reach");
-        w2.root_for("ws.answer", &[kept_in_page0, fresh_k], ROOT_LIFE_NS).expect("update answer");
-        w2.commit_with(&[]).expect("edit commit");
+        must_ok(w2.put(fresh_k, Namespace::LOCAL, TAG, &payload), "put fresh");
+        indexes[0] = must_ok(w2.index(&[kept_in_page0, fresh_k]), "new page 0 index");
+        must_ok(w2.root_through("ws.reach", &indexes, ROOT_LIFE_NS), "update reach");
+        must_ok(w2.root_for("ws.answer", &[kept_in_page0, fresh_k], ROOT_LIFE_NS), "update answer");
+        must_ok(w2.commit_with(&[]), "edit commit");
 
         let (mapped, named) = w2.mapped_of_named();
         assert!(!w2.core().whole(), "normal Liveness::Reached edit commit must not call map_all()");
@@ -2398,36 +2400,34 @@ mod sota10_commit_floor_tests {
 
         // 2. Planted control (`Plant::CommitMapsAll`): forces eager `map_all()` over all segments.
         let (sim_planted, mut indexes_planted, kept_planted, _, _) = build_store();
-        let mut w_planted = Driven::planted(
+        let mut w_planted = must_ok(Driven::planted(
             sim_planted,
             Path::new("/sim"),
             make_cfg(3, 2, false, Liveness::Reached, u64::MAX, &root),
             &root,
             Plant::CommitMapsAll,
-        )
-        .expect("planted open");
+        ), "planted open");
         w_planted.disable_auto_merge();
-        w_planted.put(fresh_k, Namespace::LOCAL, TAG, &payload).expect("put fresh planted");
-        indexes_planted[0] = w_planted.index(&[kept_planted, fresh_k]).expect("new idx planted");
-        w_planted.root_through("ws.reach", &indexes_planted, ROOT_LIFE_NS).expect("update reach planted");
-        w_planted.commit_with(&[]).expect("planted commit");
+        must_ok(w_planted.put(fresh_k, Namespace::LOCAL, TAG, &payload), "put fresh planted");
+        indexes_planted[0] = must_ok(w_planted.index(&[kept_planted, fresh_k]), "new idx planted");
+        must_ok(w_planted.root_through("ws.reach", &indexes_planted, ROOT_LIFE_NS), "update reach planted");
+        must_ok(w_planted.commit_with(&[]), "planted commit");
         assert!(w_planted.core().whole(), "Plant::CommitMapsAll control must call map_all()");
         assert_eq!(w_planted.mapped_of_named().0, w_planted.mapped_of_named().1, "CommitMapsAll maps every segment");
 
         // 3. Dead-key resurrection on a lazy reopen still marks the exact dead segment touched.
         let sim_after_edit = w2.into_driver();
-        let mut w3 = Driven::with(
+        let mut w3 = must_ok(Driven::with(
             sim_after_edit,
             Path::new("/sim"),
             make_cfg(4, 2, false, Liveness::Reached, u64::MAX, &root),
             &root,
-        )
-        .expect("reopen for resurrection");
+        ), "reopen for resurrection");
         w3.disable_auto_merge();
-        let res_idx = w3.index(&[kept_in_page0, dead_k]).expect("resurrect index");
+        let res_idx = must_ok(w3.index(&[kept_in_page0, dead_k]), "resurrect index");
         indexes[0] = res_idx;
-        w3.root_through("ws.reach", &indexes, ROOT_LIFE_NS).expect("resurrect reach");
-        let res = w3.commit_with(&[]).expect("resurrect commit");
+        must_ok(w3.root_through("ws.reach", &indexes, ROOT_LIFE_NS), "resurrect reach");
+        let res = must_ok(w3.commit_with(&[]), "resurrect commit");
         assert_eq!(
             w3.core().segment_touched(dead_seg_id),
             Some(res.generation),
@@ -2443,27 +2443,26 @@ mod sota10_commit_floor_tests {
     fn needs_bg_gc_batches_unsealed_segments_and_keeps_urgent_triggers_immediate() {
         let root = test_root();
         let mut payload = [0u8; 128];
-        let mut store = Driven::with(
+        let mut store = must_ok(Driven::with(
             Sim::new(9401, Faults::default()),
             Path::new("/sim"),
             make_cfg(1, 1, false, Liveness::Reached, 32 << 20, &root),
             &root,
-        )
-        .expect("open");
+        ), "open");
         store.disable_auto_merge();
 
         // Commits 1..=TIER_SEGMENTS_MOST (4) small unsealed segments: `needs_housekeeping` is true,
         // `needs_bg_gc` stays false (no background GC spawn on every edit).
         let mut keys = [test_key(0); TIER_SEGMENTS_MOST + 1];
         for i in 0..TIER_SEGMENTS_MOST {
-            let n = u32::try_from(i).expect("tier index fits u32");
+            let n = must_ok(u32::try_from(i), "tier index fits u32");
             let k = test_key(70_000 + n);
             keys[i] = k;
             fill_payload(70_000 + n, &mut payload);
-            store.put(k, Namespace::LOCAL, TAG, &payload).expect("put");
-            store.root_for("keep", &keys[..=i], ROOT_LIFE_NS).expect("root");
+            must_ok(store.put(k, Namespace::LOCAL, TAG, &payload), "put");
+            must_ok(store.root_for("keep", &keys[..=i], ROOT_LIFE_NS), "root");
             store.release_lease();
-            store.commit_with(&[]).expect("commit");
+            must_ok(store.commit_with(&[]), "commit");
             let now = store.driver().wall_ns();
             assert!(store.needs_housekeeping(now), "needs_housekeeping keeps single-unsealed semantics");
             assert!(!store.needs_bg_gc(now), "needs_bg_gc must not spawn bg GC for {} small unsealed segments", i + 1);
@@ -2485,10 +2484,10 @@ mod sota10_commit_floor_tests {
         let k_over = test_key(70_999);
         keys[TIER_SEGMENTS_MOST] = k_over;
         fill_payload(70_999, &mut payload);
-        store.put(k_over, Namespace::LOCAL, TAG, &payload).expect("put over K");
-        store.root_for("keep", &keys, ROOT_LIFE_NS).expect("root over K");
+        must_ok(store.put(k_over, Namespace::LOCAL, TAG, &payload), "put over K");
+        must_ok(store.root_for("keep", &keys, ROOT_LIFE_NS), "root over K");
         store.release_lease();
-        store.commit_with(&[]).expect("commit over K");
+        must_ok(store.commit_with(&[]), "commit over K");
         let now = store.driver().wall_ns();
         assert!(store.needs_bg_gc(now), "tier overflow (> K) must trigger bg GC immediately");
     }
@@ -2496,7 +2495,11 @@ mod sota10_commit_floor_tests {
 
 #[cfg(test)]
 mod par_commit_and_open_dst_tests {
-    use super::*;
+    use super::{
+        Batch, ContentId, Driven, FileName, Holder, Key, Liveness, Namespace, Par, Path,
+        PlainConfig, Serial, StoreError, TAGS, Tag,
+    };
+    use crate::{must_ok, must_some};
     use super::super::{
         core::{LockStep, ROOT_LIFE_NS},
         par::ShuffledPar,
@@ -2513,7 +2516,7 @@ mod par_commit_and_open_dst_tests {
         let mut reads = Vec::new_in(root);
         reads.push(Namespace::LOCAL);
         PlainConfig {
-            dir: FileName::new("plain").expect("dir"),
+            dir: must_some(FileName::new("plain"), "dir"),
             tags: n * TAGS,
             cap_bytes: u64::MAX,
             boot,
@@ -2555,14 +2558,13 @@ mod par_commit_and_open_dst_tests {
         par: &P,
         root: &'a Frame,
     ) -> (Driven<Sim, &'a Frame>, Vec<u64, &'a Frame>, std::vec::Vec<u8>) {
-        let mut store = Driven::with_par(
+        let mut store = must_ok(Driven::with_par(
             Sim::new(sim_seed, Faults::default()),
             Path::new("/sim"),
             par_cfg(1, 1, Liveness::Reached, root),
             root,
             par,
-        )
-        .expect("boot 1 open");
+        ), "boot 1 open");
         store.disable_auto_merge();
 
         // Commit 1: 4200 records x 64 bytes = 268,800 bytes (> 128 KiB and >= 4096 keys).
@@ -2572,9 +2574,9 @@ mod par_commit_and_open_dst_tests {
             for (j, slot) in small.iter_mut().enumerate() {
                 *slot = i.to_le_bytes()[0].wrapping_mul(29).wrapping_add(j.to_le_bytes()[0]);
             }
-            batch1.put(k(i), TAG, &small).expect("batch1 put");
+            must_ok(batch1.put(k(i), TAG, &small), "batch1 put");
         }
-        let c1 = store.commit_with_par(&[&batch1], par).expect("commit 1");
+        let c1 = must_ok(store.commit_with_par(&[&batch1], par), "commit 1");
         assert_eq!(c1.segments.len(), 1);
 
         // Commit 2: 40 new records x 8 KiB (320 KiB) + 24 already-committed duplicates + 8
@@ -2585,9 +2587,9 @@ mod par_commit_and_open_dst_tests {
         for i in 0..40u32 {
             let key = k(10_000 + i);
             let buf = payload_bytes(10_000 + i, 8192, root);
-            batch2a.put(key, TAG, buf.as_slice()).expect("batch2a new");
+            must_ok(batch2a.put(key, TAG, buf.as_slice()), "batch2a new");
             if i < 8 {
-                batch2b.put(key, TAG, buf.as_slice()).expect("batch2b intra-batch dup");
+                must_ok(batch2b.put(key, TAG, buf.as_slice()), "batch2b intra-batch dup");
             }
             root_keys.push(key);
         }
@@ -2595,20 +2597,20 @@ mod par_commit_and_open_dst_tests {
             for (j, slot) in small.iter_mut().enumerate() {
                 *slot = i.to_le_bytes()[0].wrapping_mul(29).wrapping_add(j.to_le_bytes()[0]);
             }
-            batch2b.put(k(i), TAG, &small).expect("batch2b committed dup");
+            must_ok(batch2b.put(k(i), TAG, &small), "batch2b committed dup");
             root_keys.push(k(i));
         }
-        let c2 = store.commit_with_par(&[&batch2a, &batch2b], par).expect("commit 2");
+        let c2 = must_ok(store.commit_with_par(&[&batch2a, &batch2b], par), "commit 2");
         assert_eq!(c2.segments.len(), 1);
 
         // Commit 3: pin an indexed root and a direct root referencing both segments.
         let mut indexes = Vec::with_capacity_in(16, root);
         for keys in root_keys.chunks(4) {
-            indexes.push(store.index(keys).expect("index"));
+            indexes.push(must_ok(store.index(keys), "index"));
         }
-        store.root_through("par.reach", &indexes, ROOT_LIFE_NS).expect("root_through");
-        store.root_for("par.answer", &[k(0), k(10_000)], ROOT_LIFE_NS).expect("root_for");
-        let c3 = store.commit_with_par(&[], par).expect("commit 3 roots");
+        must_ok(store.root_through("par.reach", &indexes, ROOT_LIFE_NS), "root_through");
+        must_ok(store.root_for("par.answer", &[k(0), k(10_000)], ROOT_LIFE_NS), "root_for");
+        let c3 = must_ok(store.commit_with_par(&[], par), "commit 3 roots");
 
         let mut seg_ids = Vec::with_capacity_in(3, root);
         seg_ids.extend_from_slice(&c1.segments);
@@ -2617,26 +2619,25 @@ mod par_commit_and_open_dst_tests {
 
         // Simulate crash / reboot (boot 1 -> boot 2, unsealed segments) and verify via check_segment_par.
         let mut sim = store.into_driver();
-        let ribbon = sim.contents(&FileName::new("plain/ribbon").expect("ribbon path"));
-        assert!(!sim.exists(&FileName::new("plain/bloom").expect("legacy path")));
+        let ribbon = sim.contents(&must_some(FileName::new("plain/ribbon"), "ribbon path"));
+        assert!(!sim.exists(&must_some(FileName::new("plain/bloom"), "legacy path")));
         super::super::sidecar_tests::assert_indexed_root_filter(&ribbon);
         sim.crash();
-        let mut reopened = Driven::with_par(
+        let mut reopened = must_ok(Driven::with_par(
             sim,
             Path::new("/sim"),
             par_cfg(2, 2, Liveness::Reached, root),
             root,
             par,
-        )
-        .expect("boot 2 reopen");
-        reopened.map_all_par_for_maintenance(par).expect("boot 2 map_all_par_for_maintenance");
+        ), "boot 2 reopen");
+        must_ok(reopened.map_all_par_for_maintenance(par), "boot 2 map_all_par_for_maintenance");
         assert!(reopened.core().checks().full >= 2, "cold boot must verify unsealed segments");
-        assert!(reopened.scrub().expect("scrub").is_empty(), "scrub must find zero corrupt records");
+        assert!(must_ok(reopened.scrub(), "scrub").is_empty(), "scrub must find zero corrupt records");
 
         // Spot-check payloads from both large segments.
-        let g1 = reopened.get(&k(4199)).expect("get k(4199)").expect("present");
+        let g1 = must_some(must_ok(reopened.get(&k(4199)), "get k(4199)"), "present");
         assert_eq!(reopened.got(g1).bytes.len(), 64);
-        let g2 = reopened.get(&k(10_039)).expect("get k(10_039)").expect("present");
+        let g2 = must_some(must_ok(reopened.get(&k(10_039)), "get k(10_039)"), "present");
         let want2 = payload_bytes(10_039, 8192, root);
         assert_eq!(reopened.got(g2).bytes, want2.as_slice());
 
@@ -2662,9 +2663,9 @@ mod par_commit_and_open_dst_tests {
             serial_seg_bytes.push(bytes_copy);
         }
         let serial_sim = serial_store.into_driver();
-        let ribbon_file = FileName::new("plain/ribbon").expect("ribbon name");
-        let legacy_file = FileName::new("plain/bloom").expect("legacy name");
-        let head_file = FileName::new("plain/head").expect("head name");
+        let ribbon_file = must_some(FileName::new("plain/ribbon"), "ribbon name");
+        let legacy_file = must_some(FileName::new("plain/bloom"), "legacy name");
+        let head_file = must_some(FileName::new("plain/head"), "head name");
         let serial_head = serial_sim.contents(&head_file);
         assert!(serial_ribbon.starts_with(b"BLPR"), "Ribbon sidecar must be written");
         assert!(!serial_sim.exists(&legacy_file));
@@ -2685,7 +2686,7 @@ mod par_commit_and_open_dst_tests {
 
             let par_sim = par_store.into_driver();
             for &id in serial_segs.iter() {
-                let seg_name = FileName::new(&format!("plain/seg-{id:016x}")).expect("seg name");
+                let seg_name = must_some(FileName::new(&format!("plain/seg-{id:016x}")), "seg name");
                 assert_eq!(
                     par_sim.contents(&seg_name),
                     serial_sim.contents(&seg_name),
@@ -2712,19 +2713,18 @@ mod par_commit_and_open_dst_tests {
         let root = test_root();
 
         let seed_base = |sim_seed: u64| -> Driven<Sim, &Frame> {
-            let mut store = Driven::with(
+            let mut store = must_ok(Driven::with(
                 Sim::new(sim_seed, Faults::default()),
                 Path::new("/sim"),
                 par_cfg(1, 1, Liveness::Everything, &root),
                 &root,
-            )
-            .expect("open");
+            ), "open");
             let mut base = Batch::new(Namespace::LOCAL);
             for i in 0..64u32 {
                 let buf = payload_bytes(i, 128, &root);
-                base.put(k(i), TAG, buf.as_slice()).expect("base put");
+                must_ok(base.put(k(i), TAG, buf.as_slice()), "base put");
             }
-            store.commit_with(&[&base]).expect("base commit");
+            must_ok(store.commit_with(&[&base]), "base commit");
             store
         };
 
@@ -2742,10 +2742,10 @@ mod par_commit_and_open_dst_tests {
                 if pos == 5 || pos == 22 || pos == 41 {
                     buf[pos % 128] ^= 0xff;
                 }
-                b1.put(key, TAG, buf.as_slice()).expect("b1 put");
+                must_ok(b1.put(key, TAG, buf.as_slice()), "b1 put");
                 if pos == 30 {
                     buf[7] ^= 0x5a;
-                    b2.put(key, TAG, buf.as_slice()).expect("b2 this-proc clash");
+                    must_ok(b2.put(key, TAG, buf.as_slice()), "b2 this-proc clash");
                 }
             }
             (b1, b2)
@@ -2781,10 +2781,10 @@ mod par_commit_and_open_dst_tests {
                 if pos == 12 || pos == 35 {
                     buf[pos % 128] ^= 0xff;
                 }
-                b1.put(key, TAG, buf.as_slice()).expect("b1 put");
+                must_ok(b1.put(key, TAG, buf.as_slice()), "b1 put");
                 if pos == 3 {
                     buf[11] ^= 0xa5;
-                    b2.put(key, TAG, buf.as_slice()).expect("b2 early this-proc clash");
+                    must_ok(b2.put(key, TAG, buf.as_slice()), "b2 early this-proc clash");
                 }
             }
             (b1, b2)
@@ -2813,7 +2813,8 @@ mod macos_backup_exclusion_tests {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    use super::*;
+    use super::{ContentId, Driven, Global, Key, Namespace, Native, Settings, Tag};
+    use crate::must_ok;
     use super::super::test_root;
 
     #[test]
@@ -2826,12 +2827,12 @@ mod macos_backup_exclusion_tests {
             std::process::id(),
             blaze_core::system_wall_ns()
         ));
-        std::fs::create_dir(&base).expect("create a fresh test directory");
+        must_ok(std::fs::create_dir(&base), "create a fresh test directory");
 
         // First call sets the Time Machine xattr and creates the 0-byte Spotlight marker.
-        Driven::<Native, Global>::exclude_from_backup(&base).expect("first exclude_from_backup");
+        must_ok(Driven::<Native, Global>::exclude_from_backup(&base), "first exclude_from_backup");
 
-        let fd = std::fs::File::open(&base).expect("open dir");
+        let fd = must_ok(std::fs::File::open(&base), "open dir");
         let mut buf = [0u8; 128];
         let capacity = buf.len();
         // SAFETY: `fd` stays open and `NAME` is a static C string. The synchronous call has
@@ -2839,21 +2840,21 @@ mod macos_backup_exclusion_tests {
         let got = unsafe {
             blaze_sys::posix::proc::fgetxattr(fd.as_raw_fd(), NAME.as_ptr(), buf.as_mut_ptr().cast(), capacity, 0, 0)
         };
-        assert_eq!(got, isize::try_from(VALUE.len()).expect("value len"), "Time Machine xattr length must match");
+        assert_eq!(got, must_ok(isize::try_from(VALUE.len()), "value len"), "Time Machine xattr length must match");
         assert_eq!(&buf[..VALUE.len()], VALUE, "Time Machine xattr value must match tmutil binary plist");
 
         let marker = base.join(".metadata_never_index");
-        let meta1 = std::fs::symlink_metadata(&marker).expect("Spotlight marker must exist");
+        let meta1 = must_ok(std::fs::symlink_metadata(&marker), "Spotlight marker must exist");
         assert!(meta1.is_file() && meta1.len() == 0, "Spotlight marker must be an empty regular file");
-        let dir_meta1 = std::fs::symlink_metadata(&base).expect("dir stat 1");
+        let dir_meta1 = must_ok(std::fs::symlink_metadata(&base), "dir stat 1");
         let dir_ctime1 = (dir_meta1.ctime(), dir_meta1.ctime_nsec());
         let marker_ino1 = meta1.ino();
 
         // Second call is idempotent: succeeds without rewriting the xattr or recreating the marker.
-        Driven::<Native, Global>::exclude_from_backup(&base).expect("second exclude_from_backup");
-        let meta2 = std::fs::symlink_metadata(&marker).expect("Spotlight marker still exists");
+        must_ok(Driven::<Native, Global>::exclude_from_backup(&base), "second exclude_from_backup");
+        let meta2 = must_ok(std::fs::symlink_metadata(&marker), "Spotlight marker still exists");
         assert_eq!(meta2.ino(), marker_ino1, "idempotent call must not recreate .metadata_never_index");
-        let dir_meta2 = std::fs::symlink_metadata(&base).expect("dir stat 2");
+        let dir_meta2 = must_ok(std::fs::symlink_metadata(&base), "dir stat 2");
         let dir_ctime2 = (dir_meta2.ctime(), dir_meta2.ctime_nsec());
         assert_eq!(dir_ctime2, dir_ctime1, "idempotent call must skip setxattr metadata write");
 
@@ -2861,9 +2862,9 @@ mod macos_backup_exclusion_tests {
         // scans and operates cleanly without tripping unknown-file handling.
         let root = test_root();
         let settings = Settings { durable: false, ..Settings::default() };
-        let mut store = Driven::open(&base, &settings, &root).expect("Driven::open with backup exclusion");
+        let mut store = must_ok(Driven::open(&base, &settings, &root), "Driven::open with backup exclusion");
         let plain_marker = base.join("plain/.metadata_never_index");
-        assert!(std::fs::symlink_metadata(&plain_marker).expect("plain marker").is_file());
+        assert!(must_ok(std::fs::symlink_metadata(&plain_marker), "plain marker").is_file());
         let k = Key(ContentId::of("macos backup exclusion store test", b"k1"));
         match store.put(k, Namespace::LOCAL, Tag(1), b"hello-excluded-store") {
             Ok(_) => {}
@@ -2885,6 +2886,6 @@ mod macos_backup_exclusion_tests {
         assert_eq!(store.got(found).bytes, b"hello-excluded-store");
 
         drop(store);
-        std::fs::remove_dir_all(&base).expect("remove the test directory");
+        must_ok(std::fs::remove_dir_all(&base), "remove the test directory");
     }
 }

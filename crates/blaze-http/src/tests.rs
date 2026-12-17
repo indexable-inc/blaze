@@ -4,12 +4,12 @@
 
 use core::{fmt, time::Duration};
 
-use blaze_own::{SharedAlloc, String, Vec, format_in, testing::heap};
+use blaze_own::{SharedAlloc, String, Vec, testing::heap};
 
 use crate::{
     Client, Completion, Config, ConfigOpts, ConnId, Error, Event, IDLE_FOR, Io, IoWhy, Kind,
     Method, Proxies, Proxy, ProxyKind, Request, RequestId, Step, Tls, Var, client::redirect_to,
-    proxy::{Credentials, Handshake},
+    must_err, must_ok, must_some, proxy::{Credentials, Handshake},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,12 +27,12 @@ fn s(text: &str) -> String<A> {
 
 /// `it` as its `Display` says it.
 fn said(it: &impl fmt::Display) -> String<A> {
-    format_in!(alloc(), "{it}")
+    blaze_own::text::format(alloc(), core::format_args!("{it}"))
 }
 
 /// Bytes that are ASCII, as text.
 fn text(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes).unwrap()
+    must_ok(core::str::from_utf8(bytes), "UTF-8 text")
 }
 
 fn config(tls: Tls) -> Config<'static> {
@@ -40,7 +40,7 @@ fn config(tls: Tls) -> Config<'static> {
 }
 
 fn no_roots() -> Tls {
-    crate::roots::with_roots(crate::roots::empty_roots()).unwrap()
+    must_ok(crate::roots::with_roots(crate::roots::empty_roots()), "empty root store")
 }
 
 /// A client for plain HTTP: its TLS has no roots, and no test of it reaches TLS.
@@ -92,7 +92,7 @@ fn sent(client: &mut Client<'static>, conn: ConnId) -> Vec<u8, A> {
 /// Starts `request` as `id` and returns the connection and first flight (the request
 /// for plain HTTP or the ClientHello for HTTPS).
 fn open(client: &mut Client<'static>, id: u64, request: Request<'static>) -> (ConnId, Vec<u8, A>) {
-    client.request(RequestId(id), request).unwrap();
+    must_ok(client.request(RequestId(id), request), "submit request");
     let Some(Io::Connect { conn, .. }) = client.next_io() else { panic!("no connect asked") };
     client.complete(Completion::Connected { conn });
     let written = sent(client, conn);
@@ -185,7 +185,7 @@ fn a_kept_alive_connection_is_reused_until_it_idles_out() {
 
     let at = Duration::from_secs(1);
     client.advance_clock(at);
-    client.request(RequestId(2), get("http://example.test/b")).unwrap();
+    must_ok(client.request(RequestId(2), get("http://example.test/b")), "submit request");
     let asked = ios(&mut client);
     assert!(!any_connect(&asked), "{asked:?}");
     let Some(Io::Send { conn: on, bytes }) = asked.first() else { panic!("{asked:?}") };
@@ -195,7 +195,7 @@ fn a_kept_alive_connection_is_reused_until_it_idles_out() {
     received(&mut client, conn, b"HTTP/1.1 204 No Content\r\n\r\n");
     assert_answer(&events(&mut client), 204, b"");
 
-    client.request(RequestId(3), get("http://other.test:8080/")).unwrap();
+    must_ok(client.request(RequestId(3), get("http://other.test:8080/")), "submit request");
     let asked = ios(&mut client);
     assert!(
         asked.iter().any(|it| matches!(it, Io::Connect { host, port: 8080, .. } if host == "other.test")),
@@ -232,7 +232,7 @@ fn surplus_bytes_close_and_an_unfinished_chunk_never_reenters_the_pool() {
         } else {
             assert!(asked.contains(&Io::Close { conn }));
         }
-        client.request(RequestId(2), get("http://example.test/b")).unwrap();
+        must_ok(client.request(RequestId(2), get("http://example.test/b")), "submit request");
         assert!(any_connect(&ios(&mut client)));
     }
 }
@@ -242,7 +242,7 @@ fn a_response_before_send_completion_cannot_release_the_socket_for_reuse() {
     let mut client = client();
     let mut post = Request { method: Method::Post, ..get("http://example.test/a") };
     post.body.extend_from_slice(b"still sending");
-    client.request(RequestId(1), post).unwrap();
+    must_ok(client.request(RequestId(1), post), "submit request");
     let Some(Io::Connect { conn, .. }) = client.next_io() else { panic!("no connect asked") };
     client.complete(Completion::Connected { conn });
     let asked = ios(&mut client);
@@ -252,7 +252,7 @@ fn a_response_before_send_completion_cannot_release_the_socket_for_reuse() {
     assert_answer(&events(&mut client), 413, b"");
     assert!(ios(&mut client).contains(&Io::Close { conn }));
     client.complete(Completion::Sent { conn });
-    client.request(RequestId(2), get("http://example.test/b")).unwrap();
+    must_ok(client.request(RequestId(2), get("http://example.test/b")), "submit request");
     assert!(any_connect(&ios(&mut client)));
 }
 
@@ -273,7 +273,7 @@ fn on_a_pooled_connection(request: Request<'static>) -> (Client<'static>, ConnId
     let (first, _) = open(&mut client, 1, get("http://example.test/a"));
     received(&mut client, first, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     events(&mut client);
-    client.request(RequestId(2), request).unwrap();
+    must_ok(client.request(RequestId(2), request), "submit request");
     let written = sent(&mut client, first);
     (client, first, written)
 }
@@ -369,7 +369,7 @@ fn a_redirect_is_followed_and_its_connection_kept() {
     assert_eq!(url, "http://two.test/b?sig=1");
     assert_answer(&got, 200, b"done");
 
-    client.request(RequestId(2), get("http://one.test/c")).unwrap();
+    must_ok(client.request(RequestId(2), get("http://one.test/c")), "submit request");
     let asked = ios(&mut client);
     assert!(asked.iter().any(|it| matches!(it, Io::Send { conn, .. } if *conn == one)), "{asked:?}");
     assert!(!any_connect(&asked), "{asked:?}");
@@ -400,8 +400,12 @@ fn post_redirects_rewrite_only_for_301_302_and_303() {
         post.headers.push((s("Content-ENCODING"), s("identity")));
         post.headers.push((s("aUtHoRiZaTiOn"), s("Bearer retained")));
         let (conn, _) = open(&mut client, 1, post);
-        let response = format_in!(alloc(),
-            "HTTP/1.1 {status} Redirect\r\nLocation: http://example.test:80/b\r\nContent-Length: 0\r\n\r\n");
+        let response = blaze_own::text::format(
+            alloc(),
+            core::format_args!(
+                "HTTP/1.1 {status} Redirect\r\nLocation: http://example.test:80/b\r\nContent-Length: 0\r\n\r\n",
+            ),
+        );
         received(&mut client, conn, response.as_bytes());
         let sent = sent(&mut client, conn);
         let wire = text(&sent);
@@ -428,8 +432,12 @@ fn self_redirects_and_cycles_stop_at_the_hard_limit() {
         let (conn, _) = open(&mut client, 1, get("http://one.test/a"));
         for hop in 0..=crate::REDIRECTS {
             let path = if cycle && hop % 2 == 0 { "/b" } else { "/a" };
-            let response = format_in!(alloc(),
-                "HTTP/1.1 302 Found\r\nLocation: {path}\r\nContent-Length: 0\r\n\r\n");
+            let response = blaze_own::text::format(
+                alloc(),
+                core::format_args!(
+                    "HTTP/1.1 302 Found\r\nLocation: {path}\r\nContent-Length: 0\r\n\r\n",
+                ),
+            );
             received(&mut client, conn, response.as_bytes());
             let written = sent(&mut client, conn);
             assert_eq!(written.is_empty(), hop == crate::REDIRECTS);
@@ -441,22 +449,22 @@ fn self_redirects_and_cycles_stop_at_the_hard_limit() {
 #[test]
 fn debug_omits_credentials_urls_and_wire_bytes() {
     let mut request = get("http://private:secret@example.test/");
-    assert!(!format_in!(alloc(), "{request:?}").contains("secret"));
+    assert!(!blaze_own::text::format(alloc(), core::format_args!("{request:?}")).contains("secret"));
     request.headers.push((s("AuThoRization"), s("Bearer secret")));
-    assert!(!format_in!(alloc(), "{request:?}").contains("secret"));
+    assert!(!blaze_own::text::format(alloc(), core::format_args!("{request:?}")).contains("secret"));
     let mut bytes = crate::Scratch::new(alloc());
-    bytes.try_extend_from_iter(b"secret".iter().copied()).unwrap();
+    must_ok(bytes.try_extend_from_iter(b"secret".iter().copied()), "append secret");
     let send = Io::Send { conn: ConnId(1), bytes };
-    assert!(!format_in!(alloc(), "{send:?}").contains("115, 101"));
+    assert!(!blaze_own::text::format(alloc(), core::format_args!("{send:?}")).contains("115, 101"));
     let error = Error { url: s("https://example.test/?secret"), kind: Kind::Downgraded {
         to: s("http://example.test/?secret"),
     }};
-    assert!(!format_in!(alloc(), "{error:?} {error} {:?}", error.kind).contains("secret"));
+    assert!(!blaze_own::text::format(alloc(), core::format_args!("{error:?} {error} {:?}", error.kind)).contains("secret"));
     let head = Event::Head { request: RequestId(1), status: 200, url: request.url, headers: request.headers };
-    assert!(!format_in!(alloc(), "{head:?}").contains("secret"));
+    assert!(!blaze_own::text::format(alloc(), core::format_args!("{head:?}")).contains("secret"));
     let Event::Head { status, url, headers, .. } = head else { panic!("missing head") };
     let fetched = crate::driver::Fetched::Answered { status, url, headers, body: request.body };
-    assert!(!format_in!(alloc(), "{fetched:?}").contains("secret"));
+    assert!(!blaze_own::text::format(alloc(), core::format_args!("{fetched:?}")).contains("secret"));
 }
 
 #[test]
@@ -491,7 +499,12 @@ fn bodyless_answers_do_not_decode_or_bound_the_selected_representation() {
         let mut client = client();
         let request = Request { method, most: 0, ..get("http://example.test/a") };
         let (conn, _) = open(&mut client, 1, request);
-        let head = format_in!(alloc(), "HTTP/1.1 {status} OK\r\nContent-Encoding: gzip\r\nContent-Length: {length}\r\n\r\n");
+        let head = blaze_own::text::format(
+            alloc(),
+            core::format_args!(
+                "HTTP/1.1 {status} OK\r\nContent-Encoding: gzip\r\nContent-Length: {length}\r\n\r\n",
+            ),
+        );
         received(&mut client, conn, head.as_bytes());
         assert_answer(&events(&mut client), status, b"");
     }
@@ -520,7 +533,7 @@ fn a_request_past_its_redirects_fails() {
 /// Once a request reaches HTTPS even an initially plain request cannot downgrade.
 #[test]
 fn an_https_redirect_to_plain_http_is_always_refused() {
-    let from = blaze_url::Url::parse("https://github.com/o/r/releases/download/v1/a.tar.gz").unwrap();
+    let from = must_ok(blaze_url::Url::parse("https://github.com/o/r/releases/download/v1/a.tar.gz"), "release URL");
     let to = |location: &str, https_only: bool| {
         redirect_to(&from, location, https_only, alloc()).map(|(url, joined)| {
             assert_eq!(url.as_str(), joined.as_str());
@@ -607,8 +620,14 @@ fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
         plain.extend_from_slice(b"hello ");
     }
     let mut zipped = Vec::new_in(alloc());
-    blaze_deflate::gzip(&plain, blaze_deflate::Level::Default, alloc(), &mut zipped).unwrap();
-    let head = format_in!(alloc(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", zipped.len());
+    must_ok(blaze_deflate::gzip(&plain, blaze_deflate::Level::Default, alloc(), &mut zipped), "gzip payload");
+    let head = blaze_own::text::format(
+        alloc(),
+        core::format_args!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            zipped.len(),
+        ),
+    );
     let mut answered = Vec::new_in(alloc());
     answered.extend_from_slice(head.as_bytes());
     answered.extend_from_slice(&zipped);
@@ -621,14 +640,14 @@ fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
     assert_answer(&events(&mut client), 200, &plain);
 
     let raw = Request { gzip: false, ..get("http://example.test/a") };
-    client.request(RequestId(2), raw).unwrap();
+    must_ok(client.request(RequestId(2), raw), "submit request");
     let written = sent(&mut client, conn);
     assert!(!text(&written).contains("accept-encoding"));
     received(&mut client, conn, &answered);
     assert_answer(&events(&mut client), 200, &zipped);
 
     let bounded = Request { most: 100, ..get("http://example.test/a") };
-    client.request(RequestId(3), bounded).unwrap();
+    must_ok(client.request(RequestId(3), bounded), "submit request");
     sent(&mut client, conn);
     received(&mut client, conn, &answered);
     let got = events(&mut client);
@@ -644,7 +663,7 @@ fn gzip_is_decoded_where_asked_and_bodies_are_held_to_their_bound() {
 #[test]
 fn gzip_requires_an_exact_and_valid_trailer_before_reuse() {
     let mut zipped = Vec::new_in(alloc());
-    blaze_deflate::gzip(b"payload", blaze_deflate::Level::Default, alloc(), &mut zipped).unwrap();
+    must_ok(blaze_deflate::gzip(b"payload", blaze_deflate::Level::Default, alloc(), &mut zipped), "gzip payload");
     let end = zipped.len();
     let mut bad_crc = zipped.clone();
     bad_crc[end - 8] ^= 1;
@@ -655,7 +674,13 @@ fn gzip_requires_an_exact_and_valid_trailer_before_reuse() {
     for body in [bad_crc.as_slice(), bad_size.as_slice(), &zipped[..end - 1], extra.as_slice()] {
         let mut client = client();
         let (conn, _) = open(&mut client, 1, get("http://example.test/a"));
-        let head = format_in!(alloc(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = blaze_own::text::format(
+            alloc(),
+            core::format_args!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                body.len(),
+            ),
+        );
         received(&mut client, conn, head.as_bytes());
         for piece in body.chunks(1) {
             received(&mut client, conn, piece);
@@ -674,7 +699,13 @@ fn a_slow_asker_holds_the_transfer_back() {
     let (conn, _) = open(&mut client, 1, get("http://example.test/big"));
     let mut piece = Vec::new_in(alloc());
     piece.resize(crate::WINDOW, b'x');
-    let head = format_in!(alloc(), "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 2 * crate::WINDOW);
+    let head = blaze_own::text::format(
+        alloc(),
+        core::format_args!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            2 * crate::WINDOW,
+        ),
+    );
     received(&mut client, conn, head.as_bytes());
     ios(&mut client);
     received(&mut client, conn, &piece);
@@ -718,15 +749,16 @@ fn tls_response(
     let (key, der) = throwaway_root();
     let other = throwaway_root().1;
     let root: &[u8] = if trusted { &der } else { &other };
-    let mut client = Client::new(config(crate::roots::with_der([root].into_iter()).unwrap()));
-    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let tls = must_ok(crate::roots::with_der([root].into_iter()), "DER root");
+    let mut client = Client::new(config(tls));
+    let mut server_cfg = must_ok(blaze_tls::TlsServerConfig::new(&der, &key), "server config");
     if negotiate {
         assert!(server_cfg.alpn.push(b"http/1.1"));
     }
     let mut server =
         blaze_tls::TlsServerConnection::new(&server_cfg, blaze_tls::ServerEntropy::from_seed([0x6b; 64]));
 
-    client.request(RequestId(1), get(url)).unwrap();
+    must_ok(client.request(RequestId(1), get(url)), "submit request");
     let Some(Io::Connect { conn, port: 443, .. }) = client.next_io() else { panic!("no connect to port 443") };
     client.complete(Completion::Connected { conn });
     let mut asked: Vec<u8, A> = Vec::new_in(alloc());
@@ -738,9 +770,9 @@ fn tls_response(
                 Io::Send { bytes, .. } => {
                     let mut rest = bytes.as_slice();
                     while !rest.is_empty() {
-                        let taken = server.read_tls(rest).unwrap();
+                        let taken = must_ok(server.read_tls(rest), "read TLS records");
                         rest = &rest[taken..];
-                        server.process_new_packets().unwrap();
+                        must_ok(server.process_new_packets(), "process TLS records");
                     }
                     client.complete(Completion::Sent { conn });
                 }
@@ -759,10 +791,10 @@ fn tls_response(
             } else {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret"
             };
-            let w = server.write_plaintext(resp).unwrap();
+            let w = must_ok(server.write_plaintext(resp), "write response");
             assert_eq!(w, resp.len());
             if close == Some(true) {
-                server.send_close_notify().unwrap();
+                must_ok(server.send_close_notify(), "close TLS");
             }
             answered = true;
         }
@@ -797,17 +829,17 @@ fn https_accepts_omitted_alpn() {
 #[test]
 fn h2_only_server_rejects_client_hello_before_http11_request() {
     let (key, der) = throwaway_root();
-    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let mut server_cfg = must_ok(blaze_tls::TlsServerConfig::new(&der, &key), "server config");
     assert!(server_cfg.alpn.push(b"h2"));
     let mut server =
         blaze_tls::TlsServerConnection::new(&server_cfg, blaze_tls::ServerEntropy::from_seed([0x6b; 64]));
-    let tls = crate::roots::with_der([der.as_slice()].into_iter()).unwrap();
+    let tls = must_ok(crate::roots::with_der([der.as_slice()].into_iter()), "DER root");
     let mut client = Client::new(config(tls));
     let (conn, flight) = open(&mut client, 1, get("https://localhost/secret"));
     // The server stops at the rejected ClientHello. Check for trailing records here.
     let len = usize::from(u16::from_be_bytes([flight[3], flight[4]]));
     assert_eq!(flight.len(), blaze_tls::RECORD_HEADER_LEN + len);
-    assert_eq!(server.read_tls(&flight).unwrap(), flight.len());
+    assert_eq!(must_ok(server.read_tls(&flight), "read client flight"), flight.len());
     assert!(matches!(
         server.process_new_packets(),
         Err(blaze_tls::TlsError::AlertReceived {
@@ -885,7 +917,7 @@ fn connect_releases_partial_messages_on_allocation_failure() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, Some(("user", "password")));
     let counted = Counting::new(alloc());
     let clean = Erased::new(FailAt::never(&counted));
-    let mut handshake = Handshake::new(&through, "example.test", 443, clean.shared()).unwrap();
+    let mut handshake = must_ok(Handshake::new(&through, "example.test", 443, clean.shared()), "proxy handshake");
     assert!(handshake.outgoing().as_slice().ends_with(b"\r\n\r\n"));
     drop(handshake);
     counted.assert_empty();
@@ -907,11 +939,11 @@ fn refused_event_slot_does_not_start_a_request() {
     let mut client = Client::new(Config::new(ConfigOpts {
         tls: no_roots(), user_agent: "blaze-test", timeout: TIMEOUT, alloc: grant.shared(),
     }));
-    let error = client.request(RequestId(1), get("http://example.test/")).unwrap_err();
+    let error = must_err(client.request(RequestId(1), get("http://example.test/")), "request must fail");
     assert!(matches!(error.kind, Kind::Io { why: IoWhy::Alloc(AllocFailure::Refused { .. }), .. }));
     assert!(client.next_io().is_none());
     assert!(client.next_event().is_none());
-    client.request(RequestId(1), get("http://example.test/")).unwrap();
+    must_ok(client.request(RequestId(1), get("http://example.test/")), "submit request");
     assert!(matches!(client.next_io(), Some(Io::Connect { .. })));
 }
 
@@ -928,14 +960,14 @@ fn connected(client: &mut Client<'static>, host: &str, port: u16) -> ConnId {
 
 #[test]
 fn redirects_reselect_the_proxy_by_port_and_strip_caller_credentials() {
-    let proxies = from_vars(&[("http_proxy", "http://proxy.test:3128"),
-        ("NO_PROXY", "two.test:8080")], false).unwrap();
+    let proxies = must_ok(from_vars(&[("http_proxy", "http://proxy.test:3128"),
+        ("NO_PROXY", "two.test:8080")], false), "proxy settings");
     let mut client = proxied(proxies);
     let mut request = get("http://one.test/a");
     for name in ["pRoXy-AuThOrIzAtIoN", "AUTHORIZATION", "cOokie"] {
         request.headers.push((s(name), s("private-value")));
     }
-    client.request(RequestId(1), request).unwrap();
+    must_ok(client.request(RequestId(1), request), "submit request");
     let first = connected(&mut client, "proxy.test", 3128);
     assert_eq!(text(&sent(&mut client, first)).matches("private-value").count(), 3);
     received(&mut client, first, b"HTTP/1.1 307 Redirect\r\nLocation: http://two.test/b\r\nContent-Length: 0\r\n\r\n");
@@ -956,7 +988,7 @@ fn redirects_reselect_the_proxy_by_port_and_strip_caller_credentials() {
 fn an_http_origin_through_an_http_proxy_is_asked_in_absolute_form() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, Some(("u", "p")));
     let mut client = proxied(Proxies { http: Some(through), ..Proxies::none(alloc()) });
-    client.request(RequestId(1), get("http://example.test/a?x=1#frag")).unwrap();
+    must_ok(client.request(RequestId(1), get("http://example.test/a?x=1#frag")), "submit request");
     let conn = connected(&mut client, "proxy.test", 3128);
     let written = sent(&mut client, conn);
     assert!(
@@ -977,7 +1009,7 @@ fn an_http_origin_through_an_http_proxy_is_asked_in_absolute_form() {
 fn an_address_the_client_does_not_ask_fails_by_name_before_any_io() {
     let mut client = client();
     let refused = |client: &mut Client<'static>, request: Request<'static>| {
-        client.request(RequestId(1), request).unwrap();
+        must_ok(client.request(RequestId(1), request), "submit request");
         let got = events(client);
         assert!(ios(client).is_empty(), "no IO for a refused address");
         failed(&got).clone()
@@ -1010,10 +1042,10 @@ fn control_bytes_are_refused_before_a_request_or_tunnel_is_written() {
         assert!(Handshake::new(&through, invalid, 443, alloc()).is_err());
         let mut header = get("http://example.test/");
         header.headers.push((s("x-test"), s(invalid)));
-        let url = format_in!(alloc(), "http://example.test/{invalid}");
+        let url = blaze_own::text::format(alloc(), core::format_args!("http://example.test/{invalid}"));
         for request in [header, get(&url)] {
             let mut client = client();
-            client.request(RequestId(1), request).unwrap();
+            must_ok(client.request(RequestId(1), request), "submit request");
             assert!(matches!(client.next_event(), Some(Event::Failed { .. })));
             assert!(ios(&mut client).is_empty());
         }
@@ -1023,12 +1055,14 @@ fn control_bytes_are_refused_before_a_request_or_tunnel_is_written() {
 #[test]
 fn connect_preserves_tunnel_bytes_after_the_final_head() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
-    let mut tunnel = Handshake::new(&through, "example.test", 443, alloc()).unwrap();
+    let mut tunnel = must_ok(Handshake::new(&through, "example.test", 443, alloc()), "proxy handshake");
     let written = tunnel.outgoing();
     assert!(written.as_slice().starts_with(b"CONNECT example.test:443 HTTP/1.1\r\n"));
     assert!(tunnel.outgoing().is_empty());
-    assert!(tunnel.received(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r").unwrap().is_none());
-    let rest = tunnel.received(b"\nContent-Length: 999\r\n\r\n\x16\x03\x01").unwrap().unwrap();
+    let partial = tunnel.received(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r");
+    assert!(must_ok(partial, "partial CONNECT response").is_none());
+    let complete = tunnel.received(b"\nContent-Length: 999\r\n\r\n\x16\x03\x01");
+    let rest = must_some(must_ok(complete, "CONNECT response"), "tunnel bytes");
     assert_eq!(rest.as_slice(), b"\x16\x03\x01");
 }
 
@@ -1039,7 +1073,7 @@ fn connect_preserves_tunnel_bytes_after_the_final_head() {
 fn an_https_origin_tunnels_through_connect() {
     let through = proxy(ProxyKind::Http, "proxy.test", 3128, None);
     let mut client = proxied(Proxies { https: Some(through.clone()), ..Proxies::none(alloc()) });
-    client.request(RequestId(1), get("https://example.test/a")).unwrap();
+    must_ok(client.request(RequestId(1), get("https://example.test/a")), "submit request");
     let conn = connected(&mut client, "proxy.test", 3128);
     assert_eq!(
         text(&sent(&mut client, conn)),
@@ -1050,7 +1084,7 @@ fn an_https_origin_tunnels_through_connect() {
     assert_eq!(hello.first(), Some(&0x16), "TLS's first record, a handshake: {hello:?}");
 
     let mut client = proxied(Proxies { https: Some(through), ..Proxies::none(alloc()) });
-    client.request(RequestId(1), get("https://example.test/a")).unwrap();
+    must_ok(client.request(RequestId(1), get("https://example.test/a")), "submit request");
     let conn = connected(&mut client, "proxy.test", 3128);
     sent(&mut client, conn);
     received(&mut client, conn, b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
@@ -1070,7 +1104,7 @@ fn an_https_origin_tunnels_through_connect() {
 fn socks5_opens_a_tunnel_by_name_or_by_address() {
     let through = proxy(ProxyKind::Socks5 { remote_dns: true }, "127.0.0.1", 1080, Some(("u", "p")));
     let mut client = proxied(Proxies { http: Some(through), ..Proxies::none(alloc()) });
-    client.request(RequestId(1), get("http://example.test/a")).unwrap();
+    must_ok(client.request(RequestId(1), get("http://example.test/a")), "submit request");
     let conn = connected(&mut client, "127.0.0.1", 1080);
     assert_eq!(sent(&mut client, conn).as_slice(), [5u8, 2, 0, 2]);
     received(&mut client, conn, &[5, 2]);
@@ -1088,12 +1122,12 @@ fn socks5_opens_a_tunnel_by_name_or_by_address() {
 
     let through = proxy(ProxyKind::Socks5 { remote_dns: false }, "127.0.0.1", 1080, None);
     let mut client = proxied(Proxies { http: Some(through), ..Proxies::none(alloc()) });
-    client.request(RequestId(1), get("http://example.test/a")).unwrap();
+    must_ok(client.request(RequestId(1), get("http://example.test/a")), "submit request");
     let asked = ios(&mut client);
     let Some(Io::Resolve { conn, host }) = asked.first().cloned() else { panic!("{asked:?}") };
     assert_eq!(host, "example.test");
     let mut addresses = crate::Scratch::new(alloc());
-    addresses.push("10.0.0.1".parse().unwrap());
+    addresses.push(must_ok("10.0.0.1".parse(), "IP address"));
     client.complete(Completion::Resolved { conn, addresses });
     assert_eq!(connected(&mut client, "127.0.0.1", 1080), conn);
     assert_eq!(sent(&mut client, conn).as_slice(), [5u8, 1, 0]);
@@ -1126,52 +1160,50 @@ fn via(proxies: &Proxies<'static>, https: bool, host: &str) -> Option<String<A>>
 #[test]
 fn proxy_variables_are_read_as_curl_and_cargo_read_them() {
     for windows in [false, true] {
-        let off = from_vars(
+        let off = must_ok(from_vars(
             &[("CARGO_HTTP_PROXY", ""), ("HTTPS_PROXY", "http://inherited.test"), ("ALL_PROXY", "ftp://not-a-proxy.test")],
             windows,
-        )
-        .unwrap();
+        ), "proxy settings");
         assert_eq!((via(&off, true, "o.test"), via(&off, false, "o.test")), (None, None));
-        let cargo = from_vars(&[("CARGO_HTTP_PROXY", "cargo.test:8080"), ("https_proxy", "ftp://x.test")], windows).unwrap();
+        let cargo = must_ok(from_vars(&[("CARGO_HTTP_PROXY", "cargo.test:8080"), ("https_proxy", "ftp://x.test")], windows), "proxy settings");
         assert_eq!(via(&cargo, true, "o.test").as_deref(), Some("cargo.test"));
         assert_eq!(cargo.https.as_ref().map(|it| (it.kind, it.port)), Some((ProxyKind::Http, 8080)));
     }
 
-    let lower = from_vars(&[("https_proxy", "http://lower.test"), ("HTTPS_PROXY", "ftp://upper.test")], false).unwrap();
+    let lower = must_ok(from_vars(&[("https_proxy", "http://lower.test"), ("HTTPS_PROXY", "ftp://upper.test")], false), "proxy settings");
     assert_eq!(via(&lower, true, "o.test").as_deref(), Some("lower.test"));
-    let all = from_vars(&[("ALL_PROXY", "socks5h://all.test"), ("http_proxy", "own.test")], false).unwrap();
+    let all = must_ok(from_vars(&[("ALL_PROXY", "socks5h://all.test"), ("http_proxy", "own.test")], false), "proxy settings");
     assert_eq!(via(&all, true, "o.test").as_deref(), Some("all.test"));
     assert_eq!(via(&all, false, "o.test").as_deref(), Some("own.test"));
 
     let upper = [("HTTP_PROXY", "http://upper.test")];
-    assert_eq!(via(&from_vars(&upper, false).unwrap(), false, "o.test").as_deref(), Some("upper.test"));
+    assert_eq!(via(&must_ok(from_vars(&upper, false), "proxy settings"), false, "o.test").as_deref(), Some("upper.test"));
     let cgi = [("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "http://untrusted.test")];
-    assert_eq!(via(&from_vars(&cgi, false).unwrap(), false, "o.test"), None);
+    assert_eq!(via(&must_ok(from_vars(&cgi, false), "proxy settings"), false, "o.test"), None);
     let cgi = [("REQUEST_METHOD", "GET"), ("Http_Proxy", "http://untrusted.test")];
-    assert_eq!(via(&from_vars(&cgi, true).unwrap(), false, "o.test"), None);
+    assert_eq!(via(&must_ok(from_vars(&cgi, true), "proxy settings"), false, "o.test"), None);
     let cgi = [("REQUEST_METHOD", "GET"), ("http_proxy", "http://trusted.test")];
-    assert_eq!(via(&from_vars(&cgi, false).unwrap(), false, "o.test").as_deref(), Some("trusted.test"));
+    assert_eq!(via(&must_ok(from_vars(&cgi, false), "proxy settings"), false, "o.test").as_deref(), Some("trusted.test"));
 }
 
 /// `no_proxy` takes names with their subdomains, addresses and ranges; `*` is everything.
 #[test]
 fn no_proxy_takes_names_addresses_and_ranges() {
-    let proxies = from_vars(
+    let proxies = must_ok(from_vars(
         &[
             ("https_proxy", "http://proxy.test:3128"),
             ("no_proxy", ".internal.test, localhost 10.0.0.0/8,[::1],*.corp.test,192.0.2.1."),
             ("NO_PROXY", "upper.test"),
         ],
         false,
-    )
-    .unwrap();
+    ), "proxy settings");
     for direct in ["internal.test", "a.b.internal.test", "LOCALHOST", "10.1.2.3", "::1", "x.corp.test", "192.0.2.1"] {
         assert_eq!(via(&proxies, true, direct), None, "{direct}");
     }
     for proxied in ["xinternal.test", "upper.test", "11.0.0.1", "::2", "example.test"] {
         assert_eq!(via(&proxies, true, proxied).as_deref(), Some("proxy.test"), "{proxied}");
     }
-    let all = from_vars(&[("https_proxy", "proxy.test"), ("NO_PROXY", "*")], false).unwrap();
+    let all = must_ok(from_vars(&[("https_proxy", "proxy.test"), ("NO_PROXY", "*")], false), "proxy settings");
     assert_eq!(via(&all, true, "example.test"), None);
 }
 
@@ -1179,12 +1211,15 @@ fn no_proxy_takes_names_addresses_and_ranges() {
 /// too; its user and password are percent-decoded.
 #[test]
 fn a_proxy_address_is_read_as_curl_reads_it() {
-    let read = |value: &str| from_vars(&[("https_proxy", value)], false).unwrap().https.unwrap();
+    let read = |value: &str| {
+        let proxies = must_ok(from_vars(&[("https_proxy", value)], false), "proxy settings");
+        must_some(proxies.https, "HTTPS proxy")
+    };
     assert_eq!(read("proxy.test").port, 1080);
     assert_eq!(read("http://proxy.test:80").port, 80);
     let socks = read("SOCKS5H://us%40er:p%3Ass@[::1]:9050");
     assert_eq!((socks.kind, socks.host.as_str(), socks.port), (ProxyKind::Socks5 { remote_dns: true }, "::1", 9050));
-    let auth = socks.auth.unwrap();
+    let auth = must_some(socks.auth, "SOCKS credentials");
     assert_eq!((auth.user.as_str(), auth.password.as_deref()), ("us@er", Some("p:ss")));
     assert_eq!(read("socks4a://user@proxy.test").kind, ProxyKind::Socks4 { remote_dns: true });
 }
@@ -1199,13 +1234,13 @@ fn a_proxy_that_cannot_be_used_is_refused_naming_its_variable() {
         "socks4://private-user:private-password@proxy.test",
         "socks5h://private-user:private-password@",
     ] {
-        let error = from_vars(&[("HTTPS_PROXY", value)], false).unwrap_err();
+        let error = must_err(from_vars(&[("HTTPS_PROXY", value)], false), "invalid proxy settings");
         assert_eq!(error.var, "HTTPS_PROXY", "{value}");
         let said = said(&error);
         assert!(said.contains("HTTPS_PROXY"), "{said}");
         assert!(!said.contains("private-user") && !said.contains("private-password"), "{said}");
     }
-    let error = from_vars(&[("no_proxy", "10.0.0.0/33")], false).unwrap_err();
+    let error = must_err(from_vars(&[("no_proxy", "10.0.0.0/33")], false), "invalid proxy settings");
     assert_eq!(error.var, "no_proxy");
 }
 
@@ -1260,17 +1295,17 @@ fn new_test_tls_client(
     cfg: &crate::Tls,
     host: &str,
 ) -> blaze_tls::TlsClientConnection {
-    let now_s = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    blaze_tls::TlsClientConnection::new(
+    let now_s = must_ok(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
+        "wall clock past unix epoch",
+    ).as_secs();
+    let client = blaze_tls::TlsClientConnection::new(
         &cfg.0.client,
-        blaze_tls::ServerName::try_from_str(host).unwrap(),
+        must_ok(blaze_tls::ServerName::try_from_str(host), "server name"),
         blaze_tls::ClientEntropy::from_seed([0x5a; 64]),
         now_s,
-    )
-    .unwrap()
+    );
+    must_ok(client, "TLS client")
 }
 
 /// The default native `blaze-tls` client and server negotiate TLS 1.3 with post-quantum hybrid
@@ -1280,10 +1315,10 @@ fn new_test_tls_client(
 fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
     let (key, der) = throwaway_root();
     let mut roots = crate::roots::empty_roots();
-    roots.add_der(&der).unwrap();
+    must_ok(roots.add_der(&der), "add root");
 
-    let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let client_cfg = must_ok(crate::roots::with_roots(roots), "client TLS config");
+    let mut server_cfg = must_ok(blaze_tls::TlsServerConfig::new(&der, &key), "server config");
     assert!(server_cfg.alpn.push(b"http/1.1"));
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
@@ -1291,13 +1326,13 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
         &server_cfg,
         blaze_tls::ServerEntropy::from_seed([0x7c; 64]),
     );
-    drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server).unwrap();
+    must_ok(drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server), "TLS handshake");
 
     assert_eq!(client.negotiated_alpn(), Some(&b"http/1.1"[..]));
     assert_eq!(client.protocol_version(), Some(blaze_tls::ProtocolVersion::Tls13));
     assert_eq!(client.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
     assert_eq!(server.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
-    let suite = client.negotiated_cipher_suite().expect("cipher suite");
+    let suite = must_some(client.negotiated_cipher_suite(), "cipher suite");
     assert!(
         matches!(
             suite,
@@ -1313,11 +1348,11 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
 fn post_quantum_required_refuses_classical_only_server() {
     let (key, der) = throwaway_root();
     let mut roots = crate::roots::empty_roots();
-    roots.add_der(&der).unwrap();
+    must_ok(roots.add_der(&der), "add root");
 
     let client_cfg =
-        crate::roots::with_roots_policy(roots, crate::TlsPolicy::PostQuantumRequired).unwrap();
-    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+        must_ok(crate::roots::with_roots_policy(roots, crate::TlsPolicy::PostQuantumRequired), "client TLS config");
+    let mut server_cfg = must_ok(blaze_tls::TlsServerConfig::new(&der, &key), "server config");
     assert!(server_cfg.alpn.push(b"http/1.1"));
     server_cfg.policy = crate::TlsPolicy::ClassicalOnly;
 
@@ -1326,8 +1361,10 @@ fn post_quantum_required_refuses_classical_only_server() {
         &server_cfg,
         blaze_tls::ServerEntropy::from_seed([0x8d; 64]),
     );
-    let err = drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server)
-        .expect_err("PostQuantumRequired client must refuse a classical-only server");
+    let err = must_err(
+        drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server),
+        "PostQuantumRequired client must refuse a classical-only server",
+    );
     assert!(
         client.negotiated_group().is_none(),
         "handshake must fail without negotiating a key exchange group (err={err})"
@@ -1340,10 +1377,10 @@ fn post_quantum_required_refuses_classical_only_server() {
 fn blaze_client_and_blaze_server_negotiate_pq_256bit_tls13() {
     let (key, der) = throwaway_root();
     let mut roots = crate::roots::empty_roots();
-    roots.add_der(&der).unwrap();
+    must_ok(roots.add_der(&der), "add root");
 
-    let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let client_cfg = must_ok(crate::roots::with_roots(roots), "client TLS config");
+    let mut server_cfg = must_ok(blaze_tls::TlsServerConfig::new(&der, &key), "server config");
     assert!(server_cfg.alpn.push(b"http/1.1"));
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
@@ -1351,11 +1388,11 @@ fn blaze_client_and_blaze_server_negotiate_pq_256bit_tls13() {
         &server_cfg,
         blaze_tls::ServerEntropy::from_seed([0x9e; 64]),
     );
-    drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server).unwrap();
+    must_ok(drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server), "TLS handshake");
 
     assert_eq!(client.protocol_version(), Some(blaze_tls::ProtocolVersion::Tls13));
     assert_eq!(client.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
-    let suite = client.negotiated_cipher_suite().expect("cipher suite");
+    let suite = must_some(client.negotiated_cipher_suite(), "cipher suite");
     assert!(
         matches!(
             suite,

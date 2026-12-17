@@ -15,7 +15,7 @@ use blaze_core::{
     Driver as _,
     sim::{Datagrams, Faults, Sim},
 };
-use blaze_own::{BTreeMap, format_in};
+use blaze_own::BTreeMap;
 
 use super::{Loop, Plant, TAGS};
 use crate::Scratch;
@@ -163,7 +163,8 @@ impl Asker {
             self.to_open.start += 1;
             self.streams.insert(stream, i);
             self.seen.insert(i, Seen::new());
-            endpoint.send(stream, format_in!(alloc(), "{}/{i}", LENGTHS[i]).as_bytes()).map_err(shown)?;
+            let request = blaze_own::text::format(alloc(), core::format_args!("{}/{i}", LENGTHS[i]));
+            endpoint.send(stream, request.as_bytes()).map_err(shown)?;
             endpoint.finish(stream).map_err(shown)?;
         }
         Ok(())
@@ -334,7 +335,7 @@ fn run(seed: u64, net: Datagrams, plant: Plant) -> Result<(), Why> {
 fn tags_wrap_within_the_loops_range_and_skip_live_effects() {
     let (_, pin) = identity();
     let config = ClientConfig { trust: pinned(pin), transport: Transport::default() };
-    let endpoint = Endpoint::new(Instant::now(), None, Some(config), alloc()).unwrap();
+    let endpoint = crate::must_ok(Endpoint::new(Instant::now(), None, Some(config), alloc()), "client endpoint");
     let mut driver = Loop::new(endpoint, u64::MAX, server_at(), alloc());
     // The bind still owns u64::MAX.
     driver.next = TAGS - 1;
@@ -362,8 +363,8 @@ fn oversized_datagrams_do_not_extend_the_batch() {
 #[test]
 fn every_stream_ends_once_by_its_bound_with_the_servers_bytes() {
     for seed in 0..SEEDS {
-        run(seed, net(0, 0), Plant::None).unwrap();
-        run(seed, net(16, 8), Plant::None).unwrap();
+        crate::must_ok(run(seed, net(0, 0), Plant::None), "clean network");
+        crate::must_ok(run(seed, net(16, 8), Plant::None), "lossy network");
     }
 }
 
@@ -373,7 +374,7 @@ fn every_stream_ends_once_by_its_bound_with_the_servers_bytes() {
 #[test]
 fn the_oracle_catches_a_dropped_completion() {
     let caught = (0..SEEDS).filter(|seed| {
-        let nth = 1 + u32::try_from(*seed % 3).expect("remainder fits u32");
+        let nth = 1 + crate::must_ok(u32::try_from(*seed % 3), "remainder fits u32");
         run(*seed, net(0, 0), Plant::DropCompletion { nth }).is_err()
     }).count();
     assert_eq!(u64::try_from(caught), Ok(SEEDS), "a dropped receive completion went unseen");

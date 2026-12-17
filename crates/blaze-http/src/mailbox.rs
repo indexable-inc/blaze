@@ -202,7 +202,7 @@ mod tests {
     use blaze_core::Driver;
     use blaze_own::{Erased, testing::{FailAt, heap}};
 
-    use super::*;
+    use super::{AllocFailure, Inbox, Scratch, Unanswered, answer, chan, latch};
 
     /// How long a test's wait for something already there may take: never reached.
     const THERE: Duration = Duration::from_secs(5);

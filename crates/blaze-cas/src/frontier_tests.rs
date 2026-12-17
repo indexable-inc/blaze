@@ -1,13 +1,17 @@
-use crate::{lthash::LtHash, ptrhash::{PtrHash, PtrHashRef}, ribbon::{RibbonFilter, RibbonFilterRef, Width}};
+use crate::{
+    lthash::LtHash, must_ok, must_some,
+    ptrhash::{PtrHash, PtrHashRef},
+    ribbon::{RibbonFilter, RibbonFilterRef, Width},
+};
 use blaze_ids::ContentId;
 use blaze_sim::Tape;
 
 fn mmap(name: &str, bytes: &[u8]) -> blaze_core::Mapping {
     let path = std::env::temp_dir().join(format!("blaze-cas-frontier-{name}-{}", std::process::id()));
-    std::fs::write(&path, bytes).expect("write filter bytes");
+    must_ok(std::fs::write(&path, bytes), "write filter bytes");
     let mapped = blaze_core::Mapping::map_file(&path);
-    std::fs::remove_file(&path).expect("unlink filter file");
-    let mapped = mapped.expect("map filter bytes");
+    must_ok(std::fs::remove_file(&path), "unlink filter file");
+    let mapped = must_ok(mapped, "map filter bytes");
     assert_eq!(mapped.bytes(), bytes);
     mapped
 }
@@ -33,13 +37,16 @@ fn lthash_incremental_matches_recompute() {
     left.remove(&a);
     assert_eq!(left, LtHash::zero());
 
-    let keys: [[u8; 32]; 32] = core::array::from_fn(|i| key(u64::try_from(i).unwrap()));
+    let keys: [[u8; 32]; 32] = core::array::from_fn(|i| key(blaze_int::Cast::<usize, u64>::widen(i)));
     let mut present = [false; 32];
     let tape = Tape::seeded(9128);
     // Visit the full and empty sets, toggling every key in both directions before the
     // seeded mixed history. Recomputing a full hash on every step dominates the test cost.
     let every_key_both_ways = (0..keys.len()).chain((0..keys.len()).rev());
-    let mixed = (0..512).map(|_| usize::try_from(tape.below(blaze_int::Cast::<usize, u64>::widen(keys.len()), "multiset member")).unwrap());
+    let mixed = (0..512).map(|_| {
+        let index = tape.below(blaze_int::Cast::<usize, u64>::widen(keys.len()), "multiset member");
+        must_ok(usize::try_from(index), "member index fits usize")
+    });
     for at in every_key_both_ways.chain(mixed) {
         if present[at] {
             left.remove(&keys[at]);
@@ -65,10 +72,10 @@ fn ribbon_round_trip_is_deterministic_at_block_boundaries() {
     for width in [Width::Eight, Width::Ten] {
         for n in [0, 1, 7, 61, 62, 63, 125, 126, 1024, keys.len()] {
             let members = &keys[..n];
-            let filter = RibbonFilter::build(members, width, &alloc).unwrap();
-            let again = RibbonFilter::build(members, width, &alloc).unwrap();
+            let filter = must_some(RibbonFilter::build(members, width, &alloc), "build Ribbon");
+            let again = must_some(RibbonFilter::build(members, width, &alloc), "build Ribbon");
             assert_eq!(filter.as_bytes(), again.as_bytes());
-            let view = RibbonFilterRef::from_bytes(filter.as_bytes()).unwrap();
+            let view = must_some(RibbonFilterRef::from_bytes(filter.as_bytes()), "read Ribbon");
             assert!(members.iter().all(|key| view.may_contain(key)));
             let mut legacy = filter.as_bytes().to_vec();
             for tag in [0, 0x80] {
@@ -85,22 +92,25 @@ fn ribbon_size_and_false_positive_rate() {
     let keys: Vec<_> = (0..10_000).map(key).collect();
     let negatives: Vec<_> = (10_000..410_000).map(key).collect();
     for (width, limit, bloom_bits) in [(Width::Eight, 8.3, 12.0), (Width::Ten, 10.4, 15.0)] {
-        assert!(!RibbonFilter::build(&[], width, &alloc).unwrap().as_ref().may_contain(&keys[0]));
-        assert!(RibbonFilter::build(&[keys[0]; 2], width, &alloc).unwrap().as_ref().may_contain(&keys[0]));
-        let filter = RibbonFilter::build(&keys, width, &alloc).expect("build Ribbon");
+        let empty = must_some(RibbonFilter::build(&[], width, &alloc), "build empty Ribbon");
+        assert!(!empty.as_ref().may_contain(&keys[0]));
+        let repeated = must_some(RibbonFilter::build(&[keys[0]; 2], width, &alloc), "build Ribbon with duplicates");
+        assert!(repeated.as_ref().may_contain(&keys[0]));
+        let filter = must_some(RibbonFilter::build(&keys, width, &alloc), "build Ribbon");
         let mapped = mmap("ribbon", filter.as_bytes());
         assert!(RibbonFilterRef::from_bytes(&mapped.bytes()[..mapped.bytes().len() - 1]).is_none());
-        let view = RibbonFilterRef::from_bytes(mapped.bytes()).expect("borrow mapped Ribbon bytes");
+        let view = must_some(RibbonFilterRef::from_bytes(mapped.bytes()), "borrow mapped Ribbon bytes");
         assert!(keys.iter().all(|key| view.may_contain(key)));
         let positives = negatives.iter().filter(|key| view.may_contain(key)).count();
-        let bits = f64::from(u32::try_from(filter.as_bytes().len() * 8).unwrap()) / f64::from(u32::try_from(keys.len()).unwrap());
-        let expected = f64::from(u32::try_from(negatives.len()).unwrap()) / f64::from(1u16 << width.bits());
+        let bits = f64::from(must_ok(u32::try_from(filter.as_bytes().len() * 8), "bit count"))
+            / f64::from(must_ok(u32::try_from(keys.len()), "key count"));
+        let expected = f64::from(must_ok(u32::try_from(negatives.len()), "negative count")) / f64::from(1u16 << width.bits());
         let reduction = 1.0 - bits * core::f64::consts::LN_2 / f64::from(width.bits());
         println!("Ribbon r={} bits/key={bits:.4}, false positives={positives}/{}, Bloom reduction={:.3}%", width.bits(), negatives.len(), 100.0 * reduction);
         assert!(bits <= limit);
         assert!(reduction >= 0.28);
         assert!(1.0 - bits / bloom_bits >= 0.30);
-        assert!((f64::from(u32::try_from(positives).unwrap()) - expected).abs() <= 4.0 * expected.sqrt());
+        assert!((f64::from(must_ok(u32::try_from(positives), "positive count")) - expected).abs() <= 4.0 * expected.sqrt());
     }
 }
 
@@ -109,9 +119,9 @@ fn ptrhash_builds_100k_bounded() {
     let alloc = crate::plain::test_root();
     let keys: Vec<_> = (0..100_000).map(key).collect();
     let start = std::time::Instant::now();
-    let hash = PtrHash::build(&keys, &alloc).expect("build PtrHash at 100k");
+    let hash = must_some(PtrHash::build(&keys, &alloc), "build PtrHash at 100k");
     let elapsed = start.elapsed();
-    let view = PtrHashRef::from_bytes(hash.as_bytes()).expect("valid PtrHash");
+    let view = must_some(PtrHashRef::from_bytes(hash.as_bytes()), "valid PtrHash");
     let mut occupied = vec![false; keys.len()];
     for key in &keys {
         let at = view.index(key);
@@ -119,7 +129,8 @@ fn ptrhash_builds_100k_bounded() {
         occupied[at] = true;
     }
     assert!(occupied.iter().all(|&used| used));
-    let bits = f64::from(u32::try_from(hash.as_bytes().len() * 8).unwrap()) / f64::from(u32::try_from(keys.len()).unwrap());
+    let bits = f64::from(must_ok(u32::try_from(hash.as_bytes().len() * 8), "bit count"))
+        / f64::from(must_ok(u32::try_from(keys.len()), "key count"));
     println!("PtrHash n=100000 build={elapsed:?} bits/key={bits:.4}");
     assert!(bits <= 3.0);
 }
@@ -148,10 +159,10 @@ fn ptrhash_round_trip_is_bijective() {
     let keys: Vec<_> = (0..20_000).map(key).collect();
     assert!(PtrHash::build(&[keys[0]; 2], &alloc).is_none());
     for n in [0, 1, 17, 1000, 20_000] {
-        let hash = PtrHash::build(&keys[..n], &alloc).expect("build PtrHash");
+        let hash = must_some(PtrHash::build(&keys[..n], &alloc), "build PtrHash");
         let mapped = mmap("ptrhash", hash.as_bytes());
         assert!(PtrHashRef::from_bytes(&mapped.bytes()[..mapped.bytes().len() - 1]).is_none());
-        let view = PtrHashRef::from_bytes(mapped.bytes()).expect("borrow mapped PtrHash bytes");
+        let view = must_some(PtrHashRef::from_bytes(mapped.bytes()), "borrow mapped PtrHash bytes");
         let mut legacy = hash.as_bytes().to_vec();
         legacy[7] = 0;
         assert!(PtrHashRef::from_bytes(&legacy).is_none());
@@ -172,7 +183,8 @@ fn ptrhash_round_trip_is_bijective() {
             occupied[at] = true;
         }
         assert!(occupied.iter().all(|&used| used));
-        let bits = f64::from(u32::try_from(hash.as_bytes().len() * 8).unwrap()) / f64::from(u32::try_from(n).unwrap());
+        let bits = f64::from(must_ok(u32::try_from(hash.as_bytes().len() * 8), "bit count"))
+            / f64::from(must_ok(u32::try_from(n), "key count"));
         println!("PtrHash n={n} bits/key={bits:.4}");
         if n == 20_000 {
             assert!(bits <= 3.0);

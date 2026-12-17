@@ -491,9 +491,9 @@ fn a_dictionary_filter_cannot_hide_a_stored_task() {
         dict.encode(Serial(1))
     };
     let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
-    let at = dict_layout(1, filter_words(1), 0, filter_words(0)).unwrap();
+    let at = crate::must_some(dict_layout(1, filter_words(1), 0, filter_words(0)), "dictionary layout");
     bytes[at[3]..at[4]].fill(0);
-    let view = DictView::open(&bytes, 0).expect("the directory bounds are intact");
+    let view = crate::must_ok(DictView::open(&bytes, 0), "the directory bounds are intact");
     assert_eq!(view.verify(0), Err(AnswerError::FilterMissing { segment: 0, section: "task", at: 0 }));
 }
 
@@ -1326,7 +1326,13 @@ impl<'a> OwedView<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
+
+    use super::{
+        CELLS_HEAD, CellsView, HEAD, ROWS_HEAD, RUN_HEAD, RowsView, RunSums, RunView, SegmentKind,
+        add_reads, encode_cells, encode_run, rows_layout,
+    };
+    use crate::{AnswerError, FORMAT, Flags, Plant, SEGMENT_MAGIC, Serial, must_ok, must_some};
 
     #[test]
     fn constant_lists_cannot_wrap_the_read_count() {
@@ -1338,7 +1344,8 @@ mod tests {
     fn owed_cells_require_zero_padding_and_a_past_or_current_movement() {
         let alloc = blaze_own::testing::heap().alloc();
         let kind = SegmentKind::OwedCells;
-        let bytes = with (alloc = alloc) { encode_cells(kind, &[(0, 1)], Serial(1)) }.unwrap();
+        let bytes = with (alloc = alloc) { encode_cells(kind, &[(0, 1)], Serial(1)) };
+        let bytes = must_ok(bytes, "encode owed cells");
         let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
         assert!(CellsView::open(&bytes, kind, 0).is_ok());
         bytes[15] = 1;
@@ -1359,7 +1366,7 @@ mod tests {
         bytes[16] = 1;
         bytes[HEAD] = 1;
         bytes[HEAD + 8] = 5;
-        let at = rows_layout(1, 0, 5, 0).unwrap();
+        let at = must_some(rows_layout(1, 0, 5, 0), "row layout with reads");
         bytes[at.reads_meta..at.reads_meta + 4].copy_from_slice(&[2, 0, 0, 1]);
         bytes[at.reads + 4] = 2; // reads 0, 1
         assert!(RowsView::open(&bytes, 0).is_ok());
@@ -1382,7 +1389,7 @@ mod tests {
         bytes[HEAD] = 1;
         bytes[HEAD + 8] = 4;
         bytes[HEAD + 12] = 1;
-        let at = rows_layout(1, 0, 4, 1).unwrap();
+        let at = must_some(rows_layout(1, 0, 4, 1), "row layout with a definition");
         bytes[at.defines_end] = 1;
         bytes[at.def_digest] = 1;
         assert!(RowsView::open(&bytes, 0).is_ok());
@@ -1398,7 +1405,8 @@ mod tests {
         let mut entries = [(1, 0, 1), (2, 1, 1)];
         let bytes = with (alloc = alloc) {
             encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1))
-        }.unwrap().unwrap();
+        };
+        let bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");
         let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
         bytes[RUN_HEAD + 8 + 4] = 0; // starts [0, 0, 2] moves both postings to key 2
         assert!(RunView::open(&bytes, SegmentKind::Run, 0).is_err());

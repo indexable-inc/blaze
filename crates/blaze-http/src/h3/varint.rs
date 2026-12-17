@@ -44,7 +44,7 @@ pub(crate) fn get(bytes: &[u8]) -> Option<(u64, usize)> {
 mod tests {
     use blaze_own::testing;
 
-    use super::*;
+    use super::{MAX, Scratch, get, put};
 
     /// RFC 9000, appendix A.1's examples.
     #[test]

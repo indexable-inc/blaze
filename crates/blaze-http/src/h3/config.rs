@@ -756,7 +756,7 @@ mod der {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use super::{DerWhy, GENERALIZED_TIME, SEQUENCE, UTC_TIME, element, time};
 
         #[test]
         fn lengths_use_the_shortest_der_form() {

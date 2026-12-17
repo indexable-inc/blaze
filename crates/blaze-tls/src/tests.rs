@@ -32,7 +32,7 @@ use crate::record::{
     RECORD_HEADER_LEN, RecordCipher, inspect_record, write_plaintext_record,
 };
 use crate::x509::{RootCertStore, ServerName, dns_pattern_matches};
-use crate::{TlsClientConfig, TlsClientConnection};
+use crate::{TlsClientConfig, TlsClientConnection, must_err, must_ok, must_some};
 
 fn decode_hex<const N: usize>(hex: &[u8]) -> [u8; N] {
     assert_eq!(hex.len(), N * 2, "hex len mismatch");
@@ -54,8 +54,8 @@ fn server_names_and_sans_require_valid_dns_labels() {
     for host in ["127.0.0.1.", "::1."] {
         assert_eq!(ServerName::try_from_str(host), Err(TlsError::InvalidServerName));
     }
-    let name = ServerName::try_from_str("A_B-1.Example.Org.").unwrap();
-    let target = name.as_dns_str().unwrap();
+    let name = must_ok(ServerName::try_from_str("A_B-1.Example.Org."), "valid server name");
+    let target = must_some(name.as_dns_str(), "DNS name");
     assert!(dns_pattern_matches(b"A_B-1.example.org", target));
     assert!(!dns_pattern_matches(b"a_b-1.example.org.", target));
     assert!(!dns_pattern_matches(b"*.example.org.", target));
@@ -120,7 +120,7 @@ fn certificate_key_usage_checks_der_padding_and_extension_capacity() {
     assert!(parse_certificate(&cert(&extensions)).is_ok());
     extensions.extend_from_slice(&der_seq(&[0x06, 0x02, 0x2a, 64, 0x04, 0]));
     assert_eq!(
-        parse_certificate(&cert(&extensions)).unwrap_err(),
+        must_err(parse_certificate(&cert(&extensions)), "reject certificate"),
         X509Error::InvalidExtension("too many extensions")
     );
 }
@@ -131,7 +131,7 @@ fn chain_rejects_ca_leaf_and_client_auth_only_intermediate() {
 
     let (roots, chain, _) =
         make_three_cert_chain(true, &["test.org"], &[], 1_700_000_000, 1_800_000_000, true);
-    let name = ServerName::try_from_str("test.org").unwrap();
+    let name = must_ok(ServerName::try_from_str("test.org"), "valid server name");
     let now = 1_750_000_000;
     let mut opts = CertOpts {
         serial: 2,
@@ -149,13 +149,16 @@ fn chain_rejects_ca_leaf_and_client_auth_only_intermediate() {
     let inter = TestSigner::ed25519(2);
     let ca = build_cert_der(&inter, &root, &opts);
     assert_eq!(
-        verify_server_chain(&ca, &[], &roots, &name, now).unwrap_err(),
+        must_err(verify_server_chain(&ca, &[], &roots, &name, now), "reject chain"),
         X509Error::InvalidCaConstraints
     );
     assert!(verify_server_chain(&chain[0], &[&ca], &roots, &name, now).is_ok());
-    let leaf = chain.first().unwrap();
+    let leaf = must_some(chain.first(), "chain leaf");
     assert_eq!(
-        verify_server_chain(leaf, &[&ca, &[0x30, 0, 0]], &roots, &name, now).unwrap_err(),
+        must_err(
+            verify_server_chain(leaf, &[&ca, &[0x30, 0, 0]], &roots, &name, now),
+            "reject chain",
+        ),
         X509Error::TrailingData
     );
 
@@ -163,7 +166,7 @@ fn chain_rejects_ca_leaf_and_client_auth_only_intermediate() {
     opts.extra_extensions = &[0x30, 9, 6, 2, 0x2a, 1, 1, 1, 0xff, 4, 0];
     let unsupported = build_cert_der(&inter, &root, &opts);
     assert_eq!(
-        crate::x509::parse_certificate(&unsupported).unwrap_err(),
+        must_err(crate::x509::parse_certificate(&unsupported), "reject certificate"),
         X509Error::UnsupportedCriticalExtension
     );
     assert!(verify_server_chain(leaf, &[&unsupported, &ca], &roots, &name, now).is_ok());
@@ -175,7 +178,10 @@ fn chain_rejects_ca_leaf_and_client_auth_only_intermediate() {
     ];
     let restricted = build_cert_der(&inter, &root, &opts);
     assert_eq!(
-        verify_server_chain(&chain[0], &[&restricted], &roots, &name, now).unwrap_err(),
+        must_err(
+            verify_server_chain(&chain[0], &[&restricted], &roots, &name, now),
+            "reject chain",
+        ),
         X509Error::InvalidExtendedKeyUsage
     );
 }
@@ -204,14 +210,14 @@ fn chain_signature_budget_is_shared_by_intermediates_and_roots() {
 
     let (roots, chain, _) =
         make_three_cert_chain(true, &["test.org"], &[], 1_700_000_000, 1_800_000_000, true);
-    let name = ServerName::try_from_str("test.org").unwrap();
+    let name = must_ok(ServerName::try_from_str("test.org"), "valid server name");
     let verify = |count| {
-        let candidates = Candidates { root: roots.anchor(0).unwrap(), count };
+        let candidates = Candidates { root: must_some(roots.anchor(0), "root anchor"), count };
         verify_server_chain(&chain[0], &[&chain[1]], &candidates, &name, 1_750_000_000)
     };
     // The leaf consumes one check. Only the final root has the correct key type.
     assert!(verify(31).is_ok());
-    assert_eq!(verify(32).unwrap_err(), X509Error::ChainTooDeep);
+    assert_eq!(must_err(verify(32), "reject chain"), X509Error::ChainTooDeep);
 }
 
 // ---------------------------------------------------------------------------
@@ -329,12 +335,12 @@ fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     out.push(tag);
     let len = body.len();
     if len < 0x80 {
-        out.push(u8::try_from(len).unwrap());
+        out.push(must_ok(u8::try_from(len), "integer fits"));
     } else if len <= 0xff {
         out.push(0x81);
-        out.push(u8::try_from(len).unwrap());
+        out.push(must_ok(u8::try_from(len), "integer fits"));
     } else {
-        let len16 = u16::try_from(len).unwrap();
+        let len16 = must_ok(u16::try_from(len), "integer fits");
         out.push(0x82);
         out.extend_from_slice(&len16.to_be_bytes());
     }
@@ -377,16 +383,16 @@ fn der_cn(cn: &str) -> Vec<u8> {
 }
 
 fn der_time(unix_secs: u64) -> Vec<u8> {
-    let days = i64::try_from(unix_secs / 86_400).unwrap();
+    let days = must_ok(i64::try_from(unix_secs / 86_400), "integer fits");
     let rem = unix_secs % 86_400;
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
-    let doe = u64::try_from(z.rem_euclid(146_097)).unwrap();
+    let doe = must_ok(u64::try_from(z.rem_euclid(146_097)), "integer fits");
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = i64::try_from(yoe).unwrap() + era * 400;
+    let y = must_ok(i64::try_from(yoe), "integer fits") + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
@@ -394,12 +400,12 @@ fn der_time(unix_secs: u64) -> Vec<u8> {
     let year = y + i64::from(month <= 2);
 
     let push2 = |s: &mut Vec<u8>, v: u64| {
-        s.push(b'0' + u8::try_from((v / 10) % 10).unwrap());
-        s.push(b'0' + u8::try_from(v % 10).unwrap());
+        s.push(b'0' + must_ok(u8::try_from((v / 10) % 10), "integer fits"));
+        s.push(b'0' + must_ok(u8::try_from(v % 10), "integer fits"));
     };
     if (1950..=2049).contains(&year) {
         let mut s = Vec::new();
-        push2(&mut s, u64::try_from(year % 100).unwrap());
+        push2(&mut s, must_ok(u64::try_from(year % 100), "integer fits"));
         push2(&mut s, month);
         push2(&mut s, day);
         push2(&mut s, hour);
@@ -409,7 +415,7 @@ fn der_time(unix_secs: u64) -> Vec<u8> {
         der_tlv(0x17, &s)
     } else {
         let mut s = Vec::new();
-        let yyyy = u64::try_from(year).unwrap();
+        let yyyy = must_ok(u64::try_from(year), "integer fits");
         push2(&mut s, yyyy / 100);
         push2(&mut s, yyyy % 100);
         push2(&mut s, month);
@@ -434,7 +440,7 @@ impl TestSigner {
 
     fn p256(seed_byte: u8) -> Self {
         let s = p256_scalar_from_random(blaze_sha256::digest(&[seed_byte; 8]));
-        Self::P256(P256SigningKey::from_scalar_be(&s).unwrap())
+        Self::P256(must_ok(P256SigningKey::from_scalar_be(&s), "valid signing scalar"))
     }
 
     fn alg_id_der(&self) -> &'static [u8] {
@@ -632,9 +638,13 @@ impl TestTls13Server {
         let mut out = Vec::new();
         while pos < wire.len() {
             let (ct, header, payload_len) =
-                inspect_record(&wire[pos..], self.client_hs_cipher.is_some(), 16_384)
-                    .expect("valid client record")
-                    .expect("complete client record");
+                must_some(
+                    must_ok(
+                        inspect_record(&wire[pos..], self.client_hs_cipher.is_some(), 16_384),
+                        "valid client record",
+                    ),
+                    "complete client record",
+                );
             let mut payload = wire[pos + 5..pos + 5 + payload_len].to_vec();
             pos += 5 + payload_len;
 
@@ -647,8 +657,11 @@ impl TestTls13Server {
                 out.extend_from_slice(&resp);
             } else if ct == ContentType::ApplicationData {
                 if !self.handshake_done {
-                    let cipher = self.client_hs_cipher.as_mut().unwrap();
-                    let (inner_ct, plen) = cipher.open_record(header, &mut payload, 16_384).unwrap();
+                    let cipher = must_some(self.client_hs_cipher.as_mut(), "configured cipher");
+                    let (inner_ct, plen) = must_ok(
+                        cipher.open_record(header, &mut payload, 16_384),
+                        "open record",
+                    );
                     assert_eq!(inner_ct, ContentType::Handshake);
                     let cf = &payload[..plen];
                     assert_eq!(cf[0], 20, "expected Client Finished");
@@ -657,7 +670,7 @@ impl TestTls13Server {
                     assert!(
                         verify_finished_mac(
                             alg,
-                            self.client_hs_secret.as_ref().unwrap(),
+                            must_some(self.client_hs_secret.as_ref(), "traffic secret"),
                             &h,
                             &cf[4..]
                         ),
@@ -676,43 +689,44 @@ impl TestTls13Server {
                             0, 0, // extensions
                         ];
                         let mut rec = [0u8; 256];
-                        let n = self
-                            .server_app_cipher
-                            .as_mut()
-                            .unwrap()
-                            .seal_record(ContentType::Handshake, &nst, 16_384, &mut rec)
-                            .unwrap();
+                        let cipher = must_some(self.server_app_cipher.as_mut(), "server cipher");
+                        let n = must_ok(
+                            cipher.seal_record(ContentType::Handshake, &nst, 16_384, &mut rec),
+                            "seal record",
+                        );
                         out.extend_from_slice(&rec[..n]);
                     }
                     if self.faults.send_key_update {
                         let ku = [24, 0, 0, 1, 1]; // KeyUpdate(update_requested=1)
                         let mut rec = [0u8; 256];
-                        let n = self
-                            .server_app_cipher
-                            .as_mut()
-                            .unwrap()
-                            .seal_record(ContentType::Handshake, &ku, 16_384, &mut rec)
-                            .unwrap();
+                        let cipher = must_some(self.server_app_cipher.as_mut(), "server cipher");
+                        let n = must_ok(
+                            cipher.seal_record(ContentType::Handshake, &ku, 16_384, &mut rec),
+                            "seal record",
+                        );
                         out.extend_from_slice(&rec[..n]);
                         // Rotate server send key immediately after emitting KeyUpdate!
                         let next_s = update_traffic_secret(
                             self.suite.hash_algorithm(),
-                            self.server_app_secret.as_ref().unwrap(),
+                            must_some(self.server_app_secret.as_ref(), "traffic secret"),
                         );
                         self.server_app_cipher =
                             Some(RecordCipher::from_traffic_secret(self.suite, &next_s));
                         self.server_app_secret = Some(next_s);
                     }
                 } else {
-                    let cipher = self.client_app_cipher.as_mut().unwrap();
-                    let (inner_ct, plen) = cipher.open_record(header, &mut payload, 16_384).unwrap();
+                    let cipher = must_some(self.client_app_cipher.as_mut(), "configured cipher");
+                    let (inner_ct, plen) = must_ok(
+                        cipher.open_record(header, &mut payload, 16_384),
+                        "open record",
+                    );
                     match inner_ct {
                         ContentType::Handshake => {
                             // Client KeyUpdate reply
                             assert_eq!(payload[0], 24);
                             let next_c = update_traffic_secret(
                                 self.suite.hash_algorithm(),
-                                self.client_app_secret.as_ref().unwrap(),
+                                must_some(self.client_app_secret.as_ref(), "traffic secret"),
                             );
                             self.client_app_cipher =
                                 Some(RecordCipher::from_traffic_secret(self.suite, &next_c));
@@ -725,12 +739,14 @@ impl TestTls13Server {
                             reply.extend_from_slice(&payload[..plen]);
                             for chunk in reply.chunks(16_384) {
                                 let mut rec = [0u8; 16_700];
-                                let n = self
-                                    .server_app_cipher
-                                    .as_mut()
-                                    .unwrap()
-                                    .seal_record(ContentType::ApplicationData, chunk, 16_384, &mut rec)
-                                    .unwrap();
+                                let cipher = must_some(
+                                    self.server_app_cipher.as_mut(),
+                                    "server cipher",
+                                );
+                                let n = must_ok(
+                                    cipher.seal_record(ContentType::ApplicationData, chunk, 16_384, &mut rec),
+                                    "seal record",
+                                );
                                 if self.faults.tamper_app_ciphertext {
                                     rec[n - 1] ^= 0x01;
                                 }
@@ -795,7 +811,7 @@ impl TestTls13Server {
                 hrr_exts.extend_from_slice(&hrr_group.wire_code().to_be_bytes());
                 if self.faults.send_hrr_cookie {
                     let cookie = b"blaze-hrr-cookie-42";
-                    let c_len = u16::try_from(cookie.len()).unwrap();
+                    let c_len = must_ok(u16::try_from(cookie.len()), "integer fits");
                     hrr_exts.extend_from_slice(&[0x00, 0x2c]);
                     hrr_exts.extend_from_slice(&(c_len + 2).to_be_bytes());
                     hrr_exts.extend_from_slice(&c_len.to_be_bytes());
@@ -830,17 +846,23 @@ impl TestTls13Server {
             Some(NamedGroup::X25519) => {
                 let s_sk = [0x42u8; 32];
                 let s_pk = x25519_public_key(s_sk);
-                let c_pk: [u8; 32] = client_share.try_into().unwrap();
-                let ss = x25519_checked(s_sk, c_pk).unwrap();
+                let c_pk: [u8; 32] = must_ok(client_share.try_into(), "32-byte share");
+                let ss = must_ok(x25519_checked(s_sk, c_pk), "x25519 checked");
                 (s_pk.to_vec(), ss.to_vec())
             }
             Some(NamedGroup::X25519MlKem768) => {
-                let ek = MlKem768EncapKey::from_bytes(&client_share[..MLKEM768_EK_LEN]).unwrap();
+                let ek = must_ok(
+                    MlKem768EncapKey::from_bytes(&client_share[..MLKEM768_EK_LEN]),
+                    "decode key",
+                );
                 let (ct, ml_ss) = ek.encapsulate([0x77u8; 32]);
                 let s_sk = [0x43u8; 32];
                 let s_pk = x25519_public_key(s_sk);
-                let c_x: [u8; 32] = client_share[MLKEM768_EK_LEN..].try_into().unwrap();
-                let x_ss = x25519_checked(s_sk, c_x).unwrap();
+                let c_x: [u8; 32] = must_ok(
+                    client_share[MLKEM768_EK_LEN..].try_into(),
+                    "32-byte share",
+                );
+                let x_ss = must_ok(x25519_checked(s_sk, c_x), "x25519 checked");
                 let mut share = Vec::with_capacity(ct.as_bytes().len() + 32);
                 share.extend_from_slice(ct.as_bytes());
                 share.extend_from_slice(&s_pk);
@@ -851,8 +873,8 @@ impl TestTls13Server {
             }
             Some(NamedGroup::Secp256r1) => {
                 let s_sk = p256_scalar_from_random([0x55u8; 32]);
-                let s_pk = p256_public_key(&s_sk).unwrap();
-                let ss = p256_ecdh(&s_sk, &client_share).unwrap();
+                let s_pk = must_ok(p256_public_key(&s_sk), "p256 public key");
+                let ss = must_ok(p256_ecdh(&s_sk, &client_share), "p256 ecdh");
                 (s_pk.to_vec(), ss.to_vec())
             }
             other @ (None | Some(NamedGroup::Secp384r1)) => panic!("unexpected test group {other:?}"),
@@ -861,8 +883,8 @@ impl TestTls13Server {
         // Build ServerHello
         let mut sh_exts = Vec::new();
         sh_exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]); // supported_versions
-        let ks_ext_len = u16::try_from(4 + server_share.len()).unwrap();
-        let ks_val_len = u16::try_from(server_share.len()).unwrap();
+        let ks_ext_len = must_ok(u16::try_from(4 + server_share.len()), "integer fits");
+        let ks_val_len = must_ok(u16::try_from(server_share.len()), "integer fits");
         sh_exts.extend_from_slice(&[0x00, 0x33]);
         sh_exts.extend_from_slice(&ks_ext_len.to_be_bytes());
         sh_exts.extend_from_slice(&group_code.to_be_bytes());
@@ -886,7 +908,7 @@ impl TestTls13Server {
         // 1. EncryptedExtensions
         let mut ee_exts = Vec::new();
         if let Some(alpn) = self.faults.select_alpn {
-            let plen = u8::try_from(alpn.len()).unwrap();
+            let plen = must_ok(u8::try_from(alpn.len()), "integer fits");
             let list_len = u16::from(plen) + 1;
             ee_exts.extend_from_slice(&[0x00, 0x10]);
             ee_exts.extend_from_slice(&(list_len + 2).to_be_bytes());
@@ -895,7 +917,10 @@ impl TestTls13Server {
             ee_exts.extend_from_slice(alpn);
         }
         let mut ee_body = Vec::new();
-        ee_body.extend_from_slice(&u16::try_from(ee_exts.len()).unwrap().to_be_bytes());
+        ee_body.extend_from_slice(&must_ok(
+            u16::try_from(ee_exts.len()),
+            "integer fits",
+        ).to_be_bytes());
         ee_body.extend_from_slice(&ee_exts);
         let ee_msg = wrap_hs(8, &ee_body);
         self.transcript.update(&ee_msg);
@@ -903,13 +928,13 @@ impl TestTls13Server {
         // 2. Certificate
         let mut list = Vec::new();
         for cert in &self.cert_chain {
-            list.extend_from_slice(&u24_bytes(cert.len()).unwrap());
+            list.extend_from_slice(&must_ok(u24_bytes(cert.len()), "24-bit length"));
             list.extend_from_slice(cert);
             list.extend_from_slice(&[0x00, 0x00]); // empty cert extensions
         }
         let mut cert_body = Vec::new();
         cert_body.push(0x00); // empty context
-        cert_body.extend_from_slice(&u24_bytes(list.len()).unwrap());
+        cert_body.extend_from_slice(&must_ok(u24_bytes(list.len()), "24-bit length"));
         cert_body.extend_from_slice(&list);
         let cert_msg = wrap_hs(11, &cert_body);
         self.transcript.update(&cert_msg);
@@ -926,7 +951,10 @@ impl TestTls13Server {
         }
         let mut cv_body = Vec::new();
         cv_body.extend_from_slice(&self.leaf_signer.tls_sig_scheme().wire_code().to_be_bytes());
-        cv_body.extend_from_slice(&u16::try_from(cv_sig.len()).unwrap().to_be_bytes());
+        cv_body.extend_from_slice(&must_ok(
+            u16::try_from(cv_sig.len()),
+            "integer fits",
+        ).to_be_bytes());
         cv_body.extend_from_slice(&cv_sig);
         let cv_msg = wrap_hs(15, &cv_body);
         self.transcript.update(&cv_msg);
@@ -948,9 +976,10 @@ impl TestTls13Server {
         hs_flight.extend_from_slice(&sf_msg);
         for chunk in hs_flight.chunks(16_384) {
             let mut rec = [0u8; 16_700];
-            let n = s_hs_cipher
-                .seal_record(ContentType::Handshake, chunk, 16_384, &mut rec)
-                .unwrap();
+            let n = must_ok(
+                s_hs_cipher.seal_record(ContentType::Handshake, chunk, 16_384, &mut rec),
+                "seal record",
+            );
             out.extend_from_slice(&rec[..n]);
         }
 
@@ -977,7 +1006,7 @@ fn handshake_length_rejects_overflow() {
 fn wrap_hs(msg_type: u8, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(msg_type);
-    out.extend_from_slice(&u24_bytes(body.len()).unwrap());
+    out.extend_from_slice(&must_ok(u24_bytes(body.len()), "24-bit length"));
     out.extend_from_slice(body);
     out
 }
@@ -991,18 +1020,21 @@ fn build_server_hello_msg(
     let mut body = Vec::new();
     body.extend_from_slice(&LEGACY_VERSION_TLS12.to_be_bytes());
     body.extend_from_slice(random);
-    body.push(u8::try_from(session_id.len()).unwrap());
+    body.push(must_ok(u8::try_from(session_id.len()), "integer fits"));
     body.extend_from_slice(session_id);
     body.extend_from_slice(&suite.wire_code().to_be_bytes());
     body.push(0); // compression
-    body.extend_from_slice(&u16::try_from(exts.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&must_ok(u16::try_from(exts.len()), "integer fits").to_be_bytes());
     body.extend_from_slice(exts);
     wrap_hs(2, &body)
 }
 
 fn vec_record(ct: ContentType, version: u16, payload: &[u8]) -> Vec<u8> {
     let mut buf = alloc::vec![0u8; RECORD_HEADER_LEN + payload.len()];
-    let n = write_plaintext_record(ct, version, payload, &mut buf).unwrap();
+    let n = must_ok(
+        write_plaintext_record(ct, version, payload, &mut buf),
+        "write plaintext record",
+    );
     buf.truncate(n);
     buf
 }
@@ -1109,7 +1141,7 @@ fn make_three_cert_chain(
     );
 
     let mut roots = RootCertStore::empty();
-    roots.add_der(&root_der).expect("root cert valid");
+    must_ok(roots.add_der(&root_der), "root cert valid");
     (roots, alloc::vec![leaf_der, inter_der], leaf_key)
 }
 
@@ -1131,9 +1163,12 @@ fn e2e_x25519mlkem768_aes256_gcm_ed25519_chain_with_ticket_and_key_update() {
     );
 
     let cfg = TlsClientConfig::new();
-    let name = ServerName::try_from_str("cache.blaze.dev").unwrap();
+    let name = must_ok(ServerName::try_from_str("cache.blaze.dev"), "valid server name");
     let mut client =
-        TlsClientConnection::new(&cfg, name, ClientEntropy::from_seed([0x11; 64]), now).unwrap();
+        must_ok(
+            TlsClientConnection::new(&cfg, name, ClientEntropy::from_seed([0x11; 64]), now),
+            "TLS configuration",
+        );
     assert!(client.is_handshaking());
 
     // Flight 1: ClientHello -> Server
@@ -1141,7 +1176,7 @@ fn e2e_x25519mlkem768_aes256_gcm_ed25519_chain_with_ticket_and_key_update() {
     let server_flight = server.process_client_flight(&ch);
 
     // Flight 2: ServerHello..Finished -> Client -> Client Finished
-    let early = feed_client(&mut client, &roots, &server_flight).unwrap();
+    let early = must_ok(feed_client(&mut client, &roots, &server_flight), "feed client");
     assert!(early.is_empty());
     assert!(!client.is_handshaking());
     assert!(client.is_connected());
@@ -1152,7 +1187,7 @@ fn e2e_x25519mlkem768_aes256_gcm_ed25519_chain_with_ticket_and_key_update() {
     // Send Client Finished to server; server emits NewSessionTicket + KeyUpdate(update_requested=1)
     let cf = drain_client(&mut client);
     let post_hs = server.process_client_flight(&cf);
-    let post_plain = feed_client(&mut client, &roots, &post_hs).unwrap();
+    let post_plain = must_ok(feed_client(&mut client, &roots, &post_hs), "feed client");
     assert!(post_plain.is_empty());
     // Client automatically queued KeyUpdate(0) and rotated client send key!
     let ku_reply = drain_client(&mut client);
@@ -1161,10 +1196,10 @@ fn e2e_x25519mlkem768_aes256_gcm_ed25519_chain_with_ticket_and_key_update() {
 
     // Encrypted application data round-trip AFTER KeyUpdate!
     let msg = b"GET /cas/object HTTP/1.1\r\nHost: cache.blaze.dev\r\n\r\n";
-    assert_eq!(client.write_plaintext(msg).unwrap(), msg.len());
+    assert_eq!(must_ok(client.write_plaintext(msg), "write plaintext"), msg.len());
     let app_wire = drain_client(&mut client);
     let server_echo_wire = server.process_client_flight(&app_wire);
-    let decrypted = feed_client(&mut client, &roots, &server_echo_wire).unwrap();
+    let decrypted = must_ok(feed_client(&mut client, &roots, &server_echo_wire), "feed client");
     assert_eq!(&decrypted[..5], b"ECHO:");
     assert_eq!(&decrypted[5..], msg);
 }
@@ -1188,16 +1223,19 @@ fn e2e_x25519_chacha20_p256_wildcard_san_alpn_and_large_stream() {
 
     let mut cfg = TlsClientConfig::new();
     assert!(cfg.alpn.push(b"http/1.1"));
-    let name = ServerName::try_from_str("API.Blaze.Dev").unwrap();
+    let name = must_ok(ServerName::try_from_str("API.Blaze.Dev"), "valid server name");
     let mut client =
-        TlsClientConnection::new(&cfg, name, ClientEntropy::from_seed([0x22; 64]), now).unwrap();
+        must_ok(
+            TlsClientConnection::new(&cfg, name, ClientEntropy::from_seed([0x22; 64]), now),
+            "TLS configuration",
+        );
 
     // Queue early plaintext BEFORE handshake completes — should auto-flush right after Finished!
-    assert_eq!(client.write_plaintext(b"early-hello").unwrap(), 11);
+    assert_eq!(must_ok(client.write_plaintext(b"early-hello"), "write plaintext"), 11);
 
     let ch = drain_client(&mut client);
     let sf = server.process_client_flight(&ch);
-    feed_client(&mut client, &roots, &sf).unwrap();
+    must_ok(feed_client(&mut client, &roots, &sf), "feed client");
 
     assert!(client.is_connected());
     assert_eq!(client.negotiated_group(), Some(NamedGroup::X25519));
@@ -1207,19 +1245,21 @@ fn e2e_x25519_chacha20_p256_wildcard_san_alpn_and_large_stream() {
     // Client Finished + auto-flushed early plaintext
     let cf_and_early = drain_client(&mut client);
     let echo1 = server.process_client_flight(&cf_and_early);
-    let plain1 = feed_client(&mut client, &roots, &echo1).unwrap();
+    let plain1 = must_ok(feed_client(&mut client, &roots, &echo1), "feed client");
     assert_eq!(plain1, b"ECHO:early-hello");
 
     // Stream 40 KiB across multiple 16 KiB TLS 1.3 records (verifying sequence-XOR nonce increment)
-    let big: Vec<u8> = (0..40_000usize).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let big: Vec<u8> = (0..40_000usize)
+        .map(|i| must_ok(u8::try_from(i % 251), "integer fits"))
+        .collect();
     let mut sent = 0usize;
     let mut received = Vec::new();
     while sent < big.len() {
-        let n = client.write_plaintext(&big[sent..]).unwrap();
+        let n = must_ok(client.write_plaintext(&big[sent..]), "write plaintext");
         sent += n;
         let wire = drain_client(&mut client);
         let resp_wire = server.process_client_flight(&wire);
-        let chunk = feed_client(&mut client, &roots, &resp_wire).unwrap();
+        let chunk = must_ok(feed_client(&mut client, &roots, &resp_wire), "feed client");
         received.extend_from_slice(&chunk);
     }
     // Each chunk was prefixed with "ECHO:" by our test server; strip prefixes and check total bytes
@@ -1250,20 +1290,23 @@ fn e2e_hello_retry_request_secp256r1_with_cookie_and_ip_san() {
     );
 
     let cfg = TlsClientConfig::new();
-    let name = ServerName::try_from_str("127.0.0.1").unwrap();
+    let name = must_ok(ServerName::try_from_str("127.0.0.1"), "valid server name");
     let mut client =
-        TlsClientConnection::new(&cfg, name, ClientEntropy::from_seed([0x33; 64]), now).unwrap();
+        must_ok(
+            TlsClientConnection::new(&cfg, name, ClientEntropy::from_seed([0x33; 64]), now),
+            "TLS configuration",
+        );
 
     // Flight 1: CH1 -> HRR
     let ch1 = drain_client(&mut client);
     let hrr = server.process_client_flight(&ch1);
-    feed_client(&mut client, &roots, &hrr).unwrap();
+    must_ok(feed_client(&mut client, &roots, &hrr), "feed client");
     assert!(client.is_handshaking(), "must still be handshaking after HRR");
 
     // Flight 2: CH2 (with SECP256R1 key share + echoed cookie) -> ServerHello..Finished
     let ch2 = drain_client(&mut client);
     let sh_flight = server.process_client_flight(&ch2);
-    feed_client(&mut client, &roots, &sh_flight).unwrap();
+    must_ok(feed_client(&mut client, &roots, &sh_flight), "feed client");
     assert!(client.is_connected());
     assert_eq!(client.negotiated_group(), Some(NamedGroup::Secp256r1));
     assert_eq!(client.negotiated_cipher_suite(), Some(CipherSuite::TlsAes128GcmSha256));
@@ -1271,10 +1314,10 @@ fn e2e_hello_retry_request_secp256r1_with_cookie_and_ip_san() {
     // Verify application data works after HRR!
     let cf = drain_client(&mut client);
     let _ = server.process_client_flight(&cf);
-    client.write_plaintext(b"after-hrr-ok").unwrap();
+    must_ok(client.write_plaintext(b"after-hrr-ok"), "write plaintext");
     let w = drain_client(&mut client);
     let r = server.process_client_flight(&w);
-    let plain = feed_client(&mut client, &roots, &r).unwrap();
+    let plain = must_ok(feed_client(&mut client, &roots, &r), "feed client");
     assert_eq!(plain, b"ECHO:after-hrr-ok");
 }
 
@@ -1304,11 +1347,16 @@ pub(crate) fn test_server_config() -> crate::TlsServerConfig {
     let mut key = der_uint(0);
     key.extend_from_slice(signer.alg_id_der());
     key.extend_from_slice(&der_tlv(0x04, &der_tlv(0x04, &[3; 32])));
-    crate::TlsServerConfig::new(&cert, &der_seq(&key)).unwrap()
+    must_ok(crate::TlsServerConfig::new(&cert, &der_seq(&key)), "TLS configuration")
 }
 
 mod record_tests {
-    use super::*;
+    use super::{
+        CipherSuite, ClientEntropy, ContentType, HandshakeError, HashAlgorithm, LEGACY_VERSION_TLS12,
+        MIDDLEBOX_CCS_RECORD, RecordCipher, RecordError, RootCertStore, SecretBytes, ServerName,
+        TlsClientConfig, TlsClientConnection, TlsError, TlsPolicy, derive_secret, drain_client,
+        feed_client, must_ok, must_some, test_server_config, vec_record,
+    };
     use crate::{ServerEntropy, TlsServerConfig, TlsServerConnection};
 
     #[test]
@@ -1346,8 +1394,8 @@ mod record_tests {
             out.truncate(limit);
             assert!(hkdf_expand(alg, &prk, b"info", &mut out));
             let mut blocks = out.rchunks_exact(alg.hash_len());
-            let last = blocks.next().unwrap();
-            let prior = blocks.next().unwrap();
+            let last = must_some(blocks.next(), "HKDF block");
+            let prior = must_some(blocks.next(), "HKDF block");
             let parts: &[&[u8]] = &[prior, b"info", &[255]];
             match alg {
                 HashAlgorithm::Sha256 => {
@@ -1427,13 +1475,15 @@ mod record_tests {
     }
 
     fn client() -> TlsClientConnection {
-        TlsClientConnection::new(
-            &TlsClientConfig::with_policy(TlsPolicy::ClassicalOnly),
-            ServerName::try_from_str("example.com").unwrap(),
-            ClientEntropy::from_seed([4; 64]),
-            1_750_000_000,
+        must_ok(
+            TlsClientConnection::new(
+                &TlsClientConfig::with_policy(TlsPolicy::ClassicalOnly),
+                must_ok(ServerName::try_from_str("example.com"), "valid server name"),
+                ClientEntropy::from_seed([4; 64]),
+                1_750_000_000,
+            ),
+            "TLS configuration",
         )
-        .unwrap()
     }
 
     fn server(config: &TlsServerConfig) -> TlsServerConnection {
@@ -1446,15 +1496,15 @@ mod record_tests {
         config: &TlsServerConfig,
     ) {
         let mut roots = RootCertStore::empty();
-        roots.add_der(config.cert_der()).unwrap();
-        server.read_tls(&drain_client(client)).unwrap();
-        server.process_new_packets().unwrap();
-        feed_client(client, &roots, server.pending_write_bytes()).unwrap();
+        must_ok(roots.add_der(config.cert_der()), "add root certificate");
+        must_ok(server.read_tls(&drain_client(client)), "read TLS");
+        must_ok(server.process_new_packets(), "process packets");
+        must_ok(feed_client(client, &roots, server.pending_write_bytes()), "feed client");
         let sent = server.pending_write_bytes().len();
         server.consume_write_bytes(sent);
         // Client Finished includes the compatibility CCS in the permitted window.
-        server.read_tls(&drain_client(client)).unwrap();
-        server.process_new_packets().unwrap();
+        must_ok(server.read_tls(&drain_client(client)), "read TLS");
+        must_ok(server.process_new_packets(), "process packets");
         assert!(client.is_connected() && server.is_connected());
     }
 
@@ -1478,8 +1528,8 @@ mod record_tests {
             let mut server = server(&config);
             let mut wire = vec_record(ContentType::Handshake, LEGACY_VERSION_TLS12, &[1]);
             wire.extend_from_slice(&vec_record(ct, LEGACY_VERSION_TLS12, payload));
-            client.read_tls(&wire).unwrap();
-            server.read_tls(&wire).unwrap();
+            must_ok(client.read_tls(&wire), "read TLS");
+            must_ok(server.read_tls(&wire), "read TLS");
             assert_eq!(client.process_new_packets(&roots), Err(interrupted(ct)));
             assert_eq!(server.process_new_packets(), Err(interrupted(ct)));
         }
@@ -1492,17 +1542,21 @@ mod record_tests {
             let mut client = client();
             let mut server = server(&config);
             connect(&mut client, &mut server, &config);
-            let suite = client.negotiated_cipher_suite().unwrap();
+            let suite = must_some(client.negotiated_cipher_suite(), "negotiated suite");
             let wire = |secret: &SecretBytes| {
                 let mut cipher = RecordCipher::from_traffic_secret(suite, secret);
                 let mut buf = [0; 64];
-                let n = cipher.seal_record(ContentType::Handshake, &[24], 64, &mut buf).unwrap();
-                let m = cipher.seal_record(ct, &[1, 0], 64, &mut buf[n..]).unwrap();
+                let n = must_ok(
+                    cipher.seal_record(ContentType::Handshake, &[24], 64, &mut buf),
+                    "seal record",
+                );
+                let m = must_ok(cipher.seal_record(ct, &[1, 0], 64, &mut buf[n..]), "seal record");
                 buf[..n + m].to_vec()
             };
-            server.read_tls(&wire(client.hs.client_app_secret.as_ref().unwrap())).unwrap();
-            let to_client = wire(client.hs.server_app_secret.as_ref().unwrap());
-            client.read_tls(&to_client).unwrap();
+            let secret = must_some(client.hs.client_app_secret.as_ref(), "traffic secret");
+            must_ok(server.read_tls(&wire(secret)), "read TLS");
+            let to_client = wire(must_some(client.hs.server_app_secret.as_ref(), "traffic secret"));
+            must_ok(client.read_tls(&to_client), "read TLS");
             assert_eq!(client.process_new_packets(&RootCertStore::empty()), Err(interrupted(ct)));
             assert_eq!(server.process_new_packets(), Err(interrupted(ct)));
         }
@@ -1516,7 +1570,7 @@ mod record_tests {
             if connected {
                 connect(&mut client(), &mut server, &config);
             }
-            server.read_tls(&MIDDLEBOX_CCS_RECORD).unwrap();
+            must_ok(server.read_tls(&MIDDLEBOX_CCS_RECORD), "read TLS");
             assert_eq!(
                 server.process_new_packets(),
                 Err(TlsError::Record(RecordError::InvalidChangeCipherSpec))
@@ -1530,18 +1584,22 @@ mod record_tests {
         let mut client = client();
         let mut server = server(&config);
         connect(&mut client, &mut server, &config);
-        client.send_close_notify().unwrap();
-        server.send_close_notify().unwrap();
+        must_ok(client.send_close_notify(), "send close notify");
+        must_ok(server.send_close_notify(), "send close notify");
         assert_eq!(client.write_plaintext(b"late"), Err(TlsError::ConnectionClosed));
         assert_eq!(server.write_plaintext(b"late"), Err(TlsError::ConnectionClosed));
-        client.read_tls(server.pending_write_bytes()).unwrap();
-        server.read_tls(client.pending_write_bytes()).unwrap();
+        must_ok(client.read_tls(server.pending_write_bytes()), "read TLS");
+        must_ok(server.read_tls(client.pending_write_bytes()), "read TLS");
         // A malformed trailing record must stay uninterpreted even on the next poll.
-        client.read_tls(&[0; 5]).unwrap();
-        server.read_tls(&[0; 5]).unwrap();
+        must_ok(client.read_tls(&[0; 5]), "read TLS");
+        must_ok(server.read_tls(&[0; 5]), "read TLS");
         for _ in 0..2 {
-            assert!(client.process_new_packets(&RootCertStore::empty()).unwrap().peer_has_closed());
-            assert!(server.process_new_packets().unwrap().peer_has_closed());
+            let state = must_ok(
+                client.process_new_packets(&RootCertStore::empty()),
+                "process packets",
+            );
+            assert!(state.peer_has_closed());
+            assert!(must_ok(server.process_new_packets(), "process packets").peer_has_closed());
         }
     }
 }
@@ -1565,15 +1623,17 @@ fn rejects_expired_and_not_yet_valid_certificates() {
         ServerFaults::default(),
     );
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("expired.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x41; 64]),
-        1_750_000_000,
-    )
-    .unwrap();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("expired.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x41; 64]),
+            1_750_000_000,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut client));
-    let err = feed_client(&mut client, &roots, &sf).unwrap_err();
+    let err = must_err(feed_client(&mut client, &roots, &sf), "client rejects input");
     assert!(
         matches!(err, TlsError::Certificate(X509Error::Expired { .. })),
         "expected Expired, got {err:?}"
@@ -1594,15 +1654,17 @@ fn rejects_expired_and_not_yet_valid_certificates() {
         leaf_signer2,
         ServerFaults::default(),
     );
-    let mut client2 = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("future.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x42; 64]),
-        1_600_000_000,
-    )
-    .unwrap();
+    let mut client2 = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("future.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x42; 64]),
+            1_600_000_000,
+        ),
+        "TLS configuration",
+    );
     let sf2 = server2.process_client_flight(&drain_client(&mut client2));
-    let err2 = feed_client(&mut client2, &roots2, &sf2).unwrap_err();
+    let err2 = must_err(feed_client(&mut client2, &roots2, &sf2), "client rejects input");
     assert!(
         matches!(err2, TlsError::Certificate(X509Error::NotYetValid { .. })),
         "expected NotYetValid, got {err2:?}"
@@ -1629,15 +1691,17 @@ fn rejects_wrong_san_hostname_and_illegal_wildcards() {
     );
 
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("evil.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x43; 64]),
-        now,
-    )
-    .unwrap();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("evil.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x43; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut client));
-    let err = feed_client(&mut client, &roots, &sf).unwrap_err();
+    let err = must_err(feed_client(&mut client, &roots, &sf), "client rejects input");
     assert_eq!(err, TlsError::Certificate(X509Error::HostnameMismatch));
 }
 
@@ -1655,15 +1719,17 @@ fn rejects_untrusted_root_and_non_ca_intermediate() {
         ServerFaults::default(),
     );
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("host.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x44; 64]),
-        now,
-    )
-    .unwrap();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("host.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x44; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut client));
-    let err = feed_client(&mut client, &empty_roots, &sf).unwrap_err();
+    let err = must_err(feed_client(&mut client, &empty_roots, &sf), "client rejects input");
     assert_eq!(err, TlsError::Certificate(X509Error::UnknownIssuer));
 
     // Non-CA intermediate (BasicConstraints cA = false) MUST be refused!
@@ -1675,15 +1741,17 @@ fn rejects_untrusted_root_and_non_ca_intermediate() {
         leaf_signer2,
         ServerFaults::default(),
     );
-    let mut client2 = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("host.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x45; 64]),
-        now,
-    )
-    .unwrap();
+    let mut client2 = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("host.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x45; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf2 = server2.process_client_flight(&drain_client(&mut client2));
-    let err2 = feed_client(&mut client2, &roots2, &sf2).unwrap_err();
+    let err2 = must_err(feed_client(&mut client2, &roots2, &sf2), "client rejects input");
     assert_eq!(err2, TlsError::Certificate(X509Error::InvalidCaConstraints));
 }
 
@@ -1700,15 +1768,17 @@ fn rejects_tampered_certificate_verify_signature() {
     );
 
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("cv.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x46; 64]),
-        now,
-    )
-    .unwrap();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("cv.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x46; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut client));
-    let err = feed_client(&mut client, &roots, &sf).unwrap_err();
+    let err = must_err(feed_client(&mut client, &roots, &sf), "client rejects input");
     assert_eq!(err, TlsError::Handshake(HandshakeError::InvalidCertificateVerify));
 }
 
@@ -1725,15 +1795,17 @@ fn rejects_tampered_finished_mac() {
     );
 
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("fin.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x47; 64]),
-        now,
-    )
-    .unwrap();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("fin.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x47; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut client));
-    let err = feed_client(&mut client, &roots, &sf).unwrap_err();
+    let err = must_err(feed_client(&mut client, &roots, &sf), "client rejects input");
     assert_eq!(err, TlsError::Handshake(HandshakeError::InvalidFinishedMac));
 }
 
@@ -1750,21 +1822,23 @@ fn rejects_tampered_aead_ciphertext_tag() {
     );
 
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("aead.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x48; 64]),
-        now,
-    )
-    .unwrap();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("aead.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x48; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut client));
-    feed_client(&mut client, &roots, &sf).unwrap();
+    must_ok(feed_client(&mut client, &roots, &sf), "feed client");
     let cf = drain_client(&mut client);
     let _ = server.process_client_flight(&cf);
 
-    client.write_plaintext(b"secret").unwrap();
+    must_ok(client.write_plaintext(b"secret"), "write plaintext");
     let resp_wire = server.process_client_flight(&drain_client(&mut client));
-    let err = feed_client(&mut client, &roots, &resp_wire).unwrap_err();
+    let err = must_err(feed_client(&mut client, &roots, &resp_wire), "client rejects input");
     assert_eq!(err, TlsError::Record(RecordError::DecryptionFailed));
 }
 
@@ -1778,12 +1852,12 @@ mod client_hello {
         EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, HT_CLIENT_HELLO,
     };
     use crate::server::{ParsedClientHello, parse_client_hello};
-    use crate::{AlpnList, ServerEntropy, TlsServerConnection};
+    use crate::{AlpnList, ServerEntropy, TlsServerConnection, must_err, must_ok};
 
     const X25519: u16 = NamedGroup::X25519.wire_code();
 
     fn push_vector(out: &mut Vec<u8>, data: &[u8]) {
-        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&must_ok(u16::try_from(data.len()), "integer fits").to_be_bytes());
         out.extend_from_slice(data);
     }
 
@@ -1824,7 +1898,7 @@ mod client_hello {
         use crate::handshake::{EXT_OID_FILTERS, EXT_SERVER_NAME};
 
         let mut raw = hello(&[X25519], &[(EXT_SERVER_NAME, &[0, 4, 0, 0, 1, b'a'])]);
-        assert_eq!(parse(&raw).unwrap().sni, Some("a"));
+        assert_eq!(must_ok(parse(&raw), "parse ClientHello").sni, Some("a"));
         raw.push(0);
         rejects(&raw, HandshakeError::MalformedMessage("ClientHello trailing bytes"));
         for bad in [
@@ -1893,7 +1967,7 @@ mod client_hello {
                 (EXT_PRE_SHARED_KEY, &psk),
             ],
         );
-        assert_eq!(parse(&raw).unwrap().psk_identity, Some(&[42u8][..]));
+        assert_eq!(must_ok(parse(&raw), "parse ClientHello").psk_identity, Some(&[42u8][..]));
     }
 
     #[test]
@@ -1913,7 +1987,7 @@ mod client_hello {
             }
             list.extend_from_slice(&offered.wire_code().to_be_bytes());
             let raw = hello(&[X25519], &[(EXT_SIGNATURE_ALGORITHMS, &list)]);
-            let parsed = parse(&raw).unwrap();
+            let parsed = must_ok(parse(&raw), "parse ClientHello");
             assert!(parsed.has_signature_algorithms);
             for candidate in schemes {
                 assert_eq!(parsed.offered_signature_scheme(candidate), candidate == offered);
@@ -1932,9 +2006,9 @@ mod client_hello {
             ServerEntropy::from_seed([9; 64]),
         );
         let wire = vec_record(ContentType::Handshake, LEGACY_VERSION_TLS12, &raw);
-        assert_eq!(server.read_tls(&wire).unwrap(), wire.len());
+        assert_eq!(must_ok(server.read_tls(&wire), "read TLS"), wire.len());
         assert_eq!(
-            server.process_new_packets().unwrap_err(),
+            must_err(server.process_new_packets(), "reject packets"),
             TlsError::Handshake(HandshakeError::MissingExtension(EXT_SUPPORTED_GROUPS))
         );
         let other = (EXT_SUPPORTED_GROUPS, &[0, 2, 0xfe, 0xfe][..]);
@@ -1947,7 +2021,7 @@ mod client_hello {
     #[test]
     fn certificate_server_requires_signature_algorithms() {
         let raw = hello(&[X25519], &[]);
-        let parsed = parse(&raw).unwrap();
+        let parsed = must_ok(parse(&raw), "parse ClientHello");
         assert!(!parsed.has_signature_algorithms);
         assert!(!parsed.offered_signature_scheme(SignatureScheme::Ed25519));
         let unknown = hello(&[X25519], &[(EXT_SIGNATURE_ALGORITHMS, &[0, 2, 0xfe, 0xfe])]);
@@ -1961,8 +2035,11 @@ mod client_hello {
         ] {
             let mut server = TlsServerConnection::new(&config, ServerEntropy::from_seed([9; 64]));
             let wire = vec_record(ContentType::Handshake, LEGACY_VERSION_TLS12, msg);
-            assert_eq!(server.read_tls(&wire).unwrap(), wire.len());
-            assert_eq!(server.process_new_packets().unwrap_err(), TlsError::Handshake(expected));
+            assert_eq!(must_ok(server.read_tls(&wire), "read TLS"), wire.len());
+            assert_eq!(
+                must_err(server.process_new_packets(), "reject packets"),
+                TlsError::Handshake(expected)
+            );
         }
     }
 }
@@ -1974,18 +2051,23 @@ fn rejects_oversized_record_and_policy_violation() {
         make_three_cert_chain(true, &["pq.blaze.dev"], &[], 1_700_000_000, 1_800_000_000, true);
 
     // 1. Oversized ciphertext record (length = MAX_CIPHERTEXT_LEN + 1 = 16641)
-    let oversized_len = u16::try_from(MAX_CIPHERTEXT_LEN + 1).unwrap().to_be_bytes();
+    let oversized_len = must_ok(
+        u16::try_from(MAX_CIPHERTEXT_LEN + 1),
+        "integer fits",
+    ).to_be_bytes();
     let bad_header = [23u8, 0x03, 0x03, oversized_len[0], oversized_len[1]];
     let cfg = TlsClientConfig::new();
-    let mut client = TlsClientConnection::new(
-        &cfg,
-        ServerName::try_from_str("pq.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x49; 64]),
-        now,
-    )
-    .unwrap();
-    client.read_tls(&bad_header).unwrap();
-    let err = client.process_new_packets(&roots).unwrap_err();
+    let mut client = must_ok(
+        TlsClientConnection::new(
+            &cfg,
+            must_ok(ServerName::try_from_str("pq.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x49; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
+    must_ok(client.read_tls(&bad_header), "read TLS");
+    let err = must_err(client.process_new_packets(&roots), "reject packets");
     assert_eq!(
         err,
         TlsError::Record(RecordError::OversizedCiphertext {
@@ -2002,15 +2084,17 @@ fn rejects_oversized_record_and_policy_violation() {
         ServerFaults { force_classical_group_only: true, ..ServerFaults::default() },
     );
     let pq_cfg = TlsClientConfig::with_policy(TlsPolicy::PostQuantumRequired);
-    let mut pq_client = TlsClientConnection::new(
-        &pq_cfg,
-        ServerName::try_from_str("pq.blaze.dev").unwrap(),
-        ClientEntropy::from_seed([0x4a; 64]),
-        now,
-    )
-    .unwrap();
+    let mut pq_client = must_ok(
+        TlsClientConnection::new(
+            &pq_cfg,
+            must_ok(ServerName::try_from_str("pq.blaze.dev"), "valid server name"),
+            ClientEntropy::from_seed([0x4a; 64]),
+            now,
+        ),
+        "TLS configuration",
+    );
     let sf = server.process_client_flight(&drain_client(&mut pq_client));
-    let err2 = feed_client(&mut pq_client, &roots, &sf).unwrap_err();
+    let err2 = must_err(feed_client(&mut pq_client, &roots, &sf), "client rejects input");
     assert!(
         matches!(err2, TlsError::Handshake(HandshakeError::PolicyViolation(_))),
         "expected PolicyViolation, got {err2:?}"
@@ -2018,7 +2102,12 @@ fn rejects_oversized_record_and_policy_violation() {
 }
 
 mod handshake_validation {
-    use super::*;
+    use super::{
+        CipherSuite, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, HandshakeError, HashAlgorithm,
+        MIDDLEBOX_CCS_RECORD, NamedGroup, RECORD_HEADER_LEN, RootCertStore, ServerName,
+        SignatureScheme, TlsError, TlsPolicy, Vec, build_server_hello_msg, must_ok, must_some,
+        wrap_hs, x25519_public_key,
+    };
     use crate::handshake::{
         AlpnList, EXT_KEY_SHARE, EXT_SIGNATURE_ALGORITHMS, HT_CERTIFICATE_REQUEST,
         HT_ENCRYPTED_EXTENSIONS, HandshakeMachine, Phase, Reader, verify_certificate_verify_sig,
@@ -2026,15 +2115,17 @@ mod handshake_validation {
 
     fn start(policy: TlsPolicy) -> (HandshakeMachine, Vec<u8>) {
         let mut wire = [0u8; 2560];
-        let (machine, n) = HandshakeMachine::start(
-            policy,
-            ServerName::try_from_str("retry.example").unwrap(),
-            AlpnList::empty(),
-            ClientEntropy::from_seed([0x41; 64]),
-            1_750_000_000,
-            &mut wire,
-        )
-        .unwrap();
+        let (machine, n) = must_ok(
+            HandshakeMachine::start(
+                policy,
+                must_ok(ServerName::try_from_str("retry.example"), "valid server name"),
+                AlpnList::empty(),
+                ClientEntropy::from_seed([0x41; 64]),
+                1_750_000_000,
+                &mut wire,
+            ),
+            "start",
+        );
         (machine, wire[..n].to_vec())
     }
 
@@ -2048,19 +2139,19 @@ mod handshake_validation {
             crate::MAX_PLAINTEXT_LEN,
             &mut wire,
         )?;
-        Ok(wire.get(..emit_len).unwrap().to_vec())
+        Ok(must_some(wire.get(..emit_len), "handshake output").to_vec())
     }
 
     fn client_fields(record: &[u8]) -> (&[u8], &[u8]) {
         let mut r = Reader::new(&record[RECORD_HEADER_LEN + 4..]);
-        r.read_exact(34, "version and random").unwrap();
-        let session = r.read_vec_u8("session id").unwrap();
-        r.read_vec_u16("suites").unwrap();
-        r.read_vec_u8("compression").unwrap();
-        let mut exts = Reader::new(r.read_vec_u16("extensions").unwrap());
+        must_ok(r.read_exact(34, "version and random"), "read exact");
+        let session = must_ok(r.read_vec_u8("session id"), "read vec u8");
+        must_ok(r.read_vec_u16("suites"), "read vec u16");
+        must_ok(r.read_vec_u8("compression"), "read vec u8");
+        let mut exts = Reader::new(must_ok(r.read_vec_u16("extensions"), "read vec u16"));
         while !exts.is_empty() {
-            let kind = exts.read_u16("type").unwrap();
-            let body = exts.read_vec_u16("body").unwrap();
+            let kind = must_ok(exts.read_u16("type"), "read u16");
+            let body = must_ok(exts.read_vec_u16("body"), "read vec u16");
             if kind == EXT_KEY_SHARE {
                 return (session, body);
             }
@@ -2091,8 +2182,11 @@ mod handshake_validation {
         ] {
             let (mut machine, first) = start(policy);
             let (session, shares) = client_fields(&first);
-            let second = receive(&mut machine, &retry(session, None)).unwrap();
-            let ch2 = second.strip_prefix(MIDDLEBOX_CCS_RECORD.as_slice()).unwrap();
+            let second = must_ok(receive(&mut machine, &retry(session, None)), "receive retry");
+            let ch2 = must_some(
+                second.strip_prefix(MIDDLEBOX_CCS_RECORD.as_slice()),
+                "compatibility CCS",
+            );
             assert_eq!(client_fields(ch2), (session, shares));
         }
     }
@@ -2118,12 +2212,18 @@ mod handshake_validation {
     fn retry_binds_server_hello_to_the_new_group() {
         let (mut machine, first) = start(TlsPolicy::HybridPostQuantumPreferred);
         let (session, _) = client_fields(&first);
-        let second = receive(&mut machine, &retry(session, Some(NamedGroup::Secp256r1))).unwrap();
-        let ch2 = second.strip_prefix(MIDDLEBOX_CCS_RECORD.as_slice()).unwrap();
+        let second = must_ok(
+            receive(&mut machine, &retry(session, Some(NamedGroup::Secp256r1))),
+            "receive retry",
+        );
+        let ch2 = must_some(
+            second.strip_prefix(MIDDLEBOX_CCS_RECORD.as_slice()),
+            "compatibility CCS",
+        );
         let mut shares = Reader::new(client_fields(ch2).1);
-        let mut list = Reader::new(shares.read_vec_u16("shares").unwrap());
-        assert_eq!(list.read_u16("group").unwrap(), NamedGroup::Secp256r1.wire_code());
-        assert_eq!(list.read_vec_u16("point").unwrap().len(), 65);
+        let mut list = Reader::new(must_ok(shares.read_vec_u16("shares"), "read vec u16"));
+        assert_eq!(must_ok(list.read_u16("group"), "read u16"), NamedGroup::Secp256r1.wire_code());
+        assert_eq!(must_ok(list.read_vec_u16("point"), "read vec u16").len(), 65);
         assert!(list.is_empty());
 
         let mut exts = alloc::vec![0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32];

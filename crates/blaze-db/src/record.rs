@@ -919,8 +919,14 @@ fn read_u64_be(buf: &[u8], off: usize) -> Result<u64, DbError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        MAX_KEY_BYTES, TAG_BLOB, TAG_TEXT, Value, decode_row, decode_sort_key,
+        decode_sort_key_prefix, encode_row, validate_row_against_table,
+    };
     use blaze_own::testing::TestHeap;
+    use blaze_sql::desc::Storage;
+    use blaze_sql::schema::Table;
+    use crate::{DbError, must_ok, must_some};
 
     #[test]
     fn nullable_field_cannot_supply_a_null_primary_key() {
@@ -939,9 +945,9 @@ mod tests {
 
     #[test]
     fn packed_real_rejects_negative_zero_on_disk() {
-        let mut row = encode_row(&[Value::<TestHeap>::Real(-0.0)], TestHeap).expect("row");
+        let mut row = must_ok(encode_row(&[Value::<TestHeap>::Real(-0.0)], TestHeap), "row");
         assert!(decode_row(row.as_slice(), TestHeap).is_ok());
-        *row.as_mut_slice().last_mut().expect("sign byte") = 0x80;
+        *must_some(row.as_mut_slice().last_mut(), "sign byte") = 0x80;
         assert!(matches!(decode_row(row.as_slice(), TestHeap), Err(DbError::CorruptRecord { .. })));
     }
 
@@ -954,7 +960,7 @@ mod tests {
             bytes[MAX_KEY_BYTES] = 0;
             assert!(matches!(decode_sort_key(&bytes, TestHeap), Err(DbError::CorruptRecord { .. })));
             bytes[MAX_KEY_BYTES - 2] = 0;
-            let (_, used) = decode_sort_key_prefix(&bytes, TestHeap).expect("full key plus null");
+            let (_, used) = must_ok(decode_sort_key_prefix(&bytes, TestHeap), "full key plus null");
             assert_eq!(used, MAX_KEY_BYTES);
         }
     }

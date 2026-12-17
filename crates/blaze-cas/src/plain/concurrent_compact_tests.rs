@@ -47,7 +47,7 @@ use super::{
     },
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok};
 
 const TAG: Tag = Tag(1);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -417,7 +417,7 @@ fn run_f929ac3c_forensic(
 
     if age_past_window {
         // Age `seg-7832e071` & `seg-efe44e34` past `WINDOW=16` via unrelated checkout commits.
-        for g in 0..(u32::try_from(WINDOW).unwrap() + 2) {
+        for g in 0..(must_ok(u32::try_from(WINDOW), "window fits in u32") + 2) {
             let mut s = open_proc(&mut sim, &mut next_id, 1, false, Plant::None, root)?;
             let k = put_record(&mut s, 10_000 + g, &mut model)?;
             if let Err(why) = s.root_for("unrelated.age", &[k], ROOT_LIFE_NS) {
@@ -810,7 +810,7 @@ fn history(tape: &Tape, cas_plant: CasPlant) -> SimResult<()> {
             }
 
             // Op 5: Crash (power cut on durable / process death on non-durable) + recovery!
-            _ => {
+            5.. => {
                 if durable {
                     sim.crash();
                     boot += 1;

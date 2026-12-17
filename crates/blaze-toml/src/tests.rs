@@ -9,7 +9,8 @@
 use core::fmt;
 
 use blaze_data::{Int, Map, Value};
-use blaze_own::{Alloc, BrandedAlloc, CollectIn, DropWith, LinearGuard, String, cap, format_in, format_into};
+use blaze_own::text::{format, format_into};
+use blaze_own::{Alloc, BrandedAlloc, CollectIn, DropWith, LinearGuard, String, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
 use crate::{
@@ -74,7 +75,7 @@ fn refused_in(text: &str, limits: Limits) -> Error {
 #[test]
 fn long_headers_preserve_list_order_and_array_depth() {
     for key in [repeated("x", 128), repeated("x", 129)] {
-        let text = format_in!(heap(), "{key} = [{{ n = 1 }}, {{ n = 2 }}, {{ n = 3 }}]");
+        let text = format(heap(), format_args!("{key} = [{{ n = 1 }}, {{ n = 2 }}, {{ n = 3 }}]"));
         let value = lower(&text);
         let mut out = String::new_in(heap());
         ok(write_document(some(value.as_map()), &mut out, DocumentOptions::CARGO));
@@ -82,7 +83,7 @@ fn long_headers_preserve_list_order_and_array_depth() {
         assert_eq!(lower(out.as_str()), value);
 
         let depth = Limits::CARGO.most_depth;
-        let text = format_in!(heap(), "[{key}]\na = {}1{}\n", repeated("[", depth), repeated("]", depth));
+        let text = format(heap(), format_args!("[{key}]\na = {}1{}\n", repeated("[", depth), repeated("]", depth)));
         let value = lower(&text);
         let mut out = String::new_in(heap());
         ok(write_document(some(value.as_map()), &mut out, DocumentOptions::CARGO));
@@ -223,7 +224,7 @@ fn datetimes_are_typed_and_checked() {
         "odt = 1979-05-27T07:32:00.999999-07:00\nz = 1979-05-27 07:32:00Z\nld = 2024-02-29\nlt = 00:32:00.5\nldt = 1979-05-27t07:32:60",
         |doc| {
             let shown =
-                doc.root().children().map(|item| format_in!(heap(), "{}", some(item.as_datetime()))).collect_in(heap());
+                doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))).collect_in(heap());
             assert_eq!(
                 shown.as_slice(),
                 ["1979-05-27T07:32:00.999999-07:00", "1979-05-27T07:32:00Z", "2024-02-29", "00:32:00.5", "1979-05-27T07:32:60"]
@@ -296,7 +297,7 @@ fn refusals_name_the_byte_and_the_first_place() {
     let error = refused("a = 1\n\n  b = 1\n  b = 2");
     assert_eq!(error.line_col("a = 1\n\n  b = 1\n  b = 2"), (4, 3));
     assert_eq!(
-        format_in!(heap(), "{}", error.display("a = 1\n\n  b = 1\n  b = 2")),
+        format(heap(), format_args!("{}", error.display("a = 1\n\n  b = 1\n  b = 2"))),
         "line 4, column 3: the key is already defined at byte 9"
     );
 }
@@ -333,7 +334,7 @@ fn toml_1_1_forms_read() {
     );
     with_doc("lt = 07:32\nldt = 1979-05-27T07:32\nodt = 1979-05-27 07:32Z\noff = 1979-05-27T07:32+05:30", |doc| {
         let shown =
-            doc.root().children().map(|item| format_in!(heap(), "{}", some(item.as_datetime()))).collect_in(heap());
+            doc.root().children().map(|item| format(heap(), format_args!("{}", some(item.as_datetime())))).collect_in(heap());
         assert_eq!(shown.as_slice(), ["07:32:00", "1979-05-27T07:32:00", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00+05:30"]);
     });
 }
@@ -422,7 +423,7 @@ fn special_float_limits_count_the_sign() {
 #[test]
 fn scalar_extremes_and_invalid_unicode_are_refused() {
     assert_eq!(refused("x=-1e+99999999999999999999").what, What::FloatOutOfRange);
-    let long = format_in!(heap(), "x=1e{}", repeated("9", Limits::CARGO.most_float_len));
+    let long = format(heap(), format_args!("x=1e{}", repeated("9", Limits::CARGO.most_float_len)));
     assert_eq!(refused(&long).what, What::NumberTooLong { most: Limits::CARGO.most_float_len });
     assert_eq!(refused("x=0x1_0000_0000_0000_0000").what, What::IntegerOutOfRange);
     assert_eq!(refused("x=\"\\uDFFF\"").what, What::NotAScalar { value: 0xdfff });
@@ -441,10 +442,10 @@ fn bounds_are_parameters_and_refused() {
     assert_eq!(refused_in("a = 1\nb = 2", limits), Error { at: 10, what: What::TooManyNodes { most: 2 } });
     let limits = Limits { most_bytes: 4, ..Limits::CARGO };
     assert_eq!(refused_in("a = 1", limits), Error { at: 0, what: What::TooLarge { len: 5, most: 4 } });
-    let long = format_in!(heap(), "{}k", repeated("k.", MOST_KEY_PARTS));
-    assert_eq!(refused(&format_in!(heap(), "{long} = 1")).what, What::KeyTooLong { most: MOST_KEY_PARTS });
-    let most = format_in!(heap(), "{}k", repeated("k.", MOST_KEY_PARTS - 1));
-    assert!(Document::with_parsed(&format_in!(heap(), "{most} = 1"), Limits::CARGO, heap(), |_| ()).is_ok());
+    let long = format(heap(), format_args!("{}k", repeated("k.", MOST_KEY_PARTS)));
+    assert_eq!(refused(&format(heap(), format_args!("{long} = 1"))).what, What::KeyTooLong { most: MOST_KEY_PARTS });
+    let most = format(heap(), format_args!("{}k", repeated("k.", MOST_KEY_PARTS - 1)));
+    assert!(Document::with_parsed(&format(heap(), format_args!("{most} = 1")), Limits::CARGO, heap(), |_| ()).is_ok());
 }
 
 #[test]
@@ -474,9 +475,12 @@ fn nested_toml(n: usize) -> TestString {
 #[test]
 fn dotted_keys_multiply_inline_depth_without_recursing() {
     let limits = Limits::CARGO;
-    let key = format_in!(heap(), "{}z", repeated("k.", limits.most_key_parts - 1));
-    let open = format_in!(heap(), "{{ {key} = ");
-    let text = format_in!(heap(), "a = {}1{}\n", repeated(open.as_str(), limits.most_depth), repeated(" }", limits.most_depth));
+    let key = format(heap(), format_args!("{}z", repeated("k.", limits.most_key_parts - 1)));
+    let open = format(heap(), format_args!("{{ {key} = "));
+    let text = format(
+        heap(),
+        format_args!("a = {}1{}\n", repeated(open.as_str(), limits.most_depth), repeated(" }", limits.most_depth)),
+    );
     with_doc(&text, |doc| {
         assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
         let value = doc.to_value_in(heap());
@@ -490,7 +494,7 @@ fn dotted_keys_multiply_inline_depth_without_recursing() {
 fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
     for (n, limits) in [(64, Limits::CARGO), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::CARGO })] {
         let inner = nested_toml(n);
-        let text = format_in!(heap(), "a = {inner}\n");
+        let text = format(heap(), format_args!("a = {inner}\n"));
         let value = ok(Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())));
         let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
         ok(with alloc = heap() { write_inline(some(value.get("a")), &mut out) });
@@ -505,7 +509,7 @@ fn deep_nesting_reads_lowers_writes_and_drops_at_one_million_levels() {
         assert_eq!(out.as_str(), inner.as_str(), "the document written reads back the same");
         drop(out);
         drop(again);
-        let past = format_in!(heap(), "a = {}\n", nested_toml(n + 1));
+        let past = format(heap(), format_args!("a = {}\n", nested_toml(n + 1)));
         assert_eq!(refused_in(&past, limits).what, What::TooDeep { most: n });
     }
 }
@@ -658,7 +662,7 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     let spelled = |text: &str| {
         let mut out = String::new_in(heap());
         write_string(text, &mut out);
-        let line = format_in!(heap(), "k = {}", out.as_str());
+        let line = format(heap(), format_args!("k = {}", out.as_str()));
         assert_eq!(lower(&line), Value::record(heap()).field("k", text).build(), "{line:?}");
         out
     };
@@ -682,7 +686,7 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     let key = |parts: &[&str]| {
         let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
         with alloc = heap() { write_dotted_key(parts, &mut out); }
-        let line = format_in!(heap(), "{} = 1", out.as_str());
+        let line = format(heap(), format_args!("{} = 1", out.as_str()));
         let mut v = lower(&line);
         for part in parts {
             v = some(some(v.as_map()).get(part)).clone();
@@ -818,7 +822,7 @@ fn the_writer_refuses_by_path() {
     let map = Value::record(heap()).entry("a", a).build_map();
     let error = err(write_document(&map, &mut out, DocumentOptions::CARGO));
     assert_eq!((error.path(), error.what), ("a.b[1]", Unwritable::Null));
-    assert_eq!(format_in!(heap(), "{error}"), "a.b[1]: null has no TOML form");
+    assert_eq!(format(heap(), format_args!("{error}")), "a.b[1]: null has no TOML form");
     let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
     let error = err(with alloc = heap() { write_inline(&Value::from_in(&u64::MAX, heap()), &mut out) });
     assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
@@ -858,7 +862,7 @@ fn draw_map(tape: &Tape, depth: u32) -> Value<Alloc<'static>> {
 }
 
 fn harness<B: fmt::Display>(error: B) -> Broken<TripBroken> {
-    Broken::Harness(format_in!(heap(), "{error}").as_str().into())
+    Broken::Harness(format(heap(), format_args!("{error}")).as_str().into())
 }
 
 /// The round trip's and the edits' invariants: each names the texts, as owned strings.
@@ -935,9 +939,9 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
         let back = doc.to_value_in(heap());
         if back != v {
             return Err(Broken::Oracle(TripBroken::Differs {
-                value: format_in!(heap(), "{v:?}"),
+                value: format(heap(), format_args!("{v:?}")),
                 text: String::from_str_in(text, heap()),
-                back: format_in!(heap(), "{back:?}"),
+                back: format(heap(), format_args!("{back:?}")),
             }));
         }
         // Removing a root key takes its bytes alone and reads back as the map without it.
@@ -956,7 +960,7 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
                         gone: String::from_str_in(gone, heap()),
                         text: String::from_str_in(text, heap()),
                         out: String::from_str_in(out, heap()),
-                        got: format_in!(heap(), "{got:?}"),
+                        got: format(heap(), format_args!("{got:?}")),
                     }));
                 }
                 Err(e) => {
@@ -964,12 +968,12 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
                         gone: String::from_str_in(gone, heap()),
                         text: String::from_str_in(text, heap()),
                         out: String::from_str_in(out, heap()),
-                        error: format_in!(heap(), "{}", e.display(out)),
+                        error: format(heap(), format_args!("{}", e.display(out))),
                     }));
                 }
             }
         }
-        let key = format_in!(heap(), "new{}", tape.text_from("xy", 0..=2, "new key"));
+        let key = format(heap(), format_args!("new{}", tape.text_from("xy", 0..=2, "new key")));
         if map.contains_key(&key) {
             return Ok(());
         }
@@ -994,18 +998,20 @@ fn round_trip(tape: &Tape, plant: impl Planted<TomlPlant>) -> Result<(), Broken<
             Ok(got) => Err(Broken::Oracle(TripBroken::SetDiffers {
                 key,
                 out: String::from_str_in(out, heap()),
-                got: format_in!(heap(), "{got:?}"),
+                got: format(heap(), format_args!("{got:?}")),
             })),
-            Err(e) => {
-                Err(Broken::Oracle(TripBroken::SetUnread { key, out: String::from_str_in(out, heap()), error: format_in!(heap(), "{}", e.display(out)) }))
-            }
+            Err(e) => Err(Broken::Oracle(TripBroken::SetUnread {
+                key,
+                out: String::from_str_in(out, heap()),
+                error: format(heap(), format_args!("{}", e.display(out))),
+            })),
         }
     })
     .map_err(|e| {
         Broken::Oracle(TripBroken::Unread {
-            value: format_in!(heap(), "{v:?}"),
+            value: format(heap(), format_args!("{v:?}")),
             text: String::from_str_in(text, heap()),
-            error: format_in!(heap(), "{}", e.display(text)),
+            error: format(heap(), format_args!("{}", e.display(text))),
         })
     })?
 }
@@ -1076,9 +1082,9 @@ fn draw_text(tape: &Tape) -> (TestString, Measures) {
     for line in 0..lines {
         let parts = tape.int_in(1usize..=3, "key parts");
         m.key_parts = m.key_parts.max(parts);
-        format_into!(&mut text, "k{line}");
+        format_into(&mut text, format_args!("k{line}"));
         for part in 1..parts {
-            format_into!(&mut text, ".p{part}");
+            format_into(&mut text, format_args!(".p{part}"));
         }
         text.push_str(" = ");
         let depth = tape.int_in(0usize..=3, "depth");
@@ -1091,12 +1097,14 @@ fn draw_text(tape: &Tape) -> (TestString, Measures) {
             0 => text.push('1'),
             1 => text.push_str("\"s\""),
             _ => {
-                let float = format_in!(
+                let float = format(
                     heap(),
-                    "{}.{}e{}",
-                    tape.text_from("123456789", 1..=3, "whole"),
-                    tape.text_from("0123456789", 1..=3, "fraction"),
-                    tape.text_from("0123456789", 1..=2, "exponent")
+                    format_args!(
+                        "{}.{}e{}",
+                        tape.text_from("123456789", 1..=3, "whole"),
+                        tape.text_from("0123456789", 1..=3, "fraction"),
+                        tape.text_from("0123456789", 1..=2, "exponent"),
+                    ),
                 );
                 m.float_len = m.float_len.max(float.len());
                 text.push_str(&float);
@@ -1226,13 +1234,13 @@ fn every_cap_refuses_exactly_what_passes_it() {
 /// oracle the conversion is held to, byte for byte.
 fn said_before(what: What) -> TestString {
     match what {
-        What::TooLarge { len, most } => format_in!(heap(), "the text is {len} bytes, past the limit of {most}"),
-        What::TooDeep { most } => format_in!(heap(), "more than {most} arrays and inline tables are open"),
-        What::Unexpected { found, expected } => format_in!(heap(), "{found:?} where {} was wanted", expected_text(expected)),
-        What::Control { ch } => format_in!(heap(), "control character {ch:?} is not allowed here"),
-        What::BadEscape { found } => format_in!(heap(), "`\\{found}` is no escape"),
-        What::NotAScalar { value } => format_in!(heap(), "U+{value:04X} is not a Unicode scalar value"),
-        What::Closed { first } => format_in!(heap(), "the inline table or array at byte {first} is closed once written"),
+        What::TooLarge { len, most } => format(heap(), format_args!("the text is {len} bytes, past the limit of {most}")),
+        What::TooDeep { most } => format(heap(), format_args!("more than {most} arrays and inline tables are open")),
+        What::Unexpected { found, expected } => format(heap(), format_args!("{found:?} where {} was wanted", expected_text(expected))),
+        What::Control { ch } => format(heap(), format_args!("control character {ch:?} is not allowed here")),
+        What::BadEscape { found } => format(heap(), format_args!("`\\{found}` is no escape")),
+        What::NotAScalar { value } => format(heap(), format_args!("U+{value:04X} is not a Unicode scalar value")),
+        What::Closed { first } => format(heap(), format_args!("the inline table or array at byte {first} is closed once written")),
         What::TooManyNodes { .. } | What::KeyTooLong { .. } | What::End { .. }
         | What::BareCarriageReturn | What::LeadingZero | What::Underscore | What::NumberTooLong { .. }
         | What::IntegerOutOfRange | What::FloatOutOfRange | What::NoSuchDatetime | What::Duplicate { .. }
@@ -1294,15 +1302,15 @@ fn shows_as_before(tape: &Tape) -> Result<(), Broken<ShowBroken>> {
     let datetime_before = {
         let mut s = String::new_in(heap());
         if let Some(d) = datetime.date {
-            format_into!(&mut s, "{:04}-{:02}-{:02}", d.year, d.month, d.day);
+            format_into(&mut s, format_args!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
             if datetime.time.is_some() {
                 s.push('T');
             }
         }
         if let Some(t) = datetime.time {
-            format_into!(&mut s, "{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
+            format_into(&mut s, format_args!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second));
             if t.nanosecond > 0 {
-                let fraction = format_in!(heap(), "{:09}", t.nanosecond);
+                let fraction = format(heap(), format_args!("{:09}", t.nanosecond));
                 s.push('.');
                 s.push_str(fraction.trim_end_matches('0'));
             }
@@ -1313,15 +1321,15 @@ fn shows_as_before(tape: &Tape) -> Result<(), Broken<ShowBroken>> {
             Some(crate::doc::Offset::Minutes(m)) => {
                 let sign = if m < 0 { '-' } else { '+' };
                 let m = m.unsigned_abs();
-                format_into!(&mut s, "{sign}{:02}:{:02}", m / 60, m % 60);
+                format_into(&mut s, format_args!("{sign}{:02}:{:02}", m / 60, m % 60));
             }
         }
         s
     };
     for (got, want) in [
-        (format_in!(heap(), "{what}"), said_before(what)),
-        (format_in!(heap(), "{error}"), format_in!(heap(), "{} at byte {n}", said_before(what))),
-        (format_in!(heap(), "{datetime}"), datetime_before),
+        (format(heap(), format_args!("{what}")), said_before(what)),
+        (format(heap(), format_args!("{error}")), format(heap(), format_args!("{} at byte {n}", said_before(what)))),
+        (format(heap(), format_args!("{datetime}")), datetime_before),
     ] {
         if got != want {
             return Err(Broken::Oracle(ShowBroken::Differs { got, want }));
@@ -1394,7 +1402,7 @@ fn dotted_definition_claims_an_implicit_table_once() {
 fn indexed_keys_compare_decoded_text_within_each_parent() {
     let mut text = String::from_str_in("'é'=0\n", heap());
     for i in (0..1024).rev() {
-        format_into!(&mut text, "k{i}=1\n");
+        format_into(&mut text, format_args!("k{i}=1\n"));
     }
     let at = text.len();
     text.push_str("\"\\u00e9\"=2");

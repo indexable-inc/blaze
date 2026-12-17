@@ -869,6 +869,7 @@ impl TransportParams {
 #[cfg(test)]
 mod transport_parameter_tests {
     use super::{ConnectionId, Side, TransportParams};
+    use crate::{must_ok, must_some};
 
     #[test]
     fn retry_scid_must_match_accepted_retry() {
@@ -901,21 +902,23 @@ mod transport_parameter_tests {
 
     #[test]
     fn zero_rtt_remembers_active_cid_limit() {
-        assert_eq!(TransportParams::decode_remembered(&[]).unwrap().active_connection_id_limit, 2);
-        let mut tp = TransportParams::decode_remembered(&[0x0e, 1, 7]).unwrap();
+        let defaults = must_ok(TransportParams::decode_remembered(&[]), "default parameters");
+        assert_eq!(defaults.active_connection_id_limit, 2);
+        let mut tp = must_ok(TransportParams::decode_remembered(&[0x0e, 1, 7]), "CID limit");
         assert_eq!(tp.active_connection_id_limit, 7);
         let mut buf = [0u8; 128];
-        let len = tp.encode(&mut buf).unwrap();
-        assert_eq!(TransportParams::decode(&buf[..len]).unwrap().active_connection_id_limit, 7);
+        let len = must_some(tp.encode(&mut buf), "parameters fit");
+        let decoded = must_ok(TransportParams::decode(&buf[..len]), "decode CID limit");
+        assert_eq!(decoded.active_connection_id_limit, 7);
         tp.active_connection_id_limit = 1;
         assert!(tp.encode(&mut buf).is_none());
     }
 
     #[test]
     fn zero_rtt_remembers_flow_control_without_cids_or_ack_settings() {
-        let tp = TransportParams::decode_remembered(&[
+        let tp = must_ok(TransportParams::decode_remembered(&[
             0, 1, 42, 0x0f, 1, 43, 0x10, 1, 44, 0x0a, 1, 2, 0x0b, 1, 13, 4, 1, 47,
-        ]).unwrap();
+        ]), "remembered flow control");
         assert_eq!(tp.orig_dcid, None);
         assert_eq!(tp.initial_scid, None);
         assert_eq!(tp.ack_delay_exponent, 3);

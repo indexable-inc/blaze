@@ -229,7 +229,7 @@ impl Par for ShuffledPar<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Par, Serial, ShuffledPar};
 
     #[test]
     fn shuffled_par_matches_serial_order_and_mutates_disjoint_chunks() {

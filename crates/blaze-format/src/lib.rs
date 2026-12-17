@@ -61,6 +61,13 @@ record! {
     }
 }
 
+/// Why a span could not be appended to its anchor's table.
+#[derive(Debug)]
+pub enum SpanError {
+    Index(core::num::TryFromIntError),
+    Allocation(blaze_own::AllocFailure),
+}
+
 /// The span side table of one anchor: what a [`SpanRef`] of that anchor indexes. Its spans are
 /// in the caller's allocator `A`; it is a [`Persist`] when `A` may cross threads
 /// (`blaze_own::SharedAlloc`). Reading needs none of it ([`SpansRef`]).
@@ -104,11 +111,14 @@ impl<A: Allocator> Spans<A> {
     }
 
     /// Adds a span `len` bytes long, `start` bytes from the anchor's start.
-    pub fn push(&mut self, start: u32, len: u32) -> SpanRef {
-        let index = u32::try_from(self.spans.len()).expect("an anchor of 2^32 spans");
+    /// Leaves the table unchanged on index overflow or allocation failure.
+    pub fn push(&mut self, start: u32, len: u32) -> Result<SpanRef, SpanError> {
+        let index = u32::try_from(self.spans.len()).map_err(SpanError::Index)?;
         let erased = Erased::new(&self.alloc);
-        with alloc = erased.handle() { self.spans.push(RelSpan { start, len }) };
-        SpanRef { anchor: self.anchor, index }
+        with alloc = erased.handle() {
+            self.spans.try_push(RelSpan { start, len }).map_err(|r| SpanError::Allocation(r.why))?;
+        }
+        Ok(SpanRef { anchor: self.anchor, index })
     }
 
     /// The span `span` names, `None` for a span of another anchor or past this table.
@@ -179,3 +189,30 @@ mod own_tests;
 mod placed_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}

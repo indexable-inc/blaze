@@ -148,6 +148,15 @@
         "crates/blaze-data/src/tests.rs",
         "crates/blaze-data/src/traits.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Update the computed key example for value!.",
+      "mechanism": "Use blaze_own::text::format with core::format_args! in the documentation. Keep the externally used value and fields macros. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-data/src/macros.rs"
+      ]
     }
   ],
   "open": [],

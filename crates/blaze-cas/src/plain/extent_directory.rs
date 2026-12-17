@@ -220,17 +220,17 @@ fn moved_keys_survive_retirement_but_a_matching_file_name_is_not_a_proof() {
         let family = ExtentFamily::ApiShard;
         let spec = ExtentSpec {
             family, schema: old.digest, logical: new.digest,
-            extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, &[u8::try_from(i).unwrap()]),
+            extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, &[crate::must_ok(u8::try_from(i), "row byte")]),
         };
-        *key = spec.key().unwrap();
-        let base = u64::try_from(i).unwrap() * STORE_EXTENT_ALIGNMENT;
+        *key = crate::must_ok(spec.key(), "extent key");
+        let base = crate::must_ok(u64::try_from(i), "row number") * STORE_EXTENT_ALIGNMENT;
         directory.insert(*key, ExtentLoc {
             segment: old.id, segment_digest: old.digest, record_at: base + 128,
             payload_at: base + STORE_EXTENT_ALIGNMENT, payload_len: 1, spec,
         }, true);
     }
     for key in keys {
-        let (_, hit) = directory.lookup(&manifest, key).unwrap();
+        let (_, hit) = crate::must_some(directory.lookup(&manifest, key), "original extent");
         directory.insert(key, ExtentLoc { segment: new.id, segment_digest: new.digest, ..hit.loc }, true);
     }
     directory.retire(old.digest);
@@ -266,7 +266,7 @@ fn directory_replay_cannot_replace_a_live_extent_with_an_out_of_bounds_stride() 
         family, schema: seg.digest, logical: seg.digest,
         extent: ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, b"x"),
     };
-    let key = spec.key().unwrap();
+    let key = crate::must_ok(spec.key(), "extent key");
     let loc = ExtentLoc {
         segment: seg.id, segment_digest: seg.digest, record_at: 128,
         payload_at: STORE_EXTENT_ALIGNMENT, payload_len: 1, spec,
@@ -274,18 +274,18 @@ fn directory_replay_cannot_replace_a_live_extent_with_an_out_of_bounds_stride() 
     let checksum = manifest.segment_set_checksum();
     let mut log = extent_frames::encode(1, checksum, core::iter::once((key, loc)));
     directory.restore(&manifest, &log);
-    assert_eq!(directory.lookup(&manifest, key).unwrap().1.loc, loc);
+    assert_eq!(directory.lookup(&manifest, key).map(|(_, hit)| hit.loc), Some(loc));
 
     manifest.generation = 2;
     let bad = ExtentLoc { record_at: seg.index_at, payload_at: 3 * STORE_EXTENT_ALIGNMENT, ..loc };
-    let delta = extent_frames::try_encode_delta(
+    let delta = crate::must_ok(extent_frames::try_encode_delta(
         2, manifest.segment_set_checksum(), Some((1, checksum)), core::iter::once((key, bad)),
-    ).unwrap();
+    ), "encode out-of-bounds delta");
     assert!(directory.restore_delta(&manifest, &delta));
-    assert_eq!(directory.lookup(&manifest, key).unwrap().1.loc, loc);
+    assert_eq!(directory.lookup(&manifest, key).map(|(_, hit)| hit.loc), Some(loc));
     log.extend(delta);
     directory.restore(&manifest, &log);
-    assert_eq!(directory.lookup(&manifest, key).unwrap().1.loc, loc);
+    assert_eq!(directory.lookup(&manifest, key).map(|(_, hit)| hit.loc), Some(loc));
 
     // A two-stride record fits the body alone, but overlaps the second record.
     let extent = ExtentRef::new(family.kind(), STORE_EXTENT_ALIGNMENT, &[0; 129]);

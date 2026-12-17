@@ -23,7 +23,7 @@ use std::time::Instant;
 use blaze_own::{
     DropWith, FixedString, FixedVec, LinearGuard, SharedAlloc, String, Vec,
     cap::{self, BTreeMap, VecDeque},
-    format_in, replace_linear,
+    replace_linear,
 };
 use blaze_quic::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, FinishError, ReadError,
@@ -154,7 +154,7 @@ fn session_request_debug_omits_headers_and_query() {
         user_agent: None,
         headers,
     };
-    assert!(!format_in!(alloc, "{request:?}").contains("private"));
+    assert!(!blaze_own::text::format(alloc, core::format_args!("{request:?}")).contains("private"));
 }
 
 /// How a session ended.
@@ -500,7 +500,7 @@ pub(super) fn error<'a>(
     step: Step,
     why: fmt::Arguments<'_>,
 ) -> Error<'a> {
-    Error { peer, step, why: format_in!(alloc, "{why}") }
+    Error { peer, step, why: blaze_own::text::format(alloc, core::format_args!("{why}")) }
 }
 
 fn handshake<'a>(
@@ -1332,15 +1332,15 @@ impl<'a> Endpoint<'a> {
 
     #[cfg(test)]
     pub(crate) fn raw_request_with_fin(&mut self, conn: ConnId, bytes: &[u8], fin: bool) -> StreamId {
-        self.with(conn, |conn, cx| {
-            let id = conn.quic.streams().open(Dir::Bi).expect("the peer allows a stream");
+        crate::must_ok(self.with(conn, |conn, cx| {
+            let id = crate::must_some(conn.quic.streams().open(Dir::Bi), "the peer allows a stream");
             let mut stream = Stream::new(Kind::Request, conn.alloc);
             stream.out.extend_from_slice(bytes);
             stream.fin = fin;
             with alloc = conn.alloc.local() { conn.streams.insert(id, stream); }
             conn.flush(id, cx);
             Ok(id)
-        }).unwrap()
+        }), "send raw request")
     }
 
     /// The peer of connection `conn`, while it is open.

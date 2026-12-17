@@ -23,7 +23,7 @@ use super::{
     driven::Driven,
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 const TAG: Tag = Tag(1);
 
@@ -36,7 +36,7 @@ pub(super) fn cfg(n: u64, boot: u64, root: &Frame) -> PlainConfig<&Frame> {
     let mut reads = Vec::new_in(root);
     reads.push(Namespace::LOCAL);
     PlainConfig {
-        dir: FileName::new("plain").expect("a name"),
+        dir: must_some(FileName::new("plain"), "store directory"),
         tags: n * TAGS,
         cap_bytes: u64::MAX,
         boot,
@@ -63,13 +63,13 @@ fn value(n: u32) -> Vec<u8> {
 /// A writer of boot 1 on a fresh simulation, committing each range of `commits` as one segment
 /// of `LOCAL` (no seal: an unsealed tail): the simulation back, and each commit's segment id.
 fn written(seed: u64, commits: &[core::ops::Range<u32>], root: &Frame) -> (Sim, Vec<u64>) {
-    let mut w = Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(0, 1, root), root).expect("the writer opens");
+    let mut w = must_ok(Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(0, 1, root), root), "open writer");
     let mut ids = Vec::new();
     for range in commits {
         for n in range.clone() {
-            w.put(key(n), Namespace::LOCAL, TAG, &value(n)).expect("a put");
+            must_ok(w.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put record");
         }
-        let committed = w.commit_with(&[]).expect("a commit");
+        let committed = must_ok(w.commit_with(&[]), "commit segment");
         assert_eq!(committed.segments.len(), 1, "one namespace, one segment");
         ids.push(committed.segments[0]);
     }
@@ -78,12 +78,12 @@ fn written(seed: u64, commits: &[core::ops::Range<u32>], root: &Frame) -> (Sim, 
 
 /// A reader process (`n`) of `boot` over `sim`, opened lazily, with `plant`.
 fn reader(sim: Sim, n: u64, boot: u64, plant: Plant, root: &Frame) -> Store<'_> {
-    Driven::planted(sim, Path::new("/sim"), cfg(n, boot, root), root, plant).expect("the reader opens")
+    must_ok(Driven::planted(sim, Path::new("/sim"), cfg(n, boot, root), root, plant), "open reader")
 }
 
 /// The bytes under `k` through get and got.
 fn read(d: &mut Store<'_>, k: &Key) -> Option<Vec<u8>> {
-    let found = d.get(k).expect("a get with no failure")?;
+    let found = must_ok(d.get(k), "read record")?;
     Some(d.got(found).bytes.to_vec())
 }
 
@@ -117,7 +117,7 @@ fn a_first_hit_checks_the_crash_tail_and_the_plant_serves_it_torn() {
     let root = test_root();
     let outcome = |plant: Plant| {
         let (mut sim, ids) = written(12, &[1..11], &root);
-        let file = FileName::new(&format!("plain/seg-{:016x}", ids[0])).unwrap();
+        let file = must_some(FileName::new(&format!("plain/seg-{:016x}", ids[0])), "first segment path");
         // The first payload's bytes; the index (past the payloads) is left whole. Through
         // `change`, not `rot`: the writer never synced, and `rot` changes only the durable
         // image, under the unsynced bytes that stay on top of it.
@@ -147,17 +147,17 @@ fn a_first_hit_checks_the_crash_tail_and_the_plant_serves_it_torn() {
 #[test]
 fn the_largest_segment_is_probed_first_and_a_root_answers_by_name() {
     let root = test_root();
-    let mut w = Driven::with(Sim::new(13, Faults::default()), Path::new("/sim"), cfg(0, 1, &root), &root).expect("the writer opens");
+    let mut w = must_ok(Driven::with(Sim::new(13, Faults::default()), Path::new("/sim"), cfg(0, 1, &root), &root), "open writer");
     for n in 100..103 {
-        w.put(key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
+        must_ok(w.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put small segment record");
     }
-    let first = w.root("shape", &[key(100)]).unwrap();
-    w.commit_with(&[]).unwrap();
+    let first = must_ok(w.root("shape", &[key(100)]), "set first shape root");
+    must_ok(w.commit_with(&[]), "commit small segment");
     for n in 200..230 {
-        w.put(key(n), Namespace::LOCAL, TAG, &value(n)).unwrap();
+        must_ok(w.put(key(n), Namespace::LOCAL, TAG, &value(n)), "put large segment record");
     }
-    let second = w.root("shape", &[key(200)]).unwrap();
-    w.commit_with(&[]).unwrap();
+    let second = must_ok(w.root("shape", &[key(200)]), "replace shape root");
+    must_ok(w.commit_with(&[]), "commit large segment");
     assert_ne!(first, second);
     let mut r = reader(w.into_driver(), 1, 1, Plant::None, &root);
     assert_eq!(read(&mut r, &key(201)), Some(value(201)));
@@ -179,7 +179,7 @@ fn a_miss_parks_and_map_all_checks_each_once() {
     assert_eq!(read(&mut r, &key(9999)), None);
     let after_miss = (r.mapped_of_named(), r.core().checks().full);
     assert_eq!(after_miss, ((3, 3), 0), "a miss checked a segment");
-    r.map_all_for_maintenance().unwrap();
+    must_ok(r.map_all_for_maintenance(), "map parked segments");
     assert!(r.core().whole());
     let checked = r.core().fully_checked().to_vec();
     let mut unique = checked.clone();
@@ -205,11 +205,11 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
         let mut r = reader(sim, 1, 1, Plant::None, &root);
         if map_first {
             r.driver().advance(core::time::Duration::from_secs(60));
-            r.map_all_for_maintenance().expect("map_all inside the grace");
+            must_ok(r.map_all_for_maintenance(), "map all inside the grace period");
         }
         r.driver().advance(core::time::Duration::from_nanos(GRACE_NS + 1));
         for id in &ids {
-            let file = FileName::new(&format!("plain/seg-{id:016x}")).unwrap();
+            let file = must_some(FileName::new(&format!("plain/seg-{id:016x}")), "segment path for unlink");
             r.driver().delete(&file);
         }
         let mut reads: Vec<Result<Option<Vec<u8>>, StoreError>> = Vec::new();
@@ -224,7 +224,7 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
     };
     let (reads, _) = held(true);
     for (n, got) in (1..4u32).chain(10..20).chain(30..36).zip(&reads) {
-        assert_eq!(got.as_ref().expect("mapped before unlink"), &Some(value(n)), "record {n} after the unlink, mapped in the grace");
+        assert_eq!(must_ok(got.as_ref(), "mapped before unlink"), &Some(value(n)), "record {n} after the unlink, mapped in the grace");
     }
     println!("holder: mapped in the grace, read {} of {} records after the files were unlinked", reads.len(), reads.len());
     let (reads, ids) = held(false);
@@ -239,8 +239,8 @@ fn a_holder_that_maps_all_in_the_grace_outlives_the_unlink_and_a_lazy_one_is_ref
 fn two_unknown_boot_ids_do_not_prove_an_unsealed_segment() {
     let root = test_root();
     let mut writer = reader(Sim::new(16, Faults::default()), 0, 0, Plant::None, &root);
-    writer.put(key(3), Namespace::LOCAL, TAG, &value(3)).expect("a put");
-    writer.commit_with(&[]).expect("a commit");
+    must_ok(writer.put(key(3), Namespace::LOCAL, TAG, &value(3)), "put record");
+    must_ok(writer.commit_with(&[]), "commit segment");
     let mut r = reader(writer.into_driver(), 1, 0, Plant::None, &root);
     assert_eq!(read(&mut r, &key(3)), Some(value(3)));
     assert_eq!(r.core().checks().full, 1);
@@ -255,7 +255,7 @@ fn a_first_hit_check_is_recorded_for_the_boot() {
     let mut r = reader(sim, 1, 2, Plant::None, &root);
     assert_eq!(read(&mut r, &key(3)), Some(value(3)));
     assert_eq!(r.core().checks().full, 1);
-    assert!(r.seal().unwrap(), "the check's stamp did not flip");
+    assert!(must_ok(r.seal(), "seal checked segment"), "the check's stamp did not flip");
     let mut next = reader(r.into_driver(), 2, 2, Plant::None, &root);
     assert_eq!(read(&mut next, &key(4)), Some(value(4)));
     assert_eq!(next.core().checks().full, 0, "a segment checked once this boot was checked again");

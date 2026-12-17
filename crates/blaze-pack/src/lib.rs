@@ -25,3 +25,21 @@ pub use crate::{
     pack::{Codec, File, FileBytes, FileEntry, Mode, PackRefused, PackView},
     plan::{Plan, PlanRefused, PlannedWithRegistries, Skip, SourceId, Unit},
 };
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}

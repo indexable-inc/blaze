@@ -104,6 +104,17 @@
       "files": [
         "crates/blaze-toml/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Replace 48 formatting macro calls and the Origin debug macro.",
+      "mechanism": "Use text::format and text::format_into with format_args! in tests and datetime lowering. Share an exhaustive five-variant name match between Debug and DebugForm. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-toml/src/doc.rs",
+        "crates/blaze-toml/src/lower.rs",
+        "crates/blaze-toml/src/tests.rs"
+      ]
     }
   ],
   "open": [],

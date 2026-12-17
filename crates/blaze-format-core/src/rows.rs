@@ -231,7 +231,11 @@ mod tests {
 
     use blaze_sim::Config;
 
-    use super::*;
+    use super::{
+        INTERPOLATIONS, Seeker, find_row, most_probes, order_by_prefix, prefix, prefix_in, seek_from,
+    };
+    use crate::must_ok;
+    use core::cmp::Ordering;
 
     /// SplitMix64's `i`th output from `start`.
     fn mix(start: u64, i: u64) -> u64 {
@@ -250,7 +254,7 @@ mod tests {
         let mut rows = Vec::with_capacity(keys.len() * WIDTH);
         for (i, key) in keys.iter().enumerate() {
             let mut row = [0xa5u8; WIDTH];
-            row[..AT].copy_from_slice(&u32::try_from(i).expect("small test table").to_le_bytes());
+            row[..AT].copy_from_slice(&must_ok(u32::try_from(i), "small test table").to_le_bytes());
             row[AT..AT + KEY].copy_from_slice(key);
             rows.extend_from_slice(&row);
         }
@@ -378,7 +382,7 @@ mod tests {
                 assert_eq!(got.is_ok(), held, "{key:x?}");
                 assert!(here <= most_probes(count), "{here} probes");
                 probes += here;
-                pages += u32::try_from(touched.len()).expect("pages bounded by probes");
+                pages += must_ok(u32::try_from(touched.len()), "pages bounded by probes");
                 lookups += 1;
             }
             (f64::from(probes) / f64::from(lookups), f64::from(pages) / f64::from(lookups))

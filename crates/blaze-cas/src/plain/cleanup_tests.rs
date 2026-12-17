@@ -47,7 +47,7 @@ use super::{
     format::aligned,
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 /// A tag no store owns: the test's own listing.
 const OWN: u64 = 1 << 60;
@@ -58,7 +58,7 @@ const CHECKOUTS: u64 = 4;
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn dir() -> FileName {
-    FileName::new("plain").expect("a name")
+    must_some(FileName::new("plain"), "a name")
 }
 
 fn cfg(n: u64, boot: u64, root: &Frame) -> PlainConfig<&Frame> {
@@ -93,7 +93,7 @@ fn value(n: u32) -> Vec<u8> {
 
 /// The record of checkout `c`'s slot `slot` at `version`.
 fn record(c: u64, slot: u32, version: u32) -> u32 {
-    u32::try_from(c).unwrap() * 100_000 + slot * 1_000 + version
+    must_ok(u32::try_from(c), "checkout fits in u32") * 100_000 + slot * 1_000 + version
 }
 
 /// splitmix64: the history's choices, from its seed.
@@ -227,7 +227,7 @@ fn next_step(w: &mut World<'_>, p: &mut Proc<'_>) {
                 let k = key(n);
                 w.model.insert(k, n);
                 if p.store.get(&k).is_none() {
-                    p.store.put(k, Namespace::LOCAL, TAG, &value(n)).expect("a put");
+                    must_ok(p.store.put(k, Namespace::LOCAL, TAG, &value(n)), "a put");
                 }
                 named.push(k);
             }
@@ -324,7 +324,7 @@ fn wave(w: &mut World<'_>, jobs: Vec<Job>, cut: Option<u64>) -> bool {
             if matches!(completion.done, Done::Contended) && procs.iter().any(|q| q.store.cleanup_holds_lock()) {
                 w.waits_on_cleanup += 1;
             }
-            let p = procs.iter_mut().find(|it| it.store.owns(completion.tag)).expect("a store asked for it");
+            let p = must_some(procs.iter_mut().find(|it| it.store.owns(completion.tag)), "a store asked for it");
             p.store.complete(completion, wall, &mut p.effects);
         }
     }
@@ -377,7 +377,7 @@ fn rooted(w: &World<'_>, r: &Store<'_>) ->Result<BTreeSet<Key>, String> {
         out.insert(root);
         let Some(got) = r.get(&root) else { return Err(format!("the root {name}'s record is gone")) };
         for k in got.bytes.chunks_exact(32) {
-            out.insert(Key(ContentId(k.try_into().expect("32 bytes"))));
+            out.insert(Key(ContentId(must_ok(k.try_into(), "32 bytes"))));
         }
     }
     Ok(out)
@@ -467,13 +467,14 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
         let mut jobs = Vec::new_in(Global);
         for _ in 0..per_wave {
             let c = rng.below(CHECKOUTS);
+            let checkout = &mut versions[must_ok(usize::try_from(c), "checkout fits in usize")];
             for _ in 0..2 {
-                let slot = usize::try_from(rng.below(u64::from(SLOTS))).unwrap();
-                let v = &mut versions[usize::try_from(c).unwrap()][slot];
+                let slot = must_ok(usize::try_from(rng.below(u64::from(SLOTS))), "slot fits in usize");
+                let v = &mut checkout[slot];
                 // Now and then back to an older version: a record reused by key, perhaps dead.
                 if *v > 0 && rng.below(4) == 0 { *v -= 1 } else { *v += 1 }
             }
-            let records = (0..SLOTS).map(|slot| record(c, slot, versions[usize::try_from(c).unwrap()][blaze_int::idx(slot)])).collect();
+            let records = (0..SLOTS).map(|slot| record(c, slot, checkout[blaze_int::idx(slot)])).collect();
             jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold: true });
             ran += 1;
         }
@@ -488,7 +489,7 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
         }
         if waves == 30 {
             // 25 minutes after the death: only its lease keeps its records.
-            let r = reader(&mut w).expect("the reader opens");
+            let r = must_ok(reader(&mut w), "the reader opens");
             dead_kept.0 = dead_records().into_iter().filter(|n| r.get(&key(*n)).map(|it| it.bytes.to_vec()) == Some(value(*n))).count();
         }
     }
@@ -503,8 +504,8 @@ fn history(seed: u64, plant: Plant, commands: u32, per_wave: u32, root: &Frame) 
     w.sim.advance(Duration::from_nanos(GRACE_NS) + Duration::from_secs(1));
     wave(&mut w, vec![Job::Reclaim], None);
     problems.extend(unreadable(&mut w));
-    let r = reader(&mut w).expect("the reader opens");
-    let dead = w.dead.expect("a command died holding its lease");
+    let r = must_ok(reader(&mut w), "the reader opens");
+    let dead = must_some(w.dead, "a command died holding its lease");
     let dead_lease_left = r.leases().iter().any(|(holder, _)| *holder == dead);
     dead_kept.1 = dead_records().into_iter().filter(|n| r.get(&key(*n)).is_some()).count();
     let short_root_left = r.roots_expiring().iter().any(|(name, _, _)| name == "short");
@@ -592,13 +593,13 @@ fn cut_history(plant: Plant, at: Option<u64>, power: bool, root: &Frame) -> (Vec
     let mut versions = [[0u32; blaze_int::idx(SLOTS)]; 2];
     let jobs_of = |rng: &mut Rng, versions: &mut [[u32; blaze_int::idx(SLOTS)]; 2], fold: bool| -> Vec<Job> {
         let mut jobs = Vec::new_in(Global);
-        for c in 0..2u64 {
+        for (c, checkout) in (0..2u64).zip(versions.iter_mut()) {
             for slot in 0..blaze_int::idx(SLOTS) {
                 if rng.below(2) == 0 {
-                    versions[usize::try_from(c).unwrap()][slot] += 1;
+                    checkout[slot] += 1;
                 }
             }
-            let records = (0..SLOTS).map(|slot| record(c, slot, versions[usize::try_from(c).unwrap()][blaze_int::idx(slot)])).collect();
+            let records = (0..SLOTS).map(|slot| record(c, slot, checkout[blaze_int::idx(slot)])).collect();
             jobs.push(Job::Answer { root: format!("checkout-{c}"), records, life_ns: ROOT_LIFE_NS, fold });
         }
         jobs

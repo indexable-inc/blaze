@@ -7,7 +7,7 @@ use core::fmt;
 use core::iter::repeat_n;
 
 use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
-use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec, cap, format_in};
+use blaze_own::{Alloc, CollectIn, DropWith, LinearGuard, String, Vec, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
@@ -99,12 +99,12 @@ fn typed_shortcuts_read_strictly_and_write() {
 
     let unknown = read(br#"{"suite": "u", "timeout": 1, "timout": 2}"#);
     let Err(FromJsonError::Shape(error)) = unknown else { panic!("an unknown field is refused") };
-    assert!(format_in!(heap(), "{error}").contains("unknown field \"timout\""), "{error}");
+    assert!(blaze_own::text::format(heap(), core::format_args!("{error}")).contains("unknown field \"timout\""), "{error}");
     let syntax = read(b"{\"suite\": ");
     assert!(matches!(syntax, Err(FromJsonError::Syntax(Error { at: 10, .. }))));
     let kind = read(br#"{"suite": "u", "timeout": "30"}"#);
     let Err(FromJsonError::Shape(error)) = kind else { panic!("text is no integer") };
-    assert_eq!(format_in!(heap(), "{error}"), "timeout: expected integer, found text");
+    assert_eq!(blaze_own::text::format(heap(), core::format_args!("{error}")), "timeout: expected integer, found text");
 }
 
 fn read(text: &str) -> V {
@@ -156,7 +156,8 @@ fn big_numbers_are_exact_or_refused() {
     assert_eq!(read("18446744073709551615").as_u64(), Some(u64::MAX));
     assert_eq!(read("-9223372036854775808").as_i64(), Some(i64::MIN));
     assert_eq!(compact(&V::Int(Int::from_i64(i64::MIN))), "-9223372036854775808");
-    assert_eq!(refused(format_in!(heap(), "{}", i128::MIN).as_bytes()).what, What::IntegerOutOfRange);
+    let minimum = blaze_own::text::format(heap(), core::format_args!("{}", i128::MIN));
+    assert_eq!(refused(minimum.as_bytes()).what, What::IntegerOutOfRange);
     assert_eq!(refused(b"18446744073709551616"), Error { at: 0, what: What::IntegerOutOfRange });
     assert_eq!(refused(b"[-9223372036854775809]"), Error { at: 1, what: What::IntegerOutOfRange });
     assert_eq!(refused(b"1e400"), Error { at: 0, what: What::FloatOutOfRange });
@@ -362,7 +363,7 @@ fn errors_carry_line_and_column() {
     assert_eq!(error.line_col(text.as_bytes()), (3, 3));
     assert_eq!(line_col(b"ab\ncd", 4), (2, 2));
     assert_eq!(line_col("é\nx".as_bytes(), 2), (1, 2), "columns count characters");
-    assert!(format_in!(heap(), "{error}").contains("byte"), "{error}");
+    assert!(blaze_own::text::format(heap(), core::format_args!("{error}")).contains("byte"), "{error}");
 }
 
 #[test]
@@ -445,7 +446,7 @@ fn what_json_cannot_say_is_refused_by_path() {
     assert_eq!(ok(to_string_in(&v, base64, heap())).as_str(), r#"{"a":[0,"aGk="]}"#);
     let nan = V::record(heap()).field("x y", &f64::NAN).build();
     let error = err(to_string_in(&nan, WriteOptions::COMPACT, heap()));
-    assert_eq!(format_in!(heap(), "{error}"), r#""x y": NaN has no JSON form"#);
+    assert_eq!(blaze_own::text::format(heap(), core::format_args!("{error}")), r#""x y": NaN has no JSON form"#);
     for x in [f64::INFINITY, f64::NEG_INFINITY] {
         let error = err(to_string_in(&V::Float(x), WriteOptions::COMPACT, heap()));
         assert_eq!(error.what, Unwritable::NonFinite(x));
@@ -459,9 +460,14 @@ fn the_reader_streams_events() {
     let mut seen = Vec::new_in(heap());
     while let Some(item) = ok(reader.next()) {
         let shown = match item.event {
-            Event::Key(k) | Event::Text(k) => format_in!(heap(), "{}:{}{}", item.at, k.raw(), if k.as_plain().is_some() { "" } else { "*" }),
+            Event::Key(k) | Event::Text(k) => {
+                let suffix = if k.as_plain().is_some() { "" } else { "*" };
+                blaze_own::text::format(heap(), core::format_args!("{}:{}{suffix}", item.at, k.raw()))
+            }
             Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) |
-            Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => format_in!(heap(), "{}:{:?}", item.at, item.event),
+            Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
+                blaze_own::text::format(heap(), core::format_args!("{}:{:?}", item.at, item.event))
+            }
         };
         seen.push(shown);
     }
@@ -519,7 +525,7 @@ fn draw_value(tape: &Tape, depth: u32) -> V {
 fn written(value: &V, options: WriteOptions, plant: impl Planted<JsonPlant>) -> Result<TestString, Broken<TripBroken>> {
     let a = heap();
     let out = with alloc = a { to_string_planted(value, options, plant) }
-        .map_err(|e| Broken::Harness(format_in!(heap(), "{e}").as_str().into()))?;
+        .map_err(|e| Broken::Harness(blaze_own::text::format(heap(), core::format_args!("{e}")).as_str().into()))?;
     let out = LinearGuard::new(out, |s: cap::String| s.drop_with(a));
     Ok(String::from_str_in(out.as_str(), heap()))
 }
@@ -533,16 +539,25 @@ fn round_trip(tape: &Tape, plant: impl Planted<JsonPlant> + Copy) -> Result<(), 
         match read_in(text.as_bytes(), Limits::SHIPPED, heap()) {
             Ok(back) if back == v => {}
             Ok(back) => {
-                return Err(Broken::Oracle(TripBroken::Differs { value: format_in!(heap(), "{v:?}"), back: format_in!(heap(), "{back:?}") }));
+                return Err(Broken::Oracle(TripBroken::Differs {
+                    value: blaze_own::text::format(heap(), core::format_args!("{v:?}")),
+                    back: blaze_own::text::format(heap(), core::format_args!("{back:?}")),
+                }));
             }
-            Err(error) => return Err(Broken::Oracle(TripBroken::Unread { value: format_in!(heap(), "{v:?}"), text, error })),
+            Err(error) => {
+                return Err(Broken::Oracle(TripBroken::Unread {
+                    value: blaze_own::text::format(heap(), core::format_args!("{v:?}")),
+                    text,
+                    error,
+                }));
+            }
         }
     }
     let text = written(&v, WriteOptions::COMPACT, plant)?;
     let mut out = String::new_in(heap());
     let mut writer = Writer::new_in(&mut out, heap());
-    let mut reader =
-        Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap()).map_err(|e| Broken::Harness(format_in!(heap(), "{e}").as_str().into()))?;
+    let mut reader = Reader::new_in(text.as_bytes(), Limits::SHIPPED, heap())
+        .map_err(|e| Broken::Harness(blaze_own::text::format(heap(), core::format_args!("{e}")).as_str().into()))?;
     while let Some(item) = reader.next().map_err(|error| Broken::Oracle(TripBroken::Reader { error }))? {
         writer.event(&item.event).map_err(|error| Broken::Oracle(TripBroken::Writer { error }))?;
     }
@@ -717,7 +732,7 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
                 false => Err(Broken::Oracle(CapBroken::NumberUnder { longest, most: limits.most_number_len })),
             }
         }
-        Err(error) => Err(wrong(format_in!(heap(), "{error}"))),
+        Err(error) => Err(wrong(blaze_own::text::format(heap(), core::format_args!("{error}")))),
         Ok(_) if len > limits.most_bytes || depth > limits.most_depth || longest > limits.most_number_len => {
             Err(wrong(String::from_str_in("read", heap())))
         }

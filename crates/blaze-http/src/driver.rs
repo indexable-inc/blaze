@@ -85,7 +85,7 @@ use blaze_core::{
     dgram::{Batch, DgramError, Ecn, Options as DgramOptions, Slots},
     sockopt::{Ask as SockAsk, UdpOptions},
 };
-use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, SharedAlloc, String, Vec, cap, format_in, format_into, replace_linear};
+use blaze_own::{Arc, BTreeMap, BTreeSet, DropWith, SharedAlloc, String, Vec, cap, replace_linear};
 
 use crate::{
     Client, Completion, ConnId, Error, Event, Io, Kind, NetDone, Request, RequestId, Scratch,
@@ -618,9 +618,9 @@ impl<'a> Loop<'a> {
 
     /// Why `what` on `conn` was not asked of the system.
     fn not_open(&self, conn: ConnId, what: &str) -> String<SharedAlloc<'a>> {
-        format_in!(self.alloc,
+        blaze_own::text::format(self.alloc, core::format_args!(
             "{conn:?} is not open in blaze-http's driver: a {what} asked before its connect completed or after its close (the client's driver contract)"
-        )
+        ))
     }
 
     fn driver_error(&self, url: String<SharedAlloc<'a>>, why: &str) -> Error<'a> {
@@ -736,7 +736,7 @@ impl<'a> Loop<'a> {
                         }
                         self.text("the name resolved to no address")
                     }
-                    NetDone::Unresolved(unresolved) => format_in!(self.alloc, "{unresolved}"),
+                    NetDone::Unresolved(unresolved) => blaze_own::text::format(self.alloc, core::format_args!("{unresolved}")),
                     NetDone::Failed(error) => self.text(&error.0),
                     NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
@@ -764,7 +764,10 @@ impl<'a> Loop<'a> {
                         }
                         Completion::Resolved { conn, addresses }
                     }
-                    NetDone::Unresolved(unresolved) => Completion::ResolveFailed { conn, why: format_in!(self.alloc, "{unresolved}") },
+                    NetDone::Unresolved(unresolved) => Completion::ResolveFailed {
+                        conn,
+                        why: blaze_own::text::format(self.alloc, core::format_args!("{unresolved}")),
+                    },
                     NetDone::Failed(error) => Completion::ResolveFailed { conn, why: self.text(&error.0) },
                     NetDone::Other(_) | NetDone::Bound { .. } | NetDone::Datagrams(_)
                         | NetDone::SentDatagrams(_) | NetDone::DatagramsFailed { .. } | NetDone::Fired
@@ -794,7 +797,7 @@ impl<'a> Loop<'a> {
                         tried.push_str("; ");
                     }
                     // Bound diagnostics per address, including driver-supplied error text.
-                    format_into!(&mut tried, "{at}: {:.256}", error.0);
+                    blaze_own::text::format_into(&mut tried, core::format_args!("{at}: {:.256}", error.0));
                     if let Some(next) = rest.next() {
                         self.connect(conn, next, rest, tried);
                     } else {

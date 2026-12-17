@@ -393,7 +393,8 @@ impl Verified {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Boot, ENTRY, FileName, Mapping, SIDECAR_ALLOC, Segment, StoreError, Unverified, Verified, format};
+    use crate::{must_ok, must_some};
     use blaze_ids::ContentId;
     use blaze_keyed::{exec::RecordRef, kind::{Namespace, Tag}};
 
@@ -402,21 +403,27 @@ mod tests {
         let first = RecordRef { key: ContentId([1; 32]), tag: Tag(1) };
         let second = RecordRef { key: ContentId([2; 32]), tag: Tag(1) };
         let mut bytes = Vec::new_in(SIDECAR_ALLOC);
-        let desc = format::seal_segment(Namespace::LOCAL, &[(first, b"a"), (second, b"b")], &mut bytes).unwrap();
-        let mut seg = Segment::of(&desc, u64::try_from(bytes.len()).unwrap());
+        let desc = must_ok(
+            format::seal_segment(Namespace::LOCAL, &[(first, b"a"), (second, b"b")], &mut bytes),
+            "seal original segment",
+        );
+        let mut seg = Segment::of(&desc, must_ok(u64::try_from(bytes.len()), "segment length"));
         seg.boot = 1;
         seg.sealed = true;
         let mut swapped = Vec::new_in(SIDECAR_ALLOC);
-        format::seal_segment(Namespace::LOCAL, &[(first, b"x"), (second, b"y")], &mut swapped).unwrap();
+        must_ok(
+            format::seal_segment(Namespace::LOCAL, &[(first, b"x"), (second, b"y")], &mut swapped),
+            "seal substituted segment",
+        );
         assert_eq!(bytes.len(), swapped.len());
-        let at = usize::try_from(desc.index_at).unwrap();
+        let at = must_ok(usize::try_from(desc.index_at), "index offset");
         let mut duplicate = bytes.clone();
         duplicate.copy_within(at..at + 32, at + ENTRY);
         let mut overlap = bytes.clone();
         overlap.copy_within(at + 32..at + 40, at + ENTRY + 32);
         for boot in [Boot(1), Boot(2)] {
             let prove = |data: &[u8]| {
-                let file = FileName::new("seg").unwrap();
+                let file = must_some(FileName::new("seg"), "segment file name");
                 Verified::from_row(Unverified::new(seg, file, Mapping::copy(data)), boot)
             };
             assert!(matches!(prove(&bytes), Ok(Ok(_))));

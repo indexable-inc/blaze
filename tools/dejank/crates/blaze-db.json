@@ -135,6 +135,21 @@
         "crates/blaze-db/src/record.rs",
         "crates/blaze-db/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Replace database test globs and fallible value extraction",
+      "mechanism": "Name the imports in the B+Tree, catalog, pager and record tests. Route 377 test assertions through caller-tracked helpers for successes, errors and optional values. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/lib.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/record.rs",
+        "crates/blaze-db/src/tests.rs"
+      ]
     }
   ],
   "open": [],

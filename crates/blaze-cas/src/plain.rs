@@ -256,7 +256,7 @@ mod tests;
 /// it; a bump frame frees nothing before that, which no test's assertion reads.
 #[cfg(test)]
 pub(crate) fn test_root() -> blaze_mem::Frame {
-    blaze_mem::Frame::new(blaze_mem::Tag::Store).expect("a test's frame")
+    crate::must_ok(blaze_mem::Frame::new(blaze_mem::Tag::Store), "a test's frame")
 }
 
 /// Why a test of the plain store drops a must-handle error on purpose

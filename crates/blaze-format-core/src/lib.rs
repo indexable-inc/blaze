@@ -1,6 +1,6 @@
 //! blaze v2's data format (docs/plan/design/bottom.md section 13): **the bytes in memory are the
 //! bytes on disk**. This crate is the part that defines and reads records, the checked
-//! little-endian [`cursor`] and the [`leb`] codec. Their writers and [`blaze_record!`] encoders
+//! little-endian [`cursor`] and the [`leb`] codec. Their writers and [`derive_record`] encoders
 //! append to `blaze_own::cap::Vec<u8>`. Use the same allocator for growth and teardown.
 //!
 //! A long-lived structure (a query's result, a pack of the store, the daemon's image) is a
@@ -65,6 +65,24 @@ extern crate alloc;
 // Tests use std's collections and printing; the crate itself never sees `std`.
 #[cfg(test)]
 extern crate std;
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
 
 pub mod cursor;
 pub mod declared;
