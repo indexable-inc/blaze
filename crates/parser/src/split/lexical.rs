@@ -52,9 +52,8 @@ pub fn split_top_level_chunks(source: &str, target: usize, mut emit: impl FnMut(
         let kind = token.kind;
         match kind {
             Whitespace | LineComment { .. } | BlockComment { .. } => continue,
-            // Only the edition-aware lexer understands Blaze interpolation and
-            // regex quoting. Leave that suffix whole instead of guessing.
-            UnknownPrefix if matches!(lexeme, "f" | "re") => break,
+            // Only the edition-aware lexer understands Blaze regex quoting.
+            UnknownPrefix if lexeme == "re" => break,
             // Re-lexing the name after '#' can expose a literal prefix.
             ForcedKeywordIdent | RawLifetime
                 if matches!(source.as_bytes().get(offset), Some(b'#' | b'"' | b'\'')) => break,
@@ -194,8 +193,18 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_string_after_f_allows_later_cuts() {
+        check(&[
+            r#"const S: &str = f"}; fn fake() {";"#,
+            " fn real() {}",
+            " struct Tail;",
+        ]);
+    }
+
+    #[test]
     fn edition_sensitive_prefixes_keep_ambiguous_suffixes_whole() {
         for tail in [
+            r###" const A: T = re#"a"; fn fake() {}"#; struct Real;"###,
             r###" const A: T = cr"abc\"; fn fake() {}"; struct Real;"###,
             r###" const A: T = cr#"a"; fn fake() {}"#; struct Real;"###,
             r###" const A: T = k#f"{ "; fn fake() {}" }"; struct Real;"###,

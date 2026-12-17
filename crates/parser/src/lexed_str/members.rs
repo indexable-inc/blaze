@@ -12,7 +12,7 @@
 //! attribute's braces are inside `#[..]`. A head this cannot read for certain is refused, its
 //! body lexed as any text is ([`State::Other`]): a `<` closed past zero, a contract clause
 //! (`requires`, `ensures`, `recommends`, `decreases`: blaze_verify's, which may hold a `<`
-//! that no `>` closes), a macro call at member level (`-> m!{..}`), an `=` at member level
+//! that no `>` closes), a macro call (`-> m!{..}`), an effect row (`/ {..}`, `! {..}`), an `=`
 //! (`const F: fn() = { .. };` is no `fn` item), and a `{` right after `->`. A `fn` met past a
 //! member's start (`impl Tr for fn() -> u8 { .. }`, `type F = fn();`) is no `fn` item.
 //!
@@ -204,7 +204,7 @@ impl Members {
                         return State::Other;
                     }
                     self.angles -= 1;
-                } else if (kind == EQ && self.state == State::Fn && self.angles == 0)
+                } else if (matches!(kind, EQ | SLASH) && self.state == State::Fn && self.angles == 0)
                     || (kind == BANG && (ident || (self.state == State::Fn && !after_arrow && self.angles == 0)))
                 {
                     return State::Other;

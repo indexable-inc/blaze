@@ -10,7 +10,7 @@ use syntax_tree::TextSize;
 
 use crate::ast::token_ext::marked_comment_contents;
 use crate::{
-    NodeOrToken, SmolStr, SyntaxElement, SyntaxElementChildren, SyntaxToken, T,
+    NodeOrToken, SmolStr, SyntaxElement, SyntaxElementChildren, SyntaxToken,
     ast::{
         self, AnyComment, AstNode, AstToken, CommentShape, HasAttrs, HasGenericArgs,
         HasGenericParams, HasName, HasTypeBounds, SyntaxNode, support,
@@ -80,7 +80,7 @@ fn into_comma(it: NodeOrToken<SyntaxNode, SyntaxToken>) -> Option<SyntaxToken> {
         NodeOrToken::Node(node) if node.kind() == SyntaxKind::ERROR => node.first_token()?,
         NodeOrToken::Node(_) => return None,
     };
-    (token.kind() == T![,]).then_some(token)
+    (token.kind() == SyntaxKind::COMMA).then_some(token)
 }
 
 impl ast::Abi {
@@ -393,13 +393,13 @@ impl ast::PathSegment {
     pub fn kind(&self) -> Option<PathSegmentKind> {
         if let Some(name) = self.name_ref() {
             let kind = name.token_kind();
-            return Some(if kind == T![Self] {
+            return Some(if kind == SyntaxKind::SELF_TYPE_KW {
                 PathSegmentKind::SelfTypeKw
-            } else if kind == T![self] {
+            } else if kind == SyntaxKind::SELF_KW {
                 PathSegmentKind::SelfKw
-            } else if kind == T![super] {
+            } else if kind == SyntaxKind::SUPER_KW {
                 PathSegmentKind::SuperKw
-            } else if kind == T![crate] {
+            } else if kind == SyntaxKind::CRATE_KW {
                 PathSegmentKind::CrateKw
             } else {
                 PathSegmentKind::Name(name)
@@ -513,7 +513,7 @@ impl ast::UseTreeList {
     pub fn comma(&self) -> impl Iterator<Item = SyntaxToken> {
         self.syntax()
             .children_with_tokens()
-            .filter_map(|it| it.into_token().filter(|it| it.kind() == T![,]))
+            .filter_map(|it| it.into_token().filter(|it| it.kind() == SyntaxKind::COMMA))
     }
 }
 
@@ -551,7 +551,7 @@ impl ast::Impl {
 impl ast::Trait {
     /// The `const` of `const trait Tr`, which the parser keeps as a modifier of the item.
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(self.syntax(), T![const])
+        support::token(self.syntax(), SyntaxKind::CONST_KW)
     }
 }
 
@@ -598,7 +598,7 @@ impl ast::Union {
 impl ast::RecordField {
     /// The `..` token of a structural record spread or open row-polymorphism tail (`..R`).
     pub fn dotdot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![..])
+        support::token(&self.syntax, SyntaxKind::DOT2)
     }
 
     /// Returns `true` iff this `RecordField` is a row tail / spread (`..R` with no field name).
@@ -1047,9 +1047,9 @@ impl ast::Module {
 
 // A range pattern accepts the historical inclusive `...` as well as `..=`.
 pub(crate) fn range_pat_op(kind: SyntaxKind) -> Option<RangeOp> {
-    if kind == T![..] {
+    if kind == SyntaxKind::DOT2 {
         Some(RangeOp::Exclusive)
-    } else if matches!(kind, T![..=] | T![...]) {
+    } else if matches!(kind, SyntaxKind::DOT2EQ | SyntaxKind::DOT3) {
         Some(RangeOp::Inclusive)
     } else {
         None
@@ -1095,14 +1095,14 @@ impl ast::TokenTree {
         self.syntax()
             .first_child_or_token()?
             .into_token()
-            .filter(|it| matches!(it.kind(), T!['{'] | T!['('] | T!['[']))
+            .filter(|it| matches!(it.kind(), SyntaxKind::L_CURLY | SyntaxKind::L_PAREN | SyntaxKind::L_BRACK))
     }
 
     pub fn right_delimiter_token(&self) -> Option<SyntaxToken> {
         self.syntax()
             .last_child_or_token()?
             .into_token()
-            .filter(|it| matches!(it.kind(), T!['}'] | T![')'] | T![']']))
+            .filter(|it| matches!(it.kind(), SyntaxKind::R_CURLY | SyntaxKind::R_PAREN | SyntaxKind::R_BRACK))
     }
 
     pub fn parent_meta(&self) -> Option<ast::Meta> {
@@ -1141,11 +1141,14 @@ impl ast::ArgList {
             if into_comma(it.clone()).is_some() {
                 if core::mem::take(&mut after_arg) { None } else { Some(None) }
             } else {
-                let expr = ast::Expr::cast(it.into_node()?);
-                if expr.is_some() {
-                    after_arg = true;
-                }
-                Some(expr)
+                let Some(arg) = ast::CallArg::cast(it.into_node()?) else {
+                    return Some(None);
+                };
+                after_arg = true;
+                Some(match arg {
+                    ast::CallArg::Positional(expr) => Some(expr),
+                    ast::CallArg::Named(field) => field.expr(),
+                })
             }
         })
     }
@@ -1232,7 +1235,7 @@ impl ast::OrPat {
             .children_with_tokens()
             .find(|it| !it.kind().is_trivia())
             .and_then(NodeOrToken::into_token)
-            .filter(|it| it.kind() == T![|])
+            .filter(|it| it.kind() == SyntaxKind::PIPE)
     }
 }
 
@@ -1282,7 +1285,7 @@ pub(crate) fn token_tree_next<N, T, Tree>(
         NodeOrToken::Node(node) => cast(node).map(NodeOrToken::Node),
         NodeOrToken::Token(token) => (!matches!(
             kind(&token),
-            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | T![')'] | T![']'] | T!['}']
+            SyntaxKind::WHITESPACE | SyntaxKind::COMMENT | SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY
         ))
         .then_some(NodeOrToken::Token(token)),
     })

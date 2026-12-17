@@ -9,8 +9,8 @@ use syntax_tree::Direction;
 
 use crate::{
     SyntaxError,
-    SyntaxKind::{BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
-    T, TextRange, TextSize, WalkEvent,
+    SyntaxKind::{self, BLOCK_EXPR, CONST, FN, INT_NUMBER, TYPE_ALIAS},
+    TextRange, TextSize, WalkEvent,
     view::{
         self as ast, AstNode, HasAttrs as _, HasVisibility as _, IsString as _, LiteralKind, Node,
         RangeItem as _, Token,
@@ -231,9 +231,9 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
     // alloc: a structure check for the fuzz harness
     let mut stack = Vec::new();
     for node in root.descendants_with_tokens() {
-        if node.kind() == T!['{'] {
+        if node.kind() == SyntaxKind::L_CURLY {
             stack.push(node);
-        } else if node.kind() == T!['}'] {
+        } else if node.kind() == SyntaxKind::R_CURLY {
             if let Some(pair) = stack.pop() {
                 assert_eq!(
                     node.parent(),
@@ -242,9 +242,18 @@ pub(crate) fn validate_block_structure(root: Node<'_>) {
                     root.text(),
                     root,
                 );
+                let valid_prefix = pair.prev_sibling_or_token().is_none_or(|prev| {
+                    if !pair.parent().is_some_and(|p| p.kind() == SyntaxKind::EFFECT_ROW) {
+                        return false;
+                    }
+                    let mut prefix = core::iter::successors(Some(prev), |s| s.prev_sibling_or_token())
+                        .filter(|s| !s.kind().is_trivia());
+                    prefix.next().and_then(|s| s.into_token()).is_some_and(|token| {
+                        matches!(token.kind(), SyntaxKind::SLASH | SyntaxKind::BANG)
+                    }) && prefix.next().is_none()
+                });
                 assert!(
-                    node.next_sibling_or_token().is_none()
-                        && pair.prev_sibling_or_token().is_none(),
+                    node.next_sibling_or_token().is_none() && valid_prefix,
                     "\nfloating curlies at {:?}\nfile:\n{}\nerror:\n{}\n",
                     node,
                     root.text(),
@@ -433,7 +442,7 @@ fn validate_trait_object_ty_plus(ty: ast::DynTraitType<'_>) -> Option<SyntaxErro
     let tbl = ty.type_bound_list()?;
     let more_than_one_bound = tbl.bounds().nth(1).is_some();
 
-    if more_than_one_bound && !matches!(preceding_token.kind(), T!['('] | T![<] | T![=]) {
+    if more_than_one_bound && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ) {
         Some(SyntaxError::new("ambiguous `+` in a type", ty.syntax().text_range()))
     } else {
         None
@@ -447,7 +456,7 @@ fn validate_impl_object_ty_plus(ty: ast::ImplTraitType<'_>) -> Option<SyntaxErro
     let tbl = ty.type_bound_list()?;
     let more_than_one_bound = tbl.bounds().nth(1).is_some();
 
-    if more_than_one_bound && !matches!(preceding_token.kind(), T!['('] | T![<] | T![=]) {
+    if more_than_one_bound && !matches!(preceding_token.kind(), SyntaxKind::L_PAREN | SyntaxKind::L_ANGLE | SyntaxKind::EQ) {
         Some(SyntaxError::new("ambiguous `+` in a type", ty.syntax().text_range()))
     } else {
         None
@@ -468,7 +477,7 @@ fn validate_const(const_: ast::Const<'_>, errors: &mut Vec<SyntaxError>) {
         .const_token()
         .and_then(|t| t.next_token())
         .and_then(|t| skip_trivia_token(t, Direction::Next))
-        .filter(|t| t.kind() == T![mut])
+        .filter(|t| t.kind() == SyntaxKind::MUT_KW)
     {
         errors.push(SyntaxError::new("const globals cannot be mutable", mut_token.text_range()));
     }

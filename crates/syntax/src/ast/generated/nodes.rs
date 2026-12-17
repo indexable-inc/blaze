@@ -2,7 +2,7 @@
 
 use crate::{
     SyntaxKind::{self, *},
-    SyntaxNode, SyntaxToken, T,
+    SyntaxNode, SyntaxToken,
     ast::{self, AstChildren, AstNode, support},
 };
 
@@ -49,12 +49,12 @@ impl AstNode for Abi {
 impl Abi {
     #[inline]
     pub fn extern_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![extern])
+        support::token(&self.syntax, SyntaxKind::EXTERN_KW)
     }
 
     #[inline]
     pub fn string_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![string])
+        support::token(&self.syntax, SyntaxKind::STRING)
     }
 }
 
@@ -101,12 +101,12 @@ impl AstNode for ArgList {
 impl ArgList {
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -165,17 +165,17 @@ impl ArrayExpr {
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 }
 
@@ -232,17 +232,17 @@ impl ArrayType {
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 }
 
@@ -291,22 +291,22 @@ impl AstNode for AsmClobberAbi {
 impl AsmClobberAbi {
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn clobber_abi_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![clobber_abi])
+        support::token(&self.syntax, SyntaxKind::CLOBBER_ABI_KW)
     }
 
     #[inline]
     pub fn string_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![string])
+        support::token(&self.syntax, SyntaxKind::STRING)
     }
 }
 
@@ -358,7 +358,7 @@ impl AsmConst {
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 }
 
@@ -405,27 +405,27 @@ impl AstNode for AsmDirSpec {
 impl AsmDirSpec {
     #[inline]
     pub fn in_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![in])
+        support::token(&self.syntax, SyntaxKind::IN_KW)
     }
 
     #[inline]
     pub fn inlateout_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![inlateout])
+        support::token(&self.syntax, SyntaxKind::INLATEOUT_KW)
     }
 
     #[inline]
     pub fn inout_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![inout])
+        support::token(&self.syntax, SyntaxKind::INOUT_KW)
     }
 
     #[inline]
     pub fn lateout_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![lateout])
+        support::token(&self.syntax, SyntaxKind::LATEOUT_KW)
     }
 
     #[inline]
     pub fn out_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![out])
+        support::token(&self.syntax, SyntaxKind::OUT_KW)
     }
 }
 
@@ -484,42 +484,42 @@ impl AsmExpr {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn asm_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![asm])
+        support::token(&self.syntax, SyntaxKind::ASM_KW)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn global_asm_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![global_asm])
+        support::token(&self.syntax, SyntaxKind::GLOBAL_ASM_KW)
     }
 
     #[inline]
     pub fn naked_asm_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![naked_asm])
+        support::token(&self.syntax, SyntaxKind::NAKED_ASM_KW)
     }
 }
 
@@ -571,7 +571,7 @@ impl AsmLabel {
 
     #[inline]
     pub fn label_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![label])
+        support::token(&self.syntax, SyntaxKind::LABEL_KW)
     }
 }
 
@@ -628,7 +628,7 @@ impl AsmOperandExpr {
 
     #[inline]
     pub fn fat_arrow_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=>])
+        support::token(&self.syntax, SyntaxKind::FAT_ARROW)
     }
 }
 
@@ -683,7 +683,7 @@ impl AsmOperandNamed {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 }
 
@@ -730,47 +730,47 @@ impl AstNode for AsmOption {
 impl AsmOption {
     #[inline]
     pub fn att_syntax_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![att_syntax])
+        support::token(&self.syntax, SyntaxKind::ATT_SYNTAX_KW)
     }
 
     #[inline]
     pub fn may_unwind_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![may_unwind])
+        support::token(&self.syntax, SyntaxKind::MAY_UNWIND_KW)
     }
 
     #[inline]
     pub fn nomem_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![nomem])
+        support::token(&self.syntax, SyntaxKind::NOMEM_KW)
     }
 
     #[inline]
     pub fn noreturn_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![noreturn])
+        support::token(&self.syntax, SyntaxKind::NORETURN_KW)
     }
 
     #[inline]
     pub fn nostack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![nostack])
+        support::token(&self.syntax, SyntaxKind::NOSTACK_KW)
     }
 
     #[inline]
     pub fn preserves_flags_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![preserves_flags])
+        support::token(&self.syntax, SyntaxKind::PRESERVES_FLAGS_KW)
     }
 
     #[inline]
     pub fn pure_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![pure])
+        support::token(&self.syntax, SyntaxKind::PURE_KW)
     }
 
     #[inline]
     pub fn raw_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![raw])
+        support::token(&self.syntax, SyntaxKind::RAW_KW)
     }
 
     #[inline]
     pub fn readonly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![readonly])
+        support::token(&self.syntax, SyntaxKind::READONLY_KW)
     }
 }
 
@@ -824,22 +824,22 @@ impl AsmOptions {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn options_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![options])
+        support::token(&self.syntax, SyntaxKind::OPTIONS_KW)
     }
 }
 
@@ -901,12 +901,12 @@ impl AsmRegOperand {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -958,7 +958,7 @@ impl AsmRegSpec {
 
     #[inline]
     pub fn string_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![string])
+        support::token(&self.syntax, SyntaxKind::STRING)
     }
 }
 
@@ -1010,7 +1010,7 @@ impl AsmSym {
 
     #[inline]
     pub fn sym_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![sym])
+        support::token(&self.syntax, SyntaxKind::SYM_KW)
     }
 }
 
@@ -1064,12 +1064,12 @@ impl AssocItemList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -1149,7 +1149,7 @@ impl AssocTypeArg {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 }
 
@@ -1201,22 +1201,22 @@ impl Attr {
 
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 }
 
@@ -1270,12 +1270,12 @@ impl AwaitExpr {
 
     #[inline]
     pub fn dot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![.])
+        support::token(&self.syntax, SyntaxKind::DOT)
     }
 
     #[inline]
     pub fn await_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![await])
+        support::token(&self.syntax, SyntaxKind::AWAIT_KW)
     }
 }
 
@@ -1329,7 +1329,7 @@ impl BecomeExpr {
 
     #[inline]
     pub fn become_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![become])
+        support::token(&self.syntax, SyntaxKind::BECOME_KW)
     }
 }
 
@@ -1435,37 +1435,37 @@ impl BlockExpr {
 
     #[inline]
     pub fn async_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![async])
+        support::token(&self.syntax, SyntaxKind::ASYNC_KW)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn gen_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![gen])
+        support::token(&self.syntax, SyntaxKind::GEN_KW)
     }
 
     #[inline]
     pub fn ghost_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ghost])
+        support::token(&self.syntax, SyntaxKind::GHOST_KW)
     }
 
     #[inline]
     pub fn move_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![move])
+        support::token(&self.syntax, SyntaxKind::MOVE_KW)
     }
 
     #[inline]
     pub fn proof_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![proof])
+        support::token(&self.syntax, SyntaxKind::PROOF_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -1517,7 +1517,7 @@ impl BoxPat {
 
     #[inline]
     pub fn box_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![box])
+        support::token(&self.syntax, SyntaxKind::BOX_KW)
     }
 }
 
@@ -1576,7 +1576,7 @@ impl BreakExpr {
 
     #[inline]
     pub fn break_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![break])
+        support::token(&self.syntax, SyntaxKind::BREAK_KW)
     }
 }
 
@@ -1685,7 +1685,7 @@ impl CastExpr {
 
     #[inline]
     pub fn as_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![as])
+        support::token(&self.syntax, SyntaxKind::AS_KW)
     }
 }
 
@@ -1737,27 +1737,27 @@ impl CfgAtom {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn false_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![false])
+        support::token(&self.syntax, SyntaxKind::FALSE_KW)
     }
 
     #[inline]
     pub fn ident_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ident])
+        support::token(&self.syntax, SyntaxKind::IDENT)
     }
 
     #[inline]
     pub fn string_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![string])
+        support::token(&self.syntax, SyntaxKind::STRING)
     }
 
     #[inline]
     pub fn true_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![true])
+        support::token(&self.syntax, SyntaxKind::TRUE_KW)
     }
 }
 
@@ -1814,22 +1814,22 @@ impl CfgAttrMeta {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn cfg_attr_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![cfg_attr])
+        support::token(&self.syntax, SyntaxKind::CFG_ATTR_KW)
     }
 }
 
@@ -1881,17 +1881,17 @@ impl CfgComposite {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn keyword(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ident])
+        support::token(&self.syntax, SyntaxKind::IDENT)
     }
 }
 
@@ -1943,22 +1943,22 @@ impl CfgMeta {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn cfg_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![cfg])
+        support::token(&self.syntax, SyntaxKind::CFG_KW)
     }
 }
 
@@ -2010,32 +2010,32 @@ impl CfgPredExpr {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn cfg_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![cfg])
+        support::token(&self.syntax, SyntaxKind::CFG_KW)
     }
 }
 
@@ -2087,32 +2087,32 @@ impl CfgPredPat {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn cfg_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![cfg])
+        support::token(&self.syntax, SyntaxKind::CFG_KW)
     }
 }
 
@@ -2160,6 +2160,11 @@ impl AstNode for ClosureExpr {
 
 impl ClosureExpr {
     #[inline]
+    pub fn effect_row(&self) -> Option<EffectRow> {
+        support::child(&self.syntax)
+    }
+
+    #[inline]
     pub fn for_binder(&self) -> Option<ForBinder> {
         support::child(&self.syntax)
     }
@@ -2176,27 +2181,27 @@ impl ClosureExpr {
 
     #[inline]
     pub fn async_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![async])
+        support::token(&self.syntax, SyntaxKind::ASYNC_KW)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn gen_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![gen])
+        support::token(&self.syntax, SyntaxKind::GEN_KW)
     }
 
     #[inline]
     pub fn move_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![move])
+        support::token(&self.syntax, SyntaxKind::MOVE_KW)
     }
 
     #[inline]
     pub fn static_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![static])
+        support::token(&self.syntax, SyntaxKind::STATIC_KW)
     }
 }
 
@@ -2253,37 +2258,37 @@ impl Const {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn underscore_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![_])
+        support::token(&self.syntax, SyntaxKind::UNDERSCORE)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn default_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![default])
+        support::token(&self.syntax, SyntaxKind::DEFAULT_KW)
     }
 
     #[inline]
     pub fn type_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![type])
+        support::token(&self.syntax, SyntaxKind::TYPE_KW)
     }
 }
 
@@ -2382,7 +2387,7 @@ impl ConstBlockPat {
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 }
 
@@ -2442,17 +2447,17 @@ impl ConstParam {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 }
 
@@ -2506,7 +2511,7 @@ impl ContinueExpr {
 
     #[inline]
     pub fn continue_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![continue])
+        support::token(&self.syntax, SyntaxKind::CONTINUE_KW)
     }
 }
 
@@ -2558,27 +2563,27 @@ impl DerefPat {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn deref_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![deref])
+        support::token(&self.syntax, SyntaxKind::DEREF_KW)
     }
 }
 
@@ -2625,12 +2630,12 @@ impl AstNode for DocComment {
 impl DocComment {
     #[inline]
     pub fn inner_doc_comment_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![inner_doc_comment])
+        support::token(&self.syntax, SyntaxKind::INNER_DOC_COMMENT)
     }
 
     #[inline]
     pub fn outer_doc_comment_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![outer_doc_comment])
+        support::token(&self.syntax, SyntaxKind::OUTER_DOC_COMMENT)
     }
 }
 
@@ -2682,7 +2687,95 @@ impl DynTraitType {
 
     #[inline]
     pub fn dyn_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![dyn])
+        support::token(&self.syntax, SyntaxKind::DYN_KW)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct EffectRow {
+    pub(crate) syntax: SyntaxNode,
+}
+
+impl core::fmt::Display for EffectRow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax(), f)
+    }
+}
+
+impl AstNode for EffectRow {
+    #[inline]
+    fn kind() -> SyntaxKind
+    where
+        Self: Sized,
+    {
+        EFFECT_ROW
+    }
+
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        kind == EFFECT_ROW
+    }
+
+    #[inline]
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(Self { syntax })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+
+impl EffectRow {
+    #[inline]
+    pub fn slash_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::SLASH)
+    }
+
+    #[inline]
+    pub fn excl_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::BANG)
+    }
+
+    #[inline]
+    pub fn l_curly_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
+    }
+
+    #[inline]
+    pub fn r_curly_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
+    }
+
+    #[inline]
+    pub fn pipe_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::PIPE)
+    }
+
+    #[inline]
+    pub fn dotdot_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.syntax, SyntaxKind::DOT2)
+    }
+
+    /// Direct names in source order, including any row variable.
+    #[inline]
+    pub fn effects(&self) -> AstChildren<NameRef> {
+        support::children(&self.syntax)
+    }
+
+    #[inline]
+    pub fn is_slash(&self) -> bool {
+        self.slash_token().is_some()
+    }
+
+    #[inline]
+    pub fn is_braced(&self) -> bool {
+        self.l_curly_token().is_some()
     }
 }
 
@@ -2739,7 +2832,7 @@ impl Enum {
 
     #[inline]
     pub fn enum_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![enum])
+        support::token(&self.syntax, SyntaxKind::ENUM_KW)
     }
 }
 
@@ -2791,7 +2884,7 @@ impl ExprStmt {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 }
 
@@ -2850,7 +2943,7 @@ impl ExternBlock {
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -2910,17 +3003,17 @@ impl ExternCrate {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn crate_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![crate])
+        support::token(&self.syntax, SyntaxKind::CRATE_KW)
     }
 
     #[inline]
     pub fn extern_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![extern])
+        support::token(&self.syntax, SyntaxKind::EXTERN_KW)
     }
 }
 
@@ -2974,12 +3067,12 @@ impl ExternItemList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -3038,7 +3131,7 @@ impl FieldExpr {
 
     #[inline]
     pub fn dot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![.])
+        support::token(&self.syntax, SyntaxKind::DOT)
     }
 }
 
@@ -3089,6 +3182,11 @@ impl AstNode for Fn {
 
 impl Fn {
     #[inline]
+    pub fn effect_row(&self) -> Option<EffectRow> {
+        support::child(&self.syntax)
+    }
+
+    #[inline]
     pub fn abi(&self) -> Option<Abi> {
         support::child(&self.syntax)
     }
@@ -3110,57 +3208,57 @@ impl Fn {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn async_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![async])
+        support::token(&self.syntax, SyntaxKind::ASYNC_KW)
     }
 
     #[inline]
     pub fn comptime_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![comptime])
+        support::token(&self.syntax, SyntaxKind::COMPTIME_KW)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn default_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![default])
+        support::token(&self.syntax, SyntaxKind::DEFAULT_KW)
     }
 
     #[inline]
     pub fn fn_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![fn])
+        support::token(&self.syntax, SyntaxKind::FN_KW)
     }
 
     #[inline]
     pub fn gen_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![gen])
+        support::token(&self.syntax, SyntaxKind::GEN_KW)
     }
 
     #[inline]
     pub fn proof_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![proof])
+        support::token(&self.syntax, SyntaxKind::PROOF_KW)
     }
 
     #[inline]
     pub fn safe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![safe])
+        support::token(&self.syntax, SyntaxKind::SAFE_KW)
     }
 
     #[inline]
     pub fn spec_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![spec])
+        support::token(&self.syntax, SyntaxKind::SPEC_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -3206,6 +3304,11 @@ impl AstNode for FnPtrType {
 
 impl FnPtrType {
     #[inline]
+    pub fn effect_row(&self) -> Option<EffectRow> {
+        support::child(&self.syntax)
+    }
+
+    #[inline]
     pub fn abi(&self) -> Option<Abi> {
         support::child(&self.syntax)
     }
@@ -3222,27 +3325,27 @@ impl FnPtrType {
 
     #[inline]
     pub fn async_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![async])
+        support::token(&self.syntax, SyntaxKind::ASYNC_KW)
     }
 
     #[inline]
     pub fn comptime_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![comptime])
+        support::token(&self.syntax, SyntaxKind::COMPTIME_KW)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn fn_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![fn])
+        support::token(&self.syntax, SyntaxKind::FN_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -3294,7 +3397,7 @@ impl ForBinder {
 
     #[inline]
     pub fn for_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![for])
+        support::token(&self.syntax, SyntaxKind::FOR_KW)
     }
 }
 
@@ -3348,17 +3451,17 @@ impl ForExpr {
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn for_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![for])
+        support::token(&self.syntax, SyntaxKind::FOR_KW)
     }
 
     #[inline]
     pub fn in_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![in])
+        support::token(&self.syntax, SyntaxKind::IN_KW)
     }
 }
 
@@ -3464,7 +3567,7 @@ impl FormatArgsArg {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 }
 
@@ -3518,32 +3621,32 @@ impl FormatArgsExpr {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn format_args_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![format_args])
+        support::token(&self.syntax, SyntaxKind::FORMAT_ARGS_KW)
     }
 }
 
@@ -3595,17 +3698,17 @@ impl GenericArgList {
 
     #[inline]
     pub fn coloncolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![::])
+        support::token(&self.syntax, SyntaxKind::COLON2)
     }
 
     #[inline]
     pub fn l_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![<])
+        support::token(&self.syntax, SyntaxKind::L_ANGLE)
     }
 
     #[inline]
     pub fn r_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![>])
+        support::token(&self.syntax, SyntaxKind::R_ANGLE)
     }
 }
 
@@ -3657,12 +3760,12 @@ impl GenericParamList {
 
     #[inline]
     pub fn l_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![<])
+        support::token(&self.syntax, SyntaxKind::L_ANGLE)
     }
 
     #[inline]
     pub fn r_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![>])
+        support::token(&self.syntax, SyntaxKind::R_ANGLE)
     }
 }
 
@@ -3769,17 +3872,17 @@ impl IdentPat {
 
     #[inline]
     pub fn at_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![@])
+        support::token(&self.syntax, SyntaxKind::AT)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 
     #[inline]
     pub fn ref_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ref])
+        support::token(&self.syntax, SyntaxKind::REF_KW)
     }
 }
 
@@ -3828,12 +3931,12 @@ impl AstNode for IfExpr {
 impl IfExpr {
     #[inline]
     pub fn else_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![else])
+        support::token(&self.syntax, SyntaxKind::ELSE_KW)
     }
 
     #[inline]
     pub fn if_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![if])
+        support::token(&self.syntax, SyntaxKind::IF_KW)
     }
 }
 
@@ -3889,32 +3992,32 @@ impl Impl {
 
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn default_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![default])
+        support::token(&self.syntax, SyntaxKind::DEFAULT_KW)
     }
 
     #[inline]
     pub fn for_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![for])
+        support::token(&self.syntax, SyntaxKind::FOR_KW)
     }
 
     #[inline]
     pub fn impl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![impl])
+        support::token(&self.syntax, SyntaxKind::IMPL_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -3966,7 +4069,7 @@ impl ImplRestriction {
 
     #[inline]
     pub fn impl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![impl])
+        support::token(&self.syntax, SyntaxKind::IMPL_KW)
     }
 }
 
@@ -4018,7 +4121,7 @@ impl ImplTraitType {
 
     #[inline]
     pub fn impl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![impl])
+        support::token(&self.syntax, SyntaxKind::IMPL_KW)
     }
 }
 
@@ -4065,17 +4168,17 @@ impl AstNode for IncludeBytesExpr {
 impl IncludeBytesExpr {
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn include_bytes_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![include_bytes])
+        support::token(&self.syntax, SyntaxKind::INCLUDE_BYTES_KW)
     }
 }
 
@@ -4124,17 +4227,17 @@ impl AstNode for IndexExpr {
 impl IndexExpr {
     #[inline]
     pub fn dot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![.])
+        support::token(&self.syntax, SyntaxKind::DOT)
     }
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 }
 
@@ -4181,7 +4284,7 @@ impl AstNode for InferType {
 impl InferType {
     #[inline]
     pub fn underscore_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![_])
+        support::token(&self.syntax, SyntaxKind::UNDERSCORE)
     }
 }
 
@@ -4231,12 +4334,12 @@ impl AstNode for ItemList {
 impl ItemList {
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -4293,7 +4396,7 @@ impl KeyValueMeta {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 }
 
@@ -4345,7 +4448,7 @@ impl Label {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 }
 
@@ -4397,7 +4500,7 @@ impl LetElse {
 
     #[inline]
     pub fn else_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![else])
+        support::token(&self.syntax, SyntaxKind::ELSE_KW)
     }
 }
 
@@ -4456,12 +4559,12 @@ impl LetExpr {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn let_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![let])
+        support::token(&self.syntax, SyntaxKind::LET_KW)
     }
 }
 
@@ -4530,32 +4633,32 @@ impl LetStmt {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn ghost_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ghost])
+        support::token(&self.syntax, SyntaxKind::GHOST_KW)
     }
 
     #[inline]
     pub fn let_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![let])
+        support::token(&self.syntax, SyntaxKind::LET_KW)
     }
 
     #[inline]
     pub fn super_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![super])
+        support::token(&self.syntax, SyntaxKind::SUPER_KW)
     }
 }
 
@@ -4602,7 +4705,7 @@ impl AstNode for Lifetime {
 impl Lifetime {
     #[inline]
     pub fn lifetime_ident_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![lifetime_ident])
+        support::token(&self.syntax, SyntaxKind::LIFETIME_IDENT)
     }
 }
 
@@ -4793,7 +4896,7 @@ impl LiteralPat {
 
     #[inline]
     pub fn minus_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![-])
+        support::token(&self.syntax, SyntaxKind::MINUS)
     }
 }
 
@@ -4848,7 +4951,7 @@ impl LoopExpr {
 
     #[inline]
     pub fn loop_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![loop])
+        support::token(&self.syntax, SyntaxKind::LOOP_KW)
     }
 }
 
@@ -4907,12 +5010,12 @@ impl MacroCall {
 
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 }
 
@@ -4963,7 +5066,7 @@ impl AstNode for MacroDef {
 impl MacroDef {
     #[inline]
     pub fn macro_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![macro])
+        support::token(&self.syntax, SyntaxKind::MACRO_KW)
     }
 }
 
@@ -5155,12 +5258,12 @@ impl MacroRules {
 
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 
     #[inline]
     pub fn macro_rules_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![macro_rules])
+        support::token(&self.syntax, SyntaxKind::MACRO_RULES_KW)
     }
 }
 
@@ -5323,12 +5426,12 @@ impl MatchArm {
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn fat_arrow_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=>])
+        support::token(&self.syntax, SyntaxKind::FAT_ARROW)
     }
 }
 
@@ -5382,12 +5485,12 @@ impl MatchArmList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -5446,17 +5549,17 @@ impl MatchExpr {
 
     #[inline]
     pub fn dot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![.])
+        support::token(&self.syntax, SyntaxKind::DOT)
     }
 
     #[inline]
     pub fn pipe_gt_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![|>])
+        support::token(&self.syntax, SyntaxKind::PIPE_GT)
     }
 
     #[inline]
     pub fn match_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![match])
+        support::token(&self.syntax, SyntaxKind::MATCH_KW)
     }
 }
 
@@ -5503,7 +5606,7 @@ impl AstNode for MatchGuard {
 impl MatchGuard {
     #[inline]
     pub fn if_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![if])
+        support::token(&self.syntax, SyntaxKind::IF_KW)
     }
 }
 
@@ -5564,7 +5667,7 @@ impl MethodCallExpr {
 
     #[inline]
     pub fn dot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![.])
+        support::token(&self.syntax, SyntaxKind::DOT)
     }
 }
 
@@ -5620,17 +5723,17 @@ impl Module {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn mod_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mod])
+        support::token(&self.syntax, SyntaxKind::MOD_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -5682,7 +5785,7 @@ impl MutRestriction {
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 }
 
@@ -5729,12 +5832,12 @@ impl AstNode for Name {
 impl Name {
     #[inline]
     pub fn ident_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ident])
+        support::token(&self.syntax, SyntaxKind::IDENT)
     }
 
     #[inline]
     pub fn self_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![self])
+        support::token(&self.syntax, SyntaxKind::SELF_KW)
     }
 }
 
@@ -5781,32 +5884,32 @@ impl AstNode for NameRef {
 impl NameRef {
     #[inline]
     pub fn Self_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![Self])
+        support::token(&self.syntax, SyntaxKind::SELF_TYPE_KW)
     }
 
     #[inline]
     pub fn crate_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![crate])
+        support::token(&self.syntax, SyntaxKind::CRATE_KW)
     }
 
     #[inline]
     pub fn ident_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ident])
+        support::token(&self.syntax, SyntaxKind::IDENT)
     }
 
     #[inline]
     pub fn int_number_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![int_number])
+        support::token(&self.syntax, SyntaxKind::INT_NUMBER)
     }
 
     #[inline]
     pub fn self_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![self])
+        support::token(&self.syntax, SyntaxKind::SELF_KW)
     }
 
     #[inline]
     pub fn super_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![super])
+        support::token(&self.syntax, SyntaxKind::SUPER_KW)
     }
 }
 
@@ -5853,7 +5956,7 @@ impl AstNode for NeverType {
 impl NeverType {
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 }
 
@@ -5900,12 +6003,12 @@ impl AstNode for NotNull {
 impl NotNull {
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 
     #[inline]
     pub fn null_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![null])
+        support::token(&self.syntax, SyntaxKind::NULL_KW)
     }
 }
 
@@ -5964,32 +6067,32 @@ impl OffsetOfExpr {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn offset_of_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![offset_of])
+        support::token(&self.syntax, SyntaxKind::OFFSET_OF_KW)
     }
 }
 
@@ -6041,7 +6144,7 @@ impl OrPat {
 
     #[inline]
     pub fn pipe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![|])
+        support::token(&self.syntax, SyntaxKind::PIPE)
     }
 }
 
@@ -6100,17 +6203,17 @@ impl Param {
 
     #[inline]
     pub fn comptime_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![comptime])
+        support::token(&self.syntax, SyntaxKind::COMPTIME_KW)
     }
 
     #[inline]
     pub fn dotdotdot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![...])
+        support::token(&self.syntax, SyntaxKind::DOT3)
     }
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 }
 
@@ -6167,22 +6270,22 @@ impl ParamList {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn pipe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![|])
+        support::token(&self.syntax, SyntaxKind::PIPE)
     }
 }
 
@@ -6236,12 +6339,12 @@ impl ParenExpr {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -6293,12 +6396,12 @@ impl ParenPat {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -6350,12 +6453,12 @@ impl ParenType {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -6407,17 +6510,17 @@ impl ParenthesizedArgList {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn coloncolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![::])
+        support::token(&self.syntax, SyntaxKind::COLON2)
     }
 }
 
@@ -6474,7 +6577,7 @@ impl Path {
 
     #[inline]
     pub fn coloncolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![::])
+        support::token(&self.syntax, SyntaxKind::COLON2)
     }
 }
 
@@ -6665,6 +6768,11 @@ impl AstNode for PathSegment {
 
 impl PathSegment {
     #[inline]
+    pub fn effect_row(&self) -> Option<EffectRow> {
+        support::child(&self.syntax)
+    }
+
+    #[inline]
     pub fn name_ref(&self) -> Option<NameRef> {
         support::child(&self.syntax)
     }
@@ -6691,7 +6799,7 @@ impl PathSegment {
 
     #[inline]
     pub fn coloncolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![::])
+        support::token(&self.syntax, SyntaxKind::COLON2)
     }
 }
 
@@ -6795,32 +6903,32 @@ impl PatternType {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn is_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![is])
+        support::token(&self.syntax, SyntaxKind::IS_KW)
     }
 
     #[inline]
     pub fn pattern_type_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![pattern_type])
+        support::token(&self.syntax, SyntaxKind::PATTERN_TYPE_KW)
     }
 }
 
@@ -6921,17 +7029,17 @@ impl PtrType {
 
     #[inline]
     pub fn star_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![*])
+        support::token(&self.syntax, SyntaxKind::STAR)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 }
 
@@ -7126,7 +7234,7 @@ impl RecordExprField {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 }
 
@@ -7185,17 +7293,17 @@ impl RecordExprFieldList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 
     #[inline]
     pub fn dotdot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![..])
+        support::token(&self.syntax, SyntaxKind::DOT2)
     }
 }
 
@@ -7261,17 +7369,17 @@ impl RecordField {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -7323,12 +7431,12 @@ impl RecordFieldList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -7439,7 +7547,7 @@ impl RecordPatField {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 }
 
@@ -7496,12 +7604,12 @@ impl RecordPatFieldList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -7555,22 +7663,22 @@ impl RefExpr {
 
     #[inline]
     pub fn amp_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![&])
+        support::token(&self.syntax, SyntaxKind::AMP)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 
     #[inline]
     pub fn raw_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![raw])
+        support::token(&self.syntax, SyntaxKind::RAW_KW)
     }
 }
 
@@ -7622,22 +7730,22 @@ impl RefPat {
 
     #[inline]
     pub fn amp_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![&])
+        support::token(&self.syntax, SyntaxKind::AMP)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 
     #[inline]
     pub fn pin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![pin])
+        support::token(&self.syntax, SyntaxKind::PIN_KW)
     }
 }
 
@@ -7694,12 +7802,12 @@ impl RefType {
 
     #[inline]
     pub fn amp_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![&])
+        support::token(&self.syntax, SyntaxKind::AMP)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 }
 
@@ -7748,12 +7856,12 @@ impl AstNode for Rename {
 impl Rename {
     #[inline]
     pub fn underscore_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![_])
+        support::token(&self.syntax, SyntaxKind::UNDERSCORE)
     }
 
     #[inline]
     pub fn as_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![as])
+        support::token(&self.syntax, SyntaxKind::AS_KW)
     }
 }
 
@@ -7802,7 +7910,7 @@ impl AstNode for RestPat {
 impl RestPat {
     #[inline]
     pub fn dotdot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![..])
+        support::token(&self.syntax, SyntaxKind::DOT2)
     }
 }
 
@@ -7859,7 +7967,7 @@ impl RetType {
 
     #[inline]
     pub fn thin_arrow_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![->])
+        support::token(&self.syntax, SyntaxKind::THIN_ARROW)
     }
 }
 
@@ -7913,7 +8021,7 @@ impl ReturnExpr {
 
     #[inline]
     pub fn return_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![return])
+        support::token(&self.syntax, SyntaxKind::RETURN_KW)
     }
 }
 
@@ -7960,17 +8068,17 @@ impl AstNode for ReturnTypeSyntax {
 impl ReturnTypeSyntax {
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn dotdot_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![..])
+        support::token(&self.syntax, SyntaxKind::DOT2)
     }
 }
 
@@ -8030,17 +8138,17 @@ impl SelfParam {
 
     #[inline]
     pub fn amp_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![&])
+        support::token(&self.syntax, SyntaxKind::AMP)
     }
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 }
 
@@ -8092,12 +8200,12 @@ impl SlicePat {
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 }
 
@@ -8149,12 +8257,12 @@ impl SliceType {
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 }
 
@@ -8206,27 +8314,27 @@ impl SpecClause {
 
     #[inline]
     pub fn decreases_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![decreases])
+        support::token(&self.syntax, SyntaxKind::DECREASES_KW)
     }
 
     #[inline]
     pub fn ensures_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![ensures])
+        support::token(&self.syntax, SyntaxKind::ENSURES_KW)
     }
 
     #[inline]
     pub fn invariant_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![invariant])
+        support::token(&self.syntax, SyntaxKind::INVARIANT_KW)
     }
 
     #[inline]
     pub fn recommends_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![recommends])
+        support::token(&self.syntax, SyntaxKind::RECOMMENDS_KW)
     }
 
     #[inline]
     pub fn requires_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![requires])
+        support::token(&self.syntax, SyntaxKind::REQUIRES_KW)
     }
 }
 
@@ -8276,12 +8384,12 @@ impl AstNode for SourceFile {
 impl SourceFile {
     #[inline]
     pub fn frontmatter_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![frontmatter])
+        support::token(&self.syntax, SyntaxKind::FRONTMATTER)
     }
 
     #[inline]
     pub fn shebang_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![shebang])
+        support::token(&self.syntax, SyntaxKind::SHEBANG)
     }
 }
 
@@ -8337,37 +8445,37 @@ impl Static {
 
     #[inline]
     pub fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![:])
+        support::token(&self.syntax, SyntaxKind::COLON)
     }
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn mut_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![mut])
+        support::token(&self.syntax, SyntaxKind::MUT_KW)
     }
 
     #[inline]
     pub fn safe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![safe])
+        support::token(&self.syntax, SyntaxKind::SAFE_KW)
     }
 
     #[inline]
     pub fn static_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![static])
+        support::token(&self.syntax, SyntaxKind::STATIC_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -8426,12 +8534,12 @@ impl StmtList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -8488,12 +8596,12 @@ impl Struct {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn struct_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![struct])
+        support::token(&self.syntax, SyntaxKind::STRUCT_KW)
     }
 }
 
@@ -8540,32 +8648,32 @@ impl AstNode for TokenTree {
 impl TokenTree {
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -8680,27 +8788,27 @@ impl Trait {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn auto_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![auto])
+        support::token(&self.syntax, SyntaxKind::AUTO_KW)
     }
 
     #[inline]
     pub fn trait_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![trait])
+        support::token(&self.syntax, SyntaxKind::TRAIT_KW)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -8752,12 +8860,12 @@ impl TryBlockModifier {
 
     #[inline]
     pub fn bikeshed_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![bikeshed])
+        support::token(&self.syntax, SyntaxKind::BIKESHED_KW)
     }
 
     #[inline]
     pub fn try_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![try])
+        support::token(&self.syntax, SyntaxKind::TRY_KW)
     }
 }
 
@@ -8811,7 +8919,7 @@ impl TryExpr {
 
     #[inline]
     pub fn question_mark_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![?])
+        support::token(&self.syntax, SyntaxKind::QUESTION)
     }
 }
 
@@ -8865,12 +8973,12 @@ impl TupleExpr {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -8977,12 +9085,12 @@ impl TupleFieldList {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -9034,12 +9142,12 @@ impl TuplePat {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -9096,12 +9204,12 @@ impl TupleStructPat {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -9153,12 +9261,12 @@ impl TupleType {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 }
 
@@ -9216,22 +9324,22 @@ impl TypeAlias {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn default_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![default])
+        support::token(&self.syntax, SyntaxKind::DEFAULT_KW)
     }
 
     #[inline]
     pub fn type_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![type])
+        support::token(&self.syntax, SyntaxKind::TYPE_KW)
     }
 }
 
@@ -9288,17 +9396,17 @@ impl TypeAnchor {
 
     #[inline]
     pub fn l_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![<])
+        support::token(&self.syntax, SyntaxKind::L_ANGLE)
     }
 
     #[inline]
     pub fn r_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![>])
+        support::token(&self.syntax, SyntaxKind::R_ANGLE)
     }
 
     #[inline]
     pub fn as_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![as])
+        support::token(&self.syntax, SyntaxKind::AS_KW)
     }
 }
 
@@ -9391,6 +9499,11 @@ impl AstNode for TypeBound {
 
 impl TypeBound {
     #[inline]
+    pub fn effect_row(&self) -> Option<EffectRow> {
+        support::child(&self.syntax)
+    }
+
+    #[inline]
     pub fn for_binder(&self) -> Option<ForBinder> {
         support::child(&self.syntax)
     }
@@ -9412,42 +9525,42 @@ impl TypeBound {
 
     #[inline]
     pub fn excl_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![!])
+        support::token(&self.syntax, SyntaxKind::BANG)
     }
 
     #[inline]
     pub fn l_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['['])
+        support::token(&self.syntax, SyntaxKind::L_BRACK)
     }
 
     #[inline]
     pub fn r_brack_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![']'])
+        support::token(&self.syntax, SyntaxKind::R_BRACK)
     }
 
     #[inline]
     pub fn question_mark_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![?])
+        support::token(&self.syntax, SyntaxKind::QUESTION)
     }
 
     #[inline]
     pub fn async_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![async])
+        support::token(&self.syntax, SyntaxKind::ASYNC_KW)
     }
 
     #[inline]
     pub fn const_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![const])
+        support::token(&self.syntax, SyntaxKind::CONST_KW)
     }
 
     #[inline]
     pub fn use_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![use])
+        support::token(&self.syntax, SyntaxKind::USE_KW)
     }
 
     #[inline]
     pub fn tilde_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![~])
+        support::token(&self.syntax, SyntaxKind::TILDE)
     }
 }
 
@@ -9550,7 +9663,7 @@ impl TypeParam {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 }
 
@@ -9599,7 +9712,7 @@ impl AstNode for UnderscoreExpr {
 impl UnderscoreExpr {
     #[inline]
     pub fn underscore_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![_])
+        support::token(&self.syntax, SyntaxKind::UNDERSCORE)
     }
 }
 
@@ -9656,7 +9769,7 @@ impl Union {
 
     #[inline]
     pub fn union_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![union])
+        support::token(&self.syntax, SyntaxKind::UNION_KW)
     }
 }
 
@@ -9715,37 +9828,37 @@ impl UnsafeBinderCastExpr {
 
     #[inline]
     pub fn pound_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![#])
+        support::token(&self.syntax, SyntaxKind::POUND)
     }
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn comma_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![,])
+        support::token(&self.syntax, SyntaxKind::COMMA)
     }
 
     #[inline]
     pub fn builtin_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![builtin])
+        support::token(&self.syntax, SyntaxKind::BUILTIN_KW)
     }
 
     #[inline]
     pub fn unwrap_binder_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unwrap_binder])
+        support::token(&self.syntax, SyntaxKind::UNWRAP_BINDER_KW)
     }
 
     #[inline]
     pub fn wrap_binder_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![wrap_binder])
+        support::token(&self.syntax, SyntaxKind::WRAP_BINDER_KW)
     }
 }
 
@@ -9882,7 +9995,7 @@ impl UnsafeBinderType {
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -9934,17 +10047,17 @@ impl UnsafeMeta {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn unsafe_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![unsafe])
+        support::token(&self.syntax, SyntaxKind::UNSAFE_KW)
     }
 }
 
@@ -9999,12 +10112,12 @@ impl Use {
 
     #[inline]
     pub fn semicolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![;])
+        support::token(&self.syntax, SyntaxKind::SEMICOLON)
     }
 
     #[inline]
     pub fn use_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![use])
+        support::token(&self.syntax, SyntaxKind::USE_KW)
     }
 }
 
@@ -10056,12 +10169,12 @@ impl UseBoundGenericArgs {
 
     #[inline]
     pub fn l_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![<])
+        support::token(&self.syntax, SyntaxKind::L_ANGLE)
     }
 
     #[inline]
     pub fn r_angle_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![>])
+        support::token(&self.syntax, SyntaxKind::R_ANGLE)
     }
 }
 
@@ -10123,12 +10236,12 @@ impl UseTree {
 
     #[inline]
     pub fn star_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![*])
+        support::token(&self.syntax, SyntaxKind::STAR)
     }
 
     #[inline]
     pub fn coloncolon_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![::])
+        support::token(&self.syntax, SyntaxKind::COLON2)
     }
 }
 
@@ -10180,12 +10293,12 @@ impl UseTreeList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -10246,12 +10359,12 @@ impl Variant {
 
     #[inline]
     pub fn eq_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![=])
+        support::token(&self.syntax, SyntaxKind::EQ)
     }
 
     #[inline]
     pub fn underscore_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![_])
+        support::token(&self.syntax, SyntaxKind::UNDERSCORE)
     }
 }
 
@@ -10303,12 +10416,12 @@ impl VariantList {
 
     #[inline]
     pub fn l_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['{'])
+        support::token(&self.syntax, SyntaxKind::L_CURLY)
     }
 
     #[inline]
     pub fn r_curly_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['}'])
+        support::token(&self.syntax, SyntaxKind::R_CURLY)
     }
 }
 
@@ -10360,7 +10473,7 @@ impl Visibility {
 
     #[inline]
     pub fn pub_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![pub])
+        support::token(&self.syntax, SyntaxKind::PUB_KW)
     }
 }
 
@@ -10412,17 +10525,17 @@ impl VisibilityInner {
 
     #[inline]
     pub fn l_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T!['('])
+        support::token(&self.syntax, SyntaxKind::L_PAREN)
     }
 
     #[inline]
     pub fn r_paren_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![')'])
+        support::token(&self.syntax, SyntaxKind::R_PAREN)
     }
 
     #[inline]
     pub fn in_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![in])
+        support::token(&self.syntax, SyntaxKind::IN_KW)
     }
 }
 
@@ -10474,7 +10587,7 @@ impl WhereClause {
 
     #[inline]
     pub fn where_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![where])
+        support::token(&self.syntax, SyntaxKind::WHERE_KW)
     }
 }
 
@@ -10587,7 +10700,7 @@ impl WhileExpr {
 
     #[inline]
     pub fn while_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![while])
+        support::token(&self.syntax, SyntaxKind::WHILE_KW)
     }
 }
 
@@ -10634,7 +10747,7 @@ impl AstNode for WildcardPat {
 impl WildcardPat {
     #[inline]
     pub fn underscore_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![_])
+        support::token(&self.syntax, SyntaxKind::UNDERSCORE)
     }
 }
 
@@ -10688,12 +10801,12 @@ impl YeetExpr {
 
     #[inline]
     pub fn do_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![do])
+        support::token(&self.syntax, SyntaxKind::DO_KW)
     }
 
     #[inline]
     pub fn yeet_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![yeet])
+        support::token(&self.syntax, SyntaxKind::YEET_KW)
     }
 }
 
@@ -10747,7 +10860,7 @@ impl YieldExpr {
 
     #[inline]
     pub fn yield_token(&self) -> Option<SyntaxToken> {
-        support::token(&self.syntax, T![yield])
+        support::token(&self.syntax, SyntaxKind::YIELD_KW)
     }
 }
 

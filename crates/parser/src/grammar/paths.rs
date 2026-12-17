@@ -104,14 +104,16 @@ fn path_segment<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, first: bool) -> Opti
         // test_err angled_path_without_qual
         // type X = <()>;
         // type Y = <A as B>;
-        types::type_(p);
-        if p.eat(AS_KW) {
-            if is_use_path_start(p) {
-                types::path_type_bounds(p, true);
-            } else {
-                p.error("expected a trait");
+        p.without_cast_type(|p| {
+            types::type_(p);
+            if p.eat(AS_KW) {
+                if is_use_path_start(p) {
+                    types::path_type_bounds(p, true);
+                } else {
+                    p.error("expected a trait");
+                }
             }
-        }
+        });
         p.expect_token(R_ANGLE);
         m.complete(p, TYPE_ANCHOR);
         if !p.at(COLON2) {
@@ -215,6 +217,7 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
         });
         m.complete(p, PARENTHESIZED_ARG_LIST);
         opt_ret_type(p);
+        types::opt_slash_effect_row(p);
     }
 }
 

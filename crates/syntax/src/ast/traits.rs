@@ -2,7 +2,7 @@
 //!
 //! The implementations are usually trivial, and live in generated.rs
 use crate::{
-    Either, SyntaxKind, SyntaxNode, SyntaxToken, T,
+    Either, SyntaxKind, SyntaxNode, SyntaxToken,
     ast::{self, AstChildren, AstNode, support},
 };
 
@@ -65,7 +65,7 @@ pub trait HasTypeBounds: AstNode {
     }
 
     fn colon_token(&self) -> Option<SyntaxToken> {
-        support::token(self.syntax(), T![:])
+        support::token(self.syntax(), SyntaxKind::COLON)
     }
 }
 

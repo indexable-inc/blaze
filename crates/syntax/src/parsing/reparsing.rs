@@ -24,7 +24,7 @@ use syntax_tree::{FlatTree, Language, Splice, Text};
 use crate::{
     AstNode, SyntaxError,
     SyntaxKind::{self, *},
-    SyntaxTreeBuilder, T, TextRange, TextSize, ast,
+    SyntaxTreeBuilder, TextRange, TextSize, ast,
     parsing::{build_node, lexer_errors, reparse_node},
     syntax_node::RustLanguage,
 };
@@ -558,12 +558,12 @@ impl Edit<'_> {
                 (0..before).rev().find(|&it| self.is_leaf(it) && !self.kind(it).is_trivia())
             };
             let mut preceding = previous(at);
-            if let Some(close) = preceding.filter(|&it| self.kind(it) == T!['}']) {
+            if let Some(close) = preceding.filter(|&it| self.kind(it) == SyntaxKind::R_CURLY) {
                 preceding = self.tree.parent(close).and_then(previous);
             }
-            if preceding.filter(|&it| self.kind(it) == T![match])
+            if preceding.filter(|&it| self.kind(it) == SyntaxKind::MATCH_KW)
                 .and_then(previous)
-                .map_or(false, |it| self.kind(it) == T![|>])
+                .map_or(false, |it| self.kind(it) == SyntaxKind::PIPE_GT)
             {
                 return None;
             }
@@ -632,7 +632,7 @@ impl Edit<'_> {
             .find(|&it| {
                 let kind = self.kind(it);
                 seen += usize::from(!kind.is_trivia());
-                seen >= AFTER_ITEM && !kind.is_trivia() && !matches!(kind, INT_NUMBER | T![.])
+                seen >= AFTER_ITEM && !kind.is_trivia() && !matches!(kind, INT_NUMBER | SyntaxKind::DOT)
             })
             .map_or(tree.source().len(), |it| usize::from(tree.range(it).end()));
         // A `{ ... }` list's parse takes the tokens up to the `}` closing it: a `{` left open
@@ -712,7 +712,7 @@ impl Edit<'_> {
         let (tree, source) = (self.tree, self.tree.source());
         let range = tree.range(at);
         let bound =
-            |it: &u32| !matches!(self.kind(*it), INT_NUMBER | T![.] | T![#] | T![-] | WHITESPACE);
+            |it: &u32| !matches!(self.kind(*it), INT_NUMBER | SyntaxKind::DOT | SyntaxKind::POUND | SyntaxKind::MINUS | WHITESPACE);
         // A lazy node bounds at its last token, a `}`, or its first, a `{`: its body is not
         // lexed again.
         let before = (0..at).rev().filter(|&it| self.is_leaf(it)).find(bound).map_or(
@@ -795,7 +795,7 @@ fn leading_trivia<'a>(
 /// none of the tokens that make a block's parse take a brace as a plain token
 /// ([`parser::lazy_block_len`]).
 pub(crate) fn braced(lexed: &LexedStr<'_>, edition: Edition) -> bool {
-    if lexed.is_empty() || lexed.kind(0) != T!['{'] || lexed.kind(lexed.len() - 1) != T!['}'] {
+    if lexed.is_empty() || lexed.kind(0) != SyntaxKind::L_CURLY || lexed.kind(lexed.len() - 1) != SyntaxKind::R_CURLY {
         return false;
     }
     let input = lexed.to_input(edition);
@@ -809,9 +809,9 @@ fn unpaired_curlies(lexed: &LexedStr<'_>) -> (bool, bool) {
     let (mut open, mut stray) = (0usize, false);
     for at in 0..lexed.len() {
         let kind = lexed.kind(at);
-        if kind == T!['{'] {
+        if kind == SyntaxKind::L_CURLY {
             open += 1;
-        } else if kind == T!['}'] {
+        } else if kind == SyntaxKind::R_CURLY {
             if open == 0 {
                 stray = true;
             } else {

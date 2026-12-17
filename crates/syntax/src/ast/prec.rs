@@ -1,7 +1,7 @@
 //! Precedence representation.
 
 use crate::{
-    AstNode, Direction, SyntaxNode, T,
+    AstNode, Direction, SyntaxKind, SyntaxNode,
     algo::skip_trivia_token,
     ast::{self, BinaryOp, Expr, HasArgList, RangeItem},
 };
@@ -375,7 +375,7 @@ impl Expr {
                         return true;
                     }
                 }
-                return self.syntax().last_token().map_or(false, |t| t.kind() == T!['}']);
+                return self.syntax().last_token().map_or(false, |t| t.kind() == SyntaxKind::R_CURLY);
             }
         }
         false
@@ -486,7 +486,7 @@ impl Expr {
             .and_then(|node| next_token_of(&node))
             .map(|token| token.kind());
         if self.precedence() == ExprPrecedence::Jump
-            && matches!(next_kind(), Some(T![||] | T![|>] | T![&&]))
+            && matches!(next_kind(), Some(SyntaxKind::PIPE2 | SyntaxKind::PIPE_GT | SyntaxKind::AMP2))
         {
             return true;
         }
@@ -495,7 +495,7 @@ impl Expr {
         if let ast::Expr::CastExpr(it) = self {
             if it.ty().and_then(|ty| ty.syntax().last_token())
                 .and_then(|token| ast::NameLike::cast(token.parent()?)).is_some()
-                && matches!(next_kind(), Some(T![<] | T![<<]))
+                && matches!(next_kind(), Some(SyntaxKind::L_ANGLE | SyntaxKind::SHL))
             {
                 return true;
             }

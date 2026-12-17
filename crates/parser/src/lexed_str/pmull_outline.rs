@@ -464,14 +464,21 @@ mod tests {
     }
 
     #[test]
-    fn blaze_literals_keep_the_following_body_visible() {
+    fn f_prefix_uses_ordinary_rust_string_boundaries() {
+        for expr in [
+            r#"x+f"{"}"}""#,
+            r#"x-f"{f"{ "{" }"}""#,
+        ] {
+            at_boundaries(&format!("{{ {expr} }}"), " {}");
+        }
+    }
+
+    #[test]
+    fn regex_literals_keep_the_following_body_visible() {
         for expr in [
             r##"re#"[}]"#"##,
             r##"re#"["}]"#"##,
             r#"re"\""#,
-            r#"x+f"{"}"}""#,
-            r#"x-f"{f"{ "{" }"}""#,
-            r##"f"{re#"["}]"#}""##,
         ] {
             for pad in [0, 48, 49, 50, 51, 52, 114] {
                 let padding = " ".repeat(pad);

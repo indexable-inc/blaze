@@ -1,28 +1,18 @@
-//! Shared by the body skipper and parser. Each supplies its own exact Rust
-//! cursor for expression tokens, so neither lexer needs to depend on the other.
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Kind {
-    Interpolated,
-    Regex,
-}
+//! Raw regex boundaries shared by the token lexer and the outline scanner.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Error {
     Unterminated,
     TooManyHashes,
-    DepthLimit,
-    NoProgress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Literal {
-    pub(crate) kind: Kind,
     pub(crate) len: usize,
     pub(crate) error: Option<Error>,
 }
 
-fn regex_literal(bytes: &[u8]) -> Option<Literal> {
+pub(crate) fn scan(bytes: &[u8]) -> Option<Literal> {
     if !bytes.starts_with(b"re") {
         return None;
     }
@@ -41,112 +31,10 @@ fn regex_literal(bytes: &[u8]) -> Option<Literal> {
     while let Some(offset) = bytes.get(at..)?.iter().position(|&b| b == b'"') {
         at += offset + 1;
         if bytes.get(at..)?.starts_with(hashes) {
-            return Some(Literal { kind: Kind::Regex, len: at + hashes.len(), error });
+            return Some(Literal { len: at + hashes.len(), error });
         }
     }
-    Some(Literal { kind: Kind::Regex, len: bytes.len(), error: error.or(Some(Error::Unterminated)) })
-}
-
-// One frame per f-string. Ordinary brace nesting only increments a counter
-// bounded by the number of bytes consumed in that frame.
-#[derive(Clone, Copy)]
-enum Frame {
-    Text,
-    Expression(usize),
-}
-
-const MAX_STRINGS: usize = 128;
-
-/// At a token boundary in 2021 or later, recognize f-strings and (from
-/// 2024) raw regexes. The cursor must report the full byte length of one
-/// Rust token. On an incomplete scan, keep the unresolved suffix opaque.
-pub(crate) fn scan(text: &str, regex: bool, mut token_len: impl FnMut(&str) -> usize) -> Option<Literal> {
-    let bytes = text.as_bytes();
-    if !bytes.starts_with(b"f\"") {
-        return if regex { regex_literal(bytes) } else { None };
-    }
-    let incomplete = |error| Some(Literal {
-        kind: Kind::Interpolated,
-        len: bytes.len(),
-        error: Some(error),
-    });
-    let mut frames = [Frame::Text; MAX_STRINGS];
-    let mut top = 0;
-    let mut at = 2;
-    let mut error = None;
-    while let Some(&byte) = bytes.get(at) {
-        let Some(frame) = frames.get_mut(top) else {
-            return incomplete(Error::DepthLimit);
-        };
-        match *frame {
-            Frame::Text => match byte {
-                b'\\' if bytes.get(at + 1..at + 3) == Some(b"u{") => {
-                    at += 3;
-                    while bytes.get(at).is_some_and(|&b| !matches!(b, b'}' | b'"')) {
-                        at += 1;
-                    }
-                    if bytes.get(at) == Some(&b'}') {
-                        at += 1;
-                    }
-                }
-                b'\\' => at = (at + 2).min(bytes.len()),
-                b'"' => {
-                    at += 1;
-                    if top == 0 {
-                        return Some(Literal { kind: Kind::Interpolated, len: at, error });
-                    }
-                    top -= 1;
-                }
-                b'{' | b'}' if bytes.get(at + 1) == Some(&byte) => at += 2,
-                b'{' => {
-                    *frame = Frame::Expression(1);
-                    at += 1;
-                }
-                _ => at += 1,
-            },
-            Frame::Expression(depth) => match byte {
-                b'{' => {
-                    *frame = Frame::Expression(depth + 1);
-                    at += 1;
-                }
-                b'}' => {
-                    *frame = if depth == 1 { Frame::Text } else { Frame::Expression(depth - 1) };
-                    at += 1;
-                }
-                // Match outer token recovery. The parser splits k#ident even
-                // when it diagnoses the forced keyword. Only before 2024
-                // (the regex gate) does it also split a guarded prefix.
-                b'k' if bytes.get(at + 1) == Some(&b'#') => at += 1,
-                b'#' if !regex => at += 1,
-                b'f' if bytes.get(at + 1) == Some(&b'"') => {
-                    top += 1;
-                    let Some(next) = frames.get_mut(top) else {
-                        return incomplete(Error::DepthLimit);
-                    };
-                    *next = Frame::Text;
-                    at += 2;
-                }
-                _ => {
-                    let Some(rest) = text.get(at..) else {
-                        return incomplete(Error::NoProgress);
-                    };
-                    if regex && byte == b'r' {
-                        if let Some(literal) = regex_literal(rest.as_bytes()) {
-                            error = error.or(literal.error);
-                            at += literal.len;
-                            continue;
-                        }
-                    }
-                    let len = token_len(rest);
-                    if len == 0 || !rest.is_char_boundary(len) {
-                        return incomplete(Error::NoProgress);
-                    }
-                    at += len;
-                }
-            },
-        }
-    }
-    incomplete(Error::Unterminated)
+    Some(Literal { len: bytes.len(), error: error.or(Some(Error::Unterminated)) })
 }
 
 #[cfg(test)]
@@ -154,51 +42,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expression_prefixes_follow_outer_token_recovery() {
-        let token_len = |rest: &str| {
-            let mut cursor = rustc_lexer::Cursor::new(rest, rustc_lexer::FrontmatterAllowed::No);
-            cursor.advance_token();
-            rest.len() - cursor.as_str().len()
-        };
-        let forced = r##"f"{k#re#"x"}"#}""##;
-        let guarded = r##"f"{#"}"}""##;
-        for (text, regex, end) in [
-            (forced, true, forced.len()),
-            (guarded, false, guarded.len()),
-            (guarded, true, guarded.len() - 2),
-        ] {
-            let Some(literal) = scan(text, regex, token_len) else {
-                panic!("expected a literal in {text:?}");
-            };
-            assert_eq!(literal.error, None);
-            assert_eq!(literal.len, end);
+    fn only_regex_prefixes_are_opaque() {
+        assert_eq!(scan(br#"f"{x}""#), None);
+        assert_eq!(scan(br#"r"{x}""#), None);
+        for literal in [r#"re"{x}""#, r###"re##"x"#y"##"###] {
+            assert_eq!(
+                scan(format!("{literal} tail").as_bytes()),
+                Some(Literal { len: literal.len(), error: None }),
+            );
         }
     }
 
     #[test]
-    fn interpolation_rejects_invalid_cursor_progress() {
-        let text = "f\"{é}\"";
-        for len in [0, 1, usize::MAX] {
-            let Some(literal) = scan(text, true, |_| len) else {
-                panic!("expected a literal for token length {len}");
-            };
-            assert_eq!(literal.error, Some(Error::NoProgress));
-            assert_eq!(literal.len, text.len());
-        }
-    }
-
-    #[test]
-    fn nested_strings_stop_at_the_frame_limit() {
-        let mut bytes = [0; MAX_STRINGS * 3 + 2];
-        for frame in bytes.chunks_exact_mut(3) {
-            frame.copy_from_slice(b"f\"{");
-        }
-        bytes[MAX_STRINGS * 3..].copy_from_slice(b"f\"");
-        let Ok(text) = core::str::from_utf8(&bytes) else { panic!("expected ASCII input") };
-        let Some(literal) = scan(text, true, |_| unreachable!()) else {
-            panic!("expected a nested literal");
-        };
-        assert_eq!(literal.error, Some(Error::DepthLimit));
-        assert_eq!(literal.len, text.len());
+    fn missing_or_oversized_delimiters_are_diagnosed() {
+        let partial = br##"re#"x""##;
+        assert_eq!(
+            scan(partial),
+            Some(Literal { len: partial.len(), error: Some(Error::Unterminated) }),
+        );
+        let hashes = "#".repeat(256);
+        let long = format!("re{hashes}\"x\"{hashes}");
+        assert_eq!(
+            scan(long.as_bytes()),
+            Some(Literal { len: long.len(), error: Some(Error::TooManyHashes) }),
+        );
     }
 }

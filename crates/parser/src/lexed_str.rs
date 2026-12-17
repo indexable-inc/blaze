@@ -20,7 +20,6 @@ mod classify;
 #[cfg(test)]
 mod differential;
 mod members;
-// Keep this scanner in sync with blaze-lex's opaque module.
 mod opaque;
 mod scan;
 
@@ -382,14 +381,10 @@ fn legacy_c_prefix(edition: Edition, text: &str) -> Option<usize> {
 }
 
 fn opaque_literal(edition: Edition, text: &str) -> Option<opaque::Literal> {
-    if !edition.at_least_2021() {
+    if !edition.at_least_2024() {
         return None;
     }
-    opaque::scan(text, edition.at_least_2024(), |rest| {
-        let mut cursor = rustc_lexer::Cursor::new(rest, rustc_lexer::FrontmatterAllowed::No);
-        cursor.advance_token();
-        rest.len() - cursor.as_str().len()
-    })
+    opaque::scan(text.as_bytes())
 }
 
 struct Converter<'a> {
@@ -497,30 +492,22 @@ impl<'a> Converter<'a> {
     }
 
     fn try_lex_opaque(&mut self) -> bool {
-        use opaque::{Error, Kind};
+        use opaque::Error;
 
         let Some(literal) = opaque_literal(self.edition, &self.res.text[self.offset..]) else {
             return false;
         };
-        let kind = match literal.kind {
-            Kind::Interpolated => F_STRING,
-            Kind::Regex => REGEX_STRING,
-        };
         match literal.error {
-            Some(Error::Unterminated) => self.error(match literal.kind {
-                Kind::Interpolated => "Missing trailing `\"` symbol to terminate the interpolated string literal",
-                Kind::Regex => "Missing trailing `\"` symbol to terminate the regex string literal",
-            }),
+            Some(Error::Unterminated) => {
+                self.error("Missing trailing `\"` symbol to terminate the regex string literal");
+            }
             Some(Error::TooManyHashes) => self.error("Invalid raw string literal"),
-            Some(Error::DepthLimit) => self.error("Interpolated string nesting limit exceeded"),
-            Some(Error::NoProgress) => self.error("Lexer made no progress in interpolated string"),
-            None if self.bare_cr(literal.len) => self.error(match literal.kind {
-                Kind::Interpolated => err_to_msg(&EscapeError::BareCarriageReturn, Mode::Str),
-                Kind::Regex => err_to_msg(&EscapeError::BareCarriageReturnInRawString, Mode::RawStr),
-            }),
+            None if self.bare_cr(literal.len) => {
+                self.error(err_to_msg(&EscapeError::BareCarriageReturnInRawString, Mode::RawStr));
+            }
             None => {}
         }
-        self.push(kind, literal.len);
+        self.push(REGEX_STRING, literal.len);
         true
     }
 
@@ -996,28 +983,35 @@ mod tests {
     }
 
     #[test]
-    fn interpolated_comments_and_raw_strings_end_before_the_next_item() {
-        for expr in [
-            r#"f"{ "{" }""#,
-            r##"re#"["}]"#"##,
-            r#"re"[}]\""#,
-            r#"f"{ b"}" }{ c"{" }{ '}' }""#,
-            "1 /* { */",
-            "1 /* /* { */ } */",
-            "1 /* /* nested */ { */",
-            "1 // {\n",
-            r##"r#"{"#"##,
-            r##"r#"inner " {"#"##,
-            r###"br##"inner "# {"##"###,
-            r##"cr#"inner " {"#"##,
-            r#"r"\""#,
+    fn f_prefix_is_an_identifier_before_an_ordinary_string() {
+        let text = r#"f"hello {名}""#;
+        for edition in [
+            Edition::Edition2015, Edition::Edition2018, Edition::Edition2021, Edition::Edition2024,
         ] {
-            let literal = format!("f\"{{{expr}}}\"");
-            assert_eq!(LexedStr::single_token(Edition::CURRENT, &literal), Some((F_STRING, None)));
+            assert_eq!(LexedStr::single_token(edition, text), None);
+            for lexed in [LexedStr::new(edition, text), LexedStr::new_outline(edition, text)] {
+                assert_eq!(lexed.len(), 2);
+                assert_eq!(lexed.kind(0), IDENT);
+                assert_eq!(lexed.text(0), "f");
+                assert_eq!(lexed.error(0).is_some(), edition.at_least_2021());
+                assert_eq!(lexed.kind(1), STRING);
+                assert_eq!(lexed.text(1), r#""hello {名}""#);
+            }
+        }
+    }
+
+    #[test]
+    fn regex_literals_end_before_the_next_item_from_2024() {
+        for literal in [r#"re"[}]\d""#, r##"re#"["}]"#"##] {
+            assert_eq!(LexedStr::single_token(Edition::Edition2021, literal), None);
+            assert_eq!(
+                LexedStr::single_token(Edition::Edition2024, literal),
+                Some((REGEX_STRING, None)),
+            );
             let source = format!("{literal} fn next() {{}}");
-            let lexed = LexedStr::new(Edition::CURRENT, &source);
-            assert_eq!(lexed.kind(0), F_STRING, "{source}");
-            assert_eq!(lexed.text(0), literal.as_str(), "{source}");
+            let lexed = LexedStr::new(Edition::Edition2024, &source);
+            assert_eq!(lexed.kind(0), REGEX_STRING, "{source}");
+            assert_eq!(lexed.text(0), literal, "{source}");
             assert_eq!(lexed.error(0), None, "{source}");
             assert_eq!(lexed.kind(2), FN_KW, "{source}");
             assert_eq!(lexed.text(4), "next", "{source}");
@@ -1025,34 +1019,12 @@ mod tests {
     }
 
     #[test]
-    fn nested_literals_follow_the_outer_edition() {
-        let nested = r#"f"{f"{ "{" }"}""#;
-        assert_eq!(LexedStr::single_token(Edition::Edition2018, nested), None);
-        assert_eq!(LexedStr::single_token(Edition::Edition2021, nested), Some((F_STRING, None)));
-        let regex = r##"f"{re#"["}]"#}""##;
-        assert_eq!(LexedStr::single_token(Edition::Edition2021, regex), None);
-        assert_eq!(LexedStr::single_token(Edition::Edition2024, regex), Some((F_STRING, None)));
-    }
-
-    #[test]
-    fn nested_interpolation_limit_is_a_diagnostic() {
-        let text = "f\"{".repeat(4096);
-        let Some((kind, Some(error))) = LexedStr::single_token(Edition::CURRENT, &text) else {
-            panic!("expected one token with a nesting diagnostic");
-        };
-        assert_eq!(kind, F_STRING);
-        assert!(error.contains("nesting limit"));
-    }
-
-    #[test]
-    fn interpolation_progress_and_source_length_use_byte_offsets() {
+    fn source_length_uses_byte_offsets() {
         let max = crate::wide(u32::MAX);
         assert!(source_len_fits(max));
         if let Some(oversized) = max.checked_add(1) {
             assert!(!source_len_fits(oversized));
         }
-        let text = "f\"{ \t名 /* 🦀 */ }\"";
-        assert_eq!(LexedStr::single_token(Edition::Edition2021, text), Some((F_STRING, None)));
     }
 
     /// Every start, range and text found by arithmetic is the one found by walking the tokens,

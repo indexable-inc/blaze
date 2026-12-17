@@ -346,9 +346,6 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
         let m = p.start();
         record_pat_field_list(p);
         m.complete(p, RECORD_PAT)
-    } else if kind == DOT && p.nth(1) == IDENT && p.enum_literals_gate() {
-        // Leading `..` and `..=` were handled in `pattern_single_r_here`.
-        inferred_variant_pat(p)
     } else if kind == L_PAREN {
         tuple_pat(p)
     } else if kind == L_BRACK {
@@ -381,9 +378,6 @@ fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(is_literal_pat_start(p));
     let m = p.start();
     p.eat(MINUS);
-    if p.at_f_string() {
-        p.error("interpolated string literals (`f\"...\"`) are not valid in pattern position");
-    }
     expressions::literal(p);
     m.complete(p, LITERAL_PAT)
 }
@@ -406,14 +400,6 @@ fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar { .. } = ();
 //     let Bar(..) = ();
 // }
-fn inferred_variant_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(p.at(DOT) && p.nth(1) == IDENT);
-    let m = p.start();
-    p.bump(DOT);
-    name_ref(p);
-    finish_path_pat(p, m)
-}
-
 fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(paths::is_path_start(p));
     let m = p.start();
@@ -426,10 +412,6 @@ fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         items::macro_call_after_excl(p);
         return m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_PAT);
     }
-    finish_path_pat(p, m)
-}
-
-fn finish_path_pat<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> CompletedMarker {
     let kind = if p.at(L_PAREN) {
         tuple_pat_fields(p);
         TUPLE_STRUCT_PAT

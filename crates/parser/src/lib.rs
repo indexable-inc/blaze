@@ -32,8 +32,6 @@ mod token_set;
 pub mod token_key;
 pub mod unescape;
 
-pub use T_ as T;
-
 #[cfg(test)]
 mod tests;
 

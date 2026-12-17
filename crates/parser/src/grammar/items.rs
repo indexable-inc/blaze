@@ -641,7 +641,7 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
         p.err_and_bump("expected a curly brace");
     }
 
-    // Optional Blaze 2040 effect row: `! {Alloc, Fs, Net, Panic}` or `! E`.
+    // A signature may declare its effect row before or after the where clause.
     let had_effects = types::opt_effect_row(p);
 
     // `using alloc: Alloc, ...` or `using {}` capability clause (before or after `where`).

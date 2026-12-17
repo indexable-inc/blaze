@@ -4,7 +4,7 @@
 
 use crate::{
     SyntaxKind::{self, *},
-    NodeOrToken, SyntaxError, SyntaxNode, SyntaxToken, T,
+    NodeOrToken, SyntaxError, SyntaxNode, SyntaxToken,
     ast::{
         self, ArgList, AstChildren, AstNode, BlockExpr, ClosureExpr, Const, Expr,
         FormatArgsArg, FormatArgsExpr, MacroDef, Static, TokenTree,
@@ -159,11 +159,11 @@ fn if_condition_with_if_inside() {
 }
 
 pub(crate) fn unary_op(kind: SyntaxKind) -> Option<UnaryOp> {
-    if kind == T![*] {
+    if kind == SyntaxKind::STAR {
         Some(UnaryOp::Deref)
-    } else if kind == T![!] {
+    } else if kind == SyntaxKind::BANG {
         Some(UnaryOp::Not)
-    } else if kind == T![-] {
+    } else if kind == SyntaxKind::MINUS {
         Some(UnaryOp::Neg)
     } else {
         None
@@ -213,41 +213,41 @@ pub(crate) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     let ord = |ordering, strict| Some(BinaryOp::CmpOp(CmpOp::Ord { ordering, strict }));
     let assign = |op| Some(BinaryOp::Assignment { op: Some(op) });
 
-    if kind == T![||] { return Some(BinaryOp::LogicOp(LogicOp::Or)); }
-    if kind == T![&&] { return Some(BinaryOp::LogicOp(LogicOp::And)); }
+    if kind == SyntaxKind::PIPE2 { return Some(BinaryOp::LogicOp(LogicOp::Or)); }
+    if kind == SyntaxKind::AMP2 { return Some(BinaryOp::LogicOp(LogicOp::And)); }
 
-    if kind == T![==] { return Some(BinaryOp::CmpOp(CmpOp::Eq { negated: false })); }
-    if kind == T![!=] { return Some(BinaryOp::CmpOp(CmpOp::Eq { negated: true })); }
-    if kind == T![<=] { return ord(Ordering::Less,    false); }
-    if kind == T![>=] { return ord(Ordering::Greater, false); }
-    if kind == T![<]  { return ord(Ordering::Less,    true); }
-    if kind == T![>]  { return ord(Ordering::Greater, true); }
+    if kind == SyntaxKind::EQ2 { return Some(BinaryOp::CmpOp(CmpOp::Eq { negated: false })); }
+    if kind == SyntaxKind::NEQ { return Some(BinaryOp::CmpOp(CmpOp::Eq { negated: true })); }
+    if kind == SyntaxKind::LTEQ { return ord(Ordering::Less,    false); }
+    if kind == SyntaxKind::GTEQ { return ord(Ordering::Greater, false); }
+    if kind == SyntaxKind::L_ANGLE  { return ord(Ordering::Less,    true); }
+    if kind == SyntaxKind::R_ANGLE  { return ord(Ordering::Greater, true); }
 
-    if kind == T![+]  { return Some(BinaryOp::ArithOp(ArithOp::Add)); }
-    if kind == T![*]  { return Some(BinaryOp::ArithOp(ArithOp::Mul)); }
-    if kind == T![-]  { return Some(BinaryOp::ArithOp(ArithOp::Sub)); }
-    if kind == T![/]  { return Some(BinaryOp::ArithOp(ArithOp::Div)); }
-    if kind == T![%]  { return Some(BinaryOp::ArithOp(ArithOp::Rem)); }
-    if kind == T![<<] { return Some(BinaryOp::ArithOp(ArithOp::Shl)); }
-    if kind == T![>>] { return Some(BinaryOp::ArithOp(ArithOp::Shr)); }
-    if kind == T![^]  { return Some(BinaryOp::ArithOp(ArithOp::BitXor)); }
-    if kind == T![|]  { return Some(BinaryOp::ArithOp(ArithOp::BitOr)); }
-    if kind == T![&]  { return Some(BinaryOp::ArithOp(ArithOp::BitAnd)); }
+    if kind == SyntaxKind::PLUS  { return Some(BinaryOp::ArithOp(ArithOp::Add)); }
+    if kind == SyntaxKind::STAR  { return Some(BinaryOp::ArithOp(ArithOp::Mul)); }
+    if kind == SyntaxKind::MINUS  { return Some(BinaryOp::ArithOp(ArithOp::Sub)); }
+    if kind == SyntaxKind::SLASH  { return Some(BinaryOp::ArithOp(ArithOp::Div)); }
+    if kind == SyntaxKind::PERCENT  { return Some(BinaryOp::ArithOp(ArithOp::Rem)); }
+    if kind == SyntaxKind::SHL { return Some(BinaryOp::ArithOp(ArithOp::Shl)); }
+    if kind == SyntaxKind::SHR { return Some(BinaryOp::ArithOp(ArithOp::Shr)); }
+    if kind == SyntaxKind::CARET  { return Some(BinaryOp::ArithOp(ArithOp::BitXor)); }
+    if kind == SyntaxKind::PIPE  { return Some(BinaryOp::ArithOp(ArithOp::BitOr)); }
+    if kind == SyntaxKind::AMP  { return Some(BinaryOp::ArithOp(ArithOp::BitAnd)); }
 
-    if kind == T![=]   { return Some(BinaryOp::Assignment { op: None }); }
-    if kind == T![+=]  { return assign(ArithOp::Add); }
-    if kind == T![*=]  { return assign(ArithOp::Mul); }
-    if kind == T![-=]  { return assign(ArithOp::Sub); }
-    if kind == T![/=]  { return assign(ArithOp::Div); }
-    if kind == T![%=]  { return assign(ArithOp::Rem); }
-    if kind == T![<<=] { return assign(ArithOp::Shl); }
-    if kind == T![>>=] { return assign(ArithOp::Shr); }
-    if kind == T![^=]  { return assign(ArithOp::BitXor); }
-    if kind == T![|=]  { return assign(ArithOp::BitOr); }
-    if kind == T![&=]  { return assign(ArithOp::BitAnd); }
+    if kind == SyntaxKind::EQ   { return Some(BinaryOp::Assignment { op: None }); }
+    if kind == SyntaxKind::PLUSEQ  { return assign(ArithOp::Add); }
+    if kind == SyntaxKind::STAREQ  { return assign(ArithOp::Mul); }
+    if kind == SyntaxKind::MINUSEQ  { return assign(ArithOp::Sub); }
+    if kind == SyntaxKind::SLASHEQ  { return assign(ArithOp::Div); }
+    if kind == SyntaxKind::PERCENTEQ  { return assign(ArithOp::Rem); }
+    if kind == SyntaxKind::SHLEQ { return assign(ArithOp::Shl); }
+    if kind == SyntaxKind::SHREQ { return assign(ArithOp::Shr); }
+    if kind == SyntaxKind::CARETEQ  { return assign(ArithOp::BitXor); }
+    if kind == SyntaxKind::PIPEEQ  { return assign(ArithOp::BitOr); }
+    if kind == SyntaxKind::AMPEQ  { return assign(ArithOp::BitAnd); }
 
-    if kind == T![?:]  { return Some(BinaryOp::Coalesce); }
-    if kind == T![|>]  { return Some(BinaryOp::Pipe); }
+    if kind == SyntaxKind::QUESTION_COLON  { return Some(BinaryOp::Coalesce); }
+    if kind == SyntaxKind::PIPE_GT  { return Some(BinaryOp::Pipe); }
     None
 }
 
@@ -331,9 +331,9 @@ pub(crate) fn range_details<N, T>(
     elements.enumerate().find_map(|(ix, child)| {
         let token = child.into_token()?;
         let k = kind(&token);
-        let op = if k == T![..] {
+        let op = if k == SyntaxKind::DOT2 {
             RangeOp::Exclusive
-        } else if k == T![..=] {
+        } else if k == SyntaxKind::DOT2EQ {
             RangeOp::Inclusive
         } else {
             return None;
@@ -346,7 +346,7 @@ pub(crate) fn range_details<N, T>(
 // child in place of a bound must not become a full range.
 pub(crate) fn is_full_range(kinds: impl Iterator<Item = SyntaxKind>) -> bool {
     let mut parts = kinds.filter(|&kind| !kind.is_trivia() && !ast::AnyAttr::can_cast(kind));
-    parts.next() == Some(T![..]) && parts.next().is_none()
+    parts.next() == Some(SyntaxKind::DOT2) && parts.next().is_none()
 }
 
 impl ast::RangeExpr {
@@ -552,9 +552,13 @@ fn test_literal_with_attr() {
 }
 
 impl ast::RecordExprField {
-    /// Returns the expected ancestor kind if the field is detached from its record.
-    pub fn parent_record_lit(&self) -> Result<ast::RecordExpr, SyntaxKind> {
-        self.syntax().ancestors().find_map(ast::RecordExpr::cast).ok_or(RECORD_EXPR)
+    /// Named call arguments share this node kind but have no parent record.
+    pub fn parent_record_lit(&self) -> Option<ast::RecordExpr> {
+        self.syntax
+            .parent()
+            .filter(|list| list.kind() == RECORD_EXPR_FIELD_LIST)?
+            .parent()
+            .and_then(ast::RecordExpr::cast)
     }
 }
 
@@ -631,8 +635,76 @@ impl FormatArgsExpr {
         support::children(&self.syntax)
     }
 }
+
+/// A direct argument of a call, including its label when present.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CallArg {
+    Positional(Expr),
+    Named(ast::RecordExprField),
+}
+
+impl AstNode for CallArg {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        Expr::can_cast(kind) || kind == SyntaxKind::RECORD_EXPR_FIELD
+    }
+
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if syntax.kind() == SyntaxKind::RECORD_EXPR_FIELD {
+            Some(Self::Named(ast::RecordExprField { syntax }))
+        } else {
+            Expr::cast(syntax).map(Self::Positional)
+        }
+    }
+
+    fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Self::Positional(expr) => expr.syntax(),
+            Self::Named(field) => field.syntax(),
+        }
+    }
+}
+
+impl core::fmt::Display for CallArg {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self.syntax(), f)
+    }
+}
+
+impl CallArg {
+    pub fn name(&self) -> Option<ast::NameRef> {
+        match self {
+            Self::Positional(_) => None,
+            Self::Named(field) => field.name_ref(),
+        }
+    }
+
+    pub fn expr(&self) -> Option<Expr> {
+        match self {
+            Self::Positional(expr) => Some(expr.clone()),
+            Self::Named(field) => field.expr(),
+        }
+    }
+
+    pub fn is_named(&self) -> bool {
+        matches!(self, Self::Named(_))
+    }
+}
+
 impl ArgList {
     pub fn args(&self) -> AstChildren<Expr> {
         support::children(&self.syntax)
+    }
+
+    /// Positional and named arguments in source order.
+    pub fn call_args(&self) -> AstChildren<CallArg> {
+        support::children(&self.syntax)
+    }
+
+    pub fn named_args(&self) -> AstChildren<ast::RecordExprField> {
+        support::children(&self.syntax)
+    }
+
+    pub fn has_named_args(&self) -> bool {
+        self.named_args().next().is_some()
     }
 }

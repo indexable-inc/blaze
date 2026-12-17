@@ -69,6 +69,8 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// right after `->`, outside any delimiter: there `! {Alloc}` / `! E` belongs to the
     /// enclosing function's effect row, not a `MACRO_TYPE` (`Parser::with_ret_type`).
     ret_type: bool,
+    /// A slash after an undelimited cast target belongs to the surrounding expression.
+    in_cast: bool,
     /// A bare refinement can end at the enclosing generic argument's `>`.
     pub(crate) generic_closer: bool,
     /// Nesting depth inside `comptime for <ident> in <expr> { ... }` blocks in an `impl`,
@@ -180,6 +182,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             pattern_base: false,
             typed_pats: false,
             ret_type: false,
+            in_cast: false,
             generic_closer: false,
             comptime_for_depth: 0,
         }
@@ -245,13 +248,6 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.extensions_at(self.pos).records()
     }
 
-    /// Whether the current token, a leading `.`, is of a crate that enables inferred enum variant
-    /// literals and patterns (`edition = "blaze-2026.11"` or `#![blaze::enum_literals]`):
-    /// `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
-    pub(crate) fn enum_literals_gate(&self) -> bool {
-        self.inp.extensions_at(self.pos).enum_literals()
-    }
-
     /// Whether the current token is of a crate that says `#![blaze::compute]`: only then does the
     /// grammar read pure parallel comprehensions (`for [i: N] { ... }`), algebraic reductions
     /// (`sum[k: K](...)`), and multi-index tensor accesses (`a[i, k]`).
@@ -278,11 +274,6 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Whether the current token is a raw-by-default regex literal (`re"..."` / `re#"..."#`).
     pub(crate) fn at_regex_string(&self) -> bool {
         self.inp.contextual_kind(self.pos) == SyntaxKind::REGEX_STRING
-    }
-
-    /// Whether the current token is an expression-interpolated string literal (`f"..."`).
-    pub(crate) fn at_f_string(&self) -> bool {
-        self.inp.contextual_kind(self.pos) == SyntaxKind::F_STRING
     }
 
     /// Whether `re"..."` / `re#"..."#` regex pattern literals are enabled at the current token
@@ -336,6 +327,8 @@ impl<'t, S: Sink> Parser<'t, S> {
         let pattern_base_before = core::mem::replace(&mut self.pattern_base, pattern_base);
         let ret_type = self.ret_type && !allowed;
         let ret_type_before = core::mem::replace(&mut self.ret_type, ret_type);
+        let in_cast = self.in_cast && !allowed;
+        let cast_before = core::mem::replace(&mut self.in_cast, in_cast);
         let generic_closer = self.generic_closer && !allowed;
         let closer_before = core::mem::replace(&mut self.generic_closer, generic_closer);
         let allowed = allowed && self.inp.any_extensions().error_unions();
@@ -343,8 +336,26 @@ impl<'t, S: Sink> Parser<'t, S> {
         parse(self);
         self.unions = before;
         self.ret_type = ret_type_before;
+        self.in_cast = cast_before;
         self.generic_closer = closer_before;
         self.pattern_base = pattern_base_before;
+    }
+
+    pub(crate) fn in_cast(&self) -> bool {
+        self.in_cast
+    }
+
+    pub(crate) fn with_cast_type(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
+        let before = core::mem::replace(&mut self.in_cast, true);
+        parse(self);
+        self.in_cast = before;
+    }
+
+    pub(crate) fn without_cast_type<R>(&mut self, parse: impl FnOnce(&mut Parser<'t, S>) -> R) -> R {
+        let before = core::mem::replace(&mut self.in_cast, false);
+        let result = parse(self);
+        self.in_cast = before;
+        result
     }
 
     pub(crate) fn with_generic_closer(
@@ -818,8 +829,6 @@ impl<'t, S: Sink> Parser<'t, S> {
             parts[SyntaxKind::PIPEEQ.index()] = [SyntaxKind::PIPE, SyntaxKind::EQ, EOF];
             parts[SyntaxKind::PIPE2.index()] = [SyntaxKind::PIPE, SyntaxKind::PIPE, EOF];
             parts[SyntaxKind::PIPE_GT.index()] = [SyntaxKind::PIPE, SyntaxKind::R_ANGLE, EOF];
-            parts[SyntaxKind::QUESTION_COLON.index()] =
-                [SyntaxKind::QUESTION, SyntaxKind::COLON, EOF];
             parts[SyntaxKind::DOT3.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::DOT];
             parts[SyntaxKind::DOT2EQ.index()] = [SyntaxKind::DOT, SyntaxKind::DOT, SyntaxKind::EQ];
             parts[SyntaxKind::SHLEQ.index()] =
@@ -839,10 +848,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         if third != EOF {
             return self.at_composite3(n, first, second, third);
         }
-        // Elvis `?:` must never match `?::` (e.g. `T: ?::core::marker::Sized`).
         self.at_composite2(n, first, second)
-            && (kind != SyntaxKind::QUESTION_COLON
-                || !self.at_composite3(n, first, second, SyntaxKind::COLON))
     }
 
     /// Consume the next token if `kind` matches.

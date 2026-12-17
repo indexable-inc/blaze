@@ -79,15 +79,23 @@ pub(super) fn fn_ptr_modifier<S: Sink>(p: &Parser<'_, S>) -> Option<SyntaxKind> 
     before_fn.then_some(modifier)
 }
 
-/// Optional Blaze 2040 effect row (`! {Alloc, Fs, Net, Panic}`, `! {Alloc | E}`, `! {}`, or `! E`)
-/// on a `fn` item or `fn(...)` pointer type.
+/// In bounds and closures without a return type, leave `!` to macro recovery or negation.
+pub(super) fn opt_slash_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    p.at(SLASH) && opt_effect_row(p)
+}
+
+/// Signatures accept both `/ {diverge, ..e}` and `! {Alloc | E}`, or a bare row variable.
 pub(super) fn opt_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    if !p.at(BANG) || p.at(NEQ) || !(p.nth_at(1, L_CURLY) || p.nth_at(1, IDENT)) {
+    let prefix = p.current();
+    if !((prefix == SLASH && !p.in_cast() && !p.at(SLASHEQ)) || (prefix == BANG && !p.at(NEQ)))
+        || !matches!(p.nth(1), L_CURLY | IDENT)
+    {
         return false;
     }
     let m = p.start();
-    p.bump(BANG);
+    p.bump(prefix);
     p.in_full(|p| {
+        let open = p.token_index();
         if p.eat(L_CURLY) {
             while !p.at(EOF) && !p.at(R_CURLY) {
                 if p.eat(PIPE) || p.eat(DOT2) {
@@ -97,7 +105,12 @@ pub(super) fn opt_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                         p.error("expected effect row variable");
                     }
                     let _ = p.eat(COMMA);
-                    continue;
+                    if !p.at(R_CURLY) && p.curly_closes(open) {
+                        while !p.at(R_CURLY) && !p.at(EOF) {
+                            p.err_and_bump("effect row variable must be last");
+                        }
+                    }
+                    break;
                 }
                 if p.at(IDENT) {
                     name_ref(p);
@@ -213,7 +226,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
     } else if kind == STAR {
         ptr_type(p);
     } else if kind == L_BRACK {
-        array_or_slice_type(p);
+        p.without_cast_type(array_or_slice_type);
     } else if kind == AMP {
         ref_type(p);
     } else if kind == UNDERSCORE {
@@ -248,7 +261,7 @@ fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool
     } else if kind == LIFETIME_IDENT && p.nth_at(1, PLUS) {
         bare_dyn_trait_type(p);
     } else if kind == L_CURLY && p.records_gate() {
-        p.with_generic_closer(false, record_type);
+        p.with_generic_closer(false, |p| p.without_cast_type(record_type));
     } else if kind == L_CURLY {
         return !p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET);
     } else {
@@ -549,7 +562,7 @@ pub(super) fn for_binder<S: Sink>(p: &mut Parser<'_, S>) {
             p.bump(IN_KW);
             if p.eat(IDENT) {
                 if p.eat(L_PAREN) {
-                    type_(p);
+                    p.without_cast_type(type_);
                     if !p.eat(R_PAREN) {
                         p.error("expected `)`");
                     }
@@ -563,7 +576,7 @@ pub(super) fn for_binder<S: Sink>(p: &mut Parser<'_, S>) {
                 p.error("expected `>`");
             }
         } else {
-            generic_params::generic_param_list(p);
+            p.without_cast_type(generic_params::generic_param_list);
         }
     } else {
         p.error("expected `<`");
@@ -605,7 +618,7 @@ fn unsafe_binder_type<S: Sink>(p: &mut Parser<'_, S>) {
     assert!(p.at(UNSAFE_KW) && p.nth_at(1, L_ANGLE));
     let m = p.start();
     p.bump(UNSAFE_KW);
-    generic_params::generic_param_list(p);
+    p.without_cast_type(generic_params::generic_param_list);
     type_(p);
     m.complete(p, UNSAFE_BINDER_TYPE);
 }
@@ -662,7 +675,7 @@ fn bare_dyn_trait_type<S: Sink>(p: &mut Parser<'_, S>) {
 fn path_or_macro_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     assert!(paths::is_path_start(p));
     if p.at_contextual_kw(BUILTIN_KW) && p.nth_at(1, POUND) {
-        pattern_type(p);
+        p.without_cast_type(pattern_type);
         return;
     }
     let r = p.start();
@@ -698,13 +711,15 @@ pub(super) fn finish_path_type<S: Sink>(
         // never a valid type.
         let m = path.precede(p);
         p.bump_remap(IS_KW);
-        if p.eat(IN_KW) {
-            const_set_arg(p);
-        } else if p.eat(WHERE_KW) {
-            p.in_full(expressions::refinement_expr);
-        } else {
-            pat_top(p);
-        }
+        p.without_cast_type(|p| {
+            if p.eat(IN_KW) {
+                const_set_arg(p);
+            } else if p.eat(WHERE_KW) {
+                p.in_full(expressions::refinement_expr);
+            } else {
+                pat_top(p);
+            }
+        });
         m.complete(p, PATTERN_TYPE)
     } else if allow_bounds {
         opt_type_bounds_as_dyn_trait_type(p, path)
