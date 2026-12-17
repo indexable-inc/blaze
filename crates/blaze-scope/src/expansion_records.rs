@@ -193,12 +193,18 @@ fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s
         return Err(short());
     }
     let mut at = marks_end;
+    let read_delta = |cursor: &mut usize| {
+        let start = *cursor;
+        blaze_leb128::read_u32(src, cursor)
+            .map(zigzag_dec)
+            .map_err(|error| ExpansionRecordsError::Delta { at: start, error })
+    };
     let Some(rows_dst) = dst.get_mut(marks_end..) else {
         return Err(short());
     };
     // Stream 1: d_start (store raw delta temporarily in word 0, finish after reading len in stream 2).
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
-        let d_start = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
+        let d_start = read_delta(&mut at)?;
         if let Some(slot) = chunk.get_mut(0..4) {
             slot.copy_from_slice(&d_start.to_le_bytes());
         }
@@ -207,7 +213,7 @@ fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s
     let mut prev_end = 0u32;
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
         let d_start = u32_at(chunk, 0);
-        let len = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
+        let len = read_delta(&mut at)?;
         let start = prev_end.wrapping_add(d_start);
         let end = start.wrapping_add(len);
         if let Some(slot) = chunk.get_mut(0..4) {
@@ -229,7 +235,7 @@ fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s
     // Stream 4: d_value.
     let mut prev_val = 0u32;
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
-        let dv = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
+        let dv = read_delta(&mut at)?;
         let val = prev_val.wrapping_add(dv);
         if let Some(slot) = chunk.get_mut(12..16) {
             slot.copy_from_slice(&val.to_le_bytes());
@@ -239,7 +245,7 @@ fn decode_col_delta<'s>(src: &[u8], want_col_len: usize, scratch: ScratchBump<'s
     // Stream 5: d_mark.
     let mut prev_mark = blaze_expand::origin_column::NO_MARK;
     for chunk in rows_dst.chunks_exact_mut(COL_ROW) {
-        let dm = zigzag_dec(blaze_leb128::read_u32(src, &mut at).ok().ok_or_else(short)?);
+        let dm = read_delta(&mut at)?;
         let mark = prev_mark.wrapping_add(dm);
         if let Some(slot) = chunk.get_mut(16..20) {
             slot.copy_from_slice(&mark.to_le_bytes());
@@ -281,7 +287,9 @@ pub enum ExpansionRecordsError {
     /// A row's call part is not packed in row order inside the blob.
     Range { call: ItemKey, start: u32, len: u32 },
     /// A record's text is not UTF-8 (a writer's bug or a damaged record).
-    Utf8,
+    Utf8(core::str::Utf8Error),
+    /// An invalid variable-length integer in the delta-encoded origin column.
+    Delta { at: usize, error: blaze_leb128::LebError },
     /// A record whose text or column is not as long as the directory's row says: the record
     /// served for `call` is not the one its row names.
     NotItsRecord { call: ItemKey, key: ContentId },
@@ -307,7 +315,8 @@ impl core::fmt::Display for ExpansionRecordsError {
             ExpansionRecordsError::OutOfOrder { what, row } => write!(f, "{what} are not strictly increasing at row {row} {RULE}"),
             ExpansionRecordsError::RecordIndex { call, index, records } => write!(f, "macro call {call:?} names record index {index} outside {records} records {RULE}"),
             ExpansionRecordsError::Range { call, start, len } => write!(f, "the call part of macro call {call:?} at {start}+{len} is not packed in its directory {RULE}"),
-            ExpansionRecordsError::Utf8 => write!(f, "an expansion record's text is not UTF-8 {RULE}"),
+            ExpansionRecordsError::Utf8(error) => write!(f, "an expansion record's text is not UTF-8: {error} {RULE}"),
+            ExpansionRecordsError::Delta { at, error } => write!(f, "expansion origin delta at byte {at}: {error} {RULE}"),
             ExpansionRecordsError::NotItsRecord { call, key } => write!(f, "the expansion record {key:?} served for macro call {call:?} is not the one its directory row names {RULE}"),
             ExpansionRecordsError::Missing { call, key } => write!(f, "the store holds no expansion record {key:?} for macro call {call:?} {RULE}"),
             ExpansionRecordsError::BadFlags { found } => write!(f, "an expansion record has unknown flags {found} {RULE}"),
@@ -543,7 +552,7 @@ impl<'s> ExpansionRecord<'s> {
     fn from_payload(payload: &'s [u8], text_len: usize) -> Result<Self, ExpansionRecordsError> {
         let want = pad4(text_len);
         let column = payload.get(want..).ok_or(ExpansionRecordsError::Short { what: "an expansion record", len: payload.len(), want })?;
-        let text = core::str::from_utf8(&payload[..text_len]).map_err(|_| ExpansionRecordsError::Utf8)?;
+        let text = core::str::from_utf8(&payload[..text_len]).map_err(ExpansionRecordsError::Utf8)?;
         Ok(ExpansionRecord { text, column })
     }
 
@@ -746,7 +755,7 @@ pub fn prepare<'n, 'a>(names: &'n CrateNames<'n>, alloc: Alloc<'a>) -> Result<Pr
         calls.push(Call { call: *call, text: made.text, call_part, column, key: ContentId::default() });
     }
     fill_keys(&mut calls, alloc)?;
-    let _ = fits(calls.len(), "a crate's macro calls")?;
+    fits(calls.len(), "a crate's macro calls")?;
 
     let mut by_key: GuardedVec<'_, (ContentId, usize)> = GuardedVec::with_capacity_in(calls.len(), alloc);
     by_key.extend(calls.iter().enumerate().map(|(i, c)| (c.key, i)));

@@ -25,7 +25,8 @@ use crate::resolve::{CrateInput, Names, SourceTexts, resolve_crates};
 use crate::task::{ProcExport, Serial};
 
 /// Each token written by a fixture has call-site hygiene.
-pub(super) fn transparent_output<'a>(tokens: blaze_expand::TokenStream<'a>, reads: Reads<'a>) -> Produced<'a> {
+pub(super) fn transparent_output<'a>(text: &str, reads: Reads<'a>, alloc: Alloc<'a>) -> Produced<'a> {
+    let tokens = lex(text, Edition::E2021, alloc).expect("proc macro fixture output must lex");
     with alloc = tokens.allocator() {
         let mut origins = blaze_expand::GuardedVec::empty();
         for _ in tokens.tokens() {
@@ -103,8 +104,7 @@ impl SourceTexts<'static> for WithRunner {
             (ProcKind::FnLike, Some("sol")) => "pub struct Sol;",
             _ => return Err(refused),
         };
-        let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-        Ok(transparent_output(tokens, Reads::new_in(alloc)))
+        Ok(transparent_output(text, Reads::new_in(alloc), alloc))
     }
 }
 
@@ -130,10 +130,10 @@ fn proc_macros_are_declared_with_their_shapes_and_run_through_the_runner() {
         names.item_at(names.root(krate), ns, Written { kind: PathKind::Plain, segments }, g)
     };
     // Declared in the macro crate's root, each with the one shape its attribute gives.
-    let shape = |name: &'static [&'static str]| at(2, Namespace::Macros, name).map(|it| it.def.kind).ok();
-    assert_eq!(shape(&["Show"]), Some(DefKind::Macro(crate::MacroShapes::DERIVE)));
-    assert_eq!(shape(&["replace"]), Some(DefKind::Macro(crate::MacroShapes::ATTR)));
-    assert_eq!(shape(&["make"]), Some(DefKind::Macro(crate::MacroShapes::FN_LIKE)));
+    let shape = |name: &'static [&'static str]| at(2, Namespace::Macros, name).expect("declared macro").def.kind;
+    assert_eq!(shape(&["Show"]), DefKind::Macro(crate::MacroShapes::DERIVE));
+    assert_eq!(shape(&["replace"]), DefKind::Macro(crate::MacroShapes::ATTR));
+    assert_eq!(shape(&["make"]), DefKind::Macro(crate::MacroShapes::FN_LIKE));
     // A derive is named by its attribute, not by its function, which stays a value.
     assert!(at(2, Namespace::Macros, &["show_derive"]).is_err());
     assert!(at(2, Namespace::Values, &["show_derive"]).is_ok());
@@ -322,8 +322,7 @@ pub fn own() {}
                 }
                 _ => return Err(refused),
             };
-            let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-            Ok(transparent_output(tokens, Reads::new_in(alloc)))
+            Ok(transparent_output(text, Reads::new_in(alloc), alloc))
         }
     }
 

@@ -605,10 +605,6 @@ pub struct ExpansionText<'a> {
 }
 
 impl<'a> ExpansionText<'a> {
-    fn call_part(&self) -> Option<&'a [u8]> {
-        crate::expansion_origins::split(self.origins.ok()?).ok().map(|(call, _)| call)
-    }
-
     /// The text with its column opened once (the field's docs).
     pub fn new(text: &'a str, outline: Outline<'a>, origins: Result<&'a [u8], crate::expansion_origins::OriginsError>) -> ExpansionText<'a> {
         let column = crate::crate_roots::column_in(&origins);
@@ -2536,6 +2532,9 @@ pub enum BodySolveError<'a> {
     /// The held body's owning file or expansion text was absent or out of bounds (D189).
     #[cfg(feature = "records")]
     HeldBodySource { body: ItemKey, why: &'static str },
+    /// The expansion carrying this body has malformed origin data.
+    #[cfg(feature = "records")]
+    Origins { body: ItemKey, error: crate::expansion_origins::OriginsError },
 }
 
 impl fmt::Display for BodySolveError<'_> {
@@ -2549,6 +2548,8 @@ impl fmt::Display for BodySolveError<'_> {
             BodySolveError::Items { body, error } => write!(f, "body {body:?}: the crate's items record: {error:?}"),
             #[cfg(feature = "records")]
             BodySolveError::HeldBodySource { body, why } => write!(f, "body {body:?}: held body source unavailable: {why}"),
+            #[cfg(feature = "records")]
+            BodySolveError::Origins { body, error } => write!(f, "body {body:?}: {error}"),
         }
     }
 }
@@ -2919,7 +2920,10 @@ pub trait ExpansionSlices<'a> {
 impl<'a> ExpansionSlices<'a> for CrateNames<'a> {
     fn expansion(&self, call: ItemKey) -> Option<ExpansionSlice<'a>> {
         let made = self.expansions.get(&call)?.made?;
-        Some(ExpansionSlice { text: made.text, origins: made.origins.ok().and_then(|bytes| crate::expansion_origins::split(bytes).ok()) })
+        // As in the record writer, only rewritten or unplaced text may omit its origins.
+        // Corrupt origins invalidate the entire slice.
+        let parts = crate::expansion_origins::stored_parts(made.origins).ok()?;
+        Some(ExpansionSlice { text: made.text, origins: (!parts.0.is_empty()).then_some(parts) })
     }
 }
 
@@ -3106,7 +3110,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let (call_part, marks) = match origins {
         Some((text, (call, column))) => {
             let view = crate::expansion_origins::OriginsView::open_parts(call, column)
-                .map_err(|_| BodySolveError::HeldBodySource { body: at, why: "expansion origins are invalid" })?;
+                .map_err(|error| BodySolveError::Origins { body: at, error })?;
             (Some(call), Some(crate::crate_roots::TextMarks { text, column: view.column }))
         }
         None => (None, None),
@@ -3270,7 +3274,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         let seen = |_: ItemKey, _: &str| {};
         let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        let writer = BlockSource { call_part, copied_file };
+        let writer = BlockSource { call_part: call_part.map(Ok), copied_file };
         make_blocks(&base, &run, core::slice::from_ref(&body_src), writer, alloc, None, None::<(&crate::task::Serial, _)>);
         let mut outermost: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         run.block_places.for_each_entry(|&k, &p| {
@@ -3589,7 +3593,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
     par.names_part(crate::task::NamesPart::Outline);
     let n = record.modules.len();
     let stored = aligned_ref(record.crate_root, bump);
-    let stored_view = CrateRootView::read(stored).map_err(|_| refuse(crate::cells::MemberRefusal::TreeCrateRoot))?;
+    let stored_view = CrateRootView::read(stored).map_err(|error| refuse(crate::cells::MemberRefusal::TreeCrateRoot(error)))?;
     let head = stored_view.head();
     if head.krate != input.key || head.edition != edition || head.root_module != crate::task::root_key(input.key)
         || !record.modules.first().map_or(false, |m| m.key == head.root_module && m.file == input.root && m.path == input.name)
@@ -5163,34 +5167,35 @@ struct ParHost<'r, 's, 'a, S> {
     needs_serial: &'s core::cell::Cell<bool>,
 }
 
+fn host_env<'r, 'a>(
+    env: Option<&'r crate::crate_env::CrateEnv<'a>>,
+    cfg: &'r Cfg<'a, 'a>,
+    name: &str,
+) -> Result<Option<&'r str>, HostError> {
+    let refused = HostError { ask: HostAsk::Env, why: HostWhy::Refused };
+    let env = env.ok_or(refused)?;
+    let read = |key: &str| env.get(key).map_err(|crate::crate_env::EnvUnknown| refused);
+    let value = read(name)?;
+    if value.is_none() && name == "STD_ENV_ARCH" && read("CARGO_CRATE_NAME")? == Some("std") {
+        return Ok(cfg.atoms().iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()));
+    }
+    Ok(value)
+}
+
+/// Unread predicates are false, as in lowering. Rendering failures refuse the host request.
+fn host_cfg(cfg: &Cfg<'_, '_>, predicate: &TokenStream<'_>, alloc: Alloc<'_>) -> Result<bool, HostError> {
+    let text = render_with(predicate, None, |_| None, &mut |_, _, _, _| {}, Option::<&mut GuardedVec<'_, Option<u32>>>::None, None, alloc)
+        .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
+    Ok(cfg.eval(&text).unwrap_or(false))
+}
+
 impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
-        let refused = HostError { ask: HostAsk::Env, why: HostWhy::Refused };
-        let env = self.crate_env.ok_or(refused)?;
-        let value = env.get(name).map_err(|_| refused)?;
-        if value.is_none()
-            && name == "STD_ENV_ARCH"
-            && env.get("CARGO_CRATE_NAME").ok().flatten() == Some("std")
-        {
-            if let Some(arch) = self.cfg.atoms().iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()) {
-                return Ok(Some(arch));
-            }
-        }
-        Ok(value)
+        host_env(self.crate_env, self.cfg, name)
     }
 
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        let text = render_with(
-            predicate,
-            None,
-            |_| None,
-            &mut |_, _, _, _| {},
-            Option::<&mut GuardedVec<'_, Option<u32>>>::None,
-            None,
-            self.bump.alloc(),
-        )
-        .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
-        Ok(self.cfg.eval(&text).unwrap_or(false))
+        host_cfg(self.cfg, predicate, self.bump.alloc())
     }
 
     fn cfg_version_enabled(&self) -> bool {
@@ -6171,27 +6176,11 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     /// too; a source without one, or a variable cargo sets whose value is not known, is refused
     /// (rule 3), never answered unset.
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
-        let refused = HostError { ask: HostAsk::Env, why: HostWhy::Refused };
-        let env = self.sources.crate_env(self.krate).ok_or(refused)?;
-        let value = env.get(name).map_err(|_| refused)?;
-        if value.is_none()
-            && name == "STD_ENV_ARCH"
-            && env.get("CARGO_CRATE_NAME").ok().flatten() == Some("std")
-        {
-            if let Some(arch) = self.cfg.atoms().iter().find_map(|&(k, v)| (k == "target_arch").then_some(v).flatten()) {
-                return Ok(Some(arch));
-            }
-        }
-        Ok(value)
+        host_env(self.sources.crate_env(self.krate), self.cfg, name)
     }
 
-    /// A predicate the cfg does not read is false, as the lowering takes it.
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        // No `here` and no mark: a predicate writes no definition's `$crate`; a refusal would
-        // still be one, never read as false.
-        let text = render_with(predicate, None, |_| None, &mut |_, _, _, _| {}, Option::<&mut GuardedVec<'_, Option<u32>>>::None, None, self.bump.alloc())
-            .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
-        Ok(self.cfg.eval(&text).unwrap_or(false))
+        host_cfg(self.cfg, predicate, self.bump.alloc())
     }
 
     fn cfg_version_enabled(&self) -> bool {
@@ -8213,14 +8202,23 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     // The harness's text is blaze's own, no slice of any written text: no column, its tokens
     // read at the module with no marks (front2 item_site.rs `marks_of_column`: `Rewritten` is
     // `None`), a finding in it filed at its own place.
-    let parent_marks = match (keep, src.place.and_then(|p| p.text)) {
+    let parent_column = match (keep, src.place.and_then(|p| p.text)) {
         (KeepAs::Item, Some(At::Expansion(parent_call))) => run.expansions
             .get_with(shard_of_item_key(parent_call), &parent_call, |e| {
-                e.made
-                    .and_then(|parent| parent.column.ok().map(|column| crate::crate_roots::TextMarks { text: parent.text, column }))
+                e.made.map(|parent| parent.column.map(|column| crate::crate_roots::TextMarks { text: parent.text, column }))
             })
             .flatten(),
         (KeepAs::Item, Some(At::File(_)) | None) | (KeepAs::Harness, _) => None,
+    };
+    let parent_marks = match parent_column.transpose() {
+        Ok(marks) => marks,
+        Err(crate::crate_roots::RootsLost::NoOrigins {
+            error: crate::expansion_origins::OriginsError::Rewritten { .. } | crate::expansion_origins::OriginsError::Unplaced { .. },
+        }) => None,
+        Err(lost) => {
+            note(ExpandNote::RootsLost { macro_name: name, lost });
+            return None;
+        }
     };
     let origins = match keep {
         KeepAs::Item => crate::expansion_origins::kept(call, src.place, text, src.name, base.edition, parent_marks, bump),
@@ -8322,7 +8320,7 @@ struct PreparedBlock<'a, 'o> {
 fn prepare_block<'a, 'o>(
     cx: LowerCx<'_, 'a, Tree<'a, 'a>>,
     (body, block_depth): (&crate::task::BodySrc<'a>, u32),
-    call_part: Option<&'a [u8]>,
+    call_part: Option<Result<&'a [u8], crate::expansion_origins::OriginsError>>,
     output: Alloc<'o>,
     scratch: Alloc<'_>,
     bump: Bump<'a>,
@@ -8355,7 +8353,7 @@ fn prepare_block<'a, 'o>(
     // body came from another block module on the work list. Remap only their places.
     let origins = (|| {
         let of = body.marks.ok_or(OriginsError::Rewritten { what: "a block's module text" })?;
-        let call_part = call_part.ok_or(OriginsError::Unplaced { call })?;
+        let call_part = call_part.ok_or(OriginsError::Unplaced { call })??;
         let at = crate::expansion_origins::offset_in(of.text, body.text).ok_or(OriginsError::InputNotInText { call })?;
         let column_error = |error| OriginsError::Column { call: Some(call), error };
         let mut shifted = GuardedVec::with_capacity_in(copies.len(), scratch);
@@ -8407,14 +8405,14 @@ fn prepare_block<'a, 'o>(
 }
 
 struct BlockSource<'a> {
-    call_part: Option<&'a [u8]>,
+    call_part: Option<Result<&'a [u8], crate::expansion_origins::OriginsError>>,
     copied_file: Option<u32>,
 }
 
 impl<'a> BlockSource<'a> {
     fn of(writer: Option<HeldBodyWriter<'a>>) -> Self {
         Self {
-            call_part: writer.and_then(|w| w.made.call_part()),
+            call_part: writer.map(|w| w.made.origins.and_then(crate::expansion_origins::split).map(|(call, _)| call)),
             copied_file: writer.and_then(|w| w.made.copied_file),
         }
     }
@@ -9707,7 +9705,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                     for (call, s_exp) in serial.names.expansions.iter() {
                         let p_exp = got.names.expansions.get(call).expect("missing expansion");
                         assert_eq!(p_exp.made.map(|m| m.text), s_exp.made.map(|m| m.text), "expansion text for {call:?}");
-                        assert_eq!(p_exp.made.and_then(|m| m.origins.ok()), s_exp.made.and_then(|m| m.origins.ok()), "origins for {call:?}");
+                        assert_eq!(p_exp.made.map(|m| m.origins), s_exp.made.map(|m| m.origins), "origins for {call:?}");
                     }
                 }
             }
@@ -9773,7 +9771,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
 
         // One parallel solve of the crate with an arena of `reserve` bytes: the solve's items
         // record, or (it panicked: the arena refused) the arena root's own refusal.
-        let solve = |reserve: usize| -> Result<GuardedVec<'_, u8>, Option<blaze_mem::MemError>> {
+        let solve = |reserve: usize| -> Result<GuardedVec<'_, u8>, blaze_mem::MemError> {
             let prepares_box = with alloc = h_alloc { guard(blaze_own::cap::Box::new(SharedBump::new(512 << 20, Tag::Nameres).expect("shared arena")), h_alloc) };
             let arena_box = with alloc = h_alloc { guard(blaze_own::cap::Box::new(SharedBump::new(reserve, Tag::Nameres).expect("shared arena")), h_alloc) };
             let par_frame = Frame::new(Tag::Nameres).expect("par frame");
@@ -9797,11 +9795,11 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                 GuardedVec::from_slice_in(&*items, h_alloc)
             }));
             assert!(par.map_calls.load(Ordering::Relaxed) >= 1, "the wave ran through `par.map`");
-            ran.map_err(|_| arena_box.0.refused_why())
+            ran.map_err(|payload| arena_box.0.refused_why().unwrap_or_else(|| std::panic::resume_unwind(payload)))
         };
 
         match solve(1 << 20) {
-            Err(Some(blaze_mem::MemError::Exhausted { reserved, .. })) => assert_eq!(reserved, 1 << 20, "the 1 MiB arena itself refused"),
+            Err(blaze_mem::MemError::Exhausted { reserved, .. }) => assert_eq!(reserved, 1 << 20, "the 1 MiB arena itself refused"),
             Err(other) => panic!("the parallel solve failed, but not by the arena's reservation: {other:?}"),
             Ok(_) => panic!("{CALLS} calls of {ITEMS} items each fit a 1 MiB arena: the fixture no longer exceeds it"),
         }

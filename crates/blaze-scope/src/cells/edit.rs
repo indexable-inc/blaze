@@ -110,7 +110,7 @@ impl Members<'_> {
 /// constructs the one-group solve does not read from a record yet
 /// ([`MemberRefusal::not_incremental`]); the rest are records that did not read or a solve
 /// asked wrongly, failures (rule 3: never a reason to solve the crate whole).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MemberRefusal {
     /// A `macro_rules!` lookup walked into the text of `module`, outside the group (its
     /// record's `textual` and `marks` are not read yet).
@@ -120,7 +120,9 @@ pub enum MemberRefusal {
     /// `module`'s record did not give its scope.
     Record { module: ItemKey, error: RecordError },
     /// `module`'s scope in its record did not read.
-    Scope { module: ItemKey },
+    Scope { module: ItemKey, error: blaze_format::FormatError },
+    /// The scope needs more local indices than the solver can represent.
+    IndexLimit { module: ItemKey },
     /// `module`'s record defines no globs cell of it.
     NoGlobsCell { module: ItemKey },
     /// `module`'s scope holds `#[macro_export]` macros an expansion wrote (published to the
@@ -140,7 +142,7 @@ pub enum MemberRefusal {
     /// The module tree record handed in did not read.
     TreeRecord { error: crate::tree_record::TreeRecordError },
     /// The tree record's crate root did not read.
-    TreeCrateRoot,
+    TreeCrateRoot(blaze_format::FormatError),
 }
 
 impl MemberRefusal {
@@ -150,12 +152,13 @@ impl MemberRefusal {
             MemberRefusal::Textual { module }
             | MemberRefusal::NoRecord { module }
             | MemberRefusal::Record { module, .. }
-            | MemberRefusal::Scope { module }
+            | MemberRefusal::Scope { module, .. }
+            | MemberRefusal::IndexLimit { module }
             | MemberRefusal::NoGlobsCell { module }
             | MemberRefusal::MacroExports { module }
             | MemberRefusal::Ambiguous { module }
             | MemberRefusal::GlobSource { module, .. } => Some(module),
-            MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. } | MemberRefusal::TreeCrateRoot => None,
+            MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. } | MemberRefusal::TreeCrateRoot(_) => None,
         }
     }
 
@@ -171,10 +174,11 @@ impl MemberRefusal {
             MemberRefusal::GlobSource { module, source } => Some(NotIncremental::GlobSource { module, source }),
             MemberRefusal::Record { .. }
             | MemberRefusal::Scope { .. }
+            | MemberRefusal::IndexLimit { .. }
             | MemberRefusal::NoGlobsCell { .. }
             | MemberRefusal::DecideCheck
             | MemberRefusal::TreeRecord { .. }
-            | MemberRefusal::TreeCrateRoot => None,
+            | MemberRefusal::TreeCrateRoot(_) => None,
         }
     }
 }
@@ -213,14 +217,14 @@ pub trait MemberRefusalOf {
             Some(MemberRefusal::Textual { .. } | MemberRefusal::Record { .. } | MemberRefusal::Scope { .. }
                 | MemberRefusal::NoGlobsCell { .. } | MemberRefusal::MacroExports { .. } | MemberRefusal::Ambiguous { .. }
                 | MemberRefusal::GlobSource { .. } | MemberRefusal::DecideCheck | MemberRefusal::TreeRecord { .. }
-                | MemberRefusal::TreeCrateRoot) | None => None,
+                | MemberRefusal::IndexLimit { .. } | MemberRefusal::TreeCrateRoot(_)) | None => None,
         }
     }
 }
 
 impl MemberRefusalOf for MemberRefusal {
     fn member_refusal(&self) -> Option<MemberRefusal> {
-        Some(*self)
+        Some(self.clone())
     }
 }
 

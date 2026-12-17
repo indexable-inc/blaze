@@ -270,7 +270,7 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
         c.fill_macro_use_children();
         c.run(facts, expand, &[]).map_err(Unwritten::Run)?;
     }
-    if let Some(r) = c.member_refusal {
+    if let Some(r) = c.member_refusal.take() {
         return Err(Unwritten::Member(r));
     }
     let mut sites = GuardedVec::new_in(work);

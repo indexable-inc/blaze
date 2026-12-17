@@ -63,6 +63,7 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
     let twin = Twin { log: &log, direct: RefCell::new(GuardedVec::new_in(g)) };
     let logged = Logged { world: &world, log: &twin };
     let mut walks = 0u64;
+    let mut misses = 0u64;
     for krate in 0..before.keys.len() {
         let mut modules: GuardedVec<'_, ItemKey> = GuardedVec::new_in(g);
         modules.extend(before.record(krate).modules());
@@ -70,7 +71,9 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
             for (kind, segments) in family() {
                 for ns in [Namespace::Types, Namespace::Values] {
                     walks += 1;
-                    let _ = path(&logged, module, ns, Written { kind, segments: &segments }, g);
+                    if path(&logged, module, ns, Written { kind, segments: &segments }, g).is_err() {
+                        misses += 1;
+                    }
                 }
             }
         }
@@ -82,7 +85,7 @@ fn a_lookup_derives_no_key_and_a_distinct_read_one() {
     let distinct = direct.iter().filter(|c| matches!(c, NameCell::Binding { .. })).count() as u64;
     let derived = log.binding_keys_derived();
     std::println!(
-        "NAMES KEYS: {walks} walks, lookups {lookups}, distinct {distinct}, keys derived {derived} (floor {distinct}, ratio {:.2})",
+        "NAMES KEYS: {walks} walks ({misses} misses), lookups {lookups}, distinct {distinct}, keys derived {derived} (floor {distinct}, ratio {:.2})",
         derived as f64 / distinct.max(1) as f64
     );
     assert_eq!(log.binding_reads(), lookups, "every lookup reached the log");

@@ -1786,7 +1786,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     break;
                 };
                 let Ok(index) = u32::try_from(i) else {
-                    self.member_refusal.get_or_insert(edit::MemberRefusal::Scope { module });
+                    self.member_refusal.get_or_insert(edit::MemberRefusal::IndexLimit { module });
                     break;
                 };
                 self.modules[idx(m)].edges.insert(index, (src, g.vis));
@@ -2816,7 +2816,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         match ModId::try_from(self.modules.len()) {
             Ok(id) if id != ModId::MAX => Some(id),
             Ok(_) | Err(_) => {
-                self.member_refusal.get_or_insert(edit::MemberRefusal::Scope { module: key });
+                self.member_refusal.get_or_insert(edit::MemberRefusal::IndexLimit { module: key });
                 None
             }
         }

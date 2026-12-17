@@ -77,8 +77,8 @@ fn a_name_behind_a_refused_include_names_the_missing_out_dir() {
     let user = names.root(1);
     let ffi = names
         .path(user, Namespace::Types, Written { kind: PathKind::Plain, segments: &["sys", "ffi"] }, alloc)
-        .ok()
-        .and_then(|found| found.whole(2))
+        .expect("resolve `sys::ffi`")
+        .whole(2)
         .unwrap_or_else(|| panic!("`sys::ffi` names the module"))
         .key;
 

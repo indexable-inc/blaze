@@ -424,5 +424,5 @@ fn toolchain_crate_accepts_blaze_edition_and_rejects_unknown_edition() {
     let bad_bytes = mk_manifest("1999");
     let bad_view = ToolchainView::open(&bad_bytes, ToolchainView::id_of_bytes(&bad_bytes)).expect("view");
     let err = unit_crates(&g, &lock, &members, bad_view, TRIPLE, a()).err();
-    assert_eq!(err, Some(UnitsError::ToolchainEdition { krate: "blaze_ecs", written: "1999" }));
+    assert_eq!(err, Some(UnitsError::ToolchainEdition { krate: "blaze_ecs", written: "1999", error: edition::NoEdition::Unknown }));
 }

@@ -440,7 +440,7 @@ pub enum ReadListError {
     Short(&'static str),
     /// A byte that is no question kind or namespace, at this offset.
     BadByte { at: usize, what: &'static str },
-    /// A name that is not UTF-8, at this offset.
+    /// The first invalid UTF-8 sequence in a name starts at byte `at`.
     NotUtf8 { at: usize },
     /// A question of another crate's finished record had no answer: the `kind` of question about
     /// `module`, and why ([`Lack`]: a handed crate's module never waits, so a `Wait` here is a
@@ -544,7 +544,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
         let module = ItemKey(r.id("a question's module")?);
         let was = r.id("a question's answer")?;
         let at = r.at;
-        let name = core::str::from_utf8(r.take(len, "a question's name")?).map_err(|_| ReadListError::NotUtf8 { at })?;
+        let name = core::str::from_utf8(r.take(len, "a question's name")?).map_err(|error| ReadListError::NotUtf8 { at: at + error.valid_up_to() })?;
         let prefix = module.crate_prefix();
         // Only a crate whose exports moved can answer otherwise; a lookup walks globs into any.
         if kind != Kind::Lookup && !moved.contains(&prefix) {

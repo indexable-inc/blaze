@@ -43,7 +43,7 @@ pub(super) fn project<'a, 'b>(
                     while positions.0.len() < count {
                         let index = positions.0.len();
                         let mut name = GuardedString::new_in(alloc);
-                        write!(&mut name, "{index}").map_err(|_| BuildError::TooLarge { table: "tuple field index" })?;
+                        write!(&mut name, "{index}").map_err(|core::fmt::Error| BuildError::Disagrees { table: super::TABLE, what: "tuple field index formatting failed" })?;
                         positions.0.push(name);
                     }
                 }

@@ -73,7 +73,9 @@ pub enum OriginsError {
     /// A tag or word of the head is no value it may hold.
     Head { what: &'static str, word: u32 },
     /// A kept item's text ([`kept`]) does not lex, so its tokens have no places.
-    KeptLex { call: ItemKey },
+    KeptLex { call: ItemKey, error: blaze_expand::LexError },
+    /// The stored macro path is not UTF-8.
+    MacroPath(core::str::Utf8Error),
 }
 
 impl core::fmt::Display for OriginsError {
@@ -94,8 +96,9 @@ impl core::fmt::Display for OriginsError {
                 write!(f, "an expansion's origins of {len} bytes are shorter than the {want} their head says (rule: blaze-scope expansion_origins.rs)")
             }
             OriginsError::Head { what, word } => write!(f, "an expansion's origins hold {word} as its {what} (rule: blaze-scope expansion_origins.rs)"),
-            OriginsError::KeptLex { call } => {
-                write!(f, "the kept item's text of call {call:?} does not lex, so its tokens have no places (rule: blaze-scope expansion_origins.rs `kept`)")
+            OriginsError::MacroPath(error) => write!(f, "invalid expansion macro path: {error}"),
+            OriginsError::KeptLex { call, error } => {
+                write!(f, "the kept item's text of call {call:?} does not lex: {error}")
             }
         }
     }
@@ -182,7 +185,7 @@ pub fn kept<'a>(
     alloc: Bump<'a>,
 ) -> Result<&'a [u8], OriginsError> {
     let a = alloc.alloc();
-    let places = input_places(text, InputShape::Whole, edition, a).map_err(|_| OriginsError::KeptLex { call })?;
+    let places = input_places(text, InputShape::Whole, edition, a).map_err(|error| OriginsError::KeptLex { call, error })?;
     let parent_offset = match parent {
         Some(marks) => Some((marks, offset_in(marks.text, text).ok_or(OriginsError::InputNotInText { call })?)),
         None => None,
@@ -391,7 +394,7 @@ impl<'s> CallView<'s> {
             w => return Err(OriginsError::Head { what: "implicit flag", word: w }),
         };
         let name_end = FIXED + idx(word(5));
-        let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(|_| OriginsError::Head { what: "macro path (not UTF-8)", word: word(5) })?;
+        let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(OriginsError::MacroPath)?;
         Ok(CallView { text, item: ItemIndex(word(0)), input_start: word(1), input_len: word(2), shape, implicit, macro_name })
     }
 }

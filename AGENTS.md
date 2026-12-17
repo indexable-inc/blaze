@@ -7,7 +7,7 @@ Design architectures, primitives, protocols, and interfaces for an unconstrained
 
 1. **Decide by expected value.** Plan a DAG with explicit dependencies and disjoint file ownership. Launch work as soon as it unblocks. Speculate when safe and faster. Gate parallel work and runs over 2m with the [testing skill’s `.orc` rules](.agents/skills/testing/SKILL.md). Run checks under 30s first. After a slow-loop failure, assume `E[bugs_left] >= 2` and expose failures in one batch before rebuilding. Never retry a known-broken command.
 2. **Keep performance partition-invariant.** Overlap work in zero-cost sans-IO cores. Cold builds scale with item work and critical-path depth, without crate or file barriers. Incremental cost depends only on changed items and their dependents, never on crate, file, or store size.
-3. **Subtract first and default to Blaze type proofs.** Give each concept one home. Refine bounds with `T is P` (`u16 is 0..64`). Compute facts and plans once. Require `#[blaze::verified_by(fn)]` or private-constructor proofs (`ClosedBundle`, `CheckedValue`, `CodeUnit`, `CompleteListing`) at every sink. Port all callers together and delete duplicate paths, wrappers and compatibility layers.
+3. **Subtract first and default to Blaze type proofs.** Break public APIs freely whenever a cleaner, safer, or canonical shape exists; port every workspace caller together and delete duplicate paths, wrappers, and compatibility layers. Give each concept one home, compute facts and plans once, refine bounds with `T is P`, and require `#[blaze::verified_by(fn)]` or private-constructor proofs at every sink.
    - Explain and fix root causes. For gaps types cannot close, add a repo-wide `blaze-lint` rule, `blaze-sim` planted-bug oracle or `dups jank` check before prose.
 4. **Dogfood the whole stack.** Use `blaze` for all builds, checks, tests, and smokes. No `cargo`, `rustc`, or Python. Prefer JIT and require real sandboxed execution. Optimize one typed core for agents. Expose thin human views without limiting agent capabilities.
 5. **Kill only confirmed stalls.** Monitor long runs with non-killing checkpoints. Require watchdog evidence of zero progress (0% CPU or a deadlocked stack sample). Never impose a hard wall-clock timeout on a progressing build.
@@ -16,6 +16,7 @@ Design architectures, primitives, protocols, and interfaces for an unconstrained
 
 ## Non-Negotiables
 
+- **Never preserve outdated or panicking public APIs for compatibility.** Across `bstd`, compiler crates, runtime, CLI, and tools, break public signatures freely to adopt canonical 0-byte types (`cap::Vec`/`BrandedVec`), return typed `Result`s, and delete legacy wrappers/aliases in one whole-port.
 - **Neon** owns profiling, bottleneck diagnosis, architecture, and planning.
 - **Codex `gpt-6.3-astra` (`medium`)** executes scoped code edits, refactors, and tests.
 - **One sans-IO compiler world** combines `blaze_build::compiled_world` and `blaze_ty::unified::InternPool`.

@@ -7,7 +7,7 @@
 //! sub-columns end to end. A sub-column whose values are all equal to its default is omitted
 //! (length 0), so small crates and sparse fields pay zero bytes.
 
-use blaze_columns::enc::{EncError, IdView, IntPolicy, IntView, encode_ids, encode_ints};
+use blaze_columns::enc::{IdView, IntPolicy, IntView, encode_ids, encode_ints};
 use blaze_own::Alloc;
 use blaze_surface::RecordBytes;
 
@@ -51,13 +51,6 @@ pub(super) type ImplCol = (u64, u64, u64, u64, u64, u64, u64, [u8; 32], [u8; 32]
 pub(super) type BucketCol = (u64, [u8; 32], [u8; 32], u64);
 pub(super) type VariantCol = ([u8; 32], u64);
 
-fn map_enc(err: EncError, what: &'static str) -> ItemsRecordError {
-    match err {
-        EncError::TooLong { .. } | EncError::Alloc(_) => ItemsRecordError::TooBig { what },
-        EncError::Corrupt { at, .. } | EncError::Buffer { index: at, .. } => ItemsRecordError::Short { what, at },
-    }
-}
-
 /// Appends an optional integer column: 0 bytes when every value equals `default`, else a
 /// constant-time [`IntView`] column under [`IntPolicy::CONSTANT`].
 pub(super) fn encode_opt_u64(
@@ -71,7 +64,7 @@ pub(super) fn encode_opt_u64(
         return Ok(0);
     }
     scratch.clear();
-    let choice = encode_ints(values, IntPolicy::CONSTANT, scratch).map_err(|e| map_enc(e, what))?;
+    let choice = encode_ints(values, IntPolicy::CONSTANT, scratch).map_err(|why| ItemsRecordError::Column { what, at: out.len(), why })?;
     out.extend_from_slice(scratch.as_slice());
     u32_of(choice.bytes, what)
 }
@@ -88,7 +81,7 @@ pub(super) fn encode_opt_id(
         return Ok(0);
     }
     scratch.clear();
-    let written = encode_ids::<32>(rows, scratch).map_err(|e| map_enc(e, what))?;
+    let written = encode_ids::<32>(rows, scratch).map_err(|why| ItemsRecordError::Column { what, at: out.len(), why })?;
     out.extend_from_slice(scratch.as_slice());
     u32_of(written, what)
 }
@@ -164,7 +157,7 @@ impl<'a> OptInt<'a> {
         if bytes.is_empty() {
             return Ok(OptInt { view: None, default });
         }
-        let view = IntView::open(bytes).map_err(|_| ItemsRecordError::Short { what, at })?;
+        let view = IntView::open(bytes).map_err(|why| ItemsRecordError::Column { what, at, why })?;
         if view.len() < min_len {
             return Err(ItemsRecordError::Short { what, at });
         }
@@ -200,7 +193,7 @@ impl<'a> OptId<'a> {
         if bytes.is_empty() {
             return Ok(OptId { view: None });
         }
-        let view = IdView::<32>::open(bytes).map_err(|_| ItemsRecordError::Short { what, at })?;
+        let view = IdView::<32>::open(bytes).map_err(|why| ItemsRecordError::Column { what, at, why })?;
         if view.len() < min_len {
             return Err(ItemsRecordError::Short { what, at });
         }

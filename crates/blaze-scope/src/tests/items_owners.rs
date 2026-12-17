@@ -108,7 +108,7 @@ fn a_member_finds_its_owner_in_one_search() {
 
     // A key that is no member: the struct's.
     let s = (0..record.items())
-        .filter_map(|i| record.item_at(i).ok().flatten())
+        .filter_map(|i| record.item_at(i).expect("read item row"))
         .find(|row| row.kind == ItemKind::Struct)
         .unwrap_or_else(|| panic!("no item row for the struct"))
         .key;

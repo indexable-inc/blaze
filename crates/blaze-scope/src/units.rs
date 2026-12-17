@@ -279,7 +279,9 @@ pub enum UnitsError<'a> {
     /// A kept crate depends on a unit this list does not keep.
     DependencyNotKept { krate: &'a str, kind: &'static str, dep: &'a str, dep_kind: &'static str, dep_for_host: bool },
     /// A toolchain crate has an unknown package edition.
-    ToolchainEdition { krate: &'a str, written: &'a str },
+    ToolchainEdition { krate: &'a str, written: &'a str, error: edition::NoEdition },
+    /// A toolchain unit or its crate index cannot be encoded.
+    IndexOverflow { krate: &'a str, index: usize },
     /// A unit's root file leaves its package's folder (`..` past it).
     RootLeavesPackage { krate: &'a str, root: &'a str },
     /// [`UnitCrates::join_scripts`] was given a list not as long as the crate list.
@@ -305,8 +307,9 @@ impl fmt::Display for UnitsError<'_> {
                 f,
                 "crate `{krate}` ({kind}) depends on `{dep}`, a {dep_kind} unit (for host: {dep_for_host}) the workspace's crates do not keep"
             ),
-            UnitsError::ToolchainEdition { krate, written } => {
-                write!(f, "the toolchain crate `{krate}` has the edition `{written}`, neither a Rust edition nor a Blaze edition")
+            UnitsError::IndexOverflow { krate, index } => write!(f, "toolchain crate `{krate}` index {index} exceeds u32"),
+            UnitsError::ToolchainEdition { krate, written, error } => {
+                write!(f, "the toolchain crate `{krate}` has the edition `{written}`: {error}")
             }
             UnitsError::RootLeavesPackage { krate, root } => write!(f, "crate `{krate}`: its root `{root}` leaves its package's folder"),
             #[cfg(feature = "build-script")]
@@ -569,9 +572,9 @@ fn toolchain_crates<'a>(
         }
         let krate = view.krate(row.krate);
         let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
-            .map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
+            .map_err(|error| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition, error })?;
         let proc_macro = row.kind == ToolchainKind::ProcMacro;
-        let unit = u32::try_from(u).map_err(|_| no_target())?;
+        let unit = u32::try_from(u).map_err(|_| UnitsError::IndexOverflow { krate: krate.lib, index: u })?;
         let base = numbered("/toolchain/", unit, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
         let mut root = GuardedString::from_str_in(base.as_str(), alloc);
@@ -607,7 +610,7 @@ fn toolchain_crates<'a>(
             cfg.push(("enable_unstable_features", None));
             test_crate = Some(at_of[u]);
         }
-        let id = Some(CrateId(u32::try_from(at_of[u]).map_err(|_| no_target())?));
+        let id = Some(CrateId(u32::try_from(at_of[u]).map_err(|_| UnitsError::IndexOverflow { krate: krate.lib, index: at_of[u] })?));
         if !row.for_host {
             match krate.role {
                 Role::Core => sysroot.core = id,

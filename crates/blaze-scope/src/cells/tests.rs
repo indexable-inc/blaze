@@ -2347,7 +2347,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     use super::{Edit, EditError, GroupRecords, GroupSolver, MemberRefusal, MemberRefusalOf, NameGroup, NotIncremental, OneGroupRefusal, re_solve};
     use blaze_id::ContentId;
 
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Debug)]
     enum Fake {
         Member(MemberRefusal),
         Widened,
@@ -2360,7 +2360,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     impl MemberRefusalOf for Fake {
         fn member_refusal(&self) -> Option<MemberRefusal> {
             match self {
-                Fake::Member(r) => Some(*r),
+                Fake::Member(r) => Some(r.clone()),
                 Fake::Widened | Fake::Broken => None,
             }
         }
@@ -2369,7 +2369,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
         type Refusal = OneGroupRefusal<Fake>;
         fn solve(&mut self, _: &[ItemKey], _: &dyn GroupRecords) -> Result<GuardedVec<'static, NameGroup<'static>>, Self::Refusal> {
             self.asked += 1;
-            match self.refusal {
+            match self.refusal.clone() {
                 Some(Fake::Widened) => Err(OneGroupRefusal::Widened { most: super::edit::MOST_WIDENINGS }),
                 Some(r) => Err(OneGroupRefusal::Crate(r)),
                 None => Ok(GuardedVec::new_in(blaze_own::testing::heap().alloc())),
@@ -2396,7 +2396,7 @@ fn an_edit_refusal_is_named_never_solved_whole() {
         (MemberRefusal::GlobSource { module: m, source: src }, NotIncremental::GlobSource { module: m, source: src }),
     ];
     for (refusal, want) in limits {
-        let (got, asked) = run(Some(Fake::Member(refusal)));
+        let (got, asked) = run(Some(Fake::Member(refusal.clone())));
         match got {
             Err(EditError::NotIncremental { members, why }) => {
                 assert_eq!(why, want, "{refusal:?} names its construct");
@@ -2408,15 +2408,16 @@ fn an_edit_refusal_is_named_never_solved_whole() {
     }
 
     let failures = [
-        Fake::Member(MemberRefusal::Scope { module: m }),
+        Fake::Member(MemberRefusal::Scope { module: m, error: blaze_format::FormatError::Header("scope") }),
+        Fake::Member(MemberRefusal::IndexLimit { module: m }),
         Fake::Member(MemberRefusal::NoGlobsCell { module: m }),
         Fake::Member(MemberRefusal::DecideCheck),
-        Fake::Member(MemberRefusal::TreeCrateRoot),
+        Fake::Member(MemberRefusal::TreeCrateRoot(blaze_format::FormatError::Header("root"))),
         Fake::Widened,
         Fake::Broken,
     ];
     for refusal in failures {
-        let (got, asked) = run(Some(refusal));
+        let (got, asked) = run(Some(refusal.clone()));
         assert!(matches!(got, Err(EditError::Solve { .. })), "{refusal:?}: want Solve, got {got:?}");
         assert_eq!(asked, 1, "{refusal:?}: asked once");
     }

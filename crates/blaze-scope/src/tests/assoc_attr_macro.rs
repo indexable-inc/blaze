@@ -9,10 +9,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::vec::Vec;
 
-use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads, lex};
+use blaze_expand::{HostAsk, HostError, HostWhy, MacroDefinition, ProcCall, ProcKind, Produced, Reads};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::Alloc;
-use blaze_surface::{CallShape, Edition, ItemDetail, Namespace, PathKind};
+use blaze_surface::{CallShape, ItemDetail, Namespace, PathKind};
 use blaze_unit_graph::{Implicit, Prelude, StdIs};
 
 use super::entry::input;
@@ -92,8 +92,7 @@ fn run_assoc_proc<'b>(def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Allo
         }
         _ => return Err(refused),
     };
-    let tokens = lex(text, Edition::E2021, alloc).map_err(|_| refused)?;
-    Ok(super::procs::transparent_output(tokens, Reads::new_in(alloc)))
+    Ok(super::procs::transparent_output(text, Reads::new_in(alloc), alloc))
 }
 
 struct Runner(&'static str);

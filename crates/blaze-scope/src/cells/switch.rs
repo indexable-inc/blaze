@@ -182,7 +182,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         // A member that read a module the solve holds neither the text nor a record of saw it as
         // unknown: the refusal names the cause, before any scope's unknowns (E13's on-demand
         // driver, cells/lazy.rs, solves that module first and asks again).
-        if let Some(r) = c.member_refusal {
+        if let Some(r) = c.member_refusal.take() {
             return Err(Unwritten::Member(r));
         }
         let mut sites = GuardedVec::new_in(solver_alloc);
@@ -266,7 +266,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         part(NamesPart::Groups);
         let groups = if groups { c.groups(&|k| read(k) && done.contains_key(&k), &own, &done, out_alloc).map_err(Unwritten::Groups)? } else { GuardedVec::new_in(out_alloc) };
         let used_dep_prefixes = c.used_dep_prefixes(out_alloc);
-        if let Some(r) = c.member_refusal {
+        if let Some(r) = c.member_refusal.take() {
             return Err(Unwritten::Member(r));
         }
         let final_macro_use = c.outer.macro_use_changed.then(|| with alloc = out_alloc {
@@ -336,7 +336,7 @@ impl<'a> super::Outside<&'a str> for OutsideRecords<'_, 'a> {
         let Some(g) = self.o.records.group_of(key) else { return Ok(None) };
         let scope = g.scope_of(key).map_err(|error| MemberRefusal::Record { module: key, error })?;
         let globs = g.globs_of(key).ok_or(MemberRefusal::NoGlobsCell { module: key })?;
-        let view = ScopeView::read(crate::resolve::aligned(scope, self.alloc)).map_err(|_| MemberRefusal::Scope { module: key })?;
+        let view = ScopeView::read(crate::resolve::aligned(scope, self.alloc)).map_err(|error| MemberRefusal::Scope { module: key, error })?;
         into.macro_exports = view.macro_exports().next().is_some();
         into.bindings.extend(view.bindings());
         into.globs.extend(view.globs());

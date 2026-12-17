@@ -221,7 +221,15 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
                 };
                 MacroDefinition::proc_macro(runner, kind, name, &[], at, alloc)
                     .map(Resolved::Def)
-                    .map_err(|_| no_source())
+                    .map_err(|error| NoMacro::Names(MacroLookupError::Refused {
+                        category: "ProcMacro",
+                        cause: match error {
+                            blaze_expand::StreamError::TooLarge { .. } => "the procedural macro name exceeds the text table limit",
+                            blaze_expand::StreamError::MalformedAttribute { .. } => "malformed procedural macro attribute",
+                            blaze_expand::StreamError::ForcedKeyword => "unrepresentable procedural macro keyword",
+                            blaze_expand::StreamError::NoSuchContext { .. } => "missing procedural macro token context",
+                        },
+                    }))
             }
             Err(e) => Err(NoMacro::Names(macro_lookup_error(e))),
         }

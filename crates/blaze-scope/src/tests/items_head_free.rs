@@ -130,7 +130,7 @@ fn facts_with_head<'a>(record: &ItemsRecord<'a>, text: &str) -> std::vec::Vec<Fa
     let mut out = facts(record);
     let outline = blaze_zir::file_items::outline(text, record.edition(), Alloc::global());
     for i in 0..record.items() {
-        let row = record.item_at(i).ok().flatten().unwrap_or_else(|| panic!("no item row {i}"));
+        let row = record.item_at(i).expect("read item row").unwrap_or_else(|| panic!("no item row {i}"));
         if row.text.is_none() {
             continue;
         }
@@ -191,7 +191,7 @@ fn a_type_only_edit_is_fresh_through_the_old_record() {
         let read = RecordItems::new(&[krate], Today { record: bytes, text }, super::SyncFrame::leaked());
         for name in touched.iter() {
             let key = (0..base.items())
-                .find_map(|i| base.item_at(i).ok().flatten().filter(|row| row.name == Some(*name)).map(|row| row.key))
+                .find_map(|i| base.item_at(i).expect("read item row").filter(|row| row.name == Some(*name)).map(|row| row.key))
                 .unwrap_or_else(|| panic!("no item row named `{name}`"));
             match read.item_now_since(key, &base) {
                 Ok(Some(ItemNow::Fresh { row, text: today, body_changed: true })) => {
