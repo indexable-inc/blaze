@@ -86,6 +86,16 @@
         "crates/blaze-tier/src/record/stencil.rs",
         "crates/blaze-tier/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H563c",
+      "severity": "P2",
+      "summary": "Enforce the sans-IO boundary in blaze-tier.",
+      "mechanism": "Enable the sans_io_core lint and drop the explicit blaze-own std test feature.",
+      "files": [
+        "crates/blaze-tier/Cargo.toml",
+        "crates/blaze-tier/src/lib.rs"
+      ]
     }
   ],
   "open": [

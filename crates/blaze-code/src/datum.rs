@@ -28,6 +28,7 @@
 
 use core::fmt;
 
+use blaze_own::blaze_int::{Cast, idx as datum_index};
 use blaze_own::cap::{BTreeMap, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, swap_linear};
 
@@ -260,7 +261,7 @@ impl<'a> Datum<'a> {
                 }
                 len
             }
-            Place::ReadOnly | Place::Writable => u64::try_from(bytes.len()).expect("datum length fits u64"),
+            Place::ReadOnly | Place::Writable => Cast::<usize, u64>::widen(bytes.len()),
         };
         let len = u32::try_from(len).map_err(|_| DatumError::TooLarge { what: "length" })?;
         // Public vectors may have been populated directly, bypassing target().
@@ -340,17 +341,13 @@ fn names_len(rows: usize, text: usize) -> usize {
 }
 
 fn section_count(value: usize) -> u32 {
-    u32::try_from(value).expect("datum section count fits u32")
+    Cast::<usize, u32>::narrow_or_stop(value)
 }
 
 fn target_index(value: usize) -> u32 {
     let index = section_count(value);
     assert!(index != OWN_DATUM, "datum target index reserved for OWN_DATUM");
     index
-}
-
-fn datum_index(value: u32) -> usize {
-    usize::try_from(value).expect("datum index fits usize")
 }
 
 /// The words' rules over words sorted by offset: each 8-aligned in an 8-aligned datum, inside
@@ -399,7 +396,7 @@ impl<'a> SealedDatum<'a> {
         out.extend_from_slice(&[0; 6]);
         let len = match d.place {
             Place::Zeroed { len } => len,
-            Place::ReadOnly | Place::Writable => u64::try_from(d.bytes.len()).expect("datum length fits u64"),
+            Place::ReadOnly | Place::Writable => Cast::<usize, u64>::widen(d.bytes.len()),
         };
         out.extend_from_slice(&len.to_le_bytes());
         let names = names_len(d.names.rows.len(), d.names.text.len());
@@ -493,7 +490,7 @@ impl<'b> DatumView<'b> {
         };
         let consistent = match place {
             Place::Zeroed { .. } => count_bytes == 0 && count_words == 0 && count_names == 0,
-            Place::ReadOnly | Place::Writable => len == u64::try_from(count_bytes).expect("datum byte count fits u64"),
+            Place::ReadOnly | Place::Writable => len == Cast::<usize, u64>::widen(count_bytes),
         };
         if !consistent {
             return Err(DatumError::ZeroedHolds);
@@ -527,7 +524,7 @@ impl<'b> DatumView<'b> {
             }
             let byte = targets[row * TARGET_ROW];
             let Some(space) = Space::from_byte(byte) else {
-                return Err(DatumError::SpaceByte { row: u32::try_from(row).expect("encoded datum target row fits u32"), byte });
+                return Err(DatumError::SpaceByte { row: section_count(row), byte });
             };
             let t = Target { space, symbol: symbol_at(targets, row * TARGET_ROW + 8) };
             allowed(t)?;
@@ -593,7 +590,10 @@ impl<'b> DatumView<'b> {
                     core::cmp::Ordering::Equal => {
                         let start = datum_index(get32(self.name_rows, mid * NAME_ROW));
                         let len = datum_index(get32(self.name_rows, mid * NAME_ROW + 4));
-                        return Some(core::str::from_utf8(&self.name_text[start..start + len]).expect("validated datum name"));
+                        let Ok(name) = core::str::from_utf8(&self.name_text[start..start + len]) else {
+                            unreachable!("DatumView::read validated each name");
+                        };
+                        return Some(name);
                     }
                 }
             }
@@ -619,7 +619,7 @@ impl<'b> DatumView<'b> {
     pub fn len(&self) -> u64 {
         match self.place {
             Place::Zeroed { len } => len,
-            Place::ReadOnly | Place::Writable => u64::try_from(self.data.len()).expect("datum length fits u64"),
+            Place::ReadOnly | Place::Writable => Cast::<usize, u64>::widen(self.data.len()),
         }
     }
 
@@ -723,7 +723,7 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
 
 #[cfg(test)]
 mod count_tests {
-    use super::*;
+    use super::{DATUM_MAGIC, DatumError, DatumView, HEAD, OWN_DATUM, datum_index, target_index};
 
     #[test]
     fn datum_alignment_stops_at_one_page() {
@@ -743,8 +743,8 @@ mod count_tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
-    #[should_panic(expected = "datum section count fits u32")]
+    #[should_panic(expected = "usize value does not fit in u32")]
     fn section_count_cannot_truncate() {
-        section_count(datum_index(u32::MAX) + 1);
+        super::section_count(datum_index(u32::MAX) + 1);
     }
 }

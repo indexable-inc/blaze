@@ -1,6 +1,7 @@
 //! Each shard is one inline extent. Offsets are relative to the start of the
 //! inner header. The manifest keeps its partition fixed across incremental edits.
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_ids::{ContentId, Hasher};

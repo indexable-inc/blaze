@@ -2,7 +2,13 @@
 //! `start.rs` frame and stub words, the launcher's veneer), each checked against the Arm ARM,
 //! and every pc-relative form read back by its decoder across its whole reach.
 
-use crate::a64::*;
+use crate::a64::{
+    ADD64, ADR, ADRP, BL, BLR_X16, BR_X16, LDP_FP_LR, LDR64, MOV_FP_SP, NOP, RET, RETAA,
+    RETAB, OutOfReach, Reg, STP_FP_LR, add_lo12, adr, adr_target, adrp_add_target, adrp_ldr_target,
+    adrp_to, b, bl, bl_target, blr, br, branch_target, brk, brk_code, cbnz, cbz, cond_target,
+    expect, is_ret, is_terminator, ldp, ldp_post, ldr_literal, ldr_lo12, lo12, mov, mov_sp,
+    mov_u64_fixed, mov_u64_fixed_value, movk, movk_w, movn, movz, movz_w, ret, stp, stp_pre, up,
+};
 use crate::record::Symbol;
 
 const X0: Reg = Reg::new(0);
@@ -103,7 +109,7 @@ fn image_distances_are_linear_across_the_sign_bit() {
     let symbol = Symbol([0; 32]);
     let split = 1u64 << 63;
     for (pc, to) in [(split - 4, split), (split, split - 4)] {
-        assert_eq!(bl_target(bl(pc, to, symbol).unwrap(), pc), Some(to));
+        assert_eq!(bl(pc, to, symbol).map(|word| bl_target(word, pc)), Ok(Some(to)));
     }
     assert!(bl(0, u64::MAX - 3, symbol).is_err());
     assert!(b(u64::MAX - 3, 0).is_err());
@@ -118,9 +124,9 @@ fn image_distances_are_linear_across_the_sign_bit() {
 }
 
 #[test]
-fn page_pairs_require_data_flow_and_representable_addresses() {
+fn page_pairs_require_data_flow_and_representable_addresses() -> Result<(), OutOfReach> {
     let pc = 1u64 << 32;
-    let page = adrp_to(ADRP.1, pc, 0).unwrap();
+    let page = adrp_to(ADRP.1, pc, 0)?;
     assert_eq!(adrp_add_target(page, ADD64.1 | 1, pc), Some(0));
     assert_eq!(adrp_add_target(page, ADD64.1 | 32, pc), None);
     assert_eq!(adrp_ldr_target(page, LDR64.1 | 32, pc), None);
@@ -128,6 +134,7 @@ fn page_pairs_require_data_flow_and_representable_addresses() {
     assert_eq!(adrp_add_target(page, ADD64.1, pc - 4), None);
     assert_eq!(adrp_ldr_target(ADRP.1, LDR64.1 | (512 << 10), u64::MAX - 7), None);
     assert!(adrp_to(ADRP.1, pc, pc * 2).is_err());
+    Ok(())
 }
 
 #[test]

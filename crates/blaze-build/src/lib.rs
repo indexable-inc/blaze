@@ -4,6 +4,7 @@
 //! move and initialization facts, and call references along the way. Synthetic entries use the
 //! same ABI, layout, and drop facts directly.
 
+#![cfg_attr(not(test), no_std)]
 // Keep exceptions local to the L1 allocator, read-back entry and native test fixtures.
 #![deny(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -120,6 +121,7 @@ mod lowering_counts {
 use core::alloc::Allocator;
 use core::fmt;
 use alloc::alloc::Global;
+use alloc::vec::Vec;
 
 use blaze_lir::VerifyError;
 pub(crate) use blaze_own::blaze_int::idx as u32_to_usize;

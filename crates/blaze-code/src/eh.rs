@@ -38,6 +38,8 @@
 
 use core::fmt;
 
+use blaze_own::blaze_int::Cast;
+
 use crate::ByteSink;
 
 use crate::unwind::{Action, Frame, INST, Unwind, reg};
@@ -126,7 +128,7 @@ fn finish(out: &mut impl ByteSink, start: usize) -> Result<(), EhError> {
 /// `DW_CFA_offset` of `reg` at `CFA - 8 * words` (the data factor is -8).
 fn offset(out: &mut impl ByteSink, reg: u16, words: u64) {
     match reg < 64 {
-        true => out.push(CFA_OFFSET | u8::try_from(reg).expect("register below 64 fits u8")),
+        true => out.push(CFA_OFFSET | reg.to_le_bytes()[0]),
         false => {
             out.push(CFA_OFFSET_EXTENDED);
             leb(out, blaze_leb128::encode_u64(u64::from(reg)));
@@ -144,7 +146,7 @@ pub const X64_SAVED: [u16; 5] = [3, 12, 13, 14, 15];
 
 /// Callee-saved System V AMD64 DWARF register numbers pushed by `frame` in prologue order.
 pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
-    frame.word().expect("invalid x86-64 frame bits");
+    assert!(frame.word().is_ok(), "invalid x86-64 frame bits: {frame:?}");
     assert_eq!(frame.d_pairs, 0, "System V AMD64 has no saved D pairs");
     (0..5u8).filter(move |&k| frame.x_pairs & (1u8 << k) != 0).map(|k| X64_SAVED[usize::from(k)])
 }
@@ -154,7 +156,7 @@ pub fn x64_pushes(frame: Frame) -> impl Iterator<Item = u16> {
 /// `x29 + 16`; after the `k`th pair's `stp`, its registers are saved at `CFA - 32 - 16k` (the
 /// first [`Frame::pairs`] names) and `CFA - 24 - 16k` (the second): x20 below x19.
 pub fn frame_program(frame: Frame, out: &mut impl ByteSink) {
-    frame.word().expect("invalid AArch64 frame bits");
+    assert!(frame.word().is_ok(), "invalid AArch64 frame bits: {frame:?}");
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_OFFSET);
     leb(out, blaze_leb128::encode_u64(16));
@@ -163,11 +165,10 @@ pub fn frame_program(frame: Frame, out: &mut impl ByteSink) {
     out.push(CFA_ADVANCE_LOC | 1);
     out.push(CFA_DEF_CFA_REGISTER);
     leb(out, blaze_leb128::encode_u64(u64::from(reg::FP)));
-    for (k, (at_lower, at_higher)) in frame.pairs().enumerate() {
-        let below = 16 + 16 * (u64::try_from(k).expect("frame pair index fits u64") + 1);
+    for (words, (at_lower, at_higher)) in (4u64..).step_by(2).zip(frame.pairs()) {
         out.push(CFA_ADVANCE_LOC | 1);
-        offset(out, at_lower, below / 8);
-        offset(out, at_higher, (below - 8) / 8);
+        offset(out, at_lower, words);
+        offset(out, at_higher, words - 1);
     }
 }
 
@@ -184,9 +185,9 @@ pub fn x64_frame_program(frame: Frame, out: &mut impl ByteSink) {
     out.push(CFA_ADVANCE_LOC | 3);
     out.push(CFA_DEF_CFA_REGISTER);
     leb(out, blaze_leb128::encode_u64(u64::from(X64_DWARF_RBP)));
-    for (k, reg_num) in pushes.enumerate() {
+    for (words, reg_num) in (3u64..).zip(pushes) {
         out.push(CFA_ADVANCE_LOC | if reg_num == 3 { 1 } else { 2 });
-        offset(out, reg_num, 3 + u64::try_from(k).expect("saved register index fits u64"));
+        offset(out, reg_num, words);
     }
 }
 
@@ -265,7 +266,7 @@ pub fn entry(unwind: &Unwind<'_>, at: Placed, out: &mut impl ByteSink) -> Result
     let lsda = match lsda_word {
         Some(word) => {
             let lsda = out.bytes_mut().len();
-            let offset = u64::try_from(lsda).expect("LSDA offset fits u64");
+            let offset = Cast::<usize, u64>::widen(lsda);
             let address = at.entry_at.checked_add(offset).ok_or(EhError::TooLarge { what: "LSDA address" })?;
             out.bytes_mut()[word..word + 8].copy_from_slice(&address.to_le_bytes());
             lsda_table(unwind, out)?;
@@ -306,13 +307,13 @@ pub fn lsda_table(unwind: &Unwind<'_>, out: &mut impl ByteSink) -> Result<(), Eh
     let actions = 2 * usize::from(catch != 0) + 2 * usize::from(terminate != 0);
     // One 4-byte type entry (index 1, the catch-all) just below the type table's base.
     let types = if typed { 4 } else { 0 };
-    let table_bytes = u64::try_from(table).expect("call-site table length fits u64");
+    let table_bytes = Cast::<usize, u64>::widen(table);
     out.push(OMIT);
     match typed {
         true => {
             out.push(UDATA4);
             let type_offset = 1 + blaze_leb128::len_u64(table_bytes) + table + actions + types;
-            leb(out, blaze_leb128::encode_u64(u64::try_from(type_offset).expect("type table offset fits u64")));
+            leb(out, blaze_leb128::encode_u64(Cast::<usize, u64>::widen(type_offset)));
         }
         false => out.push(OMIT),
     }

@@ -1967,18 +1967,14 @@ pub fn aegraph_optimize_with_laws<'a>(
                             if let Some((spec, _, [lhs, rhs])) = verified {
                                 let a = resolve(&mut eg, &inst_class, lhs).ok_or(BAD_POOL)?;
                                 let b = resolve(&mut eg, &inst_class, rhs).ok_or(BAD_POOL)?;
-                                let proof = spec.laws();
+                                let proof = spec.rewrite_laws();
                                 let commutes = proof.contains(AlgebraicLaws::COMMUTATIVE);
-                                let has_left = proof.contains(AlgebraicLaws::LEFT_IDENTITY)
-                                    || (commutes && proof.contains(AlgebraicLaws::RIGHT_IDENTITY));
-                                let has_right = proof.contains(AlgebraicLaws::RIGHT_IDENTITY)
-                                    || (commutes && proof.contains(AlgebraicLaws::LEFT_IDENTITY));
                                 let identity = |class| spec.identity_const().is_some_and(|e| {
                                     eg.const_of(class) == Some(u128::from(e))
                                 });
-                                let replacement = if has_left && identity(a) {
+                                let replacement = if proof.contains(AlgebraicLaws::LEFT_IDENTITY) && identity(a) {
                                     Some(b)
-                                } else if (has_right && identity(b))
+                                } else if (proof.contains(AlgebraicLaws::RIGHT_IDENTITY) && identity(b))
                                     || (proof.contains(AlgebraicLaws::IDEMPOTENT) && a == b)
                                 {
                                     Some(a)

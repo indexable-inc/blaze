@@ -378,6 +378,18 @@
         "crates/blaze-lir/src/op.rs",
         "crates/blaze-lir/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H563c",
+      "severity": "P1",
+      "summary": "Fold verified binary calls even when only a predecessor alias exposes equal operands.",
+      "mechanism": "Share identity rules with the e-graph and check alias operands before skipping a block. Cover equal and distinct operands across blocks.",
+      "files": [
+        "crates/blaze-lir/src/simplify/aegraph.rs",
+        "crates/blaze-lir/src/simplify/mod.rs",
+        "crates/blaze-lir/src/simplify/reassoc.rs",
+        "crates/blaze-lir/src/simplify/reassoc_tests.rs"
+      ]
     }
   ],
   "open": [

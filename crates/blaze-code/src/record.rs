@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn space_wire_tags_are_stable() {
-        use Space::*;
+        use Space::{Func, Outside, Static, Tls, Vtable, WeakOutside};
         assert_eq!(Space::ALL, [Func, Static, Vtable, Tls, Outside, WeakOutside]);
         for (tag, space) in (0u8..=5).zip(Space::ALL) {
             assert_eq!(space.wire_byte(), tag);
@@ -381,7 +381,10 @@ mod tests {
 
     #[test]
     fn trap_kind_wire_tags_are_stable() {
-        use TrapKind::*;
+        use TrapKind::{
+            AfterDivergingCall, AfterPanic, BodyEnd, Discriminant, Intrinsic, LetElse, MatchNoArm,
+            NeverValue, NoreturnAsm, SliceLength,
+        };
         assert_eq!(
             TrapKind::ALL,
             [MatchNoArm, LetElse, NeverValue, AfterDivergingCall, Intrinsic, Discriminant, SliceLength, NoreturnAsm, BodyEnd, AfterPanic]

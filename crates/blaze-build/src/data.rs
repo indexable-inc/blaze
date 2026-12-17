@@ -29,6 +29,7 @@
 //! The image is one writable block: immutable statics in read-only pages is a later hardening,
 //! not a meaning (writing an immutable static is UB already).
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 

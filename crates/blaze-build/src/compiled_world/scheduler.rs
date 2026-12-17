@@ -1,5 +1,6 @@
 //! The caller drives time and execution. Each completion visits only its outgoing edges.
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::cmp::Reverse;
 use core::fmt;

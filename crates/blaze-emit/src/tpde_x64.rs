@@ -810,7 +810,7 @@ fn scalar<'a>(
         }
         LegalOp::Conversion(conversion) => {
             let src = ty_of(data)?;
-            let plan = ConversionPlan::plan_op(op, src, ty).map_err(|_| Bail::Unsupported(op))?;
+            let plan = ConversionPlan::plan(conversion, src, ty).map_err(|_| Bail::Unsupported(op))?;
             if plan.shape != ConversionShape::Scalar {
                 return Err(Bail::Unsupported(op));
             }

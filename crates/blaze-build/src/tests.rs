@@ -2862,7 +2862,6 @@ fn c_composites_go_in_words_byval_and_sret() {
 /// another.
 #[test]
 fn instance_keys_follow_the_arguments_not_the_table() {
-    use blaze_typeck::{ItemKey, PNode, PortableTys, UintTy, IntTy};
     let pair = ItemKey(7);
     let code = blaze_ids::ContentId::of("test code", b"fn second");
     let mut first = PortableTys::new_in(blaze_own::testing::heap().alloc());
@@ -3915,7 +3914,6 @@ impl Tables<'_> {
     /// The address of `want`'s table, placed (leaked) on first use; the tables of supertraits
     /// off the first chain first, by a stack.
     fn place(&mut self, want: crate::vtable::VtableRef, fn_addr: &dyn Fn(ItemKey, Option<List>) -> u64) -> u64 {
-        use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
         use crate::vtable::{Shape, VtableTarget};
         struct NoFacts;
         impl LayoutFacts for NoFacts {
@@ -5018,8 +5016,8 @@ fn g_drops(w: &TestWorld, b: &BodyBuf, root: ExprId, types: [PNode; 3]) -> Resul
 /// local or temporary, and the drops seen (`G`'s `x`; 9 is `k`).
 #[test]
 fn a_match_by_value_drops_every_field_once() {
-    use Arms::*;
-    use Scrut::*;
+    use Arms::{Each, Return, Whole, Wild};
+    use Scrut::{A, B, C, W};
     let cases: &[(Scrut, Arms, bool, &[i32])] = &[
         // Each arm, a binding moved out, the rest at x's end.
         (A, Each, false, &[1, 9, 2]),
@@ -5292,8 +5290,8 @@ fn a_match_by_value_refuses_what_it_does_not_build() {
 /// binding not owned when the guard fails) loses a drop: `A, Guard(false)` gives `[9, 2]`.
 #[test]
 fn guarded_arms_move_only_after_the_guard_passes() {
-    use Arms::*;
-    use Scrut::*;
+    use Arms::{DeepGuard, Guard};
+    use Scrut::{A, W};
     let cases: &[(Scrut, Arms, bool, &[i32])] = &[
         // The switch (a local enum): `A(a, _) if g`.
         (A, Guard(true), false, &[1, 9, 2]),

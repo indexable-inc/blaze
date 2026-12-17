@@ -20,6 +20,7 @@
 //! - [`build_builtin_fn_ptr`]: pointer and address projections for the `FnPtr` trait.
 //! - [`build_witness_trampoline`]: concrete entry to a body compiled with witness tables.
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use crate::guarded::{Guarded, guard, scratch as scratch_vec};
@@ -86,7 +87,7 @@ fn cleanup_segments<T: Copy>(pads: &[(usize, T)]) -> impl Iterator<Item = (T, co
 
 #[cfg(test)]
 mod shim_plan_tests {
-    use super::*;
+    use super::{BuildError, PTy, cleanup_segments, union_remap};
 
     #[test]
     fn shared_cleanup_emits_each_drop_once_even_for_equal_depths_and_gaps() {

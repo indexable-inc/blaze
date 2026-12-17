@@ -710,6 +710,26 @@
         "crates/blaze-build/src/vtable/tests.rs",
         "crates/blaze-build/tests/c_main_shim.rs"
       ]
+    },
+    {
+      "lane": "H563c",
+      "severity": "P2",
+      "summary": "Build without the std prelude outside tests.",
+      "mechanism": "Import alloc::vec::Vec explicitly and replace glob imports with named imports.",
+      "files": [
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/body_lower/expr.rs",
+        "crates/blaze-build/src/cabi.rs",
+        "crates/blaze-build/src/compiled_world/flush.rs",
+        "crates/blaze-build/src/compiled_world/scheduler.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs",
+        "crates/blaze-build/src/data.rs",
+        "crates/blaze-build/src/lib.rs",
+        "crates/blaze-build/src/read_back.rs",
+        "crates/blaze-build/src/shims.rs",
+        "crates/blaze-build/src/tests.rs",
+        "crates/blaze-build/src/vtable.rs"
+      ]
     }
   ],
   "open": [],

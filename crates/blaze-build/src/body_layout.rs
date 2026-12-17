@@ -1,5 +1,6 @@
 //! Ground layout and reference resolution for verified AIR lowering.
 
+use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_own::Int;
@@ -2459,7 +2460,6 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         ty: AirTy,
         dest: Option<blaze_lir::Value>,
     ) -> Result<Option<blaze_lir::Value>, StageBError> {
-        use blaze_lir::builder::{MemAttrs, Param, Variadic};
         let id = self.layout_id(ty)?;
         let layout = *self.layouts.get(id);
         let abi = intrinsics::va_list_abi(layout).ok_or(StageBError::Layout { ty })?;
