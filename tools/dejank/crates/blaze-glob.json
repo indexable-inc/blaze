@@ -40,6 +40,16 @@
         "crates/blaze-glob/src/path/tests.rs",
         "crates/blaze-glob/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P1",
+      "summary": "Bound recursive glob traversal when directory links point back to ancestors.",
+      "mechanism": "Use Tree::list's non-following directory flag to requeue **. Keep directory matches and finite component traversal through links. Add a bounded in-memory link regression.",
+      "files": [
+        "crates/blaze-glob/src/lib.rs",
+        "crates/blaze-glob/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -52,6 +62,7 @@
     "Recursive wildcard collapse, linear-time bracket-class parsing, and iterative worklist literal-path expansion are fixed by construction (#3925, #3947).",
     "Legacy v1 crates/blaze-glob/sim-kept.tapes fixture needs v4 PRIMITIVES refresh during the unified test pass (tracked as P2 in open, matching tools/dejank/crates/blaze-sim.json).",
     "Wave-3 H188 audit eliminated overlapping globstar blowup and quadratic suffix scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
-    "H234 static audit found no Stage-0 or blaze-own/blaze-sim signature issues. Both matchers take valid UTF-8, and traversal follows the sorted Tree listing."
+    "H234 static audit found no Stage-0 or blaze-own/blaze-sim signature issues. Both matchers take valid UTF-8, and traversal follows the sorted Tree listing.",
+    "H260 source review found no listed Stage-0 methods, let-chains or precise capture syntax. Reviewed both matchers and sorted traversal. No builds or tests run."
   ]
 }

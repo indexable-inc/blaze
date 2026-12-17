@@ -31,6 +31,18 @@
         "crates/blaze-zstd/src/huffman.rs",
         "crates/blaze-zstd/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Replace five Stage-0 ceiling divisions, reject single-symbol FSE compressed tables and compare cached dictionary bytes exactly.",
+      "mechanism": "Use quotient and remainder for Huffman and FSE sizing, preserving const evaluation. Reject an explicit probability equal to the entire FSE table. Reuse encoder history by byte equality instead of pointer and hash identity. Added inline cases for dictionary switching, reverse stream termination, malformed FSE, trailing data and truncated or corrupted checksums after skippable frames. Static review only.",
+      "files": [
+        "crates/blaze-zstd/src/dict.rs",
+        "crates/blaze-zstd/src/encode.rs",
+        "crates/blaze-zstd/src/fse.rs",
+        "crates/blaze-zstd/src/huffman.rs",
+        "crates/blaze-zstd/src/tests.rs"
+      ]
     }
   ],
   "open": [],

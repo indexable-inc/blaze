@@ -93,6 +93,8 @@ fn every_refusal_names_its_offset() {
     );
     assert_eq!(decode_array::<2>(b"0a0"), Err(DecodeError::Length { expected: 4, actual: 3 }));
     assert_eq!(decode_array::<2>(b"0a0 "), Err(DecodeError::NotADigit { at: 3, byte: b' ' }));
+    assert_eq!(decode_into(b"0\xff", &mut [0]), Err(DecodeError::NotADigit { at: 1, byte: 0xff }));
+    assert_eq!(decode_lower_array::<1>("é".as_bytes()), Err(DecodeError::NotADigit { at: 0, byte: 0xc3 }));
     assert_eq!(decode_lower_array::<2>(b"0a0B"), Err(DecodeError::NotADigit { at: 3, byte: b'B' }));
     assert_eq!(decode_array::<2>(b"0a0B"), Ok([0x0a, 0x0b]));
     let mut small = [0u8; 1];

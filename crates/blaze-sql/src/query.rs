@@ -125,7 +125,7 @@ pub struct Join<'s, A: Allocator> {
 impl<A: Allocator> Query<'_, A> {
     fn fits_debug(&self, depth: u32) -> bool {
         depth < MAX_DEPTH
-            && self.with.as_ref().is_none_or(|with| {
+            && self.with.as_ref().map_or(true, |with| {
                 with.ctes.iter().all(|cte| cte.query.fits_debug(depth + 1))
             })
             && self.body.fits_debug(depth + 1)

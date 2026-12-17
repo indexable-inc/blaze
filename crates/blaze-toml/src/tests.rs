@@ -186,6 +186,13 @@ fn datetimes_are_typed_and_checked() {
     assert_eq!(refused("a = 2026-02-29"), Error { at: 4, what: What::NoSuchDatetime });
     assert_eq!(refused("a = 2026-04-31"), Error { at: 4, what: What::NoSuchDatetime });
     assert_eq!(refused("a = 24:00:00"), Error { at: 4, what: What::NoSuchDatetime });
+    for text in ["a = 1900-02-29", "a = 2000-02-29T12:00:00+24:00", "a = 2000-02-29T12:00:00-00:60"] {
+        assert_eq!(refused(text), Error { at: 4, what: What::NoSuchDatetime });
+    }
+    assert_eq!(
+        lower("a = 2000-02-29t23:59:59.9999999999z"),
+        value!(in heap(); {"a": "2000-02-29T23:59:59.999999999Z"})
+    );
     assert_eq!(refused("a = 1979-05-27T07:3"), Error { at: 19, what: What::End { expected: Expected::DatetimePart } });
 }
 
@@ -199,6 +206,8 @@ fn refusals_name_the_byte_and_the_first_place() {
         ("[a]\nb.c = 1\n[a.b]", Error { at: 15, what: What::Redefined { first: 4 } }),
         ("a = {}\n[a.b]", Error { at: 8, what: What::Closed { first: 0 } }),
         ("a = { b = 1 }\na.c = 2", Error { at: 14, what: What::Closed { first: 0 } }),
+        ("a={b={},\"\\u0062\".c=1}", Error { at: 8, what: What::Closed { first: 3 } }),
+        ("[a.b]\n[a.\"\\u0062\"]", Error { at: 9, what: What::Redefined { first: 3 } }),
         ("a = [1]\n[[a]]", Error { at: 10, what: What::NotAnArrayOfTables { first: 0 } }),
         ("a = 1\na.b = 2", Error { at: 6, what: What::NotATable { first: 0 } }),
         ("a = 1\nb", Error { at: 7, what: What::End { expected: Expected::Equals } }),
@@ -222,6 +231,8 @@ fn refusals_name_the_byte_and_the_first_place() {
         ("a = \"\\q\"", Error { at: 6, what: What::BadEscape { found: 'q' } }),
         ("a = \"\"\"\\\tx\"\"\"", Error { at: 8, what: What::BadEscape { found: '\t' } }),
         ("a = \"\\uD800\"", Error { at: 5, what: What::NotAScalar { value: 0xD800 } }),
+        ("a = \"\\U00110000\"", Error { at: 5, what: What::NotAScalar { value: 0x110000 } }),
+        ("\"x\0\"=1", Error { at: 2, what: What::Control { ch: '\0' } }),
         ("a = \"x\ny\"", Error { at: 6, what: What::Control { ch: '\n' } }),
         ("a = 'x\u{7f}'", Error { at: 6, what: What::Control { ch: '\u{7f}' } }),
         ("a = \"x", Error { at: 6, what: What::End { expected: Expected::Quote } }),

@@ -357,6 +357,34 @@ fn known_answers_from_rfc_1951() {
     assert_eq!(read(&pack_bits(bits)).map_err(|e| e.why).map(|_| ()), Err(Why::Incomplete(Tree::Precode)));
 }
 
+#[test]
+fn stored_blocks_cover_empty_and_exact_boundaries() {
+    for (len, blocks) in [(0, 1), (65_535, 1), (65_536, 2), (131_070, 2)] {
+        let data = std::vec![42u8; len];
+        let stream = compress(&data, Level::Store, &[], NoPlant);
+        assert_eq!(stream.len(), len + 5 * blocks);
+        let mut out = empty();
+        inflate(&stream, LOOSE, heap(), &mut out).expect("stored blocks");
+        assert_eq!(&out[..], &data[..]);
+    }
+}
+
+#[test]
+fn ignored_alignment_bits_do_not_hide_trailing_bytes() {
+    // RFC 1951 ignores the five bits after the stored block header.
+    let raw = [0xf9, 0, 0, 0xff, 0xff, 42];
+    assert_eq!(crate::inflate_prefix(&raw, LOOSE, heap(), &mut empty()), Ok(5));
+    let extra = Err(Why::AfterEnd { extra: 1 });
+    assert_eq!(inflate(&raw, LOOSE, heap(), &mut empty()).map_err(|e| e.why), extra);
+    let z = [0x78, 1, 3, 0, 0, 0, 0, 1, 42];
+    assert_eq!(unzlib_prefix(&z, LOOSE, heap(), &mut empty()), Ok(8));
+    assert_eq!(unzlib(&z, LOOSE, heap(), &mut empty()).map_err(|e| e.why), extra);
+    let mut g = empty();
+    gzip(&[], Level::Store, heap(), &mut g).expect("empty member");
+    g.push(42);
+    assert_eq!(gunzip(&g, LOOSE, heap(), &mut empty()).map_err(|e| e.why), extra);
+}
+
 /// `(value, bits)` pairs packed lowest bit first, as DEFLATE sends its fields.
 fn pack_bits(fields: &[(u32, u32)]) -> StdVec<u8> {
     let (mut out, mut acc, mut n) = (StdVec::new(), 0u64, 0u32);
@@ -543,7 +571,7 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
     };
     let mut member = StdVec::from([0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3]);
     if let Some(len) = name {
-        member.extend(core::iter::repeat_n(b'n', len));
+        member.extend(core::iter::repeat(b'n').take(len));
         member.push(0);
     }
     member.extend_from_slice(&body);
@@ -777,7 +805,7 @@ fn gzip_header_fields_and_bounds() {
 
     // The header bound: a name with no end is refused at it, not buffered.
     let mut endless = StdVec::from([0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3]);
-    endless.extend(core::iter::repeat_n(b'n', 10_000));
+    endless.extend(core::iter::repeat(b'n').take(10_000));
     let limits = Limits { most_header: 100, ..LOOSE };
     let got = gunzip(&endless, limits, heap(), &mut empty()).map_err(|e| e.why);
     assert_eq!(got, Err(Why::GzipHeaderOver { most: 100 }));

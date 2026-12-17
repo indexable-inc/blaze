@@ -166,6 +166,19 @@ impl<A: Allocator> fmt::Debug for ShapeError<A> {
 
 impl<A: Allocator> core::error::Error for ShapeError<A> {}
 
+impl<A: Allocator> ShapeError<A> {
+    pub(crate) fn with_missing_hint(mut self, map: &Map<A>, key: &str) -> Self {
+        // A present field can fail the cursor depth check. Preserve that diagnostic.
+        if self.shape == Shape::Missing {
+            let near = map.iter().map(|(k, _)| k).find(|k| closest(k, core::iter::once(key)).is_some());
+            if let Some(near) = near {
+                let _ = write!(self.note, "found unknown field {near:?}");
+            }
+        }
+        self
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FieldPolicy {
     ReaderChoice,
@@ -448,13 +461,7 @@ impl<'c, 'v, 'p, A: Allocator + Clone> Fields<'c, 'v, 'p, A> {
     /// check that would name it comes only after the read.
     pub fn cursor(&self, key: &'static str) -> Result<Cursor<'v, '_, A>, ShapeError<A>> {
         self.ask(key);
-        self.cursor.field(key).map_err(|mut error| {
-            let near = self.map.iter().map(|(k, _)| k).find(|k| closest(k, core::iter::once(key)).is_some());
-            if let Some(near) = near {
-                let _ = write!(error.note, "found unknown field {near:?}");
-            }
-            error
-        })
+        self.cursor.field(key).map_err(|error| error.with_missing_hint(self.map, key))
     }
 
     /// The field `key`, if it is there.
@@ -532,7 +539,7 @@ pub(crate) fn closest<'k>(name: &str, known: impl Iterator<Item = &'k str>) -> O
     let mut best: Option<(usize, &'k str)> = None;
     for candidate in known {
         let Some(d) = distance(name.as_bytes(), candidate.as_bytes()) else { continue };
-        if d <= 2 && d < name.len() && best.is_none_or(|(b, _)| d < b) {
+        if d <= 2 && d < name.len() && best.map_or(true, |(b, _)| d < b) {
             best = Some((d, candidate));
         }
     }

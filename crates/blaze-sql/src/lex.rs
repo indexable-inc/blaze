@@ -421,10 +421,13 @@ impl<'s> Lexer<'s> {
                     .filter(|keyword| !(query && NOT_RESERVED_IN_QUERIES.contains(keyword)));
                 Ok((reserved.map_or(Tok::Ident(word), Tok::Keyword), end))
             }
-            byte => Err(error(
-                SyntaxErrorKind::UnexpectedByte(byte),
-                start..self.text.ceil_char_boundary(start + 1),
-            )),
+            byte => {
+                let mut end = start + 1;
+                while !self.text.is_char_boundary(end) {
+                    end += 1;
+                }
+                Err(error(SyntaxErrorKind::UnexpectedByte(byte), start..end))
+            }
         }?;
         self.at = end;
         Ok(Token { tok, span: Span::of(start..end) })

@@ -49,6 +49,14 @@
       "files": [
         "crates/blaze-tab/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Add regressions for table boundaries, sparse row width and canonical escaping.",
+      "mechanism": "Cover trailing input after a comment, a short row containing only an absent cell, duplicate decoded columns and sorted output with escaped quotes and a literal underscore.",
+      "files": [
+        "crates/blaze-tab/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -61,6 +69,7 @@
     "Copied column-key expansion is bounded by 16x input (clamped 64 KiB..=256 MiB) and the writer falls back to ordinary maps so valid written output always round-trips within reader limits (#3947, H92).",
     "Cross-crate seam audit with blaze-json and blaze-toml confirmed consistent blaze-data::Value handling and zero P0/P1 mismatches (#3947, H92).",
     "Wave-3 H188 audit eliminated quadratic column lookups and duplicate header allocations and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
-    "Wave 4 H234 static audit. UTF-8 and surrogate checks, canonical NaN, signed infinities, negative zero, i64::MIN and deterministic map order match the TAB contract. Workspace signatures match."
+    "Wave 4 H234 static audit. UTF-8 and surrogate checks, canonical NaN, signed infinities, negative zero, i64::MIN and deterministic map order match the TAB contract. Workspace signatures match.",
+    "H260 source-only audit found no listed Stage-0 incompatibilities or production changes needed for table boundaries, arity, escaping or ordering. No builds or tests run."
   ]
 }

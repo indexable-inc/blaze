@@ -425,6 +425,11 @@ fn rejected_values_do_not_advance_the_stream() {
     for (text, events, at, why) in [
         ("", 0, 0, why::END_AT_VALUE),
         ("81 ff", 1, 1, why::INDEFINITE),
+        ("a1 60 ff", 2, 2, why::INDEFINITE),
+        ("a1 60 80 ff", 5, 3, why::BYTES_AFTER),
+        ("a1 78 00 00", 1, 1, why::NOT_SHORTEST),
+        ("a1 64 f4908080 00", 1, 1, why::NOT_UTF8),
+        ("a2 60 80 60 00", 4, 3, why::KEY_TWICE),
         ("a1 60 61 ff", 2, 2, why::NOT_UTF8),
         // The inner count fits only if it reuses the outer sibling's bytes.
         ("82 81 00", 1, 1, why::ARRAY_PAST_INPUT),

@@ -201,6 +201,13 @@ fn extreme_transforms_and_boxes_keep_conservative_bounds() {
     let point = Vec3::new(f64::INFINITY, f64::NEG_INFINITY, 0.0);
     let singleton = Aabb3::new(point, point);
     assert_eq!(singleton.octants(), [singleton; 8]);
+    assert_eq!(singleton.half(), Vec3::ZERO);
+    let extreme = Aabb3::new(
+        Vec3::new(-f64::MAX, f64::MAX * 0.75, f64::from_bits(1)),
+        Vec3::new(f64::MAX, f64::MAX, f64::from_bits(5)),
+    );
+    assert_eq!(extreme.half().x, f64::MAX);
+    assert_eq!(extreme.center(), Vec3::new(0.0, f64::MAX * 0.875, f64::from_bits(3)));
     let origin = Aabb3::new(Vec3::ZERO, Vec3::ZERO);
     let far = Vec3::new(1e200, 0.0, 0.0);
     let lower = origin.gap(&Aabb3::new(far, far));

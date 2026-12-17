@@ -114,6 +114,25 @@ fn case<O: Ops>(tape: &Tape) -> Result<(), Broke> {
 }
 
 #[test]
+fn unknown_bits_are_yielded_once_and_only_truncated_on_request() {
+    for bits in 0..=u8::MAX {
+        let retained = Set::from_bits_retain(bits);
+        let known = Set::from_bits_truncate(bits);
+        let unknown = bits & !SET_ALL;
+        assert_eq!(known.bits(), bits & SET_ALL);
+        assert_eq!(Set::from_bits(bits).is_none(), unknown != 0);
+        let mut flags = retained.iter();
+        for flag in known.iter() {
+            assert_eq!(flags.next(), Some(flag));
+        }
+        if unknown != 0 {
+            assert_eq!(flags.next(), Some(Set::from_bits_retain(unknown)));
+        }
+        assert_eq!(flags.next(), None);
+    }
+}
+
+#[test]
 fn the_set_operations_are_the_models() {
     blaze_sim::check(Config::cases(512), case::<Set>);
     let mut flags = Own::all() | Own::from_bits_retain(0x80);

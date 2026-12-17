@@ -162,7 +162,10 @@ fn the_table_is_the_backtracker() {
 }
 
 /// A tree in memory: each path a file (`false`) or a directory (`true`).
-struct Mem(std::collections::BTreeMap<PathBuf, bool>);
+struct Mem {
+    entries: std::collections::BTreeMap<PathBuf, bool>,
+    dir_link: Option<PathBuf>,
+}
 
 impl Mem {
     fn of(paths: &[&str]) -> Mem {
@@ -174,7 +177,7 @@ impl Mem {
             }
             out.insert(path.to_path_buf(), it.ends_with('/'));
         }
-        Mem(out)
+        Mem { entries: out, dir_link: None }
     }
 }
 
@@ -182,23 +185,23 @@ impl Tree<Global> for Mem {
     type Error = std::io::Error;
 
     fn exists(&self, path: &str) -> bool {
-        self.0.contains_key(Path::new(path))
+        self.entries.contains_key(Path::new(path))
     }
 
     fn is_dir(&self, path: &str) -> bool {
-        self.0.get(Path::new(path)) == Some(&true)
+        self.entries.get(Path::new(path)) == Some(&true)
     }
 
     fn list(&self, path: &str, alloc: Global) -> Result<OwnVec<(OwnString<Global>, bool), Global>, Self::Error> {
         let path = Path::new(path);
-        if self.0.get(path) != Some(&true) {
+        if self.entries.get(path) != Some(&true) {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
         let mut out = OwnVec::new_in(alloc);
-        for (child, dir) in &self.0 {
+        for (child, dir) in &self.entries {
             if child.parent() == Some(path) {
                 let name = child.file_name().unwrap().to_str().unwrap();
-                out.push((OwnString::from_str_in(name, alloc), *dir));
+                out.push((OwnString::from_str_in(name, alloc), *dir && self.dir_link.as_ref() != Some(child)));
             }
         }
         Ok(out)
@@ -207,6 +210,16 @@ impl Tree<Global> for Mem {
 
 fn walked(tree: &Mem, pattern: &str) -> Vec<String> {
     glob_in(tree, pattern, Global).unwrap().into_iter().map(|it| it.unwrap().as_str().to_string()).collect()
+}
+
+#[test]
+fn globstar_matches_directory_links_without_recursing_through_them() {
+    let mut tree = Mem::of(&["/w/link/leaf", "/w/real/leaf"]);
+    tree.dir_link = Some(PathBuf::from("/w/link"));
+    assert_eq!(walked(&tree, "/w/**"), ["/w/link", "/w/real"]);
+    assert_eq!(walked(&tree, "/w/**/leaf"), ["/w/real/leaf"]);
+    assert_eq!(walked(&tree, "/w/link/*"), ["/w/link/leaf"]);
+    assert_eq!(walked(&tree, "/w/*/leaf"), ["/w/link/leaf", "/w/real/leaf"]);
 }
 
 #[test]

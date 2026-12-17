@@ -39,6 +39,18 @@
         "crates/blaze-math/src/geom.rs",
         "crates/blaze-math/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P2",
+      "summary": "Remove Stage-0 midpoint and ceiling division calls and correct extreme box half extents.",
+      "mechanism": "Reuse interval midpoint and radius for box axes, halve large endpoints before adding, and count square-root bit pairs by quotient plus remainder. Added cases for extreme, subnormal and infinite singleton axes.",
+      "files": [
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/interval.rs",
+        "crates/blaze-math/src/precise.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -54,6 +66,10 @@
     {
       "lane": "H234",
       "summary": "Static review found no workspace signature mismatch. Added vector cases covering subnormals, signed zero, infinities and NaN."
+    },
+    {
+      "lane": "H260",
+      "summary": "Static review covered Stage-0 syntax, signed zero, NaNs, subnormals, overflow and rounding. No builds or tests run."
     }
   ]
 }

@@ -229,8 +229,8 @@ impl<A: Allocator> Comparator<A> {
 
     fn exact<B: Allocator>(&self, v: &Version<B>) -> bool {
         v.major == self.major
-            && self.minor.is_none_or(|m| v.minor == m)
-            && self.patch.is_none_or(|p| v.patch == p)
+            && self.minor.map_or(true, |m| v.minor == m)
+            && self.patch.map_or(true, |p| v.patch == p)
             && v.pre.as_str() == self.pre.as_str()
     }
 

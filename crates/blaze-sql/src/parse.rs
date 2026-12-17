@@ -1002,15 +1002,17 @@ impl<'s, A: Allocator + Copy> Parser<'s, A> {
             }
             Comparison::Is => {
                 let not = self.eat_keyword(Keyword::Not)?.is_some();
-                if self.lex.grammar() == Grammar::Query && self.at_keyword(Keyword::Distinct) {
-                    return self.distinct_from(left, not);
-                }
-                if let Some(null) = self.eat_keyword(Keyword::Null)? {
+                let distinct = self.eat_keyword(Keyword::Distinct)?.is_some();
+                if distinct {
+                    self.expect_keyword(Keyword::From, "`from` after `is distinct`")?;
+                } else if let Some(null) = self.eat_keyword(Keyword::Null)? {
                     let kind = ExprKind::IsNull { operand: left.expr, negated: not };
                     return self.node(kind, cover(start, null), left.height);
                 }
                 let right = self.expr_at(ADD)?;
-                self.compare(if not { CompareOp::IsNot } else { CompareOp::Is }, left, right)
+                // IS NOT DISTINCT FROM is the subset's null-safe IS.
+                let op = if not != distinct { CompareOp::IsNot } else { CompareOp::Is };
+                self.compare(op, left, right)
             }
             Comparison::In { .. } => {
                 if let Tok::Param(text) = self.tok.tok {

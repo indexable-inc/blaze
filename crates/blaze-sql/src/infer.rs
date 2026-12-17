@@ -1631,7 +1631,13 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
             }
             ExprKind::IsNull { operand, negated } => {
                 let place = Place::Operand(if *negated { "is not null" } else { "is null" });
-                self.typed(operand, place)?;
+                // A literal NULL needs no storage type here. A binding still does.
+                if let Shape::Param(name) = self.synth(operand)? {
+                    return err(
+                        TypeErrorKind::NeedsCast { what: What::Param(name.text), place },
+                        operand.span,
+                    );
+                }
                 plain(Storage::Boolean)
             }
             ExprKind::InList { operand, list, .. } => {
@@ -1831,6 +1837,7 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
         #[cfg(test)]
         crate::tests::stack::touch();
         let mut nullable = false;
+        let mut has_param = false;
         let mut anchor: Option<Ty<'s>> = None;
         for item in iter::once(operand).chain(others.clone()) {
             match self.synth(item)? {
@@ -1848,10 +1855,15 @@ impl<'s, A: Allocator + Copy> Cx<'s, A> {
                     }
                 }
                 Shape::Null => nullable = true,
-                Shape::Param(_) => {}
+                Shape::Param(_) => has_param = true,
             }
         }
         let Some(anchor) = anchor else {
+            // An all-NULL comparison has no bindings to type. Only null-safe
+            // equality yields a definite Boolean in this case.
+            if !has_param {
+                return Ok(cmp == Cmp::Plain);
+            }
             return Err(no_anchor(iter::once(operand).chain(others), place, at));
         };
         let param = Ty { storage: anchor.storage, rust: anchor.rust, nullable: cmp == Cmp::Is };
@@ -2641,4 +2653,29 @@ fn for_each_child<'s, X: Allocator, E>(
             args.iter().try_for_each(|arg| f(arg))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn all_null_predicates_need_no_storage_anchor() {
+    use blaze_own::testing::TestHeap;
+
+    let schema = crate::schema::Schema { tables: &[] };
+    let checked = crate::check(
+        &schema,
+        "select null is null as a, null is distinct from null as b, \
+         null is not distinct from null as c, null = null as d, \
+         null not in (null) as e, null between null and null as f",
+        TestHeap,
+    )
+    .unwrap();
+    let Returns::Rows(cols) = &checked.description().returns else {
+        panic!("SELECT must return rows");
+    };
+    assert_eq!(cols.len(), 6);
+    for (index, col) in cols.iter().enumerate() {
+        assert_eq!(col.ty.storage, Storage::Boolean);
+        assert_eq!(col.ty.nullable, index >= 3);
+    }
+    assert!(crate::check(&schema, "select null = $p as x", TestHeap).is_err());
 }

@@ -297,7 +297,6 @@ pub struct ZstdEncoder<A: Allocator + Copy> {
     hash_table: Vec<u32, A>,
     hash_table_dfast: Vec<u64, A>,
     dict_work: Vec<u8, A>,
-    dict_tag: (usize, usize, u64),
 }
 
 impl<A: Allocator + Copy> ZstdEncoder<A> {
@@ -321,7 +320,6 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
             hash_table: Vec::new_in(alloc),
             hash_table_dfast: Vec::new_in(alloc),
             dict_work: Vec::new_in(alloc),
-            dict_tag: (0, 0, 0),
         })
     }
 
@@ -372,7 +370,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         }
         self.compress_inner(
             input,
-            Some((dict.bytes(), dict.fast_table(), dict.default_table(), dict.hash())),
+            Some((dict.bytes(), dict.fast_table(), dict.default_table())),
             opts,
             out,
         )
@@ -381,7 +379,7 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
     fn compress_inner(
         &mut self,
         input: &[u8],
-        dict: Option<(&[u8], &[u32], &[u64], u64)>,
+        dict: Option<(&[u8], &[u32], &[u64])>,
         opts: CompressOpts,
         out: &mut Vec<u8, A>,
     ) -> Result<(), ZstdError> {
@@ -436,13 +434,11 @@ impl<A: Allocator + Copy> ZstdEncoder<A> {
         if input.is_empty() {
             write_block_header(out, true, 0, 0)?;
         } else {
-            let dict_len = if let Some((db, ft, dt, dh)) = dict {
-                let tag = (db.as_ptr().addr(), db.len(), dh);
-                if self.dict_tag != tag || self.dict_work.len() < db.len() {
+            let dict_len = if let Some((db, ft, dt)) = dict {
+                if self.dict_work.as_slice().get(..db.len()) != Some(db) {
                     self.dict_work.clear();
                     self.dict_work.try_reserve(db.len().saturating_add(input.len()))?;
                     self.dict_work.try_extend_from_slice(db)?;
-                    self.dict_tag = tag;
                 } else {
                     self.dict_work.truncate(db.len());
                     self.dict_work.try_reserve(input.len())?;

@@ -708,7 +708,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         (auto.from_hash, auto.to_hash)
                     }
                     MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec } => {
-                        if synthesized_code.is_none_or(|id| id == ContentId::default())
+                        if synthesized_code.map_or(true, |id| id == ContentId::default())
                             || prompt_spec.from_schema.hash != report.from_hash
                             || prompt_spec.to_schema.hash != report.to_hash
                         {
@@ -761,6 +761,14 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                                     | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
                                 }
                             }
+                        }
+                        // Compare only after bounding both descriptor walks above.
+                        if prompt_spec.auto_ops_count != report.auto_ops.len()
+                            || prompt_spec.breaking.as_slice() != report.breaking.as_slice()
+                        {
+                            return Err(StateError::invariant(
+                                "migration prompt disagrees with schema diff",
+                            ).into());
                         }
                         (report.from_hash, report.to_hash)
                     }

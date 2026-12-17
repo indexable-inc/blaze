@@ -394,6 +394,7 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     let dup_col = refuse(b"{tbl: [[a b a]; [1 2 3]]}");
     assert_eq!(dup_col.what, What::DuplicateColumn);
     assert_eq!(dup_col.path.as_str(), "tbl.a");
+    assert_eq!(refuse(br#"[[a "\u0061"]; [1 2]]"#).what, What::DuplicateColumn);
 
     // Empty table header
     let empty_hdr = refuse(b"[[]; []]");
@@ -403,6 +404,7 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     let too_few = refuse(b"{rows: [[a b c]; [1 2 3] [4 5]]}");
     assert_eq!(too_few.what, What::RowArity { row: 1, expected: 3, found: 2 });
     assert_eq!(too_few.path.as_str(), "rows[1].c");
+    assert_eq!(refuse(b"[[a b]; [_]]").what, What::RowArity { row: 0, expected: 2, found: 1 });
 
     // Row arity mismatch: too many cells
     let too_many = refuse(b"[[a b]; [1 2 3]]");
@@ -463,6 +465,7 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     // Trailing tokens
     assert_eq!(refuse(b"1 2").what, What::Unexpected { found: '2', expected: Expected::End });
     assert_eq!(refuse(b"{a: 1} extra").what, What::Unexpected { found: 'e', expected: Expected::End });
+    assert_eq!(refuse(b"[[a]; [_]] # done\n[]").what, What::Unexpected { found: '[', expected: Expected::End });
 
     // line_col helper checks UTF-8 character columns
     assert_eq!(line_col("a\né😀x".as_bytes(), "a\né😀".len()), (2, 3));
@@ -600,6 +603,10 @@ fn edge_cases_empty_table_quoted_headers_and_smallest_limits() {
     ]);
     let compact = round_trip(&v);
     assert_eq!(compact.as_str(), "[[\"a:b\" \"col one\" \"null\"];[x 1 true] [y 2 false]]");
+
+    // Equivalent decoded headers and cells have one sorted spelling.
+    let escaped = parse(r#"[[z "\u0061"]; ["\u005F" "x\"y"]]"#);
+    assert_eq!(round_trip(&escaped).as_str(), r#"[[a z];["x\"y" "_"]]"#);
 
     // KeyOrder::Insertion preserves first-seen column order on sparse tables.
     let sparse = value!(in a; [

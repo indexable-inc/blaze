@@ -62,6 +62,14 @@
       "files": [
         "crates/blaze-state/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "summary": "Reject synthesized migration prompts whose automatic operation count or breaking changes disagree with the schema diff. Use map_or for the Stage-0 code ID check.",
+      "files": [
+        "crates/blaze-state/src/reload.rs",
+        "crates/blaze-state/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -74,6 +82,7 @@
     "All ReloadEvent::MigrationDone callers live strictly inside crates/blaze-state; MigrationDone now carries txn_id: u64 and rejects stale/mismatched completions (both Ok and Err) before consuming migration state, assuming drivers do not reuse IDs while earlier attempts remain outstanding (#3935).",
     "Schema-hash construction, field identity, reflection metadata, digest and provenance validation, migration narrowing, unknown-field preservation, strict nested restore decoding, and patch ownership/epoch checks verified across (blaze-state, blaze-data) (#3909, #3935).",
     "Wave-3 H188 audit bounded schema/migration depth, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
-    "H234 static audit found no dependency signature mismatches. Canonical CBOR snapshots validate UTF-8, order keys deterministically, normalize NaNs and preserve infinities, signed zero and i64::MIN."
+    "H234 static audit found no dependency signature mismatches. Canonical CBOR snapshots validate UTF-8, order keys deterministically, normalize NaNs and preserve infinities, signed zero and i64::MIN.",
+    "H260 static review only. Added coverage for both mismatches leaving the current generation running. No builds or tests ran."
   ]
 }

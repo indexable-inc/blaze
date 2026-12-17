@@ -492,7 +492,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         match column.list_offsets() {
             None => {
                 for row in rows {
-                    let present = valid.is_none_or(|it| it[row]);
+                    let present = valid.map_or(true, |it| it[row]);
                     if self.leaf.nullable {
                         self.defs.push(u8::from(present));
                     }
@@ -640,7 +640,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         let distinct = self.dict_distinct();
         let last = u32::try_from(distinct.saturating_sub(1)).map_err(|_| too_large("too many dictionary entries"))?;
         let bits = n.saturating_mul(usize::from(levels::bit_width(last)));
-        let dict = self.dict_bytes.saturating_add(1).saturating_add(bits.div_ceil(8));
+        let dict = self.dict_bytes.saturating_add(1).saturating_add(levels::groups_of_eight(bits));
         if self.dict_bytes <= options.dictionary_bytes {
             sizes[1] = (Plan::Dict, dict);
         }

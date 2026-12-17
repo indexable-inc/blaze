@@ -93,14 +93,17 @@ impl core::error::Error for LebError {}
 #[inline]
 #[must_use]
 pub const fn len_u64(value: u64) -> usize {
-    (u64::BITS - (value | 1).leading_zeros()).div_ceil(7) as usize
+    // Force at least one bit, then count the groups before the highest bit.
+    let bits = u64::BITS - (value | 1).leading_zeros();
+    (1 + (bits - 1) / 7) as usize
 }
 
 /// How many bytes `value` takes signed: its bits past its sign, and the sign.
 #[inline]
 #[must_use]
 pub const fn len_i64(value: i64) -> usize {
-    (u64::BITS + 1 - (value ^ (value >> 63)).leading_zeros()).div_ceil(7) as usize
+    let bits_below_sign = u64::BITS - (value ^ (value >> 63)).leading_zeros();
+    (1 + bits_below_sign / 7) as usize
 }
 
 /// Spreads the low 56 bits of `value` 7 to a byte, each byte's top bit clear.

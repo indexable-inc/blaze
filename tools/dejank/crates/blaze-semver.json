@@ -28,6 +28,16 @@
         "crates/blaze-semver/src/tests.rs",
         "crates/blaze-semver/src/version.rs"
       ]
+    },
+    {
+      "lane": "H260",
+      "severity": "P1",
+      "summary": "Restore Stage-0 compatibility in exact and wildcard requirement matching.",
+      "mechanism": "Use map_or for omitted minor and patch components. Extend examples for partial versions, numeric and alphanumeric prereleases, case sensitivity and ignored build metadata.",
+      "files": [
+        "crates/blaze-semver/src/req.rs",
+        "crates/blaze-semver/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -40,6 +50,7 @@
     "Comparator parsing, Stage-0 compatibility, exhaustive finite-enum matching, and prerelease/build-metadata VersionReq behavior are verified clean (#3925, H43).",
     "Cross-crate seam audit with blaze-url confirmed no direct dependency or conversion mismatch (#3947, H92).",
     "Wave-3 H188 audit eliminated quadratic identifier scans and wildcards and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066).",
-    "Wave 4 H234 static audit. SemVer parses UTF-8 strings with ASCII identifiers. Stage-0 and workspace signature review found no changes needed."
+    "Wave 4 H234 static audit. SemVer parses UTF-8 strings with ASCII identifiers. Stage-0 and workspace signature review found no changes needed.",
+    "H260 source review covered version grammar, precedence and requirement matching. No builds or tests ran."
   ]
 }

@@ -1120,6 +1120,31 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
 
 #[cfg(test)]
 #[test]
+fn zero_divisors_are_guarded_without_folding_signed_overflow() {
+    use blaze_own::testing::TestHeap;
+
+    let schema = crate::schema::Schema { tables: &[] };
+    let checked = crate::check(
+        &schema,
+        "select 0 / 0 as d, 1 % 0 as m, -9223372036854775808 / -1 as q",
+        TestHeap,
+    )
+    .unwrap();
+    let sqlite = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
+    assert_eq!(
+        sqlite.text.as_slice(),
+        br#"select 0 / 0 as "d", 1 % 0 as "m", (-9223372036854775808) / (-1) as "q""#
+    );
+    let pg = render(&checked, Backend::Postgres, &[], TestHeap).unwrap();
+    assert_eq!(
+        pg.text.as_slice(),
+        b"select 0::bigint / nullif(0::bigint, 0) as \"d\", 1::bigint % nullif(0::bigint, 0) as \"m\", \
+          ((-9223372036854775808)::bigint) / nullif(-1::bigint, 0) as \"q\""
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn sqlite_signed_integer_terms_are_values() {
     use blaze_own::testing::TestHeap;
 

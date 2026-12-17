@@ -154,9 +154,7 @@ pub(crate) fn walk(input: &[u8], size: usize, mut output: Option<&mut [u8]>) -> 
         }
         let len = read_length(input, &mut i, usize::from(token & 15))?.checked_add(4).ok_or(Corrupt("a match past memory"))?;
         let next = o.checked_add(len).ok_or(Corrupt("a match past the page's size"))?;
-        if size.checked_sub(o).is_none_or(|room| room < MATCH_ROOM)
-            || size.checked_sub(next).is_none_or(|room| room < LAST_LITERALS)
-        {
+        if size.saturating_sub(o) < MATCH_ROOM || size.saturating_sub(next) < LAST_LITERALS {
             return Err(Corrupt("a match past the page's size"));
         }
         if let Some(out) = output.as_deref_mut() {

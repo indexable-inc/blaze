@@ -125,14 +125,15 @@ impl Scheme {
         &self.0
     }
 
-    /// The port a URL of this scheme means when it names none: 80 for `http`, 443 for `https`.
+    /// The default port for an HTTP, WebSocket or FTP URL.
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn default_port(&self) -> Option<u16> {
         match self.as_str() {
-            "http" => Some(80),
-            "https" => Some(443),
+            "http" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            "ftp" => Some(21),
             _ => None,
         }
     }
@@ -207,6 +208,8 @@ enum Target {
 
 impl Url {
     /// `raw`, checked: `https://api.stripe.com/v1/charges?limit=3`, `mailto:a@b.example`.
+    /// Parsing does not grant permission to open a scheme. Callers must choose which
+    /// schemes they allow, especially for `javascript:` and `data:`.
     #[blaze::nonblocking(trusted = "in-memory URL string parsing and Arc<str>/String allocation never block")]
     pub fn parse(raw: &str) -> Result<Url, UrlError> {
         // alloc: an error's message.
@@ -235,6 +238,10 @@ impl Url {
         let origin = if let Some(host) = authority.filter(|name| !name.is_empty()) {
             if host.contains('@') {
                 return Err(refuse(UrlWhy::UserInfo));
+            }
+            // Even an explicit port cannot give these schemes a network origin.
+            if matches!(scheme.as_str(), "javascript" | "data") {
+                return Err(refuse(UrlWhy::BadAuthority));
             }
             let at = if host.ends_with(']') || !host.contains(':') {
                 let port = scheme.default_port().ok_or_else(|| refuse(UrlWhy::BadAuthority))?;
@@ -296,7 +303,8 @@ impl Url {
         self.origin.as_ref()
     }
 
-    /// Its path and query, `/` when it has none.
+    /// Its path and query, `/` when it has none. Dot segments and percent escapes
+    /// retain their original spelling. This is not a normalized path for access checks.
     #[blaze::nopanic(trusted = "parse stores UTF-8 subrange bounds from the same immutable raw URL")]
     #[blaze::noalloc]
     #[blaze::nonblocking]

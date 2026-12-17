@@ -53,7 +53,7 @@ fn compact_sizes_and_skipped_values_are_checked() {
 #[test]
 fn page_headers_require_the_correct_nonnegative_fields() {
     use crate::meta::{page, read_page_header};
-    assert!(read_page_header(&[0]).is_err());
+    assert!(read_page_header(&[0], "x").is_err());
     for (kind, count, size) in [
         (page::DATA_PAGE, 1, 1),
         (page::DICTIONARY_PAGE, -1, 1),
@@ -68,7 +68,7 @@ fn page_headers_require_the_correct_nonnegative_fields() {
                 d.i32(2, 0);
             });
         });
-        assert!(read_page_header(&header).is_err());
+        assert!(read_page_header(&header, "x").is_err());
     }
     for (nulls, length) in [(0, 0), (2, 0), (0, -1)] {
         let header = bytes(|s| {
@@ -84,8 +84,29 @@ fn page_headers_require_the_correct_nonnegative_fields() {
                 d.i32(6, 0);
             });
         });
-        assert_eq!(read_page_header(&header).is_ok(), nulls == 0 && length == 0);
+        assert_eq!(read_page_header(&header, "x").is_ok(), nulls == 0 && length == 0);
     }
+}
+
+#[test]
+fn page_crc32_covers_only_the_stored_body() {
+    use crate::meta::{page, read_page_header};
+    let mut data = bytes(|s| {
+        s.i32(1, page::DICTIONARY_PAGE);
+        s.i32(2, 32);
+        s.i32(3, 9);
+        s.i32(4, i32::from_ne_bytes(0xcbf4_3926u32.to_ne_bytes()));
+        s.strukt(7, |d| {
+            d.i32(1, 8);
+            d.i32(2, 0);
+        });
+    });
+    let at = data.len();
+    data.extend_from_slice(b"123456789next");
+    assert_eq!(read_page_header(&data, "x").unwrap().1, at);
+    assert!(matches!(read_page_header(&data[..at + 8], "x"), Err(ParquetError::Truncated { .. })));
+    data[at] ^= 1;
+    assert!(matches!(read_page_header(&data, "x"), Err(ParquetError::Corrupt { what: "page CRC32 mismatch", .. })));
 }
 
 #[test]
@@ -253,6 +274,7 @@ fn decode(bytes: &[u8], width: u8, count: usize) -> alloc::vec::Vec<u8> {
 
 #[test]
 fn widths() {
+    assert_eq!(levels::groups_of_eight(usize::MAX), usize::MAX / 8 + 1);
     assert_eq!([0, 1, 2, 3, 4, 7, 8].map(levels::bit_width), [0, 1, 2, 2, 3, 3, 4]);
 }
 
@@ -451,7 +473,7 @@ fn dictionary_indices_must_name_entries() {
     let data = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
     let file = File::open(&data, TestHeap).unwrap();
     let at = usize::try_from(file.meta().row_groups[0].columns[2].meta.as_ref().unwrap().data_page_offset).unwrap();
-    let (_, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
+    let (_, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
     let mut bad = data.as_slice().to_vec();
     // Three distinct timestamps, width two, one packed group. Index three is absent.
     assert_eq!(&bad[at + len..at + len + 2], &[2, 3]);
@@ -578,7 +600,7 @@ fn tiny_runs_cannot_expand_into_oversized_levels_indices_or_values() {
         let chunk = footer.row_groups[0].columns[0].meta.as_mut().unwrap();
         chunk.num_values = i64::from(count);
         let at = usize::try_from(chunk.data_page_offset).unwrap();
-        let (mut page, _, _) = crate::meta::read_page_header(&data[at..]).unwrap();
+        let (mut page, _, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
         page.data.as_mut().unwrap().num_values = count;
         // Null levels or required false booleans (length prefix), or index zero (width prefix).
         let body = if nullable || boolean {
@@ -620,7 +642,7 @@ fn hybrid_and_delta_sections_reject_trailing_runs() {
         let (mut footer, end) = crate::read::footer(&data, TestHeap).unwrap();
         let chunk = footer.row_groups[0].columns[column].meta.as_mut().unwrap();
         let at = usize::try_from(chunk.data_page_offset).unwrap();
-        let (mut page, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
+        let (mut page, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
         let mut bad = Vec::from_slice_in(&data[..at], TestHeap);
         page.compressed_page_size += 2;
         page.uncompressed_page_size += 2;
@@ -670,7 +692,7 @@ fn page_counts_sizes_and_list_continuations_are_checked() {
     // The first page has three BOOLEAN values in one byte. Both changes retain
     // the one-byte zigzag representation of the altered header field.
     let at = start(0);
-    let (header, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
+    let (header, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
     for change_count in [false, true] {
         let mut changed = header;
         if change_count {
@@ -687,7 +709,7 @@ fn page_counts_sizes_and_list_continuations_are_checked() {
     }
     // First repetition level of the list, after the length and packed-run header.
     let at = start(9);
-    let (_, len, _) = crate::meta::read_page_header(&data[at..]).unwrap();
+    let (_, len, _) = crate::meta::read_page_header(&data[at..], "x").unwrap();
     let mut bad = data.as_slice().to_vec();
     bad[at + len + 5] |= 1;
     assert!(File::open(&bad, TestHeap).unwrap().read_group(0, &[9]).is_err());
@@ -853,6 +875,7 @@ fn delta_round_trips_across_blocks_and_extremes() {
 
 #[test]
 fn lz4_round_trips_and_refuses_what_lies() {
+    assert!(lz4::decompress(&[0x10, b'a', 0], &mut [0; 1]).is_err());
     let mut cases: alloc::vec::Vec<alloc::vec::Vec<u8>> = vec![vec![], b"a".to_vec(), b"abcdefghijkl".to_vec(), vec![7; 100_000]];
     cases.push((0..70_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect());
     cases.push(b"crate::module::function_".repeat(500));

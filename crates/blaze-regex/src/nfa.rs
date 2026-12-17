@@ -748,7 +748,7 @@ pub(crate) fn compile_ast<A: Allocator + Copy>(
     let plan = plan_nodes(&mut ast, alloc, plant)?;
     let root = usize::try_from(ast.root.0).map_err(|_| invalid)?;
     let size = plan.get(root).ok_or(invalid)?.states.checked_add(3);
-    if size.is_none_or(|n| n > limits.most_states || u32::try_from(n).is_err()) {
+    if size.map_or(true, |n| n > limits.most_states || u32::try_from(n).is_err()) {
         return Err(RegexError::new(0, RegexErrorKind::TooManyStates { limit: limits.most_states }));
     }
 

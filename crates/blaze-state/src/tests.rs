@@ -743,6 +743,39 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
 }
 
 #[test]
+fn reload_rejects_inconsistent_synthesis_prompt_before_staging() {
+    let h = heap();
+    let alloc = h.alloc();
+    let current = mk_committed(1, 10);
+    let target = mk_committed(2, 11);
+    let from = SimpleV1::schema_desc(alloc).expect("v1");
+    let to = SimpleV2::schema_desc(alloc).expect("v2");
+    let mut host = ReloadHost::<u32, _>::new(current, from.hash, ReloadLimits::SHIPPED, alloc);
+    for change_count in [true, false] {
+        let mut plan = diff_schemas(&from, &to, alloc).expect("schema diff");
+        let MigrationPlan::NeedsSynthesizedMigration { prompt_spec, .. } = &mut plan else {
+            panic!("expected synthesized migration");
+        };
+        if change_count {
+            prompt_spec.auto_ops_count += 1;
+        } else {
+            assert!(prompt_spec.breaking.pop().is_some());
+        }
+        assert!(matches!(
+            host.step(ReloadEvent::VfsFlipped {
+                target,
+                new_schema: to.clone(),
+                plan,
+                synthesized_code: Some(ContentId([1; 32])),
+            }),
+            Err(ReloadError::State(StateError::InvariantViolation { .. }))
+        ));
+        assert!(matches!(host.phase(), ReloadPhase::Running { .. }));
+        assert_eq!(host.current(), current);
+    }
+}
+
+#[test]
 fn reload_only_completes_the_active_transaction_once() {
     let h = heap();
     let alloc = h.alloc();

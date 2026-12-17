@@ -28,6 +28,11 @@ pub(crate) const fn bit_width(max: u32) -> u8 {
 /// The most groups of eight one bit-packed run is written with.
 const GROUPS: usize = 63;
 
+/// Whole groups of eight, including a partial final group.
+pub(crate) fn groups_of_eight(n: usize) -> usize {
+    n / 8 + usize::from(n % 8 != 0)
+}
+
 /// The packed run exceeds format or allocator limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refused;
@@ -72,7 +77,7 @@ pub(crate) fn encode<A: Allocator>(
 
 fn repeat<A: Allocator>(out: &mut Vec<u8, A>, value: u32, count: usize, width: u8) {
     varint(out, count.widen_to::<u64>() << 1);
-    out.extend_from_slice(&value.to_le_bytes()[..usize::from(width).div_ceil(8)]);
+    out.extend_from_slice(&value.to_le_bytes()[..groups_of_eight(usize::from(width))]);
 }
 
 /// Values `from..to` as bit-packed runs, the last group filled with zeros.
@@ -86,7 +91,7 @@ fn pack<A: Allocator>(
     let mut start = from;
     while start < to {
         let len = (to - start).min(GROUPS * 8);
-        let groups = len.div_ceil(8);
+        let groups = groups_of_eight(len);
         varint(out, (groups.widen_to::<u64>() << 1) | 1);
         // `groups * 8 * width` bits are whole bytes: the fill packs as zeros.
         bits::pack(groups * 8, width, out, |j| if j < len { u64::from(value(start + j)) } else { 0 })
@@ -116,7 +121,7 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
     if width > 32 {
         return Err(LevelError::Width);
     }
-    let value_bytes = usize::from(width).div_ceil(8);
+    let value_bytes = groups_of_eight(usize::from(width));
     let mut at = 0;
     let mut left = count;
     let mut unpacked = [0u64; PIECE];
@@ -148,7 +153,7 @@ pub(crate) fn decode(bytes: &[u8], width: u8, count: usize, mut each: impl FnMut
             let values = run.checked_mul(8).ok_or(LevelError::Header)?;
             let len = run.checked_mul(usize::from(width)).ok_or(LevelError::Header)?;
             let end = at.checked_add(len).ok_or(LevelError::Header)?;
-            if run > left.div_ceil(8) || i32::try_from(values).is_err() {
+            if run > groups_of_eight(left) || i32::try_from(values).is_err() {
                 return Err(LevelError::Header);
             }
             let data = bytes.get(at..).ok_or(LevelError::Truncated)?;

@@ -207,6 +207,9 @@ pub fn server_first<'a>(
     {
         return Err(AuthError::ServerFirst { what: "has an iteration count that is not a number" });
     }
+    if count.len() > 1 && count.first() == Some(&b'0') {
+        return Err(AuthError::ServerFirst { what: "has an iteration count with a leading zero" });
+    }
     let iterations = count.iter().fold(0u64, |n, d| n * DECIMAL + u64::from(d - b'0'));
     if iterations == 0 || iterations > u64::from(ITERATIONS_MOST) {
         return Err(AuthError::Iterations { iterations });

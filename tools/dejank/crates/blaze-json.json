@@ -50,6 +50,7 @@
     "Parser terminality, bounded numeric scanning, typed float conversion, Base64 alphabet escaping, and overflow-safe pretty indentation are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-tab (dev-only compact serialization comparison) confirmed full API alignment with zero P0/P1 issues (#3947, H92).",
     "Wave-3 H188 audit tightened JSON pre-allocation and exhaustiveness and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066).",
-    "H234 static audit checked Stage-0 compatibility, workspace APIs, UTF-8 and surrogate rejection, signed zero, non-finite floats, integer bounds and deterministic key order."
+    "H234 static audit checked Stage-0 compatibility, workspace APIs, UTF-8 and surrogate rejection, signed zero, non-finite floats, integer bounds and deterministic key order.",
+    "H260 source audit found no listed Stage-0 blockers or RFC 8259 parser defects. Extended inline cases for trailing data, all raw C0 controls in strings, surrogate boundaries and incomplete signed exponents. No builds or tests run."
   ]
 }

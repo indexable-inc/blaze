@@ -502,22 +502,20 @@ impl Aabb3 {
 
     /// The centre, using a finite split point for non-singleton unbounded axes.
     pub fn center(&self) -> Vec3 {
-        let mid = |lo: f64, hi: f64| {
-            if lo == hi {
-                lo
-            } else if lo.is_finite() && hi.is_finite() {
-                lo.midpoint(hi)
-            } else {
-                Interval::hull_of(lo, hi).mid()
-            }
-        };
+        // Preserve the first endpoint's zero sign even for (+0, -0).
+        let mid = |lo: f64, hi: f64| if lo == hi { lo } else { Interval::hull_of(lo, hi).mid() };
         Vec3::new(mid(self.lo.x, self.hi.x), mid(self.lo.y, self.hi.y), mid(self.lo.z, self.hi.z))
     }
 
     /// The half extents, rounded up.
     pub fn half(&self) -> Vec3 {
-        let h = (self.hi - self.lo) * 0.5;
-        Vec3::new(crate::next_up(h.x), crate::next_up(h.y), crate::next_up(h.z))
+        if self.is_empty() {
+            // Keep signed extents for reversed axes.
+            let h = (self.hi - self.lo) * 0.5;
+            return Vec3::new(crate::next_up(h.x), crate::next_up(h.y), crate::next_up(h.z));
+        }
+        let half = |lo: f64, hi: f64| Interval::hull_of(lo, hi).radius();
+        Vec3::new(half(self.lo.x, self.hi.x), half(self.lo.y, self.hi.y), half(self.lo.z, self.hi.z))
     }
 
     /// The smallest box holding both.
