@@ -6,19 +6,16 @@
 //! | piece | what |
 //! |---|---|
 //! | [`catch`](crate::test::catch), [`expect_panic`](crate::test::expect_panic), [`Caught`](crate::test::Caught) | a panic as a value with its message and place, its own output suppressed (rt/caught.rs) |
-//! | [`text!`](crate::test::text), [`Text`] | text in the test arena: derefs to `str`, compares with `str` both ways |
+//! | [`Text`] | text in the test arena that derefs to `str` and compares with `str` both ways |
 //! | [`List`], [`collect`] | a growable list in the test arena with slice access |
 //! | `with_arena`, `TestArena`, `TestArenaOpts` | an arena of the test's own for code that takes an `Arena<'a>`: one body (`with_arena(\|arena\| ..)`) or a loop of cases over one arena `reset` between them; freed when it ends (blaze-own testing.rs) |
 //! | [`Disp`] | a part that has only `Display` (an error not yet moved to `Show`), through `fmt`, named |
 //! | `blaze_sim::broke!` | a property's failure from parts (blaze-sim) |
 //!
-//! # Parts, not a format string
+//! # Building text
 //!
-//! `text!` and `broke!` take a list of parts, each any [`Show`] (a literal, an integer,
-//! a float, a `&str`, a [`Text`], a `blaze_text` wrapper), written one after another. A
-//! `macro_rules!` cannot read inside a string literal, so a format string would need
-//! `core::fmt` (what this replaces) or a proc macro; the parts are what a rewriter writes from a
-//! format string mechanically: split it at each `{..}` and put the argument there.
+//! Start with `Text::from("count = ")` and append values with `count.show(&mut text)`.
+//! [`Text`] implements [`Put`], so any [`Show`] value can write directly into it.
 //!
 //! # The test arena: whose memory, how long
 //!
@@ -37,8 +34,8 @@
 //! |---|---|
 //! | `{x}` of a type with `Display` only | `Disp(&x)` |
 //! | `{x:?}`, `{x:x}`, `{x:#x}`, `{x:.3}` | `Dbg(&x)`, `Hex(x)`, `"0x", Hex(x)`, `Fixed(x, 3)`; any other spec: `show_with(\|o\| _ = o.<writer>(..))` (blaze-text's table) |
-//! | `format!(..)` | `text!(..)` (a [`Text`]) |
-//! | `x.to_string()` of a value | `text!(x)` |
+//! | `format!(..)` | `bstd::fmt::format` with an explicit allocator |
+//! | `x.to_string()` of a [`Show`] value | `let mut s = Text::new(); x.show(&mut s)` |
 //! | `String::from(s)`, `s.to_string()`, `s.to_owned()`, `s.into()` of a `&str` | `Text::from(s)` |
 //! | `String`, `String::new()`, `String::with_capacity(n)` | `Text`, `Text::new()`, `Text::with_capacity(n)` |
 //! | `s.push_str(t)`, `s.push(c)`, `s.as_str()`, `&s[..]` | the same |
@@ -81,14 +78,6 @@ use blaze_own::{
     testing::arena,
 };
 use blaze_text::{DebugForm, Put, PutDisplay as _, Show, Writes as _};
-
-#[doc(hidden)]
-pub use blaze_text::{Put as __Put, Show as __Show};
-
-/// One part of a `text!`, written on demand: the closure the macro builds over each
-/// argument.
-#[doc(hidden)]
-pub type Part<'a> = &'a dyn Fn(&mut dyn Put);
 
 /// The marker a cut file name ends with.
 pub(crate) const CUT: &str = " [cut]";
@@ -424,30 +413,6 @@ impl Text {
     }
 }
 
-/// `text!`'s build: every part, in order, into one [`Text`].
-#[doc(hidden)]
-pub fn text_of(parts: &[Part<'_>]) -> Text {
-    let mut text = Text::new();
-    for part in parts {
-        part(&mut text);
-    }
-    text
-}
-
-/// `bstd::test::text!(part, ..)`: a [`Text`] of the parts, each a [`Show`], one after another
-/// (`format!`'s place; the module doc's table turns a format string into parts).
-///
-/// `assert_eq!(render(x), text!("a", n, "b"))`
-///
-/// Legacy transition. Use `bstd::fmt::format` with an explicit allocator for new tests.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __bstd_test_text {
-    ($($part:expr),* $(,)?) => {
-        $crate::test_kit::text_of(&[$(&|o: &mut dyn $crate::test_kit::__Put| $crate::test_kit::__Show::show(&$part, o)),*])
-    };
-}
-
 impl Default for Text {
     fn default() -> Text {
         Text::new()
@@ -602,10 +567,9 @@ impl<'a> Extend<&'a str> for Text {
 
 #[cfg(test)]
 mod tests {
-    use blaze_text::{Dbg, Put};
+    use blaze_text::{Dbg, Put, Show};
 
     use super::{Clip, List, Text, collect};
-    use crate::__bstd_test_text as text;
 
     /// The cut: a write past the room keeps the longest whole-character start and says so;
     /// later writes are dropped. The control is the text that fits exactly.
@@ -622,13 +586,18 @@ mod tests {
     }
 
     #[test]
-    fn text_builds_what_format_did_and_compares_both_ways() {
+    fn text_appends_values_and_compares_both_ways() {
         let (n, name) = (7u32, "a");
-        let built = text!("x", n, " ", name, " ", Dbg(&name));
+        let mut built = Text::from("x");
+        n.show(&mut built);
+        built.push(' ');
+        built.push_str(name);
+        built.push(' ');
+        Dbg(&name).show(&mut built);
         assert_eq!(built, "x7 a \"a\"");
         assert_eq!("x7 a \"a\"", built);
         assert_eq!(*built, *"x7 a \"a\"");
-        assert_ne!(built, text!("x", n));
+        assert_ne!(built, Text::from("x7"));
         assert_eq!("w", Text::from("w"));
         let mut grown = Text::new();
         grown.push_str("ab");

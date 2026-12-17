@@ -496,7 +496,7 @@ pub fn write_atomic(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, data: &[u8]) -> 
     // A stopped request must not debit the quota or stamp an unsubmitted write.
     cx.stopped(&dir.io).map_err(|stop| FsError::new(FsOp::Publish, &name, FsKind::Stopped(stop)))?;
     #[cfg(target_os = "windows")]
-    crate::path::SafeRelPath::parse(name.as_str()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
+    crate::path::RelPath::parse(name.as_str()).map_err(|err| driver_error(FsOp::Publish, &name, &err))?;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if dir.io.is_native_driver() {

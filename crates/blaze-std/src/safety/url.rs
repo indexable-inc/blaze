@@ -6,11 +6,11 @@ use core::fmt;
 /// This checks the site link policy only. HTML output still needs escaping.
 /// Formatting omits web credentials, queries and fragments. Use `as_str` for transport.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct SafeUrl<'a>(&'a str);
+pub struct Url<'a>(&'a str);
 
 /// Why a link was rejected before browser normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafeUrlError {
+pub enum UrlError {
     NetworkPath,
     EdgeWhitespace,
     Control,
@@ -21,7 +21,7 @@ pub enum SafeUrlError {
     Authority,
 }
 
-impl fmt::Display for SafeUrlError {
+impl fmt::Display for UrlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NetworkPath => "link starts with two slashes",
@@ -36,7 +36,7 @@ impl fmt::Display for SafeUrlError {
     }
 }
 
-impl core::error::Error for SafeUrlError {}
+impl core::error::Error for UrlError {}
 
 // All delimiters are ASCII, so each cut is also a UTF-8 boundary.
 #[blaze::pure]
@@ -216,8 +216,8 @@ fn valid_host(host: &str) -> bool {
 }
 
 #[blaze::pure]
-fn validate_authority(raw: &str) -> Result<(), SafeUrlError> {
-    use SafeUrlError::Authority;
+fn validate_authority(raw: &str) -> Result<(), UrlError> {
+    use UrlError::Authority;
 
     // bgit consumes the original userinfo. Reject ambiguous separators instead
     // of letting different parsers pick different hosts.
@@ -286,13 +286,13 @@ fn scheme_is(scheme: &str, mut lowercase: &[u8]) -> bool {
     bytes.is_empty() && lowercase.is_empty()
 }
 
-impl<'a> SafeUrl<'a> {
+impl<'a> Url<'a> {
     /// Apply the full blaze-site href policy, preserving the original spelling.
     /// A colon after a slash, query marker or fragment marker is ordinary data.
     #[blaze::pure]
-    pub fn parse(input: &'a str) -> Result<Self, SafeUrlError> {
+    pub fn parse(input: &'a str) -> Result<Self, UrlError> {
         if matches!(input.as_bytes(), [b'/', b'/', ..]) {
-            return Err(SafeUrlError::NetworkPath);
+            return Err(UrlError::NetworkPath);
         }
         // Preserve diagnostic priority even when several violations occur.
         let mut rest = input;
@@ -303,10 +303,10 @@ impl<'a> SafeUrl<'a> {
         let mut after_colon = false;
         let mut component_space = false;
         while !rest.is_empty() {
-            let (ch, tail) = first_scalar(rest).ok_or(SafeUrlError::Control)?;
+            let (ch, tail) = first_scalar(rest).ok_or(UrlError::Control)?;
             if ch.is_whitespace() {
                 if rest.len() == input.len() || tail.is_empty() {
-                    return Err(SafeUrlError::EdgeWhitespace);
+                    return Err(UrlError::EdgeWhitespace);
                 }
                 component_space |= after_colon;
             }
@@ -327,42 +327,42 @@ impl<'a> SafeUrl<'a> {
             rest = tail;
         }
         if control {
-            return Err(SafeUrlError::Control);
+            return Err(UrlError::Control);
         }
         if backslash {
-            return Err(SafeUrlError::Backslash);
+            return Err(UrlError::Backslash);
         }
         if encoded {
-            return Err(SafeUrlError::EncodedControlOrBackslash);
+            return Err(UrlError::EncodedControlOrBackslash);
         }
         if reference {
-            return Err(SafeUrlError::HtmlReference);
+            return Err(UrlError::HtmlReference);
         }
         let Some((scheme, rest)) = split_byte(input, b':') else {
             return Ok(Self(input));
         };
-        if authority(scheme).ok_or(SafeUrlError::Scheme)?.len() != scheme.len() {
+        if authority(scheme).ok_or(UrlError::Scheme)?.len() != scheme.len() {
             return Ok(Self(input));
         }
         // Local site references historically permit spaces ("notes here").
         if component_space {
-            return Err(SafeUrlError::EdgeWhitespace);
+            return Err(UrlError::EdgeWhitespace);
         }
         let network = matches!(rest.as_bytes(), [b'/', b'/', ..]);
         if scheme_is(scheme, b"http") || scheme_is(scheme, b"https") {
             if !network {
-                return Err(SafeUrlError::Authority);
+                return Err(UrlError::Authority);
             }
-            let web = rest.get(2..).ok_or(SafeUrlError::Authority)?;
-            validate_authority(authority(web).ok_or(SafeUrlError::Authority)?)?;
+            let web = rest.get(2..).ok_or(UrlError::Authority)?;
+            validate_authority(authority(web).ok_or(UrlError::Authority)?)?;
         } else if !scheme_is(scheme, b"mailto") && !scheme_is(scheme, b"tel") {
-            return Err(SafeUrlError::Scheme);
+            return Err(UrlError::Scheme);
         } else if network {
-            return Err(SafeUrlError::NetworkPath);
-        } else if let Some((user, _)) = split_byte(authority(rest).ok_or(SafeUrlError::Authority)?, b'@') {
+            return Err(UrlError::NetworkPath);
+        } else if let Some((user, _)) = split_byte(authority(rest).ok_or(UrlError::Authority)?, b'@') {
             // An opaque mail address or telephone number has no password field.
             if split_byte(user, b':').is_some() {
-                return Err(SafeUrlError::Authority);
+                return Err(UrlError::Authority);
             }
         }
         Ok(Self(input))
@@ -374,7 +374,22 @@ impl<'a> SafeUrl<'a> {
     }
 }
 
-impl fmt::Display for SafeUrl<'_> {
+impl AsRef<str> for Url<'_> {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<'a> TryFrom<&'a str> for Url<'a> {
+    type Error = UrlError;
+
+    #[blaze::pure]
+    fn try_from(input: &'a str) -> Result<Self, Self::Error> {
+        Self::parse(input)
+    }
+}
+
+impl fmt::Display for Url<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let public = self.0.split_once(['?', '#']).map_or(self.0, |(head, _)| head);
         if let Some((scheme, web)) = public.split_once("://") {
@@ -389,7 +404,7 @@ impl fmt::Display for SafeUrl<'_> {
     }
 }
 
-impl fmt::Debug for SafeUrl<'_> {
+impl fmt::Debug for Url<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
@@ -397,7 +412,16 @@ impl fmt::Debug for SafeUrl<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SafeUrl, SafeUrlError};
+    use super::{Url, UrlError};
+
+    #[test]
+    fn try_from_validates_and_as_ref_preserves_the_full_link() -> Result<(), UrlError> {
+        let raw = "https://host/path?q=1#section";
+        let url = Url::try_from(raw)?;
+        assert_eq!(url.as_ref(), raw);
+        assert_eq!(Url::try_from("//host"), Err(UrlError::NetworkPath));
+        Ok(())
+    }
 
     #[test]
     fn numeric_authorities_distinguish_ports_octets_and_groups() {
@@ -405,64 +429,66 @@ mod tests {
             "127.0.0.1.:00001", "[::]", "[1:2:3:4:5:6:7::]", "[1:2:3:4:5:6:7:8]",
             "[1:2:3:4:5:6:192.0.2.1]", "[::192.0.2.1]:00065535",
         ] {
-            assert!(SafeUrl::parse(&format!("https://{host}")).is_ok(), "{host}");
+            assert!(Url::parse(&format!("https://{host}")).is_ok(), "{host}");
         }
         for host in [
             "01.2.3.4", "1.2.3", "1.2.3.4.5", "[:::]", "[1::2::3]", "[1:2:3:4:5:6:7]",
             "[1:2:3:4:5:6:7:8::]", "[1:2:3:4:5:6::192.0.2.1]", "[::192.00.2.1]",
             "[192.0.2.1::]", "[::00000]", "[::1:]",
         ] {
-            assert_eq!(SafeUrl::parse(&format!("https://{host}")), Err(SafeUrlError::Authority), "{host}");
+            assert_eq!(Url::parse(&format!("https://{host}")), Err(UrlError::Authority), "{host}");
         }
     }
 
     #[test]
     fn unicode_and_error_precedence() {
         for raw in ["https://é.例.𐐀/", "notes\u{2003}here", "a/b:c d", "a&b=1;c"] {
-            assert_eq!(SafeUrl::parse(raw), Ok(SafeUrl(raw)));
+            assert_eq!(Url::parse(raw), Ok(Url(raw)));
         }
         for (raw, error) in [
-            ("//host ", SafeUrlError::NetworkPath),
-            ("\0a\u{2003}", SafeUrlError::EdgeWhitespace),
-            ("a\\\u{85}b", SafeUrlError::Control),
-            ("a%5c\\b", SafeUrlError::Backslash),
-            ("&amp;%7f", SafeUrlError::EncodedControlOrBackslash),
-            ("a&&colon;b", SafeUrlError::HtmlReference),
-            ("mailto:x\u{a0}y", SafeUrlError::EdgeWhitespace),
-            ("http://a.💡", SafeUrlError::Authority),
+            ("//host ", UrlError::NetworkPath),
+            ("\0a\u{2003}", UrlError::EdgeWhitespace),
+            ("a\\\u{85}b", UrlError::Control),
+            ("a%5c\\b", UrlError::Backslash),
+            ("&amp;%7f", UrlError::EncodedControlOrBackslash),
+            ("a&&colon;b", UrlError::HtmlReference),
+            ("mailto:x\u{a0}y", UrlError::EdgeWhitespace),
+            ("http://a.💡", UrlError::Authority),
         ] {
-            assert_eq!(SafeUrl::parse(raw), Err(error), "{raw:?}");
+            assert_eq!(Url::parse(raw), Err(error), "{raw:?}");
         }
     }
 
     #[test]
-    fn web_credentials_are_transport_only() {
+    fn web_credentials_are_transport_only() -> Result<(), UrlError> {
         for userinfo in ["user:secret", ":secret", "user:", "token", "u%40x:p%40ss"] {
             let raw = format!("HTTPS://{userinfo}@[::1]:443/a@b?token=secret#private");
-            let url = SafeUrl::parse(&raw).expect("valid HTTP credentials");
+            let url = Url::parse(&raw)?;
             assert_eq!(url.as_str(), raw.as_str());
             assert_eq!(format!("{url}"), "HTTPS://[::1]:443/a@b");
             assert_eq!(format!("{url:#?}"), "HTTPS://[::1]:443/a@b");
         }
         for suffix in ["?q=@evil", "#@evil", "?a=1#@evil"] {
             let raw = format!("https://host{suffix}");
-            assert_eq!(format!("{}", SafeUrl::parse(&raw).expect("query or fragment")), "https://host");
+            assert_eq!(format!("{}", Url::parse(&raw)?), "https://host");
         }
+        Ok(())
     }
 
     #[test]
-    fn opaque_and_local_diagnostics_omit_sensitive_suffixes() {
+    fn opaque_and_local_diagnostics_omit_sensitive_suffixes() -> Result<(), UrlError> {
         for (raw, shown) in [
             ("mailto:a@b?body=secret", "mailto:a@b"),
             ("/path@host?key=secret", "/path@host"),
             ("#secret", ""),
             ("http://host/path@name#secret", "http://host/path@name"),
         ] {
-            let url = SafeUrl::parse(raw).expect("valid link");
+            let url = Url::parse(raw)?;
             assert_eq!(format!("{url}"), shown);
             assert_eq!(format!("{url:?}"), shown);
         }
-        assert!(SafeUrl::parse("mailto:user:secret@host").is_err());
+        assert!(Url::parse("mailto:user:secret@host").is_err());
+        Ok(())
     }
 
     #[test]
@@ -471,7 +497,7 @@ mod tests {
             "host:1", "host:65535", "127.0.0.1", "[::1]", "[2001:db8::1]:80",
             "[::ffff:192.0.2.1]:443", "example.org.",
         ] {
-            assert!(SafeUrl::parse(&format!("http://{authority}/path")).is_ok(), "{authority}");
+            assert!(Url::parse(&format!("http://{authority}/path")).is_ok(), "{authority}");
         }
         for authority in [
             "@host", ":@host", "user@", "a@b@c", "a@@host", "[::1]@host", ":80", ".", ".host", "a..b",
@@ -480,7 +506,7 @@ mod tests {
             "[::1]:65536", "host:", "host:0", "host:+1", "host:-1", "host:1:2", "host:12a",
             "host:65536", "host:18446744073709551616",
         ] {
-            assert!(SafeUrl::parse(&format!("https://{authority}?q=@host")).is_err(), "{authority}");
+            assert!(Url::parse(&format!("https://{authority}?q=@host")).is_err(), "{authority}");
         }
     }
 
@@ -492,11 +518,11 @@ mod tests {
                 format!("http://ho{bad}st"), format!("http://host/a{bad}b"),
                 format!("http://host?q=a{bad}b"), format!("http://host#a{bad}b"),
             ] {
-                assert!(SafeUrl::parse(&raw).is_err(), "{raw:?}");
+                assert!(Url::parse(&raw).is_err(), "{raw:?}");
             }
         }
         for raw in ["1http://host", "h_ttp://host", ":x", "mailto://user:secret@host", "tel://host"] {
-            assert!(SafeUrl::parse(raw).is_err(), "{raw:?}");
+            assert!(Url::parse(raw).is_err(), "{raw:?}");
         }
     }
 }

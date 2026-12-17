@@ -221,7 +221,7 @@ mod tests {
     fn places_follow_the_env_grant() {
         use bstd::env::{Env, EnvVar, Vars};
 
-        const HOME: EnvVar<'static> = EnvVar::const_new("HOME");
+        const HOME: EnvVar<'static> = EnvVar::new("HOME");
         let shared = blaze_own::testing::heap().shared();
         let env = Env::from_vars(Vars::from_pairs_in(&[("HOME", "/Users/u"), ("XDG_CONFIG_HOME", ""), ("HARNESS_HOME", "/h")], shared));
         let places = expect_ok(places_from(&env));
