@@ -30,7 +30,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{BinOp, Capture, Expr, Pat, Stmt, UnOp};
 use crate::columns::{CaptureKind, SigFrom, SupertraitOrigin, UsingPassMode};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PatId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, PendingClosure, Then};
 use crate::portable::{PNode, PTy, PTys};
@@ -391,9 +391,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let remaining = (MAX_NODES * MAX_NODES).saturating_sub(stack.len());
             super::async_fn::bounded_portable_children(types, node, &mut stack, remaining, Limit::Supertraits)?;
             if let PNode::Alias { trait_, name, args } = node {
-                let mut lowered: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+                let mut lowered = crate::scratch_vec::<Ty>(self.alloc);
                 for &a in types.list(args)? {
-                    lowered.push(self.lower(types, a, Lower::NormalizedArgs(cur_args), Cause::Body)?);
+                    let value = self.lower(types, a, Lower::NormalizedArgs(cur_args), Cause::Body)?;
+                    with alloc = self.alloc { lowered.try_push(value) }.map_err(|r| table_alloc(r.why))?;
                 }
                 let list = self.mk_list(&lowered)?;
                 self.projected.push((expr, trait_, Some(name), list));
@@ -437,7 +438,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TraitClauseTarget::Trait { occ, .. } | TraitClauseTarget::Projection { occ, .. } => occ,
             };
             if seen == want_occ {
-                return Ok(Some(u32::try_from(nth).map_err(|_| CheckError::Limit(Limit::Table))?));
+                return Ok(Some(crate::table_index(nth)?));
             }
             seen = seen.checked_add(1).ok_or(CheckError::Limit(Limit::Table))?;
         }
@@ -580,9 +581,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if sized == Some(st) {
                             continue;
                         }
-                        let mut lowered: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+                        let mut lowered = crate::scratch_vec::<Ty>(self.alloc);
                         for &pt in raw {
-                            lowered.push(self.lower(def.types, pt, Lower::NormalizedArgs(cur_args), Cause::Body)?);
+                            let value = self.lower(def.types, pt, Lower::NormalizedArgs(cur_args), Cause::Body)?;
+                            with alloc = self.alloc { lowered.try_push(value) }.map_err(|r| table_alloc(r.why))?;
                         }
                         let next_args = self.mk_list(&lowered)?;
                         if seen.insert((st, next_args)) {
@@ -855,10 +857,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         expected: Option<(TyList, Option<Ty>)>,
     ) -> Result<Vec<Ty, Alloc<'a>>, Stop> {
         let written = self.body.opt_type_list(param_tys)?;
-        let arity_ok = expected.is_some_and(|(l, _)| self.ty.list_len(l) as usize == pats.len());
+        let arity_ok = expected.is_some_and(|(l, _)| crate::u32_to_usize(self.ty.list_len(l)) == pats.len());
         let mut inputs: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         for (i, &pat) in pats.iter().enumerate() {
-            let index = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let index = crate::table_index(i)?;
             let exp = match expected {
                 Some((l, _)) if arity_ok => Some(self.ty.list_get(l, index)),
                 Some(_) | None => None,

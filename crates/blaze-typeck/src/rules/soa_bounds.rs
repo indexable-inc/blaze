@@ -445,12 +445,7 @@ impl<'a> SoaLenEnv<'a> {
         let Some(len) = self.len_of(container) else {
             return Err(BoundsCheckRejected::UnknownContainer { target: container });
         };
-        let refined = LenRefinedIdx::new(base, len);
-        self.narrowings.push(NarrowEntry {
-            local: idx_local,
-            binding: Some((refined, RefinementOrigin::UnsignedLtLenGuard)),
-        });
-        Ok(refined)
+        Ok(self.record_guard(idx_local, base, len, RefinementOrigin::UnsignedLtLenGuard))
     }
 
     /// Narrows `idx_local` inside `for i in 0..container.len()` (or `if 0 <= i && i < container.len()`)
@@ -464,12 +459,15 @@ impl<'a> SoaLenEnv<'a> {
         let Some(len) = self.len_of(container) else {
             return Err(BoundsCheckRejected::UnknownContainer { target: container });
         };
+        Ok(self.record_guard(idx_local, base, len, RefinementOrigin::RangeFromZero))
+    }
+
+    fn record_guard(
+        &mut self, local: PatId, base: IdxIntTy, len: SymLen, origin: RefinementOrigin,
+    ) -> LenRefinedIdx {
         let refined = LenRefinedIdx::new(base, len);
-        self.narrowings.push(NarrowEntry {
-            local: idx_local,
-            binding: Some((refined, RefinementOrigin::RangeFromZero)),
-        });
-        Ok(refined)
+        self.narrowings.push(NarrowEntry { local, binding: Some((refined, origin)) });
+        refined
     }
 
     /// Binds a local already typed as a [`LenRefinedIdx`] (e.g. a function parameter
@@ -1957,7 +1955,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut matched: Option<(u16, Name, Ty, bool)> = None;
         for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
             if fname == name {
-                let field = u16::try_from(idx).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let field = crate::table_index16(idx)?;
                 matched = Some((field, fname, fty, false));
                 break;
             }
@@ -1966,7 +1964,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if let Some(base_name) = self.body.mut_method_base(e) {
                 for (idx, &(fname, fty)) in fields.as_slice().iter().enumerate() {
                     if fname == base_name {
-                        let field = u16::try_from(idx).map_err(|_| CheckError::Limit(Limit::Table))?;
+                        let field = crate::table_index16(idx)?;
                         matched = Some((field, fname, fty, true));
                         break;
                     }
@@ -2100,8 +2098,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Narrows index locals in `soa_len_env` from an `if cond` condition (`if idx < c.len()` or
     /// `if 0 <= idx && idx < c.len()`), iteratively with bounded depth (`rules/control.rs` `expr_if`).
     pub(crate) fn narrow_if_cond_for_soa(&mut self, root_cond: ExprId) -> Result<(), Stop> {
-        let mut stack: Vec<(ExprId, u32), Alloc<'a>> = Vec::new_in(self.alloc);
-        stack.push((root_cond, 0));
+        let mut stack = crate::scratch_vec::<(ExprId, u32)>(self.alloc);
+        with alloc = self.alloc { stack.try_push((root_cond, 0)) }.map_err(|r| crate::error::table_alloc(r.why))?;
         while let Some((mut cond, depth)) = stack.pop() {
             if depth >= 8 {
                 continue;
@@ -2115,33 +2113,32 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             if let Some((idx_pat, cont)) = self.parse_lt_len_cmp(cond)? {
                 let idx_ty = self.local_ty.get(idx_pat.ix()).copied().unwrap_or(self.common.err);
-                if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                    let _ = self.soa_len_env.narrow_lt_len(idx_pat, base, cont);
+                if let (Some(base), Some(len)) = (self.idx_int_ty_of(idx_ty), self.soa_len_env.len_of(cont)) {
+                    if !base.is_signed() {
+                        self.soa_len_env.record_guard(idx_pat, base, len, RefinementOrigin::UnsignedLtLenGuard);
+                    }
                 }
                 continue;
             }
             if let Expr::Binary { op: BinOp::And, lhs, rhs } = self.body.expr(cond)? {
                 // `0 <= idx && idx < c.len()` or `idx < c.len() && 0 <= idx`
-                if let (Some(ge_pat), Some((lt_pat, cont))) = (self.parse_ge_zero_cmp(lhs)?, self.parse_lt_len_cmp(rhs)?) {
-                    if ge_pat == lt_pat {
-                        let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
-                        if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                            let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
+                let mut paired = false;
+                for (ge, lt) in [(lhs, rhs), (rhs, lhs)] {
+                    let Some(local) = self.parse_ge_zero_cmp(ge)? else { continue };
+                    let Some((index, container)) = self.parse_lt_len_cmp(lt)? else { continue };
+                    if local == index {
+                        let ty = self.local_ty.get(index.ix()).copied().unwrap_or(self.common.err);
+                        if let (Some(base), Some(len)) = (self.idx_int_ty_of(ty), self.soa_len_env.len_of(container)) {
+                            self.soa_len_env.record_guard(index, base, len, RefinementOrigin::RangeFromZero);
                         }
-                        continue;
+                        paired = true;
+                        break;
                     }
                 }
-                if let (Some((lt_pat, cont)), Some(ge_pat)) = (self.parse_lt_len_cmp(lhs)?, self.parse_ge_zero_cmp(rhs)?) {
-                    if ge_pat == lt_pat {
-                        let idx_ty = self.local_ty.get(lt_pat.ix()).copied().unwrap_or(self.common.err);
-                        if let Some(base) = self.idx_int_ty_of(idx_ty) {
-                            let _ = self.soa_len_env.narrow_range_from_zero(lt_pat, base, cont);
-                        }
-                        continue;
-                    }
+                if !paired {
+                    with alloc = self.alloc { stack.try_extend_from_slice(&[(rhs, depth + 1), (lhs, depth + 1)]) }
+                        .map_err(crate::error::table_alloc)?;
                 }
-                stack.push((rhs, depth + 1));
-                stack.push((lhs, depth + 1));
             }
         }
         Ok(())

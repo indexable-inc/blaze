@@ -188,7 +188,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
 
             for (i, &nm) in names.iter().enumerate() {
-                let field_idx = len32(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let field_idx = crate::table_index(i)?;
                 let fty = self.ty.list_get(list, field_idx);
                 if !seen.insert(nm) {
                     if duplicate.is_none() {
@@ -758,7 +758,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if matches!(self.ty.view(r), TyView::Record(..)) {
                 if let Some(flat) = self.flatten_record(r, &mut fields)? {
                     if let Some(dup) = flat.duplicate {
-                        let eid = len32(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+                        let eid = crate::table_index(i)?;
                         self.diag(DiagCode::RowLacksViolated, At::Expr(crate::ids::ExprId(eid)), About::found_named(r, dup));
                     }
                 }

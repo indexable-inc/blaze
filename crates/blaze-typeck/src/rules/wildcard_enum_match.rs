@@ -8,7 +8,7 @@ use super::args_inline::TypedFinding;
 use crate::body::{Expr, Pat};
 use crate::columns::UnionPat;
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Stop};
 use crate::ids::{ExprId, PatId};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
@@ -25,7 +25,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut pending = Vec::new_in(self.alloc);
         'matches: for (ix, &expr) in body.exprs.iter().enumerate() {
             let Expr::Match { scrutinee, arms } = expr else { continue };
-            let match_expr = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let match_expr = ExprId(crate::table_index(ix)?);
             if body.synthetic_matches.binary_search(&match_expr).is_ok()
                 || errors.contains(&At::Expr(match_expr))
                 || errors.contains(&At::Expr(scrutinee))

@@ -1994,15 +1994,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match self.view(cur) {
             TyView::Union(list) => {
                 let n = self.ty.list_len(list);
-                let count = usize::try_from(n)
-                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                let count = blaze_own::blaze_int::idx(n);
                 if count > MAX_COND_STEPS {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                let mut members = Vec::with_capacity_in(count, self.alloc);
-                for i in 0..n {
-                    members.push(self.ty.list_get(list, i));
-                }
+                let mut members = crate::scratch_vec::<Ty>(self.alloc);
+                with alloc = self.alloc { members.try_extend_from_iter((0..n).map(|i| self.ty.list_get(list, i))) }
+                    .map_err(crate::error::table_alloc)?;
                 Ok(PlaceDomain::union(&members, self.alloc))
             }
             TyView::Adt(k, args) => {

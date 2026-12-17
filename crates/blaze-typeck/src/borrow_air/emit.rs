@@ -4,7 +4,8 @@ use blaze_flow::flow::{
     Block, BorrowKind, Flow, FlowBuilder, FlowError, Local, Operand, Place, PlaceMark,
     Proj, Span, StmtKind,
 };
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, Vec};
 use core::alloc::Allocator;
 
 use crate::body::RhsEvaluation;
@@ -55,13 +56,35 @@ pub fn check_with_borrow_air<'a, W: World, C: TypeCtx, F: Facts, A: Allocator + 
 const INVALID: FlowError = FlowError::InvalidStageA;
 type Emit<T> = Result<T, FlowError>;
 
+// The public flow protocol has one variant for malformed Stage A input,
+// including invalid type/body columns and indices outside its u32 ID space.
+fn invalid_column(_: CheckError) -> FlowError {
+    INVALID
+}
+
+fn flow_index(n: usize) -> Emit<u32> {
+    u32::try_from(n).map_err(|_: core::num::TryFromIntError| INVALID)
+}
+
+// Each recursive operand list has its own guard. A failed input or a closed
+// control-flow path releases exactly the list built by this expression.
+fn with_operands<A: Allocator>(
+    alloc: A,
+    f: impl for<'id> FnOnce(&BrandedAlloc<'id, A>, &mut BrandedVec<'id, Operand>) -> Emit<()>,
+) -> Emit<()> {
+    BrandedAlloc::scope(alloc, |cx| {
+        let mut ops = LinearGuard::new(BrandedVec::<Operand>::new(), |v| v.free(cx));
+        f(cx, &mut ops)
+    })
+}
+
 pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
     body: &BodyView<'_>,
     ck: &Checked<'_>,
     facts: &F,
     alloc: A,
 ) -> Result<EmittedBorrowAir<A>, FlowError> {
-    let args = u32::try_from(body.params.len()).map_err(|_| INVALID)?;
+    let args = flow_index(body.params.len())?;
     // Bound both the call stack and expansion of shared or cyclic input graphs.
     let nodes = body.exprs.len().saturating_add(body.pats.len()).saturating_add(body.stmts.len());
     if nodes > crate::machine::MAX_BODY_NODES || body.params.len() > body.pats.len() {
@@ -94,7 +117,7 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
     let entry = lower.builder.block();
     lower.start(entry);
     for (index, &pat) in body.params.iter().enumerate() {
-        let local = Local(u32::try_from(index).map_err(|_| INVALID)?.checked_add(1).ok_or(INVALID)?);
+        let local = Local(flow_index(index)?.checked_add(1).ok_or(INVALID)?);
         let ty = lower.pat_ty(pat)?;
         if matches!(lower.node(ty)?, PNode::OutRef(_)) {
             lower.builder.mark_out_param(local);
@@ -105,17 +128,17 @@ pub fn emit_structural_air<A: Allocator + Copy, F: Facts>(
         {
             // Parameter patterns have no initializer expression. Only the head
             // records the references removed before type checking the product.
-            let sig = facts.sig(body.owner).map_err(|_| INVALID)?;
+            let sig = facts.sig(body.owner).map_err(|_: crate::region_facts::RegionsUnread| INVALID)?;
             let heads = facts.region_tys().unwrap_or_else(|| ck.types.view());
-            let PNode::FnPtr(list, _) = heads.node(sig.regions().col.ty()).map_err(|_| INVALID)? else {
+            let PNode::FnPtr(list, _) = heads.node(sig.regions().col.ty()).map_err(invalid_column)? else {
                 return Err(INVALID);
             };
-            let inputs = heads.list(list).map_err(|_| INVALID)?;
+            let inputs = heads.list(list).map_err(invalid_column)?;
             if !sig.well_formed() || sig.inputs() != args || inputs.len().checked_sub(1) != Some(body.params.len()) {
                 return Err(INVALID);
             }
             let mut input = *inputs.get(index).ok_or(INVALID)?;
-            while let PNode::Ref(mutbl, inner) = heads.node(input).map_err(|_| INVALID)? {
+            while let PNode::Ref(mutbl, inner) = heads.node(input).map_err(invalid_column)? {
                 if inner.0 >= input.0 {
                     return Err(INVALID);
                 }
@@ -192,7 +215,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     }
 
     fn node(&self, ty: PTy) -> Emit<PNode> {
-        self.ck.types.view().node(ty).map_err(|_| INVALID)
+        self.ck.types.view().node(ty).map_err(invalid_column)
     }
 
     fn operand(&self, place: Place, ty: PTy) -> Emit<Operand> {
@@ -378,7 +401,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 let field = if let Expr::TupleField { index, .. } = expr {
                     index
                 } else {
-                    let row = self.ck.fields.column::<0>().binary_search(&e).map_err(|_| INVALID)?;
+                    let row = self.ck.fields.column::<0>().binary_search(&e).map_err(|_insertion_point: usize| INVALID)?;
                     *self.ck.fields.column::<2>().get(row).ok_or(INVALID)?
                 };
                 self.field(place, base_ty, field)?
@@ -502,19 +525,23 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         self.leave(mark)
     }
 
-    fn inputs(&mut self, exprs: &[ExprId], ops: &mut Vec<Operand, A>) -> Emit<()> {
+    fn inputs<'id>(
+        &mut self, cx: &BrandedAlloc<'id, A>, exprs: &[ExprId], ops: &mut BrandedVec<'id, Operand>,
+    ) -> Emit<()> {
         for &e in exprs {
             if !self.open {
                 break;
             }
             let dest = self.temp(e, Role::Value);
             self.expr(e, dest)?;
-            ops.push(Operand::Move(dest));
+            ops.push(cx, Operand::Move(dest));
         }
         Ok(())
     }
 
-    fn using_inputs(&mut self, call: ExprId, ops: &mut Vec<Operand, A>, span: Span) -> Emit<()> {
+    fn using_inputs<'id>(
+        &mut self, cx: &BrandedAlloc<'id, A>, call: ExprId, ops: &mut BrandedVec<'id, Operand>, span: Span,
+    ) -> Emit<()> {
         let ck = self.ck;
         for arg in ck.call_using_args_of(call) {
             if let UsingPassMode::CanonicalDefault { by_ref, .. } = arg.pass {
@@ -523,9 +550,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     self.builder.assign(witness, Operand::Const, span);
                     let dest = self.temp(call, Role::Borrow);
                     self.borrow(dest, witness, BorrowKind::Shared, span);
-                    ops.push(Operand::Move(dest));
+                    ops.push(cx, Operand::Move(dest));
                 } else {
-                    ops.push(Operand::Const);
+                    ops.push(cx, Operand::Const);
                 }
                 continue;
             }
@@ -533,7 +560,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             let ty = *ck.local_ty.get(arg.binding.ix()).ok_or(INVALID)?;
             let (reborrow, mutbl) = match arg.pass {
                 UsingPassMode::CopyLocal => {
-                    ops.push(self.operand(place, ty)?);
+                    ops.push(cx, self.operand(place, ty)?);
                     continue;
                 }
                 UsingPassMode::Borrow { mutbl } => (false, mutbl),
@@ -553,12 +580,18 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 self.builder.call(&[Operand::Copy(dest)], result, span);
                 dest = result;
             }
-            ops.push(Operand::Move(dest));
+            ops.push(cx, Operand::Move(dest));
         }
         Ok(())
     }
 
     fn bind(&mut self, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool) -> Emit<()> {
+        BrandedAlloc::scope(self.alloc, |cx| self.bind_in(cx, root, root_source, guarded))
+    }
+
+    fn bind_in(
+        &mut self, cx: &BrandedAlloc<'_, A>, root: PatId, root_source: Option<(Place, PTy)>, guarded: bool,
+    ) -> Emit<()> {
         enum Task {
             Bind(PatId, Option<Place>, PTy),
             Start(Block),
@@ -568,9 +601,9 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         // Each alternative initializes that local on its own CFG predecessor.
         let mut named: blaze_hash::HashMap<crate::Name, Local, A> = blaze_hash::HashMap::new_in(self.alloc);
         let mut alternatives = false;
-        let mut work = Vec::new_in(self.alloc);
+        let mut work = LinearGuard::new(BrandedVec::<Task>::new(), |v| v.free(cx));
         let incoming = root_source.map_or(self.pat_ty(root)?, |s| s.1);
-        work.push(Task::Bind(root, root_source.map(|s| s.0), incoming));
+        work.push(cx, Task::Bind(root, root_source.map(|s| s.0), incoming));
         while let Some(task) = work.pop() {
             self.steps = self.steps.checked_sub(1).ok_or(INVALID)?;
             if work.len() > self.steps {
@@ -636,13 +669,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         }
                     }
                     if let Some(sub) = sub {
-                        work.push(Task::Bind(sub, source, incoming));
+                        work.push(cx, Task::Bind(sub, source, incoming));
                     }
                 }
                 Pat::Ref { inner, .. } => {
                     let source = source.map(|place| self.deref(place, ty)).transpose()?;
                     let PNode::Ref(_, referent) = self.node(ty)? else { return Err(INVALID) };
-                    work.push(Task::Bind(inner, source, referent));
+                    work.push(cx, Task::Bind(inner, source, referent));
                 }
                 Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
@@ -658,28 +691,28 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     } else {
                         return Err(INVALID);
                     };
-                    let elems = self.body.pat_list(elems).map_err(|_| INVALID)?;
+                    let elems = self.body.pat_list(elems).map_err(invalid_column)?;
                     let base = work.len();
                     if elems.len() > self.steps.saturating_sub(base) {
                         return Err(INVALID);
                     }
                     for (i, &child) in elems.iter().enumerate() {
-                        let mut field = u32::try_from(i).map_err(|_| INVALID)?;
+                        let mut field = flow_index(i)?;
                         if rest.is_some_and(|rest| field >= rest) {
-                            let len = u32::try_from(elems.len()).map_err(|_| INVALID)?;
+                            let len = flow_index(elems.len())?;
                             field = field.checked_add(count.checked_sub(len).ok_or(INVALID)?).ok_or(INVALID)?;
                         }
                         let place =
                             source.map(|place| self.field(place, ty, field)).transpose()?;
                         let field_ty = self.field_pat_ty(ty, variant, field, child)?;
-                        work.push(Task::Bind(child, place, field_ty));
+                        work.push(cx, Task::Bind(child, place, field_ty));
                     }
                     work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let (source, ty) = self.pattern_base(source, incoming)?;
                     let (source, variant) = self.variant(p, source, ty)?;
-                    let fields = self.body.field_pat_list(fields).map_err(|_| INVALID)?;
+                    let fields = self.body.field_pat_list(fields).map_err(invalid_column)?;
                     let base = work.len();
                     if fields.len() > self.steps.saturating_sub(base) {
                         return Err(INVALID);
@@ -695,7 +728,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let index = index.ok_or(INVALID)?;
                         let place = source.map(|place| self.field(place, ty, index)).transpose()?;
                         let field_ty = self.field_pat_ty(ty, variant, index, field.pat)?;
-                        work.push(Task::Bind(field.pat, place, field_ty));
+                        work.push(cx, Task::Bind(field.pat, place, field_ty));
                     }
                     work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
@@ -705,8 +738,8 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     let (PNode::Array(element, _) | PNode::Slice(element)) = self.node(ty)? else {
                         return Err(INVALID);
                     };
-                    let elems = self.body.pat_list(elems).map_err(|_| INVALID)?;
-                    let len = u32::try_from(elems.len()).map_err(|_| INVALID)?;
+                    let elems = self.body.pat_list(elems).map_err(invalid_column)?;
+                    let len = flow_index(elems.len())?;
                     if rest.is_some_and(|r| r >= len) {
                         return Err(INVALID);
                     }
@@ -718,7 +751,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         return Err(INVALID);
                     }
                     for (i, &child) in elems.iter().enumerate() {
-                        let i = u32::try_from(i).map_err(|_| INVALID)?;
+                        let i = flow_index(i)?;
                         let proj = match rest {
                             Some(rest) if i == rest => {
                                 Proj::Subslice { from: i, to: len - i - 1, from_end: true }
@@ -731,28 +764,28 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                         let place =
                             source.map(|place| self.builder.project_in(place, proj, mark));
                         let ty = if rest == Some(i) { self.pat_ty(child)? } else { element };
-                        work.push(Task::Bind(child, place, ty));
+                        work.push(cx, Task::Bind(child, place, ty));
                     }
                     work.get_mut(base..).ok_or(INVALID)?.reverse();
                 }
                 Pat::Or { alts } => {
                     alternatives = true;
-                    let alts = self.body.pat_list(alts).map_err(|_| INVALID)?;
+                    let alts = self.body.pat_list(alts).map_err(invalid_column)?;
                     let on = source.ok_or(INVALID)?;
                     if alts.is_empty() || alts.len() > self.steps.saturating_sub(work.len()).saturating_sub(1) / 3 {
                         return Err(INVALID);
                     }
                     let join = self.builder.block();
-                    let mut targets = Vec::new_in(self.alloc);
+                    let mut targets = LinearGuard::new(BrandedVec::<Block>::new(), |v| v.free(cx));
                     for _ in alts {
-                        targets.push(self.builder.block());
+                        targets.push(cx, self.builder.block());
                     }
                     self.switch(on, &targets, span);
-                    work.push(Task::Start(join));
+                    work.push(cx, Task::Start(join));
                     for (&alt, &block) in alts.iter().zip(targets.iter()).rev() {
-                        work.push(Task::Finish(join, span));
-                        work.push(Task::Bind(alt, source, incoming));
-                        work.push(Task::Start(block));
+                        work.push(cx, Task::Finish(join, span));
+                        work.push(cx, Task::Bind(alt, source, incoming));
+                        work.push(cx, Task::Start(block));
                     }
                 }
                 Pat::Lit(_)
@@ -777,7 +810,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         let tys = self.ck.types.view();
         let node = self.node(ty)?;
         if let PNode::Tuple(l) | PNode::Record(_, l) = node {
-            return tys.list(l).map_err(|_| INVALID)?.get(field as usize).copied().ok_or(INVALID);
+            return tys.list(l).map_err(invalid_column)?.get(crate::u32_to_usize(field)).copied().ok_or(INVALID);
         }
         let PNode::Adt(k, args) = node else { return Err(INVALID) };
         if matches!(self.body.pats.get(child.ix()), Some(Pat::Bind { sub: None, .. } | Pat::Wild)) {
@@ -786,7 +819,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
         match self.facts.field_lead(k, variant, field) {
             Some(super::FieldLead::Plain) => self.pat_ty(child),
             Some(super::FieldLead::Param(i)) => {
-                tys.list(args).map_err(|_| INVALID)?.get(i as usize).copied().ok_or(INVALID)
+                tys.list(args).map_err(invalid_column)?.get(crate::u32_to_usize(i)).copied().ok_or(INVALID)
             }
             Some(super::FieldLead::Ref { .. } | super::FieldLead::Unread) | None => Err(INVALID),
         }
@@ -815,7 +848,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     ) -> Emit<(Option<Place>, u32)> {
         if let PNode::Adt(key, _) = self.node(ty)? {
             if self.facts.adt(key).ok_or(INVALID)?.is_enum {
-                let row = self.ck.pat_defs.column::<0>().binary_search(&pat).map_err(|_| INVALID)?;
+                let row = self.ck.pat_defs.column::<0>().binary_search(&pat).map_err(|_insertion_point: usize| INVALID)?;
                 let Def::Ctor { adt, variant, .. } = *self.ck.pat_defs.column::<1>().get(row).ok_or(INVALID)? else {
                     return Err(INVALID);
                 };
@@ -853,7 +886,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
 
     fn block(&mut self, stmts: List, tail: Option<ExprId>, dest: Place, span: Span) -> Emit<()> {
         let mark = self.cleanup.len();
-        for &id in self.body.stmt_list(stmts).map_err(|_| INVALID)? {
+        for &id in self.body.stmt_list(stmts).map_err(invalid_column)? {
             if !self.open {
                 break;
             }
@@ -927,7 +960,7 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     fn match_expr(&mut self, scrutinee: ExprId, arms: List, dest: Place, span: Span) -> Emit<()> {
         let mark = self.cleanup.len();
         let Some((on, ty)) = self.place(scrutinee)? else { return self.leave(mark) };
-        let arms = self.body.arm_list(arms).map_err(|_| INVALID)?;
+        let arms = self.body.arm_list(arms).map_err(invalid_column)?;
         let join = self.builder.block();
         let mut live = false;
         for arm in arms {
@@ -980,41 +1013,42 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
 
     fn captures(&mut self, e: ExprId, dest: Place, span: Span) -> Emit<()> {
         let ck = self.ck;
-        let mut ops = Vec::new_in(self.alloc);
-        for capture in ck.env_fields_by::<Places>(e) {
-            let mut place = self.binding(capture.base)?;
-            for i in 0..capture.len {
-                let ty = capture.ty_before(ck, i).ok_or(INVALID)?;
-                place = match capture.proj(ck, i).ok_or(INVALID)?.0 {
-                    CaptureProj::Deref => self.deref(place, ty)?,
-                    CaptureProj::Field { variant, field } => {
-                        if matches!(self.node(ty)?, PNode::Adt(key, _) if self.facts.adt(key).ok_or(INVALID)?.is_enum)
-                        {
-                            place = self.builder.project(place, Proj::Downcast(variant));
+        with_operands(self.alloc, |cx, ops| {
+            for capture in ck.env_fields_by::<Places>(e) {
+                let mut place = self.binding(capture.base)?;
+                for i in 0..capture.len {
+                    let ty = capture.ty_before(ck, i).ok_or(INVALID)?;
+                    place = match capture.proj(ck, i).ok_or(INVALID)?.0 {
+                        CaptureProj::Deref => self.deref(place, ty)?,
+                        CaptureProj::Field { variant, field } => {
+                            if matches!(self.node(ty)?, PNode::Adt(key, _) if self.facts.adt(key).ok_or(INVALID)?.is_enum)
+                            {
+                                place = self.builder.project(place, Proj::Downcast(variant));
+                            }
+                            self.field(place, ty, field)?
                         }
-                        self.field(place, ty, field)?
-                    }
-                    CaptureProj::Index => self.builder.project(place, Proj::Index),
-                };
-            }
-            match capture.how {
-                CaptureKind::ByValue => {
-                    ops.push(self.operand(place, capture.place_ty(ck).ok_or(INVALID)?)?)
-                }
-                how @ (CaptureKind::ByRef | CaptureKind::ByMutRef) => {
-                    let temp = self.temp(e, Role::Borrow);
-                    let kind = if how == CaptureKind::ByRef {
-                        BorrowKind::Shared
-                    } else {
-                        BorrowKind::Mut
+                        CaptureProj::Index => self.builder.project(place, Proj::Index),
                     };
-                    self.borrow(temp, place, kind, span);
-                    ops.push(Operand::Move(temp));
+                }
+                match capture.how {
+                    CaptureKind::ByValue => {
+                        ops.push(cx, self.operand(place, capture.place_ty(ck).ok_or(INVALID)?)?)
+                    }
+                    how @ (CaptureKind::ByRef | CaptureKind::ByMutRef) => {
+                        let temp = self.temp(e, Role::Borrow);
+                        let kind = if how == CaptureKind::ByRef {
+                            BorrowKind::Shared
+                        } else {
+                            BorrowKind::Mut
+                        };
+                        self.borrow(temp, place, kind, span);
+                        ops.push(cx, Operand::Move(temp));
+                    }
                 }
             }
-        }
-        self.builder.aggregate(dest, &ops, span);
-        Ok(())
+            self.builder.aggregate(dest, ops, span);
+            Ok(())
+        })
     }
 
     fn raw_expr(&mut self, e: ExprId, dest: Place) -> Emit<()> {
@@ -1100,42 +1134,46 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                 self.builder.assign(dest, Operand::Const, span);
             }
             Expr::Call { callee, args } | Expr::MethodCall { receiver: callee, args, .. } => {
-                let args = self.body.expr_list(args).map_err(|_| INVALID)?;
-                let mut ops = Vec::new_in(self.alloc);
-                self.inputs(&[callee], &mut ops)?;
-                self.inputs(args, &mut ops)?;
-                if self.open {
-                    self.using_inputs(e, &mut ops, span)?;
-                    self.builder.call(&ops, dest, span);
-                    if matches!(self.node(self.expr_ty(e)?)?, PNode::Never) {
-                        self.abort(span);
+                let args = self.body.expr_list(args).map_err(invalid_column)?;
+                with_operands(self.alloc, |cx, ops| {
+                    self.inputs(cx, &[callee], ops)?;
+                    self.inputs(cx, args, ops)?;
+                    if self.open {
+                        self.using_inputs(cx, e, ops, span)?;
+                        self.builder.call(ops, dest, span);
+                        if matches!(self.node(self.expr_ty(e)?)?, PNode::Never) {
+                            self.abort(span);
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             Expr::Tuple { elems }
             | Expr::Array { elems }
             | Expr::FormatArgs { args: elems, .. } => {
-                let elems = self.body.expr_list(elems).map_err(|_| INVALID)?;
+                let elems = self.body.expr_list(elems).map_err(invalid_column)?;
                 self.aggregate(elems, dest, span)?;
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-                let mut ops = Vec::new_in(self.alloc);
-                for field in self.body.field_init_list(fields).map_err(|_| INVALID)? {
-                    self.inputs(&[field.expr], &mut ops)?;
-                }
-                if let Some(base) = base.expr() {
-                    if self.open {
-                        let Some((place, ty)) = self.place(base)? else { return Ok(()) };
-                        let (fields, types) = self.ck.fru_fields_of(e);
-                        for (&field, &field_ty) in fields.iter().zip(types) {
-                            let field = self.field(place, ty, field)?;
-                            ops.push(self.operand(field, field_ty)?);
+                with_operands(self.alloc, |cx, ops| {
+                    for field in self.body.field_init_list(fields).map_err(invalid_column)? {
+                        self.inputs(cx, &[field.expr], ops)?;
+                    }
+                    if let Some(base) = base.expr() {
+                        if self.open {
+                            let Some((place, ty)) = self.place(base)? else { return Ok(()) };
+                            let (fields, types) = self.ck.fru_fields_of(e);
+                            for (&field, &field_ty) in fields.iter().zip(types) {
+                                let field = self.field(place, ty, field)?;
+                                ops.push(cx, self.operand(field, field_ty)?);
+                            }
                         }
                     }
-                }
-                if self.open {
-                    self.builder.aggregate(dest, &ops, span);
-                }
+                    if self.open {
+                        self.builder.aggregate(dest, ops, span);
+                    }
+                    Ok(())
+                })?;
             }
             Expr::Binary { op, lhs, rhs } => match crate::body::rhs_evaluation(op) {
                 RhsEvaluation::Always => self.aggregate(&[lhs, rhs], dest, span)?,
@@ -1165,11 +1203,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
             | Expr::Cast { operand, .. }
             | Expr::Repeat { elem: operand, .. } => self.aggregate(&[operand], dest, span)?,
             Expr::Await(operand) | Expr::Do(operand) => {
-                let mut ops = Vec::new_in(self.alloc);
-                self.inputs(&[operand], &mut ops)?;
-                if self.open {
-                    self.builder.call(&ops, dest, span);
-                }
+                with_operands(self.alloc, |cx, ops| {
+                    self.inputs(cx, &[operand], ops)?;
+                    if self.open {
+                        self.builder.call(ops, dest, span);
+                    }
+                    Ok(())
+                })?;
             }
             Expr::Closure { .. } | Expr::AsyncBlock { .. } => self.captures(e, dest, span)?,
             Expr::Defer(body) => {
@@ -1200,12 +1240,13 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
     }
 
     fn aggregate(&mut self, exprs: &[ExprId], dest: Place, span: Span) -> Emit<()> {
-        let mut ops = Vec::new_in(self.alloc);
-        self.inputs(exprs, &mut ops)?;
-        if self.open {
-            self.builder.aggregate(dest, &ops, span);
-        }
-        Ok(())
+        with_operands(self.alloc, |cx, ops| {
+            self.inputs(cx, exprs, ops)?;
+            if self.open {
+                self.builder.aggregate(dest, ops, span);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1424,7 +1465,7 @@ mod tests {
             Err(ShapeRefusal::Bound { part: 0 }));
         assert_eq!(read_shape(tys, &[opaque], borrowed, &Counts, &mut shape, alloc),
             Err(ShapeRefusal::Bound { part: 1 }));
-        let inputs = vec![ty; MOST_REGION_STEPS as usize - 1];
+        let inputs = vec![ty; crate::u32_to_usize(MOST_REGION_STEPS) - 1];
         assert_eq!(read_shape(tys, &inputs, ty, &Counts, &mut shape, alloc),
             Err(ShapeRefusal::Bound { part: MOST_REGION_STEPS - 1 }));
         assert_eq!(read_shape(tys, &inputs[1..], ty, &Counts, &mut shape, alloc), Ok(()));
@@ -1460,9 +1501,9 @@ mod tests {
         let local = binding(&emitted, left);
         assert_eq!(local, binding(&emitted, right));
         assert_eq!(air.loans.len(), 2);
-        for (i, loan) in air.loans.iter().enumerate() {
+        for (i, loan) in (1u32..).zip(air.loans.iter()) {
             let row = air.place(loan.place);
-            assert_eq!(row.proj, Some(Proj::Field(i as u32 + 1)));
+            assert_eq!(row.proj, Some(Proj::Field(i)));
             assert!(air.place(row.parent.expect("deref")).of_shared_ref);
         }
         assert_eq!(air.stmts.iter().filter(|s| s.kind == StmtKind::StorageLive(local)).count(), 2);

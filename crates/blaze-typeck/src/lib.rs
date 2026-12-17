@@ -95,6 +95,24 @@ pub mod fixture;
 mod toy;
 
 use blaze_own::{Alloc, Vec};
+pub(crate) use blaze_own::blaze_int::idx as u32_to_usize;
+
+fn table_index(n: usize) -> Result<u32, CheckError> {
+    blaze_own::blaze_int::len32(n).map_err(|cause| CheckError::Limit(Limit::Narrowed(cause)))
+}
+
+fn table_index16(n: usize) -> Result<u16, CheckError> {
+    blaze_own::blaze_int::Cast::<usize, u16>::narrow(n)
+        .map_err(|cause| CheckError::Limit(Limit::Narrowed(cause)))
+}
+
+/// Keep the allocation grant with the lexical cleanup, including early exits.
+fn scratch_vec<'a, T>(
+    alloc: Alloc<'a>,
+) -> blaze_own::LinearGuard<blaze_own::cap::Vec<T>, impl FnOnce(blaze_own::cap::Vec<T>) + 'a> {
+    use blaze_own::DropWith;
+    blaze_own::LinearGuard::new(blaze_own::cap::Vec::<T>::new(), move |v| v.drop_with(alloc))
+}
 
 pub use infer::{InferCtx, InferCtxIn, InferScratch, InferSnapshot};
 pub use body::{check_body, check_body_with_scratch};
@@ -108,6 +126,8 @@ pub use trait_bitmat::{BitMatVerdict, ObligationFilter, TraitBitMatrix, TraitBit
 pub use instance::OwnClosures;
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::comptime_types;
+pub use rules::region_escape::RegionEscapeError;
+pub use error::AllocationCause;
 #[cfg(feature = "contracts")]
 pub use rules::contracts;
 pub use rules::drop_with;

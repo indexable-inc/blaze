@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-regex-dfa/src/lib.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H374",
+      "severity": "P1",
+      "summary": "Release DFA scratch buffers on success and early returns.",
+      "mechanism": "Use guarded capability vectors for construction, minimization, witnesses and trie adjacency. Preserve allocator-generic returned tables.",
+      "files": [
+        "crates/blaze-regex-dfa/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
     "H235 moved regex_dfa and its unit tests from blaze-typeck into blaze-regex-dfa.",
     "The regex feature of blaze-typeck enables this dependency and re-exports it as regex_dfa.",
     "H281 reviewed parser, allocator and matcher signatures and the typeck re-export. No cap teardown sites found. Static review only.",
-    "H307 applies absolute limits even when callers request larger budgets. Static review only."
+    "H307 applies absolute limits even when callers request larger budgets. Static review only.",
+    "H374 adds an allocation refusal test for scratch teardown. Source review only."
   ]
 }

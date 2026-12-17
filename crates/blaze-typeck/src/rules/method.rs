@@ -122,7 +122,7 @@ fn candidate_index_preserves_item_and_bound_identity_across_promotion() {
         assert!(!first_candidate(&mut seen, &inh, &private, bound));
         assert!(!first_candidate(&mut seen, &inh, &private, hidden));
         assert!(seen.is_empty());
-        inh.push(Cand { item: ItemKey(n as u128 + 1), ..base });
+        inh.push(Cand { item: ItemKey(blaze_own::blaze_int::Cast::<usize, u128>::widen(n) + 1), ..base });
     }
     assert!(!first_candidate(&mut seen, &inh, &private, base));
     assert!(!seen.is_empty());

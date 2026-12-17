@@ -46,6 +46,7 @@
 //! guess: the owner's caller (rules/closure.rs `analyze_closures`) then keeps the whole-binding
 //! proof and its gaps.
 
+use blaze_own::blaze_int::idx;
 use core::cmp::Ordering;
 use core::fmt;
 use core::mem::DropGuard;
@@ -322,19 +323,15 @@ pub(crate) struct CapturePlaces<'a> {
     done: Map<ExprId, Result<Precise, CaptureGap>, FixedState, Alloc<'a>>,
 }
 
-fn row_id(n: usize) -> Result<u32, CheckError> {
-    u32::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))
-}
-
 fn projections(arena: &[Proj], start: u32, len: u32) -> Option<&[Proj]> {
-    arena.get(start as usize..)?.get(..len as usize)
+    arena.get(idx(start)..)?.get(..idx(len))
 }
 
 impl<'a> CapturePlaces<'a> {
     /// The places of a finished owner, in capture order.
     pub(crate) fn places(&self, p: Precise) -> &[CapturedPlace] {
         // Only finish constructs Precise, and done_places is append-only.
-        self.done_places.get(p.first as usize..p.end as usize).unwrap_or(&[])
+        self.done_places.get(idx(p.first)..idx(p.end)).unwrap_or(&[])
     }
 
     /// Every binding an owner of the body captures whole although its uses name places below
@@ -366,7 +363,7 @@ impl<'a> CapturePlaces<'a> {
 
     fn proj(&self, place: PlaceRef, i: u32) -> Result<Proj, CheckError> {
         projections(&self.arena, place.start, place.len)
-            .and_then(|run| run.get(i as usize)).copied()
+            .and_then(|run| run.get(idx(i))).copied()
             .ok_or(CheckError::Malformed(Malformed::Pat(place.base)))
     }
 
@@ -382,13 +379,13 @@ impl<'a> CapturePlaces<'a> {
     /// `place` with one more projection. The run is copied when another place was made after
     /// it, so every place stays one contiguous run.
     fn extend(&mut self, place: PlaceRef, kind: ProjKind, ty: Ty, limit: usize) -> Result<PlaceRef, Halt> {
-        if self.arena.len().saturating_add(place.len as usize) >= limit {
+        if self.arena.len().saturating_add(idx(place.len)) >= limit {
             return Err(CheckError::Limit(Limit::Steps).into());
         }
-        let start = if place.start.checked_add(place.len) == Some(row_id(self.arena.len())?) {
+        let start = if place.start.checked_add(place.len) == Some(crate::table_index(self.arena.len())?) {
             place.start
         } else {
-            let start = row_id(self.arena.len())?;
+            let start = crate::table_index(self.arena.len())?;
             for i in 0..place.len {
                 let p = self.proj(place, i)?;
                 self.arena.push(p);
@@ -443,7 +440,7 @@ fn peeled_mode(mode: u32, m: Mutbl) -> u32 {
 /// field `n - (len - i)` past the rest.
 fn sub_index(i: usize, len: usize, rest: Option<u32>, n: usize) -> Option<usize> {
     match rest {
-        Some(r) if i >= r as usize => n.checked_sub(len.checked_sub(i)?),
+        Some(r) if i >= idx(r) => n.checked_sub(len.checked_sub(i)?),
         Some(_) | None => Some(i),
     }
 }
@@ -461,7 +458,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         let mut adjust_ix = Vec::with_capacity_in(rows.len(), alloc);
         for (row, &e) in rows.iter().enumerate() {
-            adjust_ix.push((e, row_id(row)?));
+            adjust_ix.push((e, crate::table_index(row)?));
         }
         adjust_ix.sort_unstable();
         let mut field_ix = Vec::with_capacity_in(self.fields.len(), alloc);
@@ -677,7 +674,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             // An async fn's lowering moves each argument into the root block, in order.
             for &p in self.body.params {
                 let base_ty = self.ty.resolve(*self.local_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
-                let place = PlaceRef { base: p, base_ty, start: row_id(cp.arena.len())?, len: 0 };
+                let place = PlaceRef { base: p, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
                 self.merge(cp, place, PlaceMode::ByValue)?;
             }
         } else {
@@ -746,7 +743,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         return Err(CheckError::Malformed(Malformed::Pat(p)).into());
                     }
                     let base_ty = self.ty.resolve(*self.local_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
-                    let place = PlaceRef { base: p, base_ty, start: row_id(cp.arena.len())?, len: 0 };
+                    let place = PlaceRef { base: p, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
                     self.merge(cp, place, mode)?;
                 }
             }
@@ -764,7 +761,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// expression chain, so a chain of `d` adjusted links costs `d * d`; the cap allows that for
     /// any chain a body holds and stops a runaway.
     fn arena_cap(&self) -> usize {
-        self.walk_limit().saturating_mul(64).max(1 << 20).min(u32::MAX as usize)
+        self.walk_limit().saturating_mul(64).max(1 << 20).min(idx(u32::MAX))
     }
 
     fn walk_limit(&self) -> usize {
@@ -1003,7 +1000,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 continue;
             }
             let base_ty = self.ty.resolve(*self.local_ty.get(binding.ix()).ok_or(CheckError::Malformed(Malformed::Pat(binding)))?)?;
-            let place = PlaceRef { base: binding, base_ty, start: row_id(cp.arena.len())?, len: 0 };
+            let place = PlaceRef { base: binding, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
             match pass {
                 crate::columns::UsingPassMode::CopyLocal => {
                     self.consume_or_copy(cp, Some(place), At::Expr(call))?;
@@ -1034,15 +1031,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         };
         let limit = self.arena_cap();
         for i in p.first..p.end {
-            let c = *cp.done_places.get(i as usize).ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
+            let c = *cp.done_places.get(idx(i)).ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
             // A finished child passed merge's root-slot bounds check.
             if cp.bound.contains_or_oob(c.base) {
                 continue;
             }
-            if cp.arena.len().saturating_add(c.len as usize) > limit {
+            if cp.arena.len().saturating_add(idx(c.len)) > limit {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            let start = row_id(cp.arena.len())?;
+            let start = crate::table_index(cp.arena.len())?;
             let run = projections(&cp.done_arena, c.start, c.len)
                 .ok_or(CheckError::Malformed(Malformed::Expr(child)))?;
             cp.arena.extend_from_slice(run);
@@ -1060,8 +1057,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     fn capture_adjustment(&self, cp: &CapturePlaces<'a>, e: ExprId, r: usize) -> Result<(AdjustKind, Ty), CheckError> {
         let bad = CheckError::Malformed(Malformed::Expr(e));
         let &(_, row) = cp.adjust_ix.get(r).ok_or(bad)?;
-        let kind = *self.adjust.column::<1>().get(row as usize).ok_or(bad)?;
-        let target = *self.adjust.column::<2>().get(row as usize).ok_or(bad)?;
+        let kind = *self.adjust.column::<1>().get(idx(row)).ok_or(bad)?;
+        let target = *self.adjust.column::<2>().get(idx(row)).ok_or(bad)?;
         Ok((kind, target))
     }
 
@@ -1104,7 +1101,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         let limit = self.arena_cap();
         let base_ty = self.ty.resolve(*self.local_ty.get(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))?)?;
-        let mut place = PlaceRef { base: p, base_ty, start: row_id(cp.arena.len())?, len: 0 };
+        let mut place = PlaceRef { base: p, base_ty, start: crate::table_index(cp.arena.len())?, len: 0 };
         let n = cp.chain.len();
         for k in (0..n).rev() {
             let x = *cp.chain.get(k).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
@@ -1381,7 +1378,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 | Def::Trait(_) | Def::TyParam(_) | Def::Prim(_)) | None =>
                 return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution)),
         };
-        let Some(v) = adt.variants.get(variant as usize) else {
+        let Some(v) = adt.variants.get(idx(variant)) else {
             return Err(gap(At::Pat(p), CaptureGapKind::PatternResolution));
         };
         Ok((adt, variant, adt.checked_fields(v)?, args))
@@ -1467,13 +1464,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 Pat::Tuple { elems, rest } => {
                     let TyView::Tuple(l) = self.view(t) else { return Err(gap(At::Pat(p), CaptureGapKind::PatternType)) };
-                    let n = self.ty.list_len(l) as usize;
+                    let n = idx(self.ty.list_len(l));
                     let pats = self.body.pat_list(elems)?;
                     for (i, &c) in pats.iter().enumerate().rev() {
                         let Some(at) = sub_index(i, pats.len(), rest, n).filter(|&at| at < n) else {
                             return Err(gap(At::Pat(c), CaptureGapKind::PatternType));
                         };
-                        let field = row_id(at)?;
+                        let field = crate::table_index(at)?;
                         let ty = self.ty.resolve(self.ty.list_get(l, field))?;
                         let sub = cp.extend(place, ProjKind::Field { variant: 0, field }, ty, limit)?;
                         cp.pat_stack.push((c, sub, mode));
@@ -1491,7 +1488,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                             return Err(gap(At::Pat(c), CaptureGapKind::PatternType));
                         };
                         let ty = self.variant_field_ty(adt, declared, at, args, c)?;
-                        let sub = cp.extend(place, ProjKind::Field { variant, field: row_id(at)? }, ty, limit)?;
+                        let sub = cp.extend(place, ProjKind::Field { variant, field: crate::table_index(at)? }, ty, limit)?;
                         cp.pat_stack.push((c, sub, mode));
                     }
                 }
@@ -1507,7 +1504,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         let Some(field) = self.find_adt_field(k, variant, declared, fp.name) else {
                             return Err(gap(At::Pat(fp.pat), CaptureGapKind::PatternField));
                         };
-                        let ty = self.variant_field_ty(adt, declared, field as usize, args, fp.pat)?;
+                        let ty = self.variant_field_ty(adt, declared, idx(field), args, fp.pat)?;
                         let sub = cp.extend(place, ProjKind::Field { variant, field }, ty, limit)?;
                         cp.pat_stack.push((fp.pat, sub, mode));
                     }
@@ -1544,7 +1541,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     }
                     let elem = self.ty.resolve(elem)?;
                     for (i, &c) in pats.iter().enumerate().rev() {
-                        let ty = if rest == Some(row_id(i)?) {
+                        let ty = if rest == Some(crate::table_index(i)?) {
                             let &ty = self.pat_ty.get(c.ix()).ok_or(CheckError::Malformed(Malformed::Pat(c)))?;
                             self.ty.resolve(ty)?
                         } else {
@@ -1702,7 +1699,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let epoch = cp.root_slot_epoch.get_mut(pix).ok_or(bad)?;
         if *epoch != cp.root_gen {
             *epoch = cp.root_gen;
-            *cp.root_slot.get_mut(pix).ok_or(bad)? = row_id(cp.caps.len())?;
+            *cp.root_slot.get_mut(pix).ok_or(bad)? = crate::table_index(cp.caps.len())?;
         }
         cp.caps.push(Cap { place, mode });
         Ok(())
@@ -1792,7 +1789,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
             let kind = |s: &PlaceRef| projections(&cp.arena, s.start, s.len)
-                .and_then(|run| run.get(i as usize)).map(|proj| proj.kind);
+                .and_then(|run| run.get(idx(i))).map(|proj| proj.kind);
             let lo = ancestors.partition_point(|s| kind(s) < Some(p.kind));
             let bad = CheckError::Malformed(Malformed::Pat(cap.place.base));
             let tail = ancestors.get(lo..).ok_or(bad)?;
@@ -1827,7 +1824,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if cp.caps.len() > MAX_BODY_NODES {
             return Err(CheckError::Limit(Limit::Table).into());
         }
-        let first = row_id(cp.done_places.len())?;
+        let first = crate::table_index(cp.done_places.len())?;
         for cap in cp.caps.iter() {
             let t = cp.place_ty(cap.place)?;
             let stored = match cap.mode {
@@ -1835,7 +1832,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 PlaceMode::ImmBorrow => self.mk(TyView::Ref(Mutbl::Not, t))?,
                 PlaceMode::UniqueImmBorrow | PlaceMode::MutBorrow => self.mk(TyView::Ref(Mutbl::Mut, t))?,
             };
-            let start = row_id(cp.done_arena.len())?;
+            let start = crate::table_index(cp.done_arena.len())?;
             start.checked_add(cap.place.len).ok_or(CheckError::Limit(Limit::Table))?;
             for j in 0..cap.place.len {
                 let proj = cp.proj(cap.place, j)?;
@@ -1850,6 +1847,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 stored,
             });
         }
-        Ok(Precise { first, end: row_id(cp.done_places.len())?, kind, suspends })
+        Ok(Precise { first, end: crate::table_index(cp.done_places.len())?, kind, suspends })
     }
 }

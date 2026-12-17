@@ -52,14 +52,6 @@ struct WithRegions<const N: usize> {
     heads: [(ItemKey, Head); N],
 }
 
-macro_rules! forward {
-    ($($method:ident($($arg:ident: $ty:ty),*) -> $result:ty;)*) => {
-        $(fn $method(&self, seal: Seal, $($arg: $ty),*) -> Fetch<$result> {
-            World::$method(&self.fx, seal, $($arg),*)
-        })*
-    };
-}
-
 impl<const N: usize> World for WithRegions<N> {
     fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>> {
         let mut predicates = self.fx.predicates(seal, item)?;
@@ -79,24 +71,72 @@ impl<const N: usize> World for WithRegions<N> {
         Ok(Some(header))
     }
 
-    forward! {
-        fn_sig(item: ItemKey) -> Option<FnSig<'_>>;
-        adt(item: ItemKey) -> Option<Adt<'_>>;
-        impls_of(tr: ItemKey, shape: Shape) -> &[ItemKey];
-        inherent(shape: Shape, name: Name) -> &[AssocItem];
-        assoc_item(container: ItemKey, name: Name) -> Option<AssocItem>;
-        traits_in_scope(scope: ScopeId) -> &[ItemKey];
-        resolve_path(scope: ScopeId, path: PathIdx, segments: &[Name]) -> crate::path_miss::PathAnswer;
-        lang_item(item: LangItem) -> Option<ItemKey>;
-        lang_path(item: LangItem) -> Option<Def>;
-        const_value(item: ItemKey) -> Option<u64>;
-        opaque_hidden(item: ItemKey) -> Option<Hidden<'_>>;
-        closure(owner: ItemKey, ordinal: u32) -> Option<ClosureFacts<'_>>;
-        attrs(item: ItemKey) -> TypeAttrs;
-        trait_def(tr: ItemKey) -> Option<TraitDef<'_>>;
-        assoc_parent(item: ItemKey) -> Option<AssocParent>;
-        const_holds(cond: ItemKey, args: &[PTy], types: PTys<'_>) -> ConstHolds;
-        const_params(item: ItemKey) -> ConstParams<'_>;
+    fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
+        World::fn_sig(&self.fx, seal, item)
+    }
+
+    fn adt(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
+        World::adt(&self.fx, seal, item)
+    }
+
+    fn impls_of(&self, seal: Seal, tr: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
+        World::impls_of(&self.fx, seal, tr, shape)
+    }
+
+    fn inherent(&self, seal: Seal, shape: Shape, name: Name) -> Fetch<&[AssocItem]> {
+        World::inherent(&self.fx, seal, shape, name)
+    }
+
+    fn assoc_item(&self, seal: Seal, container: ItemKey, name: Name) -> Fetch<Option<AssocItem>> {
+        World::assoc_item(&self.fx, seal, container, name)
+    }
+
+    fn traits_in_scope(&self, seal: Seal, scope: ScopeId) -> Fetch<&[ItemKey]> {
+        World::traits_in_scope(&self.fx, seal, scope)
+    }
+
+    fn resolve_path(&self, seal: Seal, scope: ScopeId, path: PathIdx, segments: &[Name]) -> Fetch<crate::path_miss::PathAnswer> {
+        World::resolve_path(&self.fx, seal, scope, path, segments)
+    }
+
+    fn lang_item(&self, seal: Seal, item: LangItem) -> Fetch<Option<ItemKey>> {
+        World::lang_item(&self.fx, seal, item)
+    }
+
+    fn lang_path(&self, seal: Seal, item: LangItem) -> Fetch<Option<Def>> {
+        World::lang_path(&self.fx, seal, item)
+    }
+
+    fn const_value(&self, seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
+        World::const_value(&self.fx, seal, item)
+    }
+
+    fn opaque_hidden(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Hidden<'_>>> {
+        World::opaque_hidden(&self.fx, seal, item)
+    }
+
+    fn closure(&self, seal: Seal, owner: ItemKey, ordinal: u32) -> Fetch<Option<ClosureFacts<'_>>> {
+        World::closure(&self.fx, seal, owner, ordinal)
+    }
+
+    fn attrs(&self, seal: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
+        World::attrs(&self.fx, seal, item)
+    }
+
+    fn trait_def(&self, seal: Seal, tr: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
+        World::trait_def(&self.fx, seal, tr)
+    }
+
+    fn assoc_parent(&self, seal: Seal, item: ItemKey) -> Fetch<Option<AssocParent>> {
+        World::assoc_parent(&self.fx, seal, item)
+    }
+
+    fn const_holds(&self, seal: Seal, cond: ItemKey, args: &[PTy], types: PTys<'_>) -> Fetch<ConstHolds> {
+        World::const_holds(&self.fx, seal, cond, args, types)
+    }
+
+    fn const_params(&self, seal: Seal, item: ItemKey) -> Fetch<ConstParams<'_>> {
+        World::const_params(&self.fx, seal, item)
     }
 }
 

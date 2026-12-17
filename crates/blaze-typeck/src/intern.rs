@@ -3,6 +3,7 @@
 //! the previous one with the same hash. One `blaze_hash` table (rule 30); a lookup compares
 //! content only among lists of equal hash.
 
+use blaze_own::blaze_int::idx;
 use blaze_hash::ByHash;
 use blaze_own::{Alloc, Vec};
 
@@ -29,7 +30,7 @@ impl<'a> ListIndex<'a> {
             if at == NONE {
                 return None;
             }
-            let &previous = self.prev.get(at as usize)?;
+            let &previous = self.prev.get(idx(at))?;
             if eq(at) {
                 return Some(at);
             }
@@ -40,7 +41,7 @@ impl<'a> ListIndex<'a> {
 
     /// Adds the next list, numbered `self.len()`, under `hash`.
     pub(crate) fn push(&mut self, hash: u64) -> Result<u32, CheckError> {
-        let id = u32::try_from(self.prev.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+        let id = crate::table_index(self.prev.len())?;
         if id == NONE {
             return Err(CheckError::Limit(Limit::Table));
         }

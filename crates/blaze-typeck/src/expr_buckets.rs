@@ -9,6 +9,7 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Vec};
 
 use crate::body::{BodyView, Expr, Lit};
@@ -18,52 +19,99 @@ use crate::ids::ExprId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum ExprArchetype {
-    Missing = 0,
-    Lit = 1,
-    Local = 2,
-    Path = 3,
-    Paren = 4,
-    Block = 5,
-    If = 6,
-    Let = 7,
-    Match = 8,
-    Loop = 9,
-    Break = 10,
-    Continue = 11,
-    Return = 12,
-    Become = 13,
-    Call = 14,
-    MethodCall = 15,
-    Field = 16,
-    TupleField = 17,
-    Unary = 18,
-    Binary = 19,
-    Assign = 20,
-    AssignOp = 21,
-    Ref = 22,
-    Cast = 23,
-    Tuple = 24,
-    Array = 25,
-    Repeat = 26,
-    Struct = 27,
-    Record = 28,
-    Index = 29,
-    Closure = 30,
-    FormatArgs = 31,
-    Await = 32,
-    Do = 33,
-    Defer = 34,
-    AsyncBlock = 35,
-    Underscore = 36,
-    OffsetOf = 37,
-    RawRef = 38,
-    OutRef = 39,
-    ConstBlock = 40,
-    Asm = 41,
+    Missing,
+    Lit,
+    Local,
+    Path,
+    Paren,
+    Block,
+    If,
+    Let,
+    Match,
+    Loop,
+    Break,
+    Continue,
+    Return,
+    Become,
+    Call,
+    MethodCall,
+    Field,
+    TupleField,
+    Unary,
+    Binary,
+    Assign,
+    AssignOp,
+    Ref,
+    Cast,
+    Tuple,
+    Array,
+    Repeat,
+    Struct,
+    Record,
+    Index,
+    Closure,
+    FormatArgs,
+    Await,
+    Do,
+    Defer,
+    AsyncBlock,
+    Underscore,
+    OffsetOf,
+    RawRef,
+    OutRef,
+    ConstBlock,
+    Asm,
 }
 
 impl ExprArchetype {
-    pub(crate) const COUNT: usize = Self::Asm as usize + 1;
+    pub(crate) const COUNT: usize = Self::Asm.index() + 1;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Missing => 0,
+            Self::Lit => 1,
+            Self::Local => 2,
+            Self::Path => 3,
+            Self::Paren => 4,
+            Self::Block => 5,
+            Self::If => 6,
+            Self::Let => 7,
+            Self::Match => 8,
+            Self::Loop => 9,
+            Self::Break => 10,
+            Self::Continue => 11,
+            Self::Return => 12,
+            Self::Become => 13,
+            Self::Call => 14,
+            Self::MethodCall => 15,
+            Self::Field => 16,
+            Self::TupleField => 17,
+            Self::Unary => 18,
+            Self::Binary => 19,
+            Self::Assign => 20,
+            Self::AssignOp => 21,
+            Self::Ref => 22,
+            Self::Cast => 23,
+            Self::Tuple => 24,
+            Self::Array => 25,
+            Self::Repeat => 26,
+            Self::Struct => 27,
+            Self::Record => 28,
+            Self::Index => 29,
+            Self::Closure => 30,
+            Self::FormatArgs => 31,
+            Self::Await => 32,
+            Self::Do => 33,
+            Self::Defer => 34,
+            Self::AsyncBlock => 35,
+            Self::Underscore => 36,
+            Self::OffsetOf => 37,
+            Self::RawRef => 38,
+            Self::OutRef => 39,
+            Self::ConstBlock => 40,
+            Self::Asm => 41,
+        }
+    }
 
     #[inline]
     pub(crate) const fn of(expr: &Expr) -> Self {
@@ -132,7 +180,7 @@ impl<'a> ExprBuckets<'a> {
         let exprs = body.exprs.iter().zip(0..u32::MAX);
         let mut counts = [0u32; ExprArchetype::COUNT];
         for (expr, _) in exprs.clone() {
-            let tag = ExprArchetype::of(expr) as usize;
+            let tag = ExprArchetype::of(expr).index();
             if let Some(count) = counts.get_mut(tag) {
                 *count += 1;
             }
@@ -144,16 +192,16 @@ impl<'a> ExprBuckets<'a> {
             *end = acc;
         }
 
-        let n = acc as usize;
+        let n = idx(acc);
         let mut entries = Vec::with_capacity_in(n, alloc);
         entries.resize(n, ExprId(0));
-        let lit_count = counts.get(ExprArchetype::Lit as usize).copied().unwrap_or(0) as usize;
+        let lit_count = counts.get(ExprArchetype::Lit.index()).copied().map(idx).unwrap_or(0);
         let mut lit_payloads = Vec::with_capacity_in(lit_count, alloc);
         let mut cursors = offsets;
         for (expr, i) in exprs {
-            let tag = ExprArchetype::of(expr) as usize;
+            let tag = ExprArchetype::of(expr).index();
             if let Some(cursor) = cursors.get_mut(tag) {
-                if let Some(dst) = entries.get_mut(*cursor as usize) {
+                if let Some(dst) = entries.get_mut(idx(*cursor)) {
                     *dst = ExprId(i);
                     *cursor += 1;
                     if let Expr::Lit(lit) = *expr {
@@ -168,9 +216,9 @@ impl<'a> ExprBuckets<'a> {
     /// Ascending-`ExprId` slice of every expression belonging to `kind`.
     #[inline]
     pub(crate) fn of(&self, kind: ExprArchetype) -> &[ExprId] {
-        let tag = kind as usize;
+        let tag = kind.index();
         let Some(&[lo, hi]) = self.offsets.get(tag..=tag + 1) else { return &[] };
-        self.entries.get(lo as usize..hi as usize).unwrap_or_default()
+        self.entries.get(idx(lo)..idx(hi)).unwrap_or_default()
     }
 
     /// Packed `(ExprId, Lit)` parallel columns for tight homogeneous literal batch sweeps.

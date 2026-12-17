@@ -15,7 +15,8 @@
 //! `Path` question whose path the body no longer writes at that scope names no segments to ask
 //! with. Both are [`Replay::Unaskable`]: the body is checked again.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 
 use crate::body::BodyView;
 use crate::error::{CheckError, Stop};
@@ -39,12 +40,13 @@ pub enum Replay {
 /// `Err` only for a malformed body or world, as a check would refuse it.
 pub fn replay<'a, W: World>(world: &W, body: &BodyView<'_>, kept: &ReadList<'_>, alloc: Alloc<'a>) -> Result<Replay, CheckError> {
     let mut reads = Reads::new_in(world, alloc);
-    let mut names: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
+    let mut names = crate::scratch_vec::<Name>(alloc);
     let questions = kept.rows.column::<0>();
     let digests = kept.rows.column::<1>();
     for (&q, &was) in questions.iter().zip(digests.iter()) {
         let holes = reads.hole_count();
-        match ask(&mut reads, body, q, &mut names) {
+        let answer = with alloc = alloc { ask(&mut reads, body, q, &mut names) };
+        match answer {
             Ok(Asked::Answered) => {}
             Ok(Asked::Unaskable) => return Ok(Replay::Unaskable(q)),
             Err(Stop::Need(need)) => return Ok(Replay::Missing(need)),
@@ -69,7 +71,7 @@ enum Asked {
 }
 
 /// Puts `q` to the world through the recorder, as the check did: the recorder files its digest.
-fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Question, names: &mut Vec<Name, Alloc<'a>>) -> Result<Asked, Stop> {
+fn ask<'w, 'a, W: World>(reads: &mut Reads<'w, 'a, W>, body: &BodyView<'_>, q: Question, names: &mut Vec<Name>) -> Result<Asked, Stop> using alloc: Alloc<'_> {
     match q {
         Question::FnSig(item) => {
             reads.fn_sig(item)?;

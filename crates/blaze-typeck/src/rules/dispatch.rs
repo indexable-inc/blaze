@@ -2,111 +2,119 @@
 
 use blaze_lint_defs::{Level, LintId};
 use blaze_own::{Alloc, Vec};
+use blaze_own::blaze_int::{Cast, idx};
+use blaze_own::cap::Vec as Column;
 
 use crate::body::{BodyView, Expr, Lit, Pat, Stmt};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{Edition, ExprId, ItemKey, Name, PatId, Range, StmtId};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
 use crate::world::{Def, World};
 
+// Keep each rule, bit and registry name in one declaration. The enum prevents duplicate slots.
 macro_rules! lint_bits {
-    ($($bit:ident => $name:literal),+ $(,)?) => {
+    ($($slot:literal: $bit:ident => $name:literal),+ $(,)?) => {
         #[repr(u8)]
         #[derive(Clone, Copy)]
-        pub(super) enum Rule { $($bit),+ }
+        pub(super) enum Rule { $($bit = $slot),+ }
 
         impl Rule {
             const ALL: &[Self] = &[$(Self::$bit),+];
-            pub(super) const fn bit(self) -> u128 { 1 << (self as u8) }
+            pub(super) const fn bit(self) -> u128 {
+                match self { $(Self::$bit => 1u128 << $slot),+ }
+            }
             const fn id(self) -> LintId {
                 match self { $(Self::$bit => LintId::named($name)),+ }
             }
         }
 
-        const _: () = assert!(Rule::ALL.len() <= u128::BITS as usize);
+        const _: () = {
+            assert!(Rule::ALL.len() <= idx(u128::BITS));
+            $(assert!($slot < Rule::ALL.len());)+
+        };
     };
 }
 
 lint_bits! {
-    PathStatements => "path_statements",
-    NoopMethodCall => "noop_method_call",
-    UnusedVariables => "unused_variables",
-    UnusedAssignments => "unused_assignments",
-    UnreachableCode => "unreachable_code",
-    EqOp => "clippy::eq_op",
-    ErasingOp => "clippy::erasing_op",
-    AbsurdExtremeComparisons => "clippy::absurd_extreme_comparisons",
-    NeverLoop => "clippy::never_loop",
-    SelfAssignment => "clippy::self_assignment",
-    IneffectiveBitMask => "clippy::ineffective_bit_mask",
-    OutOfBoundsIndexing => "clippy::out_of_bounds_indexing",
-    CastAbsToUnsigned => "clippy::cast_abs_to_unsigned",
-    MisrefactoredAssignOp => "clippy::misrefactored_assign_op",
-    BoolComparison => "clippy::bool_comparison",
-    UnnecessaryCast => "clippy::unnecessary_cast",
-    CloneOnCopy => "clippy::clone_on_copy",
-    RedundantPatternMatching => "clippy::redundant_pattern_matching",
-    MatchBool => "clippy::match_bool",
-    SingleMatch => "clippy::single_match",
-    OrThenUnwrap => "clippy::or_then_unwrap",
-    SingleCharPattern => "clippy::single_char_pattern",
-    IterNth => "clippy::iter_nth",
-    IterCount => "clippy::iter_count",
-    OrFunCall => "clippy::or_fun_call",
-    ExpectFunCall => "clippy::expect_fun_call",
-    LenZero => "clippy::len_zero",
-    EquatableIfLet => "clippy::equatable_if_let",
-    AlmostCompleteRange => "clippy::almost_complete_range",
-    OptionIfLetElse => "clippy::option_if_let_else",
-    ManualMemcpy => "clippy::manual_memcpy",
-    UselessVec => "clippy::useless_vec",
-    CmpOwned => "clippy::cmp_owned",
-    ManualStrip => "clippy::manual_strip",
-    RedundantClone => "clippy::redundant_clone",
-    SignificantDropInScrutinee => "clippy::significant_drop_in_scrutinee",
-    CollectionIsNeverRead => "clippy::collection_is_never_read",
-    CastSliceDifferentSizes => "clippy::cast_slice_different_sizes",
-    ImpossibleComparisons => "clippy::impossible_comparisons",
-    RedundantComparisons => "clippy::redundant_comparisons",
-    InvertedSaturatingSub => "clippy::inverted_saturating_sub",
-    PanickingUnwrap => "clippy::panicking_unwrap",
-    ZstOffset => "clippy::zst_offset",
-    ConstIsEmpty => "clippy::const_is_empty",
-    OptionZipNone => "clippy::option_zip_none",
-    RedundantLocals => "clippy::redundant_locals",
-    SingleRangeInVecInit => "clippy::single_range_in_vec_init",
-    ZeroRepeatSideEffects => "clippy::zero_repeat_side_effects",
-    ManualContains => "clippy::manual_contains",
-    AsPtrCastMut => "clippy::as_ptr_cast_mut",
-    IterOnEmptyCollections => "clippy::iter_on_empty_collections",
-    IterOnSingleItems => "clippy::iter_on_single_items",
-    SearchIsSome => "clippy::search_is_some",
-    UnnecessaryStructInitialization => "clippy::unnecessary_struct_initialization",
-    UnusedResults => "unused_results",
-    TrivialNumericCasts => "trivial_numeric_casts",
-    TrivialCasts => "trivial_casts",
-    UnconditionalPanic => "unconditional_panic",
-    AmbiguousWidePointerComparisons => "ambiguous_wide_pointer_comparisons",
-    UnpredictableFunctionPointerComparisons => "unpredictable_function_pointer_comparisons",
-    IterNextLoop => "clippy::iter_next_loop",
-    CharIndicesAsByteIndices => "clippy::char_indices_as_byte_indices",
-    InfiniteIter => "clippy::infinite_iter",
-    LetUnderscoreLock => "clippy::let_underscore_lock",
-    NotUnsafePtrArgDeref => "clippy::not_unsafe_ptr_arg_deref",
-    ReadLineWithoutTrim => "clippy::read_line_without_trim",
-    SizeOfInElementCount => "clippy::size_of_in_element_count",
-    UninitVec => "clippy::uninit_vec",
-    UnitReturnExpectingOrd => "clippy::unit_return_expecting_ord",
-    UnsoundCollectionTransmute => "clippy::unsound_collection_transmute",
-    UnusedIoAmount => "clippy::unused_io_amount",
-    IfLetMutex => "clippy::if_let_mutex",
-    FunctionItemReferences => "function_item_references",
-    ForgettingReferences => "forgetting_references",
-    DroppingReferences => "dropping_references",
-    ForgettingCopyTypes => "forgetting_copy_types",
-    DroppingCopyTypes => "dropping_copy_types",
-    WhileImmutableCondition => "clippy::while_immutable_condition",
+    0: PathStatements => "path_statements",
+    1: NoopMethodCall => "noop_method_call",
+    2: UnusedVariables => "unused_variables",
+    3: UnusedAssignments => "unused_assignments",
+    4: UnreachableCode => "unreachable_code",
+    5: EqOp => "clippy::eq_op",
+    6: ErasingOp => "clippy::erasing_op",
+    7: AbsurdExtremeComparisons => "clippy::absurd_extreme_comparisons",
+    8: NeverLoop => "clippy::never_loop",
+    9: SelfAssignment => "clippy::self_assignment",
+    10: IneffectiveBitMask => "clippy::ineffective_bit_mask",
+    11: OutOfBoundsIndexing => "clippy::out_of_bounds_indexing",
+    12: CastAbsToUnsigned => "clippy::cast_abs_to_unsigned",
+    13: MisrefactoredAssignOp => "clippy::misrefactored_assign_op",
+    14: BoolComparison => "clippy::bool_comparison",
+    15: UnnecessaryCast => "clippy::unnecessary_cast",
+    16: CloneOnCopy => "clippy::clone_on_copy",
+    17: RedundantPatternMatching => "clippy::redundant_pattern_matching",
+    18: MatchBool => "clippy::match_bool",
+    19: SingleMatch => "clippy::single_match",
+    20: OrThenUnwrap => "clippy::or_then_unwrap",
+    21: SingleCharPattern => "clippy::single_char_pattern",
+    22: IterNth => "clippy::iter_nth",
+    23: IterCount => "clippy::iter_count",
+    24: OrFunCall => "clippy::or_fun_call",
+    25: ExpectFunCall => "clippy::expect_fun_call",
+    26: LenZero => "clippy::len_zero",
+    27: EquatableIfLet => "clippy::equatable_if_let",
+    28: AlmostCompleteRange => "clippy::almost_complete_range",
+    29: OptionIfLetElse => "clippy::option_if_let_else",
+    30: ManualMemcpy => "clippy::manual_memcpy",
+    31: UselessVec => "clippy::useless_vec",
+    32: CmpOwned => "clippy::cmp_owned",
+    33: ManualStrip => "clippy::manual_strip",
+    34: RedundantClone => "clippy::redundant_clone",
+    35: SignificantDropInScrutinee => "clippy::significant_drop_in_scrutinee",
+    36: CollectionIsNeverRead => "clippy::collection_is_never_read",
+    37: CastSliceDifferentSizes => "clippy::cast_slice_different_sizes",
+    38: ImpossibleComparisons => "clippy::impossible_comparisons",
+    39: RedundantComparisons => "clippy::redundant_comparisons",
+    40: InvertedSaturatingSub => "clippy::inverted_saturating_sub",
+    41: PanickingUnwrap => "clippy::panicking_unwrap",
+    42: ZstOffset => "clippy::zst_offset",
+    43: ConstIsEmpty => "clippy::const_is_empty",
+    44: OptionZipNone => "clippy::option_zip_none",
+    45: RedundantLocals => "clippy::redundant_locals",
+    46: SingleRangeInVecInit => "clippy::single_range_in_vec_init",
+    47: ZeroRepeatSideEffects => "clippy::zero_repeat_side_effects",
+    48: ManualContains => "clippy::manual_contains",
+    49: AsPtrCastMut => "clippy::as_ptr_cast_mut",
+    50: IterOnEmptyCollections => "clippy::iter_on_empty_collections",
+    51: IterOnSingleItems => "clippy::iter_on_single_items",
+    52: SearchIsSome => "clippy::search_is_some",
+    53: UnnecessaryStructInitialization => "clippy::unnecessary_struct_initialization",
+    54: UnusedResults => "unused_results",
+    55: TrivialNumericCasts => "trivial_numeric_casts",
+    56: TrivialCasts => "trivial_casts",
+    57: UnconditionalPanic => "unconditional_panic",
+    58: AmbiguousWidePointerComparisons => "ambiguous_wide_pointer_comparisons",
+    59: UnpredictableFunctionPointerComparisons => "unpredictable_function_pointer_comparisons",
+    60: IterNextLoop => "clippy::iter_next_loop",
+    61: CharIndicesAsByteIndices => "clippy::char_indices_as_byte_indices",
+    62: InfiniteIter => "clippy::infinite_iter",
+    63: LetUnderscoreLock => "clippy::let_underscore_lock",
+    64: NotUnsafePtrArgDeref => "clippy::not_unsafe_ptr_arg_deref",
+    65: ReadLineWithoutTrim => "clippy::read_line_without_trim",
+    66: SizeOfInElementCount => "clippy::size_of_in_element_count",
+    67: UninitVec => "clippy::uninit_vec",
+    68: UnitReturnExpectingOrd => "clippy::unit_return_expecting_ord",
+    69: UnsoundCollectionTransmute => "clippy::unsound_collection_transmute",
+    70: UnusedIoAmount => "clippy::unused_io_amount",
+    71: IfLetMutex => "clippy::if_let_mutex",
+    72: FunctionItemReferences => "function_item_references",
+    73: ForgettingReferences => "forgetting_references",
+    74: DroppingReferences => "dropping_references",
+    75: ForgettingCopyTypes => "forgetting_copy_types",
+    76: DroppingCopyTypes => "dropping_copy_types",
+    77: WhileImmutableCondition => "clippy::while_immutable_condition",
 }
 
 /// One bit per lint implemented by the late body pass.
@@ -154,15 +162,6 @@ pub(super) const fn enabled(mask: u128, rule: Rule) -> bool {
     mask & rule.bit() != 0
 }
 
-macro_rules! tags {
-    ($node:ident, $select:ident; $($kind:ident [$($shape:tt)*] => $mask:expr),+ $(,)?) => {
-        #[inline]
-        const fn $select(node: $node) -> u128 {
-            match node { $($node::$kind $($shape)* => $mask),+ }
-        }
-    };
-}
-
 use Rule::*;
 
 const CLONE_RULES: u128 = NoopMethodCall.bit() | CloneOnCopy.bit();
@@ -190,50 +189,67 @@ const WAVE2_CALL_RULES: u128 = SizeOfInElementCount.bit() | UnsoundCollectionTra
     | ForgettingReferences.bit() | ForgettingCopyTypes.bit() | DroppingReferences.bit() | DroppingCopyTypes.bit();
 const WAVE2_NEIGHBOR_RULES: u128 = ReadLineWithoutTrim.bit() | CharIndicesAsByteIndices.bit() | IfLetMutex.bit();
 
-tags!(Expr, expr_mask;
-    Missing [] => 0, Lit [(..)] => 0, Local [(..)] => LOCAL_RULES,
-    Path [(..)] => 0, Paren [(..)] => 0,
-    Block [{ .. }] => BLOCK_RULES,
-    If [{ .. }] => RedundantPatternMatching.bit() | EquatableIfLet.bit() | OptionIfLetElse.bit() | ManualStrip.bit()
-        | InvertedSaturatingSub.bit() | IfLetMutex.bit(),
-    Let [{ .. }] => 0,
-    Match [{ .. }] => MatchBool.bit() | SingleMatch.bit() | ManualMemcpy.bit()
-        | SignificantDropInScrutinee.bit() | IterNextLoop.bit() | CharIndicesAsByteIndices.bit(),
-    Loop [{ .. }] => NeverLoop.bit() | WhileImmutableCondition.bit(),
-    Break [{ .. }] => 0, Continue [{ .. }] => 0, Return [{ .. }] => 0, Become [{ .. }] => 0,
-    Call [{ .. }] => UselessVec.bit() | WAVE2_CALL_RULES, MethodCall [{ .. }] => METHOD_RULES,
-    Field [{ .. }] => 0, TupleField [{ .. }] => 0, Unary [{ .. }] => NotUnsafePtrArgDeref.bit(),
-    Binary [{ .. }] => BINARY_RULES | POINTER_COMPARISONS,
-    Assign [{ .. }] => SelfAssignment.bit(),
-    AssignOp [{ .. }] => MisrefactoredAssignOp.bit(),
-    Ref [{ .. }] => UselessVec.bit() | FunctionItemReferences.bit(), Cast [{ .. }] => UnnecessaryCast.bit() | CastAbsToUnsigned.bit()
-        | CastSliceDifferentSizes.bit() | AsPtrCastMut.bit() | TrivialNumericCasts.bit() | TrivialCasts.bit(), Tuple [{ .. }] => 0,
-    Array [{ .. }] => SingleRangeInVecInit.bit(), Repeat [{ .. }] => ZeroRepeatSideEffects.bit(),
-    Struct [{ .. }] => AlmostCompleteRange.bit() | UnnecessaryStructInitialization.bit(), Record [{ .. }] => 0,
-    Index [{ .. }] => OutOfBoundsIndexing.bit(),
-    Closure [{ .. }] => 0, FormatArgs [{ .. }] => 0, Await [(..)] => 0, Do [(..)] => 0,
-    Defer [(..)] => 0, AsyncBlock [{ .. }] => 0, Underscore [] => 0, OffsetOf [{ .. }] => 0,
-    RawRef [{ .. }] => 0, OutRef [{ .. }] => 0, ConstBlock [{ .. }] => BLOCK_RULES, Asm [{ .. }] => 0,
-);
+#[inline]
+const fn expr_mask(node: Expr) -> u128 {
+    match node {
+        Expr::Local(..) => LOCAL_RULES,
+        Expr::Block { .. } => BLOCK_RULES,
+        Expr::If { .. } => RedundantPatternMatching.bit() | EquatableIfLet.bit() | OptionIfLetElse.bit() | ManualStrip.bit()
+            | InvertedSaturatingSub.bit() | IfLetMutex.bit(),
+        Expr::Match { .. } => MatchBool.bit() | SingleMatch.bit() | ManualMemcpy.bit()
+            | SignificantDropInScrutinee.bit() | IterNextLoop.bit() | CharIndicesAsByteIndices.bit(),
+        Expr::Loop { .. } => NeverLoop.bit() | WhileImmutableCondition.bit(),
+        Expr::Call { .. } => UselessVec.bit() | WAVE2_CALL_RULES,
+        Expr::MethodCall { .. } => METHOD_RULES,
+        Expr::Unary { .. } => NotUnsafePtrArgDeref.bit(),
+        Expr::Binary { .. } => BINARY_RULES | POINTER_COMPARISONS,
+        Expr::Assign { .. } => SelfAssignment.bit(),
+        Expr::AssignOp { .. } => MisrefactoredAssignOp.bit(),
+        Expr::Ref { .. } => UselessVec.bit() | FunctionItemReferences.bit(),
+        Expr::Cast { .. } => UnnecessaryCast.bit() | CastAbsToUnsigned.bit()
+            | CastSliceDifferentSizes.bit() | AsPtrCastMut.bit() | TrivialNumericCasts.bit() | TrivialCasts.bit(),
+        Expr::Array { .. } => SingleRangeInVecInit.bit(),
+        Expr::Repeat { .. } => ZeroRepeatSideEffects.bit(),
+        Expr::Struct { .. } => AlmostCompleteRange.bit() | UnnecessaryStructInitialization.bit(),
+        Expr::Index { .. } => OutOfBoundsIndexing.bit(),
+        Expr::ConstBlock { .. } => BLOCK_RULES,
+        Expr::Missing | Expr::Lit(..) | Expr::Path(..) | Expr::Paren(..) | Expr::Let { .. }
+        | Expr::Break { .. } | Expr::Continue { .. } | Expr::Return { .. } | Expr::Become { .. }
+        | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Tuple { .. } | Expr::Record { .. }
+        | Expr::Closure { .. } | Expr::FormatArgs { .. } | Expr::Await(..) | Expr::Do(..) | Expr::Defer(..)
+        | Expr::AsyncBlock { .. } | Expr::Underscore | Expr::OffsetOf { .. } | Expr::RawRef { .. }
+        | Expr::OutRef { .. } | Expr::Asm { .. } => 0,
+    }
+}
 
-tags!(Pat, pat_mask;
-    Missing [] => 0, Wild [] => 0, Bind [{ .. }] => UnusedVariables.bit(), Tuple [{ .. }] => 0,
-    Ref [{ .. }] => 0, Lit [(..)] => 0, NegLit [(..)] => 0, Path [(..)] => 0, TupleStruct [{ .. }] => 0,
-    Struct [{ .. }] => 0, Record [{ .. }] => 0, Or [{ .. }] => UnusedVariables.bit(),
-    Slice [{ .. }] => 0, Range [{ .. }] => 0, Regex [{ .. }] => 0,
-);
+#[inline]
+const fn pat_mask(node: Pat) -> u128 {
+    match node {
+        Pat::Bind { .. } => UnusedVariables.bit(),
+        Pat::Or { .. } => UnusedVariables.bit(),
+        Pat::Missing | Pat::Wild | Pat::Tuple { .. } | Pat::Ref { .. } | Pat::Lit(..) | Pat::NegLit(..)
+        | Pat::Path(..) | Pat::TupleStruct { .. } | Pat::Struct { .. } | Pat::Record { .. }
+        | Pat::Slice { .. } | Pat::Range { .. } | Pat::Regex { .. } => 0,
+    }
+}
 
-tags!(Stmt, stmt_mask;
-    Let [{ .. }] => RedundantLocals.bit() | LetUnderscoreLock.bit(),
-    Expr [{ .. }] => PathStatements.bit() | UnusedResults.bit() | UnusedIoAmount.bit(),
-    Item [] => 0,
-);
+#[inline]
+const fn stmt_mask(node: Stmt) -> u128 {
+    match node {
+        Stmt::Let { .. } => RedundantLocals.bit() | LetUnderscoreLock.bit(),
+        Stmt::Expr { .. } => PathStatements.bit() | UnusedResults.bit() | UnusedIoAmount.bit(),
+        Stmt::Item => 0,
+    }
+}
 
 // `Def` is the item-head vocabulary visible to this crate. Body lints have no head handlers.
-tags!(Def, item_mask;
-    Fn [(..)] => 0, Const [(..)] => 0, Static [(..)] => 0, Ctor [{ .. }] => 0, Adt [(..)] => 0,
-    Trait [(..)] => 0, TyParam [(..)] => 0, Prim [(..)] => 0, SelfTy [] => 0, Alias [(..)] => 0,
-);
+#[inline]
+const fn item_mask(node: Def) -> u128 {
+    match node {
+        Def::Fn(..) | Def::Const(..) | Def::Static(..) | Def::Ctor { .. } | Def::Adt(..) | Def::Trait(..)
+        | Def::TyParam(..) | Def::Prim(..) | Def::SelfTy | Def::Alias(..) => 0,
+    }
+}
 
 impl ActiveLintMask {
     /// Whether this pass has work for a resolved item head.
@@ -242,6 +258,7 @@ impl ActiveLintMask {
     }
 }
 
+// Generate the tag enum and all parallel perfect-hash columns from the same ordered rows.
 macro_rules! methods {
     ($($tag:ident : $name:literal => $mask:expr),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +303,8 @@ methods! {
 // Lowering preserves the identifier hash. Build a pointer-free perfect hash over those
 // integers and verify the full ID on lookup, including for names outside the vocabulary.
 const fn method_slot(id: u64, multiplier: u64) -> usize {
-    (id.wrapping_mul(multiplier) >> 56) as usize
+    let [high, ..] = id.wrapping_mul(multiplier).to_be_bytes();
+    Cast::<u8, usize>::widen(high)
 }
 
 const METHOD_NAME_PHF: (u64, [u8; 256]) = {
@@ -385,28 +403,32 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     }
     let body = machine.body;
     // visit() pairs each column with representable item-relative identifiers.
-    if body.exprs.len().max(body.pats.len()).max(body.stmts.len()) > u32::MAX as usize {
+    if body.exprs.len().max(body.pats.len()).max(body.stmts.len()) > idx(u32::MAX) {
         return Err(CheckError::Limit(Limit::Table).into());
     }
     let alloc = machine.alloc;
+    let mut used = crate::scratch_vec::<u32>(alloc);
+    let mut ints = crate::scratch_vec::<LintRow>(alloc);
+    let mut raw_ptr_params = crate::scratch_vec::<bool>(alloc);
+    let mut const_paths = crate::scratch_vec::<bool>(alloc);
+    let mut pending_blocks = crate::scratch_vec(alloc);
     let mut pass = Pass {
         machine,
         source: lints.source,
         findings: lints.findings,
-        used: Vec::new_in(alloc),
+        used: &mut used,
         alt_patterns: false,
         read_callees: lints.active.0 & (METHOD_RULES | LenZero.bit() | CastAbsToUnsigned.bit() | CmpOwned.bit()
             | ManualStrip.bit() | RedundantClone.bit() | SignificantDropInScrutinee.bit()
             | CollectionIsNeverRead.bit() | UselessVec.bit() | AsPtrCastMut.bit() | ZeroRepeatSideEffects.bit()
             | IterNextLoop.bit() | LetUnderscoreLock.bit() | UnusedIoAmount.bit()
             | WAVE2_NEIGHBOR_RULES) != 0,
-        ints: Vec::new_in(alloc),
-        pending_blocks: Vec::new_in(alloc),
-        raw_ptr_params: Vec::new_in(alloc),
-        const_paths: Vec::new_in(alloc),
+        ints: &mut ints,
+        raw_ptr_params: &mut raw_ptr_params,
+        const_paths: &mut const_paths,
     };
     if enabled(lints.active.0, WhileImmutableCondition) && !pass.machine.defs.is_empty() {
-        pass.const_paths.resize(body.exprs.len(), false);
+        with alloc = alloc { pass.const_paths.try_resize(body.exprs.len(), false) }.map_err(table_alloc)?;
         for &(at, def) in pass.machine.defs.iter() {
             if let crate::diag::At::Expr(e) = at {
                 let slot = pass.const_paths.get_mut(e.ix())
@@ -418,13 +440,13 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     if lints.active.0 & LOCAL_BLOCK_RULES != 0
         || (lints.source.is_some() && enabled(lints.active.0, UnusedVariables))
     {
-        pass.used.resize(body.pats.len(), 0);
+        with alloc = alloc { pass.used.try_resize(body.pats.len(), 0) }.map_err(table_alloc)?;
     }
     if lints.active.0 & (BINARY_RULES | OutOfBoundsIndexing.bit() | ManualMemcpy.bit()
         | InvertedSaturatingSub.bit() | UninitVec.bit()) != 0
         && !body.call_arg_ints.is_empty()
     {
-        pass.ints.resize(body.exprs.len(), LintRow::MISSING);
+        with alloc = alloc { pass.ints.try_resize(body.exprs.len(), LintRow::MISSING) }.map_err(table_alloc)?;
         for (i, &(expr, _)) in body.call_arg_ints.iter().enumerate() {
             if let Some(slot) = pass.ints.get_mut(expr.ix()) {
                 *slot = LintRow::new(i)?;
@@ -434,11 +456,10 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     if enabled(lints.active.0, NotUnsafePtrArgDeref) {
         pass.prepare_raw_ptr_params()?;
     }
-    visit(body, lints.active, |_| {}, |node, mask| pass.dispatch(node, mask))?;
+    visit(body, lints.active, |_| {}, |node, mask| pass.dispatch(node, mask, &mut pending_blocks))?;
     // Blocks can precede their children in the columns. Their whole-body use counts are
     // available once the expression walk finishes.
-    let blocks = core::mem::replace(&mut pass.pending_blocks, Vec::new_in(alloc));
-    for (stmts, tail, mask) in blocks {
+    for &(stmts, tail, mask) in pending_blocks.as_slice() {
         pass.lint_local_block(stmts, tail, mask)?;
     }
     // Alternate arms may store one binding more than once. The lowering resolves uses to one
@@ -460,17 +481,18 @@ impl LintRow {
     const MISSING: Self = Self(u32::MAX);
 
     fn new(index: usize) -> Result<Self, CheckError> {
-        if index >= u32::MAX as usize {
+        let index = crate::table_index(index)?;
+        if index == Self::MISSING.0 {
             return Err(CheckError::Limit(Limit::Table));
         }
-        Ok(Self(u32::try_from(index).map_err(|_| CheckError::Limit(Limit::Table))?))
+        Ok(Self(index))
     }
 
     fn get<T>(self, rows: &[T]) -> Option<&T> {
         if self.0 == Self::MISSING.0 {
             return None;
         }
-        rows.get(self.0 as usize)
+        rows.get(idx(self.0))
     }
 }
 
@@ -481,24 +503,28 @@ fn lint_row_preserves_full_payload_and_reserves_missing() {
     assert_eq!(LintRow::MISSING.get(&rows), None);
     assert_eq!(LintRow::new(0).unwrap().get(&rows), Some(&0));
     assert_eq!(LintRow::new(1).unwrap().get(&rows), Some(&u128::MAX));
-    assert!(matches!(LintRow::new(u32::MAX as usize), Err(CheckError::Limit(Limit::Table))));
+    assert!(matches!(LintRow::new(idx(u32::MAX)), Err(CheckError::Limit(Limit::Table))));
 }
 
 pub(super) struct Pass<'s, 'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub machine: &'s mut Machine<'b, 'w, 'c, 'a, W, C>,
     source: Option<&'s str>,
     findings: &'s mut Vec<TypedLintFinding, Alloc<'a>>,
-    pub used: Vec<u32, Alloc<'a>>,
+    pub used: &'s mut Column<u32>,
     alt_patterns: bool,
     read_callees: bool,
-    ints: Vec<LintRow, Alloc<'a>>,
-    pending_blocks: Vec<(crate::ids::List, Option<ExprId>, u128), Alloc<'a>>,
-    pub(super) raw_ptr_params: Vec<bool, Alloc<'a>>,
-    pub(super) const_paths: Vec<bool, Alloc<'a>>,
+    ints: &'s mut Column<LintRow>,
+    pub(super) raw_ptr_params: &'s mut Column<bool>,
+    pub(super) const_paths: &'s mut Column<bool>,
 }
 
 impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
-    fn dispatch(&mut self, node: Node, mask: u128) -> Result<(), Stop> {
+    fn dispatch(
+        &mut self,
+        node: Node,
+        mask: u128,
+        pending_blocks: &mut Column<(crate::ids::List, Option<ExprId>, u128)>,
+    ) -> Result<(), Stop> {
         match node {
             Node::Expr(_, Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. }) => {
                 if enabled(mask, ReadLineWithoutTrim) {
@@ -509,7 +535,8 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                 }
                 let local = mask & LOCAL_BLOCK_RULES;
                 if local != 0 {
-                    self.pending_blocks.push((stmts, tail, local));
+                    with alloc = self.machine.alloc { pending_blocks.try_push((stmts, tail, local)) }
+                        .map_err(|r| table_alloc(r.why))?;
                 }
             }
             Node::Expr(_, Expr::Local(p)) => {
@@ -570,7 +597,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     }
 
     pub fn text(&self, range: Range) -> Option<&str> {
-        self.source?.get(range.start as usize..range.end as usize)
+        self.source?.get(idx(range.start)..idx(range.end))
     }
 
     pub fn callee(&self, e: ExprId) -> Option<ItemKey> {

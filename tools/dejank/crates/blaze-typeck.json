@@ -213,6 +213,20 @@
         "crates/blaze-typeck/src/rules/do_expr.rs",
         "crates/blaze-typeck/src/zir.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H374",
+      "severity": "P1",
+      "summary": "Lower resolved comptime types into AIR and guard temporary vectors.",
+      "mechanism": "Gate synthesis on edition policy or Blaze defaults. Lower reflected fields and unit variants, accept borrowed evaluator descriptors, and retain typed allocation and narrowing errors.",
+      "files": [
+        "crates/blaze-typeck/src/rules/comptime_types.rs",
+        "crates/blaze-typeck/src/lib.rs",
+        "crates/blaze-typeck/src/error.rs",
+        "crates/blaze-typeck/src/rules/dispatch.rs",
+        "crates/blaze-typeck/src/infer/facts.rs"
+      ]
     }
   ],
   "open": [],
@@ -230,6 +244,7 @@
     "Downstream blaze-ladder note #2: crates/blaze-ladder/src/world_items.rs:943 still performs a linear field scan for visibility checks.",
     "H235 preserves blaze_typeck::typed_body and the regex-gated blaze_typeck::regex_dfa through public crate re-exports.",
     "H281 reviewed the AIR and regex re-exports, solver traits and ZIR interfaces. As in #4134, ResolvedComptimeType::Struct keeps its public cap::Box and releases it with into_inner before dropping the slab. Returned columns, cached ImplTree storage and ZIR results still require their original allocator. Static review only.",
-    "H307 keeps the borrow of x live across req.do in slots[req.do] = &x and bounds repeated defer emission across returns. Static review only."
+    "H307 keeps the borrow of x live across req.do in slots[req.do] = &x and bounds repeated defer emission across returns. Static review only.",
+    "H374 records nested and direct constructor calls. Consteval integration remains separate. Source review only."
   ]
 }

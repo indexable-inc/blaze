@@ -21,7 +21,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::{Expr, LoopCost};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey};
 use crate::machine::Machine;
 use crate::rules::args_inline::TypedFinding;
@@ -48,6 +48,21 @@ pub enum CostViolation {
     SyncExceedsBudget = 6,
     /// A callee marked `locks` called inside an unmarked loop (`time_depth >= 1`) of a cost-checked fn.
     LockInLoop = 7,
+}
+
+impl CostViolation {
+    pub(super) const fn order(self) -> u8 {
+        match self {
+            Self::MalformedContract => 0,
+            Self::MalformedLoopMark => 1,
+            Self::LoopExceedsBudget => 2,
+            Self::CallExceedsBudget => 3,
+            Self::DirectRecursion => 4,
+            Self::SpaceExceedsBudget => 5,
+            Self::SyncExceedsBudget => 6,
+            Self::LockInLoop => 7,
+        }
+    }
 }
 
 /// Computed asymptotic cost of a loop or call after compounding with enclosing loop depth.
@@ -79,7 +94,16 @@ impl EffectiveCost {
 
     /// Whether this effective cost strictly exceeds `budget` (must be a valid declared class).
     pub const fn exceeds(self, budget: CostClass) -> bool {
-        (self as u8) > (budget as u8)
+        let rank = match self {
+            Self::O1 => CostClass::O1.bits(),
+            Self::AmortizedO1 => CostClass::AmortizedO1.bits(),
+            Self::OLogN => CostClass::OLogN.bits(),
+            Self::ON => CostClass::ON.bits(),
+            Self::ONLogN => CostClass::ONLogN.bits(),
+            Self::ON2 => CostClass::ON2.bits(),
+            Self::OverON2 => CostClass::ON2.bits() + 1,
+        };
+        rank > budget.bits()
     }
 }
 
@@ -182,19 +206,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let sync_budget = owner_cost.sync();
 
         let alloc = self.alloc;
-        let table_limit = CheckError::Limit(Limit::Table);
-        let mut callees: Vec<(ExprId, ItemKey), Alloc<'a>> =
-            Vec::try_with_capacity_in(self.callees.len().min(super::MAX_INITIAL_CAPACITY), alloc).map_err(|_| table_limit)?;
+        let mut callees = crate::scratch_vec::<(ExprId, ItemKey)>(alloc);
+        with alloc = alloc { callees.try_reserve(self.callees.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for &(e, k, _) in &self.callees {
-            callees.try_push((e, k)).map_err(|_| table_limit)?;
+            with alloc = alloc { callees.try_push((e, k)) }.map_err(|r| table_alloc(r.why))?;
         }
         callees.sort_unstable_by_key(|&pair| pair);
 
-        let mut cache: Vec<(ItemKey, CostContract), Alloc<'a>> = Vec::new_in(alloc);
-        let mut stack: Vec<Visit, Alloc<'a>> = Vec::new_in(alloc);
+        let mut cache = crate::scratch_vec::<(ItemKey, CostContract)>(alloc);
+        let mut stack = crate::scratch_vec::<Visit>(alloc);
         let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
 
-        stack.try_push(Visit { e: body.root, time_depth: 0, space_depth: 0 }).map_err(|_| table_limit)?;
+        with alloc = alloc { stack.try_push(Visit { e: body.root, time_depth: 0, space_depth: 0 }) }.map_err(|r| table_alloc(r.why))?;
         let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
         while let Some(Visit { e, time_depth, space_depth }) = stack.pop() {
             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
@@ -335,9 +358,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if kids.len() > remaining.saturating_sub(stack.len()) {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
-            stack.try_reserve(kids.len()).map_err(|_| table_limit)?;
+            with alloc = alloc { stack.try_reserve(kids.len()) }.map_err(table_alloc)?;
             for &k in kids.iter().rev() {
-                stack.push(Visit { e: k, time_depth: next_time, space_depth: next_space });
+                let value = Visit { e: k, time_depth: next_time, space_depth: next_space };
+                with alloc = alloc { stack.try_push(value) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         Ok(())
@@ -346,13 +370,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn cached_cost(
         &mut self,
         callee: ItemKey,
-        cache: &mut Vec<(ItemKey, CostContract), Alloc<'a>>,
+        cache: &mut blaze_own::cap::Vec<(ItemKey, CostContract)>,
     ) -> Result<CostContract, Stop> {
         if let Some(&(_, c)) = cache.iter().find(|&&(k, _)| k == callee) {
             return Ok(c);
         }
         let c = self.reads.attrs(callee)?.cost();
-        cache.try_push((callee, c)).map_err(|_| CheckError::Limit(Limit::Table))?;
+        with alloc = self.alloc { cache.try_push((callee, c)) }.map_err(|r| table_alloc(r.why))?;
         Ok(c)
     }
 

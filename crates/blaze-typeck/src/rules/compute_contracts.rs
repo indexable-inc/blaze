@@ -42,7 +42,7 @@ use crate::rules::uniformity::Uniformity;
 /// `MAX_NUMERIC_SCOPE_DEPTH - 1` nested `with numeric(...)` blocks may be active at once.
 pub const MAX_NUMERIC_SCOPE_DEPTH: u8 = 32;
 
-const MAX_NUMERIC_STACK: usize = MAX_NUMERIC_SCOPE_DEPTH as usize - 1;
+const MAX_NUMERIC_STACK: usize = blaze_own::blaze_int::Cast::<u8, usize>::widen(MAX_NUMERIC_SCOPE_DEPTH) - 1;
 
 /// Typed diagnostic emitted by [`ComputeContractChecker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

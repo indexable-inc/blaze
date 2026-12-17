@@ -204,7 +204,7 @@ impl<'a> ColView<'a> {
 
     /// The slot `i`; `None` past the column.
     pub fn slot(&self, i: u32) -> Option<Region> {
-        self.as_slice().get(i as usize).copied()
+        self.as_slice().get(blaze_own::blaze_int::idx(i)).copied()
     }
 
     /// The root node's own slots (before any child's).

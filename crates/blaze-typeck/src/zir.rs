@@ -15,6 +15,7 @@
 
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::blaze_int::{Cast, idx};
 use blaze_ty::GuardedVec;
 use crate as tc;
 use crate::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
@@ -424,7 +425,7 @@ impl GapText {
 
     /// `text`, its first [`GapText::MOST`] bytes at most, cut at a char boundary.
     pub fn of(text: &str) -> GapText {
-        const { assert!(GapText::MOST <= u8::MAX as usize); }
+        const { assert!(GapText::MOST <= Cast::<u8, usize>::widen(u8::MAX)); }
         let mut end = text.len().min(GapText::MOST);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -1166,7 +1167,7 @@ fn const_literal(text: &str) -> Option<ConstLit> {
 mod asm;
 
 fn len(n: usize) -> Result<u32, Refused> {
-    u32::try_from(n).map_err(|_| Refused::Check(CheckError::Limit(tc::Limit::Table)))
+    crate::table_index(n).map_err(Refused::Check)
 }
 
 /// The exclusive end must fit the same index type as the start and count.
@@ -1556,7 +1557,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             }
         }
         // Pad over lists pushed with no ranges (a type alias's expansion), then align.
-        self.out.type_list_ranges.resize(args.start as usize, tc::Range::default());
+        self.out.type_list_ranges.resize(idx(args.start), tc::Range::default());
         self.out.type_list_ranges.extend_from_slice(&ranges);
         Ok((args, !at.is_empty()))
     }
@@ -1689,7 +1690,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 self.types.alias_args(self.v, p, ns, &written, self.tys, &mut |t| expanded.push(t))?
             };
             if let Some(i) = named {
-                let Some(seg) = lead.checked_add(i as usize).and_then(|at| segs.get_mut(at)) else {
+                let Some(seg) = lead.checked_add(idx(i)).and_then(|at| segs.get_mut(at)) else {
                     return self.refuse("a type alias's segment past its path", r);
                 };
                 let new = list_span(self.out.type_lists.len(), len(expanded.len())?)?;
@@ -1701,7 +1702,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         }
         let segments = list_span(self.out.segments.len(), len(segs.len())?)?;
         self.out.segments.extend_from_slice(&segs);
-        self.out.segment_ranges.resize(segments.start as usize, tc::Range::default());
+        self.out.segment_ranges.resize(idx(segments.start), tc::Range::default());
         self.out.segment_ranges.extend_from_slice(&seg_ranges);
         let at = PathIdx(len(self.out.paths.len())?);
         let mark = self.v.mark_of_path(p)?;
@@ -1728,7 +1729,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         self.push_segments(p, rows, r, &mut segs, &mut seg_ranges)?;
         let segments = list_span(self.out.segments.len(), len(segs.len())?)?;
         self.out.segments.extend_from_slice(&segs);
-        self.out.segment_ranges.resize(segments.start as usize, tc::Range::default());
+        self.out.segment_ranges.resize(idx(segments.start), tc::Range::default());
         self.out.segment_ranges.extend_from_slice(&seg_ranges);
         let at = PathIdx(len(self.out.paths.len())?);
         let mark = self.v.mark_of_path(p)?;
@@ -1751,7 +1752,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             generic_args: List::EMPTY,
             has_args: false,
         });
-        self.out.segment_ranges.resize(segments.start as usize, tc::Range::default());
+        self.out.segment_ranges.resize(idx(segments.start), tc::Range::default());
         self.out.segment_ranges.push(written);
         let at = PathIdx(len(self.out.paths.len())?);
         self.out.paths.push(tc::BodyPath {
@@ -2028,7 +2029,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     let schema = tc::RecordSchema::of_sorted_names(&sorted_names);
                     self.tys
                         .register_record_schema(schema, &sorted_names)
-                        .map_err(|_| Refused::Check(tc::CheckError::Limit(tc::Limit::Table)))?;
+                        .map_err(|crate::portable::Full| Refused::Check(CheckError::Limit(tc::Limit::Table)))?;
                     self.out.record_expr_schemas.push((e, schema));
                 }
                 tc::Expr::Record { fields: list, base }
@@ -2163,7 +2164,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     // does not keep: refused by name, never guessed.
                     Count::Star => {
                         let template = self.v.text_at(f.template)?;
-                        let colon = spec_r.raw().start.saturating_sub(f.template.raw().start).saturating_sub(1) as usize;
+                        let colon = idx(spec_r.raw().start.saturating_sub(f.template.raw().start).saturating_sub(1));
                         let open = template.get(..colon).and_then(|t| t.rfind('{'));
                         let implicit = open.and_then(|o| template.get(o + 1..colon)).is_some_and(|a| a.trim().is_empty());
                         if !implicit {
@@ -2237,7 +2238,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             // the subslice. Any other `..` (a tuple's, tuple struct's or struct's) is its list's
             // `rest` (an index or a flag) and its node is in no list: no value, a hole the
             // checker never reaches ("Rest patterns": it matches elements, it is no place).
-            Pat::Rest if self.slice_rest.get(p.0 as usize).copied().unwrap_or(false) => tc::Pat::Wild,
+            Pat::Rest if self.slice_rest.get(p.ix()).copied().unwrap_or(false) => tc::Pat::Wild,
             Pat::Rest => tc::Pat::Missing,
             Pat::MacroCall { .. } => return self.refuse("a macro call", r),
             Pat::InferredVariant { name, kind: InferredVariantPat::Unit } => {
@@ -2702,7 +2703,7 @@ pub fn to_typeck<'a>(
     slice_rest.resize(view.pats.len(), false);
     for i in 0..view.pats.len() {
         let Pat::Slice { elems, rest: Some(at) } = view.pat(PatId(len(i)?))? else { continue };
-        let Some(&id) = view.ids(elems)?.get(at as usize) else {
+        let Some(&id) = view.ids(elems)?.get(idx(at)) else {
             return Err(Refused::Form { what: "a slice pattern's `..` past its list", range: view.site(view.pat_range(PatId(len(i)?))?)? });
         };
         let under = if let Pat::Bind { sub: Some(s), .. } = view.pat(PatId(id))? {
@@ -3495,7 +3496,9 @@ pub fn pattern_type(
                     return Err(refuse("a pattern constant outside the base type's width"));
                 }
                 if char_base {
-                    let scalar = u32::try_from(raw).map_err(|_| refuse("a character bound wider than 32 bits"))?;
+                    let Ok(scalar) = u32::try_from(raw) else {
+                        return Err(refuse("a character bound wider than 32 bits"));
+                    };
                     char::from_u32(scalar).ok_or(refuse("a pattern constant that is not a Unicode scalar"))?;
                 }
                 raw
@@ -3778,7 +3781,7 @@ fn lower_record_type_in(
         None => tc::RecordSchema::of_sorted_names(&sorted_names),
     };
     tys.register_record_schema(schema, &sorted_names)
-        .map_err(|_| Refused::Check(tc::CheckError::Limit(tc::Limit::Table)))?;
+        .map_err(|crate::portable::Full| Refused::Check(CheckError::Limit(tc::Limit::Table)))?;
     let list = tys.intern_list(&sorted_tys)?;
     Ok(tys.intern(tc::PNode::Record(schema, list))?)
 }

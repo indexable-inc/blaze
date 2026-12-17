@@ -35,7 +35,8 @@
 //! where its where-clauses do (`impl<T: Clone> Clone for Vec<T>` at `Vec<&'x u8>` asks
 //! `&'x u8: Clone`).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_ty::GuardedVec;
 
 use crate::error::{CheckError, Limit, Malformed};
 use crate::ids::{ExprId, ItemKey, List, Name};
@@ -111,14 +112,18 @@ pub(crate) const MOST_NODES: u32 = 1 << 16;
 /// Charge work when scheduled. A single wide list must not allocate past
 /// the walk's limit before its first child is examined.
 pub(crate) struct TypeStack<'a> {
-    pending: Vec<PTy, Alloc<'a>>,
+    pending: GuardedVec<'a, PTy>,
     remaining: usize,
 }
 
 impl<'a> TypeStack<'a> {
     pub(crate) fn new(roots: &[PTy], alloc: Alloc<'a>) -> Result<Self, CheckError> {
-        let remaining = (MOST_NODES as usize).checked_sub(roots.len()).ok_or(CheckError::Limit(Limit::Solver))?;
-        Ok(Self { pending: Vec::from_slice_in(roots, alloc), remaining })
+        let remaining = blaze_own::blaze_int::idx(MOST_NODES).checked_sub(roots.len()).ok_or(CheckError::Limit(Limit::Solver))?;
+        let mut pending = GuardedVec::with_capacity_in(roots.len(), alloc);
+        for &root in roots {
+            pending.push(root);
+        }
+        Ok(Self { pending, remaining })
     }
 
     pub(crate) fn pop(&mut self) -> Option<PTy> {

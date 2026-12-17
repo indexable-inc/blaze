@@ -32,7 +32,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         let arg_ids = self.body.expr_list(args)?;
         let use_list = self.body.fmt_use_list(uses)?;
         if f.state == 0 {
-            if use_list.iter().any(|u| u.arg as usize >= arg_ids.len()) {
+            if use_list.iter().any(|u| crate::u32_to_usize(u.arg) >= arg_ids.len()) {
                 return Err(CheckError::Malformed(Malformed::List {
                     column: "fmt_uses",
                     start: uses.start,
@@ -43,10 +43,10 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         } else {
             let malformed = CheckError::Malformed(Malformed::Expr(e));
             let i = f.a.checked_sub(1).ok_or(malformed)?;
-            let &arg = arg_ids.get(i as usize).ok_or(malformed)?;
+            let &arg = arg_ids.get(crate::u32_to_usize(i)).ok_or(malformed)?;
             self.fmt_uses_of(arg, i, self.ret, uses)?;
         }
-        if let Some(&arg) = arg_ids.get(f.a as usize) {
+        if let Some(&arg) = arg_ids.get(crate::u32_to_usize(f.a)) {
             f.a = f.a.checked_add(1).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
             self.resume(f, 1)?;
             self.push_expr(arg, Expectation::None, Then::Nothing)?;

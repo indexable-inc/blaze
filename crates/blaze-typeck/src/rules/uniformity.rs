@@ -54,26 +54,30 @@ impl Uniformity {
     /// Semilattice join (`max`): the least upper bound of `self` and `other`.
     #[inline]
     pub const fn join(self, other: Self) -> Self {
-        if (self as u8) >= (other as u8) { self } else { other }
+        if self.code() >= other.code() { self } else { other }
     }
 
     /// Whether a value of uniformity `self` may implicitly widen to `target` (`self <= target`).
     #[inline]
     pub const fn can_widen_to(self, target: Self) -> bool {
-        (self as u8) <= (target as u8)
+        self.code() <= target.code()
     }
 
     /// Whether current control-flow uniformity `self` satisfies a callee requiring `required`
     /// (`self <= required`).
     #[inline]
     pub const fn satisfies(self, required: Self) -> bool {
-        (self as u8) <= (required as u8)
+        self.can_widen_to(required)
     }
 
     /// Raw discriminant (`0`, `1`, or `2`).
     #[inline]
     pub const fn code(self) -> u8 {
-        self as u8
+        match self {
+            Self::Uniform => 0,
+            Self::SubgroupUniform => 1,
+            Self::Varying => 2,
+        }
     }
 
     /// Inverse of [`Self::code`].
@@ -275,7 +279,7 @@ impl<'a> UniformityTracker<'a> {
         if table.len() <= ix {
             let len = ix + 1;
             let additional = len - table.len();
-            table.try_reserve(additional).map_err(|_| CheckError::Limit(Limit::Table))?;
+            table.try_reserve(additional).map_err(crate::error::table_alloc)?;
             table.resize(len, Uniformity::Uniform);
         }
         table.get_mut(ix).ok_or(CheckError::Limit(Limit::Table))
@@ -805,11 +809,12 @@ mod tests {
 
         let steps = tape.range(1..25, "steps");
         for step in 0..steps {
-            let expr = ExprId(step as u32 + 1);
+            let expr = ExprId(u32::try_from(step).expect("at most 24 steps") + 1);
             match tape.range(0..6, "action") {
                 // Enter branch with random uniformity level (0..=2).
                 0 => {
-                    let cond_u = Uniformity::of_code(tape.range(0..3, "cond_u") as u8).unwrap();
+                    let code = u8::try_from(tape.range(0..3, "cond_u")).expect("three levels");
+                    let cond_u = Uniformity::of_code(code).expect("valid uniformity");
                     tr.enter_branch(cond_u, expr);
                     oracle_stack.push((oracle_cur, false));
                     oracle_cur = oracle_cur.join(cond_u);

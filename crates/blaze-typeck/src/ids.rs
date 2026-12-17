@@ -119,17 +119,25 @@ impl ContentHash for RecordSchema {
     }
 }
 
-macro_rules! index_hash {
-    ($($id:ty),+ $(,)?) => {
-        $(impl ContentHash for $id {
-            fn hash_into(&self, h: &mut StableHasher) {
-                h.u32(self.0);
-            }
-        })+
-    };
+impl ContentHash for ExprId {
+    fn hash_into(&self, h: &mut StableHasher) { h.u32(self.0); }
 }
 
-index_hash!(ExprId, PatId, StmtId, PathIdx, ScopeId);
+impl ContentHash for PatId {
+    fn hash_into(&self, h: &mut StableHasher) { h.u32(self.0); }
+}
+
+impl ContentHash for StmtId {
+    fn hash_into(&self, h: &mut StableHasher) { h.u32(self.0); }
+}
+
+impl ContentHash for PathIdx {
+    fn hash_into(&self, h: &mut StableHasher) { h.u32(self.0); }
+}
+
+impl ContentHash for ScopeId {
+    fn hash_into(&self, h: &mut StableHasher) { h.u32(self.0); }
+}
 
 /// A byte range relative to the start of the body's item (rule 71): `file:line:col` exists only
 /// when printed.
@@ -393,7 +401,7 @@ impl LangItem {
 
 impl ContentHash for LangItem {
     fn hash_into(&self, h: &mut StableHasher) {
-        h.tag(*self as u8);
+        h.tag(self.tag());
     }
 }
 
@@ -416,10 +424,137 @@ impl LangItem {
         ]
     };
 
-    /// The lang item whose tag (`as u8`) is `tag`, or `None` for a byte no item has.
+    /// Stable record tags. Tag 108 was retired and must remain unassigned.
+    pub(crate) const fn tag(self) -> u8 {
+        match self {
+            Self::Sized => 0,
+            Self::Copy => 1,
+            Self::Deref => 2,
+            Self::DerefMut => 3,
+            Self::Add => 4,
+            Self::Sub => 5,
+            Self::Mul => 6,
+            Self::Div => 7,
+            Self::Rem => 8,
+            Self::BitAnd => 9,
+            Self::BitOr => 10,
+            Self::BitXor => 11,
+            Self::Shl => 12,
+            Self::Shr => 13,
+            Self::AddAssign => 14,
+            Self::SubAssign => 15,
+            Self::MulAssign => 16,
+            Self::DivAssign => 17,
+            Self::RemAssign => 18,
+            Self::BitAndAssign => 19,
+            Self::BitOrAssign => 20,
+            Self::BitXorAssign => 21,
+            Self::ShlAssign => 22,
+            Self::ShrAssign => 23,
+            Self::Neg => 24,
+            Self::Not => 25,
+            Self::PartialEq => 26,
+            Self::PartialOrd => 27,
+            Self::Index => 28,
+            Self::IndexMut => 29,
+            Self::FnOnce => 30,
+            Self::FnMut => 31,
+            Self::Fn => 32,
+            Self::MetaSized => 33,
+            Self::PointeeSized => 34,
+            Self::Clone => 35,
+            Self::Send => 36,
+            Self::Sync => 37,
+            Self::Unpin => 38,
+            Self::Drop => 39,
+            Self::Destruct => 40,
+            Self::Tuple => 41,
+            Self::Unsize => 42,
+            Self::CoerceUnsized => 43,
+            Self::DispatchFromDyn => 44,
+            Self::FnPtrTrait => 45,
+            Self::FnOnceOutput => 46,
+            Self::Pointee => 47,
+            Self::Metadata => 48,
+            Self::DynMetadata => 49,
+            Self::DiscriminantKind => 50,
+            Self::Discriminant => 51,
+            Self::PhantomData => 52,
+            Self::OwnedBox => 53,
+            Self::CStr => 54,
+            Self::ManuallyDrop => 55,
+            Self::Future => 56,
+            Self::IntoFuture => 57,
+            Self::FormatArguments => 58,
+            Self::FmtDisplay => 59,
+            Self::FmtDebug => 60,
+            Self::FmtLowerHex => 61,
+            Self::FmtUpperHex => 62,
+            Self::FmtOctal => 63,
+            Self::FmtBinary => 64,
+            Self::FmtLowerExp => 65,
+            Self::FmtUpperExp => 66,
+            Self::FmtPointer => 67,
+            Self::PanicBoundsCheck => 68,
+            Self::IntoIterIntoIter => 69,
+            Self::IteratorNext => 70,
+            Self::OptionSome => 71,
+            Self::OptionNone => 72,
+            Self::TryTraitBranch => 73,
+            Self::TryTraitFromResidual => 74,
+            Self::ControlFlowContinue => 75,
+            Self::ControlFlowBreak => 76,
+            Self::Range => 77,
+            Self::RangeFrom => 78,
+            Self::RangeTo => 79,
+            Self::RangeFull => 80,
+            Self::RangeInclusiveNew => 81,
+            Self::RangeToInclusive => 82,
+            Self::IntoFutureIntoFuture => 83,
+            Self::FuturePoll => 84,
+            Self::PinNewUnchecked => 85,
+            Self::GetContext => 86,
+            Self::PollReady => 87,
+            Self::PollPending => 88,
+            Self::FutureOutput => 89,
+            Self::TryTraitFromOutput => 90,
+            Self::Freeze => 91,
+            Self::AsyncFn => 92,
+            Self::AsyncFnMut => 93,
+            Self::AsyncFnOnce => 94,
+            Self::AsyncFnOnceOutput => 95,
+            Self::CallOnceFuture => 96,
+            Self::CallRefFuture => 97,
+            Self::From => 98,
+            Self::Enum => 99,
+            Self::UnitEnum => 100,
+            Self::TryAsDyn => 101,
+            Self::VaList => 102,
+            Self::Request => 103,
+            Self::GpuUniform => 104,
+            Self::GpuSubgroupUniform => 105,
+            Self::GpuVarying => 106,
+            Self::Soa => 107,
+            Self::DropWith => 109,
+            Self::Provide => 110,
+            Self::MemForget => 111,
+            Self::Eq => 112,
+            Self::Hash => 113,
+        }
+    }
+
+    /// Decode a stable record tag, rejecting retired or unassigned values.
     pub fn of_tag(tag: u8) -> Option<LangItem> {
-        let index = usize::from(tag) - usize::from(tag >= Self::DropWith as u8);
+        let index = usize::from(tag) - usize::from(tag >= Self::DropWith.tag());
         let item = *Self::ALL.get(index)?;
-        (item as u8 == tag).then_some(item)
+        (item.tag() == tag).then_some(item)
+    }
+}
+
+#[test]
+fn lang_item_tags_round_trip_with_the_reserved_gap() {
+    assert_eq!(LangItem::of_tag(108), None);
+    for item in LangItem::ALL {
+        assert_eq!(LangItem::of_tag(item.tag()), Some(item));
     }
 }

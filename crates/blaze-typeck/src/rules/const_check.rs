@@ -20,7 +20,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::Expr;
 use crate::diag::{About, At, ConstCallOp, DiagCode};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
@@ -51,18 +51,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         let alloc = self.alloc;
-        let mut ctor_exprs: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut ctor_exprs = crate::scratch_vec::<ExprId>(alloc);
         for &(at, def) in self.defs.iter() {
             if let (At::Expr(e), Def::Ctor { .. }) = (at, def) {
-                ctor_exprs.push(e);
+                with alloc = alloc { ctor_exprs.try_push(e) }.map_err(|r| table_alloc(r.why))?;
             }
         }
         ctor_exprs.sort_unstable();
         ctor_exprs.dedup();
 
-        let mut stack: Vec<(ExprId, bool), Alloc<'a>> = Vec::with_capacity_in(64, alloc);
+        let mut stack = crate::scratch_vec::<(ExprId, bool)>(alloc);
+        with alloc = alloc { stack.try_reserve(64) }.map_err(table_alloc)?;
         let mut kids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        stack.push((body.root, owner_is_const));
+        with alloc = alloc { stack.try_push((body.root, owner_is_const)) }.map_err(|r| table_alloc(r.why))?;
 
         let mut remaining = body.exprs.len().saturating_mul(4).saturating_add(64);
         while let Some((e, in_const)) = stack.pop() {
@@ -102,12 +103,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // Defining a closure or async block does not execute its body at compile time.
             // Only nested `const { ... }` re-enters const context.
             if let Expr::Closure { body: inner, .. } | Expr::AsyncBlock { body: inner, .. } = x {
-                stack.push((inner, false));
+                with alloc = alloc { stack.try_push((inner, false)) }.map_err(|r| table_alloc(r.why))?;
             } else if let Expr::Repeat { elem, count, .. } = x {
                 if let Some(c) = count {
-                    stack.push((c, true));
+                    with alloc = alloc { stack.try_push((c, true)) }.map_err(|r| table_alloc(r.why))?;
                 }
-                stack.push((elem, ctx));
+                with alloc = alloc { stack.try_push((elem, ctx)) }.map_err(|r| table_alloc(r.why))?;
             } else {
                 kids.clear();
                 body.children(x, &mut kids)?;
@@ -115,7 +116,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 for &k in kids.iter().rev() {
-                    stack.push((k, ctx));
+                    with alloc = alloc { stack.try_push((k, ctx)) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }

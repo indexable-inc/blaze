@@ -51,9 +51,7 @@
 //! elements as their coercion target (rung s6-async-04; suite/expect_fudge.rs). Said plainly:
 //! this takes fewer hints than rustc does (an input holding a variable the probe made).
 
-use blaze_own::{Alloc, Vec};
-
-use crate::error::Stop;
+use crate::error::{Stop, table_alloc};
 use crate::ids::ExprId;
 use crate::machine::{Expectation, Machine};
 use crate::ty::{Ty, TyFlags, TyList, TyView, TypeCtx};
@@ -106,7 +104,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let output_has_infer = self.ty.ty_flags(output).has(TyFlags::HAS_INFER);
         // Per input: `HasType(t)` binds the formal to `t`; `RvalueLikeUnsized(t)` is the
         // argument's hint only (`rvalue_hint`: `str`, a slice, a trait object, or an unsized tail).
-        let mut hints: Vec<Option<Expectation>, Alloc<'a>> = Vec::with_capacity_in((n as usize).min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut hints = crate::scratch_vec::<Option<Expectation>>(self.alloc);
+        with alloc = self.alloc { hints.try_reserve(crate::u32_to_usize(n).min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         let outer_ev = self.active_inferred_err_var();
         let mut probe_has_error = false;
         let fits = self.probe(|m| -> Result<bool, Stop> {
@@ -119,12 +118,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let formal = m.ty.list_get(inputs, i);
                 let resolved = m.ty.resolve(formal)?;
                 if let Some(ev) = outer_ev.filter(|&ev| m.ty.shallow_resolve(ev) == resolved) {
-                    hints.push(Some(Expectation::HasType(ev)));
+                    with alloc = m.alloc { hints.try_push(Some(Expectation::HasType(ev))) }.map_err(|r| table_alloc(r.why))?;
                     continue;
                 }
                 let one = m.mk_list(&[resolved])?;
                 let says_nothing = m.ty.list_has_infer_since(one, mark) || matches!(m.ty.view(resolved), TyView::Error);
-                hints.push(if says_nothing { None } else { Some(m.rvalue_hint(resolved)?) });
+                let hint = if says_nothing { None } else { Some(m.rvalue_hint(resolved)?) };
+                with alloc = m.alloc { hints.try_push(hint) }.map_err(|r| table_alloc(r.why))?;
             }
             // When `output` still held an inference variable (so `resolve_with_obligations`
             // already settled all pre-existing obligations above) and we are about to commit
@@ -154,7 +154,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Some(Expectation::RvalueLikeUnsized(t)) => {
                     // An argument past the formals (E0061, reported by `start_args`) has none.
-                    let Some(&arg) = args.get(i as usize) else { continue };
+                    let Some(&arg) = args.get(crate::u32_to_usize(i)) else { continue };
                     match self.unsized_arg_hints.iter_mut().find(|(e, _)| *e == arg) {
                         Some(row) => row.1 = t,
                         None => self.unsized_arg_hints.push((arg, t)),

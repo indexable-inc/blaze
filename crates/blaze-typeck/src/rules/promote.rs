@@ -41,6 +41,7 @@
 //! temporary, as before this rule. A borrow inside an inline `const { .. }` is never listed:
 //! the block is consteval's and its borrows are part of its value.
 
+use blaze_own::blaze_int::idx;
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 
@@ -469,8 +470,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
                     if let TyView::Record(_, field_tys) = self.view(t) {
-                        let n = usize::try_from(self.ty.list_len(field_tys))
-                            .map_err(|_| CheckError::Limit(Limit::Table))?;
+                        let n = idx(self.ty.list_len(field_tys));
                         if inits.len() < n && !self.freeze_without_drop(t, ctx)? {
                             return Ok(false);
                         }
@@ -510,7 +510,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     }
                                     variant
                                 };
-                                let index = usize::try_from(variant).map_err(|_| CheckError::Limit(Limit::Table))?;
+                                let index = idx(variant);
                                 let Some(v) = adt.variants.get(index) else {
                                     return Ok(false);
                                 };
@@ -704,7 +704,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
                     let n = self.ty.list_len(l);
-                    let count = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))?;
+                    let count = idx(n);
                     if count != 0 && count >= remaining {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }

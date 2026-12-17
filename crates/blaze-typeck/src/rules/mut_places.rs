@@ -185,7 +185,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut index_mut: Option<Option<ItemKey>> = None;
         for (ix, &node) in body.exprs.iter().enumerate() {
             let Expr::Index { base, index } = node else { continue };
-            let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let e = ExprId(crate::table_index(ix)?);
             if !*mutable.get(ix).ok_or(CheckError::Malformed(Malformed::Expr(e)))? {
                 continue;
             }

@@ -332,29 +332,6 @@ fn soa3_eq<X: PartialEq, Y: PartialEq, Z: PartialEq>(
     a.column::<0>() == b.column::<0>() && a.column::<1>() == b.column::<1>() && a.column::<2>() == b.column::<2>()
 }
 
-/// Columns compared one by one, for records whose fields are `Vec`s.
-macro_rules! columns_eq {
-    ($ty:ident { $($f:ident),* $(,)? }) => {
-        impl<'a> PartialEq for $ty<'a> {
-            fn eq(&self, other: &$ty<'a>) -> bool {
-                true $(&& self.$f == other.$f)*
-            }
-        }
-
-        impl Eq for $ty<'_> {}
-
-        impl core::fmt::Debug for $ty<'_> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.debug_struct(stringify!($ty))
-                    $(.field(stringify!($f), &self.$f))*
-                    .finish()
-            }
-        }
-    };
-}
-
-pub(crate) use columns_eq;
-
 impl<'a> Checked<'a> {
     /// Keep the completed record after releasing the checker's round arena.
     /// The fork preserves the type and list indices used by every column.
@@ -433,7 +410,8 @@ impl<'a> Checked<'a> {
     /// The steps of the why-chain `w` (a finding's [`Diag::why`]), root first; `None` when
     /// they are not this record's rows (a finding of another record).
     pub fn why_of(&self, w: crate::diag::Why) -> Option<&[crate::diag::WhyStep]> {
-        self.why.get(w.start as usize..w.start.checked_add(w.len)? as usize)
+        use blaze_own::blaze_int::idx;
+        self.why.get(idx(w.start)..idx(w.start.checked_add(w.len)?))
     }
 
     pub fn coroutine_witness(&self, block: ExprId) -> Option<CoroutineWitness> {

@@ -25,12 +25,11 @@
 //! variable included (it falls back to `i32` or `f64`, both promoted types already).
 
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, UintTy};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
-use blaze_own::Vec;
 
 /// The cast a refused variable argument needs (E0617's "cast to ..."), by C's default
 /// argument promotions.
@@ -87,18 +86,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Extends a C-variadic callee's declared `inputs` with one fresh variable per extra argument
     /// past `inputs.len()` up to `n` (fewer than declared stays E0061 in `start_args`).
     pub(crate) fn c_variadic_extra_inputs(&mut self, inputs: TyList, n: usize) -> Result<TyList, Stop> {
-        let declared = self.ty.list_len(inputs) as usize;
+        let declared = crate::u32_to_usize(self.ty.list_len(inputs));
         if n <= declared {
             return Ok(inputs);
         }
-        u32::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))?;
-        let mut all: Vec<Ty, _> = Vec::with_capacity_in(n.min(super::MAX_INITIAL_CAPACITY), self.alloc);
-        for t in self.list(inputs) {
-            all.push(t);
+        crate::table_index(n)?;
+        let mut all = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { all.try_reserve(n.min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
+        for i in 0..self.ty.list_len(inputs) {
+            with alloc = self.alloc { all.try_push(self.ty.list_get(inputs, i)) }.map_err(|r| table_alloc(r.why))?;
         }
         for _ in declared..n {
             let t = self.fresh()?;
-            all.push(t);
+            with alloc = self.alloc { all.try_push(t) }.map_err(|r| table_alloc(r.why))?;
         }
         self.mk_list(&all)
     }
@@ -123,9 +123,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !h.c_variadic {
                 return Ok(());
             }
-            self.ty.list_len(l).checked_sub(1).ok_or(CheckError::Malformed(Malformed::List {
+            crate::u32_to_usize(self.ty.list_len(l).checked_sub(1).ok_or(CheckError::Malformed(Malformed::List {
                 column: "function pointer output", start: 0, len: 1,
-            }))? as usize
+            }))?)
         };
         for &arg in args.iter().skip(declared) {
             let t = self.checked_expr_ty(arg)?;

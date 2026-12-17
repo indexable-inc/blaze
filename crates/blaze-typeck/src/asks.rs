@@ -11,6 +11,7 @@
 //!
 //! The log is a measurement, not an input: no answer and no record depends on it.
 
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Vec};
 
 use crate::world::{Question, RecordKind};
@@ -309,7 +310,13 @@ impl Restarts {
         if self.total_steps == 0 {
             return 0.0;
         }
-        self.wasted_steps as f64 / self.total_steps as f64
+        // Each limb is exactly representable. Round only once when adding the low limb.
+        fn steps(n: u64) -> f64 {
+            let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+            f64::from(u32::from_le_bytes([e, f, g, h])) * 4_294_967_296.0
+                + f64::from(u32::from_le_bytes([a, b, c, d]))
+        }
+        steps(self.wasted_steps) / steps(self.total_steps)
     }
 }
 
@@ -365,7 +372,7 @@ pub fn entries_histogram<const N: usize>(all: &[Restarts]) -> [u32; N] {
     let mut counts = [0u32; N];
     let Some(last) = N.checked_sub(1) else { return counts };
     for r in all {
-        let n = (r.entries.saturating_sub(1) as usize).min(last);
+        let n = idx(r.entries.saturating_sub(1)).min(last);
         if let Some(count) = counts.get_mut(n) {
             *count = count.saturating_add(1);
         }

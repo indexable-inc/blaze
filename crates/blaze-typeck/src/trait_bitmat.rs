@@ -4,6 +4,7 @@
 
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
+use blaze_own::blaze_int::idx;
 
 use crate::{
     ImplPolarity, IntTy, ItemKey, LangItem, PNode, Question, Reads, ResolveError, Shape,
@@ -95,7 +96,7 @@ impl TraitBitRow<'_> {
     }
 
     pub fn impl_key(&self, ordinal: u32) -> Option<ItemKey> {
-        self.impls.get(ordinal as usize).copied()
+        self.impls.get(idx(ordinal)).copied()
     }
 
     #[inline]
@@ -233,17 +234,17 @@ impl<'a> TraitBitMatrix<'a> {
             reads.lang_item(LangItem::FmtDebug)?,
         ];
         // Three stable buckets preserve caller order within each priority.
-        let mut definitions = [Vec::new_in(alloc), Vec::new_in(alloc), Vec::new_in(alloc)];
+        let mut definitions = core::array::from_fn::<_, 3, _>(|_| crate::scratch_vec::<(ItemKey, bool)>(alloc));
         for &key in traits {
             if let Some(def) = reads.trait_def(key)? {
                 let builtin = builtins.contains(&Some(key));
                 let rank = if builtin { 0 } else { priority(&def) };
-                definitions.get_mut(rank).ok_or(crate::CheckError::Limit(crate::Limit::Table))?
-                    .push((key, !builtin && ordinary(&def)));
+                let bucket = definitions.get_mut(rank).ok_or(crate::CheckError::Limit(crate::Limit::Table))?;
+                with alloc = alloc { bucket.push((key, !builtin && ordinary(&def))); }
             }
         }
         let mut slots = HashMap::new_in(alloc);
-        let mut columns = Vec::new_in(alloc);
+        let mut columns = crate::scratch_vec::<Column>(alloc);
         let mut tracked = [0; 2];
         let mut blanket_or_wildcard_mask = [0; 2];
         for &(key, ordinary) in definitions.iter().flat_map(|group| group.iter()) {
@@ -261,13 +262,13 @@ impl<'a> TraitBitMatrix<'a> {
                 *blanket_or_wildcard_mask.get_mut(word).ok_or(crate::CheckError::Limit(crate::Limit::Table))? |= flag;
             }
             slots.insert(key, slot);
-            columns.push(Column { key, eligible });
+            with alloc = alloc { columns.push(Column { key, eligible }); }
         }
         let mut rows = Vec::new_in(alloc);
         let mut bases = Vec::new_in(alloc);
         let mut impls = Vec::new_in(alloc);
         for &shape in heads.iter() {
-            bases.push(u32::try_from(impls.len()).map_err(|_| crate::CheckError::Limit(crate::Limit::Table))?);
+            bases.push(crate::table_index(impls.len())?);
             let mut masks = Masks::default();
             for (slot, column) in columns.iter().enumerate() {
                 if !column.eligible {
@@ -275,7 +276,7 @@ impl<'a> TraitBitMatrix<'a> {
                 }
                 let bucket = reads.impls_of(column.key, shape)?;
                 if let Some(imp) = masks.record(&mut reads, column.key, shape, bucket, slot)? {
-                    if impls.len() >= u32::MAX as usize {
+                    if impls.len() >= idx(u32::MAX) {
                         return Err(crate::CheckError::Limit(crate::Limit::Table).into());
                     }
                     impls.push(imp);
@@ -530,10 +531,11 @@ mod tests {
         assert_eq!(all.filter_obligations_mask(!0), ObligationFilter { unsat: 0, residual: 0 });
         assert_eq!(all.filter_obligations_mask128([!0; 2]),
             ObligationFilter { unsat: [0; 2], residual: [0; 2] });
-        for i in 0..128 {
+        for ordinal in 0u32..128 {
+            let i = idx(ordinal);
             assert_eq!(matrix.slot(traits[i]), Some(i));
-            assert_eq!(all.verdict(i), ProvenUnconditional(i as u32));
-            assert_eq!(all.impl_key(i as u32), Some(winners[i]));
+            assert_eq!(all.verdict(i), ProvenUnconditional(ordinal));
+            assert_eq!(all.impl_key(ordinal), Some(winners[i]));
         }
         for i in [128, 129] {
             assert_eq!(matrix.slot(traits[i]), None);

@@ -546,12 +546,15 @@ fn fill_const_holds<'a, 'f, W: World>(
     cond: SDef,
     list: SList,
 ) -> Result<(), Stop> {
-    if list.len as usize > blaze_solve::fold::MAX_WALK {
+    if crate::u32_to_usize(list.len) > blaze_solve::fold::MAX_WALK {
         return Err(CheckError::Limit(crate::error::Limit::Solver).into());
     }
-    let mut args: Vec<STy, Alloc<'a>> = Vec::with_capacity_in((list.len as usize).min(INITIAL_ARGS), alloc);
-    for i in 0..list.len {
-        args.push(terms.list_get(list, i));
+    let mut args = crate::scratch_vec(alloc);
+    with alloc = alloc {
+        args.reserve_exact(crate::u32_to_usize(list.len).min(INITIAL_ARGS));
+        for i in 0..list.len {
+            args.push(terms.list_get(list, i));
+        }
     }
     if facts.const_holds_known(cond, &args) {
         return Ok(());
@@ -565,8 +568,9 @@ fn fill_const_holds<'a, 'f, W: World>(
         return facts.keep_const_holds(cond, &args, answer);
     }
     let mut ground = crate::portable::PortableTys::new_in(alloc);
-    let mut out: Vec<crate::portable::PTy, Alloc<'a>> = Vec::with_capacity_in(args.len().min(INITIAL_ARGS), alloc);
-    {
+    let mut out = crate::scratch_vec(alloc);
+    with alloc = alloc {
+        out.reserve_exact(args.len().min(INITIAL_ARGS));
         let mut ex = Exporter { terms, facts: &*facts, rows, alloc };
         for &s in args.iter() {
             match crate::instance::export(&mut ex, Ty(s.0), &mut ground, 0)? {
@@ -601,10 +605,10 @@ pub(super) fn hidden_body_nodes<'w, 'a, W: World>(
         }
     }
     let mut ordered = Vec::new_in(alloc);
-    let mut work = Vec::new_in(alloc);
+    let mut work = crate::scratch_vec(alloc);
     let mut finished = HashMap::new_in(alloc);
     let mut children = Children(Vec::new_in(alloc));
-    work.push((question, hidden, false));
+    with alloc = alloc { work.push((question, hidden, false)); }
     while let Some((q, h, leave)) = work.pop() {
         let key = (q, h.ty);
         let node = h.types.node(h.ty)?;
@@ -624,7 +628,7 @@ pub(super) fn hidden_body_nodes<'w, 'a, W: World>(
             return Err(CheckError::Limit(Limit::HiddenBodyNodes { record: q, node: h.ty, limit: MAX_NODES }).into());
         }
         finished.insert(key, false);
-        work.push((q, h, true));
+        with alloc = alloc { work.push((q, h, true)); }
         children.0.clear();
         if !matches!(node, PNode::Future(..)) {
             h.types.children_of(node, &mut children)?;
@@ -636,22 +640,22 @@ pub(super) fn hidden_body_nodes<'w, 'a, W: World>(
             if child.0 >= h.ty.0 {
                 return Err(CheckError::Malformed(Malformed::TypeOrder { node: h.ty.0, child: child.0 }).into());
             }
-            work.push((q, Hidden { ty: child, types: h.types }, false));
+            with alloc = alloc { work.push((q, Hidden { ty: child, types: h.types }, false)); }
         }
         match node {
             PNode::Coroutine { owner, ordinal, .. } => {
                 let key = Question::Coroutine(owner, ordinal);
                 let facts = reads.coroutine(owner, ordinal)?.ok_or(CheckError::Malformed(Malformed::NoRecord(key)))?;
                 for ty in [facts.output, facts.interior] {
-                    work.push((key, Hidden { ty, types: facts.types }, false));
+                    with alloc = alloc { work.push((key, Hidden { ty, types: facts.types }, false)); }
                 }
             }
             PNode::Closure { owner, ordinal, .. } => {
                 let key = Question::Closure(owner, ordinal);
                 let (facts, env) = reads.closure(owner, ordinal)?.ok_or(CheckError::Malformed(Malformed::NoRecord(key)))?;
-                work.push((key, Hidden { ty: facts.sig, types: facts.types }, false));
+                with alloc = alloc { work.push((key, Hidden { ty: facts.sig, types: facts.types }, false)); }
                 if let Some(ty) = env {
-                    work.push((key, Hidden { ty, types: facts.types }, false));
+                    with alloc = alloc { work.push((key, Hidden { ty, types: facts.types }, false)); }
                 }
             }
             PNode::Future(block, ..) => {
@@ -689,9 +693,12 @@ impl<W: World> crate::instance::Asked<'_, '_, '_, W> {
             TypingMode::Analysis | TypingMode::Coherence => self.reads.coroutine(owner, ordinal)?,
         }
             .ok_or(CheckError::Malformed(crate::error::Malformed::NoRecord(q)))?;
-        let mut subst = Vec::with_capacity_in((cx.list_len(args) as usize).min(INITIAL_ARGS), cx.alloc());
-        for i in 0..cx.list_len(args) {
-            subst.push(cx.list_get(args, i));
+        let mut subst = crate::scratch_vec(cx.alloc());
+        with alloc = cx.alloc() {
+            subst.reserve_exact(crate::u32_to_usize(cx.list_len(args)).min(INITIAL_ARGS));
+            for i in 0..cx.list_len(args) {
+                subst.push(cx.list_get(args, i));
+            }
         }
         let mut import_field = |p| {
             crate::instance::import(cx, self, facts.types, p, &subst, depth).map_err(|e| match e {
@@ -721,7 +728,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     pub(crate) fn instance_owner_args(
         &mut self, owner: ItemKey, count: u32, consts: &[(u32, crate::portable::PTy)], subst: &[Ty],
     ) -> Result<TyList, CheckError> {
-        if subst.len() == count as usize {
+        if subst.len() == crate::u32_to_usize(count) {
             return self.mk_list(subst);
         }
         if !subst.is_empty() {
@@ -729,13 +736,16 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
                 owner, expected: count, given: subst.len(),
             }));
         }
-        if count as usize > blaze_solve::fold::MAX_WALK {
+        if crate::u32_to_usize(count) > blaze_solve::fold::MAX_WALK {
             return Err(CheckError::Limit(crate::error::Limit::Interner));
         }
-        let mut args = Vec::with_capacity_in((count as usize).min(INITIAL_ARGS), self.alloc);
-        for i in 0..count {
-            let is_const = consts.binary_search_by_key(&i, |&(index, _)| index).is_ok();
-            args.push(self.mk(if is_const { TyView::ConstParam(i) } else { TyView::Param(i) })?);
+        let mut args = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            args.reserve_exact(crate::u32_to_usize(count).min(INITIAL_ARGS));
+            for i in 0..count {
+                let is_const = consts.binary_search_by_key(&i, |&(index, _)| index).is_ok();
+                args.push(self.mk(if is_const { TyView::ConstParam(i) } else { TyView::Param(i) })?);
+            }
         }
         self.mk_list(&args)
     }
@@ -748,14 +758,17 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let def = self.terms.bdef(SDef(crate::coroutine_id::coroutine_def(owner, ordinal)));
         let list = self.blist(args);
         let n = self.terms.cx.tys.list_len(list);
-        let mut all = Vec::with_capacity_in((n as usize).min(INITIAL_ARGS) + 2, self.alloc);
-        all.push(self.bty(output).arg());
-        all.push(self.bty(interior).arg());
-        for i in 0..n {
-            let arg = self.terms.cx.tys.list_get(list, i).ok_or(CheckError::Malformed(
-                crate::error::Malformed::Unreadable { node: args.0, what: crate::error::Unreadable::PastEnd { index: i } },
-            ))?;
-            all.push(arg);
+        let mut all = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            all.reserve_exact(crate::u32_to_usize(n).min(INITIAL_ARGS) + 2);
+            all.push(self.bty(output).arg());
+            all.push(self.bty(interior).arg());
+            for i in 0..n {
+                let arg = self.terms.cx.tys.list_get(list, i).ok_or(CheckError::Malformed(
+                    crate::error::Malformed::Unreadable { node: args.0, what: crate::error::Unreadable::PastEnd { index: i } },
+                ))?;
+                all.push(arg);
+            }
         }
         let all = self.terms.cx.tys.mk_list(&all);
         let made = self.terms.cx.tys.coroutine(def, all);
@@ -773,7 +786,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         subst: &[Ty], depth: u32,
     ) -> Result<Ty, S::Error> {
         let Some(ordinal) = crate::coroutine_id::coroutine_ordinal(body, block) else {
-            let at = if (block.0 as usize) < body.exprs.len() { block } else { body.root };
+            let at = if block.ix() < body.exprs.len() { block } else { body.root };
             return Err(CheckError::Malformed(crate::error::Malformed::FutureIdentity {
                 owner: body.owner, block, at: body.expr_range(at),
             }).into());
@@ -991,7 +1004,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     ) -> Option<(Ty, [u128; crate::portable::MAX_PATTERN_SET_MEMBERS], usize)> {
         let pat = self.shallow_resolve(pat);
         let TyView::Pat(base, list) = self.view(pat) else { return None };
-        let len = self.list_len(list) as usize;
+        let len = crate::u32_to_usize(self.list_len(list));
         if len < 2 || len - 1 > crate::portable::MAX_PATTERN_SET_MEMBERS {
             return None;
         }
@@ -1040,14 +1053,17 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         };
         let bl = self.blist(args);
         let n = self.terms.cx.tys.list_len(bl);
-        let mut all = Vec::with_capacity_in((n as usize).min(INITIAL_ARGS) + 3, self.alloc);
-        for i in 0..n {
-            let a = self.terms.cx.tys.list_get(bl, i).ok_or(CheckError::Malformed(crate::error::Malformed::Unreadable {
-                node: args.0, what: crate::error::Unreadable::PastEnd { index: i },
-            }))?;
-            all.push(a);
+        let mut all = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            all.reserve_exact(crate::u32_to_usize(n).min(INITIAL_ARGS) + 3);
+            for i in 0..n {
+                let a = self.terms.cx.tys.list_get(bl, i).ok_or(CheckError::Malformed(crate::error::Malformed::Unreadable {
+                    node: args.0, what: crate::error::Unreadable::PastEnd { index: i },
+                }))?;
+                all.push(a);
+            }
+            all.extend_from_iter([k.arg(), solver_sig.arg(), env.arg()]);
         }
-        all.extend([k.arg(), solver_sig.arg(), env.arg()]);
         let l = self.terms.cx.tys.mk_list(&all);
         let made = self.terms.cx.tys.closure(def, l);
         self.rows.foreign.push(ForeignClosure { made, owner, ordinal, args, sig, kind });
@@ -1167,7 +1183,7 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
             } else {
                 RecordSchema::of_sorted_names(names)
             };
-            if schema != expected || (!open && names.len() != len as usize) {
+            if schema != expected || (!open && names.len() != crate::u32_to_usize(len)) {
                 return Err(malformed());
             }
             if names.contains(&field) {
@@ -1445,9 +1461,12 @@ impl<'x, 'a, 'f> Exporter<'x, 'a, 'f> {
                 if tys.list_len(l).checked_sub(3) != Some(n) {
                     return Err(unseen());
                 }
-                let mut owner_args: Vec<blaze_ty::Arg, Alloc<'a>> = Vec::with_capacity_in((n as usize).min(INITIAL_ARGS), self.alloc);
-                for i in 0..n {
-                    owner_args.push(tys.list_get(l, i).ok_or_else(unseen)?);
+                let mut owner_args = crate::scratch_vec(self.alloc);
+                with alloc = self.alloc {
+                    owner_args.reserve_exact(crate::u32_to_usize(n).min(INITIAL_ARGS));
+                    for i in 0..n {
+                        owner_args.push(tys.list_get(l, i).ok_or_else(unseen)?);
+                    }
                 }
                 let args = TyList(tys.mk_list(&owner_args).node().bits());
                 use blaze_solve::term::{CLOSURE_FN, CLOSURE_FN_MUT, CLOSURE_FN_ONCE};
@@ -1469,11 +1488,14 @@ impl<'x, 'a, 'f> Exporter<'x, 'a, 'f> {
                 };
                 let TyKind::Tuple(ins) = tys.ty_kind(tupled) else { return Err(unseen()) };
                 let m = tys.list_len(ins);
-                let mut flat: Vec<blaze_ty::Arg, Alloc<'a>> = Vec::with_capacity_in((m as usize).min(INITIAL_ARGS) + 1, self.alloc);
-                for i in 0..m {
-                    flat.push(tys.list_get(ins, i).and_then(blaze_ty::Arg::ty).ok_or_else(unseen)?.arg());
+                let mut flat = crate::scratch_vec(self.alloc);
+                with alloc = self.alloc {
+                    flat.reserve_exact(crate::u32_to_usize(m).min(INITIAL_ARGS) + 1);
+                    for i in 0..m {
+                        flat.push(tys.list_get(ins, i).and_then(blaze_ty::Arg::ty).ok_or_else(unseen)?.arg());
+                    }
+                    flat.push(out.arg());
                 }
-                flat.push(out.arg());
                 let io = tys.mk_list(&flat);
                 let sig = Ty(tys.fn_ptr(io, h).node().bits());
                 self.rows.foreign.push(ForeignClosure { made, owner, ordinal, args, sig, kind });
@@ -1495,14 +1517,17 @@ impl<'x, 'a, 'f> Exporter<'x, 'a, 'f> {
                 let tys = &mut self.terms.cx.tys;
                 if tys.list_len(l).checked_sub(2) != Some(n) {
                     let given = tys.list_len(l).checked_sub(2).ok_or_else(unseen)?;
-                    return Err(CheckError::Malformed(Malformed::CoroutineSubstitution { owner, expected: n, given: given as usize }));
+                    return Err(CheckError::Malformed(Malformed::CoroutineSubstitution { owner, expected: n, given: crate::u32_to_usize(given) }));
                 }
                 let (Some(o), Some(i)) = (tys.list_get(l, 0).and_then(blaze_ty::Arg::ty), tys.list_get(l, 1).and_then(blaze_ty::Arg::ty)) else {
                     return Err(unseen());
                 };
-                let mut owner_args = Vec::with_capacity_in((n as usize).min(INITIAL_ARGS), self.alloc);
-                for index in 2..tys.list_len(l) {
-                    owner_args.push(tys.list_get(l, index).ok_or_else(unseen)?);
+                let mut owner_args = crate::scratch_vec(self.alloc);
+                with alloc = self.alloc {
+                    owner_args.reserve_exact(crate::u32_to_usize(n).min(INITIAL_ARGS));
+                    for index in 2..tys.list_len(l) {
+                        owner_args.push(tys.list_get(l, index).ok_or_else(unseen)?);
+                    }
                 }
                 let args = TyList(tys.mk_list(&owner_args).node().bits());
                 let (output, interior) = (Ty(o.node().bits()), Ty(i.node().bits()));
@@ -1532,10 +1557,13 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let Some(output) = self.list_len(io).checked_sub(1) else {
             return Err(CheckError::Malformed(crate::error::Malformed::Unreadable { node: sig.0, what: crate::error::Unreadable::ClosureSig }));
         };
-        let mut ins: Vec<blaze_ty::Ty, Alloc<'a>> = Vec::with_capacity_in((output as usize).min(INITIAL_ARGS), self.alloc);
-        for i in 0..output {
-            let t = self.list_get(io, i);
-            ins.push(self.bty(t));
+        let mut ins = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            ins.reserve_exact(crate::u32_to_usize(output).min(INITIAL_ARGS));
+            for i in 0..output {
+                let t = self.list_get(io, i);
+                ins.push(self.bty(t));
+            }
         }
         let tupled = self.terms.cx.tys.tuple_of(&ins);
         let out = self.bty(self.list_get(io, output));
@@ -1558,9 +1586,12 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         if regions == old {
             return children;
         }
-        let mut all = Vec::with_capacity_in(regions.len().saturating_add(rest.len()).min(INITIAL_ARGS), self.alloc());
-        all.extend_from_slice(regions);
-        all.extend_from_slice(rest);
+        let mut all = crate::scratch_vec(self.alloc);
+        with alloc = self.alloc {
+            all.reserve_exact(regions.len().saturating_add(rest.len()).min(INITIAL_ARGS));
+            all.extend_from_slice(regions);
+            all.extend_from_slice(rest);
+        }
         TyList(self.terms.cx.tys.mk_list(&all).node().bits())
     }
 
@@ -1808,16 +1839,19 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             let g = SGoal { env, pred, bound: 0 };
             let r = self.pulled(reads, |solver, terms, src, sr| {
                 let why = solver.why_no(&mut *terms, src, mode, g, sr)?;
-                let mut rows: Vec<(blaze_solve::why_no::Reached, Option<(SDef, SList)>), Alloc<'a>> = Vec::with_capacity_in(why.steps.len().min(INITIAL_ARGS), alloc);
-                for st in why.steps.iter() {
-                    let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
-                        = solver.why_goal(&mut *terms, st.input)?
-                    {
-                        Some((trait_, args))
-                    } else {
-                        None
-                    };
-                    rows.push((st.reached, goal));
+                let mut rows = crate::scratch_vec(alloc);
+                with alloc = alloc {
+                    rows.reserve_exact(why.steps.len().min(INITIAL_ARGS));
+                    for st in why.steps.iter() {
+                        let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
+                            = solver.why_goal(&mut *terms, st.input)?
+                        {
+                            Some((trait_, args))
+                        } else {
+                            None
+                        };
+                        rows.push((st.reached, goal));
+                    }
                 }
                 Ok((why.leaf, rows))
             });
@@ -1906,12 +1940,12 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// walk passes its limit.
     fn why_adopt(&mut self, args: TyList) -> bool {
         let l = self.slist(args);
-        let mut made: Vec<STy, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut made = crate::scratch_vec(self.alloc);
         for i in 0..l.len {
             let t = self.terms.list_get(l, i);
             let walked = blaze_solve::fold::visit(&self.terms, &mut self.buffers.visit_work, t, |t, k| {
                 if matches!(k, blaze_solve::term::TyKind::Closure(..) | blaze_solve::term::TyKind::Coroutine(..)) {
-                    made.push(t);
+                    with alloc = self.alloc { made.push(t); }
                 }
                 true
             });
@@ -2006,16 +2040,19 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             let g = SGoal { env, pred, bound: 0 };
             let r = self.pulled(reads, |solver, terms, src, sr| {
                 let why = solver.why_maybe(&mut *terms, src, mode, g, sr)?;
-                let mut rows: Vec<(blaze_solve::why_no::Reached, Option<(SDef, SList)>), Alloc<'a>> = Vec::with_capacity_in(why.steps.len().min(INITIAL_ARGS), alloc);
-                for st in why.steps.iter() {
-                    let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
-                        = solver.why_goal(&mut *terms, st.input)?
-                    {
-                        Some((trait_, args))
-                    } else {
-                        None
-                    };
-                    rows.push((st.reached, goal));
+                let mut rows = crate::scratch_vec(alloc);
+                with alloc = alloc {
+                    rows.reserve_exact(why.steps.len().min(INITIAL_ARGS));
+                    for st in why.steps.iter() {
+                        let goal = if let Some((_, SGoal { pred: Pred::Trait { trait_, args, polarity: Polarity::Positive }, .. }))
+                            = solver.why_goal(&mut *terms, st.input)?
+                        {
+                            Some((trait_, args))
+                        } else {
+                            None
+                        };
+                        rows.push((st.reached, goal));
+                    }
                 }
                 Ok((why.leaf, rows))
             });
@@ -2241,7 +2278,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
             // diagnostic ordering regardless of which wake pass resolved each obligation.
             f.resolved.sort_unstable();
             for &j in f.resolved.iter() {
-                let Some((&i, &s)) = self.buffers.fulfill_obs.get(j as usize).zip(f.state.get(j as usize)) else {
+                let Some((&i, &s)) = self.buffers.fulfill_obs.get(crate::u32_to_usize(j)).zip(f.state.get(crate::u32_to_usize(j))) else {
                     self.invalidate_fulfill();
                     return Err(CheckError::Malformed(crate::error::Malformed::List {
                         column: "fulfill.resolved", start: j, len: 1,
@@ -2308,7 +2345,8 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     }
 
     fn push_ob(&mut self, ob: Obligation, pred: Pred) -> Result<(), CheckError> {
-        let idx = u32::try_from(self.buffers.obs.len()).map_err(|_| CheckError::Limit(crate::error::Limit::Solver))?;
+        let idx = u32::try_from(self.buffers.obs.len())
+            .map_err(|_: core::num::TryFromIntError| CheckError::Limit(crate::error::Limit::Solver))?;
         if let Some(trait_) = self.indexed_trait(ob.goal) {
             let alloc = self.alloc;
             let epoch = self.obs_rollback_epoch;
@@ -2811,7 +2849,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
         let state_undone = self.buffers.undo.len() > s.undo;
         while self.buffers.undo.len() > s.undo {
             let Some((i, old)) = self.buffers.undo.pop() else { break };
-            let idx = i as usize;
+            let idx = crate::u32_to_usize(i);
             if idx < self.buffers.state.len() {
                 self.write_state(idx, old);
             }
@@ -3144,7 +3182,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                 let Some(&idx) = self.obs_2arg_by_trait.get(&want_trait).and_then(|entry| entry.indices.get(pos)) else {
                     return Ok(None);
                 };
-                let i = idx as usize;
+                let i = crate::u32_to_usize(idx);
                 if best.is_some_and(|(best_i, _, _, _)| i >= best_i) {
                     break;
                 }
@@ -3210,7 +3248,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                 let Some(&idx) = self.obs_2arg_by_trait.get(&once_trait).and_then(|entry| entry.indices.get(pos)) else {
                     return Ok(None);
                 };
-                let i = idx as usize;
+                let i = crate::u32_to_usize(idx);
                 let Some((&ob, &state)) = self.buffers.obs.get(i).zip(self.buffers.state.get(i)) else {
                     return Ok(None);
                 };

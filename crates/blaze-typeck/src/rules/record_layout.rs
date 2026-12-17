@@ -277,6 +277,8 @@ pub enum RecordLayoutError {
     RecursionLimit { field_index: u32 },
     /// Caller's allocator refused memory while building layout proof tables.
     AllocFailed,
+    Allocation(crate::AllocationCause),
+    FieldIndexOverflow { index: usize },
 }
 
 impl fmt::Display for RecordLayoutError {
@@ -351,6 +353,8 @@ impl fmt::Display for RecordLayoutError {
                     "#[repr(blaze_record)] field #{field_index} hit nested ADT cycle or recursion limit"
                 )
             }
+            RecordLayoutError::FieldIndexOverflow { index } => write!(f, "record field index {index} exceeds u32"),
+            RecordLayoutError::Allocation(cause) => write!(f, "record layout allocation failed: {cause}"),
             RecordLayoutError::AllocFailed => {
                 write!(f, "allocator refused memory while computing #[repr(blaze_record)] layout")
             }
@@ -594,6 +598,10 @@ fn align_up_u64(value: u64, align: u32, field_index: u32) -> Result<u64, RecordL
     }
 }
 
+fn record_index(index: usize) -> Result<u32, RecordLayoutError> {
+    u32::try_from(index).map_err(|_: core::num::TryFromIntError| RecordLayoutError::FieldIndexOverflow { index })
+}
+
 /// Checks the static layout and soundness of a `#[repr(blaze_record)]` record specification.
 ///
 /// Validates every field is canonical fixed-width LE POD or a valid aligned trailing slice,
@@ -610,10 +618,8 @@ pub fn check_blaze_record_layout<'a>(
         for (off, fj) in input.fields.get(i + 1..).unwrap_or(&[]).iter().enumerate() {
             if fi.name == fj.name {
                 let j = i + 1 + off;
-                let first_index = u32::try_from(i)
-                    .map_err(|_| RecordLayoutError::LayoutOverflow { field_index: u32::MAX })?;
-                let duplicate_index = u32::try_from(j)
-                    .map_err(|_| RecordLayoutError::LayoutOverflow { field_index: u32::MAX })?;
+                let first_index = record_index(i)?;
+                let duplicate_index = record_index(j)?;
                 return Err(RecordLayoutError::DuplicateFieldName { first_index, duplicate_index });
             }
         }
@@ -621,9 +627,8 @@ pub fn check_blaze_record_layout<'a>(
 
     let mut verified_fields: Vec<VerifiedFieldLayout, Alloc<'a>> =
         Vec::try_with_capacity_in(input.fields.len().min(super::MAX_INITIAL_CAPACITY), alloc)
-            .map_err(|_| RecordLayoutError::AllocFailed)?;
-    let mut pending_slices: Vec<(u32, u64, u32, u32, SliceVerificationKind), Alloc<'a>> =
-        Vec::new_in(alloc);
+            .map_err(|cause| RecordLayoutError::Allocation(cause.into()))?;
+    let mut pending_slices = crate::scratch_vec::<(u32, u64, u32, u32, SliceVerificationKind)>(alloc);
 
     let mut schema_hasher = Hasher::new(SCHEMA_DOMAIN);
     schema_hasher.part(b"blaze_record");
@@ -635,8 +640,7 @@ pub fn check_blaze_record_layout<'a>(
     let mut header_align: u32 = RECORD_PREAMBLE_ALIGN;
 
     for (idx, &field) in input.fields.iter().enumerate() {
-        let field_index = u32::try_from(idx)
-            .map_err(|_| RecordLayoutError::LayoutOverflow { field_index: u32::MAX })?;
+        let field_index = record_index(idx)?;
         let metrics =
             classify_field_metrics(field_index, field.kind, field.slice_align_override)?;
 
@@ -691,19 +695,19 @@ pub fn check_blaze_record_layout<'a>(
                 align: metrics.slot_align,
                 kind: field.kind,
             })
-            .map_err(|_| RecordLayoutError::AllocFailed)?;
+            .map_err(|r| RecordLayoutError::Allocation(r.why.into()))?;
 
         if let Some((elem_stride, elem_align, verification)) = metrics.slice_info {
-            pending_slices
-                .try_push((field_index, field_offset, elem_stride, elem_align, verification))
-                .map_err(|_| RecordLayoutError::AllocFailed)?;
+            with alloc = alloc {
+                pending_slices.try_push((field_index, field_offset, elem_stride, elem_align, verification))
+            }.map_err(|r| RecordLayoutError::Allocation(r.why.into()))?;
         }
 
         cursor = next_cursor;
     }
 
     if input.require_natural_alignment {
-        let last_field_index = u32::try_from(input.fields.len()).unwrap_or(u32::MAX);
+        let last_field_index = record_index(input.fields.len())?;
         let aligned_stride = align_up_u64(cursor, header_align, last_field_index)?;
         if aligned_stride != cursor {
             return Err(RecordLayoutError::TrailingPadding {
@@ -717,7 +721,7 @@ pub fn check_blaze_record_layout<'a>(
     let header_stride = cursor;
     let mut slice_bounds: Vec<VerifiedSliceBounds, Alloc<'a>> =
         Vec::try_with_capacity_in(pending_slices.len().min(super::MAX_INITIAL_CAPACITY), alloc)
-            .map_err(|_| RecordLayoutError::AllocFailed)?;
+            .map_err(|cause| RecordLayoutError::Allocation(cause.into()))?;
 
     for &(field_index, descriptor_offset, elem_stride, elem_align, verification) in
         pending_slices.as_slice()
@@ -731,7 +735,7 @@ pub fn check_blaze_record_layout<'a>(
                 elem_align,
                 verification,
             })
-            .map_err(|_| RecordLayoutError::AllocFailed)?;
+            .map_err(|r| RecordLayoutError::Allocation(r.why.into()))?;
     }
 
     Ok(VerifiedRecordLayout {
@@ -892,7 +896,7 @@ fn check_adt_layout_core<'a, 'w, W: World>(
     let mut verified_fields: Vec<VerifiedFieldLayout, Alloc<'a>> =
         match Vec::try_with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
             Ok(v) => v,
-            Err(_) => return Ok(Err(RecordLayoutError::AllocFailed)),
+            Err(cause) => return Ok(Err(RecordLayoutError::Allocation(cause.into()))),
         };
 
     let mut schema_hasher = Hasher::new(SCHEMA_DOMAIN);
@@ -905,9 +909,9 @@ fn check_adt_layout_core<'a, 'w, W: World>(
     let mut header_align: u32 = initial_align;
 
     for (idx, &field) in fields.iter().enumerate() {
-        let field_index = match u32::try_from(idx) {
+        let field_index = match record_index(idx) {
             Ok(v) => v,
-            Err(_) => return Ok(Err(RecordLayoutError::LayoutOverflow { field_index: u32::MAX })),
+            Err(error) => return Ok(Err(error)),
         };
         let kind = match classify_pty_field(reads, def.types, field.ty, field_index, alloc)? {
             Ok(k) => k,
@@ -944,7 +948,7 @@ fn check_adt_layout_core<'a, 'w, W: World>(
         schema_hasher.part(&field_offset.to_le_bytes());
         schema_hasher.part(&metrics.schema.0.0);
 
-        if verified_fields
+        if let Err(r) = verified_fields
             .try_push(VerifiedFieldLayout {
                 field_index,
                 offset: field_offset,
@@ -952,16 +956,18 @@ fn check_adt_layout_core<'a, 'w, W: World>(
                 align: metrics.slot_align,
                 kind,
             })
-            .is_err()
         {
-            return Ok(Err(RecordLayoutError::AllocFailed));
+            return Ok(Err(RecordLayoutError::Allocation(r.why.into())));
         }
 
         cursor = next_cursor;
     }
 
     if require_natural_alignment {
-        let last_index = u32::try_from(fields.len()).unwrap_or(u32::MAX);
+        let last_index = match record_index(fields.len()) {
+            Ok(v) => v,
+            Err(error) => return Ok(Err(error)),
+        };
         let aligned_stride = match align_up_u64(cursor, header_align, last_index) {
             Ok(v) => v,
             Err(err) => return Ok(Err(err)),
@@ -1130,7 +1136,7 @@ fn classify_pty_field<'a, 'w, W: World>(
     }
 
     const { assert!(MAX_NESTED_DEPTH <= 64); }
-    let mut stack: Vec<NestedFrame<'w>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut stack = crate::scratch_vec::<NestedFrame<'w>>(alloc);
     let mut steps: usize = 0;
 
     // Seed initial nested ADT frame.
@@ -1138,8 +1144,8 @@ fn classify_pty_field<'a, 'w, W: World>(
         Ok(frame) => frame,
         Err(err) => return Ok(Err(err)),
     };
-    if stack.try_push(seed).is_err() {
-        return Ok(Err(RecordLayoutError::AllocFailed));
+    if let Err(r) = (with alloc = alloc { stack.try_push(seed) }) {
+        return Ok(Err(RecordLayoutError::Allocation(r.why.into())));
     }
 
     let mut completed: Option<RecordFieldKind> = None;
@@ -1267,8 +1273,8 @@ fn classify_pty_field<'a, 'w, W: World>(
                     Ok(f) => f,
                     Err(err) => return Ok(Err(err)),
                 };
-                if stack.try_push(child_frame).is_err() {
-                    return Ok(Err(RecordLayoutError::AllocFailed));
+                if let Err(r) = (with alloc = alloc { stack.try_push(child_frame) }) {
+                    return Ok(Err(RecordLayoutError::Allocation(r.why.into())));
                 }
             }
         }

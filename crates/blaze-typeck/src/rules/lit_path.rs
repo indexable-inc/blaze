@@ -14,7 +14,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::body::{BodyPath, IntSuffix, Lit, Segment};
 use crate::diag::{About, At, DiagCode, PendingDiag};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PathIdx, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, NAME_HASH_THRESHOLD, Then};
 use crate::portable::{PNode, PTy, PTys};
@@ -182,7 +182,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.diag(DiagCode::InferredVariantUnknown, at, About::found_named(expected, variant_name));
             return Ok(None);
         };
-        Ok(Some((k, u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?, v.key, v.ctor, args)))
+        Ok(Some((k, crate::table_index(i)?, v.key, v.ctor, args)))
     }
 
     /// Resolves a value-position inferred enum variant (unit `.Variant`, tuple callee `.Variant`
@@ -253,7 +253,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return self.fresh_generic_args(item, from, count);
         };
         let written = self.body.type_list(seg.generic_args)?;
-        if written.len() != declared as usize {
+        if written.len() != crate::u32_to_usize(declared) {
             self.diag(DiagCode::GenericArgCount, at, About::name(seg.name));
             let got = u32::try_from(written.len()).unwrap_or(u32::MAX);
             if let Some(d) = self.diags.last_mut() {
@@ -263,7 +263,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let end = from.checked_add(declared).ok_or(CheckError::Limit(Limit::Table))?;
         let consts = if count == 0 { None } else { Some(self.reads.const_params(item)?) };
-        let mut v: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(count as usize, self.alloc);
+        let mut v = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { v.try_reserve(crate::u32_to_usize(count)) }.map_err(table_alloc)?;
         for (param, &t) in (from..end).zip(written.iter()) {
             let declared = consts.and_then(|c| c.type_of(param).map(|d| (d, c.types)));
             if let (Some((ty, _)), Some(deferred)) = (declared, self.reads.deferred_const) {
@@ -275,11 +276,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
             }
-            v.push(self.generic_arg(at, t, declared)?);
+            with alloc = self.alloc { v.try_push(self.generic_arg(at, t, declared)?) }.map_err(|r| table_alloc(r.why))?;
         }
         // The anonymous parameters: type parameters, inferred from the arguments.
         for _ in declared..count {
-            v.push(self.fresh()?);
+            with alloc = self.alloc { v.try_push(self.fresh()?) }.map_err(|r| table_alloc(r.why))?;
         }
         self.mk_list(&v)
     }
@@ -353,13 +354,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if m == 0 {
             return Ok(parent);
         }
-        let len = n.checked_add(m).ok_or(CheckError::Limit(Limit::Table))? as usize;
-        let mut v = Vec::with_capacity_in(len.min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let len = crate::u32_to_usize(n.checked_add(m).ok_or(CheckError::Limit(Limit::Table))?);
+        let mut v = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { v.try_reserve(len.min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for i in 0..n {
-            v.push(self.ty.list_get(parent, i));
+            with alloc = self.alloc { v.try_push(self.ty.list_get(parent, i)) }.map_err(|r| table_alloc(r.why))?;
         }
         for i in 0..m {
-            v.push(self.ty.list_get(own, i));
+            with alloc = self.alloc { v.try_push(self.ty.list_get(own, i)) }.map_err(|r| table_alloc(r.why))?;
         }
         self.mk_list(&v)
     }
@@ -400,7 +402,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// [`PathMiss::Whole`]), `because` is `miss` itself.
     pub(crate) fn path_miss(&mut self, at: At, names: &[Name], miss: PathMiss) {
         let name = match miss.segment() {
-            Some(i) => names.get(i as usize).copied(),
+            Some(i) => names.get(crate::u32_to_usize(i)).copied(),
             None => names.last().copied(),
         };
         self.diag(DiagCode::UnresolvedPath, at, About::path(name));
@@ -413,9 +415,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn value_path(&mut self, at: At, cause: Cause, path: PathIdx) -> Result<Ty, Stop> {
         let bp = self.body.path(path)?;
         let segs = self.body.segment_list(bp.segments)?;
-        let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(segs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut names = crate::scratch_vec::<Name>(self.alloc);
+        with alloc = self.alloc { names.try_reserve(segs.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for s in segs {
-            names.push(s.name);
+            with alloc = self.alloc { names.try_push(s.name) }.map_err(|r| table_alloc(r.why))?;
         }
         let last = segs.last().copied();
         let last_name = last.map(|s| s.name);
@@ -429,7 +432,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(self.common.err);
             }
         };
-        let consumed = res.consumed as usize;
+        let consumed = crate::u32_to_usize(res.consumed);
         if consumed == segs.len() {
             // The world answers `Self` in an impl of an ADT with its type (`Def::Adt`, one
             // segment): as a value it is the struct's constructor ([`Self::self_ctor_value`]).
@@ -545,7 +548,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if let Some(adt) = self.reads.adt(k)? {
                             if let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == seg.name) {
                                 let (vkey, ctor) = (v.key, v.ctor);
-                                let def = Def::Ctor { adt: k, variant: u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?, kind: ctor };
+                                let def = Def::Ctor { adt: k, variant: crate::table_index(i)?, kind: ctor };
                                 // `E::A::<T>`: the arguments on the variant's segment.
                                 let args = self.explicit_args(at, Some(seg), k, 0, adt.generics)?;
                                 let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
@@ -653,13 +656,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let tbp = self.body.path(tpath)?;
         let tsegs = self.body.segment_list(tbp.segments)?;
-        let mut names: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(tsegs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut names = crate::scratch_vec::<Name>(self.alloc);
+        with alloc = self.alloc { names.try_reserve(tsegs.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for s in tsegs {
-            names.push(s.name);
+            with alloc = self.alloc { names.try_push(s.name) }.map_err(|r| table_alloc(r.why))?;
         }
         let tlast = tsegs.last().copied();
         let tr = match self.path_res(tbp, tpath, &names, at)? {
-            Ok(PathRes { def: Def::Trait(tr), consumed }) if consumed as usize == tsegs.len() => tr,
+            Ok(PathRes { def: Def::Trait(tr), consumed }) if crate::u32_to_usize(consumed) == tsegs.len() => tr,
             Ok(_) => {
                 self.diag(DiagCode::NotATrait, at, About::path(tlast.map(|s| s.name)));
                 return Ok(self.common.err);
@@ -910,7 +914,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let args = self.explicit_args(at, written, adt, 0, info.generics)?;
                 // A stale resolution must not turn a tuple or braced constructor into
                 // a unit value, bypassing initialization of its fields.
-                let Some(v) = info.variants.get(variant as usize).filter(|v| v.ctor == kind) else {
+                let Some(v) = info.variants.get(crate::u32_to_usize(variant)).filter(|v| v.ctor == kind) else {
                     self.diag(DiagCode::UnresolvedPath, at, About::path(name));
                     return Ok(self.common.err);
                 };
@@ -1177,7 +1181,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Err(CheckError::Unported("generic arguments on a variant named through a type-relative path (E0109)").into());
         }
         let (vkey, ctor) = (v.key, v.ctor);
-        let def = Def::Ctor { adt: k, variant: u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?, kind: ctor };
+        let def = Def::Ctor { adt: k, variant: crate::table_index(i)?, kind: ctor };
         let t = self.ctor_ty(at, k, vkey, ctor, args, Some(seg.name))?;
         if !self.is_err(t) {
             self.defs.push((at, def));

@@ -31,7 +31,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{Expr, Pat, Stmt, UnOp};
 use crate::columns::{AdjustKind, CaptureKind};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PatId};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -654,7 +654,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         for (ix, &raw) in self.expr_ty.iter().enumerate() {
                             let t = self.ty.shallow_resolve(raw);
                             if let TyView::Adt(k, _) = self.view(t) {
-                                let id = u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?;
+                                let id = crate::table_index(ix)?;
                                 index.entry(k).or_insert((ExprId(id), t));
                             }
                         }
@@ -744,9 +744,8 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         let phantom_data = cache.phantom_data;
         let owned_box = cache.owned_box;
 
-        let mut envs: Vec<EnvEntry<'w>, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut env_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(self.alloc);
-        let env_index = |len: usize| u32::try_from(len).map_err(|_| CheckError::Limit(Limit::Steps));
+        let mut envs = crate::scratch_vec::<EnvEntry<'w>>(self.alloc);
+        let mut env_ranges = crate::scratch_vec::<(u32, u32)>(self.alloc);
         let mut visited_no_args: blaze_hash::HashSet<ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
         let mut visited_live: blaze_hash::HashSet<Ty, Alloc<'a>> = blaze_hash::HashSet::new_in(self.alloc);
         let mut visited_portable: blaze_hash::HashSet<(ItemKey, PTy, Option<u32>), Alloc<'a>> =
@@ -802,16 +801,17 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 continue;
                             };
                             let env_id = if n_args > 0 {
-                                let start = env_index(envs.len())?;
-                                let id = env_index(env_ranges.len())?;
-                                let count = usize::try_from(n_args).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                                let start = crate::table_index(envs.len())?;
+                                let id = crate::table_index(env_ranges.len())?;
+                                let count = crate::u32_to_usize(n_args);
                                 if count > MAX_WALK_STEPS.saturating_sub(envs.len()) {
                                     return Err(CheckError::Limit(Limit::Steps).into());
                                 }
                                 for i in 0..n_args {
-                                    envs.push(EnvEntry::Live(self.ty.list_get(args, i)));
+                                    let value = EnvEntry::Live(self.ty.list_get(args, i));
+                                    with alloc = self.alloc { envs.try_push(value) }.map_err(|r| table_alloc(r.why))?;
                                 }
-                                env_ranges.push((start, n_args));
+                                with alloc = self.alloc { env_ranges.try_push((start, n_args)) }.map_err(|r| table_alloc(r.why))?;
                                 Some(id)
                             } else {
                                 None
@@ -820,7 +820,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                         }
                         TyView::Tuple(l) | TyView::Record(_, l) | TyView::Union(l) => {
                             let n = self.ty.list_len(l);
-                            let count = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                            let count = crate::u32_to_usize(n);
                             if count > MAX_WALK_STEPS.saturating_sub(work.len()) {
                                 return Err(CheckError::Limit(Limit::Steps).into());
                             }
@@ -872,9 +872,9 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                     let node = tys.node(ty)?;
                     match node {
                         PNode::Param(ix) => {
-                            let entry = env.and_then(|eid| env_ranges.get(eid as usize))
+                            let entry = env.and_then(|eid| env_ranges.get(crate::u32_to_usize(eid)))
                                 .filter(|&&(_, len)| ix < len)
-                                .and_then(|&(start, _)| start.checked_add(ix).and_then(|slot| envs.get(slot as usize)));
+                                .and_then(|&(start, _)| start.checked_add(ix).and_then(|slot| envs.get(crate::u32_to_usize(slot))));
                             if let Some(&entry) = entry {
                                 match entry {
                                     EnvEntry::Live(t) => work.push(TyWork::Live(t, depth)),
@@ -917,15 +917,16 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                                 continue;
                             };
                             let child_env = if !arg_slice.is_empty() {
-                                let start = env_index(envs.len())?;
-                                let id = env_index(env_ranges.len())?;
+                                let start = crate::table_index(envs.len())?;
+                                let id = crate::table_index(env_ranges.len())?;
                                 if arg_slice.len() > MAX_WALK_STEPS.saturating_sub(envs.len()) {
                                     return Err(CheckError::Limit(Limit::Steps).into());
                                 }
                                 for &a in arg_slice {
-                                    envs.push(EnvEntry::Portable { owner, tys, ty: a, env });
+                                    let value = EnvEntry::Portable { owner, tys, ty: a, env };
+                                    with alloc = self.alloc { envs.try_push(value) }.map_err(|r| table_alloc(r.why))?;
                                 }
-                                env_ranges.push((start, args.len));
+                                with alloc = self.alloc { env_ranges.try_push((start, args.len)) }.map_err(|r| table_alloc(r.why))?;
                                 Some(id)
                             } else {
                                 None
