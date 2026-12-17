@@ -3,7 +3,17 @@
   "status": "clean",
   "wave": 3,
   "last_pr": null,
-  "fixed": [],
+  "fixed": [
+    {
+      "lane": "H359",
+      "severity": "P2",
+      "summary": "Remove eight production casts and decouple the private VEX3 encoder from the output allocator.",
+      "mechanism": "Same-width little-endian conversions preserve displacement and immediate bits. The private emit_vex3 helper now accepts a ByteSink.",
+      "files": [
+        "crates/blaze-enc-x64/src/enc_x64.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +22,7 @@
   },
   "conclusions": [
     "H318 moved enc_x64 and its byte-level unit tests. Instruction selection and native execution stay in blaze-emit.",
-    "Production dependencies include only blaze-code and blaze-own. Static review only."
+    "Production dependencies include only blaze-code and blaze-own. Static review only.",
+    "H359 found no internally owned Vec to migrate. Public functions still borrow caller-provided vectors. Existing operand assertions remain in place."
   ]
 }

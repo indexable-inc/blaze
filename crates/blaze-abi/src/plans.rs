@@ -258,7 +258,7 @@ impl AbiWalk {
     fn next_arg(&mut self, ty: Ty) -> Option<AbiLoc> {
         if ty == Ty::I128 || is_scalar_int_or_ptr(ty) {
             let cap = if self.internal_fast {
-                INTERNAL_FAST_GPR_ARGS.len() as u8
+                u8::try_from(INTERNAL_FAST_GPR_ARGS.len()).ok()?
             } else {
                 8
             };
