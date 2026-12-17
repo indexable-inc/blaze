@@ -12,6 +12,9 @@
 //! assertions are evaluated. Each has a deadline ([`COMPILE_MOST`]); one that passes it is killed
 //! and failed, naming its file.
 
+#[path = "../../blaze-cli/tests/support/mod.rs"]
+mod support;
+
 use std::{
     fmt::Write as _,
     fs,
@@ -85,6 +88,14 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+struct DirGuard(PathBuf);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
 /// A compile started, and the file its diagnostics go to (a file, not a pipe, so a long answer
 /// never blocks the compiler while it is waited for).
 struct Started {
@@ -93,12 +104,18 @@ struct Started {
     dir: PathBuf,
 }
 
-/// `file` compiled as the crate `crate_name`, inside a scratch package under `target/bstd-refusals/`.
-fn start(blaze: &str, root: &Path, lock_text: &str, file: &Path, crate_name: &str) -> Started {
-    let rel = PathBuf::from("target").join("bstd-refusals").join(crate_name);
-    let out = root.join(&rel);
+/// Compile `file` inside this run's scratch package under `target/`.
+fn start(
+    blaze: &str,
+    root: &Path,
+    packages: &Path,
+    home: &Path,
+    lock_text: &str,
+    file: &Path,
+    crate_name: &str,
+) -> Started {
+    let out = packages.join(crate_name);
     let src = out.join("src");
-    let _ = fs::remove_dir_all(&out);
     fs::create_dir_all(&src).unwrap_or_else(|error| panic!("{}: {error}", src.display()));
     let manifest = format!(
         "[workspace]\n[package]\nname = \"{crate_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
@@ -122,11 +139,12 @@ fn start(blaze: &str, root: &Path, lock_text: &str, file: &Path, crate_name: &st
 
     let said = out.join("stderr.txt");
     let stderr = fs::File::create(&said).unwrap_or_else(|error| panic!("{}: {error}", said.display()));
-    let manifest_rel = rel.join("Cargo.toml");
+    let manifest_rel = out.strip_prefix(root).expect("scratch package under workspace").join("Cargo.toml");
     #[expect(clippy::disallowed_methods, reason = "a test of the compiler's answer runs blaze; the directory is named below")]
     let mut command = Command::new(blaze);
     command
         .current_dir(root)
+        .env(blaze_paths::env_vars::BLAZE_HOME, home)
         .args(["build", "--compile-all", "--manifest-path"])
         .arg(&manifest_rel)
         .stdin(Stdio::null())
@@ -155,7 +173,7 @@ fn finish(blaze: &str, started: Started, until: Instant) -> Option<(bool, String
             Err(error) => panic!("waiting for {blaze}: {error}"),
         }
     };
-    let _ = fs::remove_dir_all(&dir);
+    drop(fs::remove_dir_all(&dir));
     out
 }
 
@@ -168,6 +186,11 @@ fn each_refusal_refuses_and_its_twin_compiles() {
     let lock_text = fs::read_to_string(root.join("Cargo.lock"))
         .unwrap_or_else(|error| panic!("{}: {error}", root.join("Cargo.lock").display()));
     let mut failures = String::new();
+    // Preserve the manifest's relative path to bstd and share a warm store only within this run.
+    let base = DirGuard(support::fresh_home("bstd-refusals", true));
+    let packages = DirGuard(support::fresh_dir(&root.join("target"), "bstd-refusals"));
+    let home = base.0.join("home").join(blaze_paths::home::ROOT);
+    let compile = |file: &Path, name: &str| start(&blaze, &root, &packages.0, &home, &lock_text, file, name);
     let at_once = thread::available_parallelism().map_or(1, |it| it.get()).clamp(1, 4);
     for batch in fixtures.chunks(at_once) {
         let started: Vec<_> = batch
@@ -177,8 +200,8 @@ fn each_refusal_refuses_and_its_twin_compiles() {
                 (
                     it,
                     until,
-                    start(&blaze, &root, &lock_text, &it.refused, &format!("refused_{}", it.name)),
-                    start(&blaze, &root, &lock_text, &it.twin, &format!("twin_{}", it.name)),
+                    compile(&it.refused, &format!("refused_{}", it.name)),
+                    compile(&it.twin, &format!("twin_{}", it.name)),
                 )
             })
             .collect();

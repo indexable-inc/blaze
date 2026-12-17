@@ -26,6 +26,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use blaze_launch::wire::run::{Declared, Down, Failure, Needed, Symbol, Up};
@@ -37,10 +38,18 @@ struct TestStore(PathBuf);
 
 impl TestStore {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("blaze-launcher-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("tmp dir");
-        Self(dir)
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let parent = std::env::temp_dir();
+        std::fs::create_dir_all(&parent).unwrap_or_else(|error| panic!("making {}: {error}", parent.display()));
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!("blaze-launcher-{tag}-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("making {}: {error}", dir.display()),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -71,7 +80,13 @@ fn spawn_launcher(
 ) -> (Child, UnixStream) {
     let (ours, theirs) = UnixStream::pair().expect("socket pair");
     ours.set_read_timeout(Some(read_timeout)).expect("read timeout");
-    let theirs_fd = theirs.as_raw_fd();
+    // Keep the source clear of stdio setup and fd 3. If a concurrent close lets
+    // the socket take fd 3, dup2(3, 3) would leave it close-on-exec.
+    let source = blaze_sys::Fd::new(theirs.as_raw_fd());
+    let spare = (source.raw() <= 3).then(|| {
+        blaze_sys::posix::io::dup_at_least(source, 4, true).expect("duplicate launch socket above fd 3")
+    });
+    let theirs_fd = spare.as_ref().map_or(source, |fd| fd.fd());
     let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
     command
         .env("BLAZE_LAUNCH_FD", "3")
@@ -85,12 +100,13 @@ fn spawn_launcher(
     // SAFETY: between fork and exec only `dup2`, which is async-signal-safe.
     unsafe {
         command.pre_exec(move || {
-            blaze_sys::posix::io::dup2(blaze_sys::Fd::new(theirs_fd), blaze_sys::Fd::new(3))
+            blaze_sys::posix::io::dup2(theirs_fd, blaze_sys::Fd::new(3))
                 .map(|_| ())
                 .map_err(|errno| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
         });
     }
     let child = command.spawn().expect("spawn blaze-launcher");
+    drop(spare);
     drop(theirs);
     (child, ours)
 }

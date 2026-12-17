@@ -1,37 +1,59 @@
 //! What blaze-cli's process tests share (tests/run_output.rs, tests/command_rungs.rs): the
 //! scratch home a started `blaze` is given. One home for it, so no test makes a second.
 
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Claim a new directory without deleting another invocation's files, even on PID reuse.
+pub(super) fn fresh_dir(parent: &Path, test: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::fs::create_dir_all(parent).unwrap_or_else(|error| panic!("making {}: {error}", parent.display()));
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base = parent.join(format!("blaze-cli-{test}-{}-{id}", std::process::id()));
+        match std::fs::create_dir(&base) {
+            Ok(()) => return base,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => panic!("making {}: {error}", base.display()),
+        }
+    }
+}
 
 /// A fresh folder for one test, holding `home/` (the `HOME` the
 /// process is given) and whatever the test copies beside it. Nothing a test starts reads or
 /// writes the real `~/.blaze` (2026-11-16: this test wrote a 24 MB pack into the owner's
 /// `~/.blaze/shared` at every run, and failed on what other runs had left there). The
-/// toolchain's shelf, which only the owner's home has, is made visible by hard links of its
-/// files (no bytes copied when on the same volume; falling back to copying on cross-device
-/// `EXDEV` because Linux `openat2(RESOLVE_NO_SYMLINKS)` refuses symlinks; the shelf is only ever
-/// read): `<home>/.blaze/toolchain`.
-pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
-    let mut parent = std::env::temp_dir();
+/// read-only toolchain shelf, when available, is linked into `<home>/.blaze/toolchain`.
+pub(super) fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
     let real = if with_shelf {
-        let owner = PathBuf::from(std::env::var_os("HOME").expect("the owner's HOME, to find the toolchain's shelf"));
-        let shelf = owner.join(blaze_paths::home::TOOLCHAIN);
-        let source = shelf.metadata().unwrap_or_else(|error| panic!("stat {}: {error}", shelf.display()));
-        let tmp = parent.metadata().unwrap_or_else(|error| panic!("stat {}: {error}", parent.display()));
-        if source.dev() != tmp.dev() {
-            parent = owner.join(blaze_paths::home::ROOT).join("test-tmp");
-        }
-        Some(shelf)
+        std::env::var_os(blaze_paths::env_vars::BLAZE_HOME)
+            .filter(|value| !value.is_empty())
+            .map(|root| PathBuf::from(root).join(blaze_paths::home::names::TOOLCHAIN))
+            .or_else(|| {
+                std::env::var_os(blaze_paths::env_vars::HOME)
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join(blaze_paths::home::TOOLCHAIN))
+            })
+            .filter(|shelf| shelf.is_dir())
     } else {
         None
     };
-    let base = parent.join(format!("blaze-cli-{test}-{}", std::process::id()));
-    if let Err(error) = std::fs::remove_dir_all(&base) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            panic!("clearing {}: {error}", base.display());
+    let parent = std::env::temp_dir();
+    #[cfg(unix)]
+    let parent = if let Some(shelf) = &real {
+        let source = shelf.metadata().unwrap_or_else(|error| panic!("stat {}: {error}", shelf.display()));
+        let tmp = parent.metadata().unwrap_or_else(|error| panic!("stat {}: {error}", parent.display()));
+        if source.dev() == tmp.dev() {
+            parent
+        } else {
+            shelf.with_file_name("test-tmp")
         }
-    }
+    } else {
+        parent
+    };
+    let base = fresh_dir(&parent, test);
     let home = base.join("home");
     std::fs::create_dir_all(&home).expect("the temporary home");
     if let Some(real) = real {
@@ -46,15 +68,22 @@ pub fn fresh_home(test: &str, with_shelf: bool) -> PathBuf {
                 let (path, at) = (entry.path(), to.join(entry.file_name()));
                 if kind.is_dir() {
                     folders.push((path, at));
-                } else if kind.is_symlink() {
+                    continue;
+                }
+                #[cfg(unix)]
+                if kind.is_symlink() {
                     let target = std::fs::read_link(&path).expect("a shelf link's target");
                     std::os::unix::fs::symlink(&target, &at).unwrap_or_else(|error| panic!("linking {}: {error}", at.display()));
-                } else if let Err(error) = std::fs::hard_link(&path, &at) {
-                    if error.raw_os_error() == Some(i32::from(blaze_sys::Errno::XDev.raw())) {
-                        std::fs::copy(&path, &at).unwrap_or_else(|copy_err| panic!("copying the shelf's {} to {}: {copy_err}", path.display(), at.display()));
-                    } else {
+                    continue;
+                }
+                if let Err(error) = std::fs::hard_link(&path, &at) {
+                    #[cfg(unix)]
+                    if error.raw_os_error() != Some(i32::from(blaze_sys::Errno::XDev.raw())) {
                         panic!("hard-linking the shelf's {} at {}: {error}", path.display(), at.display());
                     }
+                    std::fs::copy(&path, &at).unwrap_or_else(|copy_err| {
+                        panic!("copying {} to {} after hard-link failure ({error}): {copy_err}", path.display(), at.display())
+                    });
                 }
             }
         }
