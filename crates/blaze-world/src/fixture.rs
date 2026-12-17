@@ -11,14 +11,13 @@ use std::vec::Vec as StdVec;
 
 use blaze_fetch::Mode;
 use blaze_fetch::pack::{Builder, Kind, Limits};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn};
 use blaze_toolchain::{ToolchainId, ToolchainView};
 
 pub(crate) fn manifest_bytes(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>) -> StdVec<u8> {
     let Ok(bytes) = record::write(crates, targets, alloc) else { return StdVec::new() };
-    let bytes = LinearGuard::new(bytes, move |bytes| bytes.drop_with(alloc));
-    bytes.as_slice().to_vec()
+    crate::Scoped::new(bytes, alloc).as_slice().to_vec()
 }
 
 /// A tree pack of `files` (path, text), built in `alloc` (a test's, from

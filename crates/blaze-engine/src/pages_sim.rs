@@ -445,7 +445,8 @@ fn restore_checks_individual_file_claims_even_without_a_directory_digest() {
         let page = crate::pages::VerifiedPage::open(original, 0, root.bits).require("page");
         let tasks = compact.then_some(&table);
         let members = page.try_file_members(file, tasks).require("members").require("file");
-        let mut bad = Vec::from_slice_in(original.bytes(), alloc());
+        let heap = alloc().local();
+        let mut bad = crate::last::guard_column(with alloc = heap { blaze_own::cap::Vec::from_slice(original.bytes()) }, heap);
         let start = bad.windows(members.len()).position(|window| window == members).require("members on page");
         // Change only the standing member's wave, keeping the row and file summary intact.
         let width = members.len() / 2;
@@ -807,11 +808,9 @@ fn bep7_compact_soa_page_density_and_task_table() {
         assert_ne!(*key, content_key(&old), "the old page's incomplete reach index must have a distinct owner");
     }
     let a = alloc();
-    let mut store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
-    for (k, b) in encoded.puts.iter() {
-        let mut copy = blaze_own::Vec::with_capacity_in(b.len(), a);
-        copy.extend_from_slice(b);
-        store.insert(*k, copy);
+    let mut store = blaze_own::BTreeMap::new_in(a);
+    for (key, bytes) in encoded.puts.iter() {
+        store.insert(*key, bytes.as_slice());
     }
     let back = decode(encoded.root, |k| store.get(&k).map(|b| Sealed::hashed(k, b)), a).require("decode BEP7");
     assert_eq!(crate::pages::encode(&back, None, a).require("encode whole answer").root, encoded.root);
@@ -874,14 +873,12 @@ fn bep7_compact_soa_page_density_and_task_table() {
     let mut tasks = crate::TaskTable::new_in(a);
     let compact_enc = crate::pages::encode_compact(&ws, &mut tasks, None, a).require("encode_compact");
     assert!(!compact_enc.task_chunks.is_empty(), "compact BER7 must emit BEXT TaskTable chunks");
-    let mut compact_store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
-    for (k, b) in compact_enc.puts.iter() {
-        let mut copy = blaze_own::Vec::with_capacity_in(b.len(), a);
-        copy.extend_from_slice(b);
-        compact_store.insert(*k, copy);
+    let mut compact_store = blaze_own::BTreeMap::new_in(a);
+    for (key, bytes) in compact_enc.puts.iter() {
+        compact_store.insert(*key, bytes.as_slice());
     }
     let compact_root = crate::pages::decode_root_with(
-        Sealed::hashed(compact_enc.root, &compact_store[&compact_enc.root]).require("compact root"),
+        Sealed::hashed(compact_enc.root, compact_store[&compact_enc.root]).require("compact root"),
         |k| compact_store.get(&k).map(|b| Sealed::hashed(k, b)),
         a,
     )
@@ -893,7 +890,7 @@ fn bep7_compact_soa_page_density_and_task_table() {
             continue;
         }
         let vp = crate::pages::VerifiedPage::open_whole_compact(
-            Sealed::hashed(pk, &compact_store[&pk]).require("compact page"),
+            Sealed::hashed(pk, compact_store[&pk]).require("compact page"),
             u32::try_from(idx).unwrap_or(u32::MAX),
             compact_root.bits,
             &tasks,
@@ -930,11 +927,9 @@ fn bep7_compact_soa_page_density_and_task_table() {
         assert_eq!(got_gen, gen_at);
     }
 
-    let mut ws_store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
-    for (k, b) in ws_enc.puts.iter() {
-        let mut copy = blaze_own::Vec::with_capacity_in(b.len(), a);
-        copy.extend_from_slice(b);
-        ws_store.insert(*k, copy);
+    let mut ws_store = blaze_own::BTreeMap::new_in(a);
+    for (key, bytes) in ws_enc.puts.iter() {
+        ws_store.insert(*key, bytes.as_slice());
     }
     let ws_back = decode(ws_enc.root, |k| ws_store.get(&k).map(|b| Sealed::hashed(k, b)), a).require("decode ws BEP7");
     assert_eq!(crate::pages::encode(&ws_back, None, a).require("encode whole answer").root, ws_enc.root);
@@ -1646,7 +1641,6 @@ fn bench_compact_answer_scale() {
     }
 
     let cells_per_task = usize::try_from(cells_per_task).require("four cells per task");
-    let mut reader_pairs: Vec<(CellId, Name), _> = Vec::with_capacity_in(tasks_names.len() * reads_per_task, a);
     for (ti, &tn) in tasks_names.iter().enumerate() {
         let file = files[ti % files.len()];
         let mut defines = Vec::with_capacity_in(cells_per_task, a);
@@ -1663,14 +1657,12 @@ fn bench_compact_answer_scale() {
             let idx = (base_hot + k * 3) % 4_000;
             let (cid, dig) = all_cells[idx];
             reads.push((cid, dig));
-            reader_pairs.push((cid, tn));
         }
         let crate_base = (ti / 50) * 200; // 50 tasks per crate -> 200 cells per crate
         for k in 0..150usize {
             let idx = (crate_base + (ti * 13 + k) % 400) % n_cells;
             let (cid, dig) = all_cells[idx];
             reads.push((cid, dig));
-            reader_pairs.push((cid, tn));
         }
         reads.sort_unstable_by_key(|(c, _)| *c);
         reads.dedup_by_key(|(c, _)| *c);
@@ -1704,8 +1696,8 @@ fn bench_compact_answer_scale() {
         kept.records.insert(tn, Key(id(42, sat_u64(ti), 1)));
         kept.answer.by_file.entry(file).or_insert_with(|| Vec::new_in(a)).push(tn);
     }
-    // Rebuild reader_pairs strictly from deduped rows so oracle matches exact edge count.
-    reader_pairs.clear();
+    // Build the reverse edges once, after deduplication.
+    let mut reader_pairs = crate::engine::SVec::with_capacity_in(tasks_names.len() * reads_per_task, a);
     let mut total_reads = 0usize;
     for (&tn, row) in kept.answer.rows.iter() {
         total_reads += row.reads.len();

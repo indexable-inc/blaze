@@ -189,26 +189,22 @@ mod tests {
         text.encode_utf16().collect()
     }
 
-    fn text(units: &[u16]) -> String {
-        crate::ok(String::from_utf16(units))
-    }
-
     fn line(program: &str, args: &[&str]) -> io::Result<String> {
         let args: Vec<Vec<u16>> = args.iter().map(|it| wide(it)).collect();
         let alloc = blaze_own::testing::heap().alloc();
         let units = with alloc = alloc { wide_command_line(&wide(program), &args) }?;
-        let units = LinearGuard::new(units, move |v| v.drop_with(alloc));
-        let line = units.as_slice();
-        assert_eq!(line.last(), Some(&0));
-        Ok(text(&line[..line.len() - 1]))
+        let line = units.as_slice().strip_suffix(&[0]).map(String::from_utf16);
+        units.drop_with(alloc);
+        Ok(crate::ok(crate::some(line)))
     }
 
     fn environment(env: &[(&str, &str)]) -> io::Result<String> {
         let units: Vec<_> = env.iter().map(|(name, value)| (wide(name), wide(value))).collect();
         let alloc = blaze_own::testing::heap().alloc();
         let block = with alloc = alloc { wide_environment(&units) }?;
-        let block = LinearGuard::new(block, move |v| v.drop_with(alloc));
-        Ok(text(block.as_slice()))
+        let text = String::from_utf16(block.as_slice());
+        block.drop_with(alloc);
+        Ok(crate::ok(text))
     }
 
     /// The arguments the C runtime splits the arguments of `line` (no NUL) into, after the
@@ -427,9 +423,11 @@ mod tests {
                 })
                 .collect();
             let alloc = blaze_own::testing::heap().alloc();
+            let expected = reference_environment(&env);
             let block = crate::ok(with alloc = alloc { wide_environment(&env) });
-            let block = LinearGuard::new(block, move |v| v.drop_with(alloc));
-            assert_eq!(block.as_slice(), reference_environment(&env).as_slice());
+            let matches = block.as_slice() == expected.as_slice();
+            block.drop_with(alloc);
+            assert!(matches, "environment differs from the reference for {env:?}");
         })
     }
 }

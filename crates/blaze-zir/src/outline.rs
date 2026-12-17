@@ -1,7 +1,7 @@
 //! Borrowed item outlines over BZZIR01's directory and token spans.
 
 use blaze_ids::ContentId;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, cap::Vec};
 use crate::scratch::{Guarded, vector};
 use crate::syntax::wide;
 use blaze_surface::{Attr, ErrorOrigin, FileItem, FileItemsView, Item, ItemIndex, Range, SyntaxError, WrittenVis};
@@ -647,15 +647,15 @@ impl OutlineScratch<'_> {
             }
             previous_end = range.end;
         }
-        let mut file = LinearGuard::new(ZirFile::empty(edition, extensions), |file: ZirFile| file.drop_with(alloc));
-        file.verification = detect_verification_enabled(text);
-        file.source_len = source_len;
-        let allocation = |cause| TokensRefused::Parse(ParseError::allocation(cause));
-        file.strings.try_extend_from_slice(text.as_bytes()).map_err(allocation)?;
-        file.raw_tokens.try_extend_from_slice(words).map_err(allocation)?;
-        file.token_ranges.try_extend_from_slice(ranges).map_err(allocation)?;
+        let file = crate::lower::fill_file(ZirFile::empty(edition, extensions), |file| {
+            file.verification = detect_verification_enabled(text);
+            file.source_len = source_len;
+            file.strings.try_extend_from_slice(text.as_bytes()).map_err(ParseError::allocation)?;
+            file.raw_tokens.try_extend_from_slice(words).map_err(ParseError::allocation)?;
+            file.token_ranges.try_extend_from_slice(ranges).map_err(ParseError::allocation)
+        }).map_err(TokensRefused::Parse)?;
         crate::lower::lower_tokens_in::<SideBySide, ByTokens>(
-            LinearGuard::dismiss(file), TopEntryPoint::SourceFile, true, true, None, false, self,
+            file, TopEntryPoint::SourceFile, true, true, None, false, self,
         ).map_err(TokensRefused::Parse)
     }
 }
@@ -664,7 +664,7 @@ impl OutlineScratch<'_> {
 mod tests {
     use crate::scratch::guard;
 
-    use super::*;
+    use super::{Edition, ItemIdx, ItemKind, RangeU32, WrittenVis, outline, outline_tokens};
 
     #[test]
     fn outline_extents_survive_pretokenized_input() -> Result<(), std::string::String> {

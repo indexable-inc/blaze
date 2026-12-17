@@ -6,6 +6,9 @@
 
 extern crate alloc;
 
+mod support;
+
+use support::ScratchText;
 use alloc::borrow::ToOwned;
 use alloc::string::{String, ToString};
 use alloc::{format, vec, vec::Vec};
@@ -20,7 +23,7 @@ use blaze_expand::{
 use blaze_expand::{DefinitionError, DefinitionRecords, GuardedVec, stream_record_id};
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use blaze_own::Alloc;
 use blaze_surface::{BuildError, MacroDefView};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -289,15 +292,20 @@ fn dollar_crate_carries_the_defining_crate() {
 }
 
 fn same_encoding(one: &Expansion<'_>, two: &Expansion<'_>) -> bool {
+    struct Encoding<'a>(GuardedVec<'a, u8>);
+
+    impl blaze_expand::Sink for Encoding<'_> {
+        fn put(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
     let alloc = blaze_own::testing::heap().alloc();
-    let encode = |exp: &Expansion<'_>| {
-        let mut bytes = LinearGuard::new((cap::Vec::<u8>::new(), alloc), |pair: (cap::Vec<u8>, Alloc<'_>)| {
-            pair.0.drop_with(pair.1);
-        });
-        exp.encode(&mut *bytes);
-        bytes
-    };
-    encode(one).0[..] == encode(two).0[..]
+    let mut left = with alloc = alloc { Encoding(GuardedVec::empty()) };
+    let mut right = with alloc = alloc { Encoding(GuardedVec::empty()) };
+    one.encode(&mut left);
+    two.encode(&mut right);
+    left.0 == right.0
 }
 
 /// `m!(args)` in `source` at whatever offset, its args cut out as the reader would.
@@ -1915,7 +1923,7 @@ fn an_include_s_read_list_entry_is_root_relative() {
     }
 }
 
-/// An expression fragment with leading outer attributes (`#[cfg(windows)] "a".parse().unwrap()`,
+/// An expression fragment with leading outer attributes (`#[cfg(windows)] "a".parse().is_ok()`,
 /// as in `vec![#[cfg(windows)] ...]`) keeps the outer attributes OUTSIDE any synthetic
 /// parentheses so `#[cfg(..)]` strips the whole element instead of leaving an empty `PAREN_EXPR`.
 #[test]
@@ -1924,12 +1932,12 @@ fn expr_fragment_keeps_outer_attrs_outside_synthetic_parens() {
     let def = rules("($($x:expr),+ $(,)?) => { [$($x),+] }", 1);
     let exp = call_fn(
         &def,
-        "#[cfg(unix)] \"a\".parse().unwrap(), #[cfg(windows)] \"b\".parse().unwrap(), #[allow(unused)] 1",
+        "#[cfg(unix)] \"a\".parse().is_ok(), #[cfg(windows)] \"b\".parse().is_ok(), #[warn(unused)] 1",
         &cx,
     );
     let shown = show(&exp.tokens);
     assert!(
-        shown.contains("# [ cfg ( windows ) ] ( \"b\" . parse ( ) . unwrap ( ) )"),
+        shown.contains("# [ cfg ( windows ) ] ( \"b\" . parse ( ) . is_ok ( ) )"),
         "outer #[cfg(windows)] must stay outside synthetic parens: {shown}"
     );
     assert!(
@@ -1937,7 +1945,7 @@ fn expr_fragment_keeps_outer_attrs_outside_synthetic_parens() {
         "outer #[cfg(windows)] must not be wrapped inside synthetic parens: {shown}"
     );
     assert!(
-        shown.contains("# [ allow ( unused ) ] 1"),
+        shown.contains("# [ warn ( unused ) ] 1"),
         "leaf body after outer attr needs no synthetic parens: {shown}"
     );
 }
@@ -2014,7 +2022,7 @@ fn macro_rules_rhs_stringify_spacing_matches_rustc() {
         ("$crate::f(1)", "$crate :: f(1)"),
         ("let x = 1;", "let x = 1;"),
         ("a.b.c()", "a.b.c()"),
-        ("#[allow(dead_code)] struct S { x: i32 }", "#[allow(dead_code)] struct S { x : i32 }"),
+        ("#[warn(dead_code)] struct S { x: i32 }", "#[warn(dead_code)] struct S { x : i32 }"),
         ("foo!(a, b)", "foo! (a, b)"),
         ("1 ! 2", "1 ! 2"),
         ("if ! ()", "if ! ()"),
@@ -2903,7 +2911,7 @@ fn recursive_macro_rules_text_mark_preserves_distinct_local_hygiene() {
     //   [0] `value: &mut i32` (Arm 2 template)
     //   [1] `let value = 42u64;` (Arm 1 template via `$from_val`)
     //   [2] `*value` (Arm 2 template)
-    //   [3] `value as i32` (Arm 1 template via `$from_expr`)
+    //   [3] cast of `value` (Arm 1 template via `$from_expr`)
     let mut positions = (0..exp2.tokens.len()).filter(|&i| exp2.tokens.text_at(i) == "value");
     let value_positions: [usize; 4] = core::array::from_fn(|_| some(positions.next(), "expected four `value` tokens"));
     assert_eq!(positions.next(), None, "more than four `value` tokens");
@@ -2955,11 +2963,11 @@ fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
         }
         // Every desugared doc comment must round-trip through source rendering back to the exact
         // same raw/cooked literal kind (without doc provenance) and body text.
-        let mut rendered = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        let mut rendered = ScratchText::new(alloc);
         with alloc = alloc {
-            blaze_expand::write_tokens(&stream, &mut rendered);
+            blaze_expand::write_tokens(&stream, &mut rendered.0);
         }
-        let relexed = ok(lex(rendered.as_str(), Edition::E2021, alloc), "rendered doc comment re-lexes");
+        let relexed = ok(lex(rendered.0.as_str(), Edition::E2021, alloc), "rendered doc comment re-lexes");
         assert_eq!(relexed.tokens().len(), stream.tokens().len(), "round-trip token count for `{src:?}`");
         let TokenKind::Literal { kind: rk, suffix_len: rsl, .. } = relexed.tokens()[idx].kind else {
             panic!("expected literal after round-trip for `{src:?}`");
@@ -2984,56 +2992,54 @@ fn doc_comment_desugars_to_str_raw_with_minimal_hashes() {
     // 254 hashes after `"` needs 255 hashes (the u8 maximum for raw strings); 255+ hashes after `"`
     // saturates at `DocStrRaw(255)` (preserving the raw literal kind, matching `rustc_ast/src/tokenstream.rs`).
     for n in [254usize, 255, 256] {
-        let mut src = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
-        let mut want = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
-        with alloc = alloc {
-            want.push_str(" \"");
-            for _ in 0..n {
-                want.push('#');
-            }
-            src.push_str("///");
-            src.push_str(want.as_str());
-            src.push('\n');
-        }
+        let prefix = b"/// \"";
+        let mut bytes = [b'#'; 5 + 256 + 1];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        let end = prefix.len() + n;
+        bytes[end] = b'\n';
+        let src = ok(core::str::from_utf8(&bytes[..=end]), "ASCII doc fixture");
+        let want = &src[3..end];
         if n == 254 {
-            assert_doc_lit(src.as_str(), false, LitKind::DocStrRaw(255), Some(want.as_str()));
+            assert_doc_lit(src, false, LitKind::DocStrRaw(255), Some(want));
             continue;
         }
-        let stream = ok(lex(src.as_str(), Edition::E2021, alloc), "255+ hashes doc lexes");
+        let stream = ok(lex(src, Edition::E2021, alloc), "255+ hashes doc lexes");
         let tok = stream.tokens()[4];
         assert_eq!(
             tok.kind,
             TokenKind::Literal { kind: LitKind::DocStrRaw(255), suffix_len: 0, spacing: Spacing::Alone },
             "{n} hashes after `\"` must saturate at DocStrRaw(255)"
         );
-        assert_eq!(stream.text_at(4), want.as_str());
+        assert_eq!(stream.text_at(4), want);
         // Forwarding through `macro_rules!` must preserve raw `StrRaw(255)`, never cooked `Str`.
         let forward = rules("($($t:tt)*) => { $($t)* };", 1);
-        let forwarded = call_fn(&forward, src.as_str(), &TestCx::new());
+        let forwarded = call_fn(&forward, src, &TestCx::new());
         assert_eq!(
             forwarded.tokens.tokens()[4].kind,
             TokenKind::Literal { kind: LitKind::StrRaw(255), suffix_len: 0, spacing: Spacing::Alone },
             "forwarded {n}-hash doc comment must remain StrRaw(255)"
         );
-        assert_eq!(forwarded.tokens.text_at(4), want.as_str());
+        assert_eq!(forwarded.tokens.text_at(4), want);
 
         // Final textual rendering (`write_tokens`) must still produce valid, lexable Rust source
         // whose string literal decodes back to the exact original doc body (falling back to a
         // cooked escaped string literal because `"` + 255 `#`s cannot fit in a raw string).
-        let mut rendered = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        let mut rendered = ScratchText::new(alloc);
         with alloc = alloc {
-            blaze_expand::write_tokens(&forwarded.tokens, &mut rendered);
+            blaze_expand::write_tokens(&forwarded.tokens, &mut rendered.0);
         }
-        let relexed = ok(lex(rendered.as_str(), Edition::E2021, alloc), "rendered saturated doc comment lexes");
-        let mut decoded = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+        let relexed = ok(lex(rendered.0.as_str(), Edition::E2021, alloc), "rendered saturated doc comment lexes");
+        let token = &relexed.tokens()[4];
+        let mut decoded = ScratchText::new(alloc);
         with alloc = alloc {
-            blaze_expand::write_token(&relexed, &relexed.tokens()[4], &mut decoded);
+            blaze_expand::write_token(&relexed, token, &mut decoded.0);
         }
-        let mut value = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
-        with alloc = alloc {
-            assert!(blaze_expand::decode_str_literal(decoded.as_str(), |ch| value.push(ch)), "rendered literal decodes");
-        }
-        assert_eq!(value.as_str(), want.as_str());
+        let mut value = ScratchText::new(alloc);
+        let valid = with alloc = alloc {
+            blaze_expand::decode_str_literal(decoded.0.as_str(), |ch| value.0.push(ch))
+        };
+        assert!(valid, "rendered literal decodes");
+        assert_eq!(value.0.as_str(), want, "rendered literal preserves the {n}-hash body");
     }
 
     // Bare `\r` (not followed by `\n`) in a doc comment is refused by the lexer, matching rustc.

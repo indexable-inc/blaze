@@ -34,6 +34,10 @@ pub const MAX_CONTEXT_PARAMS: usize = 64;
 /// Maximum lexical nesting depth of `with(...)` frames tracked by [`ContextScope`] (Rule 18).
 pub const MAX_SCOPE_DEPTH: usize = 256;
 
+// Clause construction and frame entry enforce these bounds before storing entries.
+const _: () = assert!(MAX_CONTEXT_PARAMS <= Cast::<u32, usize>::widen(u32::MAX));
+const _: () = assert!(MAX_SCOPE_DEPTH <= Cast::<u32, usize>::widen(u32::MAX));
+
 /// Number of general-purpose ABI argument registers before spilling to stack slots (AAPCS64 `x0..x7`).
 pub const ABI_REGISTER_SLOTS: u8 = 8;
 
@@ -538,20 +542,19 @@ impl<A: Allocator> ContextLoweringPlan<A> {
         alloc: A,
     ) -> Self {
         let params = clause.params();
-        let hidden = u32::try_from(params.len()).expect("bounded context clause");
-        explicit_param_count.checked_add(hidden).expect("context ABI parameter count exceeds u32");
+        let hidden = Cast::<usize, u32>::truncate(params.len());
+        assert!(explicit_param_count <= u32::MAX - hidden, "context ABI parameter count exceeds u32");
         let mut plan = Self { position, explicit_param_count, slots: Vec::new(), storage: Erased::new(alloc) };
         with alloc = plan.storage.handle() { plan.slots.reserve_exact(params.len()); }
         let reg_limit = Cast::<u8, u32>::widen(ABI_REGISTER_SLOTS);
 
-        for (idx, &param) in params.iter().enumerate() {
-            let ordinal = u32::try_from(idx).expect("bounded context clause");
+        for (ordinal, &param) in (0..hidden).zip(params) {
             let abi_param_index = match position {
                 LoweringPosition::Leading => ordinal,
                 LoweringPosition::Trailing => explicit_param_count + ordinal,
             };
             let passing_mode = if abi_param_index < reg_limit {
-                let reg = u8::try_from(abi_param_index).expect("ABI register index below register limit");
+                let reg = Cast::<u32, u8>::truncate(abi_param_index);
                 ContextPassMode::Register(reg)
             } else {
                 ContextPassMode::StackSlot(abi_param_index - reg_limit)
@@ -579,7 +582,7 @@ impl<A: Allocator> ContextLoweringPlan<A> {
     /// Total ABI parameter count (explicit + hidden context parameters).
     #[inline]
     pub fn total_abi_params(&self) -> u32 {
-        let ctx_len = u32::try_from(self.slots.len()).expect("bounded context clause");
+        let ctx_len = Cast::<usize, u32>::truncate(self.slots.len());
         self.explicit_param_count + ctx_len
     }
 
@@ -591,7 +594,7 @@ impl<A: Allocator> ContextLoweringPlan<A> {
         }
         match self.position {
             LoweringPosition::Leading => {
-                let ctx_len = u32::try_from(self.slots.len()).expect("bounded context clause");
+                let ctx_len = Cast::<usize, u32>::truncate(self.slots.len());
                 Some(ctx_len + explicit_idx)
             }
             LoweringPosition::Trailing => Some(explicit_idx),
@@ -669,10 +672,9 @@ pub struct ContextScope<A: Allocator> {
 
 impl<A: Allocator> Drop for ContextScope<A> {
     fn drop(&mut self) {
-        with alloc = self.storage.handle() {
-            self.bindings.clear_and_free();
-            self.frame_marks.clear_and_free();
-        }
+        let alloc = self.storage.handle();
+        let _frame_marks = crate::GuardedVec::take_from(&mut self.frame_marks, alloc);
+        let _bindings = crate::GuardedVec::take_from(&mut self.bindings, alloc);
     }
 }
 
@@ -720,7 +722,7 @@ impl<A: Allocator> ContextScope<A> {
     /// Number of currently active lexical frames (`>= 1`; `1` means root frame only).
     #[inline]
     pub fn depth(&self) -> u32 {
-        u32::try_from(self.frame_marks.len()).expect("bounded scope depth")
+        Cast::<usize, u32>::truncate(self.frame_marks.len())
     }
 
     /// Total number of active bindings across all open lexical frames.
@@ -740,7 +742,7 @@ impl<A: Allocator> ContextScope<A> {
         if self.frame_marks.len() >= MAX_SCOPE_DEPTH {
             return Err(ContextError::ScopeDepthExceeded { limit: MAX_SCOPE_DEPTH });
         }
-        let new_depth = u32::try_from(self.frame_marks.len()).expect("bounded scope depth");
+        let new_depth = self.depth();
         with alloc = self.storage.handle() { self.frame_marks.push(self.bindings.len()); }
         Ok(new_depth)
     }
@@ -764,8 +766,8 @@ impl<A: Allocator> ContextScope<A> {
     pub fn bind(&mut self, param: ContextParam) -> Result<BindingId, ContextError> {
         let id = BindingId(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or(ContextError::TooManyParams {
-            count: usize::try_from(self.next_id).expect("32-bit binding count").saturating_add(1),
-            limit: usize::try_from(u32::MAX).expect("32-bit binding count"),
+            count: Cast::<u32, usize>::widen(self.next_id).saturating_add(1),
+            limit: Cast::<u32, usize>::widen(u32::MAX),
         })?;
         let depth = self.depth() - 1;
         with alloc = self.storage.handle() { self.bindings.push(ScopeBinding { id, param, depth }); }

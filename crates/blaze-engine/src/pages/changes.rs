@@ -1566,68 +1566,37 @@ struct MergedReaderSpan {
     bloom_start: Option<usize>,
 }
 
-/// Flat scratch arena holding all merged `READERS` names (and sparse blooms) for one page
-/// in non-compact mode, avoiding per-cell `Vec` doubling inside the worker's bump `Frame`.
-struct MergedNamesArena {
-    names: CapVec<Name>,
+/// Flat reader values and sparse blooms, reused for one cell or accumulated across a page.
+/// Compact pages retain TaskIds here without materializing Names.
+struct ReaderColumns<T: Copy> {
+    values: CapVec<T>,
     blooms: CapVec<ModBloom>,
 }
 
-impl MergedNamesArena {
+impl<T: Copy> ReaderColumns<T> {
     fn guarded(alloc: Alloc<'_>) -> LinearGuard<Self, impl FnOnce(Self)> {
-        let value = Self { names: CapVec::new(), blooms: CapVec::new() };
-        LinearGuard::new(value, move |v: Self| {
-            v.names.drop_with(alloc);
-            v.blooms.drop_with(alloc);
-        })
+        let value = Self { values: CapVec::new(), blooms: CapVec::new() };
+        LinearGuard::new(value, move |v: Self| (v.values, v.blooms).drop_with(alloc))
     }
 
-    fn names_of(&self, span: MergedReaderSpan) -> Option<&[Name]> {
-        self.names.get(span.start..)?.get(..span.len)
+    fn append(&mut self, id: CellId, values: &[T], blooms: &[ModBloom]) -> Option<MergedReaderSpan> using alloc: Alloc<'_> {
+        if values.is_empty() {
+            return None;
+        }
+        let start = self.values.len();
+        self.values.extend_from_slice(values);
+        let bloom_start = if blooms.is_empty() {
+            None
+        } else {
+            let offset = self.blooms.len();
+            self.blooms.extend_from_slice(blooms);
+            Some(offset)
+        };
+        Some(MergedReaderSpan { id, start, len: values.len(), bloom_start })
     }
 
-    fn blooms_of(&self, span: MergedReaderSpan) -> Result<Option<&[ModBloom]>, PagesError> {
-        span.bloom_start.map(|start| self.blooms.get(start..).and_then(|tail| tail.get(..span.len))
-            .ok_or(PagesError::Total { page: ROOT_PAGE, field: "reader bloom span" })).transpose()
-    }
-}
-
-/// Reusable per-page scratch buffers for merging non-compact `READERS` lists (Rule 11).
-/// Backed by the active allocation grant, cleared between cells, and never allocates `out_blooms`
-/// unless a cell actually carries a non-`None` `ModBloom`.
-struct ReaderScratch {
-    out_names: CapVec<Name>,
-    out_blooms: CapVec<ModBloom>,
-}
-
-impl ReaderScratch {
-    fn guarded(alloc: Alloc<'_>) -> LinearGuard<Self, impl FnOnce(Self)> {
-        let value = Self { out_names: CapVec::new(), out_blooms: CapVec::new() };
-        LinearGuard::new(value, move |v: Self| {
-            v.out_names.drop_with(alloc);
-            v.out_blooms.drop_with(alloc);
-        })
-    }
-}
-
-/// Flat scratch arena holding all merged `READERS` `TaskId`s (4 B/reader) and sparse blooms
-/// for one page in compact `TaskTable` mode.
-struct MergedIdsArena {
-    ids: CapVec<TaskId>,
-    blooms: CapVec<ModBloom>,
-}
-
-impl MergedIdsArena {
-    fn guarded(alloc: Alloc<'_>) -> LinearGuard<Self, impl FnOnce(Self)> {
-        let value = Self { ids: CapVec::new(), blooms: CapVec::new() };
-        LinearGuard::new(value, move |v: Self| {
-            v.ids.drop_with(alloc);
-            v.blooms.drop_with(alloc);
-        })
-    }
-
-    fn ids_of(&self, span: MergedReaderSpan) -> Option<&[TaskId]> {
-        self.ids.get(span.start..)?.get(..span.len)
+    fn values_of(&self, span: MergedReaderSpan) -> Option<&[T]> {
+        self.values.get(span.start..)?.get(..span.len)
     }
 
     fn blooms_of(&self, span: MergedReaderSpan) -> Result<Option<&[ModBloom]>, PagesError> {
@@ -1674,11 +1643,11 @@ fn merge_one_reader_names(
     base_entry: Option<(&VerifiedPage<'_>, &[u8])>,
     edits: Option<crate::readers::Edits<'_>>,
     bloom_edits: Option<&SMap<'_, (CellId, Name), Option<ModBloom>>>,
-    scratch: &mut ReaderScratch,
-    arena: &mut MergedNamesArena,
+    scratch: &mut ReaderColumns<Name>,
+    arena: &mut ReaderColumns<Name>,
 ) -> Result<Option<MergedReaderSpan>, PagesError> using alloc: Alloc<'_> {
-    scratch.out_names.clear();
-    scratch.out_blooms.clear();
+    scratch.values.clear();
+    scratch.blooms.clear();
 
     let min_name = Name::new(Kind::Units, ContentId([0u8; 32]));
     let cell_bloom_edits = bloom_edits.filter(|map| {
@@ -1714,43 +1683,30 @@ fn merge_one_reader_names(
             if let Some(ref mut ch_iter) = ch {
                 while ch_iter.peek().is_some_and(|item| item.0 < reader) {
                     if let Some((name, true)) = ch_iter.next() {
-                        push_reader(name, None, &mut scratch.out_names, &mut scratch.out_blooms);
+                        push_reader(name, None, &mut scratch.values, &mut scratch.blooms);
                     }
                 }
                 if ch_iter.peek().is_some_and(|item| item.0 == reader) {
                     if let Some((name, true)) = ch_iter.next() {
-                        push_reader(name, old_b, &mut scratch.out_names, &mut scratch.out_blooms);
+                        push_reader(name, old_b, &mut scratch.values, &mut scratch.blooms);
                     }
                 } else {
-                    push_reader(reader, old_b, &mut scratch.out_names, &mut scratch.out_blooms);
+                    push_reader(reader, old_b, &mut scratch.values, &mut scratch.blooms);
                 }
             } else {
-                push_reader(reader, old_b, &mut scratch.out_names, &mut scratch.out_blooms);
+                push_reader(reader, old_b, &mut scratch.values, &mut scratch.blooms);
             }
         }
     }
     if let Some(ch_iter) = ch {
         for (name, add) in ch_iter {
             if add {
-                push_reader(name, None, &mut scratch.out_names, &mut scratch.out_blooms);
+                push_reader(name, None, &mut scratch.values, &mut scratch.blooms);
             }
         }
     }
 
-    let len = scratch.out_names.len();
-    if len == 0 {
-        return Ok(None);
-    }
-    let start = arena.names.len();
-    arena.names.extend_from_slice(&scratch.out_names);
-    let bloom_start = if !scratch.out_blooms.is_empty() {
-        let bs = arena.blooms.len();
-        arena.blooms.extend_from_slice(&scratch.out_blooms);
-        Some(bs)
-    } else {
-        None
-    };
-    Ok(Some(MergedReaderSpan { id, start, len, bloom_start }))
+    Ok(arena.append(id, &scratch.values, &scratch.blooms))
 }
 
 /// Merge one cell's old compact `BEP7` `READERS` entry with `edits` + `bloom_edits` directly in
@@ -1763,7 +1719,7 @@ fn merge_one_reader_ids(
     bloom_edits: Option<&SMap<'_, (CellId, Name), Option<ModBloom>>>,
     tasks: &TaskTable<'_>,
     scratch: &mut CompactReaderScratch,
-    arena: &mut MergedIdsArena,
+    arena: &mut ReaderColumns<TaskId>,
 ) -> Result<Option<MergedReaderSpan>, PagesError> using alloc: Alloc<'_> {
     scratch.edit_ids.clear();
     scratch.bloom_overrides.clear();
@@ -1887,20 +1843,7 @@ fn merge_one_reader_ids(
         }
     }
 
-    let len = scratch.out_ids.len();
-    if len == 0 {
-        return Ok(None);
-    }
-    let start = arena.ids.len();
-    arena.ids.extend_from_slice(&scratch.out_ids);
-    let bloom_start = if !scratch.out_blooms.is_empty() {
-        let bs = arena.blooms.len();
-        arena.blooms.extend_from_slice(&scratch.out_blooms);
-        Some(bs)
-    } else {
-        None
-    };
-    Ok(Some(MergedReaderSpan { id, start, len, bloom_start }))
+    Ok(arena.append(id, &scratch.out_ids, &scratch.out_blooms))
 }
 
 // A lazy store lookup may defer row validation. A merge consumes every
@@ -2203,7 +2146,7 @@ where
 
     let count = 1usize << new_bits;
     // Buffers borrow the merged reader arena, so drop them first on every exit.
-    let mut merged_arena = MergedNamesArena::guarded(alloc.local());
+    let mut merged_arena = ReaderColumns::guarded(alloc.local());
     let mut bufs = job_buffer(count, alloc);
     for _ in 0..count {
         let page = PageBuf::new_in(alloc);
@@ -2352,7 +2295,7 @@ where
     }
 
     // 8. READERS (merged into one flat arena with reusable scratch, zero per-cell Vec or Option<ModBloom> bloat).
-    let mut reader_scratch = ReaderScratch::guarded(alloc.local());
+    let mut reader_scratch = ReaderColumns::guarded(alloc.local());
     let mut merged_readers_store = guarded_column(0, alloc.local());
     with alloc = alloc.local() {
         let mut updates = work.readers.iter().peekable();
@@ -2394,7 +2337,7 @@ where
     // Bind merged reader slices into `bufs`.
     for &(pidx, span) in merged_readers_store.iter() {
         let buf = bufs.get_mut(bep7::sat_usize(pidx)).ok_or(PagesError::Magic { page: pidx })?;
-        let names = merged_arena.names_of(span).ok_or(PagesError::Magic { page: pidx })?;
+        let names = merged_arena.values_of(span).ok_or(PagesError::Magic { page: pidx })?;
         buf.push_merged_reader(span.id, names, merged_arena.blooms_of(span)?);
     }
 
@@ -2685,8 +2628,8 @@ fn merge_page<'a>(
             }
         }
         // 7. READERS — merged via one reusable scratch + flat arena (zero per-cell bump accumulation).
-        let mut reader_scratch = ReaderScratch::guarded(alloc);
-        names_arena = MergedNamesArena::guarded(alloc);
+        let mut reader_scratch = ReaderColumns::guarded(alloc);
+        names_arena = ReaderColumns::guarded(alloc);
         let mut merged_spans = guarded_column(change.readers.len(), alloc);
         let mut reader_slots = guarded_column(section_cap(READERS), alloc);
         {
@@ -2748,7 +2691,7 @@ fn merge_page<'a>(
                         let &span = merged_spans.get(i).ok_or(PagesError::Magic { page: index })?;
                         sec.push(EntrySource::ReadersNames {
                             id: span.id,
-                            names: names_arena.names_of(span).ok_or(PagesError::Magic { page: index })?,
+                            names: names_arena.values_of(span).ok_or(PagesError::Magic { page: index })?,
                             blooms: names_arena.blooms_of(span)?,
                         });
                     }
@@ -2936,7 +2879,7 @@ fn merge_page<'a>(
     }
 
     let mut reader_scratch = CompactReaderScratch::guarded(alloc);
-    ids_arena = MergedIdsArena::guarded(alloc);
+    ids_arena = ReaderColumns::guarded(alloc);
     let mut merged_spans = guarded_column(change.readers.len(), alloc);
     let mut reader_keyed = guarded_column(section_cap(READERS), alloc);
     if let Some(bp) = base {
@@ -2982,7 +2925,7 @@ fn merge_page<'a>(
                     let &span = merged_spans.get(i).ok_or(PagesError::Magic { page: index })?;
                     sec.push(EntrySource::ReadersIds {
                         id: span.id,
-                        ids: ids_arena.ids_of(span).ok_or(PagesError::Magic { page: index })?,
+                        ids: ids_arena.values_of(span).ok_or(PagesError::Magic { page: index })?,
                         blooms: ids_arena.blooms_of(span)?,
                     });
                 }

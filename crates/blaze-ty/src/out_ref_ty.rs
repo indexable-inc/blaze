@@ -19,6 +19,8 @@
 
 use core::fmt;
 
+use blaze_int::Cast;
+
 use crate::ids::Ty;
 
 /// Type of a write-only output reference parameter (`&out T` or `&out [T]`).
@@ -234,14 +236,15 @@ impl Iterator for FieldInitIter {
             return None;
         }
         let tz = self.remaining.trailing_zeros();
-        let idx = u8::try_from(tz).expect("nonzero field mask has at most 127 trailing zeros");
+        // The mask is a nonzero u128, so its lowest set bit lies in 0..128.
+        let idx = Cast::<u32, u8>::truncate(tz);
         self.remaining &= self.remaining - 1;
         Some(idx)
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = usize::try_from(self.remaining.count_ones()).expect("at most 128 fields");
+        let n = Cast::<u32, usize>::widen(self.remaining.count_ones());
         (n, Some(n))
     }
 }
@@ -897,10 +900,17 @@ mod tests {
     };
     use crate::ids::{Ty, UintTy};
 
+    fn full_fields(count: u8) -> InitState {
+        let Some(mask) = super::FieldInitMask::all(count) else {
+            panic!("invalid field count {count}");
+        };
+        InitState::PartialFields(mask)
+    }
+
     #[test]
     fn full_field_masks_do_not_prove_slice_initialization() {
         let slice = OutRefTy::Slice(Ty::uint(UintTy::U32));
-        let fields = InitState::PartialFields(super::FieldInitMask::all(1).unwrap());
+        let fields = full_fields(1);
         assert!(super::PlacementProof::certify(slice, fields).is_err());
         assert!(transition_finish_slice(slice, fields, 7).is_err());
     }
@@ -909,15 +919,15 @@ mod tests {
     #[should_panic(expected = "incompatible &out state")]
     fn unwind_never_drops_slice_from_field_mask() {
         let slice = OutRefTy::Slice(Ty::uint(UintTy::U32));
-        let fields = InitState::PartialFields(super::FieldInitMask::all(1).unwrap());
+        let fields = full_fields(1);
         UnwindDropPlan::for_state(slice, fields);
     }
 
     #[test]
     fn full_masks_retain_field_bounds_until_validated() {
         let single = OutRefTy::Single(Ty::uint(UintTy::U32));
-        let one = InitState::PartialFields(super::FieldInitMask::all(1).unwrap());
-        let two = InitState::PartialFields(super::FieldInitMask::all(2).unwrap());
+        let one = full_fields(1);
+        let two = full_fields(2);
         assert!(join_states(one, two).is_err());
         assert!(super::check_read_field(one, 1).is_err());
         assert!(super::transition_assign_field(single, one, 1, 2).is_err());
@@ -1079,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn field_init_mask_tracks_up_to_128_fields_and_rejects_double_init() {
+    fn field_init_mask_tracks_up_to_128_fields_and_rejects_double_init() -> Result<(), OutRefError> {
         use super::{
             FieldInitMask, MAX_TRACKED_FIELDS, check_read_field, transition_move_out_field,
             transition_write_field,
@@ -1092,7 +1102,7 @@ mod tests {
         let single = OutRefTy::Single(elem);
 
         // 3-field struct initialized out of order: field 2, then field 0, then field 1.
-        let s1 = transition_write_field(single, InitState::Uninit, 2, 3).unwrap();
+        let s1 = transition_write_field(single, InitState::Uninit, 2, 3)?;
         let InitState::PartialFields(m1) = s1 else {
             panic!("expected PartialFields, got {s1:?}");
         };
@@ -1119,7 +1129,7 @@ mod tests {
         assert!(m1.iter_initialized().eq([2]));
 
         // Initialize field 0 -> fields {0, 2} initialized, field 1 still missing.
-        let s2 = transition_write_field(single, s1, 0, 3).unwrap();
+        let s2 = transition_write_field(single, s1, 0, 3)?;
         let InitState::PartialFields(m2) = s2 else {
             panic!("expected PartialFields, got {s2:?}");
         };
@@ -1134,7 +1144,7 @@ mod tests {
         assert_eq!(join_states(s1, s2), Err(OutRefError::NotInitializedOnExit));
 
         // Initialize final field 1 -> automatically promotes to `InitState::Init`!
-        let s3 = transition_write_field(single, s2, 1, 3).unwrap();
+        let s3 = transition_write_field(single, s2, 1, 3)?;
         assert_eq!(s3, InitState::Init);
         assert_eq!(check_exit_state(single, s3), InitPathVerdict::DefinitelyInit);
         assert_eq!(
@@ -1143,19 +1153,20 @@ mod tests {
         );
 
         // Moving out field 1 returns to `PartialFields({0, 2})`.
-        let s4 = transition_move_out_field(s3, 1, 3).unwrap();
+        let s4 = transition_move_out_field(s3, 1, 3)?;
         assert_eq!(s4, s2);
 
         // 128-field boundary: initialize all 128 fields one by one.
         let mut cur = InitState::Uninit;
         for f in 0..MAX_TRACKED_FIELDS {
-            cur = transition_write_field(single, cur, f, MAX_TRACKED_FIELDS).unwrap();
+            cur = transition_write_field(single, cur, f, MAX_TRACKED_FIELDS)?;
         }
         assert_eq!(cur, InitState::Init);
+        Ok(())
     }
 
     #[test]
-    fn placement_proof_certifies_whole_slice_and_piecewise_only_when_complete() {
+    fn placement_proof_certifies_whole_slice_and_piecewise_only_when_complete() -> Result<(), OutRefError> {
         use super::{FieldInitMask, PlacementKind, PlacementProof};
 
         let elem = Ty::uint(UintTy::U64);
@@ -1167,7 +1178,8 @@ mod tests {
             PlacementProof::certify(single, InitState::Uninit),
             Err(OutRefError::NotInitializedOnExit)
         );
-        let partial = FieldInitMask::empty(2).unwrap().set_field(0).unwrap();
+        let Some(empty) = FieldInitMask::empty(2) else { panic!("two fields must fit") };
+        let partial = empty.set_field(0)?;
         assert_eq!(
             PlacementProof::certify(single, InitState::PartialFields(partial)),
             Err(OutRefError::NotInitializedOnExit)
@@ -1178,20 +1190,21 @@ mod tests {
         );
 
         // Completed whole-slot, slice, and piecewise states mint sealed Rule-74 PlacementProofs.
-        let whole_proof = PlacementProof::certify(single, InitState::Init).unwrap();
+        let whole_proof = PlacementProof::certify(single, InitState::Init)?;
         assert_eq!(whole_proof.elem_ty(), elem);
         assert_eq!(whole_proof.kind(), PlacementKind::WholeSlot);
         assert!(!whole_proof.is_piecewise());
         assert!(whole_proof.allows_direct_slot_lowering());
 
-        let slice_proof = PlacementProof::certify(slice, InitState::Init).unwrap();
+        let slice_proof = PlacementProof::certify(slice, InitState::Init)?;
         assert_eq!(slice_proof.kind(), PlacementKind::Slice);
 
-        let full = partial.set_field(1).unwrap();
-        let pw_proof = PlacementProof::certify_piecewise(single, full).unwrap();
+        let full = partial.set_field(1)?;
+        let pw_proof = PlacementProof::certify_piecewise(single, full)?;
         assert_eq!(pw_proof.elem_ty(), elem);
         assert_eq!(pw_proof.kind(), PlacementKind::PiecewiseFields { field_count: 2 });
         assert!(pw_proof.is_piecewise());
         assert!(pw_proof.allows_direct_slot_lowering());
+        Ok(())
     }
 }

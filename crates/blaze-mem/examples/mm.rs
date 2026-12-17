@@ -78,7 +78,8 @@ fn main() -> Result<(), String> {
     // Bound both fetch_add counters before starting workers, even on hosts with over 256 CPUs.
     let total = threads.checked_mul(NODES_PER_THREAD).ok_or("node count overflow")?;
     let column = total.max(NODE_CAPACITY).checked_mul(NODE_BYTES).ok_or("column size overflow")?;
-    let rows = total.div_ceil(ROW_EVERY).checked_mul(ROW_PAGE).ok_or("heap size overflow")?;
+    let row_count = total / ROW_EVERY + usize::from(total % ROW_EVERY != 0);
+    let rows = row_count.checked_mul(ROW_PAGE).ok_or("heap size overflow")?;
     let nodes = Region::reserve(column, Tag::Query).map_err(|err| format!("node column: {err:?}"))?;
     let heap = Region::reserve(rows.max(HEAP_BYTES), Tag::Query).map_err(|err| format!("row heap: {err:?}"))?;
     let next_node = AtomicUsize::new(0);

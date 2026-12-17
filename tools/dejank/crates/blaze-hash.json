@@ -196,6 +196,7 @@
     "H313 static six-rule audit. Fold and SipHash use checked splits and array patterns. Map cleanup uses a private Stage-0 unwind guard, and shared tables use explicit pointers. Kept Index failures for absent keys or entries, capacity and allocation failures in infallible operations, and the shared shard lock stall guard. The internal_features allowance applies only to tests. No compilation or tests run.",
     "H437 static source audit including tests. RegionVec 0→0, macro_rules! 17→0, as casts 0→0. RedundantAutoDerive covers 29 trait entries on 9 structs, including the two unit states, six option types and OccupiedError. Keep explicit Rust derives until the edition switch. Compilation, tests, lint execution and linked parity unchecked.",
     "H484 static audit. No #4316 expansion defect found. Reviewed probe termination, tombstone accounting, table layouts and unwind paths. Corrected a pre-existing model test assumption. Compilation and tests unchecked in Horde mode.",
-    "H523 LLM-first whole-port: glob imports 2->0, unwrap/expect 33->0, numeric as casts 14->0, finite-enum wildcards ->0. Static review only; no builds or tests run."
+    "H523 LLM-first whole-port: glob imports 2->0, unwrap/expect 33->0, numeric as casts 14->0, finite-enum wildcards ->0. Static review only; no builds or tests run.",
+    "H557 Migrated cost probes to capability vectors with unwind cleanup. Preserved allocator-specific hash tests and raw reclamation. Updated shard and batch tests for Stage 0. Static review only."
   ]
 }

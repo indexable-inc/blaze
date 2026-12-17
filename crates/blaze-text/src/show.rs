@@ -153,6 +153,13 @@ impl<T: Show, A: Allocator> Show for Vec<T, A> {
     }
 }
 
+impl<T: Show> Show for blaze_own::cap::Vec<T> {
+    #[inline]
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.as_slice().show(out);
+    }
+}
+
 impl<T: Show, A: Allocator> Show for VecDeque<T, A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.byte(b'[').join(self.iter(), ", ").byte(b']');

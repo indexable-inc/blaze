@@ -814,7 +814,7 @@ impl Params {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Edition, HeaderError, impl_delegate_expr, impl_header, impl_may_dangle_params};
 
     #[test]
     fn may_dangle_requires_unsafe_and_a_bare_attribute() {

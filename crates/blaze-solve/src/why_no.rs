@@ -331,7 +331,8 @@ impl<'a> NoLog<'a> {
                 }
             }
         };
-        fold_tuples(&mut steps);
+        let len = fold_tuples(&mut steps);
+        steps.truncate(len);
         WhyNo { steps, leaf }
     }
 }
@@ -339,10 +340,10 @@ impl<'a> NoLog<'a> {
 /// A closure's captures and a future's interior are each one tuple goal under the goal of the
 /// closure or future: the step to the tuple and the step to its element are one step, the
 /// capture or slot ([`Reached::Capture`], [`Reached::CoroutineSlot`]).
-pub(crate) fn fold_tuples(steps: &mut Vec<WhyStep, Alloc<'_>>) {
+pub(crate) fn fold_tuples(steps: &mut [WhyStep]) -> usize {
     let mut written = 0usize;
     for i in 0..steps.len() {
-        let Some(mut step) = steps.get(i).copied() else { return };
+        let Some(mut step) = steps.get(i).copied() else { return written };
         if let Reached::TupleElement { index } = step.reached {
             if let Some(prev) = written.checked_sub(1).and_then(|j| steps.get(j)).map(|s| s.reached) {
                 if let Reached::Captures { closure } = prev {
@@ -354,11 +355,11 @@ pub(crate) fn fold_tuples(steps: &mut Vec<WhyStep, Alloc<'_>>) {
                 }
             }
         }
-        let Some(slot) = steps.get_mut(written) else { return };
+        let Some(slot) = steps.get_mut(written) else { return written };
         *slot = step;
         written += 1;
     }
-    steps.truncate(written);
+    written
 }
 
 #[cfg(test)]

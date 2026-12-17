@@ -25,7 +25,7 @@ use crate::scratch::{Guarded, vector};
 use blaze_tokens::{TokenRange, Tokens};
 use parser::{
     Step,
-    SyntaxKind::{self, *},
+    SyntaxKind::{self, ATTR, FIELD_EXPR, SOURCE_FILE},
     TopEntryPoint,
 };
 

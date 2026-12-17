@@ -15,7 +15,7 @@ use blaze_build_script::instr::OutputLimits;
 use blaze_build_script::outputs::{FileLimits, OutputsRef};
 use blaze_fetch::PackView;
 use blaze_manifest::lock::{Lock, LockId};
-use blaze_own::{Alloc, Bump};
+use blaze_own::{Alloc, Bump, cap::Vec};
 use blaze_scope::task::Serial;
 use blaze_toolchain::Shelf;
 use blaze_unit_graph::{CfgAtom, Resolver, Scratch, StdIs, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
@@ -1110,9 +1110,11 @@ fn a_failed_correction_read_preserves_the_pack_refusal() {
         Err(err) => panic!("verified pack: {err:?}"),
     };
     let unit = StdBox::leak(StdBox::new(unit(lock(), "util", UnitKind::Lib, false, RUST21, &[], None)));
-    let mut corrected = GuardedVec::new_in(g());
+    let bump = b();
+    let mut corrected = crate::Scoped::new(Vec::new(), bump.alloc());
     let mut used = GuardedVec::new_in(g());
-    let Err(error) = crate::correct_pack(row, pack, 1, "", unit, &mut corrected, &mut used, b()) else { panic!("refused read") };
+    let result = crate::correct_pack(row, pack, 1, "", unit, &mut corrected, &mut used, bump);
+    let Err(error) = result else { panic!("refused read") };
     assert!(matches!(error, WorldError::Correction { why, .. } if why.contains("src/lib.rs") && why.contains("Submodule")));
     assert!(corrected.is_empty() && used.is_empty());
 }

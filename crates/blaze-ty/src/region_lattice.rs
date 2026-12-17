@@ -37,7 +37,7 @@ use core::fmt;
 
 use blaze_own::Alloc;
 
-use crate::guarded::GuardedVec;
+use blaze_own::cap::Vec;
 use crate::ids::{Region, Ty, ix};
 use crate::memo::Memo;
 use crate::region_ty::{LexicalRegionId, MAX_WALK_DEPTH, MAX_WALK_STEPS, WalkLimit, walk_regions};
@@ -366,13 +366,20 @@ impl ParentRegion {
 /// and [`RegionLattice::check_outlives`] iteratively with zero recursion and zero ambient heap.
 pub struct RegionLattice<'a> {
     rows: Memo<'a>,
-    parents: GuardedVec<'a, ParentRegion>,
+    parents: Vec<ParentRegion>,
+    alloc: Alloc<'a>,
+}
+
+impl Drop for RegionLattice<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc { self.parents.clear_and_free(); }
+    }
 }
 
 impl<'a> RegionLattice<'a> {
     /// Creates an empty lattice rooted at Program.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Self { rows: Memo::new_in(alloc), parents: GuardedVec::new_in(alloc) }
+        Self { rows: Memo::new_in(alloc), parents: Vec::new(), alloc }
     }
 
     fn lookup(&self, child: ParentRegion) -> Option<ParentRegion> {
@@ -383,8 +390,8 @@ impl<'a> RegionLattice<'a> {
         match self.rows.get(child.key()) {
             Some(row) => self.parents[ix(row)] = parent,
             None => {
-                let row = u32::try_from(self.parents.len()).expect("region parent table exhausted");
-                self.parents.push(parent);
+                let Ok(row) = u32::try_from(self.parents.len()) else { panic!("region parent table exhausted") };
+                with alloc = self.alloc { self.parents.push(parent); }
                 self.rows.insert(child.key(), row);
             }
         }
@@ -691,30 +698,19 @@ impl OwnedCheck {
         lattice: &RegionLattice<'_>,
         regions: &[RegionTier],
     ) -> OwnershipClass {
-        if regions.is_empty() {
-            return OwnershipClass::Owned;
-        }
-        let mut shortest_scoped: Option<RegionTier> = None;
-        let mut disjoint_peer: Option<RegionTier> = None;
-        for &r in regions {
-            if matches!(r, RegionTier::Program) {
-                continue;
-            }
-            match shortest_scoped {
-                None => shortest_scoped = Some(r),
-                Some(prev) => match lattice.meet(prev, r) {
-                    Some(tighter) => shortest_scoped = Some(tighter),
-                    None => {
-                        if disjoint_peer.is_none() {
-                            disjoint_peer = Some(r);
-                        }
-                    }
-                },
-            }
-        }
-        match shortest_scoped {
-            None => OwnershipClass::ProgramBorrowed,
-            Some(shortest) => OwnershipClass::ScopedBorrowed { shortest, disjoint_peer },
+        regions.iter().fold(OwnershipClass::Owned, |class, &r| Self::include(lattice, class, r))
+    }
+
+    fn include(lattice: &RegionLattice<'_>, class: OwnershipClass, r: RegionTier) -> OwnershipClass {
+        use OwnershipClass::{Owned, ProgramBorrowed, ScopedBorrowed};
+        match class {
+            Owned | ProgramBorrowed if r == RegionTier::Program => ProgramBorrowed,
+            Owned | ProgramBorrowed => ScopedBorrowed { shortest: r, disjoint_peer: None },
+            ScopedBorrowed { .. } if r == RegionTier::Program => class,
+            ScopedBorrowed { shortest, disjoint_peer } => match lattice.meet(shortest, r) {
+                Some(tighter) => ScopedBorrowed { shortest: tighter, disjoint_peer },
+                None => ScopedBorrowed { shortest, disjoint_peer: disjoint_peer.or(Some(r)) },
+            },
         }
     }
 
@@ -759,15 +755,15 @@ impl OwnedCheck {
         mut resolve_region: impl FnMut(Region) -> RegionTier,
         alloc: Alloc<'_>,
     ) -> Result<OwnershipClass, RegionLatticeError> {
-        let mut regions = GuardedVec::with_capacity_in(8, alloc);
+        let mut class = OwnershipClass::Owned;
         walk_regions(tys, root, alloc, |region| {
-            regions.push(resolve_region(region));
+            class = Self::include(lattice, class, resolve_region(region));
             false
         }).map_err(|error| match error {
             WalkLimit::Depth => RegionLatticeError::DepthLimitExceeded { max_depth: MAX_WALK_DEPTH },
             WalkLimit::Steps => RegionLatticeError::StepLimitExceeded { max_steps: MAX_WALK_STEPS },
         })?;
-        Ok(Self::classify_regions(lattice, regions.as_slice()))
+        Ok(class)
     }
 }
 
@@ -958,7 +954,7 @@ mod tests {
         let h = heap();
         let mut lattice = RegionLattice::new_in(h.alloc());
         let parent = RegionTier::Local { id: 1, parent: ParentRegion::Module(ModuleScopeId(3)) };
-        lattice.register_local(2, parent.as_parent()).unwrap();
+        assert_eq!(lattice.register_local(2, parent.as_parent()), Ok(()));
         let child = lattice.resolve_parent(ParentRegion::Local(2));
         assert_eq!(lattice.join(parent, child), parent);
         assert_eq!(lattice.join(child, parent), parent);
@@ -970,19 +966,19 @@ mod tests {
         let mut lattice = RegionLattice::new_in(h.alloc());
         // Forward references become a long chain when their parents arrive.
         for i in 0..70 {
-            lattice.register_local(i, ParentRegion::Local(i + 1)).unwrap();
+            assert_eq!(lattice.register_local(i, ParentRegion::Local(i + 1)), Ok(()));
         }
         assert!(matches!(
             lattice.register_local(70, ParentRegion::Local(0)),
             Err(RegionLatticeError::DepthLimitExceeded { .. })
         ));
         let module = RegionTier::Module(ModuleScopeId(3));
-        lattice.register_local(70, module.as_parent()).unwrap();
+        assert_eq!(lattice.register_local(70, module.as_parent()), Ok(()));
         let leaf = lattice.resolve_parent(ParentRegion::Local(0));
         let ancestor = lattice.resolve_parent(ParentRegion::Local(69));
         assert!(lattice.outlives(ancestor, leaf));
         assert_eq!(lattice.enclosing_module(leaf), Some(ModuleScopeId(3)));
-        lattice.register_local(71, ancestor.as_parent()).unwrap();
+        assert_eq!(lattice.register_local(71, ancestor.as_parent()), Ok(()));
         assert_eq!(lattice.join(leaf, lattice.resolve_parent(ParentRegion::Local(71))), ancestor);
         assert!(matches!(lattice.register_local(69, ParentRegion::Local(68)),
             Err(RegionLatticeError::ParentCycle { .. })));

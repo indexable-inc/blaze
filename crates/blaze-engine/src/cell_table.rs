@@ -1,10 +1,10 @@
 //! The cell index shared by a phase's workers. A view borrows it immutably. Insertion,
 //! replacement, removal and growth all require an exclusive borrow on the engine thread.
 
-use blaze_own::{AllocFailure, LinearGuard, SharedAlloc, brand::replace_linear, cap::Vec};
+use blaze_own::{AllocFailure, SharedAlloc, brand::replace_linear, cap::Vec};
 
 use crate::engine::CellId;
-use crate::last::{guard_column, guarded_column};
+use crate::last::guard_column;
 
 /// Fold whole little-endian words of a subject or selector in wire order.
 #[inline(always)]
@@ -151,13 +151,11 @@ impl<'a, V> CellTable<'a, V> {
         self.get(id).is_some()
     }
 
-    fn replace_slots(&mut self, slots: Vec<Slot>) {
-        let cap = self.alloc.local();
-        let mut slots = guard_column(slots, cap);
+    fn replace_slots(&mut self, mut slots: Vec<Slot>) {
         for slot in self.slots.iter().filter(|slot| slot.row != usize::MAX) {
             place(&mut slots, *slot);
         }
-        with alloc = cap { replace_linear(&mut self.slots, LinearGuard::dismiss(slots)).free() };
+        with alloc = self.alloc.local() { replace_linear(&mut self.slots, slots).free() };
     }
 
     fn next_size(&self) -> usize {
@@ -258,10 +256,10 @@ impl<'a, V> CellTable<'a, V> {
 
     fn sorted_index(&self) -> Vec<usize> {
         let cap = self.alloc.local();
-        let mut order = guarded_column(self.len(), cap);
+        let mut order = with alloc = cap { Vec::with_capacity(self.len()) };
         with alloc = cap { order.extend_from_iter(0..self.len()) };
         order.sort_unstable_by_key(|&at| self.rows.get(at).map(|row| &row.0));
-        LinearGuard::dismiss(order)
+        order
     }
 
     pub(crate) fn finish_order(&mut self) {
@@ -409,7 +407,8 @@ mod tests;
 
 #[cfg(test)]
 mod into_present_tests {
-    use super::{CellId, CellTable, guarded_column};
+    use super::{CellId, CellTable};
+    use crate::last::guarded_column;
     use crate::test_support::Require;
     use blaze_drive::cells::Cell;
     use blaze_drive::key::{Kind, Name};

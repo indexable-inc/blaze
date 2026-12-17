@@ -684,7 +684,10 @@ fn word(bytes: &[u8], index: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BpTree, BpTreeBuilder, BpTreeError, BpTreeView, Guarded, HEADER, Layout, MAGIC, Vec,
+        guard,
+    };
     use crate::syntax::wide;
     use crate::scratch::vector;
 

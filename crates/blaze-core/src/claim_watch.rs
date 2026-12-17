@@ -369,12 +369,15 @@ mod tests {
         crate::ok(watch.claimed(At(0), TaskId(0), 0, Nanos(0)));
         let calls = core::cell::Cell::new(0u64);
         let alloc = heap().alloc();
-        let mut out = LinearGuard::new(cap::Vec::<Hung>::new(), |v| v.drop_with(alloc));
-        with alloc = alloc {
-            crate::ok(watch.tick(Nanos(0), |_| Nanos(calls.replace(calls.get() + 1)), &mut out));
-        }
+        let mut out = cap::Vec::<Hung>::new();
+        let tick = with alloc = alloc {
+            watch.tick(Nanos(0), |_| Nanos(calls.replace(calls.get() + 1)), &mut out)
+        };
+        let count = out.len();
+        out.drop_with(alloc);
+        crate::ok(tick);
         assert_eq!(calls.get(), 1);
-        assert_eq!(out.len(), 1);
+        assert_eq!(count, 1);
     }
 
     /// "claim_watch: 1 hung at 50 ms; plant caught" (the scenario half): nothing at 49 ms,

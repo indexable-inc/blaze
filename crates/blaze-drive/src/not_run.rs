@@ -64,19 +64,17 @@ pub fn by_cause(failures: &[TaskFailure], alloc: Alloc<'_>) -> Result<Vec<NotRun
     let sorted = with alloc = alloc { waited_pairs(failures) }?;
     let pairs = LinearGuard::new(sorted, |v: Vec<(Cause, Name)>| v.drop_with(alloc));
     let mut result = LinearGuard::new(Vec::new(), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
-    let mut remaining = pairs.iter().copied().peekable();
-    while let Some((cause, name)) = remaining.next() {
-        let mut waited = LinearGuard::new(Vec::new(), |v: Vec<Name>| v.drop_with(alloc));
-        with alloc = alloc { waited.try_push(name) }.map_err(|error| NotRunError::Alloc(error.why))?;
-        while matches!(remaining.peek(), Some(pair) if pair.0 == cause) {
-            if let Some((_, next)) = remaining.next() {
-                if waited.last() != Some(&next) {
-                    with alloc = alloc { waited.try_push(next) }.map_err(|error| NotRunError::Alloc(error.why))?;
-                }
+    for &(cause, name) in pairs.iter() {
+        if let Some(group) = result.last_mut().filter(|group| group.cause == cause) {
+            if group.waited.last() != Some(&name) {
+                with alloc = alloc { group.waited.try_push(name) }.map_err(|error| NotRunError::Alloc(error.why))?;
             }
+            continue;
         }
-        let group = NotRun { cause, waited: LinearGuard::dismiss(waited) };
-        let pushed = with alloc = alloc { result.try_push(group) };
+        // Reserve before creating the list so insertion cannot allocate while it is unowned.
+        with alloc = alloc { result.try_reserve(1) }.map_err(NotRunError::Alloc)?;
+        let waited = with alloc = alloc { Vec::try_from_slice(&[name]) }.map_err(NotRunError::Alloc)?;
+        let pushed = with alloc = alloc { result.try_push(NotRun { cause, waited }) };
         if let Err(refused) = pushed {
             refused.value.drop_with(alloc);
             return Err(NotRunError::Alloc(refused.why));

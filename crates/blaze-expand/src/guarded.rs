@@ -64,9 +64,8 @@ impl<'a, T> GuardedVec<'a, T> {
     }
 
     pub(crate) fn try_reserve(&mut self, additional: usize, table: Table) -> Result<(), StreamError> {
-        crate::limit::check_table::<T>(self.len(), additional, table)?;
         with alloc = self.0.1 {
-            self.0.0.try_reserve(additional).map_err(|_| StreamError::TooLarge { table })
+            crate::limit::reserve_table(&mut self.0.0, additional, table)
         }
     }
 

@@ -25,13 +25,17 @@
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
 use core::hash::BuildHasher;
-use std::{hint::black_box, time::Instant};
+use std::{
+    hint::black_box,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    time::Instant,
+};
 
 use blaze_hash::{
     DigestKey, DigestState, FixedState, KeyHash, Map, MapOpts, OrderMap, OrderMapOpts, PlainKey,
     digest_word, fold_part,
 };
-use blaze_own::{Alloc, Heap, Vec};
+use blaze_own::{Alloc, DropWith, Heap, cap::Vec};
 
 /// A 32-byte digest, uniform, as `blaze_ids::ContentId` is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,23 +103,35 @@ fn id_of(at: u64) -> Id {
     Id { kind, subject: digest_of(at / 64), cell }
 }
 
-/// `items` in an order unlike their own (a multiplicative walk of the indices), so a lookup
-/// does not read the entries in the order they were put.
-fn shuffled<'a, T: Copy>(items: &[T], alloc: Alloc<'a>) -> Vec<T, Alloc<'a>> {
-    let n = items.len();
-    let mut out = Vec::with_capacity_in(n, alloc);
-    // Odd and not a multiple of five, so a unit modulo every size here (powers of ten): the
-    // walk is a permutation.
-    if n == 0 {
-        return out;
+/// Generate probes in lookup order, without keeping a second copy in insertion order.
+fn with_probes<R>(len: usize, alloc: Alloc<'_>, measure: impl FnOnce(&[Digest], &[Id]) -> R) -> R {
+    let Ok(n) = u64::try_from(len) else {
+        panic!("probe count exceeds u64");
+    };
+    assert!(n > 0, "a lookup pass needs keys");
+    // Coprime to every size measured (powers of ten), so the walk is a permutation.
+    let step = 0x9e37_79b9u64 % n;
+    let mut digests = Vec::new();
+    let mut ids = Vec::new();
+    // Only teardown observes the buffers after an allocation or measurement panics.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        with alloc = alloc {
+            digests.reserve(len);
+            ids.reserve(len);
+            let mut at = 0u64;
+            for _ in 0..len {
+                digests.push(digest_of(at));
+                ids.push(id_of(at));
+                at = if at >= n - step { at - (n - step) } else { at + step };
+            }
+        };
+        measure(digests.as_slice(), ids.as_slice())
+    }));
+    (digests, ids).drop_with(alloc);
+    match result {
+        Ok(value) => value,
+        Err(payload) => resume_unwind(payload),
     }
-    let step = 0x9e37_79b9usize % n;
-    let mut at = 0;
-    for _ in 0..n {
-        out.push(items[at]);
-        at = if at >= n - step { at - (n - step) } else { at + step };
-    }
-    out
 }
 
 /// ns a call of `look` over `keys`, best of five passes of about 2^22 calls.
@@ -145,15 +161,6 @@ fn main() {
     let alloc = heap.alloc();
     println!("entries | key | table on | ns a hit | ns a hash");
     for len in [1_000usize, 100_000, 1_000_000] {
-        let mut digests = Vec::with_capacity_in(len, alloc);
-        let mut ids = Vec::with_capacity_in(len, alloc);
-        for at in (0u64..).take(len) {
-            digests.push(digest_of(at));
-            ids.push(id_of(at));
-        }
-        let (digests, ids) = (digests.as_slice(), ids.as_slice());
-        let (ask_digests, ask_ids) = (shuffled(digests, alloc), shuffled(ids, alloc));
-
         let room = Some(len);
         let mut plain = OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: room });
         let mut opaque = OrderMap::new(OrderMapOpts { hasher: FixedState, alloc, capacity: room });
@@ -161,39 +168,41 @@ fn main() {
             Map::new(MapOpts { hasher: FixedState, alloc, capacity: room });
         let mut by_word: Map<Id, u32, DigestState, Alloc<'_>> =
             Map::new(MapOpts { hasher: DigestState, alloc, capacity: room });
-        for (at, (digest, id)) in (0u32..).zip(digests.iter().zip(ids)) {
-            plain.insert(*digest, at);
-            opaque.insert(Opaque(*digest), at);
-            by_hash.insert(*id, at);
-            by_word.insert(*id, at);
+        for at in (0u32..).take(len) {
+            let digest = digest_of(u64::from(at));
+            let id = id_of(u64::from(at));
+            plain.insert(digest, at);
+            opaque.insert(Opaque(digest), at);
+            by_hash.insert(id, at);
+            by_word.insert(id, at);
         }
 
-        let rows = [
+        let rows = with_probes(len, alloc, |ask_digests, ask_ids| [
             (
                 "Digest",
                 "FixedState, by bytes",
-                ns_each(&ask_digests, |key| plain.get(key).is_some()),
-                ns_each(&ask_digests, |key| KeyHash::<Digest>::hash_key(&FixedState, key) & 1 == 0),
+                ns_each(ask_digests, |key| plain.get(key).is_some()),
+                ns_each(ask_digests, |key| KeyHash::<Digest>::hash_key(&FixedState, key) & 1 == 0),
             ),
             (
                 "Digest",
                 "FixedState, by Hash (before)",
-                ns_each(&ask_digests, |key| opaque.get(&Opaque(*key)).is_some()),
-                ns_each(&ask_digests, |key| FixedState.hash_one(Opaque(*key)) & 1 == 0),
+                ns_each(ask_digests, |key| opaque.get(&Opaque(*key)).is_some()),
+                ns_each(ask_digests, |key| FixedState.hash_one(Opaque(*key)) & 1 == 0),
             ),
             (
                 "Id",
                 "FixedState, by Hash (today)",
-                ns_each(&ask_ids, |key| by_hash.get(key).is_some()),
-                ns_each(&ask_ids, |key| FixedState.hash_one(key) & 1 == 0),
+                ns_each(ask_ids, |key| by_hash.get(key).is_some()),
+                ns_each(ask_ids, |key| FixedState.hash_one(key) & 1 == 0),
             ),
             (
                 "Id",
                 "DigestState, by word",
-                ns_each(&ask_ids, |key| by_word.get(key).is_some()),
-                ns_each(&ask_ids, |key| KeyHash::<Id>::hash_key(&DigestState, key) & 1 == 0),
+                ns_each(ask_ids, |key| by_word.get(key).is_some()),
+                ns_each(ask_ids, |key| KeyHash::<Id>::hash_key(&DigestState, key) & 1 == 0),
             ),
-        ];
+        ]);
         for (key, table, hit, hash) in rows {
             println!("{len:>9} | {key:<6} | {table:<28} | {hit:>7.2} | {hash:>6.2}");
         }

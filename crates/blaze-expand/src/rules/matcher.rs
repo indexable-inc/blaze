@@ -91,10 +91,10 @@ pub(crate) struct Bindings {
 impl<'a> DropWith<Alloc<'a>> for Bindings {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.roots.drop_with(alloc);
-        self.nodes.drop_with(alloc);
-        self.fragments.drop_with(alloc);
-        self.children.drop_with(alloc);
+        let _children = guard(self.children, alloc);
+        let _fragments = guard(self.fragments, alloc);
+        let _nodes = guard(self.nodes, alloc);
+        let _roots = guard(self.roots, alloc);
     }
 }
 
@@ -361,22 +361,22 @@ pub(crate) struct Buffers {
 impl<'a> DropWith<Alloc<'a>> for Buffers {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.cur_items.drop_with(alloc);
-        self.next_items.drop_with(alloc);
-        self.bb_items.drop_with(alloc);
-        self.eof_items.drop_with(alloc);
-        self.error_items.drop_with(alloc);
-        self.ups.drop_with(alloc);
-        self.entries.drop_with(alloc);
-        self.iterations.drop_with(alloc);
-        self.fragments.drop_with(alloc);
-        self.metas.drop_with(alloc);
-        self.stack.drop_with(alloc);
-        self.order.drop_with(alloc);
-        self.slots.drop_with(alloc);
-        self.touched.drop_with_alloc_elems(alloc);
-        self.lists.drop_with(alloc);
-        self.links.drop_with(alloc);
+        let _links = guard(self.links, alloc);
+        let _lists = guard(self.lists, alloc);
+        let _touched = super::Elements(self.touched, alloc);
+        let _slots = guard(self.slots, alloc);
+        let _order = guard(self.order, alloc);
+        let _stack = guard(self.stack, alloc);
+        let _metas = guard(self.metas, alloc);
+        let _fragments = guard(self.fragments, alloc);
+        let _iterations = guard(self.iterations, alloc);
+        let _entries = guard(self.entries, alloc);
+        let _ups = guard(self.ups, alloc);
+        let _error_items = guard(self.error_items, alloc);
+        let _eof_items = guard(self.eof_items, alloc);
+        let _bb_items = guard(self.bb_items, alloc);
+        let _next_items = guard(self.next_items, alloc);
+        let _cur_items = guard(self.cur_items, alloc);
     }
 }
 

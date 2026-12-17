@@ -8,9 +8,7 @@
 //! every level of a shared DAG.
 
 use blaze_int::Int;
-use blaze_own::Alloc;
-
-use crate::guarded::GuardedVec;
+use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::hash;
 
@@ -22,14 +20,21 @@ struct Slot {
 }
 
 pub(crate) struct Memo<'a> {
-    slots: GuardedVec<'a, Slot>,
+    slots: Vec<Slot>,
+    alloc: Alloc<'a>,
     gen_now: u32,
     len: usize,
 }
 
+impl Drop for Memo<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.slots, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> Memo<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Memo<'a> {
-        Memo { slots: GuardedVec::new_in(alloc), gen_now: 1, len: 0 }
+        Memo { slots: Vec::new(), alloc, gen_now: 1, len: 0 }
     }
 
     /// Forgets every entry.
@@ -100,15 +105,13 @@ impl Memo<'_> {
     /// Moves every entry to a table of `cap` slots.
     #[cold]
     fn grow_to(&mut self, cap: usize) {
-        let alloc = self.slots.allocator();
-        let mut slots = GuardedVec::new_in(alloc);
-        slots.resize(cap, Slot::default());
-        let old = core::mem::replace(&mut self.slots, slots);
+        let slots = with alloc = self.alloc { Vec::from_elem(Slot::default(), cap) };
+        let old = crate::guarded::guard(blaze_own::replace_linear(&mut self.slots, slots), self.alloc);
         let was = self.gen_now;
         self.gen_now = 1;
         self.len = 0;
         let mask = cap - 1;
-        for s in old.iter() {
+        for s in old.0.iter() {
             if s.generation != was {
                 continue;
             }

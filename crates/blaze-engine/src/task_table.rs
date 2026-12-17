@@ -42,6 +42,7 @@ use blaze_own::cap::Vec as CapVec;
 use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec};
 
 use crate::engine::{CellId, SVec};
+use crate::last::guard_column;
 use crate::pages::{Got, PagesError, ROOT_PAGE, Sealed};
 use crate::readers::NameKey;
 
@@ -812,7 +813,7 @@ impl<'a> TaskTable<'a> {
     /// Builds a canonical [`TaskTable`] from `names`, sorting and deduplicating strictly ascending
     /// so every builder produces byte-identical `BEX2` chunks (Rule 25).
     pub fn from_names(names: impl IntoIterator<Item = Name>, alloc: SharedAlloc<'a>) -> Result<Self, PagesError> {
-        let mut sorted = LinearGuard::new(CapVec::new(), |v: CapVec<Name>| v.drop_with(alloc.local()));
+        let mut sorted = guard_column(CapVec::new(), alloc.local());
         with alloc = alloc.local() {
             for name in names {
                 sorted.try_push(name).map_err(|r| PagesError::allocation(ROOT_PAGE, "sorted tasks", r.why))?;
@@ -1179,10 +1180,10 @@ impl<'a> TaskTable<'a> {
             let need_chunks = cell_ids.chunks(CELL_CHUNK_SIZE).len();
             let sorted_tasks_usize = crate::pages::bep7::sat_usize(self.sorted_tasks);
             let local = self.alloc.local();
-            let mut offsets = LinearGuard::new(
+            let mut offsets = guard_column(
                 with alloc = local { CapVec::try_from_elem(0u32, sorted_tasks_usize.saturating_add(1)) }
                     .map_err(|why| PagesError::allocation(ROOT_PAGE, "cold offsets", why))?,
-                |v: CapVec<u32>| v.drop_with(local),
+                local,
             );
             // Guard every staged column until the order check succeeds. Swapping
             // transfers the buffers without copying cells or leaving two owners.
@@ -1191,10 +1192,10 @@ impl<'a> TaskTable<'a> {
                     .map_err(|why| PagesError::allocation(ROOT_PAGE, "cold chunks", why))?,
                 |v: CapVec<CapVec<(TaskId, Cell)>>| v.drop_with_alloc_elems(local),
             );
-            let mut cur_cells = LinearGuard::new(
+            let mut cur_cells = guard_column(
                 with alloc = local { CapVec::try_with_capacity(cell_ids.len().min(CELL_CHUNK_SIZE)) }
                     .map_err(|why| PagesError::allocation(ROOT_PAGE, "cold cells", why))?,
-                |v: CapVec<(TaskId, Cell)>| v.drop_with(local),
+                local,
             );
 
             let mut tid_cursor = 0u32;
@@ -2107,10 +2108,11 @@ impl Drop for TaskEdit<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CELL_CHUNK_SIZE, CapVec, Cell, CellId, CellNo, ContentId, DropWith, Key, Kind, LinearGuard,
+        CELL_CHUNK_SIZE, Cell, CellId, CellNo, ContentId, Key, Kind,
         NAME_BYTES, Name, PagesError, ROOT_PAGE, Sealed, SharedAlloc, TASK_CHUNK_HEAD, TASK_CHUNK_SIZE,
         TOMBSTONE_BYTES, TaskChunk, TaskId, TaskTable, TaskTablePlant, content_key,
     };
+    use crate::last::guarded_column;
     use crate::test_support::Require;
 
     #[test]
@@ -2400,10 +2402,7 @@ mod tests {
     #[test]
     fn bulk_intern_cold_warm_tombstone_and_decode_parity() {
         let alloc = blaze_own::testing::heap().shared();
-        let mut names = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(4_300) },
-            |v: CapVec<Name>| v.drop_with(alloc.local()),
-        );
+        let mut names = guarded_column::<Name>(4_300, alloc.local());
         // 1. Small Kind (<= 16 items, bits == 0 direct search).
         for i in 0u32..8 {
             with alloc = alloc.local() { names.push(Name::new(Kind::Units, ContentId::of("w16b units", &i.to_le_bytes()))); }
@@ -2428,10 +2427,7 @@ mod tests {
 
         // Build cells spanning > 1 cell chunk (8,500+ cells), including one task with 64 cells
         // straddling the 8,192 chunk boundary (exercises both > LINEAR_CELL_SCAN_MAX and cross-chunk search).
-        let mut cell_ids = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(8_600) },
-            |v: CapVec<CellId>| v.drop_with(alloc.local()),
-        );
+        let mut cell_ids = guarded_column::<CellId>(8_600, alloc.local());
         for (idx, &owner) in names.iter().enumerate() {
             let per_task = if idx == 4_090 { 64 } else { 2 };
             for c in 0u32..per_task {
@@ -2443,10 +2439,7 @@ mod tests {
         }
         cell_ids.sort_unstable();
         cell_ids.dedup();
-        let mut cell_refs = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(cell_ids.len()) },
-            |v: CapVec<&CellId>| v.drop_with(alloc.local()),
-        );
+        let mut cell_refs = guarded_column::<&CellId>(cell_ids.len(), alloc.local());
         with alloc = alloc.local() { cell_refs.extend_from_iter(cell_ids.iter()); }
 
         // Incremental reference table.
@@ -2470,10 +2463,7 @@ mod tests {
         assert_eq!(bulk.cell_count(), inc.cell_count());
 
         // Cold bulk table using `(TaskId, Cell)` slice path.
-        let mut pairs = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(cell_ids.len()) },
-            |v: CapVec<(TaskId, Cell)>| v.drop_with(alloc.local()),
-        );
+        let mut pairs = guarded_column::<(TaskId, Cell)>(cell_ids.len(), alloc.local());
         for cid in cell_ids.iter() {
             let tid = inc.id_of(cid.of).require("tid");
             with alloc = alloc.local() { pairs.push((tid, cid.cell)); }
@@ -2653,10 +2643,7 @@ mod tests {
         let n_tasks = 225_000usize;
         let n_cells = 350_000usize;
         let kinds = [Kind::FileItems, Kind::Signature, Kind::BodyCheck, Kind::Code, Kind::ImplBucket];
-        let mut names = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(n_tasks) },
-            |v: CapVec<Name>| v.drop_with(alloc.local()),
-        );
+        let mut names = guarded_column::<Name>(n_tasks, alloc.local());
         for i in 0..n_tasks {
             let i_u64 = u64::try_from(i).unwrap_or(0);
             let mut h = i_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
@@ -2673,10 +2660,7 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        let mut cell_ids = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(n_cells) },
-            |v: CapVec<CellId>| v.drop_with(alloc.local()),
-        );
+        let mut cell_ids = guarded_column::<CellId>(n_cells, alloc.local());
         for i in 0..n_cells {
             let i_u64 = u64::try_from(i).unwrap_or(0);
             let owner = names[(i.wrapping_mul(7919)) % names.len()];
@@ -2687,10 +2671,7 @@ mod tests {
         }
         cell_ids.sort_unstable();
         cell_ids.dedup();
-        let mut cell_refs = LinearGuard::new(
-            with alloc = alloc.local() { CapVec::with_capacity(cell_ids.len()) },
-            |v: CapVec<&CellId>| v.drop_with(alloc.local()),
-        );
+        let mut cell_refs = guarded_column::<&CellId>(cell_ids.len(), alloc.local());
         with alloc = alloc.local() { cell_refs.extend_from_iter(cell_ids.iter()); }
 
         // Incremental reference

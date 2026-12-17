@@ -25,8 +25,7 @@ use core::fmt;
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::Entry;
 use blaze_manifest::lock::LockId;
-use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, String};
+use blaze_own::{Alloc, AllocFailure, String};
 use edition::{Edition, PackageEdition};
 
 use crate::resolve::unit_cfg;
@@ -487,9 +486,8 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
     let host_has_test = r.skip_platform()?;
     let n = r.count(38)?;
     let mut units: Scratch<'a, ScannedUnit<'b>> = r.column(n)?;
-    let release = move |v: CapVec<&'b str>| v.drop_with(alloc);
-    let mut req_scratch = LinearGuard::new(CapVec::new(), release);
-    let mut feat_scratch = LinearGuard::new(CapVec::new(), release);
+    let mut req_scratch = crate::scratch(alloc);
+    let mut feat_scratch = crate::scratch(alloc);
     for index in 0..n {
         let _package = r.u32()?;
         let name = r.str_ref()?;
@@ -512,7 +510,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
                 }
                 let nr = r.count(4)?;
                 with alloc = alloc {
-                    req_scratch.try_reserve(nr).map_err(|error| r.allocation(error, "cannot allocate feature scan"))?;
+                    req_scratch.values_mut().try_reserve(nr).map_err(|error| r.allocation(error, "cannot allocate feature scan"))?;
                     for _ in 0..nr {
                         let required = r.str_ref()?;
                         // Resolution::required_off already checked dep/feature before
@@ -546,7 +544,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
         } else {
             feat_scratch.clear();
             with alloc = alloc {
-                feat_scratch.try_reserve(nf).map_err(|error| r.allocation(error, "cannot allocate feature scan"))?;
+                feat_scratch.values_mut().try_reserve(nf).map_err(|error| r.allocation(error, "cannot allocate feature scan"))?;
                 for _ in 0..nf {
                     feat_scratch.push(r.str_ref()?);
                 }
@@ -556,7 +554,7 @@ pub fn scan_units<'b, 'a>(bytes: &'b [u8], alloc: Alloc<'a>) -> Result<Scratch<'
             if !feat_scratch.as_slice().windows(2).all(|pair| matches!(pair, [a, b] if a <= b)) {
                 feat_scratch.as_mut_slice().sort_unstable();
             }
-            req_scratch.iter().all(|f| feat_scratch.binary_search(f).is_ok())
+            req_scratch.iter().all(|f| feat_scratch.as_slice().binary_search(f).is_ok())
         };
         let kind = match (simple_kind, extra_info) {
             (Some(k), None) => k,

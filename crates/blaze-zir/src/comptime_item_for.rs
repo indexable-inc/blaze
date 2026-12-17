@@ -26,7 +26,7 @@ use blaze_blake3::Hasher;
 use blaze_comptime::prim_lists::PrimListKind;
 use blaze_comptime::{strip_raw_ident, validate_ident};
 use blaze_own::cap::{Box as CapBox, BrandedVec, String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard, TextHead};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, TextHead};
 use parser::{
     Edition, Extensions, LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint,
     word_kind,
@@ -269,10 +269,7 @@ fn try_extract_item_for_blocks<'a>(
     if view.extensions.is_none() {
         return Ok(CapVec::new());
     }
-    let mut out = LinearGuard::new(
-        CapVec::<ZirItemComptimeForBlock<'a>>::new(),
-        move |v: CapVec<ZirItemComptimeForBlock<'a>>| v.drop_with(alloc),
-    );
+    let mut out = scratch::vector::<ZirItemComptimeForBlock<'a>>(alloc);
 
     let invalid = ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("invalid instruction or token columns in comptime for"),
@@ -429,7 +426,7 @@ fn try_extract_item_for_blocks<'a>(
             token_range: toks,
         }).map_err(|refused| refused.why)?;
     }
-    Ok(LinearGuard::dismiss(out))
+    Ok(out.into_inner())
 }
 
 /// Parses and validates an item-level `comptime for` binding (`T`, `_`, or `(U, S)`).
@@ -505,17 +502,13 @@ pub fn expand_item_comptime_for_to_slab(
     if extensions.is_none() {
         return Err(ItemComptimeForError::ExtensionsDisabled);
     }
-    let mut rendered = LinearGuard::new(
-        CapString::new(),
-        move |s: CapString| s.drop_with(alloc),
-    );
+    let mut rendered = scratch::string(alloc);
     let mut iter_count = 0usize;
     BrandedAlloc::scope(alloc, |cx| {
         expand_block_into(cx, block, edition, extensions, 0, &mut iter_count, &mut rendered)
     })?;
 
     let slab = lower_and_validate_expanded_slab(rendered.as_str(), edition, extensions, block.verification)?;
-    let slab = LinearGuard::new(slab, move |s: ZirSlab| s.drop_with(alloc));
 
     let top_level_count = count_top_level_items(slab.view());
     if top_level_count > MAX_ITEM_FOR_EXPANDED {
@@ -526,11 +519,9 @@ pub fn expand_item_comptime_for_to_slab(
     }
     let digest = compute_slab_expansion_digest(slab.view());
 
-    let finished_source = LinearGuard::dismiss(rendered);
-    let finished_slab = LinearGuard::dismiss(slab);
     Ok(ExpandedItemForSlab {
-        source: finished_source,
-        slab: finished_slab,
+        source: rendered.into_inner(),
+        slab: slab.into_inner(),
         expanded_block_count: 1,
         expanded_item_count: top_level_count,
         digest,
@@ -562,9 +553,9 @@ pub fn expand_file_item_comptime_fors(
         return Ok(ExpandedFileItemFors::Unchanged);
     }
 
-    let mut out = LinearGuard::new(
+    let mut out = scratch::guard(
         CapString::try_with_capacity(source.len().min(MAX_ITEM_FOR_BYTES))?,
-        move |s: CapString| s.drop_with(alloc),
+        alloc,
     );
     let mut cursor = 0usize;
     let expanded_block_count = blocks.len();
@@ -594,18 +585,19 @@ pub fn expand_file_item_comptime_fors(
     }
     out.try_push_str(source.get(cursor..).ok_or_else(invalid_block_range)?)?;
 
-    let slab = lower_and_validate_expanded_slab(out.as_str(), edition, extensions, initial.verification)?;
-    let slab = LinearGuard::new(slab, move |s: ZirSlab| s.drop_with(alloc));
+    let mut slab = lower_and_validate_expanded_slab(out.as_str(), edition, extensions, initial.verification)?;
 
     let digest = compute_slab_expansion_digest(slab.view());
+    // Allocate the box before transferring either buffer. An allocator may unwind
+    // before try_new can return the refused payload.
     let payload = ExpandedItemForSlab {
-        source: LinearGuard::dismiss(out),
-        slab: LinearGuard::dismiss(slab),
+        source: CapString::new(),
+        slab: ZirSlab { file: crate::ZirFile::empty(edition, extensions) },
         expanded_block_count,
         expanded_item_count,
         digest,
     };
-    let boxed = match CapBox::try_new(payload) {
+    let mut boxed = match CapBox::try_new(payload) {
         Ok(b) => b,
         Err(refused) => {
             refused.value.drop_with(alloc);
@@ -613,6 +605,8 @@ pub fn expand_file_item_comptime_fors(
         }
     };
 
+    blaze_own::swap_linear(&mut boxed.source, &mut *out);
+    blaze_own::swap_linear(&mut boxed.slab, &mut *slab);
     Ok(ExpandedFileItemFors::Expanded(boxed))
 }
 
@@ -647,14 +641,14 @@ fn before_block(source: &str, cursor: usize, range: RangeU32)
 
 /// Lowers `text` to a [`ZirSlab`], runs [`ZirView::validate`], and refuses any lexer/parser
 /// syntax error recorded in the surface `FileItems` outline (never silently accepting broken code).
-fn lower_and_validate_expanded_slab(
+fn lower_and_validate_expanded_slab<'a>(
     text: &str,
     edition: Edition,
     extensions: Extensions,
     verification: parser::VerificationEnabled,
-) -> Result<ZirSlab, ItemComptimeForError> using alloc: Alloc<'_> {
+) -> Result<scratch::Guarded<'a, ZirSlab>, ItemComptimeForError> using alloc: Alloc<'a> {
     let file = crate::lower::parse(text, edition, extensions, verification, true).map_err(parse_error_to_item_for_error)?;
-    let slab = LinearGuard::new(ZirSlab { file }, move |s: ZirSlab| s.drop_with(alloc));
+    let slab = scratch::guard(ZirSlab { file }, alloc);
     slab.view().validate().map_err(ParseError::record).map_err(parse_error_to_item_for_error)?;
     if let Some(fi) = slab.view().file_items() {
         if let Some(err) = fi.errors().next() {
@@ -663,7 +657,7 @@ fn lower_and_validate_expanded_slab(
             });
         }
     }
-    Ok(LinearGuard::dismiss(slab))
+    Ok(slab)
 }
 
 /// Recursively expands `block` (and any nested item-level `comptime for` inside its body) into `out`.
@@ -683,9 +677,9 @@ fn expand_block_into(
     }
 
     let binding = parse_item_for_binding(block.binding_text)?;
-    let rows = LinearGuard::new(
+    let rows = scratch::guard(
         resolve_type_rows(cx, block.iter_target, binding, edition, extensions, block.verification)?,
-        |v| v.free(cx),
+        cx,
     );
 
     let next_total = total_expanded.saturating_add(rows.len());
@@ -705,12 +699,12 @@ fn expand_block_into(
         return Err(ItemComptimeForError::EmptyTypeList);
     };
     let bindings = fill_bindings(binding, *first, &mut bindings_buf)?;
-    let sites = LinearGuard::new(
+    let sites = scratch::guard(
         substitution_sites(
             cx, block.body_text, bindings, edition, extensions, block.verification,
             TopEntryPoint::SourceFile,
         )?,
-        |v| v.free(cx),
+        cx,
     );
     for row in rows.as_slice() {
         let bindings = fill_bindings(binding, *row, &mut bindings_buf)?;
@@ -787,9 +781,9 @@ fn emit_with_outer_attrs(
         append_expansion(out, "\n")?;
         return Ok(());
     }
-    let lowered = LinearGuard::new(
+    let lowered = scratch::guard(
         crate::lower::parse(trimmed, edition, extensions, verification, true).map_err(parse_error_to_item_for_error)?,
-        move |f: crate::ZirFile| f.drop_with(alloc),
+        alloc,
     );
     let view = lowered.view();
     let mut emitted = false;
@@ -859,8 +853,8 @@ fn substitution_sites<'id>(
     };
     let input = lexed.to_input(edition);
     let output = entry.parse(Tokens::from(&input).with_extensions(extensions).with_verification(verification));
-    let mut stack = LinearGuard::new(BrandedVec::<ShadowScope>::new(), |v| v.free(cx));
-    let mut sites = LinearGuard::new(BrandedVec::<Substitution>::new(), |v| v.free(cx));
+    let mut stack = scratch::guard(BrandedVec::<ShadowScope>::new(), cx);
+    let mut sites = scratch::guard(BrandedVec::<Substitution>::new(), cx);
     let invalid = ItemComptimeForError::ExpandedLoweringFailed {
         detail: TextHead::of("inconsistent parser events in comptime for template"),
     };
@@ -1021,7 +1015,7 @@ fn substitution_sites<'id>(
     if !stack.is_empty() || at != lexed.len() {
         return Err(invalid);
     }
-    Ok(LinearGuard::dismiss(sites))
+    Ok(sites.into_inner())
 }
 
 /// Hygienically substitutes `(var_name, concrete_type)` pairs across `body`, preserving comments,
@@ -1047,13 +1041,10 @@ pub fn substitute_type_bindings(
     }
 
     BrandedAlloc::scope(alloc, |cx| {
-        let sites = LinearGuard::new(
-            substitution_sites(
-                cx, body, bindings, edition, Extensions::ALL_BLAZE,
-                parser::VerificationEnabled::Disabled, TopEntryPoint::MacroStmts,
-            )?,
-            |v| v.free(cx),
-        );
+        let sites = scratch::guard(substitution_sites(
+            cx, body, bindings, edition, Extensions::ALL_BLAZE,
+            parser::VerificationEnabled::Disabled, TopEntryPoint::MacroStmts,
+        )?, cx);
         render_substitutions(body, bindings, sites.as_slice(), out)
     })
 }
@@ -1064,30 +1055,26 @@ fn render_substitutions(
     sites: &[Substitution],
     out: &mut CapString,
 ) -> Result<(), ItemComptimeForError> using alloc: Alloc<'_> {
-    // Preserve the caller's prefix if any append fails.
-    let prefix = out.len();
-    let mut rollback = LinearGuard::new(out, move |buf: &mut CapString| buf.truncate(prefix));
-    let out = &mut **rollback;
-    let invalid = ItemComptimeForError::ExpandedLoweringFailed {
-        detail: TextHead::of("invalid comptime for substitution span or binding slot"),
-    };
-    let mut copied = 0;
-    for site in sites {
-        append_expansion(out, body.get(copied..site.start).ok_or(invalid)?)?;
-        body.get(site.start..site.end).ok_or(invalid)?;
-        let replacement = bindings.get(site.slot).ok_or(invalid)?.1;
-        if site.qualifier && needs_angle_brackets_before_colon2(replacement) {
-            append_expansion(out, "<")?;
-            append_expansion(out, replacement)?;
-            append_expansion(out, ">")?;
-        } else {
-            append_expansion(out, replacement)?;
+    scratch::try_append(out, |out| {
+        let invalid = ItemComptimeForError::ExpandedLoweringFailed {
+            detail: TextHead::of("invalid comptime for substitution span or binding slot"),
+        };
+        let mut copied = 0;
+        for site in sites {
+            append_expansion(out, body.get(copied..site.start).ok_or(invalid)?)?;
+            body.get(site.start..site.end).ok_or(invalid)?;
+            let replacement = bindings.get(site.slot).ok_or(invalid)?.1;
+            if site.qualifier && needs_angle_brackets_before_colon2(replacement) {
+                append_expansion(out, "<")?;
+                append_expansion(out, replacement)?;
+                append_expansion(out, ">")?;
+            } else {
+                append_expansion(out, replacement)?;
+            }
+            copied = site.end;
         }
-        copied = site.end;
-    }
-    append_expansion(out, body.get(copied..).ok_or(invalid)?)?;
-    LinearGuard::dismiss(rollback);
-    Ok(())
+        append_expansion(out, body.get(copied..).ok_or(invalid)?)
+    })
 }
 
 /// One resolved row of concrete type spellings for a single `comptime for` iteration.
@@ -1158,7 +1145,7 @@ fn resolve_type_rows<'id, 'a>(
     }
 
     let expected_arity = binding.arity();
-    let mut rows = LinearGuard::new(BrandedVec::<TypeRow<'a>>::new(), |v| v.free(cx));
+    let mut rows = scratch::guard(BrandedVec::<TypeRow<'a>>::new(), cx);
 
     if let Some(rest) = target.strip_prefix('[') {
         let inner = rest.strip_suffix(']')
@@ -1168,9 +1155,9 @@ fn resolve_type_rows<'id, 'a>(
         if inner.is_empty() {
             return Err(ItemComptimeForError::EmptyTypeList);
         }
-        let raw_elems = LinearGuard::new(
+        let raw_elems = scratch::guard(
             split_top_level_commas(cx, inner, edition, None)?,
-            |v| v.free(cx),
+            cx,
         );
         if raw_elems.is_empty() {
             return Err(ItemComptimeForError::EmptyTypeList);
@@ -1198,9 +1185,9 @@ fn resolve_type_rows<'id, 'a>(
                             element: TextHead::of(elem),
                         });
                     }
-                    let parts = LinearGuard::new(
+                    let parts = scratch::guard(
                         split_top_level_commas(cx, tup_inner, edition, Some((expected_arity, elem)))?,
-                        |v| v.free(cx),
+                        cx,
                     );
                     let mut elems = [""; MAX_ITEM_FOR_TUPLE_ARITY];
                     for (slot, &part) in elems.iter_mut().zip(parts.as_slice()) {
@@ -1212,7 +1199,7 @@ fn resolve_type_rows<'id, 'a>(
                 }
             }
         }
-        return Ok(LinearGuard::dismiss(rows));
+        return Ok(rows.into_inner());
     }
 
     if let Some(kind) = PrimListKind::from_name(target) {
@@ -1227,7 +1214,7 @@ fn resolve_type_rows<'id, 'a>(
             rows.try_push(cx, TypeRow::single(ty_name))
                 .map_err(|refused| refused.why)?;
         }
-        return Ok(LinearGuard::dismiss(rows));
+        return Ok(rows.into_inner());
     }
 
     if is_const_path_like(target, edition) {
@@ -1309,7 +1296,7 @@ fn split_top_level_commas<'id, 'a>(
     if lexed.errors().next().is_some() {
         return Err(ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) });
     }
-    let mut out = LinearGuard::new(BrandedVec::<&'a str>::new(), |v| v.free(cx));
+    let mut out = scratch::guard(BrandedVec::<&'a str>::new(), cx);
     let element = |start: usize, end: usize| inner.get(start..end).ok_or_else(|| {
         ItemComptimeForError::NonTypeElement { element: TextHead::of(inner) }
     });
@@ -1361,7 +1348,7 @@ fn split_top_level_commas<'id, 'a>(
         return Err(ItemComptimeForError::TooManyExpandedItems { count, max: limit });
     }
 
-    Ok(LinearGuard::dismiss(out))
+    Ok(out.into_inner())
 }
 
 /// Validates that `elem` is a syntactically valid concrete Rust/Blaze type (supporting Blaze
@@ -1611,7 +1598,13 @@ mod tests {
     use blaze_comptime::prim_lists::PRIM_TYPE_NAMES;
     use parser::BlazeEdition;
 
-    use super::*;
+    use super::{
+        Alloc, CapString, DropWith, Edition, ExpandedFileItemFors, ItemComptimeForError,
+        ItemForBinding, ItemKind, MAX_ITEM_FOR_NESTING, TextHead, count_top_level_items,
+        expand_file_item_comptime_fors, expand_item_comptime_for_to_slab,
+        extract_item_comptime_for_blocks, lower_file, parse_item_for_binding,
+        substitute_type_bindings,
+    };
     use crate::scratch::{guard, string};
     use crate::{ItemIdx, extract_impl_receiver_name};
 

@@ -606,7 +606,7 @@ mod tests {
 
     fn fmt_display(v: &impl core::fmt::Display) -> FixedString<256> {
         let mut out = FixedString::new();
-        write!(&mut out, "{v}").expect("fits in FixedString<256>");
+        assert_eq!(write!(&mut out, "{v}"), Ok(()));
         out
     }
 
@@ -803,16 +803,15 @@ mod tests {
     }
 
     #[test]
-    fn check_numeric_refinement_ok_and_every_error_variant() {
+    fn check_numeric_refinement_ok_and_every_error_variant() -> Result<(), NumericContractError> {
         // Ok: strict F64 refines TENSOR_CORE_F32.
         let strict_f64 = NumericContract {
             accum: AccumTy::F64,
             flags: NumericFlags::STRICT,
             fast_exp_ulp: 0,
         };
-        let proof = check_numeric_refinement(strict_f64, NumericContract::TENSOR_CORE_F32)
-            .expect("strict F64 refines TENSOR_CORE_F32");
-        assert_eq!(proof, check_numeric_refinement(NumericContract::STRICT, NumericContract::STRICT).unwrap());
+        let proof = check_numeric_refinement(strict_f64, NumericContract::TENSOR_CORE_F32)?;
+        assert_eq!(proof, check_numeric_refinement(NumericContract::STRICT, NumericContract::STRICT)?);
 
         // Error 1: AccumPrecisionTooLow (Native < F32).
         assert_eq!(
@@ -861,6 +860,7 @@ mod tests {
             check_numeric_refinement(loose_ulp, NumericContract::TENSOR_CORE_F32),
             Err(NumericContractError::UlpBudgetExceeded { actual_ulp: 4, allowed_ulp: 2 })
         );
+        Ok(())
     }
 
     #[test]

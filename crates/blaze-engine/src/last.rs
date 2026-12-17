@@ -65,6 +65,14 @@ pub(crate) fn try_guarded_column<T: Copy>(
     Ok(guard_column(with alloc = alloc { Vec::try_with_capacity(capacity) }?, alloc))
 }
 
+pub(crate) fn collect_column<T: Copy>(
+    values: impl Iterator<Item = T>,
+) -> Result<Vec<T>, blaze_own::AllocFailure> using alloc: Alloc<'_> {
+    let mut out = guard_column(Vec::new(), alloc);
+    out.try_extend_from_iter(values)?;
+    Ok(LinearGuard::dismiss(out))
+}
+
 /// A row's fixed fields, as the last answer has them (its lists are asked apart).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LastRow {

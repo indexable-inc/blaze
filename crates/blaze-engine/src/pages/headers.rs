@@ -833,10 +833,10 @@ mod cold_fast_path_tests {
         last: Option<&HeaderPages>,
         alloc: SharedAlloc<'a>,
     ) -> Result<(HeaderPages, SVec<'a, (Key, SVec<'a, u8>)>), PagesError> {
-        let mut names: [SVec<'a, Name>; HeaderPages::COUNT] = core::array::from_fn(|_| SVec::new_in(alloc));
+        let mut names: [_; HeaderPages::COUNT] = core::array::from_fn(|_| guarded_column(0, alloc.local()));
         for name in kept.answer.rows.keys() {
             if let Some(index) = HeaderPages::slot(*name) {
-                names[index].push(*name);
+                with alloc = alloc.local() { names[index].push(*name) };
             }
         }
         let mut next = HeaderPages::default();
@@ -849,7 +849,7 @@ mod cold_fast_path_tests {
             shard_names.sort_unstable();
             shard_names.dedup();
             let mut changes = guarded_column(shard_names.len(), alloc.local());
-            for name in shard_names {
+            for &name in shard_names.iter() {
                 if let Some(row) = kept.answer.rows.get(&name) {
                     with alloc = alloc.local() { changes.push(HeaderChange::Set { name, row, record: kept.records.get(&name).copied() }) };
                 }

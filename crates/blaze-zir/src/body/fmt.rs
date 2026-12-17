@@ -13,7 +13,10 @@ use blaze_own::{Alloc, cap};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
 
-use crate::body::form::*;
+use crate::body::form::{
+    BodyRange, DiagKind, Expr, ExprId, FmtArg, FmtPiece, FormatArgs, List, Name, Node, PathRef,
+    SegKind, Segment, Why,
+};
 use crate::body::lit;
 use crate::body::machine::{Machine, V, idx};
 use crate::body::mark_site::offset_in;
@@ -770,7 +773,10 @@ fn parse_spec(mut s: &str, escapes: bool) -> Option<Spec<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Count, Expr, ExprId, FmtArg, FmtPiece, FormatArgs, MAX_FORMAT_DEPTH, Presentation,
+        SkipOptions, Why, fmt_spec, interpolation,
+    };
     use crate::body::{Cfg, CfgAnswer, Edition, NoModule, lower_body};
 
     struct Enabled;

@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use blaze_own::Alloc;
+use blaze_own::{DropWith, cap, replace_linear};
 
 use super::parse::{BoundA, CaseError, DeclA, Lt, ParamA, Parsed, PredA, TyA};
 use crate::assembly::Clause;
@@ -774,9 +774,15 @@ struct OpaqueRec {
 
 struct Bucket {
     impls: Vec<Def>,
-    columns: blaze_own::Vec<u8, Alloc<'static>>,
+    columns: cap::Vec<u8>,
     stride: u32,
     digest: u64,
+}
+
+impl Drop for Bucket {
+    fn drop(&mut self) {
+        replace_linear(&mut self.columns, cap::Vec::new()).drop_with(blaze_own::testing::heap().alloc());
+    }
 }
 
 /// A case's world.
@@ -1240,10 +1246,12 @@ impl World {
                 let portable = Portable { nodes: &self.table.nodes, lists: &self.table.lists };
                 let fps: Vec<prefilter::Fingerprint> =
                     list.iter().map(|d| prefilter::fingerprint_impl(portable, self.impls[d].args)).collect();
-                let mut columns = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
-                let stride = prefilter::columns_of(&fps, &mut columns);
                 let digest = prefilter::bucket_digest(list.iter().zip(&fps).map(|(&d, fp)| (d, self.impls[&d].digest, fp)));
-                self.buckets.insert((tr, s), Bucket { impls: list, columns, stride, digest });
+                let mut bucket = Bucket { impls: list, columns: cap::Vec::new(), stride: 0, digest };
+                bucket.stride = with alloc = blaze_own::testing::heap().alloc() {
+                    prefilter::columns_into(&fps, &mut bucket.columns)
+                };
+                self.buckets.insert((tr, s), bucket);
             }
         }
     }

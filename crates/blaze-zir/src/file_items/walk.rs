@@ -6,21 +6,23 @@
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::{
-    Attr, AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
+    AttrKind, AttrSpan, ErrorOrigin, Item, ItemDetail, ItemFlags, ItemIndex, Range, Rename,
     SyntaxError, WrittenVis,
 };
-use parser::{
-    Edition, LexedStr,
-    SyntaxKind::{self, *},
+use parser::SyntaxKind::{
+    self, ASSOC_ITEM_LIST, BANG, COLON, COLON2, CONST, CONST_KW, CRATE_KW, DOC_COMMENT, ENUM, ENUM_KW,
+    EOF, EQ, EXTERN_BLOCK, EXTERN_CRATE, EXTERN_ITEM_LIST, EXTERN_KW, FN, FN_KW, IDENT, IMPL, IMPL_KW,
+    INNER_DOC_COMMENT, ITEM_LIST, L_PAREN, MACHINE_DEF, MACHINE_KW, MACRO_CALL, MACRO_DEF,
+    MACRO_ITEMS, MACRO_KW, MACRO_RULES, MODULE, MOD_KW, NAME, NAME_REF, RECORD_FIELD_LIST, R_ANGLE,
+    SELF_KW, SELF_TYPE_KW, SOURCE_FILE, STAR, STATIC, STATIC_KW, STRING, STRUCT, STRUCT_KW,
+    SUPER_KW, TRAIT, TRAIT_KW, TUPLE_FIELD_LIST, TYPE_ALIAS, TYPE_KW, UNDERSCORE, UNION, UNION_KW,
+    UNSAFE_KW, USE, USE_KW, VARIANT_LIST,
 };
 
 use crate::lower::MAX_OPEN_NODES;
 use crate::scratch::vector;
-use crate::syntax::edition_byte;
 use self::rows::is_error_entry;
-use super::digest::{self, By, Feed, Keyed, Lexed, digest};
-use super::flags::Scan;
-use super::{Bodies, Compress, Outline};
+use super::{Outline, digest};
 
 /// What an entry is before the walk closes it.
 pub(super) const PLACEHOLDER: Item = Item {

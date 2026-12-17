@@ -672,19 +672,21 @@ impl ActionGraphBuilder {
             .as_mut_slice()
             .sort_unstable_by_key(|&(p, c)| (p.0, c.0));
         raw_edges.dedup();
-        let nodes = LinearGuard::new(nodes, |v: Vec<ActionNode>| v.drop_with(alloc));
-        let raw_edges = LinearGuard::new(raw_edges, |v: Vec<(ActionId, ActionId)>| v.drop_with(alloc));
+        // The graph owns every partially filled column through validation.
+        let mut graph = LinearGuard::new(
+            ActionGraph { nodes, offsets: Vec::new(), edges: Vec::new(), initial_in_degree: Vec::new() },
+            |graph: ActionGraph| graph.drop_with(alloc),
+        );
+        let ActionGraph { nodes, offsets, edges, initial_in_degree: degrees } = &mut *graph;
+        let raw_edges = crate::last::guard_column(raw_edges, alloc);
         let unique_edges = raw_edges.len();
         let edge_count = sched_count(unique_edges, "edges")?;
 
         // 3. Emit one sorted row per producer, including producers without outgoing edges.
         let offsets_cap = node_count.checked_add(1).ok_or(SchedError::TooManyNodes)?;
-        let offsets = Vec::try_with_capacity(offsets_cap).map_err(SchedError::AllocFailed)?;
-        let mut offsets = LinearGuard::new(offsets, |v: Vec<u32>| v.drop_with(alloc));
-        let edges = Vec::try_with_capacity(unique_edges).map_err(SchedError::AllocFailed)?;
-        let mut edges = LinearGuard::new(edges, |v: Vec<ActionId>| v.drop_with(alloc));
-        let degrees = Vec::try_with_capacity(node_count).map_err(SchedError::AllocFailed)?;
-        let mut degrees = LinearGuard::new(degrees, |v: Vec<u32>| v.drop_with(alloc));
+        offsets.try_reserve_exact(offsets_cap).map_err(SchedError::AllocFailed)?;
+        edges.try_reserve_exact(unique_edges).map_err(SchedError::AllocFailed)?;
+        degrees.try_reserve_exact(node_count).map_err(SchedError::AllocFailed)?;
         for _ in 0..node_count {
             degrees.try_push(0).map_err(|refused| SchedError::AllocFailed(refused.why))?;
         }
@@ -720,12 +722,7 @@ impl ActionGraphBuilder {
 
         // 4. Prevent-by-construction acyclicity proof via O(V + E) Kahn's walk.
         verify_acyclic(node_count, offsets.as_slice(), edges.as_slice(), degrees.as_slice())?;
-        Ok(ActionGraph {
-            nodes: LinearGuard::dismiss(nodes),
-            offsets: LinearGuard::dismiss(offsets),
-            edges: LinearGuard::dismiss(edges),
-            initial_in_degree: LinearGuard::dismiss(degrees),
-        })
+        Ok(LinearGuard::dismiss(graph))
     }
 }
 
@@ -767,9 +764,8 @@ fn verify_acyclic(
 ) -> Result<(), SchedError>
 using alloc: Alloc<'_> {
     let deg = Vec::try_from_slice(initial_in_degree).map_err(SchedError::AllocFailed)?;
-    let mut deg = LinearGuard::new(deg, |v: Vec<u32>| v.drop_with(alloc));
-    let queue = Vec::try_with_capacity(node_count).map_err(SchedError::AllocFailed)?;
-    let mut queue = LinearGuard::new(queue, |v: Vec<ActionId>| v.drop_with(alloc));
+    let mut deg = crate::last::guard_column(deg, alloc);
+    let mut queue = crate::last::try_guarded_column(node_count, alloc).map_err(SchedError::AllocFailed)?;
     for (idx, &d) in deg.as_slice().iter().enumerate() {
         if d == 0 {
             let id = sched_count(idx, "node index")?;
@@ -1603,7 +1599,7 @@ impl ActionScheduler {
         let p = cfg.workers;
         let nodes = graph.nodes();
         let rngs = with alloc = alloc { init_rngs(p, cfg.seed) }?;
-        let mut rngs = LinearGuard::new(rngs, |v: Vec<u64>| v.drop_with(alloc));
+        let mut rngs = crate::last::guard_column(rngs, alloc);
 
         let exec_ctx = ExecCtx { graph, executor, clock, state, plant };
         let mut consecutive_misses: u64 = 0;

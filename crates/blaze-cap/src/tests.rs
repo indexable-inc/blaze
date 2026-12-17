@@ -6,11 +6,11 @@
 #![blaze::sans_io]
 
 use blaze_own::testing::{Counting, FailAt, TestHeap};
-use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString, LinearGuard};
+use blaze_own::{Alloc, BrandedAlloc, Erased, FixedString};
 use blaze_sim::{Broke, Config, Tape, Verdict, broke, check, search};
 use blaze_text::Show;
 
-use crate::{CAP_DOMAIN_BITS, CapSet};
+use crate::{CAP_DOMAIN_BITS, CapSet, Scoped};
 use crate::attenuate::{
     CapabilityBroker, CrateCapabilityTable, CrateId, DenyReason, write_cap_denied,
 };
@@ -141,7 +141,7 @@ fn standalone_using_policy_budgets_do_not_invent_rules() {
         let fds = CapSet::FS.union(CapSet::NET).union(CapSet::PROC).union(CapSet::STDIO);
         for bits in 0..=CapSet::ALL.bits() {
             let caps = CapSet::from_bits(bits);
-            let mut policy = LinearGuard::new(CapabilityPolicy::for_caps(caps), |p| p.free(alloc));
+            let mut policy = Scoped::new(CapabilityPolicy::for_caps(caps), alloc);
             assert!(!policy.allow_all && policy.enforce_builtin_denies);
             assert!(policy.limits.max_fuel == pure.max_fuel);
             let memory = if caps.contains(CapSet::ALLOC) { dev } else { pure };
@@ -162,7 +162,7 @@ fn standalone_using_policy_budgets_do_not_invent_rules() {
 #[test]
 fn using_attenuation_filters_rules_and_preserves_denials() {
     run_leak_checked(|alloc| {
-        let mut parent = LinearGuard::new(CapabilityPolicy::allow_all(), |p| p.free(alloc));
+        let mut parent = Scoped::new(CapabilityPolicy::allow_all(), alloc);
         assert!(parent.granted_caps() == CapSet::ALL);
         parent.limits = ResourceLimits { max_memory_bytes: 0, max_fuel: 17, max_open_fds: 2 };
         ok(parent.allow_fs(ok(FsRule::new(FsAccess::Read, "/app")), alloc));
@@ -180,8 +180,7 @@ fn using_attenuation_filters_rules_and_preserves_denials() {
         ok(parent.deny_env(ok(EnvRule::new("TOKEN")), alloc));
         ok(parent.deny_proc(ok(ProcRule::new("sh")), alloc));
         for (_, domain) in CapSet::DOMAINS {
-            let child =
-                LinearGuard::new(ok(parent.attenuate_to_caps(domain, alloc)), |p| p.free(alloc));
+            let child = Scoped::new(ok(parent.attenuate_to_caps(domain, alloc)), alloc);
             assert!(!child.allow_all);
             assert!(child.granted_caps() == domain.difference(CapSet::ALLOC));
             let limits = CapabilityPolicy::limits_for_caps(domain);
@@ -200,8 +199,7 @@ fn using_attenuation_filters_rules_and_preserves_denials() {
         parent.allow_stdio = false;
         parent.allow_monotonic_clock = false;
         parent.allow_deterministic_rng = false;
-        let child =
-            LinearGuard::new(ok(parent.attenuate_to_caps(CapSet::ALL, alloc)), |p| p.free(alloc));
+        let child = Scoped::new(ok(parent.attenuate_to_caps(CapSet::ALL, alloc)), alloc);
         let rules = CapSet::FS.union(CapSet::NET).union(CapSet::ENV).union(CapSet::PROC);
         assert!(child.granted_caps() == rules);
     });
@@ -212,17 +210,13 @@ fn empty_attenuation_never_allocates_and_partial_copies_free_on_failure() {
     let erased = Erased::new(FailAt::never(Counting::new(TestHeap)));
     let faults = erased.inner();
     BrandedAlloc::scope(Alloc::of(&erased), |alloc| {
-        let mut parent = LinearGuard::new(
-            ok(CapabilityPolicy::workspace_dev_default("/app", alloc)),
-            |p| p.free(alloc),
-        );
+        let mut parent = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/app", alloc)), alloc);
         ok(parent.deny_proc(ok(ProcRule::new("sh")), alloc));
         parent.limits.max_fuel = 1;
         let start = faults.seen();
-        let pure = ok(parent.attenuate_to_caps(CapSet::NONE, alloc));
+        let pure = Scoped::new(ok(parent.attenuate_to_caps(CapSet::NONE, alloc)), alloc);
         assert!(pure.limits == ResourceLimits::pure_dependency().attenuate(parent.limits));
         assert!(pure.granted_caps() == CapSet::ALLOC && pure.proc_deny.is_empty());
-        pure.free(alloc);
         assert!(faults.seen() == start);
 
         ok(parent.attenuate_to_caps(CapSet::ALL, alloc)).free(alloc);
@@ -250,10 +244,7 @@ fn empty_attenuation_never_allocates_and_partial_copies_free_on_failure() {
 #[test]
 fn fs_segment_boundary_traversal_and_sensitive_paths() {
     run_leak_checked(|alloc| {
-        let mut policy = LinearGuard::new(
-            ok(CapabilityPolicy::workspace_dev_default("/app/data", alloc)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut policy = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/app/data", alloc)), alloc);
         // Explicit deny on `/app/data/private` (deny beats allow).
         ok(policy.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/app/data/private")), alloc));
 
@@ -265,9 +256,7 @@ fn fs_segment_boundary_traversal_and_sensitive_paths() {
                 panic!("failed to build CrateCapabilityTable");
             }
         };
-        let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
-            b.free(alloc);
-        });
+        let mut broker = Scoped::new(CapabilityBroker::new(table), alloc);
 
         // Allowed inside `/app/data`.
         assert!(broker.check_fs(CrateId::ROOT, FsAccess::Read, "/app/data").is_ok());
@@ -303,10 +292,7 @@ fn fs_segment_boundary_traversal_and_sensitive_paths() {
         assert!(err_env_local.reason == DenyReason::SensitivePathDenied(SensitivePathKind::DotEnv));
 
         // Even if `/` were explicitly allowed, built-in sensitive paths stay blocked.
-        let mut root_allowed = LinearGuard::new(
-            CapabilityPolicy::remote_run_default(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut root_allowed = Scoped::new(CapabilityPolicy::remote_run_default(), alloc);
         ok(root_allowed.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
         let t2 = match CrateCapabilityTable::new(
             CrateId::ROOT,
@@ -319,9 +305,7 @@ fn fs_segment_boundary_traversal_and_sensitive_paths() {
                 panic!("failed to build t2");
             }
         };
-        let mut b2 = LinearGuard::new(CapabilityBroker::new(t2), |b: CapabilityBroker<'_>| {
-            b.free(alloc);
-        });
+        let mut b2 = Scoped::new(CapabilityBroker::new(t2), alloc);
         assert!(
             must_err(b2.check_fs(CrateId::ROOT, FsAccess::Read, "/Users/alice/.ssh/id_ed25519"))
                 .reason
@@ -351,58 +335,32 @@ fn fs_segment_boundary_traversal_and_sensitive_paths() {
 #[test]
 fn cloud_metadata_ips_and_secret_env_blocking() {
     run_leak_checked(|alloc| {
-        let mut policy = LinearGuard::new(
-            CapabilityPolicy::remote_run_default(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
-        // Grant broad 169.254.0.0/16 and *.google.internal — metadata endpoints MUST still be denied!
-        ok(policy.allow_net(
-            NetRule::new(
-                NetKind::Connect,
-                HostPattern::CidrV4(ok(CidrV4::new([169, 254, 0, 0], 16))),
-                PortRange::any(),
-            ),
-            alloc,
-        ));
-        ok(policy.allow_net(
-            NetRule::new(
-                NetKind::Connect,
-                HostPattern::SuffixDomain(ok(FixedHost::from_suffix_domain("google.internal"))),
-                PortRange::any(),
-            ),
-            alloc,
-        ));
-        ok(policy.allow_net(
-            NetRule::new(
-                NetKind::Connect,
-                HostPattern::ExactHost(ok(FixedHost::from_host("fd00:ec2::254"))),
-                PortRange::any(),
-            ),
-            alloc,
-        ));
-        ok(policy.allow_net(
-            NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::single(8080)),
-            alloc,
-        ));
-
-        // Allow safe env and one explicitly allowlisted secret env.
-        ok(policy.allow_env(ok(EnvRule::new("TERM")), alloc));
-        ok(policy.allow_env(ok(EnvRule::new("EXPLICIT_API_KEY")), alloc));
-
-        let table = match CrateCapabilityTable::new(
-            CrateId::ROOT,
-            "main",
-            ok(policy.try_clone_in(alloc)),
-        ) {
+        let policy = ok(CapabilityPolicy::remote_run_default().try_populate(alloc, |policy| {
+            // Metadata endpoints must stay denied even under broad grants.
+            for host in [
+                HostPattern::CidrV4(CidrV4::new([169, 254, 0, 0], 16)?),
+                HostPattern::SuffixDomain(FixedHost::from_suffix_domain("google.internal")?),
+                HostPattern::ExactHost(FixedHost::from_host("fd00:ec2::254")?),
+            ] {
+                policy.allow_net(NetRule::new(NetKind::Connect, host, PortRange::any()), alloc)?;
+            }
+            policy.allow_net(
+                NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::single(8080)),
+                alloc,
+            )?;
+            policy.allow_env(EnvRule::new("TERM")?, alloc)?;
+            policy.allow_env(EnvRule::new("EXPLICIT_API_KEY")?, alloc)
+        }));
+        let policy = Scoped::new(policy, alloc);
+        let cloned = ok(policy.try_clone_in(alloc));
+        let table = match CrateCapabilityTable::new(CrateId::ROOT, "main", cloned) {
             Ok(t) => t,
             Err((p, _)) => {
                 p.free(alloc);
                 panic!("failed to build table");
             }
         };
-        let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
-            b.free(alloc);
-        });
+        let mut broker = Scoped::new(CapabilityBroker::new(table), alloc);
 
         // Metadata endpoints blocked despite broad allow rules!
         assert!(
@@ -465,9 +423,7 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
             }
         };
 
-        let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
-            b.free(alloc);
-        });
+        let mut broker = Scoped::new(CapabilityBroker::new(table), alloc);
         let serde_id = CrateId(1);
         let helper_id = CrateId(2);
         let unregistered_id = CrateId(99);
@@ -477,10 +433,7 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
 
         // Try granting `helper_id` wider capabilities (`/` + network + proc) — table MUST
         // attenuate it down to `root_policy` (`/work/proj` only, zero net, zero proc)!
-        let mut overbroad = LinearGuard::new(
-            CapabilityPolicy::allow_all(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut overbroad = Scoped::new(CapabilityPolicy::allow_all(), alloc);
         ok(overbroad.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
         ok(broker.table_mut().grant_crate_attenuated(helper_id, "helper", &overbroad, alloc));
         let required = CapSet::FS.union(CapSet::ENV);
@@ -520,13 +473,23 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
 }
 
 #[test]
+fn manifest_round_trip_releases_every_partial_allocation() {
+    let events = blaze_own::testing::every_failure(&TestHeap, |failing| {
+        BrandedAlloc::scope(failing, |alloc| -> Result<(), ManifestError> {
+            let policy = Scoped::new(CapabilityPolicy::workspace_dev_default("/app", alloc)?, alloc);
+            let bytes = Scoped::new(encode_blzcap(&policy, alloc)?, alloc);
+            decode_blzcap(bytes.as_slice(), alloc)?.free(alloc);
+            Ok(())
+        })
+    });
+    assert!(matches!(events, Ok(n) if n > 1));
+}
+
+#[test]
 fn blzcap_manifest_canonical_round_trip_and_validation() {
     run_leak_checked(|alloc| {
         // Build two policies with identical rules inserted in OPPOSITE orders.
-        let mut p1 = LinearGuard::new(
-            ok(CapabilityPolicy::workspace_dev_default("/app", alloc)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut p1 = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/app", alloc)), alloc);
         ok(p1.allow_fs(ok(FsRule::new(FsAccess::Read, "/var/cache")), alloc));
         ok(p1.allow_fs(ok(FsRule::new(FsAccess::Write, "/tmp/out")), alloc));
         ok(p1.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/app/secrets")), alloc));
@@ -544,10 +507,7 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
         ));
         ok(p1.allow_proc(ok(ProcRule::new("git")), alloc));
 
-        let mut p2 = LinearGuard::new(
-            CapabilityPolicy::remote_run_default(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut p2 = Scoped::new(CapabilityPolicy::remote_run_default(), alloc);
         p2.limits = ResourceLimits::workspace_dev_default();
         ok(p2.allow_fs(ok(FsRule::new(FsAccess::Write, "/tmp/out")), alloc));
         ok(p2.allow_fs(ok(FsRule::new(FsAccess::Read, "/var/cache")), alloc));
@@ -571,20 +531,16 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
         ok(p2.allow_env(ok(EnvRule::new("TERM")), alloc));
         ok(p2.allow_proc(ok(ProcRule::new("git")), alloc));
 
-        let bytes1 = LinearGuard::new(ok(encode_blzcap(&p1, alloc)), |v| v.free(alloc));
-        let bytes2 = LinearGuard::new(ok(encode_blzcap(&p2, alloc)), |v| v.free(alloc));
+        let mut bytes1 = Scoped::new(ok(encode_blzcap(&p1, alloc)), alloc);
+        let bytes2 = Scoped::new(ok(encode_blzcap(&p2, alloc)), alloc);
 
         // Canonical deterministic encoding: byte-identical regardless of insertion order!
         assert!(bytes1.as_slice().starts_with(&BLZCAP_MAGIC));
         assert!(bytes1.as_slice() == bytes2.as_slice());
 
         // Verified decode round-trips cleanly.
-        let verified = LinearGuard::new(
-            ok(decode_blzcap(bytes1.as_slice(), alloc)),
-            |m| m.free(alloc),
-        );
-        let re_encoded =
-            LinearGuard::new(ok(encode_blzcap(verified.policy(), alloc)), |v| v.free(alloc));
+        let verified = Scoped::new(ok(decode_blzcap(bytes1.as_slice(), alloc)), alloc);
+        let re_encoded = Scoped::new(ok(encode_blzcap(verified.policy(), alloc)), alloc);
         assert!(re_encoded.as_slice() == bytes1.as_slice());
 
         // Reject truncated input.
@@ -594,18 +550,17 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
         );
 
         // Reject corrupted payload with recomputed magic mismatch.
-        let mut bad_magic = LinearGuard::new(ok(encode_blzcap(&p1, alloc)), |v| v.free(alloc));
-        bad_magic.as_mut_slice()[0] = b'X';
+        bytes1.as_mut_slice()[0] = b'X';
         assert!(
-            must_err_manifest(decode_blzcap(bad_magic.as_slice(), alloc), alloc)
+            must_err_manifest(decode_blzcap(bytes1.as_slice(), alloc), alloc)
                 == ManifestError::DigestMismatch
         );
         // Recompute digest over bad magic -> caught as InvalidMagic.
-        let plen = bad_magic.as_slice().len() - blaze_blake3::OUT_LEN;
-        let bad_digest = blaze_blake3::hash(&bad_magic.as_slice()[..plen]);
-        bad_magic.as_mut_slice()[plen..].copy_from_slice(&bad_digest);
+        let plen = bytes1.as_slice().len() - blaze_blake3::OUT_LEN;
+        let bad_digest = blaze_blake3::hash(&bytes1.as_slice()[..plen]);
+        bytes1.as_mut_slice()[plen..].copy_from_slice(&bad_digest);
         assert!(
-            must_err_manifest(decode_blzcap(bad_magic.as_slice(), alloc), alloc)
+            must_err_manifest(decode_blzcap(bytes1.as_slice(), alloc), alloc)
                 == ManifestError::InvalidMagic
         );
     });
@@ -623,15 +578,13 @@ fn actionable_zero_fmt_denial_formatter() {
             }
         };
         let dep = CrateId(7);
-        let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
-            b.free(alloc);
-        });
+        let mut broker = Scoped::new(CapabilityBroker::new(table), alloc);
         ok(broker.table_mut().register_pure_dependency(dep, "serde_json", alloc));
 
         let denied_fs = must_err(broker.check_fs(dep, FsAccess::Read, "/etc/hosts"));
         let mut buf = FixedString::<512>::new();
         write_cap_denied(&denied_fs, &mut buf);
-        let txt = buf.text().unwrap();
+        let txt = ok(buf.text());
         assert!(txt.contains("serde_json"));
         assert!(txt.contains("filesystem read '/etc/hosts'"));
         assert!(txt.contains("--allow-read=/etc/hosts"));
@@ -641,7 +594,7 @@ fn actionable_zero_fmt_denial_formatter() {
             must_err(broker.check_net(CrateId::ROOT, NetKind::Connect, "api.example.com", 443));
         buf.clear();
         write_cap_denied(&denied_net, &mut buf);
-        let net_txt = buf.text().unwrap();
+        let net_txt = ok(buf.text());
         assert!(net_txt.contains("api.example.com:443"));
         assert!(net_txt.contains("--allow-net=api.example.com:443"));
         assert!(net_txt.contains("[capabilities] net_connect = [\"api.example.com:443\"]"));
@@ -649,14 +602,14 @@ fn actionable_zero_fmt_denial_formatter() {
         let denied_env = must_err(broker.check_env(CrateId::ROOT, "OPENAI_API_KEY"));
         buf.clear();
         write_cap_denied(&denied_env, &mut buf);
-        let env_txt = buf.text().unwrap();
+        let env_txt = ok(buf.text());
         assert!(env_txt.contains("--allow-env=OPENAI_API_KEY"));
         assert!(env_txt.contains("secret-looking environment variable"));
 
         let denied_proc = must_err(broker.check_proc(CrateId::ROOT, "curl"));
         buf.clear();
         write_cap_denied(&denied_proc, &mut buf);
-        let proc_txt = buf.text().unwrap();
+        let proc_txt = ok(buf.text());
         assert!(proc_txt.contains("--allow-proc=curl"));
         assert!(proc_txt.contains("proc = [\"curl\"]"));
     });
@@ -668,10 +621,7 @@ fn landlock_combines_full_sections_and_builtin_masks() {
     use crate::policy::MAX_POLICY_RULES_PER_SECTION;
 
     run_leak_checked(|alloc| {
-        let mut policy = LinearGuard::new(
-            CapabilityPolicy::remote_run_default(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut policy = Scoped::new(CapabilityPolicy::remote_run_default(), alloc);
         for i in 0..MAX_POLICY_RULES_PER_SECTION {
             let mut path = FixedString::<32>::new();
             let _ = path.str("/data/").int(i);
@@ -683,7 +633,7 @@ fn landlock_combines_full_sections_and_builtin_masks() {
         ok(policy.allow_proc(ok(ProcRule::new("/bin/tool")), alloc));
         ok(policy.deny_proc(ok(ProcRule::new("/bin/other")), alloc));
 
-        let plan = LinearGuard::new(ok(synthesize_linux_landlock(&policy, alloc)), |p| p.free(alloc));
+        let plan = Scoped::new(ok(synthesize_linux_landlock(&policy, alloc)), alloc);
         assert!(plan.path_rules().len() == MAX_POLICY_RULES_PER_SECTION + 1);
         assert!(plan.strict_deny_paths().len() == MAX_POLICY_RULES_PER_SECTION + 2);
         assert!(plan.path_rules().iter().any(|r| r.path.as_str() == "/bin/tool"));
@@ -695,10 +645,7 @@ fn landlock_combines_full_sections_and_builtin_masks() {
 #[test]
 fn seatbelt_sbpl_and_linux_landlock_synthesis() {
     run_leak_checked(|alloc| {
-        let mut policy = LinearGuard::new(
-            ok(CapabilityPolicy::workspace_dev_default("/work/app", alloc)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut policy = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/work/app", alloc)), alloc);
         ok(policy.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/work/app/private")), alloc));
         ok(policy.allow_net(
             NetRule::new(
@@ -711,7 +658,7 @@ fn seatbelt_sbpl_and_linux_landlock_synthesis() {
 
         let mut sbpl = FixedString::<2048>::new();
         synthesize_macos_seatbelt(&policy, &mut sbpl);
-        let sbpl_text = sbpl.text().unwrap();
+        let sbpl_text = ok(sbpl.text());
         assert!(sbpl_text.starts_with("(version 1)\n(deny default)\n"));
         assert!(sbpl_text.contains("(allow file-read* file-write* (subpath \"/work/app\"))"));
         assert!(sbpl_text.contains("(allow network-outbound (remote tcp \"api.example.com:443\"))"));
@@ -719,37 +666,28 @@ fn seatbelt_sbpl_and_linux_landlock_synthesis() {
         assert!(sbpl_text.contains("(deny network-outbound (remote ip \"169.254.169.254:*\"))"));
         assert!(sbpl_text.contains("(deny file-read* file-write* (subpath \"/work/app/private\"))"));
         // Verify Seatbelt last-match-wins ordering: allow appears BEFORE deny!
-        let allow_pos =
-            sbpl_text.find("(allow file-read* file-write* (subpath \"/work/app\"))").unwrap();
-        let deny_pos = sbpl_text
-            .find("(deny file-read* file-write* (subpath \"/work/app/private\"))")
-            .unwrap();
-        assert!(allow_pos < deny_pos);
+        let allow = sbpl_text.find("(allow file-read* file-write* (subpath \"/work/app\"))");
+        let deny = sbpl_text.find("(deny file-read* file-write* (subpath \"/work/app/private\"))");
+        assert!(matches!((allow, deny), (Some(a), Some(d)) if a < d));
 
         // Different destinations share one Landlock port rule.
         ok(policy.allow_net(
             NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::single(443)),
             alloc,
         ));
-        let plan =
-            LinearGuard::new(ok(synthesize_linux_landlock(&policy, alloc)), |p| p.free(alloc));
+        let plan = Scoped::new(ok(synthesize_linux_landlock(&policy, alloc)), alloc);
         assert!(plan.abi_version == LANDLOCK_ABI_VERSION);
-        assert!(plan.handled_access_fs != 0);
-        assert!(plan.handled_access_net != 0);
-        assert!(plan.path_rules().len() == 1);
-        assert!(plan.path_rules()[0].path.as_str() == "/work/app");
-        assert!((plan.path_rules()[0].access_rights & LANDLOCK_ACCESS_FS_READ_FILE) != 0);
-        assert!((plan.path_rules()[0].access_rights & LANDLOCK_ACCESS_FS_WRITE_FILE) != 0);
-        assert!(plan.net_port_rules().len() == 1);
-        assert!(plan.net_port_rules()[0].port == 443);
-        assert!(plan.net_port_rules()[0].access_rights == LANDLOCK_ACCESS_NET_CONNECT_TCP);
-        assert!(plan.requires_mount_ns_masking);
-        assert!(plan.requires_seccomp_metadata_filter);
+        assert!(plan.handled_access_fs != 0 && plan.handled_access_net != 0);
+        let rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        assert!(matches!(plan.path_rules(), [rule]
+            if rule.path.as_str() == "/work/app" && rule.access_rights & rights == rights));
+        assert!(matches!(plan.net_port_rules(), [rule]
+            if rule.port == 443 && rule.access_rights == LANDLOCK_ACCESS_NET_CONNECT_TCP));
+        assert!(plan.requires_mount_ns_masking && plan.requires_seccomp_metadata_filter);
         assert!(plan.strict_deny_paths().len() == 2);
-
         let mut plan_text = FixedString::<1024>::new();
         write_landlock_plan(&plan, &mut plan_text);
-        let rendered = plan_text.text().unwrap();
+        let rendered = ok(plan_text.text());
         assert!(rendered.contains("landlock abi=v4"));
         assert!(rendered.contains("allow path=/work/app"));
         assert!(rendered.contains("allow tcp_port=443"));
@@ -823,14 +761,21 @@ fn draw_net_kind(tape: &Tape, label: &'static str) -> NetKind {
     if tape.coin(label) { NetKind::Listen } else { NetKind::Connect }
 }
 
+fn sample<T: Copy>(tape: &Tape, values: &[T], label: &'static str) -> T {
+    let Some(&value) = tape.pick(values, label) else {
+        panic!("empty sample set: {label}");
+    };
+    value
+}
+
 fn draw_host_pattern(tape: &Tape) -> HostPattern {
     match tape.below(4, "host_pat_kind") {
         0 => {
-            let h = *tape.pick(&SAMPLE_HOSTS, "exact_host").unwrap();
+            let h = sample(tape, &SAMPLE_HOSTS, "exact_host");
             HostPattern::ExactHost(ok(FixedHost::from_host(h)))
         }
         1 => {
-            let s = *tape.pick(&SAMPLE_SUFFIXES, "suffix_domain").unwrap();
+            let s = sample(tape, &SAMPLE_SUFFIXES, "suffix_domain");
             HostPattern::SuffixDomain(ok(FixedHost::from_suffix_domain(s)))
         }
         2 => HostPattern::LoopbackOnly,
@@ -847,8 +792,8 @@ fn draw_host_pattern(tape: &Tape) -> HostPattern {
 }
 
 fn draw_port_range(tape: &Tape) -> PortRange {
-    let a = *tape.pick(&SAMPLE_PORTS, "port_a").unwrap();
-    let b = *tape.pick(&SAMPLE_PORTS, "port_b").unwrap();
+    let a = sample(tape, &SAMPLE_PORTS, "port_a");
+    let b = sample(tape, &SAMPLE_PORTS, "port_b");
     if a <= b {
         ok(PortRange::new(a, b))
     } else {
@@ -860,29 +805,28 @@ fn draw_policy<'id, A: core::alloc::Allocator>(
     tape: &Tape,
     alloc: &BrandedAlloc<'id, A>,
 ) -> CapabilityPolicy<'id> {
-    let mut p = LinearGuard::new(CapabilityPolicy::pure_dependency(), |p: CapabilityPolicy<'id>| {
-        p.free(alloc);
-    });
+    let mut p = Scoped::new(CapabilityPolicy::pure_dependency(), alloc);
     p.allow_all = tape.coin("allow_all");
     p.enforce_builtin_denies = !tape.coin("disable_builtin_denies");
     p.allow_stdio = tape.coin("allow_stdio");
     p.allow_monotonic_clock = tape.coin("allow_clock");
     p.allow_deterministic_rng = tape.coin("allow_rng");
-    p.limits = ResourceLimits {
-        max_memory_bytes: (tape.below(8, "mem_tier") + 1) * 1024 * 1024,
-        max_fuel: (tape.below(8, "fuel_tier") + 1) * 1000,
-        max_open_fds: u32::try_from(tape.below(64, "fd_cap")).unwrap(),
+    let max_memory_bytes = (tape.below(8, "mem_tier") + 1) * 1024 * 1024;
+    let max_fuel = (tape.below(8, "fuel_tier") + 1) * 1000;
+    let Ok(max_open_fds) = u32::try_from(tape.below(64, "fd_cap")) else {
+        panic!("fd_cap draw exceeded u32");
     };
+    p.limits = ResourceLimits { max_memory_bytes, max_fuel, max_open_fds };
 
     let n_fs_allow = tape.below(4, "n_fs_allow");
     for _ in 0..n_fs_allow {
-        let path = *tape.pick(&SAMPLE_PATHS, "fs_allow_path").unwrap();
+        let path = sample(tape, &SAMPLE_PATHS, "fs_allow_path");
         let access = draw_fs_access(tape, "fs_allow_access");
         ok(p.allow_fs(ok(FsRule::new(access, path)), alloc));
     }
     let n_fs_deny = tape.below(3, "n_fs_deny");
     for _ in 0..n_fs_deny {
-        let path = *tape.pick(&SAMPLE_PATHS, "fs_deny_path").unwrap();
+        let path = sample(tape, &SAMPLE_PATHS, "fs_deny_path");
         let access = draw_fs_access(tape, "fs_deny_access");
         ok(p.deny_fs(ok(FsRule::new(access, path)), alloc));
     }
@@ -904,45 +848,35 @@ fn draw_policy<'id, A: core::alloc::Allocator>(
 
     let n_env_allow = tape.below(4, "n_env_allow");
     for _ in 0..n_env_allow {
-        let var = *tape.pick(&SAMPLE_ENVS, "env_allow_var").unwrap();
+        let var = sample(tape, &SAMPLE_ENVS, "env_allow_var");
         ok(p.allow_env(ok(EnvRule::new(var)), alloc));
     }
     let n_env_deny = tape.below(3, "n_env_deny");
     for _ in 0..n_env_deny {
-        let var = *tape.pick(&SAMPLE_ENVS, "env_deny_var").unwrap();
+        let var = sample(tape, &SAMPLE_ENVS, "env_deny_var");
         ok(p.deny_env(ok(EnvRule::new(var)), alloc));
     }
 
     let n_proc_allow = tape.below(3, "n_proc_allow");
     for _ in 0..n_proc_allow {
-        let exe = *tape.pick(&SAMPLE_PROCS, "proc_allow_exe").unwrap();
+        let exe = sample(tape, &SAMPLE_PROCS, "proc_allow_exe");
         ok(p.allow_proc(ok(ProcRule::new(exe)), alloc));
     }
     let n_proc_deny = tape.below(2, "n_proc_deny");
     for _ in 0..n_proc_deny {
-        let exe = *tape.pick(&SAMPLE_PROCS, "proc_deny_exe").unwrap();
+        let exe = sample(tape, &SAMPLE_PROCS, "proc_deny_exe");
         ok(p.deny_proc(ok(ProcRule::new(exe)), alloc));
     }
 
-    LinearGuard::dismiss(p)
+    p.into_inner()
 }
 
 fn check_monotone_attenuation_case(tape: &Tape, plant: CapPlant) -> Result<(), Broke> {
     run_leak_checked(|alloc| {
-        let parent = LinearGuard::new(draw_policy(tape, alloc), |p: CapabilityPolicy<'_>| {
-            p.free(alloc);
-        });
-        let child = LinearGuard::new(draw_policy(tape, alloc), |p: CapabilityPolicy<'_>| {
-            p.free(alloc);
-        });
-        let att = LinearGuard::new(
-            ok(parent.attenuate_planted(&child, alloc, plant)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
-        let att_comm = LinearGuard::new(
-            ok(child.attenuate_planted(&parent, alloc, plant)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let parent = Scoped::new(draw_policy(tape, alloc), alloc);
+        let child = Scoped::new(draw_policy(tape, alloc), alloc);
+        let att = Scoped::new(ok(parent.attenuate_planted(&child, alloc, plant)), alloc);
+        let att_comm = Scoped::new(ok(child.attenuate_planted(&parent, alloc, plant)), alloc);
 
         // Verify ResourceLimits monotonicity.
         if att.limits.max_memory_bytes > parent.limits.max_memory_bytes
@@ -956,11 +890,8 @@ fn check_monotone_attenuation_case(tape: &Tape, plant: CapPlant) -> Result<(), B
         }
 
         // Verify .blzcap round-trip preserves exact decisions.
-        let encoded = LinearGuard::new(ok(encode_blzcap(&att, alloc)), |v| v.free(alloc));
-        let decoded = LinearGuard::new(
-            ok(decode_blzcap(encoded.as_slice(), alloc)),
-            |m| m.free(alloc),
-        );
+        let encoded = Scoped::new(ok(encode_blzcap(&att, alloc)), alloc);
+        let decoded = Scoped::new(ok(decode_blzcap(encoded.as_slice(), alloc)), alloc);
 
         // Exhaustively probe all sample FS paths and access modes.
         for &path in &SAMPLE_PATHS {
@@ -1115,11 +1046,8 @@ fn the_oracle_catches_skipped_metadata_ip_deny() {
 #[test]
 fn the_oracle_catches_corrupted_blzcap_blake3_trailer() {
     run_leak_checked(|alloc| {
-        let policy = LinearGuard::new(
-            ok(CapabilityPolicy::workspace_dev_default("/app/data", alloc)),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
-        let mut bytes = LinearGuard::new(ok(encode_blzcap(&policy, alloc)), |v| v.free(alloc));
+        let policy = Scoped::new(ok(CapabilityPolicy::workspace_dev_default("/app/data", alloc)), alloc);
+        let mut bytes = Scoped::new(ok(encode_blzcap(&policy, alloc)), alloc);
 
         // Flip a bit in the 32-byte BLAKE3 trailer.
         let last = bytes.as_slice().len() - 1;
@@ -1133,13 +1061,13 @@ fn the_oracle_catches_corrupted_blzcap_blake3_trailer() {
 
         // Planted bug `SkipManifestTrailerVerify` falsely accepts the corrupted trailer -> proves
         // the BLAKE3 verification oracle is load-bearing!
-        let falsely_accepted = LinearGuard::new(
+        let falsely_accepted = Scoped::new(
             ok(decode_blzcap_planted(
                 bytes.as_slice(),
                 alloc,
                 CapPlant::SkipManifestTrailerVerify,
             )),
-            |m| m.free(alloc),
+            alloc,
         );
         assert!(falsely_accepted.policy().fs_allow.len() == 1);
     });
@@ -1151,10 +1079,7 @@ fn invalid_path_prefix_cannot_turn_into_a_root_grant() {
         assert!(path_matches_prefix("/child", "/"));
         assert!(!path_matches_prefix("/child", ""));
         assert!(!path_matches_prefix("/child/../private", "/child"));
-        let mut policy = LinearGuard::new(
-            CapabilityPolicy::remote_run_default(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut policy = Scoped::new(CapabilityPolicy::remote_run_default(), alloc);
         let rule = FsRule {
             access: FsAccess::Read,
             canonical_prefix: crate::FixedPath::for_denial_display(""),
@@ -1168,10 +1093,7 @@ fn invalid_path_prefix_cannot_turn_into_a_root_grant() {
 #[test]
 fn network_denies_cover_equivalent_ip_spellings() {
     run_leak_checked(|alloc| {
-        let mut policy = LinearGuard::new(
-            CapabilityPolicy::allow_all(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut policy = Scoped::new(CapabilityPolicy::allow_all(), alloc);
         policy.enforce_builtin_denies = true;
         for host in ["::ffff:169.254.169.254", "[::ffff:169.254.170.2]", "::ffff:a9fe:aa02"] {
             assert!(must_err(policy.evaluate_net(NetKind::Connect, host, 80, CapPlant::None))
@@ -1204,10 +1126,7 @@ fn root_is_a_filesystem_prefix_but_never_an_executable() {
     run_leak_checked(|alloc| {
         assert!(FsRule::new(FsAccess::Read, "/").is_ok());
         assert!(ProcRule::new("/").is_err());
-        let mut policy = LinearGuard::new(
-            CapabilityPolicy::allow_all(),
-            |p: CapabilityPolicy<'_>| p.free(alloc),
-        );
+        let mut policy = Scoped::new(CapabilityPolicy::allow_all(), alloc);
         let rule = ProcRule { executable: ok(crate::FixedName::from_name("/")) };
         assert!(policy.allow_proc(rule, alloc).is_err());
         assert!(policy.evaluate_proc("/").is_err());

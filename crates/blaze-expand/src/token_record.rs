@@ -39,10 +39,10 @@
 use core::fmt;
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Arena};
+use blaze_own::{Alloc, Arena, DropWith};
 use crate::atoms::wide;
 use crate::GuardedVec;
-use crate::guarded::guard;
+use crate::guarded::{Guarded, guard};
 use crate::literal::Buf;
 use blaze_tokens::{BuildError, NewToken, Origin, TokenRange, TokensBuilder};
 
@@ -100,31 +100,58 @@ impl OriginMaps<'_> {
 
 /// The [`record_indexes`] of one call's and one definition's sources, in the allocator named.
 pub struct SourceIndexes<'a> {
-    input: GuardedVec<'a, u32>,
-    attr_args: Option<GuardedVec<'a, u32>>,
-    body: GuardedVec<'a, u32>,
-    params: Option<GuardedVec<'a, u32>>,
+    columns: Guarded<'a, SourceColumns>,
+}
+
+#[blaze::linear]
+struct SourceColumns {
+    input: Vec<u32>,
+    attr_args: Vec<u32>,
+    body: Vec<u32>,
+    params: Vec<u32>,
+}
+
+impl DropWith<Alloc<'_>> for SourceColumns {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let _params = guard(self.params, alloc);
+        let _body = guard(self.body, alloc);
+        let _attr_args = guard(self.attr_args, alloc);
+        let _input = guard(self.input, alloc);
+    }
 }
 
 impl<'a> SourceIndexes<'a> {
     /// The sources of `call` of `def`: what [`crate::expand`] read the expansion's tokens from.
     pub fn of(def: &MacroDefinition<'_>, call: &Call<'_>, alloc: Alloc<'a>) -> SourceIndexes<'a> {
         with alloc = alloc {
-            SourceIndexes {
-                input: record_indexes(call.input()),
-                attr_args: call.attr_args().map(|args| record_indexes(args)),
-                body: record_indexes(def.body()),
-                params: def.params().map(|params| record_indexes(params)),
+            let mut columns = guard(SourceColumns {
+                input: Vec::new(),
+                attr_args: Vec::new(),
+                body: Vec::new(),
+                params: Vec::new(),
+            }, alloc);
+            emit_indexes(call.input(), &mut columns.0.input);
+            if let Some(args) = call.attr_args() {
+                emit_indexes(args, &mut columns.0.attr_args);
             }
+            emit_indexes(def.body(), &mut columns.0.body);
+            if let Some(params) = def.params() {
+                emit_indexes(params, &mut columns.0.params);
+            }
+            SourceIndexes { columns }
         }
     }
 
     pub fn maps(&self) -> OriginMaps<'_> {
+        // emit_words always appends the final count, even for an empty stream.
+        // Only absent sources have no rows.
+        let columns = &self.columns.0;
         OriginMaps {
-            input: Some(self.input.as_slice()),
-            attr_args: self.attr_args.as_ref().map(|map| map.as_slice()),
-            body: Some(self.body.as_slice()),
-            params: self.params.as_ref().map(|map| map.as_slice()),
+            input: Some(columns.input.as_slice()),
+            attr_args: (!columns.attr_args.is_empty()).then_some(columns.attr_args.as_slice()),
+            body: Some(columns.body.as_slice()),
+            params: (!columns.params.is_empty()).then_some(columns.params.as_slice()),
         }
     }
 }
@@ -133,9 +160,14 @@ impl<'a> SourceIndexes<'a> {
 /// the same one; an invisible delimiter the record token after it), then the record's token
 /// count: the `word_at` of the one conversion ([`crate::parser_words`]).
 pub fn record_indexes<'a>(stream: &TokenStream<'_>) -> GuardedVec<'a, u32> using alloc: Alloc<'a> {
-    let mut indexes = guard(Vec::<u32>::with_capacity(stream.len().min(4095) + 1), alloc);
-    emit_words(stream, |_| {}, |at| indexes.0.push(at));
+    let mut indexes = guard(Vec::new(), alloc);
+    emit_indexes(stream, &mut indexes.0);
     GuardedVec::new(indexes)
+}
+
+fn emit_indexes(stream: &TokenStream<'_>, indexes: &mut Vec<u32>) using alloc: Alloc<'_> {
+    indexes.reserve(stream.len().min(4095) + 1);
+    emit_words(stream, |_| {}, |at| indexes.push(at));
 }
 
 /// Why an expansion's tokens are not a token record.
@@ -248,7 +280,7 @@ fn token_record_in<'b>(
             origin,
         })?;
     }
-    for group in groups.iter() {
+    for group in groups.0.iter() {
         out.group(arena, *group)?;
     }
     let record: &'b [u8] = out.finish(arena)?;
@@ -260,8 +292,8 @@ fn token_record_in<'b>(
 fn record_groups<'a>(
     stream: &TokenStream<'_>,
     parser: &crate::body::ParserWords<'_>,
-) -> Result<GuardedVec<'a, TokenRange>, TokenRecordError> using alloc: Alloc<'a> {
-    let mut groups = GuardedVec::empty();
+) -> Result<Guarded<'a, Vec<TokenRange>>, TokenRecordError> using alloc: Alloc<'a> {
+    let mut groups = guard(Vec::new(), alloc);
     let mut invalid = None;
     let bad = stream.check_groups(|open, close| {
         let (Some(token), Some(&start), Some(&end)) = (
@@ -273,7 +305,7 @@ fn record_groups<'a>(
             return;
         };
         if token.kind == TokenKind::Open(Delim::Invisible) {
-            groups.push(TokenRange::new(start, end));
+            groups.0.push(TokenRange::new(start, end));
         }
     });
     if let Some(token) = invalid {
@@ -282,7 +314,7 @@ fn record_groups<'a>(
     if let Some(token) = bad {
         return Err(TokenRecordError::Group { token, what: "unpaired or crossing delimiters" });
     }
-    groups.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    groups.0.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     Ok(groups)
 }
 
@@ -340,13 +372,13 @@ pub(crate) fn verify_projection(
     }
     let groups = with alloc = alloc { record_groups(stream, &parser) };
     let groups = groups.map_err(invalid_projection)?;
-    if !record.groups().eq(groups.iter().copied()) {
+    if !record.groups().eq(groups.0.iter().copied()) {
         return Err(RecordError::Invalid { column: RecordColumn::Tokens, at: 0, what: "different invisible groups" });
     }
     let mut spelled = Buf::new_in(alloc);
     // Without the external sources, the observed indexes must still be a
     // restriction of a map starting at zero and advancing by zero or one.
-    let mut observed = with alloc = alloc { GuardedVec::<(u64, u32, u32)>::empty() };
+    let mut observed = guard(Vec::<(u64, u32, u32)>::new(), alloc);
     for (k, range) in parser.source_tokens(stream).enumerate() {
         let first = range.start;
         let invalid = || RecordError::Invalid {
@@ -359,7 +391,7 @@ pub(crate) fn verify_projection(
         let stored = record.origin(k);
         let mut observe = |at: u32, word: u32| {
             // Group by the low three source bits of TokenOrigin::to_word.
-            observed.push((source.to_word() & 7, at, word));
+            with alloc = alloc { observed.0.push((source.to_word() & 7, at, word)); }
             at < u32::MAX && word <= at
         };
         let agrees = match maps {
@@ -383,8 +415,8 @@ pub(crate) fn verify_projection(
             });
         }
     }
-    observed.sort_unstable();
-    for (&(kind, from, left), &(next, to, right)) in observed.iter().zip(observed.iter().skip(1)) {
+    observed.0.sort_unstable();
+    for (&(kind, from, left), &(next, to, right)) in observed.0.iter().zip(observed.0.iter().skip(1)) {
         if kind == next && (right < left || right - left > to - from) {
             return Err(RecordError::Invalid {
                 column: RecordColumn::Origins, at: 0, what: "inconsistent source-to-record indexes",

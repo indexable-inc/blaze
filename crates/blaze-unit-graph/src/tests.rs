@@ -11,7 +11,7 @@ use core::fmt;
 use blaze_manifest::layout::{DepKind, ExtraKind};
 use blaze_manifest::lock::{Lock, LockId};
 use blaze_own::cap::String as CapString;
-use blaze_own::{Alloc, DropWith, LinearGuard, String};
+use blaze_own::{Alloc, DropWith, String, replace_linear};
 use blaze_sim::{Broke, Config, Tape};
 use edition::{Edition, PackageEdition};
 
@@ -26,14 +26,30 @@ fn a() -> Alloc<'static> {
 /// Text in the test heap.
 type Txt = crate::Text<'static>;
 
-type Buffer = LinearGuard<CapString, fn(CapString)>;
+struct Buffer(CapString);
 
 fn buffer() -> Buffer {
-    fn release(#[blaze::consumes] text: CapString) {
-        text.drop_with(a());
+    Buffer(CapString::new())
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, CapString::new()).drop_with(a());
     }
-    let cleanup: fn(CapString) = release;
-    LinearGuard::new(CapString::new(), cleanup)
+}
+
+impl core::ops::Deref for Buffer {
+    type Target = CapString;
+
+    fn deref(&self) -> &CapString {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut CapString {
+        &mut self.0
+    }
 }
 
 /// Test collections keep their cleanup guard across returns and failed assertions.
@@ -369,6 +385,12 @@ fn lock_text(world: &[P]) -> Buffer {
     out
 }
 
+fn fixture_lock(world: &[P]) -> Result<Lock<'static>, Txt> {
+    let out = lock_text(world);
+    Lock::read(out.as_bytes(), a())
+        .map_err(|error| crate::format_cap(a(), format_args!("{error}\n{}", out.as_str())))
+}
+
 fn mac() -> TargetDesc<'static> {
     TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", a()), CfgAtom::pair("target_os", "macos", a()), CfgAtom::pair("target_arch", "aarch64", a())], a())
 }
@@ -403,12 +425,8 @@ fn solve_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Resu
 
 /// The world resolved to its end: `Done` or `Partial`, never `Need`.
 fn settle_by(world: &[P], o: &Opts, pick: &mut dyn FnMut(usize) -> usize) -> Result<Pass<'static>, UnitError<'static>> {
-    let text = lock_text(world);
-    let lock = match Lock::read(text.as_bytes(), a()) {
-        Ok(lock) => lock,
-        Err(e) => panic!("fixture lock: {e}\n{}", text.as_str()),
-    };
-    // lock_text emits one table per world element in order, which Lock::read preserves.
+    let lock = crate::must_ok(fixture_lock(world), "fixture lock");
+    // fixture_lock emits one table per world element in order, which Lock::read preserves.
     let members = || world.iter().enumerate().filter(|(_, p)| p.member).map(|(i, p)| (LockId(crate::low_u32(i)), p));
     let mut roots = scratch(a());
     for (id, _) in members() {
@@ -463,7 +481,9 @@ fn lines(graph: &UnitGraph<'_>) -> Vs<Txt> {
             let side = if u.for_host { "host" } else { "target" };
             let fs: Vs<&str> = u.features.iter().map(|f| f.as_str()).collect();
             let ds: Vs<Txt> = u.deps.iter().map(|d| crate::format_cap(a(), format_args!("{}={}", d.name, graph.units[d.unit.index()].name))).collect();
-            crate::format_cap(a(), format_args!("{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(fs.as_slice(), ",").as_str(), join(ds.as_slice(), ",").as_str()))
+            let features = join(fs.as_slice(), ",");
+            let deps = join(ds.as_slice(), ",");
+            crate::format_cap(a(), format_args!("{} {} {kind} {side} [{}] -> {}", u.name, u.version, features.as_str(), deps.as_str()))
         })
         .collect()
 }
@@ -798,11 +818,7 @@ fn integration_tests_examples_and_benches_are_units() {
     };
     let facts = Package::from_member(&units.members[0], a());
     let world = [pkg("pkg").member().dep(dep("rand").dev()), pkg("rand")];
-    let text = lock_text(&world);
-    let lock = match Lock::read(text.as_bytes(), a()) {
-        Ok(lock) => lock,
-        Err(e) => panic!("fixture lock: {e}\n{}", text.as_str()),
-    };
+    let lock = crate::must_ok(fixture_lock(&world), "fixture lock");
     let root = crate::must_some(lock.named("pkg").next(), "pkg is locked");
     let rand = crate::must_some(lock.named("rand").next(), "rand is locked");
     let graph_for = |tests: bool| -> Buffer {
@@ -918,8 +934,7 @@ fn diamond_weak_activation_and_feature_cycles_are_order_independent() {
 
 #[test]
 fn duplicate_lock_identity_and_conflicting_manifest_answers_are_rejected() {
-    let duplicate = lock_text(&[pkg("app").member(), pkg("app").member()]);
-    assert!(Lock::read(duplicate.as_bytes(), a()).is_err());
+    assert!(fixture_lock(&[pkg("app").member(), pkg("app").member()]).is_err());
     let text = lock_text(&[pkg("app").member()]);
     let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "one lock slot");
     let target = mac();
@@ -935,8 +950,7 @@ fn duplicate_lock_identity_and_conflicting_manifest_answers_are_rejected() {
     let repeated = pkg("app").feature("fast", &[]).feature("fast", &["default"]).facts();
     assert!(matches!(res.member(id, repeated), Err(UnitError::DuplicateFeature { feature, .. }) if feature.as_str() == "fast"));
     for other in [pkg("app").member().version("2.0.0"), pkg("app")] {
-        let other_text = lock_text(&[other]);
-        let other_lock = crate::must_ok(Lock::read(other_text.as_bytes(), a()), "different version or source");
+        let other_lock = crate::must_ok(fixture_lock(&[other]), "different version or source");
         let mut dst = Resolution::new(&other_lock, &target, &target, &ask, Resolver::V2, a());
         assert!(matches!(crate::must_err(res.move_packages_into(&mut dst), "incompatible locks"), UnitError::IncompatibleLocks));
     }
@@ -2282,8 +2296,7 @@ fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
         no_default_features: false,
         tests: true,
     };
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
     ask.roots.push(LockId(0));
     ask.features.push(t("f1"));
     let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
@@ -2357,8 +2370,7 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
             .feature("std", &["libc/std"])
             .dep(dep("libc").on("cfg(target_os = \"wasi\")").no_default()),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
 
     // 1. Host Linux UnitGraph has ONLY bitflags + linux_raw_sys under rustix_like (NO libc, NO errno).
     let mut ask_roots = scratch(a());
@@ -2449,8 +2461,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         // 1: shared has its own build.rs and two disjoint features.
         pkg("shared").build().feature("feat_a", &[]).feature("feat_b", &[]),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
@@ -2526,8 +2537,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         // 3: linux_only (not active on WASI; must NOT appear in emitted WASI units)
         pkg("linux_only"),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
 
     let mut wasm_roots = scratch(a());
     wasm_roots.push(HostUnitAsk {
@@ -2584,8 +2594,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         // 2: libc has build.rs and default -> std
         pkg("libc").build().feature("default", &["std"]).feature("std", &[]),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
@@ -2684,8 +2693,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         // 2: libc has build.rs and default -> std
         pkg("libc").build().feature("default", &["std"]).feature("std", &[]),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
@@ -2756,8 +2764,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         pkg("pm").proc_macro().build().dep(dep("helper")),
         pkg("helper").feature("default", &["std"]).feature("std", &[]),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
 
     let mut ask_roots = scratch(a());
     ask_roots.push(LockId(0));
@@ -2829,8 +2836,7 @@ fn resolver_one_replays_script_features_only_for_reached_host_libraries() {
         pkg("pm").proc_macro().build().feature("script", &["dep:helper"]).feature("host", &[]).dep(dep("helper").optional()),
         pkg("helper"),
     ];
-    let text = lock_text(&ps);
-    let lock = crate::must_ok(Lock::read(text.as_bytes(), a()), "lock");
+    let lock = crate::must_ok(fixture_lock(&ps), "lock");
     let desc = mac();
     let mut roots = scratch(a());
     for (kind, side, feature) in [

@@ -20,7 +20,8 @@ use core::num::TryFromIntError;
 use blaze_cond::Atom;
 use blaze_cond::cfg::{self, Op};
 use blaze_own::cap::{String as CapString, Vec as CapVec};
-use blaze_own::{Alloc, AllocFailure, Arena, DropWith, Erased, Inline, LinearGuard, Refused};
+use blaze_own::{Alloc, AllocFailure, Arena, DropWith, Erased, Inline, Refused};
+use crate::{Scoped, Scratch, scratch};
 
 /// Hard cap on distinct boolean variables (base atoms + Tseitin auxiliaries) per planning call.
 pub const MAX_VARS: usize = 4_096;
@@ -150,12 +151,12 @@ impl OwnedCfgAtom {
     using alloc: Alloc<'_>
     {
         let name = CapString::try_from_str(spec.name)?;
-        let name_guard = LinearGuard::new(name, move |s: CapString| s.drop_with(alloc));
-        let value = match spec.value {
-            Some(v) => Some(CapString::try_from_str(v)?),
-            None => None,
-        };
-        Ok(Self { name: LinearGuard::dismiss(name_guard), value })
+        let mut atom = Scoped::new(Self { name, value: None }, alloc);
+        if let Some(value) = spec.value {
+            let value = CapString::try_from_str(value)?;
+            blaze_own::replace_linear(&mut atom.value, Some(value)).drop_with(alloc);
+        }
+        Ok(atom.into_inner())
     }
 
     #[inline]
@@ -199,7 +200,7 @@ impl fmt::Debug for OwnedCfgAtom {
 impl DropWith<Alloc<'_>> for OwnedCfgAtom {
     fn drop_with(self, alloc: Alloc<'_>) {
         let Self { name, value } = self;
-        let _val_guard = LinearGuard::new(value, move |v: Option<CapString>| v.drop_with(alloc));
+        let _value = Scoped::new(value, alloc);
         name.drop_with(alloc);
     }
 }
@@ -289,7 +290,7 @@ impl fmt::Debug for CfgSlice {
 impl DropWith<Alloc<'_>> for CfgSlice {
     fn drop_with(self, alloc: Alloc<'_>) {
         let Self { atoms, covered_branches } = self;
-        let _br_guard = LinearGuard::new(covered_branches, move |v: CapVec<u32>| v.drop_with(alloc));
+        let _covered = Scratch { values: covered_branches, alloc };
         atoms.drop_with_alloc_elems(alloc);
     }
 }
@@ -375,9 +376,7 @@ impl fmt::Debug for CfgMatrixPlan {
 impl DropWith<Alloc<'_>> for CfgMatrixPlan {
     fn drop_with(self, alloc: Alloc<'_>) {
         let Self { slices, unreachable_cfgs, pruned_count: _ } = self;
-        let _u_guard = LinearGuard::new(unreachable_cfgs, move |u: CapVec<UnreachableCfg>| {
-            u.drop_with_alloc_elems(alloc);
-        });
+        let _dead = Elements(unreachable_cfgs, alloc);
         slices.drop_with_alloc_elems(alloc);
     }
 }
@@ -520,11 +519,7 @@ impl Cnf {
     fn try_new(num_vars: u32) -> Result<Self, CfgMatrixError>
     using alloc: Alloc<'_>
     {
-        let mut offs = CapVec::new();
-        if let Err(refused) = offs.try_push(0) {
-            offs.free();
-            return Err(CfgMatrixError::Allocation(refused.why));
-        }
+        let offs = CapVec::try_from_slice(&[0u32])?;
         Ok(Self { num_vars, lits: CapVec::new(), offs, trivially_unsat: false })
     }
 
@@ -547,10 +542,14 @@ impl Cnf {
             self.trivially_unsat = true;
             return Ok(());
         }
-        let mut tmp = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
-        for &l in raw {
-            tmp.try_push(l)?;
-        }
+        let mut tmp = scratch(alloc);
+        tmp.values_mut().try_extend_from_slice(raw)?;
+        self.add_owned_clause(tmp.values_mut())
+    }
+
+    fn add_owned_clause(&mut self, tmp: &mut CapVec<Lit>) -> Result<(), CfgMatrixError>
+    using alloc: Alloc<'_>
+    {
         tmp.as_mut_slice().sort_unstable();
         tmp.dedup();
         // Opposite polarities of one variable are consecutive in literal order.
@@ -561,9 +560,7 @@ impl Cnf {
                 }
             }
         }
-        for &l in tmp.as_slice() {
-            self.lits.try_push(l)?;
-        }
+        self.lits.try_extend_from_slice(tmp.as_slice())?;
         let end = u32::try_from(self.lits.len())?;
         self.offs.try_push(end)?;
         Ok(())
@@ -609,11 +606,10 @@ impl Cnf {
             self.trivially_unsat = true;
             return Ok(());
         }
-        let mut alo = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
-        for &v in vars {
-            alo.try_push(Lit::pos(v))?;
-        }
-        self.add_clause(alo.as_slice())?;
+        let mut alo = scratch(alloc);
+        alo.values_mut().try_extend_from_iter(vars.iter().copied().map(Lit::pos))?;
+        self.add_owned_clause(alo.values_mut())?;
+        drop(alo);
         self.add_at_most_one(vars)
     }
 }
@@ -621,13 +617,13 @@ impl Cnf {
 impl DropWith<Alloc<'_>> for Cnf {
     fn drop_with(self, alloc: Alloc<'_>) {
         let Self { num_vars: _, lits, offs, trivially_unsat: _ } = self;
-        let _o = LinearGuard::new(offs, move |v: CapVec<u32>| v.drop_with(alloc));
+        let _offs = Scratch { values: offs, alloc };
         lits.drop_with(alloc);
     }
 }
 
-enum SatOutcome {
-    Sat(CapVec<u8>),
+enum SatOutcome<'a> {
+    Sat(Scratch<'a, u8>),
     Unsat,
 }
 
@@ -638,26 +634,69 @@ fn eval_lit(vals: &[i8], lit: Lit) -> Result<i8, CfgMatrixError> {
 }
 
 /// Deterministic, fuel-bounded iterative DPLL/CDCL SAT solver over `cnf` with unit `assumptions`.
-fn solve_cnf(
+fn solve_cnf<'a>(
     cnf: &Cnf,
     assumptions: &[Lit],
     fuel: &mut u64,
-) -> Result<SatOutcome, CfgMatrixError>
-using alloc: Alloc<'_>
+) -> Result<SatOutcome<'a>, CfgMatrixError>
+using alloc: Alloc<'a>
 {
     if cnf.trivially_unsat {
         return Ok(SatOutcome::Unsat);
     }
-    let nvars = usize::try_from(cnf.num_vars)?;
+    let mut scratch = Scoped::new(SolverScratch {
+        lits: CapVec::new(),
+        offs: CapVec::new(),
+        vals: CapVec::new(),
+        levels: CapVec::new(),
+        reasons: CapVec::new(),
+        seen: CapVec::new(),
+        trail: CapVec::new(),
+        trail_lim: CapVec::new(),
+        learnt: CapVec::new(),
+    }, alloc);
+    solve_with_scratch(cnf, assumptions, fuel, &mut scratch)
+}
 
-    let mut lits = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
-    let mut offs = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
-    for &l in cnf.lits.as_slice() {
-        lits.try_push(l)?;
+struct SolverScratch {
+    lits: CapVec<Lit>,
+    offs: CapVec<u32>,
+    vals: CapVec<i8>,
+    levels: CapVec<u32>,
+    reasons: CapVec<u32>,
+    seen: CapVec<u8>,
+    trail: CapVec<Lit>,
+    trail_lim: CapVec<usize>,
+    learnt: CapVec<Lit>,
+}
+
+impl DropWith<Alloc<'_>> for SolverScratch {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { lits, offs, vals, levels, reasons, seen, trail, trail_lim, learnt } = self;
+        let _lits = Scratch { values: lits, alloc };
+        let _offs = Scratch { values: offs, alloc };
+        let _vals = Scratch { values: vals, alloc };
+        let _levels = Scratch { values: levels, alloc };
+        let _reasons = Scratch { values: reasons, alloc };
+        let _seen = Scratch { values: seen, alloc };
+        let _trail = Scratch { values: trail, alloc };
+        let _trail_lim = Scratch { values: trail_lim, alloc };
+        learnt.drop_with(alloc);
     }
-    for &o in cnf.offs.as_slice() {
-        offs.try_push(o)?;
-    }
+}
+
+fn solve_with_scratch<'a>(
+    cnf: &Cnf,
+    assumptions: &[Lit],
+    fuel: &mut u64,
+    scratch: &mut SolverScratch,
+) -> Result<SatOutcome<'a>, CfgMatrixError>
+using alloc: Alloc<'a>
+{
+    let SolverScratch { lits, offs, vals, levels, reasons, seen, trail, trail_lim, learnt } = scratch;
+    let nvars = usize::try_from(cnf.num_vars)?;
+    lits.try_extend_from_slice(cnf.lits.as_slice())?;
+    offs.try_extend_from_slice(cnf.offs.as_slice())?;
 
     // Append assumptions as unit clauses so level-0 propagation simplifies immediately.
     for &a in assumptions {
@@ -666,10 +705,6 @@ using alloc: Alloc<'_>
         offs.try_push(end)?;
     }
 
-    let mut vals = LinearGuard::new(CapVec::<i8>::new(), move |v: CapVec<i8>| v.drop_with(alloc));
-    let mut levels = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
-    let mut reasons = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
-    let mut seen = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     for _ in 0..nvars {
         vals.try_push(0)?;
         levels.try_push(0)?;
@@ -677,9 +712,6 @@ using alloc: Alloc<'_>
         seen.try_push(0)?;
     }
 
-    let mut trail = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
-    let mut trail_lim = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
-    let mut learnt = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
     let mut learned_count = 0usize;
 
     let mut need_propagate = true;
@@ -854,11 +886,9 @@ using alloc: Alloc<'_>
         }
         if first_free == nvars {
             // Complete model found!
-            let mut model = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
-            for &val in vals.as_slice() {
-                model.try_push(u8::from(val > 0))?;
-            }
-            return Ok(SatOutcome::Sat(LinearGuard::dismiss(model)));
+            let mut model = crate::scratch(alloc);
+            model.values_mut().try_extend_from_iter(vals.as_slice().iter().map(|&val| u8::from(val > 0)))?;
+            return Ok(SatOutcome::Sat(model));
         }
         let var = first_free;
 
@@ -902,16 +932,34 @@ fn atom_position(atoms: &[OwnedCfgAtom], spec: CfgAtomSpec<'_>) -> Result<usize,
     atoms.binary_search_by(|atom| atom.as_spec().cmp(&spec))
 }
 
+// Unlike Scratch, these vectors also own each element's nested allocations.
+struct Elements<'a, T: DropWith<Alloc<'a>>>(CapVec<T>, Alloc<'a>);
+
+impl<'a, T: DropWith<Alloc<'a>>> Drop for Elements<'a, T> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.0, CapVec::new()).drop_with_alloc_elems(self.1);
+    }
+}
+
+// A refusal returns its input, but a panic in vector growth does not. Keep
+// ownership until reserve has made the transfer allocation-free.
+fn push_owned<'a, T: DropWith<Alloc<'a>>>(
+    out: &mut CapVec<T>,
+    #[blaze::consumes] value: T,
+) -> Result<(), CfgMatrixError>
+using alloc: Alloc<'a>
+{
+    let value = Scoped::new(value, alloc);
+    out.try_reserve(1)?;
+    out.push(value.into_inner());
+    Ok(())
+}
+
 // Decoded text can borrow the current branch's scratch arena, so own it before reuse.
 fn push_atom(raw: &mut CapVec<Option<OwnedCfgAtom>>, spec: CfgAtomSpec<'_>) -> Result<(), CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let atom = OwnedCfgAtom::try_from_spec(spec)?;
-    if let Err(refused) = raw.try_push(Some(atom)) {
-        refused.value.drop_with(alloc);
-        return Err(CfgMatrixError::Allocation(refused.why));
-    }
-    Ok(())
+    push_owned(raw, Some(OwnedCfgAtom::try_from_spec(spec)?))
 }
 
 // Variable numbers are the canonical positions after deduplication.
@@ -944,10 +992,22 @@ fn encode_cfg_expr(
 ) -> Result<TseitinVal, CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let mut stack = LinearGuard::new(CapVec::<TseitinVal>::new(), move |v: CapVec<TseitinVal>| v.drop_with(alloc));
-    let mut operand_lits = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
-    let mut clause_buf = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
+    let mut stack = scratch(alloc);
+    let mut operand_lits = scratch(alloc);
+    let mut clause_buf = scratch(alloc);
+    encode_ops(ops, universe, cnf, stack.values_mut(), operand_lits.values_mut(), clause_buf.values_mut())
+}
 
+fn encode_ops(
+    ops: &[Op<'_>],
+    universe: &[OwnedCfgAtom],
+    cnf: &mut Cnf,
+    stack: &mut CapVec<TseitinVal>,
+    operand_lits: &mut CapVec<Lit>,
+    clause_buf: &mut CapVec<Lit>,
+) -> Result<TseitinVal, CfgMatrixError>
+using alloc: Alloc<'_>
+{
     for &op in ops {
         match op {
             Op::True => {
@@ -1077,8 +1137,19 @@ fn add_standard_platform_axioms(
 ) -> Result<(), CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let mut os_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
-    let mut group = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
+    let mut os_vars = scratch(alloc);
+    let mut group = scratch(alloc);
+    constrain_platform(universe, cnf, os_vars.values_mut(), group.values_mut())
+}
+
+fn constrain_platform(
+    universe: &[OwnedCfgAtom],
+    cnf: &mut Cnf,
+    os_vars: &mut CapVec<u32>,
+    group: &mut CapVec<u32>,
+) -> Result<(), CfgMatrixError>
+using alloc: Alloc<'_>
+{
     let mut property = None;
     let mut unix_family = None;
     let mut windows_family = None;
@@ -1163,30 +1234,42 @@ using alloc: Alloc<'_>
 pub fn plan_cfg_matrix(
     atoms: &[CfgAtomSpec<'_>],
     constraints: &CfgConstraints<'_>,
-    mut fuel: u64,
+    fuel: u64,
 ) -> Result<CfgMatrixPlan, CfgMatrixError>
 using alloc: Alloc<'_>
 {
     // 1. Collect canonical sorted deduplicated atom universe from all inputs and branches.
-    let mut universe = LinearGuard::new(
-        CapVec::<OwnedCfgAtom>::new(),
-        move |v: CapVec<OwnedCfgAtom>| v.drop_with_alloc_elems(alloc),
-    );
+    let mut universe = Elements(CapVec::new(), alloc);
     {
-        let mut raw = LinearGuard::new(
-            CapVec::<Option<OwnedCfgAtom>>::new(),
-            move |v: CapVec<Option<OwnedCfgAtom>>| v.drop_with_alloc_elems(alloc),
-        );
+        let mut raw = Elements(CapVec::new(), alloc);
+        let mut order = scratch(alloc);
+        collect_universe(atoms, constraints, &mut universe.0, &mut raw.0, order.values_mut())?;
+    }
+    let plan = plan_universe(atoms, constraints, fuel, &universe.0)?;
+    drop(universe);
+    Ok(plan.into_inner())
+}
+
+fn collect_universe(
+    atoms: &[CfgAtomSpec<'_>],
+    constraints: &CfgConstraints<'_>,
+    universe: &mut CapVec<OwnedCfgAtom>,
+    raw: &mut CapVec<Option<OwnedCfgAtom>>,
+    order: &mut CapVec<usize>,
+) -> Result<(), CfgMatrixError>
+using alloc: Alloc<'_>
+{
+    {
         for &a in atoms {
-            push_atom(&mut raw, a)?;
+            push_atom(raw, a)?;
         }
         for imp in constraints.implications {
-            push_atom(&mut raw, imp.antecedent)?;
-            push_atom(&mut raw, imp.consequent)?;
+            push_atom(raw, imp.antecedent)?;
+            push_atom(raw, imp.consequent)?;
         }
         for group in constraints.exactly_one.iter().chain(constraints.at_most_one) {
             for &a in *group {
-                push_atom(&mut raw, a)?;
+                push_atom(raw, a)?;
             }
         }
         for (branch_index, &expr) in constraints.branches.iter().enumerate() {
@@ -1196,14 +1279,13 @@ using alloc: Alloc<'_>
             let ops = parse_cfg_ops(arena, branch_index, expr)?;
             for &op in ops {
                 if let Op::Atom(atom) = op {
-                    push_atom(&mut raw, CfgAtomSpec::from_cond_atom(atom))?;
+                    push_atom(raw, CfgAtomSpec::from_cond_atom(atom))?;
                 }
             }
         }
 
         // Sort indices by OwnedCfgAtom's spec order. Each take leaves a vacant
-        // slot so the guard owns exactly the atoms still awaiting transfer.
-        let mut order = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
+        // slot so raw owns exactly the atoms still awaiting transfer.
         order.try_extend_from_iter(0..raw.len())?;
         order.as_mut_slice().sort_unstable_by(|&a, &b| raw.as_slice().get(a).cmp(&raw.as_slice().get(b)));
         for &index in order.as_slice() {
@@ -1213,9 +1295,8 @@ using alloc: Alloc<'_>
             };
             if universe.as_slice().last() == Some(&atom) {
                 atom.drop_with(alloc);
-            } else if let Err(refused) = universe.try_push(atom) {
-                refused.value.drop_with(alloc);
-                return Err(CfgMatrixError::Allocation(refused.why));
+            } else {
+                push_owned(universe, atom)?;
             }
         }
     }
@@ -1223,65 +1304,116 @@ using alloc: Alloc<'_>
         return Err(CfgMatrixError::TooManyVars { count: universe.len() });
     }
 
+    Ok(())
+}
+
+struct MatrixScratch {
+    cnf: Cnf,
+    group_vars: CapVec<u32>,
+    branch_vals: CapVec<TseitinVal>,
+    obligations: CapVec<Lit>,
+    covered: CapVec<usize>,
+    raw_models: CapVec<CapVec<u8>>,
+    cube: CapVec<Lit>,
+    keep: CapVec<u8>,
+    slices: CapVec<CfgSlice>,
+}
+
+impl DropWith<Alloc<'_>> for MatrixScratch {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { cnf, group_vars, branch_vals, obligations, covered, raw_models, cube, keep, slices } = self;
+        let _cnf = Scoped::new(cnf, alloc);
+        let _groups = Scratch { values: group_vars, alloc };
+        let _branches = Scratch { values: branch_vals, alloc };
+        let _obligations = Scratch { values: obligations, alloc };
+        let _covered = Scratch { values: covered, alloc };
+        let _models = Elements(raw_models, alloc);
+        let _cube = Scratch { values: cube, alloc };
+        let _keep = Scratch { values: keep, alloc };
+        slices.drop_with_alloc_elems(alloc);
+    }
+}
+
+fn plan_universe<'a>(
+    atoms: &[CfgAtomSpec<'_>],
+    constraints: &CfgConstraints<'_>,
+    fuel: u64,
+    universe: &CapVec<OwnedCfgAtom>,
+) -> Result<Scoped<'a, CfgMatrixPlan>, CfgMatrixError>
+using alloc: Alloc<'a>
+{
+    let mut scratch = Scoped::new(MatrixScratch {
+        cnf: Cnf::try_new(u32::try_from(universe.len())?)?,
+        group_vars: CapVec::new(),
+        branch_vals: CapVec::new(),
+        obligations: CapVec::new(),
+        covered: CapVec::new(),
+        raw_models: CapVec::new(),
+        cube: CapVec::new(),
+        keep: CapVec::new(),
+        slices: CapVec::new(),
+    }, alloc);
+    let mut plan = Scoped::new(CfgMatrixPlan {
+        slices: CapVec::new(),
+        unreachable_cfgs: CapVec::new(),
+        pruned_count: 0,
+    }, alloc);
+    fill_plan(atoms, constraints, fuel, universe, &mut scratch, &mut plan)?;
+    Ok(plan)
+}
+
+fn fill_plan(
+    atoms: &[CfgAtomSpec<'_>],
+    constraints: &CfgConstraints<'_>,
+    mut fuel: u64,
+    universe: &CapVec<OwnedCfgAtom>,
+    scratch: &mut MatrixScratch,
+    plan: &mut CfgMatrixPlan,
+) -> Result<(), CfgMatrixError>
+using alloc: Alloc<'_>
+{
+    let MatrixScratch { cnf, group_vars, branch_vals, obligations, covered, raw_models, cube, keep, slices } = scratch;
     let base_var_count = universe.len();
-    let base_vars_u32 = u32::try_from(base_var_count)?;
-
     // 2. Build base CNF from constraints + optional standard Rust platform axioms.
-    let mut cnf = LinearGuard::new(Cnf::try_new(base_vars_u32)?, move |c: Cnf| c.drop_with(alloc));
-
     if constraints.auto_platform_axioms {
-        add_standard_platform_axioms(universe.as_slice(), &mut cnf)?;
+        add_standard_platform_axioms(universe.as_slice(), cnf)?;
     }
     for imp in constraints.implications {
         let a = atom_var(universe.as_slice(), imp.antecedent)?;
         let b = atom_var(universe.as_slice(), imp.consequent)?;
         cnf.add_clause(&[Lit::neg(a), Lit::pos(b)])?;
     }
-    let mut group_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
     for group in constraints.exactly_one {
-        collect_group_vars(universe.as_slice(), group, &mut group_vars)?;
+        collect_group_vars(universe.as_slice(), group, group_vars)?;
         cnf.add_exactly_one(group_vars.as_slice())?;
     }
     for group in constraints.at_most_one {
-        collect_group_vars(universe.as_slice(), group, &mut group_vars)?;
+        collect_group_vars(universe.as_slice(), group, group_vars)?;
         cnf.add_at_most_one(group_vars.as_slice())?;
     }
 
     // Verify base constraints themselves are satisfiable (unless empty universe & empty constraints).
-    let base_model = match solve_cnf(&cnf, &[], &mut fuel)? {
-        SatOutcome::Sat(model) => LinearGuard::new(model, move |m: CapVec<u8>| m.drop_with(alloc)),
+    let base_model = match solve_cnf(cnf, &[], &mut fuel)? {
+        SatOutcome::Sat(model) => model,
         SatOutcome::Unsat => return Err(CfgMatrixError::UnsatisfiableConstraints),
     };
+    raw_models.try_reserve(1)?;
+    raw_models.push(base_model.into_inner());
 
     // 3. Tseitin-encode every `#[cfg(...)]` branch and classify reachable vs unreachable.
-    let mut branch_vals = LinearGuard::new(
-        CapVec::<TseitinVal>::new(),
-        move |v: CapVec<TseitinVal>| v.drop_with(alloc),
-    );
-    let mut unreachable_cfgs = LinearGuard::new(
-        CapVec::<UnreachableCfg>::new(),
-        move |v: CapVec<UnreachableCfg>| v.drop_with_alloc_elems(alloc),
-    );
-    let mut obligations = LinearGuard::new(
-        CapVec::<Lit>::new(),
-        move |v: CapVec<Lit>| v.drop_with(alloc),
-    );
 
     for (branch_index, &expr) in constraints.branches.iter().enumerate() {
         let parse_buf = Inline::<CFG_PARSE_ARENA_BYTES>::new();
         let erased = Erased::new(&parse_buf);
         let arena = Arena::of_frame(&erased);
         let ops = parse_cfg_ops(arena, branch_index, expr)?;
-        let tval = encode_cfg_expr(ops, universe.as_slice(), &mut cnf)?;
+        let tval = encode_cfg_expr(ops, universe.as_slice(), cnf)?;
         let branch_u32 = u32::try_from(branch_index)?;
         let reachable = match tval {
             TseitinVal::Const(true) => true,
             TseitinVal::Const(false) => false,
-            TseitinVal::Lit(lit) => match solve_cnf(&cnf, &[lit], &mut fuel)? {
-                SatOutcome::Sat(m) => {
-                    m.drop_with(alloc);
-                    true
-                }
+            TseitinVal::Lit(lit) => match solve_cnf(cnf, &[lit], &mut fuel)? {
+                SatOutcome::Sat(_) => true,
                 SatOutcome::Unsat => false,
             },
         };
@@ -1292,10 +1424,7 @@ using alloc: Alloc<'_>
         if !reachable {
             let owned_expr = CapString::try_from_str(expr)?;
             let dead = UnreachableCfg { branch_index: branch_u32, expr: owned_expr };
-            if let Err(refused) = unreachable_cfgs.try_push(dead) {
-                refused.value.drop_with(alloc);
-                return Err(CfgMatrixError::Allocation(refused.why));
-            }
+            push_owned(&mut plan.unreachable_cfgs, dead)?;
         } else if let TseitinVal::Lit(lit) = tval {
             obligations.try_push(lit)?;
         }
@@ -1303,11 +1432,10 @@ using alloc: Alloc<'_>
 
     // 4. Add reachable positive & negative polarity obligations for every input atom so the
     //    resulting slices cover every reachable state of every extracted cfg atom.
-    collect_group_vars(universe.as_slice(), atoms, &mut group_vars)?;
+    collect_group_vars(universe.as_slice(), atoms, group_vars)?;
     for &v in group_vars.as_slice() {
         for lit in [Lit::pos(v), Lit::neg(v)] {
-            if let SatOutcome::Sat(m) = solve_cnf(&cnf, &[lit], &mut fuel)? {
-                m.drop_with(alloc);
+            if let SatOutcome::Sat(_) = solve_cnf(cnf, &[lit], &mut fuel)? {
                 // Input atoms were deduplicated above. Each polarity occurs once.
                 obligations.try_push(lit)?;
             }
@@ -1317,30 +1445,14 @@ using alloc: Alloc<'_>
     // 5. Greedy SAT-guided maximal cube packing: pack as many compatible uncovered obligations
     //    as possible into each reachable slice!
     let ob_count = obligations.len();
-    let mut covered = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
     for _ in 0..ob_count {
         covered.try_push(0)?;
     }
 
-    let mut raw_models = LinearGuard::new(
-        CapVec::<CapVec<u8>>::new(),
-        move |v: CapVec<CapVec<u8>>| v.drop_with_alloc_elems(alloc),
-    );
-    let mut cube = LinearGuard::new(CapVec::<Lit>::new(), move |v: CapVec<Lit>| v.drop_with(alloc));
-
-    if ob_count == 0 {
-        // Still emit one valid default slice (the base model) when constraints are satisfiable.
-        let mut copy = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
-        for &b in base_model.as_slice() {
-            copy.try_push(b)?;
-        }
-        let m = LinearGuard::dismiss(copy);
-        if let Err(refused) = raw_models.try_push(m) {
-            refused.value.drop_with(alloc);
-            return Err(CfgMatrixError::Allocation(refused.why));
-        }
-    } else {
-        let drop_model = move |m: CapVec<u8>| m.drop_with(alloc);
+    // Keep the base model as the default slice only when there are no obligations.
+    if ob_count != 0 {
+        let Some(base) = raw_models.pop() else { return Err(CfgMatrixError::SolverInvariant) };
+        base.drop_with(alloc);
         for (seed_idx, &seed_lit) in obligations.as_slice().iter().enumerate() {
             if *covered.as_slice().get(seed_idx).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                 continue;
@@ -1353,10 +1465,12 @@ using alloc: Alloc<'_>
             cube.try_push(seed_lit)?;
 
             // Start with a valid model for `seed_lit`.
-            let SatOutcome::Sat(initial_model) = solve_cnf(&cnf, cube.as_slice(), &mut fuel)? else {
+            let SatOutcome::Sat(initial_model) = solve_cnf(cnf, cube.as_slice(), &mut fuel)? else {
                 return Err(CfgMatrixError::SolverInvariant);
             };
-            let mut best_model = LinearGuard::new(initial_model, drop_model);
+            raw_models.try_reserve(1)?;
+            raw_models.push(initial_model.into_inner());
+            let best_model = raw_models.as_mut_slice().last_mut().ok_or(CfgMatrixError::SolverInvariant)?;
 
             // Greedily pack every compatible uncovered obligation into `cube`.
             for (cand_idx, &cand_lit) in obligations.as_slice().iter().enumerate().skip(seed_idx + 1) {
@@ -1380,9 +1494,9 @@ using alloc: Alloc<'_>
                     continue;
                 }
                 cube.try_push(cand_lit)?;
-                match solve_cnf(&cnf, cube.as_slice(), &mut fuel)? {
+                match solve_cnf(cnf, cube.as_slice(), &mut fuel)? {
                     SatOutcome::Sat(new_model) => {
-                        blaze_own::replace_linear(&mut *best_model, new_model).drop_with(alloc);
+                        blaze_own::replace_linear(best_model, new_model.into_inner()).drop_with(alloc);
                     }
                     SatOutcome::Unsat => {
                         if cube.pop() != Some(cand_lit) {
@@ -1399,18 +1513,11 @@ using alloc: Alloc<'_>
                     *count = count.checked_add(1).ok_or(CfgMatrixError::SolverInvariant)?;
                 }
             }
-
-            let finished = LinearGuard::dismiss(best_model);
-            if let Err(refused) = raw_models.try_push(finished) {
-                refused.value.drop_with(alloc);
-                return Err(CfgMatrixError::Allocation(refused.why));
-            }
         }
     }
 
     // 6. Cube-subsumption / redundancy pruning: drop any slice whose satisfied obligations are
     //    completely covered by the remaining slices (yields an inclusion-minimal covering set).
-    let mut keep = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
     for _ in 0..raw_models.len() {
         keep.try_push(1)?;
     }
@@ -1444,31 +1551,19 @@ using alloc: Alloc<'_>
     }
 
     // 7. Materialize canonical `CfgSlice`s (sorted active base atoms + sorted covered branches).
-    let mut slices = LinearGuard::new(
-        CapVec::<CfgSlice>::new(),
-        move |v: CapVec<CfgSlice>| v.drop_with_alloc_elems(alloc),
-    );
     for (mi, model) in raw_models.as_slice().iter().enumerate() {
         if *keep.as_slice().get(mi).ok_or(CfgMatrixError::SolverInvariant)? == 0 {
             continue;
         }
-        let mut active_atoms = LinearGuard::new(
-            CapVec::<OwnedCfgAtom>::new(),
-            move |v: CapVec<OwnedCfgAtom>| v.drop_with_alloc_elems(alloc),
-        );
+        let empty = CfgSlice { atoms: CapVec::new(), covered_branches: CapVec::new() };
+        push_owned(slices, empty)?;
+        let slice = slices.as_mut_slice().last_mut().ok_or(CfgMatrixError::SolverInvariant)?;
         for (vi, atom) in universe.as_slice().iter().enumerate() {
             if *model.as_slice().get(vi).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                 let owned = OwnedCfgAtom::try_from_spec(atom.as_spec())?;
-                if let Err(refused) = active_atoms.try_push(owned) {
-                    refused.value.drop_with(alloc);
-                    return Err(CfgMatrixError::Allocation(refused.why));
-                }
+                push_owned(&mut slice.atoms, owned)?;
             }
         }
-        let mut covered_branches = LinearGuard::new(
-            CapVec::<u32>::new(),
-            move |v: CapVec<u32>| v.drop_with(alloc),
-        );
         for (bi, &tval) in branch_vals.as_slice().iter().enumerate() {
             let holds = match tval {
                 TseitinVal::Const(b) => b,
@@ -1476,39 +1571,20 @@ using alloc: Alloc<'_>
             };
             if holds {
                 let bi_u32 = u32::try_from(bi)?;
-                covered_branches.try_push(bi_u32)?;
+                slice.covered_branches.try_push(bi_u32)?;
             }
-        }
-        let slice = CfgSlice {
-            atoms: LinearGuard::dismiss(active_atoms),
-            covered_branches: LinearGuard::dismiss(covered_branches),
-        };
-        if let Err(refused) = slices.try_push(slice) {
-            refused.value.drop_with(alloc);
-            return Err(CfgMatrixError::Allocation(refused.why));
         }
     }
 
     // Sort slices canonically without passing linear `CfgSlice` values through a non-linear
     // generic slice sort (`core::slice::sort_unstable_by`), keeping every linear move explicit.
-    let mut sorted_slices = LinearGuard::new(CapVec::<CfgSlice>::new(), |mut v: CapVec<CfgSlice>| {
-        with alloc = alloc {
-            while let Some(s) = v.pop() {
-                s.drop_with(alloc);
-            }
-            v.free();
-        }
-    });
     while !slices.is_empty() {
         let best = slices.as_slice().iter().enumerate()
             .min_by(|(_, a), (_, b)| a.atoms.as_slice().cmp(b.atoms.as_slice()))
             .map(|(index, _)| index)
             .ok_or(CfgMatrixError::SolverInvariant)?;
         let next = slices.remove_swap(best);
-        if let Err(refused) = sorted_slices.try_push(next) {
-            refused.value.drop_with(alloc);
-            return Err(CfgMatrixError::Allocation(refused.why));
-        }
+        push_owned(&mut plan.slices, next)?;
     }
 
     let raw_combos: u128 = if base_var_count >= 127 {
@@ -1516,14 +1592,9 @@ using alloc: Alloc<'_>
     } else {
         1u128 << base_var_count
     };
-    let slice_len_u128 = u128::try_from(sorted_slices.len())?;
-    let pruned_count = u64::try_from(raw_combos.saturating_sub(slice_len_u128)).unwrap_or(u64::MAX);
-
-    Ok(CfgMatrixPlan {
-        slices: LinearGuard::dismiss(sorted_slices),
-        unreachable_cfgs: LinearGuard::dismiss(unreachable_cfgs),
-        pruned_count,
-    })
+    let slice_len_u128 = u128::try_from(plan.slices.len())?;
+    plan.pruned_count = u64::try_from(raw_combos.saturating_sub(slice_len_u128)).unwrap_or(u64::MAX);
+    Ok(())
 }
 
 #[inline]
@@ -1538,8 +1609,9 @@ fn model_satisfies_lit(model: &[u8], lit: Lit) -> Result<bool, CfgMatrixError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CfgAtomSpec, CfgConstraints, CfgImplication, CfgMatrixError, CfgMatrixPlan, MAX_VARS, plan_cfg_matrix};
-    use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard};
+    use super::{CfgAtomSpec, CfgConstraints, CfgImplication, CfgMatrixError, MAX_VARS, plan_cfg_matrix};
+    use crate::Scoped;
+    use blaze_own::{AllocFailure, Erased};
 
     #[test]
     fn cfg_growth_preserves_the_allocator_refusal() {
@@ -1557,6 +1629,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cfg_matrix_releases_partial_models_and_slices_on_every_refusal() {
+        let atoms = [CfgAtomSpec::feature("a")];
+        let constraints = CfgConstraints {
+            branches: &[r#"feature = "a""#, r#"all(feature = "a", not(feature = "a"))"#],
+            ..CfgConstraints::EMPTY
+        };
+        let events = blaze_own::testing::every_failure(&blaze_own::testing::heap().alloc(), |failing| {
+            let erased = Erased::new(failing);
+            with alloc = erased.handle() {
+                let plan = plan_cfg_matrix(&atoms, &constraints, 100_000)?;
+                plan.free();
+                Ok::<(), CfgMatrixError>(())
+            }
+        });
+        assert!(crate::must_ok(events, "cfg matrix allocation sweep") > 0);
     }
 
     #[test]
@@ -1587,15 +1677,14 @@ mod tests {
             let decoded = crate::format_cap(alloc, format_args!("{:x<16384}\n", ""));
             let key = CfgAtomSpec::pair("key", decoded.as_str());
             let constraints = CfgConstraints { branches: &[expr.as_str(), nested.as_str()], ..CfgConstraints::EMPTY };
-            let plan = LinearGuard::new(
-                crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded values at and above 16 KiB"),
-                move |p: CfgMatrixPlan| p.drop_with(alloc),
-            );
-            assert!(plan.slices.as_slice().iter().any(|slice| crate::must_ok(slice.satisfies(expr.as_str()), "evaluate cfg branch")));
-            assert!(plan.slices.as_slice().iter().any(|slice| slice.has_atom(key)));
-            for slice in plan.slices.as_slice() {
-                assert_eq!(crate::must_ok(slice.satisfies(nested.as_str()), "evaluate cfg branch"), slice.has_atom(key));
-            }
+            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded values at and above 16 KiB"), alloc);
+            let slices = plan.slices.as_slice();
+            let covered = slices.iter().try_fold(false, |found, s| s.satisfies(expr.as_str()).map(|hit| found || hit));
+            let has_key = slices.iter().any(|s| s.has_atom(key));
+            let agrees = slices.iter().all(|s| s.satisfies(nested.as_str()) == Ok(s.has_atom(key)));
+            assert_eq!(covered, Ok(true));
+            assert!(has_key);
+            assert!(agrees);
         }
     }
 
@@ -1614,19 +1703,17 @@ mod tests {
             ];
             let decoded = ["a\"b", "a\"b", "a\nb", "a\nb", "\tA☃", "ab"];
             let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
-            let plan = LinearGuard::new(
-                crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded branches"),
-                move |p: CfgMatrixPlan| p.drop_with(alloc),
-            );
-            assert!(plan.unreachable_cfgs.is_empty());
-            for (i, &expr) in branches.iter().enumerate() {
-                let spec = CfgAtomSpec::pair("key", decoded[i]);
-                assert!(plan.covers_branch(crate::must_ok(u32::try_from(i), "small branch index")));
-                assert!(plan.slices.as_slice().iter().any(|slice| slice.has_atom(spec)));
-                for slice in plan.slices.as_slice() {
-                    assert_eq!(crate::must_ok(slice.satisfies(expr), "evaluate cfg branch"), slice.has_atom(spec));
-                }
-            }
+            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "decoded branches"), alloc);
+            let dead = plan.unreachable_cfgs.len();
+            let failed = branches.iter().zip(decoded).enumerate().position(|(i, (&expr, value))| {
+                let spec = CfgAtomSpec::pair("key", value);
+                let Ok(index) = u32::try_from(i) else { return true };
+                !plan.covers_branch(index)
+                    || !plan.slices.as_slice().iter().any(|slice| slice.has_atom(spec))
+                    || plan.slices.as_slice().iter().any(|slice| slice.satisfies(expr) != Ok(slice.has_atom(spec)))
+            });
+            assert_eq!(dead, 0);
+            assert_eq!(failed, None, "first incorrect decoded branch");
         }
     }
 
@@ -1648,22 +1735,19 @@ mod tests {
                 branches: &branches,
                 ..CfgConstraints::EMPTY
             };
-            let plan = LinearGuard::new(
-                crate::must_ok(plan_cfg_matrix(&[key], &constraints, 100_000), "escaped implication"),
-                move |p: CfgMatrixPlan| p.drop_with(alloc),
-            );
-            assert!(plan.covers_branch(0));
-            assert_eq!(plan.unreachable_cfgs.len(), 2);
-            assert_eq!(plan.unreachable_cfgs.as_slice()[0].expr.as_str(), branches[1]);
-            assert_eq!(plan.unreachable_cfgs.as_slice()[1].expr.as_str(), branches[2]);
-            assert!(plan.slices.as_slice().iter().any(|slice| !slice.has_atom(key)));
-            for slice in plan.slices.as_slice() {
-                assert_eq!(crate::must_ok(slice.satisfies(branches[0]), "evaluate cfg branch"), slice.has_atom(key));
-                if slice.has_atom(key) {
-                    assert!(slice.has_atom(required));
-                    assert_eq!(slice.atoms.len(), 2);
-                }
-            }
+            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[key], &constraints, 100_000), "escaped implication"), alloc);
+            let covered = plan.covers_branch(0);
+            let [escaped, contradiction, missing] = branches;
+            let dead = plan.unreachable_cfgs.as_slice().iter().map(|cfg| cfg.expr.as_str()).eq([contradiction, missing]);
+            let negative = plan.slices.as_slice().iter().any(|slice| !slice.has_atom(key));
+            let valid = plan.slices.as_slice().iter().all(|slice| {
+                slice.satisfies(escaped) == Ok(slice.has_atom(key))
+                    && (!slice.has_atom(key) || (slice.has_atom(required) && slice.atoms.len() == 2))
+            });
+            assert!(covered);
+            assert!(dead);
+            assert!(negative);
+            assert!(valid);
         }
     }
 
@@ -1702,53 +1786,31 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = LinearGuard::new(
-                crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"),
-                move |p: CfgMatrixPlan| p.drop_with(alloc),
-            );
-            // 2^7 = 128 raw combos collapse to <= 4 covering slices (pruning > 120 combos!).
-            assert!(
-                plan.slices.len() <= 4,
-                "expected <= 4 covering slices, got {}",
-                plan.slices.len()
-            );
-            assert!(plan.pruned_count >= 124, "expected >= 124 pruned combos, got {}", plan.pruned_count);
-            assert!(plan.unreachable_cfgs.is_empty());
-
-            // Every slice must satisfy mutual exclusion of `target_os` and `a => b`.
-            for s in plan.slices.as_slice() {
+            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"), alloc);
+            let slices = plan.slices.as_slice();
+            let count = slices.len();
+            let pruned = plan.pruned_count;
+            let dead = plan.unreachable_cfgs.len();
+            let invalid = slices.iter().position(|s| {
                 let os_count = usize::from(s.has_atom(linux))
                     + usize::from(s.has_atom(macos))
                     + usize::from(s.has_atom(windows));
-                assert_eq!(os_count, 1, "exactly one target_os must be active in {s:?}");
-                assert!(
-                    !(s.has_atom(linux) && s.has_atom(windows)),
-                    "impossible (linux && windows) slice emitted: {s:?}"
-                );
-                if s.has_atom(f_a) {
-                    assert!(s.has_atom(f_b), "implication a => b violated in {s:?}");
-                }
-            }
-
-            // (b) Every reachable branch and every reachable atom polarity must be covered!
-            for (bi, &expr) in branches.iter().enumerate() {
-                let bi_u32 = crate::must_ok(u32::try_from(bi), "branch index fits in u32");
-                assert!(plan.covers_branch(bi_u32), "branch {bi} (`{expr}`) not covered");
-                assert!(
-                    plan.slices.as_slice().iter().any(|s| crate::must_ok(s.satisfies(expr), "evaluate cfg branch")),
-                    "no concrete slice satisfies `{expr}`"
-                );
-            }
-            for atom in atoms {
-                assert!(
-                    plan.slices.as_slice().iter().any(|s| s.has_atom(atom)),
-                    "positive polarity of {atom:?} not covered"
-                );
-                assert!(
-                    plan.slices.as_slice().iter().any(|s| !s.has_atom(atom)),
-                    "negative polarity of {atom:?} not covered"
-                );
-            }
+                os_count != 1 || (s.has_atom(f_a) && !s.has_atom(f_b))
+            });
+            let uncovered = branches.iter().enumerate().position(|(bi, &expr)| {
+                let Ok(index) = u32::try_from(bi) else { return true };
+                let hits = slices.iter().try_fold(false, |found, s| s.satisfies(expr).map(|hit| found || hit));
+                !plan.covers_branch(index) || hits != Ok(true)
+            });
+            let one_sided = atoms.iter().position(|&atom| {
+                !slices.iter().any(|s| s.has_atom(atom)) || !slices.iter().any(|s| !s.has_atom(atom))
+            });
+            assert!(count <= 4, "expected <= 4 covering slices, got {count}");
+            assert!(pruned >= 124, "expected >= 124 pruned combos, got {pruned}");
+            assert_eq!(dead, 0);
+            assert_eq!(invalid, None, "first slice violating OS exclusivity or a => b");
+            assert_eq!(uncovered, None, "first branch lacking concrete coverage");
+            assert_eq!(one_sided, None, "first atom missing a polarity");
         }
     }
 
@@ -1781,23 +1843,14 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = LinearGuard::new(
-                crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"),
-                move |p: CfgMatrixPlan| p.drop_with(alloc),
-            );
-            assert_eq!(plan.unreachable_cfgs.len(), 2);
-            assert_eq!(plan.unreachable_cfgs.as_slice()[0].branch_index, 0);
-            assert_eq!(plan.unreachable_cfgs.as_slice()[0].expr.as_str(), "all(unix, windows)");
-            assert_eq!(plan.unreachable_cfgs.as_slice()[1].branch_index, 1);
-            assert_eq!(
-                plan.unreachable_cfgs.as_slice()[1].expr.as_str(),
-                r#"all(target_os = "linux", target_os = "windows")"#
-            );
-
-            assert!(!plan.covers_branch(0));
-            assert!(!plan.covers_branch(1));
-            assert!(plan.covers_branch(2));
-            assert!(plan.covers_branch(3));
+            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"), alloc);
+            let dead = plan.unreachable_cfgs.as_slice().iter()
+                .map(|cfg| (cfg.branch_index, cfg.expr.as_str()))
+                .eq([(0, "all(unix, windows)"), (1, r#"all(target_os = "linux", target_os = "windows")"#)]);
+            let covered = [0, 1, 2, 3].map(|i| plan.covers_branch(i));
+            assert!(dead);
+            assert_eq!(covered, [false, false, true, true]);
+            drop(plan);
 
             // No bare flags, no requested atom polarities and no reachable
             // literal obligations. The default slice must cover only all().
@@ -1808,12 +1861,11 @@ mod tests {
                 "all()",
             ];
             let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
-            let plan = LinearGuard::new(
-                crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "default slice"),
-                move |p: CfgMatrixPlan| p.drop_with(alloc),
-            );
-            assert_eq!(plan.unreachable_cfgs.len(), 3);
-            assert_eq!(plan.slices.as_slice()[0].covered_branches.as_slice(), &[3]);
+            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&[], &constraints, 100_000), "default slice"), alloc);
+            let dead = plan.unreachable_cfgs.len();
+            let only_default = matches!(plan.slices.as_slice(), [s] if s.covered_branches.as_slice() == &[3]);
+            assert_eq!(dead, 3);
+            assert!(only_default);
         }
     }
 
@@ -1853,9 +1905,8 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let release = move |p: CfgMatrixPlan| p.drop_with(alloc);
-            let plan1 = LinearGuard::new(crate::must_ok(plan_cfg_matrix(&a1, &constraints, 100_000), "plan1"), release);
-            let plan2 = LinearGuard::new(crate::must_ok(plan_cfg_matrix(&a2, &constraints, 100_000), "plan2"), release);
+            let plan1 = Scoped::new(crate::must_ok(plan_cfg_matrix(&a1, &constraints, 100_000), "plan1"), alloc);
+            let plan2 = Scoped::new(crate::must_ok(plan_cfg_matrix(&a2, &constraints, 100_000), "plan2"), alloc);
             assert_eq!(*plan1, *plan2, "plan_cfg_matrix must be 100% deterministic across input orders");
 
             match plan_cfg_matrix(&a1, &constraints, 1) {

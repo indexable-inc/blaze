@@ -2,10 +2,10 @@
 //! one pool. Local Ty and TyListId leaves additionally require one shared Tys
 //! namespace. Use portable nodes and pooled lists for arena-independent data.
 
-use crate::{GuardedVec, Ty, TyListId, Tys, guarded::guard, hash, ids::ix};
+use crate::{Ty, TyListId, Tys, guarded::guard, hash, ids::ix};
 use blaze_id::{ContentId, ItemKey};
 use blaze_int::{Int, len32};
-use blaze_own::{Erased, cap::Vec};
+use blaze_own::{Alloc, Erased, cap::Vec};
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
@@ -155,7 +155,8 @@ pub enum PoolSnapshotError {
 pub type SnapshotError = PoolSnapshotError;
 
 fn narrow(n: usize) -> u32 {
-    len32(n).expect("intern pool exceeds u32")
+    let Ok(value) = len32(n) else { panic!("intern pool exceeds u32") };
+    value
 }
 
 fn read_word(bytes: &[u8], i: usize) -> u32 {
@@ -315,7 +316,10 @@ impl Tag {
             Self::TyList | Self::ConstList => (1, ix(tail.get(0).ok_or(SnapshotError::Bounds)?)),
             Self::TyNode => (3, ix(tail.get(2).ok_or(SnapshotError::Bounds)?)),
             Self::MonoKey => (4, ix(tail.get(3).ok_or(SnapshotError::Bounds)?)),
-            Self::Bytes => (2, ix(tail.get(1).ok_or(SnapshotError::Bounds)?).div_ceil(4)),
+            Self::Bytes => {
+                let len = ix(tail.get(1).ok_or(SnapshotError::Bounds)?);
+                (2, len / 4 + usize::from(len % 4 != 0))
+            }
         };
         count.checked_add(base).ok_or(SnapshotError::Bounds)
     }
@@ -377,13 +381,16 @@ impl<'a> InternPoolView<'a> {
         self.items.at(i)
     }
     pub fn tag(&self, id: InternId) -> Tag {
-        Tag::decode(self.tags[id.index()]).expect("validated intern tag")
+        let Ok(tag) = Tag::decode(self.tags[id.index()]) else { unreachable!("validated intern tag") };
+        tag
     }
     pub fn payload(&self, id: InternId) -> u32 {
-        self.payloads.get(id.index()).expect("intern payload index out of bounds")
+        let Some(value) = self.payloads.get(id.index()) else { panic!("intern payload index out of bounds") };
+        value
     }
     pub fn extra(&self, i: usize) -> u32 {
-        self.extra.get(i).expect("intern extra index out of bounds")
+        let Some(value) = self.extra.get(i) else { panic!("intern extra index out of bounds") };
+        value
     }
 
     fn row(&self, id: InternId) -> WordsRef<'a> {
@@ -391,7 +398,8 @@ impl<'a> InternPoolView<'a> {
         if tag.inline() { return self.payloads.range(id.index(), id.index() + 1); }
         let p = ix(self.payload(id));
         let tail = self.extra.range(p, self.extra.len());
-        tail.range(0, tag.width(tail).expect("validated intern row"))
+        let Ok(width) = tag.width(tail) else { unreachable!("validated intern row") };
+        tail.range(0, width)
     }
 
     pub fn ty(&self, id: PoolTyId) -> PoolTyRef<'a> {
@@ -499,14 +507,13 @@ pub struct InternPool<A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Drop for InternPool<A> {
     fn drop(&mut self) {
-        with alloc = self.alloc.handle() {
-            self.tags.clear_and_free();
-            self.payloads.clear_and_free();
-            self.extra.clear_and_free();
-            self.items.clear_and_free();
-            self.slots.clear_and_free();
-            self.item_index.clear_and_free();
-        }
+        let alloc = self.alloc.handle();
+        let _item_index = crate::GuardedVec::take_from(&mut self.item_index, alloc);
+        let _slots = crate::GuardedVec::take_from(&mut self.slots, alloc);
+        let _items = crate::GuardedVec::take_from(&mut self.items, alloc);
+        let _extra = crate::GuardedVec::take_from(&mut self.extra, alloc);
+        let _payloads = crate::GuardedVec::take_from(&mut self.payloads, alloc);
+        let _tags = crate::GuardedVec::take_from(&mut self.tags, alloc);
     }
 }
 
@@ -551,7 +558,8 @@ impl<A: Allocator + Copy> InternPool<A> {
         let count = if items { self.items.len() } else { self.len() };
         let mut capacity = 16_usize;
         while count >= capacity - capacity / 4 {
-            capacity = capacity.checked_mul(2).expect("intern index capacity overflow");
+            let Some(next) = capacity.checked_mul(2) else { panic!("intern index capacity overflow") };
+            capacity = next;
         }
         let alloc = self.alloc.handle();
         let mut storage = guard(Vec::<u32>::new(), alloc);
@@ -651,13 +659,14 @@ impl<A: Allocator + Copy> InternPool<A> {
     pub fn intern_ty_list_from_tys(&mut self, tys: &Tys<'_>, list: TyListId) -> PoolTyListId {
         let src = tys.ty_slice(list);
         let scratch = Erased::new(*self.alloc.inner());
-        let mut ids = GuardedVec::with_capacity_in(src.len(), scratch.handle());
-        let mut i = 0;
-        while i < src.len() {
-            ids.push(self.intern_ty_from_tys(tys, src[i]));
-            i += 1;
+        let alloc = scratch.handle();
+        with alloc = alloc {
+            let mut ids = guard(Vec::with_capacity(src.len()), alloc);
+            for &ty in src {
+                ids.0.push(self.intern_ty_from_tys(tys, ty));
+            }
+            self.intern_ty_list(ids.0.as_slice())
         }
-        self.intern_ty_list(ids.as_slice())
     }
 
     pub fn intern_ty_primitive(&mut self, code: u32) -> PoolTyId {
@@ -770,8 +779,9 @@ impl<A: Allocator + Copy> InternPool<A> {
     /// Otherwise supply exactly enough words for all arguments, with zero high padding.
     pub fn intern_mono_key_pooled(&mut self, item: ItemKey, ty_args: &[PoolTyId],
         const_args: &[ConstValId], arg_order_bits: &[u32]) -> MonoKeyId {
-        let default = check_shape(ty_args.len(), const_args.len(), WordsRef::Native(arg_order_bits))
-            .expect("invalid generic argument order");
+        let Ok(default) = check_shape(ty_args.len(), const_args.len(), WordsRef::Native(arg_order_bits)) else {
+            panic!("invalid generic argument order")
+        };
         let tys = self.intern_ty_list(ty_args);
         let consts = self.intern_const_list(const_args);
         self.mono(item, tys, consts, if default { &[] } else { arg_order_bits })
@@ -792,7 +802,7 @@ impl<A: Allocator + Copy> InternPool<A> {
 fn check_shape(types: usize, consts: usize, bits: WordsRef<'_>) -> Result<bool, SnapshotError> {
     if bits.is_empty() { return Ok(true); }
     let n = types.checked_add(consts).ok_or(SnapshotError::Bounds)?;
-    if bits.len() != n.div_ceil(32) { return Err(SnapshotError::Value); }
+    if bits.len() != n / 32 + usize::from(n % 32 != 0) { return Err(SnapshotError::Value); }
     let mut ones = 0_usize;
     let mut default = true;
     let mut i = 0;
@@ -1030,6 +1040,23 @@ fn put_word(out: &mut [u8], offset: usize, word: u32) {
     out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
 }
 
+// All three columns share one allocation capability, including on unwind.
+struct SnapshotOrder<'a> {
+    alloc: Alloc<'a>,
+    order: Vec<u32>,
+    item_map: Vec<u32>,
+    ranks: Vec<u32>,
+}
+
+impl Drop for SnapshotOrder<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _order = crate::GuardedVec::take_from(&mut self.order, alloc);
+        let _item_map = crate::GuardedVec::take_from(&mut self.item_map, alloc);
+        let _ranks = crate::GuardedVec::take_from(&mut self.ranks, alloc);
+    }
+}
+
 impl<A: Allocator + Copy> InternPool<A> {
     pub fn encode_snapshot(&self, alloc: A) -> blaze_own::Vec<u8, A> {
         self.encode_snapshot_with_remap(alloc).0
@@ -1040,30 +1067,38 @@ impl<A: Allocator + Copy> InternPool<A> {
     pub fn encode_snapshot_with_remap(&self, alloc: A) -> (blaze_own::Vec<u8, A>, blaze_own::Vec<InternId, A>) {
         let counts = [self.items.len(), self.len(), self.len(), self.extra.len()];
         let mut starts = [0_usize; 4];
-        let mut out: blaze_own::Vec<u8, A> = blaze_own::Vec::new_in(alloc);
+        let mut out = blaze_own::Vec::new_in(alloc);
         out.resize(HEADER, 0);
         out[..8].copy_from_slice(MAGIC);
         put_word(&mut out, 8, 1);
         put_word(&mut out, 12, 4);
         let mut i = 0;
         while i < 4 {
-            let start = align(out.len()).expect("snapshot offset overflow");
+            let Ok(start) = align(out.len()) else { panic!("snapshot offset overflow") };
             starts[i] = start;
             put_word(&mut out, 16 + i * 8, narrow(start));
             put_word(&mut out, 20 + i * 8, narrow(counts[i]));
-            let size = counts[i].checked_mul(WIDTHS[i]).expect("snapshot size overflow");
-            out.resize(start.checked_add(size).expect("snapshot extent overflow"), 0);
+            let Some(size) = counts[i].checked_mul(WIDTHS[i]) else { panic!("snapshot size overflow") };
+            let Some(end) = start.checked_add(size) else { panic!("snapshot extent overflow") };
+            out.resize(end, 0);
             i += 1;
         }
 
         let scratch = Erased::new(alloc);
-        let mut order = GuardedVec::new_in(scratch.handle());
-        let mut item_map = GuardedVec::new_in(scratch.handle());
-        item_map.resize(self.items.len(), 0);
-        i = 0;
-        while i < self.items.len() {
-            order.push(narrow(i));
-            i += 1;
+        let mut columns = SnapshotOrder {
+            alloc: scratch.handle(),
+            order: Vec::new(),
+            item_map: Vec::new(),
+            ranks: Vec::new(),
+        };
+        let SnapshotOrder { order, item_map, ranks, .. } = &mut columns;
+        with alloc = scratch.handle() {
+            order.reserve(self.len().max(self.items.len()));
+            ranks.reserve(self.len());
+            item_map.resize(self.items.len(), 0);
+            for item in 0..self.items.len() {
+                order.push(narrow(item));
+            }
         }
         SortKey::Item(self.items.as_slice()).sort(order.as_mut_slice());
         i = 0;
@@ -1078,7 +1113,6 @@ impl<A: Allocator + Copy> InternPool<A> {
         // Child rows precede parents in the source. After grouping by depth
         // reuse the depth column for the largest translated child plus one.
         order.clear();
-        let mut ranks = GuardedVec::<u32>::new_in(scratch.handle());
         i = 0;
         while i < self.len() {
             let id = InternId(narrow(i));
@@ -1090,13 +1124,15 @@ impl<A: Allocator + Copy> InternPool<A> {
                 if tag.edge(j).is_some() { depth = depth.max(ranks[ix(row.at(j))] + 1); }
                 j += 1;
             }
-            ranks.push(depth);
-            order.push(id.raw());
+            with alloc = scratch.handle() {
+                ranks.push(depth);
+                order.push(id.raw());
+            }
             i += 1;
         }
         SortKey::Depth(ranks.as_slice()).sort(order.as_mut_slice());
         let mut translated = Self::copy_columns(self.view(), alloc);
-        let mut remap: blaze_own::Vec<InternId, A> = blaze_own::Vec::new_in(alloc);
+        let mut remap = blaze_own::Vec::new_in(alloc);
         remap.resize(self.len(), InternId(0));
         let mut first = 0;
         let mut cursor = 0;
@@ -1160,7 +1196,11 @@ impl<A: Allocator + Copy> InternPool<A> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Allocator, ConstListId, ConstValId, ConstValRef, ContentId, DOMAIN, InternPool, InternPoolView,
+        ItemKey, MonoKeyId, MonoKeyRef, PoolSnapshotError, PoolTyId, PoolTyListId, PoolTyRef,
+        SnapshotError, Tag, Ty, TyListId, Tys, WordsRef, home, item_hash, ix, put_word, read_word, row_hash,
+    };
     use crate::{FloatTy, IntTy, UintTy};
     use blaze_own::testing::heap;
 
@@ -1353,13 +1393,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_lists_keep_their_classes_after_hydration() {
+    fn empty_lists_keep_their_classes_after_hydration() -> Result<(), PoolSnapshotError> {
         let alloc = heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let item = ItemKey(ContentId([12; 32]));
         let mono = pool.intern_mono_key_pooled(item, &[], &[], &[]);
         let (image, map) = pool.encode_snapshot_with_remap(alloc);
-        let view = InternPoolView::from_bytes(&image).unwrap();
+        let view = InternPoolView::from_bytes(&image)?;
         let canonical = MonoKeyId(map[mono.index()]);
         let key = view.mono_key(canonical);
         assert_ne!(key.ty_list.raw(), key.const_list.raw());
@@ -1368,6 +1408,7 @@ mod tests {
         let mut restored = InternPool::from_snapshot(view, alloc);
         assert_eq!(restored.intern_mono_key_pooled(item, &[], &[], &[]), canonical);
         assert_eq!(restored.len(), pool.len());
+        Ok(())
     }
 
     fn instance<A: Allocator + Copy>(pool: &mut InternPool<A>, key: u8) -> MonoKeyId {
@@ -1381,7 +1422,7 @@ mod tests {
     }
 
     #[test]
-    fn permutation_remaps_all_edges_and_hydrates_both_indexes() {
+    fn permutation_remaps_all_edges_and_hydrates_both_indexes() -> Result<(), PoolSnapshotError> {
         let alloc = heap().alloc();
         let mut left = InternPool::new_in(alloc);
         let mut right = InternPool::new_in(alloc);
@@ -1392,18 +1433,19 @@ mod tests {
         let original = instance(&mut right, 42);
         let (image, remap) = right.encode_snapshot_with_remap(alloc);
         assert_eq!(left.encode_snapshot(alloc).as_slice(), image.as_slice());
-        let view = InternPoolView::from_bytes(&image).unwrap();
+        let view = InternPoolView::from_bytes(&image)?;
         let canonical = MonoKeyId::from_raw(remap[original.index()].raw());
         let mono = view.mono_key(canonical);
         assert_eq!(mono.item, ItemKey(ContentId([42; 32])));
         assert_eq!(mono.arg_order_bits.get(0), Some(1));
-        let node = view.ty_list(mono.ty_list).get(0).unwrap();
-        let value = ConstValId::from_raw(view.const_list(mono.const_list).get(0).unwrap());
+        let node = view.ty_list(mono.ty_list).get(0).ok_or(SnapshotError::Reference)?;
+        let raw = view.const_list(mono.const_list).get(0).ok_or(SnapshotError::Reference)?;
+        let value = ConstValId::from_raw(raw);
         let ConstValRef::Struct { ty, variant, fields } = view.const_val(value) else {
             panic!("expected nested struct");
         };
         assert_eq!((ty.raw(), variant), (node, 1));
-        let first = ConstValId::from_raw(view.const_list(fields).get(0).unwrap());
+        let first = ConstValId::from_raw(view.const_list(fields).get(0).ok_or(SnapshotError::Reference)?);
         let ConstValRef::Bytes { ty: byte_ty, bytes } = view.const_val(first) else {
             panic!("expected nested bytes");
         };
@@ -1413,10 +1455,11 @@ mod tests {
         assert_eq!(instance(&mut restored, 42), canonical);
         assert_eq!(restored.len(), right.len());
         assert_eq!(restored.encode_snapshot(alloc).as_slice(), image.as_slice());
+        Ok(())
     }
 
     #[test]
-    fn portable_item_and_multiword_argument_order_survive_remapping() {
+    fn portable_item_and_multiword_argument_order_survive_remapping() -> Result<(), PoolSnapshotError> {
         let alloc = heap().alloc();
         let mut pool = InternPool::new_in(alloc);
         let item = ItemKey(ContentId([11; 32]));
@@ -1429,7 +1472,7 @@ mod tests {
         assert_eq!(default, pool.intern_mono_key_pooled(item, &types, &[value], &[0, 1]));
         assert_ne!(mono, default);
         let (image, map) = pool.encode_snapshot_with_remap(alloc);
-        let view = InternPoolView::from_bytes(&image).unwrap();
+        let view = InternPoolView::from_bytes(&image)?;
         assert_eq!(view.item_count(), 1);
         let key = view.mono_key(MonoKeyId(map[mono.index()]));
         assert_eq!(key.arg_order_bits.get(0), Some(1));
@@ -1443,6 +1486,7 @@ mod tests {
         assert_eq!(view.const_val(ConstValId(map[value.index()])), ConstValRef::Int {
             ty: PoolTyId(map[base.index()]), bits: u128::MAX,
         });
+        Ok(())
     }
 
     #[test]

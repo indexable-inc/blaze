@@ -31,6 +31,7 @@ use core::cmp::Ordering;
 
 use blaze_int::Cast;
 use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 
 use crate::guarded::{GuardedVec, guard};
 
@@ -639,9 +640,6 @@ pub fn infer_and_check_methods<'a>(
     alloc: Alloc<'a>,
 ) -> Result<InferredViews<'a>, (usize, ViewError)> {
     let n = methods.len();
-    let mut current: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
-    let mut body_base: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
-
     for (i, m) in methods.iter().enumerate() {
         if m.vis == MethodVis::Public && m.declared.is_none() {
             return Err((i, ViewError::MissingPublicView));
@@ -651,12 +649,20 @@ pub fn infer_and_check_methods<'a>(
                 return Err((i, ViewError::UnknownCallee { callee }));
             }
         }
+    }
+
+    // A malformed public view can panic during union or contract checking.
+    let mut current = guard(with alloc = alloc { Vec::with_capacity(n) }, alloc);
+    let mut body_base = guard(with alloc = alloc { Vec::with_capacity(n) }, alloc);
+    for m in methods {
         let mut base = ViewSpec::from_entries(m.direct_accesses, alloc);
         if let Some(wp) = m.whole_escape {
             base = base.union(&ViewSpec::Whole(wp), alloc);
         }
-        current.push(base.clone_in(alloc));
-        body_base.push(base);
+        with alloc = alloc {
+            current.0.push(base.clone_in(alloc));
+            body_base.0.push(base);
+        }
     }
 
     // Kleene fixed-point over call edges (monotone on a finite height lattice -> guaranteed
@@ -665,17 +671,17 @@ pub fn infer_and_check_methods<'a>(
     while changed {
         changed = false;
         for i in 0..n {
-            let mut next = body_base[i].clone_in(alloc);
+            let mut next = body_base.0[i].clone_in(alloc);
             for &callee in methods[i].self_callees {
                 // An annotated private method also exposes its declared view to callers.
                 let callee_view = match &methods[callee].declared {
                     Some(decl) => decl,
-                    None => &current[callee],
+                    None => &current.0[callee],
                 };
                 next = next.union(callee_view, alloc);
             }
-            if next != current[i] {
-                current[i] = next;
+            if next != current.0[i] {
+                current.0[i] = next;
                 changed = true;
             }
         }
@@ -685,7 +691,7 @@ pub fn infer_and_check_methods<'a>(
     let mut effective: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
     for (i, m) in methods.iter().enumerate() {
         if let Some(ref declared) = m.declared {
-            if let Err(err) = current[i].subview_of(declared) {
+            if let Err(err) = current.0[i].subview_of(declared) {
                 let mapped = match err {
                     ViewError::FieldOutsideView { field, required } => {
                         ViewError::BodyExceedsDeclaredView { field: Some(field), required }
@@ -712,7 +718,7 @@ pub fn infer_and_check_methods<'a>(
             }
             effective.push(declared.clone_in(alloc));
         } else {
-            effective.push(current[i].clone_in(alloc));
+            effective.push(current.0[i].clone_in(alloc));
         }
     }
 
@@ -1197,7 +1203,10 @@ impl PlaceViewTy {
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{
+        Alloc, FieldId, FieldPerm, FieldSet, FieldView, MethodSummary, MethodVis, Mutability,
+        PlaceViewTy, ViewAbi, ViewConflict, ViewEntry, ViewError, ViewSpec, infer_and_check_methods,
+    };
 
     fn alloc() -> Alloc<'static> {
         heap().alloc()
@@ -1367,7 +1376,9 @@ mod tests {
             self_callees: &[0],
         };
 
-        let inferred = infer_and_check_methods(&[m0, m1, m2_ok], a).expect("mutually recursive views infer & check");
+        let Ok(inferred) = infer_and_check_methods(&[m0, m1, m2_ok], a) else {
+            panic!("mutually recursive views must infer and check");
+        };
         let expected = ViewSpec::from_entries(&[ViewEntry::shared(0), ViewEntry::unique(1)], a);
         assert_eq!(inferred.views[0], expected);
         assert_eq!(inferred.views[1], expected);

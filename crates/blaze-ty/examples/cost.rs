@@ -20,7 +20,8 @@ use blaze_ty::{AllInvariant, IntTy, Mutability, Region, Ty, TyCx, Tys};
 
 /// `n` as a float (every count here is under 2^32).
 fn f(n: usize) -> f64 {
-    f64::from(u32::try_from(n).expect("benchmark counts fit in 32 bits"))
+    let Ok(count) = u32::try_from(n) else { panic!("benchmark count {n} exceeds u32") };
+    f64::from(count)
 }
 
 fn per(start: Instant, n: usize) -> f64 {

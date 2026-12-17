@@ -13,11 +13,10 @@ use std::path::{Path, PathBuf};
 use std::string::{String, ToString};
 use std::vec::Vec;
 
-use blaze_build_script::guarded::GuardedVec;
 #[cfg(feature = "procs-run")]
 use blaze_id::CrateItemKey;
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::{self, BitCol}};
+use blaze_own::{Alloc, DropWith, Erased, cap::{self, BitCol}};
 #[cfg(feature = "procs-run")]
 use blaze_proc_macro::hook::{AddError, ProcMacros};
 use blaze_proc_macro::module::{ClosureError, CrateId, LockedPackages, ModuleError, Source};
@@ -260,16 +259,10 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     let scratch = Erased::new(alloc);
     let deps_found = with alloc = scratch.handle() { unit_dep_packages(graph, unit) };
     let Some(unit_deps) = deps_found else { return Ok(Err(unpinned())) };
-    let mut has_path = matches!(locked_package.source, LockSource::Path);
-    for dep in unit_deps.iter() {
-        let Some(p) = lock.packages.get(dep.index()) else { return Ok(Err(missing())) };
-        has_path |= matches!(p.source, LockSource::Path);
-        if matches!(p.source, LockSource::Registry { .. }) && matches!(p.checksum, Checksum::Absent) {
-            return Ok(Err(Unidentified::Closure(ClosureError::Unpinned {
-                name: p.name.as_str().into(), version: p.version.to_string(),
-            })));
-        }
-    }
+    let has_path = match unit_deps.check_pins(lock, &missing) {
+        Ok(has_path) => has_path || matches!(locked_package.source, LockSource::Path),
+        Err(why) => return Ok(Err(why)),
+    };
     // closure_with selects the first name/version match. Only use it when
     // that pair identifies this exact package.
     let mut ambiguous = false;
@@ -285,7 +278,7 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
         // dependencies into `[[package]].dependencies`; walk only the UnitGraph's compiled
         // normal/build dependency closure so uncompiled dev-deps do not poison the key or fail
         // with `ClosureError::Unpinned`.
-        match locked.closure_of_packages(unit.package, unit_deps, &mut path_files, alloc)? {
+        match locked.closure_of_packages(unit.package, unit_deps.packages.iter().copied(), &mut path_files, alloc)? {
             Ok(s) => s.as_str().into(),
             Err(error) => return Ok(Err(Unidentified::Closure(error))),
         }
@@ -306,10 +299,59 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
     }))
 }
 
+/// The dependency identities stay live across fallible path-pin callbacks.
+struct UnitDependencies<'a> {
+    packages: crate::Scoped<'a, LockId>,
+}
+
+impl UnitDependencies<'_> {
+    fn check_pins(&self, lock: &Lock<'_>, missing: impl Fn() -> Unidentified) -> Result<bool, Unidentified> {
+        let mut has_path = false;
+        for dep in self.packages.iter() {
+            let Some(p) = lock.packages.get(dep.index()) else { return Err(missing()) };
+            has_path |= matches!(p.source, LockSource::Path);
+            if matches!(p.source, LockSource::Registry { .. }) && matches!(p.checksum, Checksum::Absent) {
+                return Err(Unidentified::Closure(ClosureError::Unpinned {
+                    name: p.name.as_str().into(), version: p.version.to_string(),
+                }));
+            }
+        }
+        Ok(has_path)
+    }
+}
+
+/// Both dependency walks need the bitset alive while the worklist grows.
+struct Traversal<'a, T> {
+    seen: BitCol,
+    stack: cap::Vec<T>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, T> Traversal<'a, T> {
+    fn new(units: usize) -> Self using alloc: Alloc<'a> {
+        Self { seen: BitCol::from_elem(false, units), stack: cap::Vec::new(), alloc }
+    }
+}
+
+struct SeenGuard<'a>(BitCol, Alloc<'a>);
+
+impl Drop for SeenGuard<'_> {
+    fn drop(&mut self) {
+        blaze_own::replace_linear(&mut self.0, BitCol::new()).drop_with(self.1);
+    }
+}
+
+impl<T> Drop for Traversal<'_, T> {
+    fn drop(&mut self) {
+        let _seen = SeenGuard(blaze_own::replace_linear(&mut self.seen, BitCol::new()), self.alloc);
+        let _stack = crate::Scoped::take(&mut self.stack, self.alloc);
+    }
+}
+
 /// Every `LockId` transitively depended on by `unit` in `graph` (normal deps and build scripts).
-fn unit_dep_packages<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, unit: &Unit<'_>) -> Option<GuardedVec<'a, LockId>> using alloc: Alloc<'a> {
-    let mut seen_units = LinearGuard::new(BitCol::from_elem(false, graph.units.len()), move |bits| bits.drop_with(alloc));
-    let mut stack = LinearGuard::new(cap::Vec::new(), move |ids| ids.drop_with(alloc));
+fn unit_dep_packages<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, unit: &Unit<'_>) -> Option<UnitDependencies<'a>> using alloc: Alloc<'a> {
+    let mut work = Traversal::new(graph.units.len());
+    let Traversal { seen: seen_units, stack, .. } = &mut work;
     let mut enqueue = |unit: &Unit<'_>, stack: &mut cap::Vec<UnitId>| -> Option<()> {
         for id in unit.deps.iter().map(|dep| dep.unit).chain(unit.build_script) {
             if seen_units.get(id.index())? {
@@ -320,14 +362,14 @@ fn unit_dep_packages<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, unit: &Unit<'_
         }
         Some(())
     };
-    enqueue(unit, &mut stack)?;
-    let mut packages = GuardedVec::new();
+    enqueue(unit, stack)?;
+    let mut deps = UnitDependencies { packages: crate::Scoped::new(cap::Vec::new(), alloc) };
     while let Some(uid) = stack.pop() {
         let u = graph.units.get(uid.index())?;
-        packages.push(u.package);
-        enqueue(u, &mut stack)?;
+        deps.packages.push(u.package);
+        enqueue(u, stack)?;
     }
-    Some(packages)
+    Some(deps)
 }
 
 /// A macro crate the hook could not register: its macros' calls are refused, one finding per
@@ -401,6 +443,37 @@ impl AsRef<str> for PathPin {
     }
 }
 
+/// Reuse the same file digest during identity and feature resolution.
+#[cfg(feature = "procs-run")]
+struct PathPins<'a> {
+    slots: crate::Scoped<'a, Option<PathPin>>,
+}
+
+#[cfg(feature = "procs-run")]
+impl PathPins<'_> {
+    fn read<A: core::alloc::Allocator + Copy>(
+        &mut self,
+        id: LockId,
+        path_dir: impl FnOnce(LockId) -> Option<PathBuf>,
+        alloc: A,
+    ) -> Result<Option<PathPin>, ProcsError> {
+        let Some(slot) = self.slots.as_mut_slice().get_mut(id.index()) else { return Ok(None) };
+        if slot.is_none() {
+            let Some(dir) = path_dir(id) else { return Ok(None) };
+            let digest = blaze_proc_macro::module::package_files_digest_in(&dir, alloc)
+                .map_err(|error| ProcsError::Files { at: dir.clone(), error })?;
+            if digest.len() != 64 || !digest.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+                return Err(ProcsError::Store {
+                    at: dir,
+                    error: io::Error::new(io::ErrorKind::InvalidData, "invalid package SHA-256 digest"),
+                });
+            }
+            *slot = Some(PathPin(blaze_own::TextHead::of(digest.as_str())));
+        }
+        Ok(*slot)
+    }
+}
+
 /// Like [`register_macro_crates`], with the command's checked dependency probe identity.
 /// Only macros reaching a build script depend on this digest.
 #[cfg(feature = "procs-run")]
@@ -427,31 +500,17 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
         at: modules.to_path_buf(),
         error: io::Error::new(io::ErrorKind::OutOfMemory, error),
     })?;
-    let mut pins = LinearGuard::new(slots, move |values| values.drop_with(cap));
+    // The caller's crate iterator and path lookup may unwind while this cache is live.
+    let mut pins = PathPins { slots: crate::Scoped::new(slots, cap) };
     for (index, unit) in crates {
         // A path package's files as they are now, from the folder `path_dir` gives.
-        let path_files = |id: LockId| {
-            let Some(slot) = pins.as_mut_slice().get_mut(id.index()) else { return Ok(None) };
-            if slot.is_none() {
-                let Some(dir) = path_dir(id) else { return Ok(None) };
-                let digest = blaze_proc_macro::module::package_files_digest_in(&dir, alloc)
-                    .map_err(|error| ProcsError::Files { at: dir.clone(), error })?;
-                if digest.len() != 64 || !digest.as_bytes().iter().all(u8::is_ascii_hexdigit) {
-                    return Err(ProcsError::Store {
-                        at: dir,
-                        error: io::Error::new(io::ErrorKind::InvalidData, "invalid package SHA-256 digest"),
-                    });
-                }
-                *slot = Some(PathPin(blaze_own::TextHead::of(digest.as_str())));
-            }
-            Ok(*slot)
-        };
+        let path_files = |id: LockId| pins.read(id, &path_dir, alloc);
         let identified = identify(lock, &locked, &git_folders, graph, unit, compiler, path_files, alloc)?;
         // Use the same dependency feature fold as the CLI. Reuse the exact
         // file pins read during identification, even if the checkout changes.
         let identity = match identified.and_then(|identity| {
             let identity = identity.with_unit_features(lock, graph, unit.package, |id| {
-                pins.as_slice().get(id.index())?.as_ref().map(PathPin::as_ref)
+                pins.slots.as_slice().get(id.index())?.as_ref().map(PathPin::as_ref)
             }, alloc)?;
             let needs_probes = with alloc = cap { needs_dep_probes(graph, unit) };
             match needs_probes {
@@ -502,8 +561,8 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
 #[cfg(feature = "procs-run")]
 fn needs_dep_probes<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, root: &Unit<'_>) -> Option<bool> using alloc: Alloc<'a> {
     use blaze_unit_graph::UnitKind;
-    let mut seen = LinearGuard::new(BitCol::from_elem(false, graph.units.len()), move |bits| bits.drop_with(alloc));
-    let mut stack = LinearGuard::new(cap::Vec::new(), move |ids| ids.drop_with(alloc));
+    let mut work = Traversal::new(graph.units.len());
+    let Traversal { seen, stack, .. } = &mut work;
     let mut enqueue = |current: &Unit<'_>, stack: &mut cap::Vec<usize>| -> Option<bool> {
         if current.build_script.is_some() {
             return Some(true);
@@ -517,11 +576,11 @@ fn needs_dep_probes<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, root: &Unit<'_>
         }
         Some(false)
     };
-    if enqueue(root, &mut stack)? {
+    if enqueue(root, stack)? {
         return Some(true);
     }
     while let Some(index) = stack.pop() {
-        if enqueue(graph.units.get(index)?, &mut stack)? {
+        if enqueue(graph.units.get(index)?, stack)? {
             return Some(true);
         }
     }

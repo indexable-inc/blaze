@@ -500,11 +500,11 @@ fn pred_layout_and_canon_roundtrip() -> Result<(), Stop> {
     let pred = Pred::ForFields { container, trait_: TR_TAG, args_after_self: extra };
 
     let mut canon = Canon::new_in(alloc);
-    let mut words = OwnVec::new_in(alloc);
-    canon.pred(&tys, &mut words, pred)?;
+    let mut words = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc { canon.pred_into(&tys, &mut words.0, pred) }?;
 
     let mut dec = Decode::new_in(alloc);
-    assert_eq!(dec.run(&mut tys, &words)?, Some(pred));
+    assert_eq!(dec.run(&mut tys, &words.0)?, Some(pred));
     Ok(())
 }
 

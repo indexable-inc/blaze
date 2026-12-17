@@ -5,7 +5,7 @@
 //! inline-assembly, "Register operands": the register classes and the types each takes are
 //! the architecture's, so one body's check differs between targets only through these reads.
 
-use super::*;
+use super::{CfgAnswer, CfgRead, Machine, Name, Range};
 
 /// The architectures whose `asm!` operand rules blaze tables, asked in this order; the
 /// first that holds is the target's. None holding is kept as no architecture (`None`), which

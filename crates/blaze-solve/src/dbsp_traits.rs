@@ -115,7 +115,13 @@ impl<K: Copy + Ord> ZSet<K> {
     pub fn from_entries(
         entries: impl IntoIterator<Item = (K, ZWeight)>,
     ) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
-        Self::from_wide_unsorted(entries.into_iter().map(|(k, w)| (k, i128::from(w))))
+        Self::from_wide_unsorted(|wide| {
+            for (k, w) in entries {
+                if w != 0 {
+                    wide.push((k, i128::from(w)));
+                }
+            }
+        })
     }
 
     /// Number of nonzero entries in the Z-set's support.
@@ -249,17 +255,13 @@ impl<K: Copy + Ord> ZSet<K> {
     }
 
     fn from_wide_unsorted(
-        entries: impl IntoIterator<Item = (K, i128)>,
+        build: impl FnOnce(&mut Vec<(K, i128)>),
     ) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
         let mut wide = LinearGuard::new(
             Vec::<(K, i128)>::new(),
             move |v: Vec<(K, i128)>| v.drop_with(alloc),
         );
-        for (k, w) in entries {
-            if w != 0 {
-                wide.push((k, w));
-            }
-        }
+        build(&mut wide);
         wide.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let Some((&(mut cur_key, mut acc), rest)) = wide.as_slice().split_first() else {
             return Ok(Self::new());
@@ -325,12 +327,9 @@ where
     P: Fn(&K1, &K2) -> bool,
     F: Fn(K1, K2) -> Out,
 {
-    let mut wide = LinearGuard::new(
-        Vec::<(Out, i128)>::new(),
-        move |v: Vec<(Out, i128)>| v.drop_with(alloc),
-    );
-    append_join_product(&mut wide, a, b, &matches, &project);
-    ZSet::from_wide_unsorted(wide.as_slice().iter().copied())
+    ZSet::from_wide_unsorted(|wide| {
+        append_join_product(wide, a, b, &matches, &project);
+    })
 }
 
 /// Exact DBSP bilinear incremental join:
@@ -354,14 +353,11 @@ where
     if da.is_empty() && db.is_empty() {
         return Ok(ZSet::new());
     }
-    let mut wide = LinearGuard::new(
-        Vec::<(Out, i128)>::new(),
-        move |v: Vec<(Out, i128)>| v.drop_with(alloc),
-    );
-    append_join_product(&mut wide, da, b, &matches, &project);
-    append_join_product(&mut wide, a, db, &matches, &project);
-    append_join_product(&mut wide, da, db, &matches, &project);
-    ZSet::from_wide_unsorted(wide.as_slice().iter().copied())
+    ZSet::from_wide_unsorted(|wide| {
+        append_join_product(wide, da, b, &matches, &project);
+        append_join_product(wide, a, db, &matches, &project);
+        append_join_product(wide, da, db, &matches, &project);
+    })
 }
 
 fn append_join_product<K1, K2, Out, P, F>(
@@ -1056,52 +1052,35 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             return Ok(DeltaReport::empty(self.active_goals.len()));
         }
 
-        let mut seed_traits = LinearGuard::new(
-            OrderSet::<TraitId>::new(),
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
-        let _inserted: bool = seed_traits.insert(meta.trait_id);
+        let mut affected = guard((OrderSet::<TraitId>::new(), OrderSet::<TraitId>::new()), alloc);
+        let (coherence_traits, selection_traits) = &mut affected.0;
+        let _inserted: bool = coherence_traits.insert(meta.trait_id);
 
         // Selection goals depend on MARKER (propagated to subtraits because subtrait goals check
         // supertrait ambiguity/uniqueness). AUTO and COHERENT affect coherence of descendants;
         // root-only intrinsic affects coherence of this trait alone.
-        let coherence_traits = if inherited_coherence_changed {
-            self.propagate_subtraits(&seed_traits, plant)
-        } else {
-            let mut root_only = LinearGuard::new(
-                OrderSet::<TraitId>::new(),
-                move |v: OrderSet<TraitId>| v.drop_with(alloc),
-            );
-            let _inserted: bool = root_only.insert(meta.trait_id);
-            LinearGuard::dismiss(root_only)
-        };
-        let coherence_traits = LinearGuard::new(
-            coherence_traits,
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
+        if inherited_coherence_changed {
+            self.propagate_subtraits(coherence_traits, plant);
+        }
         for &tr in coherence_traits.iter() {
             self.rebuild_trait_conflicts(tr);
         }
 
-        let selection_traits = if marker_changed {
-            self.propagate_subtraits(&seed_traits, plant)
+        if marker_changed && !inherited_coherence_changed {
+            let _inserted: bool = selection_traits.insert(meta.trait_id);
+            self.propagate_subtraits(selection_traits, plant);
+        }
+        let selection: &OrderSet<TraitId> = if marker_changed && inherited_coherence_changed {
+            coherence_traits
         } else {
-            OrderSet::new()
+            selection_traits
         };
-        let selection_traits = LinearGuard::new(
-            selection_traits,
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
-        let empty_pairs = LinearGuard::new(
-            OrderSet::<(TraitId, SelfHeadKey)>::new(),
-            move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
         let report = self.recompute_affected_goals(
-            &selection_traits,
-            &empty_pairs,
-            &coherence_traits,
-            &coherence_traits,
-            &empty_pairs,
+            selection,
+            core::iter::empty(),
+            coherence_traits,
+            coherence_traits,
+            core::iter::empty(),
         );
         Ok(report)
     }
@@ -1170,14 +1149,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
 
         // Phase 0: Validate the entire consolidated delta before mutating any state (atomic).
-        let mut activating = LinearGuard::new(
-            OrderSet::<ImplId>::new(),
-            move |v: OrderSet<ImplId>| v.drop_with(alloc),
-        );
-        let mut retiring = LinearGuard::new(
-            Set::<ImplId>::new(),
-            move |v: Set<ImplId>| v.drop_with(alloc),
-        );
+        let mut transitions = guard((OrderMap::<ImplId, ImplEntry>::new(), Set::<ImplId>::new()), alloc);
+        let (activating, retiring) = &mut transitions.0;
         let mut duplicate: Option<ImplId> = None;
         for &(entry, weight) in batch.as_slice() {
             if is_query_only_head(entry.self_head) {
@@ -1191,7 +1164,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             if next < 0 {
                 return Err(TraitDbspError::NegativeWeight { impl_id: entry.impl_id });
             }
-            if old == 0 && next > 0 && !activating.insert(entry.impl_id) {
+            if old == 0 && next > 0 && activating.insert(entry.impl_id, entry).is_some() {
                 // The batch is trait-major, so the first duplicate need not
                 // be the least conflicting ID across new and existing rows.
                 duplicate = Some(duplicate.map_or(entry.impl_id, |id| id.min(entry.impl_id)));
@@ -1200,7 +1173,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 let _inserted: bool = retiring.insert(entry.impl_id);
             }
         }
-        if let Some(impl_id) = activating.iter().copied()
+        if let Some(impl_id) = activating.keys().copied()
             .filter(|id| self.active_impls.contains_key(id) && !retiring.contains(id))
             .chain(duplicate)
             .min()
@@ -1210,26 +1183,10 @@ impl<'storage> IncrementalTraitSolver<'storage> {
 
         self.bind_storage(alloc);
         // Phase 1: Integrate Z-set weights and separate coherence seeds from selection seeds.
-        let mut inserted_entries = LinearGuard::new(
-            Vec::<ImplEntry>::new(),
-            move |v: Vec<ImplEntry>| v.drop_with(alloc),
-        );
-        let mut seed_pairs = LinearGuard::new(
-            OrderSet::<(TraitId, SelfHeadKey)>::new(),
-            move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
-        let mut seed_blankets = LinearGuard::new(
-            OrderSet::<TraitId>::new(),
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
-        let mut touched_traits = LinearGuard::new(
-            OrderSet::<TraitId>::new(),
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
-        let mut touched_whole_traits = LinearGuard::new(
-            OrderSet::<TraitId>::new(),
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
+        let mut seeds = guard((OrderSet::<(TraitId, SelfHeadKey)>::new(), OrderSet::<TraitId>::new()), alloc);
+        let (seed_pairs, seed_blankets) = &mut seeds.0;
+        let mut touched = guard((OrderSet::<TraitId>::new(), OrderSet::<TraitId>::new()), alloc);
+        let (touched_traits, touched_whole_traits) = &mut touched.0;
         let mut touched_impl_heads = LinearGuard::new(
             OrderSet::<(TraitId, SelfHeadKey)>::new(),
             move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
@@ -1247,22 +1204,14 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             }
             if old > 0 && next == 0 {
                 self.retract_active_impl(entry);
+            }
+            if (old == 0) != (next == 0) {
                 record_touched_impl(
                     entry,
-                    &mut seed_pairs,
-                    &mut seed_blankets,
-                    &mut touched_traits,
-                    &mut touched_whole_traits,
-                    &mut touched_impl_heads,
-                );
-            } else if old == 0 && next > 0 {
-                inserted_entries.push(entry);
-                record_touched_impl(
-                    entry,
-                    &mut seed_pairs,
-                    &mut seed_blankets,
-                    &mut touched_traits,
-                    &mut touched_whole_traits,
+                    seed_pairs,
+                    seed_blankets,
+                    touched_traits,
+                    touched_whole_traits,
                     &mut touched_impl_heads,
                 );
             }
@@ -1272,7 +1221,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         // once per trait and compare each new pair when its second row arrives.
         let mut current = None;
         let mut coherent = false;
-        for &entry in inserted_entries.as_slice() {
+        for &entry in activating.values() {
             if current != Some(entry.trait_id) {
                 current = Some(entry.trait_id);
                 coherent = self.is_trait_coherent(entry.trait_id);
@@ -1281,24 +1230,16 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
 
         // Phase 3: Semi-naive DBSP fixed-point propagation over SuperTraitTable.
-        let affected_blankets = self.propagate_subtraits(&seed_blankets, plant);
-        let affected_blankets = LinearGuard::new(
-            affected_blankets,
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
-        let affected_pairs = self.propagate_subtrait_pairs(&seed_pairs, &affected_blankets, plant);
-        let affected_pairs = LinearGuard::new(
-            affected_pairs,
-            move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
+        self.propagate_subtraits(seed_blankets, plant);
+        self.propagate_subtrait_pairs(seed_pairs, seed_blankets, plant);
 
         // Phase 4: Re-evaluate ONLY the exact affected goals in GoalDepIndex and build DeltaReport.
         let report = self.recompute_affected_goals(
-            &affected_blankets,
-            &affected_pairs,
-            &touched_traits,
-            &touched_whole_traits,
-            &touched_impl_heads,
+            seed_blankets,
+            seed_pairs.iter().copied(),
+            touched_traits,
+            touched_whole_traits,
+            touched_impl_heads.iter().copied(),
         );
         Ok(report)
     }
@@ -1380,26 +1321,18 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             return Ok(DeltaReport::empty(self.active_goals.len()));
         }
 
-        let affected_traits = self.propagate_subtraits(&seed_traits, plant);
-        let affected_traits = LinearGuard::new(
-            affected_traits,
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
+        self.propagate_subtraits(&mut seed_traits, plant);
 
-        for &tr in affected_traits.iter() {
+        for &tr in seed_traits.iter() {
             self.rebuild_trait_conflicts(tr);
         }
 
-        let empty_pairs = LinearGuard::new(
-            OrderSet::<(TraitId, SelfHeadKey)>::new(),
-            move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
         let report = self.recompute_affected_goals(
-            &affected_traits,
-            &empty_pairs,
-            &affected_traits,
-            &affected_traits,
-            &empty_pairs,
+            &seed_traits,
+            core::iter::empty(),
+            &seed_traits,
+            &seed_traits,
+            core::iter::empty(),
         );
         Ok(report)
     }
@@ -1426,21 +1359,16 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             OrderSet::<TraitId>::new(),
             move |v: OrderSet<TraitId>| v.drop_with(alloc),
         );
-        let mut stack = LinearGuard::new(
-            Vec::<TraitId>::new(),
-            move |v: Vec<TraitId>| v.drop_with(alloc),
-        );
         let _inserted: bool = visited.insert(trait_id);
-        stack.push(trait_id);
-        while let Some(cur) = stack.pop() {
+        let mut cursor = 0;
+        while let Some(&cur) = visited.get_index(cursor) {
+            cursor += 1;
             if let Some(supers) = self.supers_of.get(&cur) {
                 for &sup in supers.0.iter() {
                     if self.trait_meta_of(sup).is_coherent_for_subtrait() {
                         return true;
                     }
-                    if visited.insert(sup) {
-                        stack.push(sup);
-                    }
+                    let _inserted: bool = visited.insert(sup);
                 }
             }
         }
@@ -1626,106 +1554,62 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
     }
 
-    /// Semi-naive DBSP fixed-point propagation over `SuperTraitTable` for trait-wide deltas.
+    /// Each insertion appends a new work item. No removals occur during propagation,
+    /// so the unread suffix of the ordered set is the entire pending frontier.
     fn propagate_subtraits(
         &self,
-        seed: &OrderSet<TraitId>,
+        visited: &mut OrderSet<TraitId>,
         plant: TraitDbspPlant,
-    ) -> OrderSet<TraitId> using alloc: Alloc<'_> {
-        let mut visited = LinearGuard::new(
-            OrderSet::<TraitId>::new(),
-            move |v: OrderSet<TraitId>| v.drop_with(alloc),
-        );
-        let mut frontier = LinearGuard::new(
-            Vec::<TraitId>::new(),
-            move |v: Vec<TraitId>| v.drop_with(alloc),
-        );
-        for &tr in seed.iter() {
-            if visited.insert(tr) {
-                frontier.push(tr);
-            }
-        }
+    ) using alloc: Alloc<'_> {
         if plant == TraitDbspPlant::SkipSuperTraitDelta {
-            return LinearGuard::dismiss(visited);
+            return;
         }
-        let mut next_frontier = LinearGuard::new(
-            Vec::<TraitId>::new(),
-            move |v: Vec<TraitId>| v.drop_with(alloc),
-        );
-        while !frontier.is_empty() {
-            next_frontier.clear();
-            for &sup in frontier.as_slice() {
-                if let Some(subs) = self.subs_of.get(&sup) {
-                    for &sub in subs.0.iter() {
-                        if visited.insert(sub) {
-                            next_frontier.push(sub);
-                        }
-                    }
+        let mut cursor = 0;
+        while let Some(&sup) = visited.get_index(cursor) {
+            cursor += 1;
+            if let Some(subs) = self.subs_of.get(&sup) {
+                for &sub in subs.0.iter() {
+                    let _inserted: bool = visited.insert(sub);
                 }
             }
-            frontier.clear();
-            frontier.extend_from_slice(next_frontier.as_slice());
         }
-        LinearGuard::dismiss(visited)
     }
 
     /// Semi-naive DBSP fixed-point propagation over `SuperTraitTable` for `(trait_id, self_head)`
     /// deltas. Skips traits already covered by `affected_blankets`.
     fn propagate_subtrait_pairs(
         &self,
-        seed: &OrderSet<(TraitId, SelfHeadKey)>,
+        visited: &mut OrderSet<(TraitId, SelfHeadKey)>,
         affected_blankets: &OrderSet<TraitId>,
         plant: TraitDbspPlant,
-    ) -> OrderSet<(TraitId, SelfHeadKey)> using alloc: Alloc<'_> {
-        let mut visited = LinearGuard::new(
-            OrderSet::<(TraitId, SelfHeadKey)>::new(),
-            move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
-        let mut frontier = LinearGuard::new(
-            Vec::<(TraitId, SelfHeadKey)>::new(),
-            move |v: Vec<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
-        for &(tr, head) in seed.iter() {
-            if !affected_blankets.contains(&tr) && visited.insert((tr, head)) {
-                frontier.push((tr, head));
-            }
-        }
+    ) using alloc: Alloc<'_> {
+        visited.retain(|(tr, _)| !affected_blankets.contains(tr));
         if plant == TraitDbspPlant::SkipSuperTraitDelta {
-            return LinearGuard::dismiss(visited);
+            return;
         }
-        let mut next_frontier = LinearGuard::new(
-            Vec::<(TraitId, SelfHeadKey)>::new(),
-            move |v: Vec<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
-        );
-        while !frontier.is_empty() {
-            next_frontier.clear();
-            for &(sup, head) in frontier.as_slice() {
-                if let Some(subs) = self.subs_of.get(&sup) {
-                    for &sub in subs.0.iter() {
-                        if !affected_blankets.contains(&sub) && visited.insert((sub, head)) {
-                            next_frontier.push((sub, head));
-                        }
+        let mut cursor = 0;
+        while let Some(&(sup, head)) = visited.get_index(cursor) {
+            cursor += 1;
+            if let Some(subs) = self.subs_of.get(&sup) {
+                for &sub in subs.0.iter() {
+                    if !affected_blankets.contains(&sub) {
+                        let _inserted: bool = visited.insert((sub, head));
                     }
                 }
             }
-            frontier.clear();
-            frontier.extend_from_slice(next_frontier.as_slice());
         }
-        LinearGuard::dismiss(visited)
     }
 
     fn recompute_affected_goals(
         &mut self,
         affected_blankets: &OrderSet<TraitId>,
-        affected_pairs: &OrderSet<(TraitId, SelfHeadKey)>,
+        affected_pairs: impl Iterator<Item = (TraitId, SelfHeadKey)>,
         touched_traits: &OrderSet<TraitId>,
         touched_whole_traits: &OrderSet<TraitId>,
-        touched_impl_heads: &OrderSet<(TraitId, SelfHeadKey)>,
+        touched_impl_heads: impl Iterator<Item = (TraitId, SelfHeadKey)>,
     ) -> DeltaReport using alloc: Alloc<'storage> {
-        let mut affected_goals = LinearGuard::new(
-            OrderSet::<GoalKey>::new(),
-            move |v: OrderSet<GoalKey>| v.drop_with(alloc),
-        );
+        let mut work = guard((OrderSet::<GoalKey>::new(), OrderMap::<(TraitId, SelfHeadKey), SolveOutcome>::new()), alloc);
+        let (affected_goals, outcomes) = &mut work.0;
         for &tr in affected_blankets.iter() {
             if let Some(goals) = self.trait_goals.get(&tr) {
                 for &goal in goals.0.iter() {
@@ -1733,7 +1617,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 }
             }
         }
-        for &pair in affected_pairs.iter() {
+        for pair in affected_pairs {
             if let Some(goals) = self.goal_deps.get(&pair) {
                 for &goal in goals.0.iter() {
                     let _inserted: bool = affected_goals.insert(goal);
@@ -1741,17 +1625,12 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             }
         }
 
-        let mut goals_recomputed = 0;
-        let mut dirty_answers = LinearGuard::new(
-            Vec::<DirtyAnswer>::new(),
-            move |v: Vec<DirtyAnswer>| v.drop_with(alloc),
+        let mut report = LinearGuard::new(
+            DeltaReport::empty(self.active_goals.len()),
+            move |v: DeltaReport| v.drop_with(alloc),
         );
         // Goal IDs identify subscribers. Selection depends only on the
         // (trait, head) pair, so share the graph walk within this transaction.
-        let mut outcomes = LinearGuard::new(
-            OrderMap::<(TraitId, SelfHeadKey), SolveOutcome>::new(),
-            move |v: OrderMap<(TraitId, SelfHeadKey), SolveOutcome>| v.drop_with(alloc),
-        );
         for &goal in affected_goals.iter() {
             let pair = (goal.trait_id, goal.self_head);
             let after = match outcomes.get(&pair).copied() {
@@ -1763,16 +1642,17 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 }
             };
             if let Some(cached) = self.active_goals.get_mut(&goal) {
-                goals_recomputed += 1;
+                report.goals_recomputed += 1;
                 let before = *cached;
                 if before != after {
                     *cached = after;
-                    dirty_answers.push(DirtyAnswer { goal, before, after });
+                    report.dirty_answers.push(DirtyAnswer { goal, before, after });
                 }
             }
         }
-        let goals_untouched = self.active_goals.len().saturating_sub(goals_recomputed);
-        dirty_answers.as_mut_slice().sort_unstable();
+        report.goals_untouched = self.active_goals.len().saturating_sub(report.goals_recomputed);
+        report.dirty_answers.as_mut_slice().sort_unstable();
+        drop(work);
 
         // Collect active conflicts strictly from touched buckets (O(conflicts in touched heads)).
         let mut conflict_set = LinearGuard::new(
@@ -1786,7 +1666,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
                 }
             }
         }
-        for &(tr, head) in touched_impl_heads.iter() {
+        for (tr, head) in touched_impl_heads {
             if touched_whole_traits.contains(&tr) {
                 continue;
             }
@@ -1807,21 +1687,12 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             }
         }
 
-        let mut coherence_conflicts = LinearGuard::new(
-            Vec::<CoherenceConflict>::with_capacity(conflict_set.len().min(4096)),
-            move |v: Vec<CoherenceConflict>| v.drop_with(alloc),
-        );
+        report.coherence_conflicts.reserve(conflict_set.len().min(4096));
         for &conflict in conflict_set.iter() {
-            coherence_conflicts.push(conflict);
+            report.coherence_conflicts.push(conflict);
         }
-        coherence_conflicts.as_mut_slice().sort_unstable();
-
-        DeltaReport {
-            goals_recomputed,
-            goals_untouched,
-            coherence_conflicts: LinearGuard::dismiss(coherence_conflicts),
-            dirty_answers: LinearGuard::dismiss(dirty_answers),
-        }
+        report.coherence_conflicts.as_mut_slice().sort_unstable();
+        LinearGuard::dismiss(report)
     }
 
     fn local_match(&self, trait_id: TraitId, self_head: SelfHeadKey) -> LocalMatch {
@@ -1875,22 +1746,18 @@ impl<'storage> IncrementalTraitSolver<'storage> {
             OrderSet::<TraitId>::new(),
             move |v: OrderSet<TraitId>| v.drop_with(alloc),
         );
-        let mut stack = LinearGuard::new(
-            Vec::<TraitId>::new(),
-            move |v: Vec<TraitId>| v.drop_with(alloc),
-        );
         let _inserted: bool = visited.insert(goal.trait_id);
-        stack.push(goal.trait_id);
 
         let mut min_missing: Option<TraitId> = None;
         let mut saw_ambiguous = false;
-        while let Some(cur) = stack.pop() {
+        let mut cursor = 0;
+        while let Some(&cur) = visited.get_index(cursor) {
+            cursor += 1;
             if let Some(supers) = self.supers_of.get(&cur) {
                 for &sup in supers.0.iter() {
                     if !visited.insert(sup) {
                         continue;
                     }
-                    stack.push(sup);
                     match self.local_match(sup, goal.self_head) {
                         LocalMatch::Unique(_) => {}
                         LocalMatch::None | LocalMatch::Negative(_) => {

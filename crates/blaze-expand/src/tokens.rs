@@ -636,10 +636,10 @@ impl<'a> DropWith<Alloc<'a>> for TokenTables {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let Self { tokens, text, spelled: _, contexts, context_slots } = self;
-        tokens.drop_with(alloc);
-        text.drop_with(alloc);
-        contexts.drop_with(alloc);
-        context_slots.drop_with(alloc);
+        let _context_slots = guard(context_slots, alloc);
+        let _contexts = guard(contexts, alloc);
+        let _text = guard(text, alloc);
+        let _tokens = guard(tokens, alloc);
     }
 }
 

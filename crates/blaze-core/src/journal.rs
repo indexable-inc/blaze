@@ -541,13 +541,14 @@ mod tests {
     fn stamps_and_cursors_round_trip() {
         let stamp =
             Stamp { ino: 7, size: 1 << 40, mtime_ns: 3, ctime_ns: u64::MAX, dev: 0x5155, mode: 0o100755 };
-        use blaze_own::{DropWith, LinearGuard, testing::heap};
+        use blaze_own::{DropWith, testing::heap};
         let alloc = heap().alloc();
-        let mut bytes = LinearGuard::new(cap::Vec::<u8>::new(), |v| v.drop_with(alloc));
-        with alloc = alloc {
-            crate::ok(stamp.encode(&mut bytes));
-        }
-        assert_eq!(bytes.len(), Stamp::BYTES);
+        let mut bytes = cap::Vec::<u8>::new();
+        let encoded = with alloc = alloc { stamp.encode(&mut bytes) };
+        let wire = <[u8; Stamp::BYTES]>::try_from(bytes.as_slice());
+        bytes.drop_with(alloc);
+        crate::ok(encoded);
+        let bytes = crate::ok(wire);
         assert_eq!(Stamp::decode(&bytes), Some(stamp));
         assert_eq!(Stamp::decode(&bytes[..Stamp::BYTES - 1]), None);
         assert!(stamp.is_file() && stamp.executable() && !stamp.is_dir());

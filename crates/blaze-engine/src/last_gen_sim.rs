@@ -29,11 +29,11 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, ABSENT, Key, Kind, Name, Tool};
 use blaze_id::ContentId;
 use blaze_own::cap;
-use blaze_own::{Alloc, LinearGuard, Vec};
+use blaze_own::{Alloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Phase, Plant, Planned, SVec, Stage, Task, Tools, View, drive};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, ReadOf, Touched};
 use crate::overlay::{Fold, Work};
 use crate::sim::{Crates, POISON, Pools, alloc, edit, first_world, oracle, request};
 
@@ -275,47 +275,43 @@ impl LastAnswer for GenLast {
     }
 
     fn readers(&self, cell: CellId) -> Result<cap::Vec<Name>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        if let Some(readers) = self.readers.get(&cell) {
-            for reader in readers.iter() {
-                out.push(*reader);
-            }
+        let Some(readers) = self.readers.get(&cell) else {
+            return Ok(cap::Vec::new());
+        };
+        let mut out = cap::Vec::with_capacity(readers.len());
+        for reader in readers.iter() {
+            out.push(*reader);
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn file_tasks(&self, file: Name) -> Result<cap::Vec<Name>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(0, alloc);
-        if let Some(names) = self.by_file.get(&file) {
-            for name in names.iter() {
-                out.push(*name);
-            }
-        }
-        Ok(LinearGuard::dismiss(out))
+        let names: &[Name] = self.by_file.get(&file).map_or(&[], |names| names.as_slice());
+        Ok(cap::Vec::from_slice(names))
     }
 
     fn owed(&self) -> Result<cap::Vec<Planned>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(self.owed.len(), alloc);
+        let mut out = cap::Vec::with_capacity(self.owed.len());
         for planned in self.owed.values() {
             out.push(*planned);
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn owed_cells(&self) -> Result<cap::Vec<(CellId, Serial)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(self.owed_cells.len(), alloc);
+        let mut out = cap::Vec::with_capacity(self.owed_cells.len());
         for (id, at) in self.owed_cells.iter() {
             out.push((*id, Serial(*at)));
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn with_findings(&self) -> Result<cap::Vec<(Name, u32)>, LastError> using alloc: Alloc<'_> {
-        let mut out = guarded_column(self.findings.len(), alloc);
+        let mut out = cap::Vec::with_capacity(self.findings.len());
         for name in self.findings.iter() {
             out.push((*name, self.rows.get(name).map_or(0, |row| row.findings)));
         }
-        Ok(LinearGuard::dismiss(out))
+        Ok(out)
     }
 
     fn touched(&self) -> Touched {

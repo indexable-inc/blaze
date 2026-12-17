@@ -200,7 +200,9 @@ impl CheckedReprArgs {
     }
 
     fn apply(&mut self, hint: Hint) -> Result<(), ReprArgError> {
-        use ReprArgError::*;
+        use ReprArgError::{
+            AlignAndPackedConflict, AlignmentOutOfRange, ConflictingInt, ConflictingWireVersion,
+        };
         match hint {
             Hint::Flag(flag) => self.flags |= flag,
             Hint::Int(next) => {
@@ -346,7 +348,7 @@ fn walk<'a>(tokens: impl Iterator<Item = &'a str>, mut visit: impl FnMut(Result<
 }
 
 fn argument(arg: &[&str]) -> Result<Hint, ReprArgError> {
-    use ReprArgError::*;
+    use ReprArgError::{EmptyArg, InvalidAlignment, InvalidWireVersion, UnsupportedRepr};
     match arg {
         [] => Err(EmptyArg),
         ["C"] => Ok(Hint::Flag(repr_flags::C)),
@@ -452,8 +454,14 @@ fn unsigned_digits(raw: &str) -> Result<u32, ReprArgError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ReprArgError::*;
+    use super::{
+        CheckedReprArgs, MAX_REPR_ALIGN, ReprArgError, ReprInt, ReprMetadata, WireRepr, repr_flags,
+        words,
+    };
+    use ReprArgError::{
+        AlignAndPackedConflict, AlignmentOutOfRange, ConflictingInt, ConflictingWireVersion,
+        EmptyArg, InvalidAlignment, InvalidWireVersion, MalformedList, UnsupportedRepr,
+    };
 
     #[test]
     fn rendered_and_token_lists_agree_across_attributes() -> Result<(), ReprArgError> {

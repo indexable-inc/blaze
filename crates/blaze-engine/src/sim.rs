@@ -12,7 +12,7 @@ use ::alloc::vec::Vec as StdVec;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, Key, Kind, Name, Tool};
 use blaze_id::ContentId;
-use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec};
+use blaze_own::{SharedAlloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
@@ -32,10 +32,7 @@ pub(crate) fn alloc() -> SharedAlloc<'static> {
 
 pub(crate) fn scope_prints(answer: &Answer<'_>, scope: &impl Scope) -> Result<StdVec<(Name, u32)>, crate::LastError> {
     let heap = alloc().local();
-    let rows = LinearGuard::new(
-        with alloc = heap { answer.prints(scope)? },
-        |v: blaze_own::cap::Vec<(Name, u32)>| v.drop_with(heap),
-    );
+    let rows = crate::last::guard_column(with alloc = heap { answer.prints(scope)? }, heap);
     Ok(rows.as_slice().to_vec())
 }
 

@@ -156,6 +156,52 @@ pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
 
+use scoped::Scoped;
+
+// A partially constructed linear value must keep its grant through every
+// fallible operation. Only consuming the owner or dropping it empties the slot.
+mod scoped {
+    use blaze_own::{Alloc, DropWith, take_option};
+    use core::ops::{Deref, DerefMut};
+
+    pub(super) struct Scoped<'a, T: DropWith<Alloc<'a>>>(Option<T>, Alloc<'a>);
+
+    impl<'a, T: DropWith<Alloc<'a>>> Scoped<'a, T> {
+        pub(super) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+            Self(Some(value), alloc)
+        }
+
+        pub(super) fn into_inner(mut self) -> T {
+            let Some(value) = take_option(&mut self.0) else { unreachable!() };
+            value
+        }
+    }
+
+    impl<'a, T: DropWith<Alloc<'a>>> Drop for Scoped<'a, T> {
+        fn drop(&mut self) {
+            if let Some(value) = take_option(&mut self.0) {
+                value.drop_with(self.1);
+            }
+        }
+    }
+
+    impl<'a, T: DropWith<Alloc<'a>>> Deref for Scoped<'a, T> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            let Some(value) = &self.0 else { unreachable!() };
+            value
+        }
+    }
+
+    impl<'a, T: DropWith<Alloc<'a>>> DerefMut for Scoped<'a, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            let Some(value) = &mut self.0 else { unreachable!() };
+            value
+        }
+    }
+}
+
 /// A guarded column of ordinary Drop values, including other guarded columns.
 /// The grant travels with the column across returns and partial passes. A stored
 /// fn(T) cleanup would make borrowed graph data invariant in its lifetime.
@@ -235,20 +281,25 @@ impl<'a, T> Scratch<'a, T> {
         self.as_slice().get(index)
     }
 
+    /// Transfer the buffer to another owner bound to this same grant.
+    fn into_inner(mut self) -> CapVec<T> {
+        replace_linear(&mut self.values, CapVec::new())
+    }
+
     /// Hand the column's allocation to a consumer that owns its allocator handle.
     /// `blaze-cli/src/graph.rs::hand_graph` calls `bytes.into_vec().into_global()`
     /// to verify heap provenance and transfer the record without copying it.
     /// Returning a bare CapVec would lose the grant needed by that caller.
     #[expect(unsafe_code, reason = "transfer the CapVec buffer to Vec with its original grant")]
-    pub fn into_vec(mut self) -> blaze_own::Vec<T, Alloc<'a>> {
-        let values = replace_linear(&mut self.values, CapVec::new());
-        let (ptr, len, cap) = values.into_raw_parts();
+    pub fn into_vec(self) -> blaze_own::Vec<T, Alloc<'a>> {
+        let alloc = self.alloc;
+        let (ptr, len, cap) = self.into_inner().into_raw_parts();
         // SAFETY: Scratch allocates and grows only with self.alloc, using the same
         // Layout::array::<T>(cap) as RawBuf. Both use aligned dangling pointers
         // for zero capacity and ZSTs (RawBuf normalizes ZST capacity to usize::MAX).
         // Replacement leaves Drop an empty vector. into_raw_parts transfers the sole
         // buffer and its initialized 0..len prefix (len <= cap) without freeing either.
-        unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, self.alloc) }
+        unsafe { blaze_own::Vec::from_raw_parts_in(ptr, len, cap, alloc) }
     }
 
     /// Append a value with the column's own grant.

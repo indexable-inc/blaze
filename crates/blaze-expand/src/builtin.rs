@@ -9,7 +9,8 @@
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use crate::atoms::wide;
-use crate::guarded::{Guarded, GuardedVec, guard};
+use crate::guarded::{Guarded, guard};
+use crate::limit::reserve_table;
 
 use crate::{
     call::Inside,
@@ -204,12 +205,16 @@ fn eager<'a>(
         input.len()
     };
     let answers = call.eager.answers;
-    let mut calls = GuardedVec::empty();
-    let pending = if answers.is_empty() { &mut out.exp.nested } else { &mut calls };
+    let mut calls = guard(Vec::new(), alloc);
     nested::visit_calls(input, |nested| {
         if nested.kind == NestedKind::FnLike && wide(nested.args.end) <= end {
-            pending.try_reserve(1, Table::Tokens)?;
-            pending.push(nested);
+            if answers.is_empty() {
+                out.exp.nested.try_reserve(1, Table::Tokens)?;
+                out.exp.nested.push(nested);
+            } else {
+                reserve_table(&mut calls.0, 1, Table::Tokens)?;
+                calls.0.push(nested);
+            }
         }
         Ok(())
     })?;
@@ -221,37 +226,37 @@ fn eager<'a>(
         return Ok(Step::Done);
     }
     let given = index(answers.len());
-    let wanted = index(calls.len());
+    let wanted = index(calls.0.len());
     if wanted != given {
         return Err(ExpandError::EagerAnswers { wanted, given });
     }
     let mut stream = TokenStream::new_in(alloc);
-    let mut from = GuardedVec::empty();
+    let mut from = guard(Vec::new(), alloc);
     let mut at = 0;
-    for (n, (nested, answer)) in calls.iter().zip(answers.iter()).enumerate() {
+    for (n, (nested, answer)) in calls.0.iter().zip(answers.iter()).enumerate() {
         while at < wide(nested.path.start) {
-            from.try_reserve(1, Table::Tokens)?;
+            reserve_table(&mut from.0, 1, Table::Tokens)?;
             stream.push_from(input, at)?;
-            from.push(TokenOrigin::Input(index(at)));
+            from.0.push(TokenOrigin::Input(index(at)));
             at += 1;
         }
         let in_answer =
             |error| ExpandError::Stream { stream: Some(Stream::Answer(index(n))), error };
         stream.try_reserve(answer.len(), answer.text_table().len()).map_err(in_answer)?;
-        from.try_reserve(answer.len(), Table::Tokens).map_err(in_answer)?;
+        reserve_table(&mut from.0, answer.len(), Table::Tokens).map_err(in_answer)?;
         for token in 0..answer.len() {
             stream.push_from(*answer, token).map_err(in_answer)?;
-            from.push(TokenOrigin::Input(nested.path.start));
+            from.0.push(TokenOrigin::Input(nested.path.start));
         }
         at = wide(nested.args.end);
     }
     while at < input.len() {
-        from.try_reserve(1, Table::Tokens)?;
+        reserve_table(&mut from.0, 1, Table::Tokens)?;
         stream.push_from(input, at)?;
-        from.push(TokenOrigin::Input(index(at)));
+        from.0.push(TokenOrigin::Input(index(at)));
         at += 1;
     }
-    run_eager(which, &Args { stream: &stream, from: Some(from.as_slice()) }, out, rec)?;
+    run_eager(which, &Args { stream: &stream, from: Some(from.0.as_slice()) }, out, rec)?;
     Ok(Step::Done)
 }
 

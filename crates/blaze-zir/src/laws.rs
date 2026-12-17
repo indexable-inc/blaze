@@ -11,7 +11,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind as K;
 
@@ -143,10 +143,10 @@ pub fn extract_trait_laws<'a>(
     view: ZirView<'a>,
     trait_item: ItemIdx,
 ) -> CapVec<ZirTraitLaw<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(CapVec::<ZirTraitLaw<'a>>::new(), |v: CapVec<ZirTraitLaw<'a>>| v.drop_with(alloc));
     if view.extensions.is_none() {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
+    let mut out = crate::scratch::vector::<ZirTraitLaw<'a>>(alloc);
     for (inst, toks, start, words) in clauses(view, trait_item, ItemKind::Trait) {
         let end = toks.as_range().end;
         if words.len() < 6 {
@@ -244,7 +244,7 @@ pub fn extract_trait_laws<'a>(
             token_range: toks,
         });
     }
-    LinearGuard::dismiss(out)
+    out.into_inner()
 }
 
 /// Extracts all erased `proof <law_name> = <expr_or_lean_ref>;` clauses declared directly inside
@@ -255,10 +255,10 @@ pub fn extract_impl_proofs<'a>(
     view: ZirView<'a>,
     impl_item: ItemIdx,
 ) -> CapVec<ZirImplProof<'a>> using alloc: Alloc<'_> {
-    let mut out = LinearGuard::new(CapVec::<ZirImplProof<'a>>::new(), |v: CapVec<ZirImplProof<'a>>| v.drop_with(alloc));
     if view.extensions.is_none() {
-        return LinearGuard::dismiss(out);
+        return CapVec::new();
     }
+    let mut out = crate::scratch::vector::<ZirImplProof<'a>>(alloc);
     for (inst, toks, start, words) in clauses(view, impl_item, ItemKind::Impl) {
         let end = toks.as_range().end;
         if words.len() < 5 {
@@ -327,12 +327,12 @@ pub fn extract_impl_proofs<'a>(
             token_range: toks,
         });
     }
-    LinearGuard::dismiss(out)
+    out.into_inner()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ItemIdx, ItemKind, ZirProofKind, ZirView, extract_impl_proofs, extract_trait_laws};
     use crate::{Edition, Extensions, lower_file};
     use crate::scratch::guard;
 

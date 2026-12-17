@@ -22,14 +22,61 @@
 //! nothing.
 
 use blaze_hash::cap::Map;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+use blaze_own::{Alloc, DropWith, cap};
 use crate::scratch::{Guarded, guard};
 use blaze_surface::{Edition, Range};
-use parser::SyntaxKind::{self, *};
+use parser::SyntaxKind::{
+    self, ABI, AMP, AMP2, AMPEQ, ARG_LIST, ARRAY_EXPR, ARRAY_TYPE, ASM_CLOBBER_ABI, ASM_EXPR,
+    ASM_OPERAND_NAMED, ASM_OPTIONS, ASSOC_ITEM_LIST, ASSOC_TYPE_ARG, ASYNC_KW, ATTR, AUTO_KW,
+    AWAIT_EXPR, BANG, BECOME_EXPR, BIN_EXPR, BLOCK_EXPR, BOX_PAT, BREAK_EXPR, CALL_EXPR, CARET,
+    CARETEQ, CAST_EXPR, CFG_ATOM, CFG_ATTR_META, CFG_COMPOSITE, CFG_META, CFG_PRED_PAT,
+    CLOSURE_EXPR, COLON, COLON2, COMMA, COMPTIME_KW, CONST, CONST_ARG, CONST_BLOCK_PAT, CONST_KW,
+    CONST_PARAM, CONTINUE_EXPR, CRATE_KW, DECREASES_KW, DEFAULT_KW, DEFER_EXPR, DEREF_PAT,
+    DOC_COMMENT, DOT, DOT2, DOT2EQ, DOT3, DO_EXPR, DYN_TRAIT_TYPE, EFFECT_ROW, ENSURES_KW, EQ, EQ2,
+    ERRDEFER_EXPR, ERROR, EXPR_STMT, EXTERN_ITEM_LIST, FALSE_KW, FAT_ARROW, FIELD_EXPR,
+    FLOAT_NUMBER, FN, FN_PTR_TYPE, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR, FOR_BINDER, FOR_EXPR, FOR_KW,
+    FOR_TYPE, F_STRING, GENERIC_ARG_LIST, GENERIC_PARAM_LIST, GEN_KW, GHOST_KW, GTEQ, GUARD_PAT,
+    IDENT, IDENT_PAT, IF_EXPR, IF_KW, IMPL_DELEGATE, IMPL_TRAIT_TYPE, INCLUDE_BYTES_EXPR,
+    INDEX_EXPR, INFER_TYPE, INLINE_KW, INT_NUMBER, IN_KW, IN_REGION_TYPE, ITEM_LIST, KEY_VALUE_META,
+    LABEL, LET_ELSE, LET_EXPR, LET_STMT, LIFETIME, LIFETIME_ARG, LIFETIME_PARAM, LITERAL,
+    LITERAL_PAT, LOOP_EXPR, LTEQ, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACHINE_DEF, MACHINE_STATE,
+    MACHINE_TRANSITION, MACRO_CALL, MACRO_DEF, MACRO_EXPR, MACRO_ITEMS, MACRO_PAT, MACRO_RULES,
+    MACRO_STMTS, MACRO_TYPE, MATCH_ARM, MATCH_ARM_LIST, MATCH_EXPR, MATCH_GUARD, METHOD_CALL_EXPR,
+    MINUS, MINUSEQ, MOVE_KW, MUT_KW, NAME, NAME_REF, NEQ, NEVER_TYPE, NOT_NULL, OFFSET_OF_EXPR,
+    OR_PAT, OUT_KW, PARAM, PARAM_LIST, PARENTHESIZED_ARG_LIST, PAREN_EXPR, PAREN_PAT, PAREN_TYPE,
+    PATH, PATH_EXPR, PATH_META, PATH_PAT, PATH_SEGMENT, PATH_TYPE, PATTERN_TYPE, PERCENT, PERCENTEQ,
+    PIPE, PIPE2, PIPEEQ, PIPE_GT, PLUS, PLUSEQ, PREFIX_EXPR, PROOF_KW, PTR_TYPE, PURE_KW, QUESTION,
+    QUESTION_COLON, RANGE_EXPR, RANGE_PAT, RAW_KW, RECOMMENDS_KW, RECORD_EXPR, RECORD_EXPR_FIELD,
+    RECORD_EXPR_FIELD_LIST, RECORD_FIELD, RECORD_FIELD_LIST, RECORD_PAT, RECORD_PAT_FIELD,
+    RECORD_PAT_FIELD_LIST, RECORD_TYPE, REFINED_TYPE, REF_EXPR, REF_KW, REF_PAT, REF_TYPE,
+    REGEX_PAT, REGEX_STRING, REGION_STMT, REQUIRES_KW, REST_PAT, RETURN_EXPR, RETURN_TYPE_SYNTAX,
+    RET_TYPE, R_ANGLE, R_CURLY, SAFE_KW, SELF_KW, SELF_PARAM, SELF_TYPE_KW, SEMICOLON, SHL, SHLEQ,
+    SHR, SHREQ, SLASH, SLASHEQ, SLICE_PAT, SLICE_TYPE, SOURCE_FILE, SPEC_CLAUSE, SPEC_KW, STAR,
+    STAREQ, STATIC, STATIC_KW, STMT_LIST, STRING, SUPER_KW, THIN_ARROW, TILDE, TOKEN_TREE,
+    TOKEN_TREE_META, TRUE_KW, TRY_BLOCK_MODIFIER, TRY_EXPR, TUPLE_EXPR, TUPLE_FIELD,
+    TUPLE_FIELD_LIST, TUPLE_PAT, TUPLE_STRUCT_PAT, TUPLE_TYPE, TYPE_ANCHOR, TYPE_ARG, TYPE_BOUND,
+    TYPE_BOUND_LIST, TYPE_PARAM, UNDERSCORE, UNDERSCORE_EXPR, UNION_TYPE, UNIQ_KW,
+    UNSAFE_BINDER_CAST_EXPR, UNSAFE_BINDER_TYPE, UNSAFE_KW, UNSAFE_META, USE_BOUND_GENERIC_ARGS,
+    USE_TREE, USING_CLAUSE, USING_PARAM, VARIANT, VARIANT_LIST, VISIBILITY, VISIBILITY_INNER,
+    WHERE_CLAUSE, WHERE_KW, WHERE_PRED, WHILE_EXPR, WILDCARD_PAT, WITH_BINDING, WITH_EXPR,
+    YEET_EXPR, YIELD_EXPR,
+};
 
 use crate::body::view::{Columns, Head, Lens, head};
 use crate::{ItemKind, SYNTAX_KINDS, syntax_table};
-use crate::body::form::*;
+use crate::body::form::{
+    Arm, Attr, AttrMeta, BinOp, BindAnn, BlockKind, BodyRange, Bound, BoundMods, CallArgLabel,
+    CfgRead, Closure, ConstIdx, CoroutineKind, CoroutineSource, Diag, DiagKind, EffectEntry,
+    EffectEntryKind, EffectRowRef, Expr, ExprId, Field, FieldInit, FieldPat, FmtArg, FnMode,
+    GenericArg, GenericParam, InferredVariantPat, LangItem, List, Lit, LocalItem, LoopCost,
+    LoopSource, MachineItem, MachineState, MachineTransition, MacroCall, MacroPlace, MatchSource,
+    MethodCall, Mutbl, NONE, Name, NameIdx, Node, Param, ParamFlags, Pat, PatId, PathIdx, PathRef,
+    ROW_ARG, ROW_ARM, ROW_ASSOC, ROW_ATTR, ROW_BOUND, ROW_FIELD, ROW_FIELD_INIT, ROW_FIELD_PAT,
+    ROW_FMT_ARG, ROW_GENERIC_PARAM, ROW_LOCAL_ITEM, ROW_MACHINE_STATE, ROW_MACHINE_TRANSITION,
+    ROW_PARAM, ROW_VARIANT, ROW_WHERE, RefinementPred, RowIdx, Scope, ScopeId, SegKind, Segment,
+    SelfKind, Shape, Stmt, StmtId, StructBase, TyPat, TypeId, TypeRef, UnOp, Unhandled, Variant,
+    ViewClause, ViewField, ViewFieldKind, Vis, WherePred, Why, opt, shape_bits, u32_to_usize, unopt,
+};
 use crate::body::{Cfg, CfgAnswer, ZirBody, Need, ValueName, ValueNames, lit};
 
 // A second loan cannot borrow the live cfg. A zero-length array can be
@@ -429,7 +476,7 @@ pub struct Machine<'t, 'c, 'a, 's> {
     /// Any nonempty block item list, including unnamed items such as glob imports.
     has_local_items: bool,
     pub(crate) out: Columns<'a>,
-    pub(crate) vals: LinearGuard<(cap::Vec<Val>, Alloc<'s>), for<'b> fn((cap::Vec<Val>, Alloc<'b>))>,
+    pub(crate) vals: crate::scratch::Storage<'s, cap::Vec<Val>>,
     pub(super) last_end: u32,
     /// Inside a node skipped wholesale: the depth below it, 0 outside.
     skip: u32,
@@ -444,7 +491,7 @@ pub struct Machine<'t, 'c, 'a, 's> {
     pub(crate) loop_target: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
-    buffers: LinearGuard<(MachineBuffers, Alloc<'s>), for<'b> fn((MachineBuffers, Alloc<'b>))>,
+    buffers: crate::scratch::Storage<'s, MachineBuffers>,
     /// The item's text and, past its end, each expansion lowered in place, one after another:
     /// made at the first expansion; until then the item's text is read where it is.
     grown: Option<Guarded<'a, cap::String>>,
@@ -452,10 +499,6 @@ pub struct Machine<'t, 'c, 'a, 's> {
     request: Option<Request>,
     /// Whether the feed has an expander: without one a call stays a macro call node.
     pub(crate) expanding: bool,
-}
-
-fn release_values(#[blaze::consumes] (vals, alloc): (cap::Vec<Val>, Alloc<'_>)) {
-    vals.drop_with(alloc);
 }
 
 #[blaze::linear]
@@ -490,9 +533,10 @@ struct MachineBuffers {
     errdefers: cap::Vec<(u32, PatId)>,
 }
 
-impl MachineBuffers {
-    fn release(#[blaze::consumes] (buffers, alloc): (Self, Alloc<'_>)) {
-        let Self { format_depth: _, frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = buffers;
+impl DropWith<Alloc<'_>> for MachineBuffers {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let Self { format_depth: _, frames, idents, locals, top, pending, entries, jumps, coros, scopes, words, local_macros, template_sites, errdefers } = self;
         frames.drop_with(alloc);
         idents.drop_with(alloc);
         locals.drop_with(alloc);
@@ -1109,7 +1153,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             values,
             has_local_items: false,
             out,
-            vals: LinearGuard::new((cap::Vec::<Val>::new(), scratch), release_values),
+            vals: crate::scratch::storage(cap::Vec::<Val>::new(), scratch),
             last_end: 0,
             skip: 0,
             skip_name: NO_RANGE,
@@ -1120,7 +1164,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             loop_target: NONE,
             alloc,
             scratch,
-            buffers: LinearGuard::new((buffers, scratch), MachineBuffers::release),
+            buffers: crate::scratch::storage(buffers, scratch),
             grown: None,
             request: None,
             expanding: false,

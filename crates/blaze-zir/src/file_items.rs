@@ -618,7 +618,10 @@ impl fmt::Debug for Outline<'_> {
 mod extensions_tests {
     use blaze_surface::ItemKind;
 
-    use super::*;
+    use super::{
+        Assembled, Bodies, Edition, Extensions, ItemIndex, OutlineScratch, chain_at,
+        detect_blaze_extensions, guard, outline, parser_edition,
+    };
 
     #[test]
     fn zir_projection_recovers_and_preserves_exact_rows() -> Result<(), crate::ParseError> {

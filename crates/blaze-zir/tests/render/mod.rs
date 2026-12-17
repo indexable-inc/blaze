@@ -73,7 +73,11 @@ pub fn lexes_back(text: &str, edition: Edition, written: &[(u32, u32, u32)]) -> 
     let lexed = LexedStr::new(edition, text);
     let (mut at, mut same) = (0, true);
     lexed.each_input_token(edition, &mut Joiner::new(), |word, bytes, _| {
-        let token = (word & !JOINT, bytes.start as u32, bytes.end as u32);
+        let (Ok(start), Ok(stop)) = (u32::try_from(bytes.start), u32::try_from(bytes.end)) else {
+            same = false;
+            return;
+        };
+        let token = (word & !JOINT, start, stop);
         same &= written.get(at) == Some(&token);
         at += 1;
     });

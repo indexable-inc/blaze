@@ -2,7 +2,7 @@
 //! The crate's no_std and sans-IO attributes apply to this module.
 
 use blaze_blake3::Hasher;
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, DropWith, cap::Vec};
 use parser::SyntaxKind as K;
 
 use crate::file_items::INITIAL_ROWS;
@@ -702,12 +702,12 @@ impl<'a> SpanMapView<'a> {
 impl SpanMap {
     pub fn from_view(view: ZirView<'_>) -> Self using alloc: Alloc<'_> {
         let spans = SpanMapView::from_view(view);
-        let mut map = LinearGuard::new(Self {
+        let mut map = guard(Self {
             item_file_starts: Vec::new(),
             item_byte_ranges: Vec::new(),
             line_starts: Vec::new(),
             source_len: spans.source_len,
-        }, move |map: Self| map.drop_with(alloc));
+        }, alloc);
         let count = spans.item_file_starts.len();
         map.item_file_starts.reserve_exact(count);
         map.item_file_starts.extend_from_slice(spans.item_file_starts);
@@ -717,7 +717,7 @@ impl SpanMap {
         }));
         map.line_starts.reserve_exact(spans.line_starts.len());
         map.line_starts.extend_from_slice(spans.line_starts);
-        LinearGuard::dismiss(map)
+        map.into_inner()
     }
 
     pub fn item_file_starts(&self) -> &[u32] { &self.item_file_starts }
@@ -898,10 +898,8 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
     let mut before = cutoff_rows::<P>(old);
     let mut after = cutoff_rows::<P>(new);
     let mut stats = EarlyCutoffStats::default();
-    let mut decisions = LinearGuard::new(
-        Vec::<ItemDecision>::with_capacity(before.len().max(after.len()).min(INITIAL_ROWS)),
-        move |rows: Vec<ItemDecision>| rows.drop_with(alloc),
-    );
+    let capacity = before.len().max(after.len()).min(INITIAL_ROWS);
+    let mut decisions = guard(Vec::<ItemDecision>::with_capacity(capacity), alloc);
     join_cutoff(&mut before, &mut after, |mut decision| {
         // Plant the position-sensitive verdict only in the oracle. Even callers
         // selecting the planted policy cannot persist a file offset in a hash.
@@ -918,7 +916,7 @@ pub fn verify_early_cutoff_with<P: FingerprintPolicy>(
         stats.record(decision.verdict);
         with alloc = alloc { decisions.push(decision) }
     });
-    CutoffPlan { stats, decisions: LinearGuard::dismiss(decisions) }
+    CutoffPlan { stats, decisions: decisions.into_inner() }
 }
 
 fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<CutoffRow>>
@@ -946,7 +944,11 @@ fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<C
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, CanonicalPolicy, Edition, Hasher, ItemCutoff, OmitInlineBodyFromSigPolicy, RangeU32,
+        ZirFile, ZirView, cutoff_rows, guard, hash_normalized_tokens, normalized_token_hash,
+        verify_early_cutoff,
+    };
 
     fn expansion_body(site: u8, renumber: bool) -> Result<[u8; 32], std::string::String> using alloc: Alloc<'_> {
         use blaze_expand::{Ctx, CtxNode, DefSite, Delim, Fragment, Mark, MarkOf, TokenOrigin,

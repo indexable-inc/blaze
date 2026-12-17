@@ -149,6 +149,7 @@
     "notes": "Cohesive type representation, inference, unification, layout/domain type rules, and reflection descriptors shared across typeck, effects, consteval, bootstrap, and ladder."
   },
   "conclusions": [
+    "H557 Paired type storage and scratch buffers with allocator teardown, including pending SoA work during unwinding. Replaced unwrap and expect calls and glob imports in tests and examples.",
     "Full core and domain type-system hardening cleared all P0/P1 handle, rollback, memoization, layout, pattern, region, union, and capability defects (#3922).",
     "Cross-crate seam audit in #3944 confirmed alignment bounds, discriminants/niches, and Tuple #7 syscall bitmasks match blaze-code, blaze-whole-opt, and blaze-sys with zero mismatches.",
     "H515 Separated seven intrinsic effects from the three legacy capability bits and standardized `/` row formatting without changing the ten-bit layout. Static review only.",

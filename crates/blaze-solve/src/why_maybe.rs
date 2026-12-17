@@ -340,7 +340,8 @@ impl<'a> MaybeLog<'a> {
             (Leaf::Unresolved { term: 0, .. }, Some(Reached::Hidden { opaque })) => Leaf::Unopened(Unopened::Hidden { opaque }),
             (leaf, _) => leaf,
         };
-        fold_tuples(&mut steps);
+        let len = fold_tuples(&mut steps);
+        steps.truncate(len);
         WhyMaybe { steps, leaf }
     }
 }

@@ -36,8 +36,7 @@ use blaze_pack::{Cut, Mode, PackRefused, PackView, SourceId, plan};
 use blaze_ids::git_oid::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Member, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockPackage, LockSource};
-use blaze_own::cap::String as CapString;
-use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, String};
+use blaze_own::{Alloc, BTreeMap, String};
 
 use crate::{Package, Scratch, Text, scratch, scratch_capacity};
 
@@ -590,7 +589,6 @@ fn lay_out<'a>(view: &PackView<'_>, start: &str, package: &str, version: &Text<'
 /// `dir/` of each file under it. Files are sorted by path, so the files under one entry are
 /// together; `None` when no file is under `dir`.
 fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, Entry<'v>>>, PackRefused> using alloc: Alloc<'a> {
-    let mut prefix = LinearGuard::new(CapString::new(), move |s: CapString| s.drop_with(alloc));
     if !dir.is_empty() {
         if let Some(sub) = view.submodule_covering(dir) {
             return Err(PackRefused::Submodule {
@@ -599,14 +597,18 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, 
                 commit: sub.submodule_commit().unwrap_or([0; 20]),
             });
         }
-        prefix.push_str(dir);
-        prefix.push('/');
     }
-    // The first file at or after the prefix, by halving.
+    // Compare against dir + "/" without allocating a temporary string.
+    // The root has an empty prefix and therefore starts at the first file.
     let (mut lo, mut hi) = (0usize, view.len());
-    while lo < hi {
+    while !dir.is_empty() && lo < hi {
         let mid = lo + (hi - lo) / 2;
-        match view.entry(mid).path < prefix.as_str() {
+        let path = view.entry(mid).path;
+        let before = match path.strip_prefix(dir) {
+            Some(suffix) => suffix < "/",
+            None => path < dir,
+        };
+        match before {
             true => lo = mid + 1,
             false => hi = mid,
         }
@@ -614,7 +616,12 @@ fn listing<'v, 'a>(view: &PackView<'v>, dir: &str) -> Result<Option<Scratch<'a, 
     let mut entries: Scratch<'a, Entry<'v>> = scratch(alloc);
     for at in lo..view.len() {
         let entry = view.entry(at);
-        let Some(rest) = entry.path.strip_prefix(prefix.as_str()) else { break };
+        let rest = if dir.is_empty() {
+            entry.path
+        } else {
+            let Some(rest) = entry.path.strip_prefix(dir).and_then(|suffix| suffix.strip_prefix('/')) else { break };
+            rest
+        };
         let (name, is_dir) = match rest.split_once('/') {
             Some((name, _)) => (name, true),
             None => (rest, entry.mode == Mode::Submodule),

@@ -1,9 +1,9 @@
 //! Independent of solver markers. A semantic fact can go from unknown to one answer
 //! exactly once. Only unresolved inputs need reverse edges to their consumers.
 
-use blaze_own::{Alloc, DropWith, cap::BitCol};
+use blaze_own::{Alloc, DropWith, cap::{BitCol, Vec}};
 
-use crate::guarded::{Guard, GuardedVec, guard};
+use crate::guarded::{Guard, guard};
 use crate::ids::{ix, ix8, row};
 use crate::{ConstKind, Flags, List, Mutability, Node, TyId, TyKind, Tys};
 
@@ -125,20 +125,20 @@ struct Planes {
 impl<'a> DropWith<Alloc<'a>> for Planes {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        // Move each linear column directly to its consumer in snapshot order.
+        // Arm in reverse snapshot order so teardown follows snapshot order.
         let [params, infer, primitive, copy, noncopy, sized, unsized_ty,
             empty, inhabited, needs_drop, no_drop] = self.bits;
-        params.drop_with(alloc);
-        infer.drop_with(alloc);
-        primitive.drop_with(alloc);
-        copy.drop_with(alloc);
-        noncopy.drop_with(alloc);
-        sized.drop_with(alloc);
-        unsized_ty.drop_with(alloc);
-        empty.drop_with(alloc);
-        inhabited.drop_with(alloc);
-        needs_drop.drop_with(alloc);
-        no_drop.drop_with(alloc);
+        let _no_drop = guard(no_drop, alloc);
+        let _needs_drop = guard(needs_drop, alloc);
+        let _inhabited = guard(inhabited, alloc);
+        let _empty = guard(empty, alloc);
+        let _unsized_ty = guard(unsized_ty, alloc);
+        let _sized = guard(sized, alloc);
+        let _noncopy = guard(noncopy, alloc);
+        let _copy = guard(copy, alloc);
+        let _primitive = guard(primitive, alloc);
+        let _infer = guard(infer, alloc);
+        let _params = guard(params, alloc);
     }
 }
 
@@ -146,31 +146,57 @@ const END: u32 = u32::MAX;
 type Pending = [u32; 4];
 type ListUndo = (List, Summary, Pending);
 
+struct Propagation {
+    changes: Vec<(TyId, usize)>,
+    summaries: Vec<ListUndo>,
+    queue: Vec<(Node, Facts)>,
+}
+
+impl DropWith<Alloc<'_>> for Propagation {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        let _changes = guard(self.changes, alloc);
+        let _summaries = guard(self.summaries, alloc);
+        let _queue = guard(self.queue, alloc);
+    }
+}
+
 pub(crate) struct TyProperties<'a> {
     planes: Guard<'a, Planes>,
-    pub(crate) summaries: GuardedVec<'a, Summary>,
-    pending: GuardedVec<'a, Pending>,
-    type_heads: GuardedVec<'a, u32>,
-    list_heads: GuardedVec<'a, u32>,
-    edges: GuardedVec<'a, (Node, u32)>,
+    pub(crate) summaries: Vec<Summary>,
+    pending: Vec<Pending>,
+    type_heads: Vec<u32>,
+    list_heads: Vec<u32>,
+    edges: Vec<(Node, u32)>,
+}
+
+impl Drop for TyProperties<'_> {
+    fn drop(&mut self) {
+        let alloc = self.planes.1;
+        let _edges = crate::GuardedVec::take_from(&mut self.edges, alloc);
+        let _list_heads = crate::GuardedVec::take_from(&mut self.list_heads, alloc);
+        let _type_heads = crate::GuardedVec::take_from(&mut self.type_heads, alloc);
+        let _pending = crate::GuardedVec::take_from(&mut self.pending, alloc);
+        let _summaries = crate::GuardedVec::take_from(&mut self.summaries, alloc);
+    }
 }
 
 impl<'a> TyProperties<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
-        let mut summaries = GuardedVec::new_in(alloc);
-        summaries.push(Summary::EMPTY);
-        let mut pending = GuardedVec::new_in(alloc);
-        pending.push([0; 4]);
-        let mut list_heads = GuardedVec::new_in(alloc);
-        list_heads.push(END);
-        Self {
+        let mut props = Self {
             planes: guard(Planes { bits: core::array::from_fn(|_| BitCol::new()) }, alloc),
-            summaries,
-            pending,
-            list_heads,
-            type_heads: GuardedVec::new_in(alloc),
-            edges: GuardedVec::new_in(alloc),
+            summaries: Vec::new(),
+            pending: Vec::new(),
+            list_heads: Vec::new(),
+            type_heads: Vec::new(),
+            edges: Vec::new(),
+        };
+        with alloc = alloc {
+            props.summaries.push(Summary::EMPTY);
+            props.pending.push([0; 4]);
+            props.list_heads.push(END);
         }
+        props
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -190,8 +216,8 @@ impl<'a> TyProperties<'a> {
         if *head != END && self.edges[ix(*head)].0 == parent {
             return false;
         }
-        let id = row(self.edges.len()).expect("blaze-ty: property edge overflow");
-        self.edges.push((parent, *head));
+        let Some(id) = row(self.edges.len()) else { panic!("blaze-ty: property edge overflow") };
+        with alloc = self.planes.1 { self.edges.push((parent, *head)); }
         *head = id;
         true
     }
@@ -210,12 +236,16 @@ impl TyPropsView<'_> {
     }
 
     pub(crate) fn bit(&self, plane: usize, ty: TyId) -> bool {
-        self.bits[plane].get(ix(ty.index())).expect("blaze-ty: invalid property row")
+        let Some(bit) = self.bits[plane].get(ix(ty.index())) else { panic!("blaze-ty: invalid property row") };
+        bit
     }
 
     pub fn prop_state(&self, ty: TyId, prop: Prop) -> PropState {
         let p = prop.plane();
-        PropState::from_bits(self.bit(p, ty), self.bit(p + 1, ty)).expect("blaze-ty: conflicting property bits")
+        let Some(state) = PropState::from_bits(self.bit(p, ty), self.bit(p + 1, ty)) else {
+            panic!("blaze-ty: conflicting property bits")
+        };
+        state
     }
 
     pub(crate) fn facts(&self, ty: TyId) -> Facts {
@@ -242,7 +272,11 @@ pub(crate) fn derive(
     facts_of: impl FnOnce(TyId) -> Facts,
     const_of: impl FnOnce(crate::Const) -> ConstKind,
 ) -> (Facts, Option<Node>) {
-    use TyKind::*;
+    use TyKind::{
+        Adt, Alias, Array, Bool, Bound, Canonical, Char, Closure, Coroutine, CoroutineClosure, CoroutineWitness,
+        Dynamic, Error, Float, FloatVar, FnDef, FnPtr, Foreign, Int, IntVar, Never, NotAType, OutRef, Param,
+        Pat, Placeholder, RawPtr, Record, Ref, Slice, SmallFloat, Str, SubByteInt, Tuple, TyVar, Uint, Union,
+    };
     match kind {
         Bool | Char | Int(_) | Uint(_) | Float(_) | SubByteInt(_) | SmallFloat(_) => (SCALAR, None),
         Str => ([False, False, False, False], None),
@@ -318,15 +352,17 @@ impl Tys<'_> {
             summary.add(facts);
             // Repeated fields share one edge and thus one future notification.
             // Non-type arguments stay unknown permanently.
-            if facts.contains(&Unknown) && child.is_none_or(|ty| self.props.depend(ty.node(), list.node())) {
+            if facts.contains(&Unknown) && child.map_or(true, |ty| self.props.depend(ty.node(), list.node())) {
                 for j in 0..4 {
                     pending[j] += u32::from(facts[j] == Unknown);
                 }
             }
         }
-        self.props.pending.push(pending);
-        self.props.summaries.push(summary);
-        self.props.list_heads.push(END);
+        with alloc = self.allocator() {
+            self.props.pending.push(pending);
+            self.props.summaries.push(summary);
+            self.props.list_heads.push(END);
+        }
     }
 
     fn derive_props(&self, ty: TyId) -> (Facts, Option<Node>) {
@@ -347,8 +383,8 @@ impl Tys<'_> {
                 self.props.depend(node, ty.node());
             }
         }
-        self.props.type_heads.push(END);
         let alloc = self.allocator();
+        with alloc = alloc { self.props.type_heads.push(END); }
         let bits = &mut self.props.planes.0.bits;
         debug_assert_eq!(bits[0].len(), ix(ty.index()));
         with alloc = alloc {
@@ -388,14 +424,17 @@ impl Tys<'_> {
     }
 
     fn publish(&mut self, ty: TyId, facts: Facts) -> Result<bool, PropConflict> {
-        let mut changes = GuardedVec::new_in(self.allocator());
-        let mut summaries = GuardedVec::new_in(self.allocator());
-        let result = self.propagate_dependents(ty, facts, &mut changes, &mut summaries);
+        let mut work = guard(Propagation {
+            changes: Vec::new(),
+            summaries: Vec::new(),
+            queue: Vec::new(),
+        }, self.allocator());
+        let result = self.propagate_dependents(ty, facts, &mut work.0);
         if result.is_err() {
-            while let Some((t, plane)) = changes.pop() {
+            while let Some((t, plane)) = work.0.changes.pop() {
                 self.props.planes.0.bits[plane].set(ix(t.index()), false);
             }
-            while let Some((list, old, pending)) = summaries.pop() {
+            while let Some((list, old, pending)) = work.0.summaries.pop() {
                 self.props.summaries[ix(list.index())] = old;
                 self.props.pending[ix(list.index())] = pending;
             }
@@ -407,10 +446,10 @@ impl Tys<'_> {
     // over their lifetime, even in a diamond. No recursive descent.
     fn propagate_dependents(
         &mut self, ty: TyId, facts: Facts,
-        changes: &mut GuardedVec<'_, (TyId, usize)>,
-        summaries: &mut GuardedVec<'_, ListUndo>,
+        work: &mut Propagation,
     ) -> Result<bool, PropConflict> {
-        let mut queue = GuardedVec::new_in(self.allocator());
+        let Propagation { changes, summaries, queue } = work;
+        let alloc = self.allocator();
         let mut next = Some((ty.node(), facts));
         let mut cursor = 0;
         while let Some((node, delta)) = next {
@@ -419,7 +458,7 @@ impl Tys<'_> {
                 let i = ix(list.index());
                 let old = self.props.summaries[i];
                 let pending = &mut self.props.pending[i];
-                summaries.push((list, old, *pending));
+                with alloc = alloc { summaries.push((list, old, *pending)); }
                 let mut new = old;
                 // A decisive child settles the aggregate immediately. Otherwise
                 // the last unknown settles it, without rereading the other fields.
@@ -459,7 +498,7 @@ impl Tys<'_> {
                         return Err(PropConflict { ty: t, prop, existing, incoming });
                     }
                     let plane = prop.plane() + usize::from(incoming == False);
-                    changes.push((t, plane));
+                    with alloc = alloc { changes.push((t, plane)); }
                     added[ix8(prop.0)] = incoming;
                     self.props.planes.0.bits[plane].set(i, true);
                 }
@@ -467,7 +506,7 @@ impl Tys<'_> {
             };
             while edge != END {
                 let (parent, rest) = self.props.edges[ix(edge)];
-                queue.push((parent, added));
+                with alloc = alloc { queue.push((parent, added)); }
                 edge = rest;
             }
             next = queue.get(cursor).copied();
@@ -479,7 +518,7 @@ impl Tys<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{False, Flags, List, Mutability, Prop, True, Tys, UNKNOWN, Unknown, ix};
     use crate::{Region, Ty};
     use blaze_id::{ContentId, ItemKey};
 
@@ -548,7 +587,7 @@ mod tests {
         let slice = t.slice(array);
         assert_eq!(t.prop_state(array, Prop::IS_COPY), Unknown);
         assert_eq!(t.set_prop(array, Prop::IS_COPY, false), Ok(true));
-        let err = t.update_adt_props(x, True, True, False, False).unwrap_err();
+        let Err(err) = t.update_adt_props(x, True, True, False, False) else { panic!("missing conflict") };
         assert_eq!(err.ty, array);
         assert_eq!(t.prop_state(pair, Prop::IS_COPY), Unknown);
         assert_eq!(t.prop_state(x, Prop::IS_SIZED), Unknown);

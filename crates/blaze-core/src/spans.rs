@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn wrapping_byte_ranges_are_refused_before_pointer_arithmetic() {
-        use blaze_own::{DropWith, LinearGuard, testing::heap};
+        use blaze_own::{DropWith, testing::heap};
 
         // SAFETY: no effect touches the memory.
         let mut memory = crate::ok(unsafe { Memory::new("small", 8) });
@@ -736,8 +736,9 @@ mod tests {
         let copied = with alloc = alloc {
             crate::ok(written_from(&memory.span(6, 2), &name("pool/file"), 0, Cache::Kept))
         };
-        let copied = LinearGuard::new(copied, move |v| v.drop_with(alloc));
-        assert_eq!(copied.as_slice(), &[3, 4]);
+        let actual = <[u8; 2]>::try_from(copied.as_slice());
+        copied.drop_with(alloc);
+        assert_eq!(crate::ok(actual), [3, 4]);
     }
 
     /// A span resolves only while its region is registered and only inside it; one given back

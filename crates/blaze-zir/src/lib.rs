@@ -46,6 +46,8 @@ mod tests;
 
 pub use blaze_lex::SkipOptions;
 use crate::syntax::wide;
+use blaze_format::{Part as WirePart, Record, SchemaHash, declared::Reflected, schema_of};
+use core::mem::size_of;
 use blaze_own::cap::Vec;
 pub use blaze_own::{Alloc, DropWith, LinearGuard};
 pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
@@ -156,14 +158,50 @@ pub struct InstRef {
     pub inst: ZirInst,
 }
 
-blaze_format::record! {
-    /// Half-open local instruction, token or string range (according to its column).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct RangeU32: 1 {
-        pub start: u32,
-        pub end: u32,
-    }
+const fn checked_offset<S: 'static, const N: usize>(name: &str) -> usize {
+    let offset = Reflected::<S>::offset::<N>(name);
+    assert!(offset != usize::MAX, "missing reflected field");
+    offset
 }
+
+const fn wire_size(n: usize) -> u64 {
+    blaze_own::blaze_int::Cast::<usize, u64>::widen(n)
+}
+
+/// Half-open local instruction, token or string range (according to its column).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct RangeU32 {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl RangeU32 {
+    const START: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("start");
+    const END: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("end");
+}
+
+const _: () = assert!(
+    size_of::<RangeU32>() == size_of::<u32>()
+        + size_of::<u32>(),
+    "RangeU32 has padding: order its fields by alignment",
+);
+
+impl blaze_format::declared::Declared for RangeU32 {
+    const SCHEMA: SchemaHash = schema_of(&[
+        WirePart::Str("RangeU32"),
+        WirePart::U64(1),
+        WirePart::Str("start"),
+        WirePart::U64(wire_size(Self::START)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+        WirePart::Str("end"),
+        WirePart::U64(wire_size(Self::END)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = blaze_format::declared::Fields<(u32, (u32, ()))>;
+}
+
+const _: () = blaze_format::declared::assert_declared::<RangeU32>();
 
 impl RangeU32 {
     pub fn as_range(self) -> core::ops::Range<usize> {
@@ -173,21 +211,68 @@ impl RangeU32 {
     pub fn len(self) -> u32 { self.end.saturating_sub(self.start) }
 }
 
-blaze_format::record! {
-    /// Full item-relative byte span. Its instruction is in `span_overflow_inst`.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct ItemSpan: 1 {
-        pub lo: u32,
-        pub hi: u32,
-    }
+/// Full item-relative byte span. Its instruction is in `span_overflow_inst`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ItemSpan {
+    pub lo: u32,
+    pub hi: u32,
 }
-blaze_format::record! {
-    /// Origin of one raw expansion token, in the call's or definition's stream.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Origin: 2 {
-        word: u64,
-    }
+
+impl ItemSpan {
+    const LO: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("lo");
+    const HI: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("hi");
 }
+
+const _: () = assert!(
+    size_of::<ItemSpan>() == size_of::<u32>()
+        + size_of::<u32>(),
+    "ItemSpan has padding: order its fields by alignment",
+);
+
+impl blaze_format::declared::Declared for ItemSpan {
+    const SCHEMA: SchemaHash = schema_of(&[
+        WirePart::Str("ItemSpan"),
+        WirePart::U64(1),
+        WirePart::Str("lo"),
+        WirePart::U64(wire_size(Self::LO)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+        WirePart::Str("hi"),
+        WirePart::U64(wire_size(Self::HI)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = blaze_format::declared::Fields<(u32, (u32, ()))>;
+}
+
+const _: () = blaze_format::declared::assert_declared::<ItemSpan>();
+/// Origin of one raw expansion token, in the call's or definition's stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Origin {
+    word: u64,
+}
+
+impl Origin {
+    const WORD: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("word");
+}
+
+const _: () = assert!(
+    size_of::<Origin>() == size_of::<u64>(),
+    "Origin has padding: order its fields by alignment",
+);
+
+impl blaze_format::declared::Declared for Origin {
+    const SCHEMA: SchemaHash = schema_of(&[
+        WirePart::Str("Origin"),
+        WirePart::U64(2),
+        WirePart::Str("word"),
+        WirePart::U64(wire_size(Self::WORD)),
+        WirePart::Schema(<u64 as Record>::SCHEMA),
+    ]);
+    type Layout = blaze_format::declared::Fields<(u64, ())>;
+}
+
+const _: () = blaze_format::declared::assert_declared::<Origin>();
 impl Origin {
     pub fn from_token_origin(origin: blaze_expand::TokenOrigin) -> Self {
         Self { word: origin.to_word() }
@@ -198,15 +283,41 @@ impl Origin {
     }
 }
 
-blaze_format::record! {
-    /// A location-sensitive builtin deferred until literal evaluation or presentation.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Hole: 2 {
-        /// Raw token index. This also addresses literals inside opaque macro arguments.
-        pub token: u32,
-        kind: u32,
-    }
+/// A location-sensitive builtin deferred until literal evaluation or presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct Hole {
+    /// Raw token index. This also addresses literals inside opaque macro arguments.
+    pub token: u32,
+    kind: u32,
 }
+
+impl Hole {
+    const TOKEN: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("token");
+    const KIND: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("kind");
+}
+
+const _: () = assert!(
+    size_of::<Hole>() == size_of::<u32>()
+        + size_of::<u32>(),
+    "Hole has padding: order its fields by alignment",
+);
+
+impl blaze_format::declared::Declared for Hole {
+    const SCHEMA: SchemaHash = schema_of(&[
+        WirePart::Str("Hole"),
+        WirePart::U64(2),
+        WirePart::Str("token"),
+        WirePart::U64(wire_size(Self::TOKEN)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+        WirePart::Str("kind"),
+        WirePart::U64(wire_size(Self::KIND)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = blaze_format::declared::Fields<(u32, (u32, ()))>;
+}
+
+const _: () = blaze_format::declared::assert_declared::<Hole>();
 impl Hole {
     pub fn new(token: u32, kind: blaze_expand::HoleOf) -> Self {
         use blaze_expand::HoleOf;
@@ -549,27 +660,84 @@ pub mod blaze_flags {
     pub const ALL: u32 = (1 << 12) - 1;
 }
 
-blaze_format::record! {
-    /// Unevaluated layout hints. Zero means absent for `align` and `packed`;
-    /// bare `packed` is one. Repeated numeric hints retain the largest value,
-    /// with `OTHER` set if their values disagree. Exact tokens are always kept.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct ReprMetadata: 1 {
-        pub flags: u32,
-        pub align: u32,
-        pub packed: u32,
-    }
+/// Unevaluated layout hints. Zero means absent for `align` and `packed`;
+/// bare `packed` is one. Repeated numeric hints retain the largest value,
+/// with `OTHER` set if their values disagree. Exact tokens are always kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ReprMetadata {
+    pub flags: u32,
+    pub align: u32,
+    pub packed: u32,
 }
-blaze_format::record! {
-    /// Per-item syntactic metadata, independent of resolution, target and cfg.
-    /// Only attributes belonging to the item contribute; nested items and
-    /// conditional `cfg_attr` payloads do not leak into their parent's hints.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct ItemMetadata: 1 {
-        pub repr: ReprMetadata,
-        pub blaze: u32,
-    }
+
+impl ReprMetadata {
+    const FLAGS: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("flags");
+    const ALIGN: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("align");
+    const PACKED: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("packed");
 }
+
+const _: () = assert!(
+    size_of::<ReprMetadata>() == size_of::<u32>()
+        + size_of::<u32>()
+        + size_of::<u32>(),
+    "ReprMetadata has padding: order its fields by alignment",
+);
+
+impl blaze_format::declared::Declared for ReprMetadata {
+    const SCHEMA: SchemaHash = schema_of(&[
+        WirePart::Str("ReprMetadata"),
+        WirePart::U64(1),
+        WirePart::Str("flags"),
+        WirePart::U64(wire_size(Self::FLAGS)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+        WirePart::Str("align"),
+        WirePart::U64(wire_size(Self::ALIGN)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+        WirePart::Str("packed"),
+        WirePart::U64(wire_size(Self::PACKED)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = blaze_format::declared::Fields<(u32, (u32, (u32, ())))>;
+}
+
+const _: () = blaze_format::declared::assert_declared::<ReprMetadata>();
+/// Per-item syntactic metadata, independent of resolution, target and cfg.
+/// Only attributes belonging to the item contribute; nested items and
+/// conditional `cfg_attr` payloads do not leak into their parent's hints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ItemMetadata {
+    pub repr: ReprMetadata,
+    pub blaze: u32,
+}
+
+impl ItemMetadata {
+    const REPR: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("repr");
+    const BLAZE: usize = checked_offset::<Self, { Reflected::<Self>::COUNT }>("blaze");
+}
+
+const _: () = assert!(
+    size_of::<ItemMetadata>() == size_of::<ReprMetadata>()
+        + size_of::<u32>(),
+    "ItemMetadata has padding: order its fields by alignment",
+);
+
+impl blaze_format::declared::Declared for ItemMetadata {
+    const SCHEMA: SchemaHash = schema_of(&[
+        WirePart::Str("ItemMetadata"),
+        WirePart::U64(1),
+        WirePart::Str("repr"),
+        WirePart::U64(wire_size(Self::REPR)),
+        WirePart::Schema(<ReprMetadata as Record>::SCHEMA),
+        WirePart::Str("blaze"),
+        WirePart::U64(wire_size(Self::BLAZE)),
+        WirePart::Schema(<u32 as Record>::SCHEMA),
+    ]);
+    type Layout = blaze_format::declared::Fields<(ReprMetadata, (u32, ()))>;
+}
+
+const _: () = blaze_format::declared::assert_declared::<ItemMetadata>();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -712,48 +880,50 @@ impl ZirFile {
                     message: parser::Message::Owned(surface.message(&error).into()) });
             }
         }
-        let mut file = LinearGuard::new(Self::empty(self.edition, self.extensions), |f: ZirFile| f.drop_with(alloc));
-        file.rendered_expansion = self.rendered_expansion;
-        file.verification = self.verification;
-        file.source_len = hi.checked_sub(lo).ok_or_else(invalid)?;
-        let mut previous = 0;
-        for (range, &word) in ranges.iter().zip(words) {
-            let local = RangeU32 {
-                start: range.start.checked_sub(lo).ok_or_else(invalid)?,
-                end: range.end.checked_sub(lo).ok_or_else(invalid)?,
-            };
-            if local.start < previous || local.is_empty() || source.get(local.as_range()).is_none()
-                || !body::valid_word(word)
-                || parser::word_kind(word).is_trivia()
-            {
-                return Err(invalid());
+        let file = lower::fill_file(Self::empty(self.edition, self.extensions), |file| {
+            file.rendered_expansion = self.rendered_expansion;
+            file.verification = self.verification;
+            file.source_len = hi.checked_sub(lo).ok_or_else(invalid)?;
+            let mut previous = 0;
+            for (range, &word) in ranges.iter().zip(words) {
+                let local = RangeU32 {
+                    start: range.start.checked_sub(lo).ok_or_else(invalid)?,
+                    end: range.end.checked_sub(lo).ok_or_else(invalid)?,
+                };
+                if local.start < previous || local.is_empty() || source.get(local.as_range()).is_none()
+                    || !body::valid_word(word)
+                    || parser::word_kind(word).is_trivia()
+                {
+                    return Err(invalid());
+                }
+                previous = local.end;
+                file.token_ranges.try_push(local).map_err(ParseError::refused)?;
             }
-            previous = local.end;
-            file.token_ranges.try_push(local).map_err(ParseError::refused)?;
-        }
-        file.strings.try_extend_from_slice(bytes).map_err(ParseError::allocation)?;
-        file.raw_tokens.try_extend_from_slice(words).map_err(ParseError::allocation)?;
-        if self.rendered_expansion {
-            file.hygiene.try_extend_from_slice(&self.hygiene).map_err(ParseError::allocation)?;
-            // These indexes are relative to the original expansion stream. Keep that coordinate
-            // space even though the body owns only its slice of parser words.
-            file.token_contexts.try_extend_from_slice(&self.token_contexts).map_err(ParseError::allocation)?;
-            file.origin_map.try_extend_from_slice(&self.origin_map).map_err(ParseError::allocation)?;
-            for token in tokens.start..tokens.end {
-                file.token_inputs.try_push(parent.token_input(token)
-                    .ok_or(ParseError::BadExpansion("missing body token provenance"))?)
-                    .map_err(ParseError::refused)?;
+            file.strings.try_extend_from_slice(bytes).map_err(ParseError::allocation)?;
+            file.raw_tokens.try_extend_from_slice(words).map_err(ParseError::allocation)?;
+            if self.rendered_expansion {
+                file.hygiene.try_extend_from_slice(&self.hygiene).map_err(ParseError::allocation)?;
+                // These indexes are relative to the original expansion stream. Keep that coordinate
+                // space even though the body owns only its slice of parser words.
+                file.token_contexts.try_extend_from_slice(&self.token_contexts).map_err(ParseError::allocation)?;
+                file.origin_map.try_extend_from_slice(&self.origin_map).map_err(ParseError::allocation)?;
+                for token in tokens.start..tokens.end {
+                    file.token_inputs.try_push(parent.token_input(token)
+                        .ok_or(ParseError::BadExpansion("missing body token provenance"))?)
+                        .map_err(ParseError::refused)?;
+                }
+                let first = self.holes.partition_point(|hole| hole.token < tokens.start);
+                let end = self.holes.partition_point(|hole| hole.token < tokens.end);
+                for hole in self.holes.get(first..end).ok_or_else(invalid)? {
+                    if hole.token >= tokens.end { return Err(invalid()); }
+                    let token = hole.token.checked_sub(tokens.start).ok_or_else(invalid)?;
+                    file.holes.try_push(Hole { token, ..*hole }).map_err(ParseError::refused)?;
+                }
             }
-            let first = self.holes.partition_point(|hole| hole.token < tokens.start);
-            let end = self.holes.partition_point(|hole| hole.token < tokens.end);
-            for hole in self.holes.get(first..end).ok_or_else(invalid)? {
-                if hole.token >= tokens.end { return Err(invalid()); }
-                let token = hole.token.checked_sub(tokens.start).ok_or_else(invalid)?;
-                file.holes.try_push(Hole { token, ..*hole }).map_err(ParseError::refused)?;
-            }
-        }
+            Ok(())
+        })?;
         let comptime = self.extensions != Extensions::ALL_BLAZE && fingerprint::has_comptime_qualifier(parent, i);
-        let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, comptime)?;
+        let file = lower::lower_tokens(file, parser::TopEntryPoint::Expr, comptime)?;
         Ok(ZirSlab { file })
     }
 

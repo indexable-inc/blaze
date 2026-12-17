@@ -728,7 +728,8 @@ mod tests {
     use blaze_own::testing::heap;
     use blaze_sim::{Config, check};
 
-    use super::*;
+    use super::{CastKind, NumericTy, SmallFloat, SubByteInt, classify_cast};
+    use crate::ids::{FloatTy, IntTy, UintTy};
     use crate::print::{DefaultNames, Out, print};
     use crate::tys::{TyKind, Tys};
 
@@ -741,10 +742,10 @@ mod tests {
 
     #[test]
     fn full_width_unsigned_max_and_niches() {
-        let u127 = SubByteInt::unsigned(127).unwrap();
+        let Some(u127) = SubByteInt::unsigned(127) else { panic!("valid u127 rejected") };
         assert_eq!(u127.max_value(), i128::MAX);
         assert_eq!(u127.niche_count(), 1u128 << 127);
-        assert_eq!(SubByteInt::signed(127).unwrap().max_value(), i128::MAX >> 1);
+        assert_eq!(SubByteInt::signed(127).map(SubByteInt::max_value), Some(i128::MAX >> 1));
     }
 
     #[test]
@@ -910,7 +911,9 @@ mod tests {
     fn sim_sub_byte_int_properties() {
         use blaze_sim::Broke;
         check(Config::cases(256), |t| -> Result<(), Broke> {
-            let bits = u8::try_from(t.range(1..128, "bits")).expect("1..128 fits u8");
+            let width = t.range(1..128, "bits");
+            let bits = u8::try_from(width)
+                .map_err(|_| Broke::Oracle(std::format!("out-of-range width {width}")))?;
             let signed = t.coin("signed");
             if matches!(bits, 8 | 16 | 32 | 64) {
                 if SubByteInt::new(bits, signed).is_some() {

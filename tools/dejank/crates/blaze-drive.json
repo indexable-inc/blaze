@@ -187,7 +187,8 @@
     "Transient fetch failures are not cached in fetch_task.rs (#3902); Wave-3 clean sign-off recorded (#3943).",
     "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards.",
     "H246 static review found no dependency signature mismatches or listed Stage-0 traps. Table and session updates require exclusive access. No atomic publication or worker parking occurs in this crate. No builds or tests ran.",
-    "H523 LLM-first whole-port: glob imports 4->0, unwrap/expect 51->0, finite-enum wildcards ->0 (preserving Encoded as_slice/Deref public API for blaze-cli). Static review only; no builds or tests run."
+    "H523 LLM-first whole-port: glob imports 4->0, unwrap/expect 51->0, finite-enum wildcards ->0 (preserving Encoded as_slice/Deref public API for blaze-cli). Static review only; no builds or tests run.",
+    "H557 Encoded owns its cap::Vec and releases it through DropWith. Grouping and graph validation use fewer guards while public task fields retain their existing types. Static review only."
   ],
   "fixes": [
     {

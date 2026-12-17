@@ -1,8 +1,14 @@
 //! Causal and planted-control checks through source lowering and persisted item records.
 
+#![feature(register_tool)]
+#![register_tool(blaze)]
+
+mod support;
+
+use support::guarded;
 use core::fmt::{self, Write};
 
-use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
+use blaze_own::{Alloc, FixedString, Int};
 use blaze_sim::{Broken, Config, Planted, Tape, controls, plants};
 use blaze_surface::FileItemsView;
 use blaze_zir::fingerprint::{
@@ -14,22 +20,16 @@ use blaze_zir::{
     MAGIC, ZirFile, ZirRecord, ZirView, outline_auto_extensions,
 };
 
-fn guarded<T: DropWith<Alloc<'static>>>(
-    #[blaze::consumes] value: T, alloc: Alloc<'static>,
-) -> LinearGuard<T, impl FnOnce(T)> {
-    LinearGuard::new(value, move |value: T| value.drop_with(alloc))
-}
-
-fn parse(text: &str, alloc: Alloc<'static>) -> Result<ZirFile, CutoffFailure> {
-    let file = guarded(
-        outline_auto_extensions(text, Edition::Edition2024, Bodies::Parsed, alloc)
-            .map_err(|_| CutoffFailure::Source)?,
-        alloc,
-    );
+fn parse(
+    text: &str, alloc: Alloc<'static>,
+) -> Result<impl core::ops::Deref<Target = ZirFile>, CutoffFailure> {
+    let file = outline_auto_extensions(text, Edition::Edition2024, Bodies::Parsed, alloc)
+        .map_err(|_| CutoffFailure::Source)?;
+    let file = guarded(file, alloc);
     if file.view().outline().errors().next().is_some() {
         return Err(CutoffFailure::Source);
     }
-    Ok(LinearGuard::dismiss(file))
+    Ok(file)
 }
 
 fn prefix<const N: usize>(source: &mut FixedString<N>, lines: u64) -> fmt::Result {
@@ -95,7 +95,6 @@ fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() -> Result<()
     let alloc = blaze_own::testing::heap().alloc();
     let source = causal_source(None).map_err(|e| format!("formatting source: {e}"))?;
     let old = parse(&source, alloc).map_err(|e| format!("expected 500 valid items: {e}"))?;
-    let old = guarded(old, alloc);
     let old_bytes = blaze_format::to_bytes(&*old, blaze_format::Own(alloc));
     let old = old.view();
     assert_eq!(old.item_kind.len(), 500);
@@ -104,7 +103,6 @@ fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() -> Result<()
     prefix(&mut moved_source, 100).map_err(|e| format!("formatting prefix: {e}"))?;
     moved_source.write_str(&source).map_err(|e| format!("shifting source: {e}"))?;
     let moved = parse(&moved_source, alloc).map_err(|e| format!("expected valid shifted source: {e}"))?;
-    let moved = guarded(moved, alloc);
     let moved_bytes = blaze_format::to_bytes(&*moved, blaze_format::Own(alloc));
     let moved = moved.view();
     let plan = guarded(with alloc = alloc { verify_early_cutoff(old, moved) }, alloc);
@@ -140,7 +138,6 @@ fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() -> Result<()
     ] {
         let edited = causal_source(Some((name, head, body))).map_err(|e| format!("formatting source: {e}"))?;
         let file = parse(&edited, alloc).map_err(|e| format!("expected a valid edit: {e}"))?;
-        let file = guarded(file, alloc);
         let new = file.view();
         let plan = guarded(with alloc = alloc { verify_early_cutoff(old, new) }, alloc);
         let mut expected = unchanged(499);
@@ -153,7 +150,7 @@ fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() -> Result<()
         assert_eq!(plan.decisions.len(), 500);
         for decision in plan.decisions.iter() {
             let item = decision.new_item.ok_or("missing new item")?;
-            let expected = if new.item_name_text(item.0 as usize) == name {
+            let expected = if new.item_name_text(item.0.widen_to::<usize>()) == name {
                 verdict
             } else {
                 ItemCutoff::Unchanged
@@ -242,7 +239,7 @@ fn record_roundtrip(file: &ZirFile, alloc: Alloc<'static>) -> Result<(), CutoffF
     let bytes = blaze_format::to_bytes(file, blaze_format::Own(alloc));
     let root = blaze_format::open::<ZirRecord>(&bytes).map_err(|_| CutoffFailure::Record)?;
     let view = ZirView::read(&bytes).map_err(|_| CutoffFailure::Record)?;
-    let rebuilt = guarded(parse(view.outline().source(), alloc)?, alloc);
+    let rebuilt = parse(view.outline().source(), alloc)?;
     let encoded = blaze_format::to_bytes(&*rebuilt, blaze_format::Own(alloc));
     if root.magic != MAGIC || view != file.view() || &encoded[..] != &bytes[..] {
         return Err(CutoffFailure::Record);
@@ -251,9 +248,10 @@ fn record_roundtrip(file: &ZirFile, alloc: Alloc<'static>) -> Result<(), CutoffF
 }
 
 fn raw_line_col(text: &str, byte: u32) -> (u32, u32) {
-    let before = &text.as_bytes()[..byte as usize];
-    let line = before.iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-    let column = before.iter().rev().take_while(|&&b| b != b'\n').count() as u32 + 1;
+    let before = &text.as_bytes()[..byte.widen_to::<usize>()];
+    // Both counts are bounded by the u32 byte offset.
+    let line = before.iter().filter(|&&b| b == b'\n').count().narrow_or_stop::<u32>() + 1;
+    let column = before.iter().rev().take_while(|&&b| b != b'\n').count().narrow_or_stop::<u32>() + 1;
     (line, column)
 }
 
@@ -307,8 +305,8 @@ fn check_spans(view: ZirView<'_>, alloc: Alloc<'static>) -> Result<(), CutoffFai
 fn decision_items<'a>(
     old: ZirView<'_>, new: ZirView<'a>, decision: &ItemDecision,
 ) -> Result<&'a str, CutoffFailure> {
-    let old_item = decision.old_item.ok_or(CutoffFailure::Identity)?.0 as usize;
-    let new_item = decision.new_item.ok_or(CutoffFailure::Identity)?.0 as usize;
+    let old_item = decision.old_item.ok_or(CutoffFailure::Identity)?.0.widen_to::<usize>();
+    let new_item = decision.new_item.ok_or(CutoffFailure::Identity)?.0.widen_to::<usize>();
     let old_name = old.item_name_text(old_item);
     let new_name = new.item_name_text(new_item);
     if old_name != new_name || old.item_kind[old_item] != new.item_kind[new_item]
@@ -329,10 +327,10 @@ fn edited_decisions(
     let is_ancestor = |candidate: usize| {
         let mut parent = edited.item_parent[target_item];
         while parent != blaze_zir::NONE {
-            if parent as usize == candidate {
+            if parent.widen_to::<usize>() == candidate {
                 return true;
             }
-            parent = edited.item_parent[parent as usize];
+            parent = edited.item_parent[parent.widen_to::<usize>()];
         }
         false
     };
@@ -344,7 +342,7 @@ fn edited_decisions(
     };
     for decision in plan.decisions.iter() {
         let _ = decision_items(base, edited, decision)?;
-        let new_idx = decision.new_item.ok_or(CutoffFailure::Identity)?.0 as usize;
+        let new_idx = decision.new_item.ok_or(CutoffFailure::Identity)?.0.widen_to::<usize>();
         let verdict = if new_idx == target_item {
             target_verdict
         } else if is_ancestor(new_idx) {
@@ -380,11 +378,12 @@ fn case(tape: &Tape, plant: impl Planted<CutoffPlant>) -> Result<(), CutoffFailu
     let value = tape.below(1000, "initial value");
     let lines = tape.below(100, "prefix lines") + 1;
     let gap = *tape.one_of(&[" ", "\n\t", " /* café */ ", " // moved\n"], "body token gap");
-    let rotate = tape.below(FUNCTIONS.len() as u64, "sibling rotation") as usize;
+    // The tape draws below the fixture count, which fits in usize.
+    let rotate = tape.below(FUNCTIONS.len().widen_to::<u64>(), "sibling rotation").narrow_or_stop::<usize>();
     let old = generated(value, 0, " ", 0, None).map_err(CutoffFailure::Fixture)?;
-    let old = guarded(parse(&old, alloc)?, alloc);
+    let old = parse(&old, alloc)?;
     let moved = generated(value, lines, gap, rotate, None).map_err(CutoffFailure::Fixture)?;
-    let moved = guarded(parse(&moved, alloc)?, alloc);
+    let moved = parse(&moved, alloc)?;
     for file in [&*old, &*moved] {
         record_roundtrip(file, alloc)?;
         check_spans(file.view(), alloc)?;
@@ -407,7 +406,7 @@ fn case(tape: &Tape, plant: impl Planted<CutoffPlant>) -> Result<(), CutoffFailu
             return Err(CutoffFailure::SpanLeakedIntoSig);
         }
     }
-    if plan.stats != unchanged(old.item_kind.len() as u64) {
+    if plan.stats != unchanged(old.item_kind.len().widen_to::<u64>()) {
         return Err(CutoffFailure::SpanLeakedIntoSig);
     }
 
@@ -425,14 +424,15 @@ fn case(tape: &Tape, plant: impl Planted<CutoffPlant>) -> Result<(), CutoffFailu
             return Err(CutoffFailure::ExportsBody);
         }
     }
-    let target = tape.below((FUNCTIONS.len() + OTHER_TARGETS.len()) as u64, "body to edit") as usize;
+    // The draw indexes the combined fixture table.
+    let target = tape.below((FUNCTIONS.len() + OTHER_TARGETS.len()).widen_to::<u64>(), "body to edit").narrow_or_stop::<usize>();
     let (name, exports) = if let Some(fixture) = FUNCTIONS.get(target) {
         (fixture.name, fixture.exports)
     } else {
         OTHER_TARGETS[target - FUNCTIONS.len()]
     };
     let edited = generated(value, lines, gap, rotate, Some(name)).map_err(CutoffFailure::Fixture)?;
-    let edited = guarded(parse(&edited, alloc)?, alloc);
+    let edited = parse(&edited, alloc)?;
     record_roundtrip(&edited, alloc)?;
     let edited = edited.view();
     check_spans(edited, alloc)?;

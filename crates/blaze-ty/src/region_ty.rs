@@ -18,7 +18,8 @@ use core::fmt;
 
 use blaze_own::Alloc;
 
-use crate::guarded::GuardedVec;
+use blaze_own::cap::Vec;
+use crate::guarded::guard;
 
 use crate::ids::{Node, Region, Ty, ix};
 use crate::kind::Role;
@@ -271,10 +272,19 @@ pub enum RegionUseSite {
 /// lexical scope using an iterative work stack bounded by [`MAX_WALK_DEPTH`] and [`MAX_WALK_STEPS`].
 pub struct RegionAnalysis<'a> {
     scope_rows: Memo<'a>,
-    scopes: GuardedVec<'a, RegionScope>,
-    nodes: GuardedVec<'a, RegionTyKind>,
-    pool: GuardedVec<'a, RegionTyId>,
+    scopes: Vec<RegionScope>,
+    nodes: Vec<RegionTyKind>,
+    pool: Vec<RegionTyId>,
     alloc: Alloc<'a>,
+}
+
+impl Drop for RegionAnalysis<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc;
+        let _pool = crate::GuardedVec::take_from(&mut self.pool, alloc);
+        let _nodes = crate::GuardedVec::take_from(&mut self.nodes, alloc);
+        let _scopes = crate::GuardedVec::take_from(&mut self.scopes, alloc);
+    }
 }
 
 impl<'a> RegionAnalysis<'a> {
@@ -282,9 +292,9 @@ impl<'a> RegionAnalysis<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
             scope_rows: Memo::new_in(alloc),
-            scopes: GuardedVec::new_in(alloc),
-            nodes: GuardedVec::new_in(alloc),
-            pool: GuardedVec::new_in(alloc),
+            scopes: Vec::new(),
+            nodes: Vec::new(),
+            pool: Vec::new(),
             alloc,
         }
     }
@@ -302,8 +312,8 @@ impl<'a> RegionAnalysis<'a> {
                 return Err(RegionAnalysisError::UnknownRegion(parent));
             }
         }
-        let row = u32::try_from(self.scopes.len()).expect("region scope table exhausted");
-        self.scopes.push(scope);
+        let Ok(row) = u32::try_from(self.scopes.len()) else { panic!("region scope table exhausted") };
+        with alloc = self.alloc { self.scopes.push(scope); }
         self.scope_rows.insert(u64::from(scope.id.0), row);
         Ok(())
     }
@@ -521,8 +531,9 @@ impl<'a> RegionAnalysis<'a> {
         root: RegionTyId,
         mut check_region: impl FnMut(LexicalRegionId) -> Result<bool, RegionAnalysisError>,
     ) -> Result<bool, RegionAnalysisError> {
-        let mut stack: GuardedVec<'a, (RegionTyId, usize)> = GuardedVec::with_capacity_in(16, self.alloc);
-        stack.push((root, 0));
+        let mut owner = guard(with alloc = self.alloc { Vec::with_capacity(16) }, self.alloc);
+        let stack = &mut owner.0;
+        with alloc = self.alloc { stack.push((root, 0usize)); }
         let mut steps: usize = 0;
 
         while let Some((ty_id, depth)) = stack.pop() {
@@ -541,7 +552,7 @@ impl<'a> RegionAnalysis<'a> {
                     if check_region(region)? {
                         return Ok(true);
                     }
-                    stack.push((inner, next_depth));
+                    with alloc = self.alloc { stack.push((inner, next_depth)); }
                 }
                 RegionTyKind::Slice { region, elem, .. } => {
                     if let Some(r) = region {
@@ -549,14 +560,14 @@ impl<'a> RegionAnalysis<'a> {
                             return Ok(true);
                         }
                     }
-                    stack.push((elem, next_depth));
+                    with alloc = self.alloc { stack.push((elem, next_depth)); }
                 }
                 RegionTyKind::Array { elem, .. } => {
-                    stack.push((elem, next_depth));
+                    with alloc = self.alloc { stack.push((elem, next_depth)); }
                 }
                 RegionTyKind::Tuple { start, len }
                 | RegionTyKind::Closure { captures_start: start, captures_len: len } => {
-                    self.push_children(&mut stack, start, len, next_depth)?;
+                    self.push_children(stack, start, len, next_depth)?;
                 }
                 RegionTyKind::Struct { region, start, len }
                 | RegionTyKind::Enum { region, start, len } => {
@@ -565,7 +576,7 @@ impl<'a> RegionAnalysis<'a> {
                             return Ok(true);
                         }
                     }
-                    self.push_children(&mut stack, start, len, next_depth)?;
+                    self.push_children(stack, start, len, next_depth)?;
                 }
             }
         }
@@ -574,7 +585,7 @@ impl<'a> RegionAnalysis<'a> {
 
     fn push_children(
         &self,
-        stack: &mut GuardedVec<'a, (RegionTyId, usize)>,
+        stack: &mut Vec<(RegionTyId, usize)>,
         start: u32,
         len: u32,
         next_depth: usize,
@@ -591,7 +602,7 @@ impl<'a> RegionAnalysis<'a> {
             return Err(StepLimitExceeded { max_steps: MAX_WALK_STEPS }.into());
         }
         for &child in slice.iter().rev() {
-            stack.push((child, next_depth));
+            with alloc = self.alloc { stack.push((child, next_depth)); }
         }
         Ok(())
     }
@@ -602,15 +613,15 @@ impl<'a> RegionAnalysis<'a> {
     }
 
     fn push_node(&mut self, kind: RegionTyKind) -> RegionTyId {
-        let idx = u32::try_from(self.nodes.len()).expect("region type table exhausted");
-        self.nodes.push(kind);
+        let Ok(idx) = u32::try_from(self.nodes.len()) else { panic!("region type table exhausted") };
+        with alloc = self.alloc { self.nodes.push(kind); }
         RegionTyId(idx)
     }
 
     fn push_pool(&mut self, items: &[RegionTyId]) -> (u32, u32) {
-        let start = u32::try_from(self.pool.len()).expect("region pool exhausted");
-        let len = u32::try_from(items.len()).expect("region field count overflow");
-        self.pool.extend_from_slice(items);
+        let Ok(start) = u32::try_from(self.pool.len()) else { panic!("region pool exhausted") };
+        let Ok(len) = u32::try_from(items.len()) else { panic!("region field count overflow") };
+        with alloc = self.alloc { self.pool.extend_from_slice(items); }
         (start, len)
     }
 }
@@ -644,8 +655,9 @@ pub(super) fn walk_regions(
     alloc: Alloc<'_>,
     mut visit: impl FnMut(Region) -> bool,
 ) -> Result<bool, WalkLimit> {
-    let mut stack = GuardedVec::with_capacity_in(16, alloc);
-    stack.push((root.node(), 0usize));
+    let mut owner = guard(with alloc = alloc { Vec::with_capacity(16) }, alloc);
+    let stack = &mut owner.0;
+    with alloc = alloc { stack.push((root.node(), 0usize)); }
     let mut remaining = MAX_WALK_STEPS;
     while let Some((node, depth)) = stack.pop() {
         if depth > MAX_WALK_DEPTH {
@@ -663,7 +675,7 @@ pub(super) fn walk_regions(
                 return Err(WalkLimit::Steps);
             }
             for arg in args.iter().rev() {
-                stack.push((arg.node(), depth));
+                with alloc = alloc { stack.push((arg.node(), depth)); }
             }
         } else {
             let desc = tys.desc(node);
@@ -673,7 +685,7 @@ pub(super) fn walk_regions(
                     if stack.len() == remaining {
                         return Err(WalkLimit::Steps);
                     }
-                    stack.push((Node(bits), depth + 1));
+                    with alloc = alloc { stack.push((Node(bits), depth + 1)); }
                 }
             }
         }
@@ -701,7 +713,7 @@ mod tests {
         let inner = LexicalRegionId(2);
         let sibling = LexicalRegionId(3);
         for (id, parent) in [(outer, None), (inner, Some(outer)), (sibling, Some(outer))] {
-            a.push_scope(RegionScope::new(id, parent, None)).unwrap();
+            assert_eq!(a.push_scope(RegionScope::new(id, parent, None)), Ok(()));
         }
         let scalar = a.scalar(1);
         let other = a.region_ref(sibling, scalar, None);
@@ -720,14 +732,16 @@ mod tests {
         let h = heap();
         let mut a = RegionAnalysis::new_in(h.alloc());
         let sibling = LexicalRegionId(0);
-        a.push_scope(RegionScope::new(sibling, None, None)).unwrap();
+        assert_eq!(a.push_scope(RegionScope::new(sibling, None, None)), Ok(()));
         let mut parent = None;
         for i in 1..=super::MAX_SCOPE_CHAIN {
-            let id = LexicalRegionId(u32::try_from(i).unwrap());
-            a.push_scope(RegionScope::new(id, parent, None)).unwrap();
+            let Ok(index) = u32::try_from(i) else { panic!("scope index overflow") };
+            let id = LexicalRegionId(index);
+            assert_eq!(a.push_scope(RegionScope::new(id, parent, None)), Ok(()));
             parent = Some(id);
         }
-        assert_eq!(a.outlives(sibling, parent.unwrap()), Ok(false));
+        let Some(last) = parent else { panic!("empty scope chain") };
+        assert_eq!(a.outlives(sibling, last), Ok(false));
         let leaf = a.scalar(1);
         let wide = a.tuple(&[leaf; super::MAX_WALK_STEPS + 1]);
         assert!(matches!(a.escapes_scope(wide, sibling), Err(RegionAnalysisError::StepLimit(_))));
