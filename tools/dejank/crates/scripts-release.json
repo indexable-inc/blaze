@@ -1,7 +1,7 @@
 {
   "crate": "scripts-release",
   "status": "clean",
-  "lane": "H338",
+  "lane": "H367",
   "wave": 2,
   "last_pr": 4037,
   "fixed": [
@@ -44,6 +44,16 @@
         "scripts-release/src/bin/r2_put.rs",
         "scripts-release/src/bin/toolchain_cut.rs"
       ]
+    },
+    {
+      "lane": "H367",
+      "summary": "Remove one temporary AVec and the report macro, and retain six conversion error causes.",
+      "mechanism": "Stream cfg atoms into TargetDesc::new, whose Scratch owns and drops the cap::Vec. Pass format_args! directly to report at all nine call sites. Preserve invalid filename bytes and four integer conversion errors in library_archive, and the curl status UTF-8 error in r2_put.",
+      "files": [
+        "scripts-release/src/bin/library_archive.rs",
+        "scripts-release/src/bin/r2_put.rs",
+        "scripts-release/src/bin/toolchain_cut.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +65,7 @@
   "conclusions": [
     "All three release binaries (library_archive, r2_put, toolchain_cut) enforce #![forbid(unsafe_code)] with zero unsafe blocks and zero production unwrap/expect panics.",
     "Archive/digest TOCTOU, BZEX01 payload truncation, curl argument/header injection, non-atomic publications, pack-footer underflow, and linear Vec ownership violations are prevented by construction in H166 (#4037).",
-    "H338 static sign-off found no remaining violations of the requested production safety rules or blaze_edition_as_cast = Deny across all three binaries. No compilation or tests were run."
+    "H338 static sign-off found no remaining violations of the requested production safety rules or blaze_edition_as_cast = Deny across all three binaries. No compilation or tests were run.",
+    "H367 reviewed all three binaries without builds or tests. The R2 selftest retains blaze_own::Vec because pack_store_bundle takes &mut Vec<u8, A>. Ask.features requires Scratch of Text, which aliases blaze_own::String<Alloc<'a>>. No macro_rules! definitions remain."
   ]
 }

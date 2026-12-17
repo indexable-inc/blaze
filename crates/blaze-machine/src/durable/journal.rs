@@ -132,10 +132,10 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         let seq = self.next_seq;
         let next = seq.checked_add(1).ok_or(DurableError::SeqOverflow)?;
         let mut buf = FixedVec::new();
-        for &b in payload {
-            let _ = buf.push(b);
-        }
-        let _ = self.entries.push(JournalEntry { seq, schema_hash, kind, payload: buf });
+        buf.try_extend(payload.iter().copied())
+            .map_err(|full| DurableError::PayloadTooLarge { actual: payload.len(), cap: full.cap })?;
+        self.entries.push(JournalEntry { seq, schema_hash, kind, payload: buf })
+            .map_err(|full| DurableError::JournalFull { cap: full.cap })?;
         self.next_seq = next;
         if kind == JournalKind::Request {
             self.state_snapshot.clear();
@@ -158,9 +158,8 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
             });
         }
         self.state_snapshot.clear();
-        for &b in snapshot {
-            let _ = self.state_snapshot.push(b);
-        }
+        self.state_snapshot.try_extend(snapshot.iter().copied())
+            .map_err(|full| DurableError::PayloadTooLarge { actual: snapshot.len(), cap: full.cap })?;
         self.suspend_point_id = suspend_point_id;
         Ok(())
     }
