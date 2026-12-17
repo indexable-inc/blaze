@@ -358,11 +358,14 @@ impl State {
         let mask = align - 1;
         let at = self.nsaa.checked_add(mask).ok_or(CAbiError::TooLarge)? & !mask;
         let end = at.checked_add(size).ok_or(CAbiError::TooLarge)?;
-        if end > i32::MAX as u64 {
+        if i32::try_from(end).is_err() {
             return Err(CAbiError::TooLarge);
         }
         self.nsaa = end;
-        Ok(Place::Stack { offset: at as u32, size: size as u32 })
+        Ok(Place::Stack {
+            offset: u32::try_from(at).map_err(|_| CAbiError::TooLarge)?,
+            size: u32::try_from(size).map_err(|_| CAbiError::TooLarge)?,
+        })
     }
 
     fn gprs(&mut self, words: u8, align16: bool) -> Option<Place> {
@@ -385,7 +388,7 @@ impl State {
 pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platform: Platform, out: &mut Vec<ArgLoc, A>) -> Result<(), CAbiError> {
     let mut s = State { ngrn: 0, nsrn: 0, nsaa: 0 };
     for (i, &c) in args.iter().enumerate() {
-        let variadic = variadic_from.is_some_and(|v| i >= v);
+        let variadic = variadic_from.map_or(false, |v| i >= v);
         let on_stack = variadic && platform == Platform::Apple;
         let loc = match c {
             Class::Ignore => ArgLoc::Ignore,
@@ -433,7 +436,7 @@ pub fn assign<A: Allocator>(args: &[Class], variadic_from: Option<usize>, platfo
                 ArgLoc::Indirect { at }
             }
             Class::Composite { size, align } => {
-                let words = (size / 8 + u64::from(size % 8 != 0)) as u8;
+                let words = u8::from(size != 0) + u8::from(size > 8);
                 let at = match (on_stack, s.gprs(words, platform == Platform::Aapcs && align == 4)) {
                     (false, Some(at)) => at,
                     (true, _) | (false, None) => s.stack(size, u32::from(align), platform, variadic)?,
@@ -454,7 +457,7 @@ pub fn ret(c: Class) -> RetLoc {
         Class::Float { .. } => RetLoc::Direct(Place::Fpr { first: 0, count: 1 }),
         Class::Hfa { count, .. } => RetLoc::Direct(Place::Fpr { first: 0, count }),
         Class::Composite { size, .. } if size > 16 => RetLoc::Indirect,
-        Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: (size / 8 + u64::from(size % 8 != 0)) as u8 }),
+        Class::Composite { size, .. } => RetLoc::Direct(Place::Gpr { first: 0, count: u8::from(size != 0) + u8::from(size > 8) }),
     }
 }
 

@@ -48,7 +48,7 @@ fn vector_ty(which: super::Which, l: &Lanes) -> Result<Ty, IntrinsicError> {
     match ty {
         // A padded vector (a lane count that is not a power of two, not packed) has bytes past
         // its lanes: the LIR vector would not cover them.
-        Some(ty) if l.size == l.count * l.stride => Ok(ty),
+        Some(ty) if Some(l.size) == l.count.checked_mul(l.stride) => Ok(ty),
         Some(_) | None => Err(IntrinsicError::Unsupported {
             which,
             why: "a vector whose lane count is not a power of two or whose lanes pass 512 bits (LIR has no vector type for it; splitting it is not built)",
@@ -62,11 +62,10 @@ fn load_vector<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut
 }
 
 /// A fresh temporary of `l`'s size and alignment holding `v`: the result the walk copies out.
-fn out_vector<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value) -> Out {
-    let slot = s.b.slot(l.size as u32, l.align, SlotKind::Temp);
-    let at = s.b.slot_addr(slot);
+fn out_vector<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value) -> Result<Out, IntrinsicError> {
+    let at = super::simd::temp_vec(s, l)?;
     s.b.store(Flags::NONE, v, at, 0, MemAttrs::aligned(l.align));
-    Out::At(at)
+    Ok(Out::At(at))
 }
 
 /// `<count x i1>` of whether each lane of the integer vector `v` (of type `ty`) is not 0: a
@@ -101,9 +100,8 @@ fn float_identity(lane: Scalar, one: bool) -> Option<u128> {
 fn shuffle_indices<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     s: &B<'_, '_, '_, '_, LA, S, A>,
     at: Value,
-    count: usize,
     lanes_of_xy: u32,
-    out: &mut [u32; MOST_LANES],
+    out: &mut [u32],
 ) -> Result<(), IntrinsicError> {
     let which = s.which;
     let refused = move || IntrinsicError::Unsupported {
@@ -114,7 +112,7 @@ fn shuffle_indices<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         // The request sink makes no instructions (blaze-lir builder.rs `push`): no data to read
         // and no code for the shuffle to reach. The code build of the same body reads them.
         Makes::Requests => {
-            out[..count].fill(0);
+            out.fill(0);
             return Ok(());
         }
         Makes::Code => {}
@@ -150,15 +148,15 @@ fn shuffle_indices<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     let row = view.operands(source).word();
     let Some(data) = s.b.data_of(RefId(row)) else { return Err(refused()) };
     let bytes = view.data_bytes_of(data);
-    if bytes.len() < count * 4 {
+    if bytes.len() / 4 < out.len() {
         return Err(IntrinsicError::Shape { which: s.which, why: "shuffle indices shorter than the result's lanes" });
     }
-    for (k, word) in bytes.chunks_exact(4).take(count).enumerate() {
-        let i = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+    for (dest, word) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+        let i = u32::from_le_bytes(word.try_into().map_err(|_| refused())?);
         if i >= lanes_of_xy {
             return Err(IntrinsicError::Shape { which: s.which, why: "a shuffle index out of bounds of `xy` (the declaration: \"It is a compile-time error\")" });
         }
-        out[k] = i;
+        *dest = i;
     }
     Ok(())
 }
@@ -171,15 +169,16 @@ struct ShuffleChunk {
     count: usize,
     lanes: usize,
     mask: [u32; 16],
+    packed: [[u32; 16]; 2],
 }
 
 impl ShuffleChunk {
     fn plan(indices: &[u32]) -> Option<Self> {
-        let lanes = indices.len() as u32;
+        let lanes = u32::try_from(indices.len()).ok()?;
         let mut plan = Self { sources: [*indices.first()? / lanes; 4], lanes: indices.len(), ..Self::default() };
         for (&index, dest) in indices.iter().zip(plan.mask.get_mut(..indices.len())?) {
             let chunk = index / lanes;
-            let source = match plan.sources[..plan.count].iter().position(|&c| c == chunk) {
+            let source = match plan.sources.get(..plan.count)?.iter().position(|&c| c == chunk) {
                 Some(i) => i,
                 None => {
                     let i = plan.count;
@@ -188,36 +187,40 @@ impl ShuffleChunk {
                     i
                 }
             };
-            *dest = source as u32 * lanes + index % lanes;
+            *dest = u32::try_from(source).ok()? * lanes + index % lanes;
+        }
+        // Each destination consumes one packed lane. For three sources,
+        // C passes straight through to the root.
+        if plan.count > 2 {
+            let mut used = [0usize; 2];
+            for dst in plan.mask.get_mut(..indices.len())? {
+                let pair = *dst / (2 * lanes);
+                let local = *dst % (2 * lanes);
+                if pair == 1 && plan.count == 3 {
+                    *dst = lanes + local;
+                } else {
+                    let i = usize::try_from(pair).ok()?;
+                    let next = used.get_mut(i)?;
+                    *plan.packed.get_mut(i)?.get_mut(*next)? = local;
+                    *dst = pair * lanes + u32::try_from(*next).ok()?;
+                    *next += 1;
+                }
+            }
         }
         Some(plan)
     }
 
-    fn emit<V: Copy>(&self, [a, b, c, d]: [V; 4], mut shuffle: impl FnMut(V, V, &[u32]) -> V) -> V {
-        let lanes = self.lanes;
+    fn emit<'m, V: Copy>(&'m self, [a, b, c, d]: [V; 4], mut shuffle: impl FnMut(V, V, &[u32]) -> V) -> V {
+        // Planning bounded all three masks to the same length.
+        let prefix = |mask: &'m [u32; 16]| -> &'m [u32] { mask.get(..self.lanes).unwrap_or(mask) };
+        let root = prefix(&self.mask);
         if self.count <= 2 {
-            return shuffle(a, b, &self.mask[..lanes]);
+            return shuffle(a, b, root);
         }
-        // Each destination consumes one packed lane, so neither pair can
-        // overflow. For three sources, C passes straight through to the root.
-        let mut packed = [[0; 16]; 2];
-        let mut used = [0usize; 2];
-        let mut root = [0; 16];
-        let width = lanes as u32;
-        for (&src, dst) in self.mask[..lanes].iter().zip(&mut root) {
-            let pair = (src / (2 * width)) as usize;
-            let local = src % (2 * width);
-            if pair == 1 && self.count == 3 {
-                *dst = width + local;
-            } else {
-                packed[pair][used[pair]] = local;
-                *dst = pair as u32 * width + used[pair] as u32;
-                used[pair] += 1;
-            }
-        }
-        let left = shuffle(a, b, &packed[0][..lanes]);
-        let right = if self.count == 3 { c } else { shuffle(c, d, &packed[1][..lanes]) };
-        shuffle(left, right, &root[..lanes])
+        let [lo, hi] = &self.packed;
+        let left = shuffle(a, b, prefix(lo));
+        let right = if self.count == 3 { c } else { shuffle(c, d, prefix(hi)) };
+        shuffle(left, right, root)
     }
 }
 
@@ -236,25 +239,35 @@ fn chunked_shuffle<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     if vt != rt || (in_chunks == 1 && out_chunks == 1) {
         return None;
     }
-    let lanes = rt.lanes() as usize;
-    debug_assert_eq!(mask.len(), lanes * out_chunks as usize);
+    let lanes = usize::try_from(rt.lanes()).ok()?;
+    let out_chunks = usize::try_from(out_chunks).ok()?;
+    if lanes == 0 || mask.len() != lanes.checked_mul(out_chunks)? {
+        return None;
+    }
     let mut plan = [ShuffleChunk::default(); 4];
-    let outputs = plan.get_mut(..out_chunks as usize)?;
+    let outputs = plan.get_mut(..out_chunks)?;
     for (chunk, indices) in outputs.iter_mut().zip(mask.chunks_exact(lanes)) {
         *chunk = ShuffleChunk::plan(indices)?;
     }
-    let out = super::simd::temp_vec(s, r);
+    // Native chunk sizes are already bounded to 16, 32 or 64 bytes.
+    let size = u32::try_from(r.size).ok()?;
+    let slot = s.b.slot(size, r.align, SlotKind::Temp);
+    let out = s.b.slot_addr(slot);
     let mut loaded = [None; 8];
     for (oc, chunk) in outputs.iter().enumerate() {
-        let inputs = chunk.sources.map(|sc| {
-            *loaded[sc as usize].get_or_insert_with(|| {
+        let mut load = |sc: u32| {
+            let slot = loaded.get_mut(usize::try_from(sc).ok()?)?;
+            Some(*slot.get_or_insert_with(|| {
                 let sc = u64::from(sc);
                 let (base, offset) = if sc < in_chunks { (x, sc) } else { (y, sc - in_chunks) };
                 super::simd::load_vec128_at(s, l, vt, base, super::simd::chunk_off(offset))
-            })
-        });
+            }))
+        };
+        let [a, b, c, d] = chunk.sources;
+        let inputs = [load(a)?, load(b)?, load(c)?, load(d)?];
         let v = chunk.emit(inputs, |a, b, sub| s.b.shuffle(rt, a, b, sub));
-        super::simd::store_vec128_at(s, r, v, out, super::simd::chunk_off(oc as u64));
+        let off = super::simd::chunk_off(u64::try_from(oc).ok()?);
+        super::simd::store_vec128_at(s, r, v, out, off);
     }
     Some(out)
 }
@@ -341,7 +354,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let a = load_vector(s, &l, vt, x);
             let b = load_vector(s, &l, vt, y);
             let r = s.b.binary(lop, flags, a, b);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // "`T` must be a vector of integers." "Shifts `lhs` left by `rhs`, shifting in zeros."
         // / "Shifts `lhs` right by `rhs`, shifting in sign bits for signed types."
@@ -355,7 +368,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             };
             let (x, y) = (place(0)?, place(1)?);
             if let Some((vt, chunks)) = super::simd::native_vec128_chunks(&l) {
-                let out = super::simd::temp_vec(s, &l);
+                let out = super::simd::temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = super::simd::chunk_off(c);
                     let a = super::simd::load_vec128_at(s, &l, vt, x, off);
@@ -369,7 +382,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let a = load_vector(s, &l, vt, x);
             let b = load_vector(s, &l, vt, y);
             let r = s.b.binary(lop, Flags::IN_RANGE, a, b);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // "`T` must be a vector of integer primitive types." (`simd_saturating_add`/`_sub`)
         SimdOp::SaturatingAdd | SimdOp::SaturatingSub => {
@@ -384,7 +397,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let a = load_vector(s, &l, vt, x);
             let b = load_vector(s, &l, vt, y);
             let r = s.b.binary(lop, Flags::NONE, a, b);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // `simd_minimum_number_nsz`/`simd_maximum_number_nsz`: a NaN lane gives the other
         // operand's, and the sign of a zero is not promised (`nsz`).
@@ -399,7 +412,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let a = load_vector(s, &l, vt, x);
             let b = load_vector(s, &l, vt, y);
             let r = s.b.binary(lop, Flags::NSZ, a, b);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // "`T` must be a vector of floats." (`simd_fabs`, `simd_fsqrt`, `simd_ceil`, `simd_floor`,
         // `simd_round` "rounding ties away from zero", `simd_round_ties_even`, `simd_trunc`)
@@ -427,7 +440,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let x = place(0)?;
             let a = load_vector(s, &l, vt, x);
             let r = s.b.unary(lop, Flags::NONE, a);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // "`T` must be a vector of integers." (`simd_bswap`, `simd_bitreverse`, `simd_ctlz`,
         // `simd_ctpop`, `simd_cttz`); a zero lane counts its width (no `nonzero` promise).
@@ -451,7 +464,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let x = place(0)?;
             let a = load_vector(s, &l, vt, x);
             let r = s.b.unary(lop, Flags::NONE, a);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // "Computes `(x*y) + z` for each element, but without any intermediate rounding."
         // (`simd_fma`); `simd_relaxed_fma`: "fused or not, as the backend finds faster".
@@ -467,7 +480,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let b = load_vector(s, &l, vt, y);
             let cc = load_vector(s, &l, vt, z);
             let r = s.b.ternary(lop, Flags::NONE, a, b, cc);
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // "`T` and `U` must be vectors of integers or floats, and must have the same length."
         // "When casting floats to integers, the result is truncated. ... When casting integers
@@ -504,18 +517,16 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if let (Ok(from), Ok(to)) = (vector_ty(which, &l), vector_ty(which, &m)) {
                 let a = load_vector(s, &l, from, x);
                 let r = convert_val(s, to, a)?;
-                out_vector(s, &m, r)
+                out_vector(s, &m, r)?
             } else {
                 // Vector wider than 512 bits or non-power-of-two lane count (e.g. `Simd<u16, 32>`
                 // cast to `Simd<u32, 32>`): lower lane-by-lane with scalar conversions.
                 let from_lane = lir(l.elem).0;
                 let to_lane = lir(m.elem).0;
-                let size = u32::try_from(m.size).map_err(|_| shape("vector too large"))?;
-                let slot = s.b.slot(size, m.align, SlotKind::Temp);
-                let dst = s.b.slot_addr(slot);
+                let dst = super::simd::temp_vec(s, &m)?;
                 for i in 0..l.count {
-                    let src_off = i32::try_from(i * l.stride).map_err(|_| shape("vector offset overflow"))?;
-                    let dst_off = i32::try_from(i * m.stride).map_err(|_| shape("vector offset overflow"))?;
+                    let src_off = super::simd::at(&l, i).ok_or(shape("vector offset overflow"))?;
+                    let dst_off = super::simd::at(&m, i).ok_or(shape("vector offset overflow"))?;
                     let a = s.b.load(from_lane, Flags::NONE, x, src_off, MemAttrs::aligned(l.elem.align()));
                     let r = convert_val(s, to_lane, a)?;
                     s.b.store(Flags::NONE, r, dst, dst_off, MemAttrs::aligned(m.elem.align()));
@@ -537,18 +548,21 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if indices.count != r.count || s.node(indices.elem_ty) != Some(PNode::Uint(UintTy::U32)) {
                 return Err(shape("`U` must be a vector of `u32` with the same length as `V`"));
             }
-            let count = r.count as usize;
+            let count = usize::try_from(r.count).map_err(|_| shape("shuffle result too large"))?;
+            let lanes_of_xy = u32::try_from(l.count).ok().and_then(|n| n.checked_mul(2))
+                .ok_or(shape("shuffle inputs too large"))?;
             let (x, y, idx) = (place(0)?, place(1)?, place(2)?);
             let mut mask = [0u32; MOST_LANES];
-            shuffle_indices(s, idx, count, 2 * l.count as u32, &mut mask)?;
-            if let Some(out) = chunked_shuffle(s, &l, &r, x, y, &mask[..count]) {
+            let mask = mask.get_mut(..count).ok_or(shape("shuffle result too large"))?;
+            shuffle_indices(s, idx, lanes_of_xy, mask)?;
+            if let Some(out) = chunked_shuffle(s, &l, &r, x, y, mask) {
                 return Ok(Out::At(out));
             }
             let (vt, rt) = (vector_ty(which, &l)?, vector_ty(which, &r)?);
             let a = load_vector(s, &l, vt, x);
             let b = load_vector(s, &l, vt, y);
-            let v = s.b.shuffle(rt, a, b, &mask[..count]);
-            out_vector(s, &r, v)
+            let v = s.b.shuffle(rt, a, b, mask);
+            out_vector(s, &r, v)?
         }
         // "`U` must be the element type of `T`." Ordered: "Starting with the value `y`, add the
         // elements of `x` and accumulate." Unordered: "in arbitrary order" (`reassoc`, starting
@@ -615,7 +629,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                     (s.b.load(lane, Flags::NONE, x, 0, MemAttrs::aligned(l.elem.align())), 1u64)
                 };
                 for i in first_lane..l.count {
-                    let off = i32::try_from(i * l.stride).map_err(|_| shape("vector offset overflow"))?;
+                    let off = super::simd::at(&l, i).ok_or(shape("vector offset overflow"))?;
                     let v = s.b.load(lane, Flags::NONE, x, off, MemAttrs::aligned(l.elem.align()));
                     acc = s.b.binary(binop, flags, acc, v);
                 }
@@ -728,7 +742,8 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                         }
                     };
                     let packed = s.b.convert(Op::Bitmask, Flags::NONE, int, bits);
-                    let slot = s.b.slot(ret_size as u32, ret_align, SlotKind::Temp);
+                    let size = u32::try_from(ret_size).map_err(|_| shape("bitmask too large"))?;
+                    let slot = s.b.slot(size, ret_align, SlotKind::Temp);
                     let at = s.b.slot_addr(slot);
                     s.b.store(Flags::NONE, packed, at, 0, MemAttrs::aligned(0));
                     Out::At(at)
@@ -750,7 +765,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let bits = mask_bits(s, mt, mv);
             let pass = load_vector(s, &l, vt, val);
             let r = s.b.masked_load(Op::MaskedLoad, vt, ptr, bits, pass, MemAttrs::aligned(0));
-            out_vector(s, &l, r)
+            out_vector(s, &l, r)?
         }
         // `simd_masked_store(mask: V, ptr: U, val: T)`: "write the corresponding value in `val`
         // to the pointer offset from `ptr`. Otherwise ... do nothing."
@@ -791,7 +806,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let at = MemAttrs::aligned(l.elem.align());
             if op == SimdOp::Gather {
                 let r = s.b.masked_load(Op::Gather, vt, addrs, bits, v, at);
-                out_vector(s, &l, r)
+                out_vector(s, &l, r)?
             } else {
                 s.b.masked_store(Op::Scatter, v, addrs, bits, at);
                 Out::None

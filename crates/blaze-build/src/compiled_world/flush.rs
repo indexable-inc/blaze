@@ -1,6 +1,7 @@
 //! Sealing queues a dense address. The producer keeps borrowing phase columns while
 //! the driver encodes one immutable shard per step. Only the final sync grants durability.
 
+use alloc::collections::VecDeque;
 use core::alloc::Allocator;
 
 use blaze_ids::ContentId;
@@ -11,9 +12,7 @@ use super::{WorldFormatError, WorldResult};
 /// Each sealed shard gets one submission attempt, even if another write fails.
 #[must_use = "drain the queue through AsyncShardFlusher::finish_and_sync"]
 pub struct ShardFlushQueue<A: Allocator + Copy> {
-    pending: Vec<DenseShardId, A>,
-    head: usize,
-    len: usize,
+    pending: VecDeque<DenseShardId, A>,
     limit: usize,
 }
 
@@ -22,35 +21,18 @@ impl<A: Allocator + Copy> ShardFlushQueue<A> {
         if limit == 0 {
             return Err(WorldFormatError::Invalid("zero flush queue capacity"));
         }
-        if limit > isize::MAX as usize / core::mem::size_of::<DenseShardId>() {
-            return Err(WorldFormatError::Overflow("flush queue capacity"));
-        }
-        Ok(Self { pending: Vec::with_capacity_in(limit, alloc), limit, head: 0, len: 0 })
-    }
-
-    // The initialized prefix grows only on the first lap. After that each
-    // enqueue reuses a retired slot without moving any other queued shard.
-    fn enqueue(&mut self, id: DenseShardId) {
-        let tail = (self.head + self.len) % self.limit;
-        if tail == self.pending.len() {
-            self.pending.push(id);
-        } else {
-            self.pending[tail] = id;
-        }
-        self.len += 1;
-    }
-
-    fn retire(&mut self) {
-        self.head = (self.head + 1) % self.limit;
-        self.len -= 1;
+        let mut pending = VecDeque::new_in(alloc);
+        pending.try_reserve_exact(limit)
+            .map_err(|_| WorldFormatError::Overflow("flush queue capacity"))?;
+        Ok(Self { pending, limit })
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.pending.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.pending.is_empty()
     }
 
     pub fn is_full(&self) -> bool {
@@ -91,7 +73,7 @@ impl<'a, A: Allocator + Copy> InRamShardWorld<'a, A> {
         bytes: &'a [u8],
     ) -> Result<(), InsertError> {
         if let Some(id) = self.dense.insert(krate, item, phase, bytes, self.queue.is_full())? {
-            self.queue.enqueue(id);
+            self.queue.pending.push_back(id);
         }
         Ok(())
     }
@@ -113,12 +95,10 @@ impl<'a, A: Allocator + Copy> InRamShardWorld<'a, A> {
     }
 
     fn submit<S: ShardPersistSink>(&mut self, sink: &mut S) -> Result<bool, FlushError<S::Error>> {
-        if self.queue.is_empty() {
-            return Ok(false);
-        }
-        let id = self.queue.pending[self.queue.head];
         // Retire once. An error can mean a partial write, so never retry it.
-        self.queue.retire();
+        let Some(id) = self.queue.pending.pop_front() else {
+            return Ok(false);
+        };
         let (digest, bytes) = self.dense.encode(id).map_err(|error| FlushError::Format(id, error))?;
         sink.write(id, digest, &bytes).map_err(|error| FlushError::Write(id, error))?;
         Ok(true)
@@ -192,16 +172,16 @@ impl<'a, A: Allocator + Copy, S: ShardPersistSink> AsyncShardFlusher<'a, A, S> {
     /// Returns false when idle. A failed step is replayed by every later step
     /// and by the consuming barrier, without retrying a possibly partial write.
     pub fn step(&mut self) -> Result<bool, &FlushError<S::Error>> {
-        if self.failure.is_none() {
-            match self.world.submit(&mut self.sink) {
+        match &mut self.failure {
+            Some(error) => Err(error),
+            slot @ None => match self.world.submit(&mut self.sink) {
                 Ok(wrote) => {
                     self.written += usize::from(wrote);
-                    return Ok(wrote);
+                    Ok(wrote)
                 }
-                Err(error) => self.failure = Some(error),
-            }
+                Err(error) => Err(slot.insert(error)),
+            },
         }
-        Err(self.failure.as_ref().expect("failed submission retained"))
     }
 
     /// Drain all accepted work and sync once, including after a failed step.

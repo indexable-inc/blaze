@@ -140,7 +140,7 @@ fn all_fields_trivial<A: Allocator + Copy>(
                 );
             }
             PNode::Adt(..) | PNode::Closure { .. } | PNode::Param(_) => {
-                if no_drop || !adt_is_copy.as_mut().is_some_and(|query| query(ty)) {
+                if no_drop || !adt_is_copy.as_mut().map_or(false, |query| query(ty)) {
                     return Ok(false);
                 }
             }
@@ -164,7 +164,7 @@ fn all_fields_trivial<A: Allocator + Copy>(
 
 impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn is_extern_weak_static(&self, item: ItemKey) -> bool {
-        self.adts.static_item(item).is_some_and(|facts| facts.extern_weak)
+        self.adts.static_item(item).map_or(false, |facts| facts.extern_weak)
     }
 
     pub(super) fn classify_place_expr(&self, expr: ExprId) -> Result<Option<PlaceKind>, BuildError> {

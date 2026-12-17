@@ -242,10 +242,11 @@ impl<'g, A: Allocator + Copy> LowerCx<'_, 'g, '_, A> {
                 word.fill(0);
                 relocs.push(DataReloc { offset: reloc.offset, target, addend });
             }
-            rows[*index] = Allocation::Emitted(builder.data(&bytes, u32::from(allocation.align), &relocs));
+            let slot = rows.get_mut(*index).ok_or(malformed("a constant row beyond the allocation table"))?;
+            *slot = Allocation::Emitted(builder.data(&bytes, u32::from(allocation.align), &relocs));
             pending.pop();
         }
-        match rows[0] {
+        match rows.first().copied().ok_or(malformed("a constant without a root row"))? {
             Allocation::Emitted(root) => Ok(root),
             Allocation::Unvisited | Allocation::Visiting => {
                 Err(malformed("a constant whose root allocation was not emitted"))

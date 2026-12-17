@@ -61,37 +61,35 @@ fn replay_verified_lir<const FIXUPS: bool, A: Allocator + Clone, S: LirSink<A>>(
     let mut fixups = LinearGuard::new(Vec::new(), |fixups: Vec<u32>| fixups.drop_with(alloc));
     // Verification bounds instructions and extra words by u32, and every
     // block contains an instruction. This also bounds relative fixup offsets.
-    for index in 0..view.blocks() {
-        let expected = Block(index as u32);
+    let blocks = u32::try_from(view.blocks()).map_err(|_| {
+        SinkBridgeError::StageB(StageBError::Build(BuildError::Full { table: "blocks" }))
+    })?;
+    for index in 0..blocks {
+        let expected = Block(index);
         let actual = sink.create_block(view.block_kind(expected));
         if actual != expected {
             return Err(SinkBridgeError::SinkBlock { expected, actual });
         }
     }
-    for index in 0..view.blocks() {
-        let block = Block(index as u32);
+    for index in 0..blocks {
+        let block = Block(index);
         sink.begin_block_with_tables(block, &table_view);
         for inst in view.block(block) {
-            let val = Value(inst as u32);
+            let val = Value(u32::try_from(inst).map_err(|_| {
+                SinkBridgeError::StageB(StageBError::Build(BuildError::Full { table: "instructions" }))
+            })?);
             let op = view.op(inst);
             let ty = view.ty(val);
             fixups.clear();
-            let (data, extra) = match op.info().layout {
-                Layout::None => (0, &[][..]),
-                Layout::Data(_) => (view.data[inst], &[][..]),
-                Layout::Extra(fields) => {
-                    let start = view.data[inst] as usize;
-                    let used = extra_words(view, inst, fields, |offset| {
-                        if FIXUPS {
-                            with alloc = alloc { fixups.push(offset) };
-                        }
-                    })?;
-                    (0, &view.extra[start..start + used])
+            let (data, extra) = replay_operands(view, val, op, |offset, _| {
+                if FIXUPS {
+                    with alloc = alloc { fixups.push(offset) };
                 }
-            };
+            })?;
+            let attrs = *view.attrs.get(inst).ok_or(SinkBridgeError::OperandWords { inst: val.0 })?;
+            let loc = *view.locs.get(inst).ok_or(SinkBridgeError::OperandWords { inst: val.0 })?;
             sink.push_op_with_tables(
-                val, op, view.flags(inst), ty, data, extra, &fixups, view.attrs[inst],
-                view.locs[inst], &table_view,
+                val, op, view.flags(inst), ty, data, extra, &fixups, attrs, loc, &table_view,
             );
         }
     }
@@ -101,49 +99,59 @@ fn replay_verified_lir<const FIXUPS: bool, A: Allocator + Clone, S: LirSink<A>>(
 // Decode field extents through the LIR operand reader. Block creation and
 // layout order coincide, so the original block words already name the sink's
 // blocks. Keep their offsets for sinks that track edge sites.
-fn extra_words(
-    view: View<'_>,
-    inst: usize,
-    fields: &[Field],
-    mut fixup: impl FnMut(u32),
-) -> Result<usize, SinkBridgeError> {
-    let mut operands = view.operands(inst);
+fn replay_operands<'a>(
+    view: View<'a>,
+    val: Value,
+    op: Op,
+    mut fixup: impl FnMut(u32, Block),
+) -> Result<(u32, &'a [u32]), SinkBridgeError> {
+    let invalid = || SinkBridgeError::OperandWords { inst: val.0 };
+    let data = *view.data.get(val.index()).ok_or_else(invalid)?;
+    let fields = match op.info().layout {
+        Layout::None => return Ok((0, &[])),
+        Layout::Data(_) => return Ok((data, &[])),
+        Layout::Extra(fields) => fields,
+    };
+    let start = usize::try_from(data).map_err(|_| invalid())?;
+    let words = view.extra.get(start..).ok_or_else(invalid)?;
+    let mut operands = view.try_operands(val.index()).ok_or_else(invalid)?;
+    let offset = |at: usize| u32::try_from(at).map_err(|_| invalid());
     let mut last_value = None;
     for &field in fields {
         let at = operands.taken();
         match field {
-            Field::Value => last_value = Some(operands.value()),
+            Field::Value => last_value = Some(operands.try_value().ok_or_else(invalid)?),
             Field::Block => {
-                fixup(at as u32);
-                operands.block();
+                fixup(offset(at)?, operands.try_block().ok_or_else(invalid)?);
             }
             Field::Target => {
-                fixup(at as u32);
-                operands.target();
+                fixup(offset(at)?, operands.try_target().ok_or_else(invalid)?.block);
             }
             Field::Blocks => {
-                let blocks = operands.blocks();
-                for block in 0..blocks.len() {
-                    fixup((at + 1 + block) as u32);
+                let blocks = operands.try_blocks().ok_or_else(invalid)?;
+                for index in 0..blocks.len() {
+                    let at = at.checked_add(1).and_then(|n| n.checked_add(index)).ok_or_else(invalid)?;
+                    fixup(offset(at)?, Block(*words.get(at).ok_or_else(invalid)?));
                 }
             }
             Field::Cases => {
-                let scrutinee = last_value.ok_or(SinkBridgeError::OperandWords { inst: inst as u32 })?;
-                let mut next = at + 1;
-                for (value, target) in operands.cases(scrutinee) {
-                    next += value.len();
-                    fixup(next as u32);
-                    next += 2 + target.args.len();
+                let scrutinee = last_value.ok_or_else(invalid)?;
+                let mut next = at.checked_add(1).ok_or_else(invalid)?;
+                for (value, target) in operands.try_cases(scrutinee).ok_or_else(invalid)? {
+                    next = next.checked_add(value.len()).ok_or_else(invalid)?;
+                    fixup(offset(next)?, target.block);
+                    next = next.checked_add(2).and_then(|n| n.checked_add(target.args.len()))
+                        .ok_or_else(invalid)?;
                 }
             }
             Field::Values => {
-                operands.values();
+                operands.try_values().ok_or_else(invalid)?;
             }
             Field::Mask => {
-                operands.mask();
+                operands.try_mask().ok_or_else(invalid)?;
             }
             Field::Const => {
-                operands.constant();
+                operands.try_constant().ok_or_else(invalid)?;
             }
             Field::Imm
             | Field::Offset
@@ -155,11 +163,11 @@ fn extra_words(
             | Field::Slot
             | Field::Intrinsic
             | Field::Asm => {
-                operands.word();
+                operands.try_word().ok_or_else(invalid)?;
             }
         }
     }
-    Ok(operands.taken())
+    Ok((0, words.get(..operands.taken()).ok_or_else(invalid)?))
 }
 
 /// Select cold instructions before sealing, so a caller can attach its source
@@ -269,18 +277,24 @@ impl Journal {
                 Event::Create(kind) => { sink.create_block(kind); }
                 Event::Begin(block) => sink.begin_block(block),
                 Event::Op { op, flags, data, extra, fixups, attrs, loc } => {
-                    let (operands, tail) = words.split_at(extra);
-                    let (offsets, rest) = tail.split_at(fixups);
+                    let invalid = || BuildError::Operand { op, rule: "truncated operation journal" };
+                    let operands = words.get(..extra).ok_or_else(invalid)?;
+                    let tail = words.get(extra..).ok_or_else(invalid)?;
+                    let offsets = tail.get(..fixups).ok_or_else(invalid)?;
+                    words = tail.get(fixups..).ok_or_else(invalid)?;
                     for &offset in offsets {
-                        let target = Block(operands[offset as usize]);
+                        let index = usize::try_from(offset).map_err(|_| invalid())?;
+                        let target = Block(*operands.get(index).ok_or(BuildError::Operand {
+                            op, rule: "block fixup outside operands",
+                        })?);
                         if target.index() >= places.len() {
                             return Err(BuildError::NoSuchBlock { block: target });
                         }
                     }
-                    words = rest;
                     let val = Value(sink.value_count());
+                    let ty = Ty(*self.tys.get(val.index()).ok_or_else(invalid)?);
                     sink.push_op_with_tables(
-                        val, op, flags, Ty(self.tys[val.index()]), data, operands, offsets,
+                        val, op, flags, ty, data, operands, offsets,
                         attrs, loc, &tables.view(),
                     );
                 }
@@ -347,8 +361,8 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         with alloc = self.journal.1 { self.journal.0.events.push(Event::Create(kind)) };
         let id = self.verifier.create_block(kind);
         let direct = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut self.direct, kind);
-        assert_eq!(id, direct);
-        self.eligible &= !kind.is_landing();
+        // Symbolic branches can use the direct sink only while its IDs agree.
+        self.eligible &= id == direct && !kind.is_landing();
         // IDs increase in creation order, even for out-of-order layout.
         if kind == BlockKind::Cold {
             with alloc = self.journal.1 { self.journal.0.cold_blocks.push(id.0); }
@@ -396,9 +410,16 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         // Fixup metadata is separate from the operands the stream verifier
         // checks. Validate before journaling for both selection and replay.
         for &offset in fixups {
-            if extra.get(offset as usize).is_none() {
+            let Ok(index) = usize::try_from(offset) else {
+                self.error = Some(BuildError::Operand { op, rule: "block fixup exceeds address space" });
+                return;
+            };
+            let Some(&target) = extra.get(index) else {
                 self.error = Some(BuildError::Operand { op, rule: "block fixup outside operands" });
                 return;
+            };
+            if self.eligible {
+                with alloc = alloc { journal.edges.push((self.current, Block(target))) };
             }
         }
         with alloc = alloc {
@@ -418,14 +439,16 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         }
         self.verifier.push_op(val, op, flags, ty, data, extra, attrs, loc, tables);
         if self.verifier.is_valid() {
-            with alloc = alloc {
-                journal.edges.extend_from_iter(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
-                // The verifier has checked the direct callee operand. Landing
-                // pads already force materialization. Keep places here so the
-                // JIT never has to replay the journal or decode machine code.
-                if matches!(op, Op::Call | Op::TailCall) && journal.cold_blocks.as_slice().binary_search(&self.current.0).is_err() {
-                    self.normal_calls.0.push(tables.refs[extra[0] as usize].place);
-                }
+            // Landing pads already force materialization. Keep places here so
+            // the JIT never has to replay the journal or decode machine code.
+            if matches!(op, Op::Call | Op::TailCall)
+                && journal.cold_blocks.as_slice().binary_search(&self.current.0).is_err()
+            {
+                let Some(callee) = extra.first().and_then(|&id| tables.refs.get(id as usize)) else {
+                    self.error = Some(BuildError::Operand { op, rule: "invalid direct callee" });
+                    return;
+                };
+                with alloc = alloc { self.normal_calls.0.push(callee.place) };
             }
             <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
                 &mut self.direct, val, op, flags, ty, data, extra, fixups, attrs, loc, tables,
@@ -438,7 +461,7 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
     }
 
     // push_op_with_tables rejects NONE before appending the next instruction.
-    fn value_count(&self) -> u32 { self.journal.0.tys.len() as u32 }
+    fn value_count(&self) -> u32 { u32::try_from(self.journal.0.tys.len()).unwrap_or(NONE) }
 
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
         use blaze_lir::func::RefKind;
@@ -446,7 +469,8 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
             return Err(error);
         }
         let blocks = u32::try_from(places.len()).map_err(|_| BuildError::Full { table: "blocks" })?;
-        let insts = self.value_count();
+        let insts = u32::try_from(self.journal.0.tys.len())
+            .map_err(|_| BuildError::Full { table: "instructions" })?;
         // Edge list indices reserve NONE as the end marker in has_cycle.
         u32::try_from(self.journal.0.edges.len()).map_err(|_| BuildError::Full { table: "edges" })?;
         let admitted = self.eligible && !places.is_empty() && !places.contains(&NONE)
@@ -488,26 +512,20 @@ pub fn is_verified_lir_direct_eligible(
     }
 
     let mut backward_edge = false;
-    for index in 0..view.blocks() {
-        let block = Block(index as u32);
+    let Ok(blocks) = u32::try_from(view.blocks()) else { return false; };
+    for index in 0..blocks {
+        let block = Block(index);
         if view.block_kind(block).is_landing() {
             return false;
         }
         for inst in view.block(block) {
-            let val = Value(inst as u32);
+            let Ok(id) = u32::try_from(inst) else { return false; };
+            let val = Value(id);
             let op = view.op(inst);
-            let (data, extra) = match op.info().layout {
-                Layout::None => (0, &[][..]),
-                Layout::Data(_) => (view.data[inst], &[][..]),
-                Layout::Extra(fields) => {
-                    let start = view.data[inst] as usize;
-                    let Ok(len) = extra_words(view, inst, fields, |offset| {
-                        backward_edge |= view.extra[start + offset as usize] <= block.0;
-                    }) else {
-                        return false;
-                    };
-                    (0, &view.extra[start..start + len])
-                }
+            let Ok((data, extra)) = replay_operands(view, val, op, |_, target| {
+                backward_edge |= target.0 <= block.0;
+            }) else {
+                return false;
             };
             if !direct_op_eligible(val, op, view.ty(val), data, extra, view.tys, &tables, true, os) {
                 return false;
@@ -519,8 +537,8 @@ pub fn is_verified_lir_direct_eligible(
 
 fn direct_tables_eligible(tables: &LirTablesView<'_>, internal_fast: bool) -> bool {
     tables.head.ptr_bits == 64
-        && tables.sigs.get(tables.head.sig as usize).is_some()
-        && direct_entry_admission(tables.sig(SigId(tables.head.sig)), tables, internal_fast).is_ok()
+        && matches!(tables.try_sig(SigId(tables.head.sig)), Some(sig)
+            if direct_entry_admission(sig, tables, internal_fast).is_ok())
         && tables.slots.iter().all(|&slot| direct_slot_admitted(slot))
         && tables.compound_tys.iter().all(|&ty| direct_type_admitted(Ty(ty)))
         && tables.sig_params.iter().all(|param| direct_type_admitted(Ty(param.ty)))
@@ -545,44 +563,68 @@ fn direct_op_eligible(
                     Word::Value(v) => supported &= v < val.0,
                     Word::Of(Field::Sig, sig) => {
                         let tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
-                        supported &= tables.sigs.get(sig as usize).is_some()
-                            && direct_call_admission(tables.sig(SigId(sig)), tail, tables, os).is_ok();
+                        supported &= matches!(tables.try_sig(SigId(sig)), Some(signature)
+                            if direct_call_admission(signature, tail, tables, os).is_ok());
                     }
                     Word::Block(_) | Word::Of(..) => {}
                 }
                 Ok::<(), core::convert::Infallible>(())
             });
-            supported && walked.is_ok_and(|words| words == extra.len())
+            supported && matches!(walked, Ok(words) if words == extra.len())
         }
         Layout::None | Layout::Data(_) => true,
     }
 }
+
+// Only a complete acyclic scan admits direct selection. On malformed edges or
+// unavailable scratch, require materialization and full LIR verification.
 fn has_cycle(places: &[u32], edges: &[(Block, Block)]) -> bool using alloc: Alloc<'_> {
-    if edges.iter().all(|&(from, to)| places[from.index()] < places[to.index()]) {
+    if edges.iter().all(|&(from, to)| {
+        matches!((places.get(from.index()), places.get(to.index())), (Some(a), Some(b)) if a < b)
+    }) {
         return false;
     }
     // Kahn's algorithm over the sparse successor lists. Layout-backward edges
     // occur in some acyclic AIR, so a backward edge alone cannot reject it.
-    let mut heads = LinearGuard::new(Vec::from_elem(NONE, places.len()), |v: Vec<u32>| v.drop_with(alloc));
-    let mut preds = LinearGuard::new(Vec::from_elem(0u32, places.len()), |v: Vec<u32>| v.drop_with(alloc));
-    let mut next = LinearGuard::new(Vec::with_capacity(edges.len()), |v: Vec<u32>| v.drop_with(alloc));
+    let Ok(heads) = Vec::try_from_elem(NONE, places.len()) else { return true; };
+    let mut heads = LinearGuard::new(heads, |v: Vec<u32>| v.drop_with(alloc));
+    let Ok(preds) = Vec::try_from_elem(0u32, places.len()) else { return true; };
+    let mut preds = LinearGuard::new(preds, |v: Vec<u32>| v.drop_with(alloc));
+    let mut next = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
+    if next.try_reserve(edges.len()).is_err() {
+        return true;
+    }
     for (i, &(from, to)) in edges.iter().enumerate() {
-        next.push(core::mem::replace(&mut heads[from.index()], i as u32));
-        preds[to.index()] += 1;
+        let Ok(id) = u32::try_from(i) else { return true; };
+        if id == NONE { return true; }
+        let Some(head) = heads.as_mut_slice().get_mut(from.index()) else { return true; };
+        let Some(pred) = preds.as_mut_slice().get_mut(to.index()) else { return true; };
+        let Some(count) = pred.checked_add(1) else { return true; };
+        next.push(core::mem::replace(head, id));
+        *pred = count;
     }
     let mut ready = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.drop_with(alloc));
-    ready.extend_from_iter(preds.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)));
+    for (i, &n) in preds.iter().enumerate() {
+        if n == 0 && ready.try_push(i).is_err() {
+            return true;
+        }
+    }
     let mut visited = 0;
     while let Some(block) = ready.pop() {
         visited += 1;
-        let mut edge = heads[block];
+        let Some(&first) = heads.get(block) else { return true; };
+        let mut edge = first;
         while edge != NONE {
-            let pred = &mut preds[edges[edge as usize].1.index()];
-            *pred -= 1;
-            if *pred == 0 {
-                ready.push(edges[edge as usize].1.index());
+            let Ok(index) = usize::try_from(edge) else { return true; };
+            let Some(&(_, to)) = edges.get(index) else { return true; };
+            let Some(pred) = preds.as_mut_slice().get_mut(to.index()) else { return true; };
+            let Some(count) = pred.checked_sub(1) else { return true; };
+            *pred = count;
+            if *pred == 0 && ready.try_push(to.index()).is_err() {
+                return true;
             }
-            edge = next[edge as usize];
+            let Some(&successor) = next.get(index) else { return true; };
+            edge = successor;
         }
     }
     visited != places.len()
@@ -610,7 +652,9 @@ pub fn select_lowering_cold_direct_isel<'a>(
         || (0..view.stmt_len()).any(|i| match view.statement_at(i).kind {
             StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
             | StmtKind::Suspend { .. } | StmtKind::Cancelled => true,
-            StmtKind::CallPoly { callee, .. } => matches!(view.callees[callee.index()], Callee::Intrinsic { .. }),
+            StmtKind::CallPoly { callee, .. } => {
+                matches!(view.callees.get(callee.index()), None | Some(Callee::Intrinsic { .. }))
+            }
             StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::BorrowPlace { .. }
             | StmtKind::TwoPhaseActivate(_) | StmtKind::LoadPlace { .. } | StmtKind::StorePlace { .. }
             | StmtKind::MovePlace { .. } | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }

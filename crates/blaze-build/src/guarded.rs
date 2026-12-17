@@ -41,13 +41,5 @@ pub(crate) fn format_scratch<'a>(alloc: Alloc<'a>, args: fmt::Arguments<'_>) -> 
 
 /// Keep the first of each equal run in an already sorted vector.
 pub(crate) fn dedup_sorted<T: Copy + PartialEq>(values: &mut Vec<T>) {
-    let mut kept = 0;
-    for read in 0..values.len() {
-        let value = values[read];
-        if kept == 0 || values[kept - 1] != value {
-            values[kept] = value;
-            kept += 1;
-        }
-    }
-    values.truncate(kept);
+    values.dedup();
 }

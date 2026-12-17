@@ -97,7 +97,7 @@ fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, 
         }
         let start = pending.len();
         if each_child(tys, node, &mut pending).is_err()
-            || pending[start..].iter().any(|child| child.0 >= ty.0)
+            || pending.iter().skip(start).any(|child| child.0 >= ty.0)
         {
             return false;
         }
@@ -221,7 +221,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         plan_mono_outlines(exec, sig, &OutlineOpts::for_generic(generic_count), alloc);
     let region = plan
         .regions
-        .get(target.region_index as usize)
+        .get(usize::try_from(target.region_index).map_err(|_| malformed("an oversized region index"))?)
         .ok_or_else(|| malformed("a monomorphic outlined region index past the plan"))?;
     if region.key != target.region_key {
         return Err(malformed("a monomorphic outlined region with a mismatched key"));
@@ -285,7 +285,8 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
                     .ok_or_else(|| malformed("an outlined suffix past its statement list"))?,
             };
             suffix_exprs.extend_from_slice(body.exprs);
-            suffix_exprs[block.ix()] = Expr::Block { stmts, tail, scope };
+            *suffix_exprs.get_mut(block.ix()).ok_or_else(|| malformed("a missing suffix block"))? =
+                Expr::Block { stmts, tail, scope };
             (block, suffix_exprs.as_slice())
         }
     };
@@ -363,18 +364,22 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     pat_copy.resize(n_pats, 0);
     pat_simple_bind.resize(n_pats, 0);
 
-    for i in 0..n_pats {
-        if checked.pat_ty.get(i).is_some_and(|&ty| is_concrete(tys, ty, owner, alloc)) {
-            pat_concrete[i] = 1;
+    for (i, &pat) in body.pats.iter().enumerate() {
+        if checked.pat_ty.get(i).map_or(false, |&ty| is_concrete(tys, ty, owner, alloc)) {
+            let Some(flag) = pat_concrete.get_mut(i) else { return MonoOutlinePlan::empty_in(alloc) };
+            *flag = 1;
         }
-        let Pat::Bind { ann, sub: None, .. } = body.pats[i] else { continue };
+        let Pat::Bind { ann, sub: None, .. } = pat else { continue };
         let Some(&lty) = checked.local_ty.get(i) else { continue };
         if ann.by_ref.is_none() && is_concrete(tys, lty, owner, alloc) {
             let Ok(copy) = crate::body_lower::place::is_copy_pty(tys, lty, None, alloc) else {
                 return MonoOutlinePlan::empty_in(alloc);
             };
-            pat_simple_bind[i] = 1;
-            pat_copy[i] = u8::from(copy);
+            let (Some(simple), Some(is_copy)) = (pat_simple_bind.get_mut(i), pat_copy.get_mut(i)) else {
+                return MonoOutlinePlan::empty_in(alloc);
+            };
+            *simple = 1;
+            *is_copy = u8::from(copy);
         }
     }
 
@@ -389,22 +394,22 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     }
     while let Some((e, expanded)) = stack.pop() {
         let ix = e.ix();
-        if ix >= n_exprs {
-            continue;
-        }
+        let (Some(&expr), Some(seen)) = (body.exprs.get(ix), visited.get_mut(ix)) else {
+            return MonoOutlinePlan::empty_in(alloc);
+        };
         if expanded {
             postorder.push(e);
             continue;
         }
-        if visited[ix] != 0 {
+        if *seen != 0 {
             continue;
         }
-        visited[ix] = 1;
+        *seen = 1;
         stack.push((e, true));
         children.clear();
-        collect_expr_children(body, e, &mut children);
+        collect_expr_children(body, expr, &mut children);
         for &c in children.iter().rev() {
-            if c.ix() < n_exprs && visited[c.ix()] == 0 {
+            if visited.get(c.ix()) == Some(&0) {
                 stack.push((c, false));
             }
         }
@@ -429,7 +434,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
 
     for &e in postorder.iter() {
         let ix = e.ix();
-        let expr = body.exprs[ix];
+        let Some(&expr) = body.exprs.get(ix) else { return MonoOutlinePlan::empty_in(alloc) };
 
         // Record address-taken & mutated locals across the body.
         if record_pat_effects(&mut roots, checked, e, expr, &mut pat_borrowed, &mut pat_mutated).is_none() {
@@ -438,26 +443,30 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
 
         // Compute children stats.
         children.clear();
-        collect_expr_children(body, e, &mut children);
+        collect_expr_children(body, expr, &mut children);
         let mut size = 1u32;
         let mut kids_concrete = true;
         let mut has_ret = matches!(expr, Expr::Return { .. });
 
         for &c in children.iter() {
-            if c.ix() < n_exprs {
-                size = size.saturating_add(expr_size[c.ix()]);
-                if expr_concrete[c.ix()] == 0 {
-                    kids_concrete = false;
-                }
-                if expr_has_return[c.ix()] != 0 {
-                    has_ret = true;
-                }
+            let child = c.ix();
+            if let (Some(&count), Some(&concrete), Some(&returns)) =
+                (expr_size.get(child), expr_concrete.get(child), expr_has_return.get(child))
+            {
+                size = size.saturating_add(count);
+                kids_concrete &= concrete != 0;
+                has_ret |= returns != 0;
             } else {
                 kids_concrete = false;
             }
         }
-        expr_size[ix] = size;
-        expr_has_return[ix] = u8::from(has_ret);
+        let (Some(count), Some(returns), Some(concrete)) =
+            (expr_size.get_mut(ix), expr_has_return.get_mut(ix), expr_concrete.get_mut(ix))
+        else {
+            return MonoOutlinePlan::empty_in(alloc);
+        };
+        *count = size;
+        *returns = u8::from(has_ret);
 
         if kids_concrete
             && is_expr_own_concrete(
@@ -470,7 +479,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 alloc,
             )
         {
-            expr_concrete[ix] = 1;
+            *concrete = 1;
         }
     }
 
@@ -504,14 +513,13 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     });
     if let Some((stmt_ids, tail)) = root_suffix {
         let tail_ok = match tail {
-            Some(t) => t.ix() < n_exprs && expr_concrete[t.ix()] != 0,
+            Some(t) => expr_concrete.get(t.ix()) == Some(&1),
             None => true,
         };
         if tail_ok {
             // Walk backward from the end of `stmt_ids` to find the earliest concrete statement.
             let mut split = stmt_ids.len();
-            while split > 0 {
-                let s = stmt_ids[split - 1];
+            for &s in stmt_ids.iter().rev() {
                 if !stmt_is_concrete(body, checked, s, &expr_concrete, &pat_concrete, alloc) {
                     break;
                 }
@@ -521,8 +529,11 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             // Try `split`, advancing forward if live-in or drop-order rules reject an earlier split.
             for split in (split..=stmt_ids.len()).take(MAX_REGION_PROBES) {
                 // Must have at least one statement or a non-empty tail, and enough concrete work.
-                let mut suffix_exprs = tail.map_or(0, |t| expr_size[t.ix()]);
-                for &sid in &stmt_ids[split..] {
+                let (Some(prefix), Some(suffix)) = (stmt_ids.get(..split), stmt_ids.get(split..)) else {
+                    return MonoOutlinePlan::empty_in(alloc);
+                };
+                let mut suffix_exprs = tail.and_then(|t| expr_size.get(t.ix()).copied()).unwrap_or(0);
+                for &sid in suffix {
                     suffix_exprs =
                         suffix_exprs.saturating_add(stmt_expr_size(body, sid, &expr_size));
                 }
@@ -539,7 +550,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 suffix_used.resize(n_pats, 0);
                 mark_suffix_sets(
                     body,
-                    &stmt_ids[split..],
+                    suffix,
                     tail,
                     &mut suffix_set,
                     &mut suffix_declared,
@@ -553,7 +564,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 if let Some(live_ins) = collect_root_suffix_live_ins(
                     body,
                     checked,
-                    &stmt_ids[..split],
+                    prefix,
                     &suffix_set,
                     &suffix_declared,
                     &suffix_used,
@@ -579,10 +590,8 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                     ) else {
                         continue;
                     };
-                    for i in 0..n_exprs {
-                        if suffix_set[i] != 0 {
-                            covered[i] = 1;
-                        }
+                    for (flag, &included) in covered.iter_mut().zip(suffix_set.iter()) {
+                        *flag |= included;
                     }
                     plan.stats.outlined_regions += 1;
                     plan.stats.total_exprs_outlined += suffix_exprs;
@@ -608,14 +617,15 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
     let mut probes = 0;
     for &e in postorder.iter().rev() {
         let ix = e.ix();
-        if covered[ix] != 0 || expr_concrete[ix] == 0 || e == body.root {
+        if covered.get(ix) != Some(&0) || expr_concrete.get(ix) != Some(&1) || e == body.root {
             continue;
         }
-        if expr_size[ix] < opts.min_cold_stmts {
+        let Some(&expr_count) = expr_size.get(ix) else { return MonoOutlinePlan::empty_in(alloc) };
+        if expr_count < opts.min_cold_stmts {
             continue;
         }
         // Must have concrete diverging type `!` (`PNode::Never`) and no outer `return`.
-        if expr_has_return[ix] != 0 {
+        if expr_has_return.get(ix) != Some(&0) {
             continue;
         }
         let Some(&ety) = checked.expr_ty.get(ix) else {
@@ -645,14 +655,14 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         // Collect outer `Copy` concrete live-ins (never borrowed outside, never mutated).
         let mut live_ins: Vec<LiveIn, A> = Vec::new_in(alloc);
         let mut ok = true;
-        for p in 0..n_pats {
-            if sub_used[p] == 0 || sub_declared[p] != 0 {
+        for (p, &used) in sub_used.iter().enumerate() {
+            if used == 0 || sub_declared.get(p) == Some(&1) {
                 continue;
             }
-            if pat_simple_bind[p] == 0
-                || pat_copy[p] == 0
-                || pat_borrowed[p] != 0
-                || pat_mutated[p] != 0
+            if pat_simple_bind.get(p) != Some(&1)
+                || pat_copy.get(p) != Some(&1)
+                || pat_borrowed.get(p) != Some(&0)
+                || pat_mutated.get(p) != Some(&0)
             {
                 ok = false;
                 break;
@@ -661,7 +671,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
                 return MonoOutlinePlan::empty_in(alloc);
             };
             live_ins.push(LiveIn { pat: PatId(id), ty, is_copy: true });
-            if !u32::try_from(live_ins.len()).is_ok_and(|len| len <= opts.max_live_ins) {
+            if !matches!(u32::try_from(live_ins.len()), Ok(len) if len <= opts.max_live_ins) {
                 ok = false;
                 break;
             }
@@ -685,14 +695,12 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
         ) else {
             continue;
         };
-        for i in 0..n_exprs {
-            if sub_set[i] != 0 {
-                covered[i] = 1;
-            }
+        for (flag, &included) in covered.iter_mut().zip(sub_set.iter()) {
+            *flag |= included;
         }
         plan.stats.outlined_regions += 1;
         plan.stats.cold_regions += 1;
-        plan.stats.total_exprs_outlined = plan.stats.total_exprs_outlined.saturating_add(expr_size[ix]);
+        plan.stats.total_exprs_outlined = plan.stats.total_exprs_outlined.saturating_add(expr_count);
         plan.regions.push(MonoRegion {
             index: region_index,
             key,
@@ -700,7 +708,7 @@ pub fn plan_mono_outlines<A: Allocator + Copy>(
             live_ins,
             ret_ty: ety,
             ret_from_sig: false,
-            expr_count: expr_size[ix],
+            expr_count,
             is_cold_suffix: true,
         });
     }
@@ -850,8 +858,8 @@ fn is_break_target(body: &BodyView<'_>, block: ExprId) -> bool {
     body.exprs.iter().any(|&ex| matches!(ex, Expr::Break { target, .. } if target == block))
 }
 
-fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, e: ExprId, out: &mut Vec<ExprId, A>) {
-    match body.exprs[e.ix()] {
+fn collect_expr_children<A: Allocator>(body: &BodyView<'_>, expr: Expr, out: &mut Vec<ExprId, A>) {
+    match expr {
         Expr::Missing
         | Expr::Lit(_)
         | Expr::Local(_)
@@ -983,7 +991,7 @@ fn record_pat_effects(
     } else {
         None
     };
-    roots[e.ix()] = Some(root);
+    *roots.get_mut(e.ix())? = Some(root);
     let mark = |place: ExprId, set: &mut [u8]| {
         if let Some(p) = roots.get(place.ix()).copied().flatten()? {
             *set.get_mut(p.ix())? = 1;
@@ -1058,7 +1066,7 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
         | Expr::Become { .. }
         | Expr::Missing => return false,
         Expr::Local(p) => {
-            if p.ix() >= pat_concrete.len() || pat_concrete[p.ix()] == 0 {
+            if pat_concrete.get(p.ix()) != Some(&1) {
                 return false;
             }
         }
@@ -1134,11 +1142,11 @@ fn is_expr_own_concrete<A: Allocator + Copy>(
     let callee_exprs = checked.callees.column::<0>();
     let at = callee_exprs.partition_point(|&x| x < e);
     if callee_exprs.get(at) == Some(&e) {
-        let item = checked.callees.column::<1>()[at];
+        let Some(&item) = checked.callees.column::<1>().get(at) else { return false };
         if reflection_items.binary_search(&item).is_ok() {
             return false;
         }
-        let args = checked.callees.column::<2>()[at];
+        let Some(&args) = checked.callees.column::<2>().get(at) else { return false };
         if !list_concrete(tys, args, owner, alloc) {
             return false;
         }
@@ -1191,13 +1199,14 @@ fn pat_tree_concrete<A: Allocator + Copy>(
     stack.push(root);
     while let Some(p) = stack.pop() {
         let ix = p.ix();
-        if ix >= body.pats.len() || pat_concrete[ix] == 0 {
+        if pat_concrete.get(ix) != Some(&1) {
             return false;
         }
         if checked.pat_const_args_of(p).is_some() {
             return false;
         }
-        match body.pats[ix] {
+        let Some(&pat) = body.pats.get(ix) else { return false };
+        match pat {
             Pat::Missing => return false,
             Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
             Pat::Bind { sub, .. } => {
@@ -1249,12 +1258,12 @@ fn stmt_is_concrete<A: Allocator + Copy>(
     };
     match st {
         Stmt::Item => false,
-        Stmt::Expr { expr, .. } => expr.ix() < expr_concrete.len() && expr_concrete[expr.ix()] != 0,
+        Stmt::Expr { expr, .. } => expr_concrete.get(expr.ix()) == Some(&1),
         Stmt::Let { pat, init, else_, .. } => {
             if !pat_tree_concrete(body, checked, pat, pat_concrete, alloc) {
                 return false;
             }
-            let concrete = |e: ExprId| expr_concrete.get(e.ix()).is_some_and(|&flag| flag != 0);
+            let concrete = |e: ExprId| expr_concrete.get(e.ix()) == Some(&1);
             init.map_or(true, concrete) && else_.map_or(true, concrete)
         }
     }
@@ -1282,12 +1291,12 @@ fn mark_pat_declared<A: Allocator + Copy>(
     stack.push(root);
     while let Some(p) = stack.pop() {
         let ix = p.ix();
-        if ix >= body.pats.len() {
-            continue;
-        }
-        match body.pats[ix] {
+        let Some(&pat) = body.pats.get(ix) else { continue };
+        match pat {
             Pat::Bind { sub, .. } => {
-                declared[ix] = 1;
+                if let Some(flag) = declared.get_mut(ix) {
+                    *flag = 1;
+                }
                 if let Some(s) = sub {
                     stack.push(s);
                 }
@@ -1334,14 +1343,15 @@ fn mark_expr_sets<A: Allocator + Copy>(
     stack.push(root);
     while let Some(e) = stack.pop() {
         let ix = e.ix();
-        if ix >= body.exprs.len() || expr_set[ix] != 0 {
+        let (Some(&expr), Some(flag)) = (body.exprs.get(ix), expr_set.get_mut(ix)) else { continue };
+        if *flag != 0 {
             continue;
         }
-        expr_set[ix] = 1;
-        match body.exprs[ix] {
+        *flag = 1;
+        match expr {
             Expr::Local(p) => {
-                if p.ix() < used.len() {
-                    used[p.ix()] = 1;
+                if let Some(flag) = used.get_mut(p.ix()) {
+                    *flag = 1;
                 }
             }
             Expr::Let { pat, .. } => mark_pat_declared(body, pat, declared, alloc),
@@ -1373,7 +1383,7 @@ fn mark_expr_sets<A: Allocator + Copy>(
             | Expr::Asm { .. } => {}
         }
         kids.clear();
-        collect_expr_children(body, e, &mut kids);
+        collect_expr_children(body, expr, &mut kids);
         stack.extend_from_slice(&kids);
     }
 }
@@ -1416,9 +1426,10 @@ fn targets_contained(body: &BodyView<'_>, expr_set: &[u8]) -> bool {
         if in_set == 0 {
             continue;
         }
-        match body.exprs[i] {
+        let Some(&expr) = body.exprs.get(i) else { return false };
+        match expr {
             Expr::Break { target, .. } | Expr::Continue { target } => {
-                if target.ix() >= expr_set.len() || expr_set[target.ix()] == 0 {
+                if expr_set.get(target.ix()) != Some(&1) {
                     return false;
                 }
             }
@@ -1485,7 +1496,7 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
         let Some(&Stmt::Let { pat, init: Some(_), .. }) = body.stmts.get(sid.ix()) else { continue };
         if matches!(body.pats.get(pat.ix())?, Pat::Bind { sub: None, .. }) {
             decl_order.push(pat);
-            prefix_stmt_of[pat.ix()] = Some(s_idx);
+            *prefix_stmt_of.get_mut(pat.ix())? = Some(s_idx);
         }
     }
 
@@ -1497,16 +1508,16 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
 
     for &p in decl_order.iter() {
         let ix = p.ix();
-        if suffix_used[ix] == 0 || suffix_declared[ix] != 0 {
+        if *suffix_used.get(ix)? == 0 || *suffix_declared.get(ix)? != 0 {
             continue;
         }
-        if pat_simple_bind[ix] == 0 || pat_borrowed[ix] != 0 {
+        if *pat_simple_bind.get(ix)? == 0 || *pat_borrowed.get(ix)? != 0 {
             return None;
         }
-        let is_copy = pat_copy[ix] != 0;
+        let is_copy = *pat_copy.get(ix)? != 0;
         // Reject non-Copy bindings that were mutated before or during the suffix if they could have
         // drop-flag ambiguity; simple immutable owned bindings (like `let s = s.into();`) pass!
-        if !is_copy && pat_mutated[ix] != 0 {
+        if !is_copy && *pat_mutated.get(ix)? != 0 {
             return None;
         }
         if !is_copy {
@@ -1514,7 +1525,7 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
             // prefix statements own other locals would drop the param BEFORE prefix locals!
             // Allow non-Copy params ONLY when `prefix_stmts.is_empty()`; allow non-Copy prefix
             // `let` bindings ONLY when no later prefix `let` stays unmoved in the thunk.
-            match prefix_stmt_of[ix] {
+            match *prefix_stmt_of.get(ix)? {
                 None => {
                     if !prefix_stmts.is_empty() {
                         return None;
@@ -1529,15 +1540,15 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
             }
         }
         live_ins.push(LiveIn { pat: p, ty: *checked.local_ty.get(ix)?, is_copy });
-        in_live[ix] = 1;
-        if !u32::try_from(live_ins.len()).is_ok_and(|len| len <= max_live_ins) {
+        *in_live.get_mut(ix)? = 1;
+        if !matches!(u32::try_from(live_ins.len()), Ok(len) if len <= max_live_ins) {
             return None;
         }
     }
 
     // Verify no outer binding referenced in the suffix was missed (e.g. complex destructured param).
     for (ix, &used) in suffix_used.iter().enumerate() {
-        if used != 0 && suffix_declared[ix] == 0 && in_live[ix] == 0 {
+        if used != 0 && *suffix_declared.get(ix)? == 0 && *in_live.get(ix)? == 0 {
             return None;
         }
     }
@@ -1554,14 +1565,14 @@ fn collect_root_suffix_live_ins<A: Allocator + Copy>(
         // would then read the moved field and recreate its drop flag.
         for (i, expr) in body.exprs.iter().enumerate() {
             let Expr::Local(p) = expr else { continue };
-            if suffix_set[i] == 0 && *in_live.get(p.ix())? != 0 && pat_copy[p.ix()] == 0 {
+            if *suffix_set.get(i)? == 0 && *in_live.get(p.ix())? != 0 && *pat_copy.get(p.ix())? == 0 {
                 return None;
             }
         }
-        for &sid in &prefix_stmts[first_moved + 1..] {
+        for &sid in prefix_stmts.get(first_moved + 1..)? {
             if let Stmt::Let { pat, init, .. } = *body.stmts.get(sid.ix())? {
                 let ix = pat.ix();
-                if *pat_copy.get(ix)? == 0 && in_live[ix] == 0 {
+                if *pat_copy.get(ix)? == 0 && *in_live.get(ix)? == 0 {
                     return None;
                 }
                 let Some(init) = init else { continue };
@@ -1597,8 +1608,7 @@ fn hash_ast_region_key<A: Allocator + Copy>(
     let mut hi = StableHasher::new(MONO_OUTLINE_DOMAIN_HI);
     let tys = checked.types.view();
     for h in [&mut lo, &mut hi] {
-        h.u64(owner.0 as u64);
-        h.u64((owner.0 >> 64) as u64);
+        h.u128(owner.0);
         h.u32(region_index);
         match kind {
             MonoRegionKind::BlockSuffix { block, split_stmt } => {
@@ -1618,13 +1628,11 @@ fn hash_ast_region_key<A: Allocator + Copy>(
             h.u32(li.pat.0);
             h.tag(u8::from(li.is_copy));
             let digest = type_id_hash(li.ty, tys, erased.handle()).ok()?;
-            h.u64(digest as u64);
-            h.u64((digest >> 64) as u64);
+            h.u128(digest);
         }
         let ret_table: PTys<'_> = if ret_from_sig { sig.types } else { tys };
         let digest = type_id_hash(ret_ty, ret_table, erased.handle()).ok()?;
-        h.u64(digest as u64);
-        h.u64((digest >> 64) as u64);
+        h.u128(digest);
         // Hash structural expression range counts & spans (item-relative, zero host paths).
         match kind {
             MonoRegionKind::BlockSuffix { block, split_stmt } => {

@@ -174,15 +174,15 @@ impl<'a> ReadList<'a> {
     /// [`ReadList::under`] with a plant for the simulation's controls (plant.rs).
     pub fn under_planted(mut self, roots: &Roots<'_>, plant: impl Planted<RootsPlant>) -> Result<Checked<'a>, Refused<'a>> {
         let Buffers { text, rows, .. } = &mut *self.buffers;
-        for (at, row) in rows.iter().copied().enumerate() {
+        for row in rows.iter().copied() {
             let path = path_of(text, &row);
             let Some(root) = roots.get(row.root) else {
-                return Err(Refused { list: self, at, why: Outside::UnknownRoot { root: row.root } });
+                return Err(Refused { list: self, row, why: Outside::UnknownRoot { root: row.root } });
             };
             let admitted = match root.kind {
                 RootKind::Output if plant.has(RootsPlant::OutputReadable) => true,
                 RootKind::Output => {
-                    return Err(Refused { list: self, at, why: Outside::OutputRead { root: row.root } });
+                    return Err(Refused { list: self, row, why: Outside::OutputRead { root: row.root } });
                 }
                 RootKind::Package { .. } if plant.has(RootsPlant::GlobsIgnored) => true,
                 RootKind::Tree { .. } | RootKind::Package { .. } => match row.seen {
@@ -192,24 +192,26 @@ impl<'a> ReadList<'a> {
                 },
             };
             if !admitted {
-                return Err(Refused { list: self, at, why: Outside::NotDeclared { root: row.root } });
+                return Err(Refused { list: self, row, why: Outside::NotDeclared { root: row.root } });
             }
         }
         // Unstable is enough: the order compares every field, so rows it calls equal are equal.
         rows.sort_unstable_by(|a, b| order(text, a, b));
         let mut kept = 0;
-        // The slice keeps its original length throughout. At each step kept <= at,
-        // so both the previous retained row and the swap destination are in bounds.
-        for at in 0..rows.len() {
-            let row = rows[at];
-            if kept > 0 {
-                let last = rows[kept - 1];
+        let mut previous = None;
+        let mut next = 0;
+        // The slice keeps its original length. At each step kept <= at,
+        // so the swap destination stays in bounds.
+        while let Some(&row) = rows.as_slice().get(next) {
+            let at = next;
+            next += 1;
+            if let Some(last) = previous {
                 if same_path(text, &last, &row) {
                     // A `Dir` ranks last, so the listing it agrees with is the one kept.
                     if last.seen.agrees(row.seen) || plant.has(RootsPlant::MovedKept) {
                         continue;
                     }
-                    return Err(Refused { list: self, at, why: Outside::Moved { root: row.root } });
+                    return Err(Refused { list: self, row, why: Outside::Moved { root: row.root } });
                 }
             }
             // A later conflict returns the full list through Refused::into_list.
@@ -217,6 +219,7 @@ impl<'a> ReadList<'a> {
             if kept != at {
                 rows.swap(kept, at);
             }
+            previous = Some(row);
             kept += 1;
         }
         rows.truncate(kept);
@@ -327,7 +330,7 @@ impl<'a> Checked<'a> {
 /// [`ReadList::under`]'s refusal: why, and the entry it is about, with the list handed back.
 pub struct Refused<'a> {
     list: ReadList<'a>,
-    at: usize,
+    row: Row,
     why: Outside,
 }
 
@@ -338,8 +341,7 @@ impl<'a> Refused<'a> {
 
     /// The entry refused: its root and path name the file (rule 19).
     pub fn entry(&self) -> Entry<'_> {
-        // Both refusal paths move the untruncated list together with a live row index.
-        self.list.entry(&self.list.buffers.rows[self.at])
+        self.list.entry(&self.row)
     }
 
     pub fn into_list(self) -> ReadList<'a> {

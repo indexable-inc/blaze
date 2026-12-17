@@ -682,7 +682,7 @@ using alloc: Alloc<'a> {
                     return Err(malformed("an AIR dereference place"));
                 };
                 let base = self.place_base(operand)?;
-                if self.adjustments(operand).last().is_some_and(|(kind, _)| {
+                if self.adjustments(operand).last().map_or(false, |(kind, _)| {
                     matches!(kind, AdjustKind::Deref { overloaded: Some(_) })
                 }) {
                     return Ok(base);
@@ -1041,7 +1041,7 @@ using alloc: Alloc<'a> {
             return self.aggregate(expr, dest, expressions, AggregateKind::Adt(variant));
         }
         let checked = self.callee_of(expr)?;
-        let through_fn_trait = checked.is_some_and(|(item, _)| {
+        let through_fn_trait = checked.map_or(false, |(item, _)| {
             [FnTrait::Fn, FnTrait::FnMut, FnTrait::FnOnce]
                 .into_iter()
                 .any(|which| self.adts.fn_trait_method(which) == Some(item))
@@ -1117,7 +1117,7 @@ using alloc: Alloc<'a> {
             }
             Callee::Value(_) | Callee::FnItem { .. } | Callee::Method { .. }
             | Callee::Intrinsic { .. } | Callee::WitnessMethod { .. } => {
-                direct.is_some_and(|(key, _)| self.adts.abi(key) == Some(Abi::RustCall))
+                direct.map_or(false, |(key, _)| self.adts.abi(key) == Some(Abi::RustCall))
             }
         };
         let activation_mark = self.expr_scratch.activations.len();
@@ -1137,12 +1137,12 @@ using alloc: Alloc<'a> {
         for (i, &arg) in expressions.iter().enumerate() {
             let index = ix(i)?;
             if direct
-                .is_some_and(|(key, _)| self.adts.legacy_const_generics(key).contains(&index))
+                .map_or(false, |(key, _)| self.adts.legacy_const_generics(key).contains(&index))
             {
                 continue;
             }
             let constant = if i == 2
-                && direct.is_some_and(|(key, _)| {
+                && direct.map_or(false, |(key, _)| {
                     matches!(
                         self.adts.intrinsic(key),
                         Some(Intrinsic::Table(Which::Simd(SimdOp::Shuffle)))
@@ -1416,7 +1416,8 @@ using alloc: Alloc<'a> {
         }
         let tuple = self.to_place(operand, expr)?;
         for field in 0..count {
-            let ty = self.subst.ground.view().list(fields).map_err(invalid)?[field];
+            let ty = *self.subst.ground.view().list(fields).map_err(invalid)?
+                .get(field).ok_or(malformed("a missing call argument tuple field"))?;
             let ty = self.air_type(ty)?;
             let place = self.project(tuple, Proj::Field(ix(field)?), ty)?;
             let value = self.consume(place)?;
@@ -2361,7 +2362,7 @@ using alloc: Alloc<'a> {
         }
         let facts = self.adts.facts();
         if let Some(value) = facts.discriminant(item, variant).map_err(missing_record)? {
-            return Ok(value as u128);
+            return Ok(u128::from_ne_bytes(value.to_ne_bytes()));
         }
         let repr = facts.repr(item).map_err(missing_record)?;
         let mut prev = None;
@@ -2369,7 +2370,8 @@ using alloc: Alloc<'a> {
             let written = facts.discriminant(item, i).map_err(missing_record)?;
             prev = Some(repr.next_discriminant(prev, written).map_err(malformed)?);
         }
-        Ok(repr.next_discriminant(prev, None).map_err(malformed)? as u128)
+        let value = repr.next_discriminant(prev, None).map_err(malformed)?;
+        Ok(u128::from_ne_bytes(value.to_ne_bytes()))
     }
 
     fn lower_await(
@@ -2760,7 +2762,8 @@ using alloc: Alloc<'a> {
     using alloc: Alloc<'a> {
         let (ty, variants) = self.enum_discriminant_info(expr, item)?;
         let constant = if variants == 1 {
-            Some(self.adts.facts().discriminant(item, 0).map_err(missing_record)?.unwrap_or(0) as u128)
+            let value = self.adts.facts().discriminant(item, 0).map_err(missing_record)?.unwrap_or(0);
+            Some(u128::from_ne_bytes(value.to_ne_bytes()))
         } else {
             None
         };

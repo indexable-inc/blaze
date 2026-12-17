@@ -13,7 +13,7 @@
 #![deny(blaze::sans_io_core)]
 #![forbid(unsafe_code)]
 
-use core::{alloc::Allocator, fmt};
+use core::{alloc::Allocator, cell::Cell, fmt};
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec;
@@ -178,9 +178,6 @@ pub fn analyze_in<A: Allocator + Clone>(
     let refused = StallError::Memory { rows: n };
     // Reserve the walk tables: a row is in at most one stall, one walk visits
     // each row at most once, and there is at most one convoy per head.
-    let mut by_thread: Map<u64, Option<(usize, &WaitRow)>, FixedState, A> =
-        Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
-            .map_err(|_| refused)?;
     struct Convoy<'a> {
         direct: &'a WaitRow,
         oldest: &'a WaitRow,
@@ -199,49 +196,49 @@ pub fn analyze_in<A: Allocator + Clone>(
         Walking(usize),
         Finished(Option<(&'a WaitRow, u64)>),
     }
-    let mut visits: Vec<Visit<'_>, A> =
+    // Once populated the map stays fixed, so each path can borrow its visit
+    // cells directly. Ambiguous marks have no outgoing edge or visit state.
+    let mut by_thread: Map<u64, Option<(Cell<Visit<'_>>, &WaitRow)>, FixedState, A> =
+        Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
+            .map_err(|_| refused)?;
+    let mut path: Vec<&(Cell<Visit<'_>>, &WaitRow), A> =
         Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
-    let mut path: Vec<(usize, &WaitRow), A> =
-        Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
-    for (i, row) in waits.iter().enumerate() {
+    for row in waits {
         match by_thread.get_mut(&row.thread) {
             Some(slot) => *slot = None,
             None => {
-                by_thread.insert(row.thread, Some((i, row)));
+                let visit = row.holder.map_or(Visit::Finished(None), Visit::Fresh);
+                by_thread.insert(row.thread, Some((Cell::new(visit), row)));
             }
         }
-        visits.push(row.holder.map_or(Visit::Finished(None), Visit::Fresh));
     }
     let old = |row: &WaitRow| now_ns.saturating_sub(row.since_ns) >= threshold_ns;
-    for (i, row) in waits.iter().enumerate() {
-        if !matches!(by_thread.get(&row.thread), Some(Some(_))) {
+    for row in waits {
+        let Some(Some(seed)) = by_thread.get(&row.thread) else {
             continue;
-        }
+        };
         path.clear();
-        let mut current = (i, row);
+        let mut current = seed;
         let direct = loop {
-            // Both the seed and by_thread entries use waits.enumerate() indices.
-            // The first pass inserted one visit per row, even for duplicate marks.
-            let visit = &mut visits[current.0];
-            match *visit {
+            match current.0.get() {
                 Visit::Finished(direct) => break direct,
                 Visit::Walking(start) => {
                     // Only this walk has Walking entries. Each recorded the length
                     // immediately before pushing its row, and the path only grows.
-                    let members = &path[start..];
-                    if members.iter().all(|(_, member)| member.deadline_ns.is_none())
-                        && members.iter().any(|(_, member)| old(member))
+                    let members = path.iter().skip(start).map(|entry| entry.1);
+                    if members.clone().all(|member| member.deadline_ns.is_none())
+                        && members.clone().any(old)
                     {
                         let mut cycle: Vec<WaitRow, A> =
                             Vec::try_with_capacity_in(members.len(), alloc.clone())
                                 .map_err(|_| refused)?;
                         let mut least = 0;
                         let mut least_thread = u64::MAX;
-                        for &(_, member) in members {
+                        for (index, member) in members.enumerate() {
                             cycle.push(*member);
                             if member.thread < least_thread {
                                 least_thread = member.thread;
-                                least = cycle.len() - 1;
+                                least = index;
                             }
                         }
                         cycle.rotate_left(least);
@@ -250,22 +247,25 @@ pub fn analyze_in<A: Allocator + Clone>(
                     break None;
                 }
                 Visit::Fresh(holder) => {
-                    *visit = Visit::Walking(path.len());
+                    current.0.set(Visit::Walking(path.len()));
                     path.push(current);
                     match by_thread.get(&holder) {
-                        Some(&Some(next)) if next.1.holder.is_some() => current = next,
+                        Some(Some(next)) if next.1.holder.is_some() => current = next,
                         Some(_) | None => break Some((current.1, holder)),
                     }
                 }
             }
         };
-        for &(j, _) in path.iter() {
-            visits[j] = Visit::Finished(direct);
+        for entry in path.iter() {
+            entry.0.set(Visit::Finished(direct));
         }
     }
     // Count the entire convoy. Its oldest wait determines whether to report it.
-    for (row, &visit) in waits.iter().zip(visits.iter()) {
-        let Visit::Finished(Some((direct, head))) = visit else {
+    for row in waits {
+        let Some(Some((visit, _))) = by_thread.get(&row.thread) else {
+            continue;
+        };
+        let Visit::Finished(Some((direct, head))) = visit.get() else {
             continue;
         };
         match convoys.get_mut(&head) {
@@ -287,7 +287,7 @@ pub fn analyze_in<A: Allocator + Clone>(
         if old(group.oldest) {
             stalls.push(Stall::Convoy {
                 head,
-                head_wait: by_thread.get(&head).copied().flatten().map(|(_, row)| *row),
+                head_wait: by_thread.get(&head).and_then(Option::as_ref).map(|(_, row)| **row),
                 holds: group.direct.on,
                 waiters: group.waiters,
                 oldest: *group.oldest,

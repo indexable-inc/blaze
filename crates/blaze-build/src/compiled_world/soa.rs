@@ -31,7 +31,7 @@ pub mod wire {
     pub trait Wire: Copy {
         const NAME: &'static str;
         const WIDTH: usize;
-        fn read(bytes: &[u8]) -> Self;
+        fn read(bytes: &[u8]) -> Option<Self>;
         fn write<A: Allocator + Copy>(self, out: &mut Vec<u8, A>);
     }
 }
@@ -50,13 +50,15 @@ macro_rules! row {
             const NAME: &'static str = stringify!($name);
             const WIDTH: usize = 0 $(+ size_of::<$ty>())+;
 
-            fn read(bytes: &[u8]) -> Self {
+            fn read(bytes: &[u8]) -> Option<Self> {
                 $(
-                    let (field, bytes) = bytes.split_at(size_of::<$ty>());
-                    let $field = <$ty>::from_le_bytes(field.try_into().expect("field width"));
+                    let (field, bytes) = split_field::<{ size_of::<$ty>() }>(bytes)?;
+                    let $field = <$ty>::from_le_bytes(*field);
                 )+
-                debug_assert!(bytes.is_empty());
-                Self { $($field,)+ }
+                if !bytes.is_empty() {
+                    return None;
+                }
+                Some(Self { $($field,)+ })
             }
 
             fn write<A: Allocator + Copy>(self, out: &mut Vec<u8, A>) {
@@ -142,8 +144,12 @@ macro_rules! edge {
         impl Wire for $id {
             const NAME: &'static str = stringify!($id);
             const WIDTH: usize = 4;
-            fn read(bytes: &[u8]) -> Self {
-                Self(u32::from_le_bytes(bytes.try_into().expect("edge width")))
+            fn read(bytes: &[u8]) -> Option<Self> {
+                let (field, rest) = split_field::<4>(bytes)?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                Some(Self(u32::from_le_bytes(*field)))
             }
             fn write<A: Allocator + Copy>(self, out: &mut Vec<u8, A>) {
                 out.extend_from_slice(&self.0.to_le_bytes());
@@ -168,24 +174,26 @@ impl<'a, T: Wire> TableView<'a, T> {
     }
 
     pub fn len(&self) -> u32 {
-        (self.bytes.len() / T::WIDTH) as u32
+        u32::try_from(self.bytes.len() / T::WIDTH).unwrap_or(u32::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    fn at(&self, i: u32) -> T {
-        let start = i as usize * T::WIDTH;
-        T::read(&self.bytes[start..start + T::WIDTH])
+    fn at(&self, i: u32) -> WorldResult<T> {
+        self.get(i).ok_or(Invalid(T::NAME))
     }
 
     pub fn get(&self, i: u32) -> Option<T> {
-        if i < self.len() { Some(self.at(i)) } else { None }
+        let start = (i as usize).checked_mul(T::WIDTH)?;
+        T::read(self.bytes.get(start..start.checked_add(T::WIDTH)?)?)
     }
 
-    fn slice(&self, start: u32, len: u32) -> Self {
-        Self::new(&self.bytes[start as usize * T::WIDTH..(start + len) as usize * T::WIDTH])
+    fn slice(&self, start: u32, len: u32) -> Option<Self> {
+        let end = (start.checked_add(len)? as usize).checked_mul(T::WIDTH)?;
+        let start = (start as usize).checked_mul(T::WIDTH)?;
+        Some(Self::new(self.bytes.get(start..end)?))
     }
 }
 
@@ -247,39 +255,23 @@ fn index_byte_len(slots: u32) -> WorldResult<usize> {
 fn write_index(out: &mut [u8], slots: u32, outlines: TableView<'_, OutlineRow>) -> WorldResult<()> {
     let mask = slots - 1;
     for id in 0..outlines.len() {
-        let key = ItemKey(outlines.at(id).item_key);
+        let key = ItemKey(outlines.at(id)?.item_key);
         let mut slot = key_hash(key) & mask;
         loop {
             let pos = slot as usize * 4;
-            let cell = &mut out[pos..pos + 4];
-            let current = WorldItemId::read(cell).0;
+            let cell = out.get_mut(pos..pos + 4).ok_or(Invalid("item index"))?;
+            let current = WorldItemId::read(cell).ok_or(Invalid("item index"))?.0;
             if current == EMPTY {
                 cell.copy_from_slice(&id.to_le_bytes());
                 break;
             }
-            if outlines.at(current).item_key == key.0 {
+            if outlines.at(current)?.item_key == key.0 {
                 return Err(WorldFormatError::DuplicateItem(key));
             }
             slot = (slot + 1) & mask;
         }
     }
     Ok(())
-}
-
-/// Owned immutable BZEX01 image. Borrowing it never rehashes the payload.
-pub struct CompiledWorldBuf<A: Allocator + Copy> {
-    bytes: Vec<u8, A>,
-}
-
-impl<A: Allocator + Copy> CompiledWorldBuf<A> {
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub fn view(&self) -> CompiledWorldView<'_> {
-        CompiledWorldView::directory(&self.bytes, &self.bytes[FRAME_LEN..])
-            .expect("immutable directory verified at finish")
-    }
 }
 
 struct Directory<'a> {
@@ -306,6 +298,33 @@ impl<'a> Directory<'a> {
 macro_rules! columns {
     ($($field:ident: $ty:ty,)+) => {
         const DIRECTORY_LEN: usize = 4 * (2 + [$(stringify!($field)),+].len());
+
+        /// Immutable frame and the column lengths validated at finish.
+        pub struct CompiledWorldBuf<A: Allocator + Copy> {
+            bytes: Vec<u8, A>,
+            $($field: usize,)+
+            index: usize,
+        }
+
+        impl<A: Allocator + Copy> CompiledWorldBuf<A> {
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.bytes
+            }
+
+            pub fn view(&self) -> CompiledWorldView<'_> {
+                // Only finish_in constructs this buffer. Its private lengths partition
+                // the immutable suffix exactly, without re-parsing the wire directory.
+                let (_, data) = self.bytes.split_at(FRAME_LEN + DIRECTORY_LEN);
+                $(let ($field, data) = data.split_at(self.$field);)+
+                let (index, payload) = data.split_at(self.index);
+                CompiledWorldView {
+                    bytes: &self.bytes,
+                    $($field: TableView::new($field),)+
+                    index: TableView::new(index),
+                    payload,
+                }
+            }
+        }
 
         /// Append-only stage columns. Push methods assign byte offsets and edge spans.
         pub struct CompiledWorldBuilder<A: Allocator + Copy> {
@@ -352,25 +371,31 @@ macro_rules! columns {
                 $(total = total.checked_add(self.$field.bytes.len()).ok_or(Overflow(stringify!($field)))?;)+
                 let total = total.checked_add(index_bytes)
                     .and_then(|n| n.checked_add(self.payload.len())).ok_or(Overflow("world"))?;
-                let mut bytes = Vec::with_capacity_in(byte_len(total, 1, "world")?, alloc);
+                let mut bytes = Vec::new_in(alloc);
+                bytes.try_reserve_exact(byte_len(total, 1, "world")?)
+                    .map_err(|_| Overflow("world"))?;
                 bytes.resize(FRAME_LEN, 0);
                 $(bytes.extend_from_slice(&self.$field.view().len().to_le_bytes());)+
                 bytes.extend_from_slice(&slots.to_le_bytes());
-                bytes.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
+                let payload_len = u32::try_from(self.payload.len()).map_err(|_| Overflow("payload"))?;
+                bytes.extend_from_slice(&payload_len.to_le_bytes());
                 $(bytes.extend_from_slice(&self.$field.bytes);)+
                 if self.index.is_empty() {
                     let start = bytes.len();
                     bytes.resize(start + index_bytes, 0xff);
-                    write_index(&mut bytes[start..], slots, self.outlines.view())?;
+                    let index = bytes.get_mut(start..).ok_or(Invalid("item index"))?;
+                    write_index(index, slots, self.outlines.view())?;
                 } else {
                     bytes.extend_from_slice(&self.index);
                 }
                 bytes.extend_from_slice(&self.payload);
                 drop(self);
-                let image = CompiledWorldView::directory(&bytes, &bytes[FRAME_LEN..])?;
+                let contents = bytes.get(FRAME_LEN..).ok_or(Invalid("world frame"))?;
+                let image = CompiledWorldView::directory(&bytes, contents)?;
                 image.validate_rows()?;
+                $(let $field = image.$field.as_bytes().len();)+
                 seal_frame(&mut bytes, TAG)?;
-                Ok(CompiledWorldBuf { bytes })
+                Ok(CompiledWorldBuf { bytes, $($field,)+ index: index_bytes })
             }
         }
 
@@ -524,7 +549,7 @@ impl<'a> CompiledWorldView<'a> {
         // Count plus reachability proves a bijection without allocating a visited set.
         let mut occupied = 0u32;
         for i in 0..view.index.len() {
-            if view.index.at(i).0 != EMPTY {
+            if view.index.at(i)?.0 != EMPTY {
                 occupied += 1;
             }
         }
@@ -532,7 +557,7 @@ impl<'a> CompiledWorldView<'a> {
             return Err(Invalid("item index occupancy"));
         }
         for i in 0..view.outlines.len() {
-            let key = ItemKey(view.outlines.at(i).item_key);
+            let key = ItemKey(view.outlines.at(i)?.item_key);
             if view.lookup_item(key) != Some(WorldItemId(i)) {
                 return Err(Invalid("item index probe chain"));
             }
@@ -550,7 +575,7 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         let mask = self.index.len() - 1;
         let mut slot = key_hash(key) & mask;
         loop {
-            let id = self.index.at(slot);
+            let id = self.index.get(slot)?;
             // EMPTY, like any out-of-range slot, terminates the probe. At least
             // half of the slots are empty, including during index validation.
             if self.outline(id)?.item_key == key.0 {
@@ -592,28 +617,28 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         self.air_bodies.get(id.0)
     }
 
-    fn payload(&self, off: u32, len: u32) -> &'a [u8] {
-        &self.payload[off as usize..(off + len) as usize]
+    fn payload(&self, off: u32, len: u32) -> Option<&'a [u8]> {
+        self.payload.get(off as usize..off.checked_add(len)? as usize)
     }
 
     pub fn head_bytes(&self, id: WorldItemId) -> Option<&'a [u8]> {
         let row = self.head(id)?;
-        Some(self.payload(row.payload_off, row.payload_len))
+        self.payload(row.payload_off, row.payload_len)
     }
 
     pub fn opaque_bytes(&self, id: WorldOpaqueId) -> Option<&'a [u8]> {
         let row = self.opaque(id)?;
-        Some(self.payload(row.hidden_ty_off, row.hidden_ty_len))
+        self.payload(row.hidden_ty_off, row.hidden_ty_len)
     }
 
     pub fn const_bytes(&self, id: WorldConstId) -> Option<&'a [u8]> {
         let row = self.const_entry(id)?;
-        Some(self.payload(row.value_off, row.value_len))
+        self.payload(row.value_off, row.value_len)
     }
 
     pub fn checked_bytes(&self, id: WorldFnId) -> Option<&'a [u8]> {
         let row = self.checked_body(id)?;
-        Some(self.payload(row.body_off, row.body_len))
+        self.payload(row.body_off, row.body_len)
     }
 
     /// Borrow the completed upstream phases for a dense shard. Function and
@@ -624,8 +649,8 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         let head = self.head_bytes(WorldItemId(body.fn_item))?;
         Some((LocalItemIdx(body.fn_item), [
             (ShardPhase::Heads, head),
-            (ShardPhase::Bodies, self.payload(body.body_off, body.body_len)),
-            (ShardPhase::Lower, self.payload(air.air_off, air.air_len)),
+            (ShardPhase::Bodies, self.payload(body.body_off, body.body_len)?),
+            (ShardPhase::Lower, self.payload(air.air_off, air.air_len)?),
         ]))
     }
 
@@ -635,41 +660,41 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         Some(FnEmitView {
             checked,
             air,
-            body_bytes: self.payload(checked.body_off, checked.body_len),
-            air_bytes: self.payload(air.air_off, air.air_len),
-            adts: self.fn_adt_refs.slice(checked.adt_start, checked.adt_len),
-            callees: self.fn_callee_refs.slice(checked.callee_start, checked.callee_len),
-            opaques: self.fn_opaque_refs.slice(checked.opaque_start, checked.opaque_len),
-            consts: self.fn_const_refs.slice(checked.const_start, checked.const_len),
-            air_deps: self.air_dep_refs.slice(air.dep_start, air.dep_len),
+            body_bytes: self.payload(checked.body_off, checked.body_len)?,
+            air_bytes: self.payload(air.air_off, air.air_len)?,
+            adts: self.fn_adt_refs.slice(checked.adt_start, checked.adt_len)?,
+            callees: self.fn_callee_refs.slice(checked.callee_start, checked.callee_len)?,
+            opaques: self.fn_opaque_refs.slice(checked.opaque_start, checked.opaque_len)?,
+            consts: self.fn_const_refs.slice(checked.const_start, checked.const_len)?,
+            air_deps: self.air_dep_refs.slice(air.dep_start, air.dep_len)?,
         })
     }
 
     fn validate_rows(&self) -> WorldResult<()> {
         let items = self.outlines.len();
         let funcs = self.checked_bodies.len();
-        let bytes = self.payload.len() as u32;
+        let bytes = u32::try_from(self.payload.len()).map_err(|_| Overflow("payload"))?;
         for i in 0..items {
-            let row = self.outlines.at(i);
+            let row = self.outlines.at(i)?;
             if row.parent_item != EMPTY && row.parent_item >= items {
                 return Err(Invalid("outline parent"));
             }
             check_range(row.span_start, row.span_len, u32::MAX, "source span")?;
         }
         for i in 0..self.names.len() {
-            if i >= items || self.names.at(i).item_id != i {
+            if i >= items || self.names.at(i)?.item_id != i {
                 return Err(Invalid("name item"));
             }
         }
         for i in 0..self.heads.len() {
-            let row = self.heads.at(i);
+            let row = self.heads.at(i)?;
             if i >= items || row.item_id != i {
                 return Err(Invalid("head item"));
             }
             check_range(row.payload_off, row.payload_len, bytes, "head payload")?;
         }
         for i in 0..self.adts.len() {
-            let row = self.adts.at(i);
+            let row = self.adts.at(i)?;
             if row.item_id >= items {
                 return Err(Invalid("ADT item"));
             }
@@ -677,14 +702,14 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
             check_range(row.variant_start, row.variant_len, u32::MAX, "ADT variants")?;
         }
         for i in 0..self.opaques.len() {
-            let row = self.opaques.at(i);
+            let row = self.opaques.at(i)?;
             if row.item_id >= items || row.owner_fn >= funcs {
                 return Err(Invalid("opaque item or owner"));
             }
             check_range(row.hidden_ty_off, row.hidden_ty_len, bytes, "hidden type")?;
         }
         for i in 0..self.consts.len() {
-            let row = self.consts.at(i);
+            let row = self.consts.at(i)?;
             if row.item_id >= items {
                 return Err(Invalid("const item"));
             }
@@ -696,7 +721,7 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         let mut opaques = 0u32;
         let mut consts = 0u32;
         for i in 0..funcs {
-            let row = self.checked_bodies.at(i);
+            let row = self.checked_bodies.at(i)?;
             if row.fn_item >= items {
                 return Err(Invalid("checked function item"));
             }
@@ -708,7 +733,7 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
         }
         let mut deps = 0u32;
         for i in 0..self.air_bodies.len() {
-            let row = self.air_bodies.at(i);
+            let row = self.air_bodies.at(i)?;
             if i >= funcs || row.fn_id != i {
                 return Err(Invalid("AIR function"));
             }
@@ -724,27 +749,27 @@ impl<'a, Image> CompiledWorldView<'a, Image> {
             return Err(Invalid("edge column counts"));
         }
         for i in 0..adts {
-            if self.fn_adt_refs.at(i).0 >= self.adts.len() {
+            if self.fn_adt_refs.at(i)?.0 >= self.adts.len() {
                 return Err(Invalid("ADT reference"));
             }
         }
         for i in 0..calls {
-            if self.fn_callee_refs.at(i).target_fn >= funcs {
+            if self.fn_callee_refs.at(i)?.target_fn >= funcs {
                 return Err(Invalid("callee target"));
             }
         }
         for i in 0..opaques {
-            if self.fn_opaque_refs.at(i).0 >= self.opaques.len() {
+            if self.fn_opaque_refs.at(i)?.0 >= self.opaques.len() {
                 return Err(Invalid("opaque reference"));
             }
         }
         for i in 0..consts {
-            if self.fn_const_refs.at(i).0 >= self.consts.len() {
+            if self.fn_const_refs.at(i)?.0 >= self.consts.len() {
                 return Err(Invalid("const reference"));
             }
         }
         for i in 0..deps {
-            if self.air_dep_refs.at(i).0 >= funcs {
+            if self.air_dep_refs.at(i)?.0 >= funcs {
                 return Err(Invalid("AIR dependency"));
             }
         }

@@ -136,15 +136,16 @@ pub fn test_unit(view: &ToolchainView<'_>, triple: &str, for_host: bool) -> Opti
 
 /// 32 bytes as 64 lower-case hex digits, on the stack.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Hex([u8; 64]);
+pub struct Hex(blaze_own::TextHead<64>);
 
 impl Hex {
     pub fn of(bytes: &[u8; 32]) -> Hex {
-        Hex(blaze_hex::encode_array(bytes))
+        let mut digits = [0; 64];
+        Hex(blaze_own::TextHead::of(blaze_hex::encode_array_str(bytes, &mut digits)))
     }
 
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).expect("hex digits are ASCII")
+        self.0.kept()
     }
 }
 
@@ -169,7 +170,11 @@ pub const fn parse_hex(text: &[u8]) -> Option<[u8; 32]> {
 /// The toolchain this build of blaze opens: `crates/blaze-toolchain/PINNED`, which the tool
 /// writes when it cuts the toolchain from this tree. A file that is not 64 lower-case hex
 /// digits stops the build here.
-pub const PINNED: ToolchainId = match parse_hex(include_bytes!("../PINNED")) {
-    Some(id) => ToolchainId(id),
-    None => panic!("crates/blaze-toolchain/PINNED is not 64 lower-case hex digits"),
+pub const PINNED: ToolchainId = {
+    let (valid, bytes) = match parse_hex(include_bytes!("../PINNED")) {
+        Some(id) => (true, id),
+        None => (false, [0; 32]),
+    };
+    assert!(valid, "crates/blaze-toolchain/PINNED is not 64 lower-case hex digits");
+    ToolchainId(bytes)
 };

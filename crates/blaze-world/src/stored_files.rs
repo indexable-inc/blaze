@@ -38,7 +38,8 @@ impl StoredBytes for StoredFiles {
         let refused = |why: StoredWhy| StoredError { sha256: *file.sha256, why };
         let folder = self.folder.as_ref().ok_or(refused(StoredWhy::NoArea))?;
         let at = self.files.binary_search_by(|(digest, _)| digest.cmp(file.sha256)).map_err(|_| refused(StoredWhy::NotThere))?;
-        let mapped = self.files[at].1.get_or_init(|| {
+        let (_, slot) = self.files.get(at).ok_or_else(|| refused(StoredWhy::NotThere))?;
+        let mapped = slot.get_or_init(|| {
             let mut name = [0u8; 64];
             match blaze_core::Mapping::map_file(&folder.join(blaze_hex::encode_array_str(file.sha256, &mut name))) {
                 Ok(mapping) if blaze_fetch::peer::sha256(mapping.bytes()) == *file.sha256 => Ok(mapping),

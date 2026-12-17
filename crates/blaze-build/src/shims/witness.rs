@@ -80,16 +80,14 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                 .list(args)
                 .map_err(|_| self.malformed("erased enum arguments past the type table"))?,
         );
-        let mut witnesses = [false; 2];
-        let mut empty = [false; 2];
-        let mut field_types = [None; 2];
-        for (index, variant) in [a, b].into_iter().enumerate() {
+        let mut payload_info = [(false, false, None); 2];
+        for (variant, (witness, empty, field_type)) in [a, b].into_iter().zip(&mut payload_info) {
             let fields = crate::checked_lookup::list(adt.fields, variant.fields)
                 .ok_or(self.malformed("enum fields past their ADT"))?;
             match fields {
-                [] => empty[index] = true,
+                [] => *empty = true,
                 [field] => {
-                    field_types[index] = Some(field.ty);
+                    *field_type = Some(field.ty);
                     let ty = ground(
                         adt.types,
                         field.ty,
@@ -98,8 +96,8 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                         self.subst.scratch,
                         self.adts.facts(),
                     )?;
-                    witnesses[index] = is_witness(self.node(ty)?);
-                    if !witnesses[index] {
+                    *witness = is_witness(self.node(ty)?);
+                    if !*witness {
                         let id = self.layout(ty)?;
                         let layout = *self.layouts.get(id);
                         if layout.tail != Tail::Sized || layout.uninhabited {
@@ -107,14 +105,15 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                                 what: "an unwitnessed enum payload without an inhabited sized layout",
                             });
                         }
-                        empty[index] =
+                        *empty =
                             layout.size == 0 && layout.align == 0 && !self.needs_drop_of(ty)?;
                     }
                 }
                 _ => return self.witness_same_layout(concrete, erased),
             }
         }
-        if !witnesses[0] && !witnesses[1] {
+        let [(a_witness, a_empty, _), (b_witness, b_empty, _)] = payload_info;
+        if !a_witness && !b_witness {
             return self.witness_same_layout(concrete, erased);
         }
         let repr = self
@@ -133,13 +132,13 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                 .facts()
                 .discriminant(key, variant)
                 .map_err(|missing| BuildError::MissingRecord { item: missing.item })?;
-            if tag.is_some_and(|tag| tag != i128::from(variant)) {
+            if matches!(tag, Some(tag) if tag != i128::from(variant)) {
                 return Err(BuildError::UnsupportedSig {
                     what: "a witness enum with a custom discriminant",
                 });
             }
         }
-        if (witnesses[0] && empty[1]) || (empty[0] && witnesses[1]) {
+        if (a_witness && b_empty) || (a_empty && b_witness) {
             return Ok(Adapt::Indirect);
         }
         let PNode::Adt(_, args) = self.node(concrete)? else {
@@ -155,7 +154,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         );
         let layout = self.layout(concrete)?;
         let mut payloads = [Payload { size: 0, align: 0, offset: 0 }; 2];
-        for (index, field) in field_types.into_iter().enumerate() {
+        for (index, ((_, _, field), payload)) in (0u32..).zip(payload_info.into_iter().zip(&mut payloads)) {
             let Some(field) = field else { continue };
             let ty = ground(
                 adt.types,
@@ -173,20 +172,21 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                 0
             } else {
                 self.layouts
-                    .variant(layout, index as u32)
+                    .variant(layout, index)
                     .and_then(|id| self.layouts.field_offset(id, 0))
                     .and_then(|off| i32::try_from(off).ok())
                     .ok_or(self.malformed("a witness enum field without a usable offset"))?
             };
-            payloads[index] = Payload { size, align: row.align, offset };
+            *payload = Payload { size, align: row.align, offset };
         }
-        let align = payloads[0].align.max(payloads[1].align);
+        let [left, right] = payloads;
+        let align = left.align.max(right.align);
         let alignment = 1u32
             .checked_shl(u32::from(align))
             .ok_or(self.malformed("witness enum alignment past 4 GiB"))?;
-        let size = payloads[0]
+        let size = left
             .size
-            .max(payloads[1].size)
+            .max(right.size)
             .checked_add(alignment)
             .and_then(|size| size.checked_add(alignment - 1))
             .ok_or(self.malformed("witness enum size past 4 GiB"))?
@@ -243,8 +243,9 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         let variants =
             [self.b.create_block(BlockKind::Normal), self.b.create_block(BlockKind::Normal)];
         let done = self.b.create_block(BlockKind::Normal);
-        self.b.br(Flags::NONE, first, (variants[0], &[]), (variants[1], &[]));
-        for (index, (block, field)) in variants.into_iter().zip(bridge.payloads).enumerate() {
+        let [left, right] = variants;
+        self.b.br(Flags::NONE, first, (left, &[]), (right, &[]));
+        for (index, (block, field)) in (0u32..).zip(variants.into_iter().zip(bridge.payloads)) {
             self.b.begin(block);
             if field.size != 0 {
                 let concrete_field = self.offset_addr(concrete, field.offset);
@@ -260,10 +261,10 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                 self.b.bulk(Op::Memcpy, Flags::NONE, dst, src, size, attrs);
             }
             if to_erased {
-                let tag = self.b.iconst(Ty::I8, index as u128);
+                let tag = self.b.iconst(Ty::I8, u128::from(index));
                 self.b.store(Flags::NONE, tag, erased, 0, MemAttrs::aligned(0));
             } else {
-                self.write_tag(bridge.layout, index as u32, concrete)?;
+                self.write_tag(bridge.layout, index, concrete)?;
             }
             self.b.jump((done, &[]));
         }
@@ -432,7 +433,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         }
         let callee_sig = self.b.sig(Conv::C, Variadic::No, &callee_params, &callee_rets);
         let callee_ref = self.func_ref(target)?;
-        let (mut integer_words, mut float_words) = (0, 0);
+        let (mut integer_words, mut float_words) = (0usize, 0usize);
         for param in &callee_params {
             if param.kind == ParamKind::Sret {
                 continue;

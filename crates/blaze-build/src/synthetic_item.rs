@@ -44,7 +44,8 @@ pub const fn witness_byval_foreign_key(param_index: u32) -> ItemKey {
 #[inline]
 pub const fn witness_byval_param_index(key: ItemKey) -> Option<u32> {
     if key.0 & !(u32::MAX as u128) == WITNESS_BYVAL_PREFIX {
-        Some(key.0 as u32)
+        let [a, b, c, d, ..] = key.0.to_le_bytes();
+        Some(u32::from_le_bytes([a, b, c, d]))
     } else {
         None
     }

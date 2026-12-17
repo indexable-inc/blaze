@@ -463,8 +463,9 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                         h.update(&[TAG_PAT]);
                         check_budget(items.len(), committed)?;
                         steps += items.len();
-                        if matches!(items.first().and_then(|&ty| tys.get(ty)), Some(PNode::Never)) {
-                            let members = &items[1..];
+                        if let Some((_, members)) = items.split_first().filter(|(ty, _)| {
+                            matches!(tys.get(**ty), Some(PNode::Never))
+                        }) {
                             if members.is_empty() {
                                 return Err(SchemaHashError::FactsFailed {
                                     what: "const-set pattern type has no members",
@@ -686,7 +687,7 @@ fn try_push<T>(vec: &mut Vec<T>, #[blaze::consumes] value: T) -> Result<(), Sche
     vec.try_push(value).map_err(|_| SchemaHashError::Alloc)
 }
 
-fn u64_len(len: usize) -> Result<u64, SchemaHashError> {
+pub(super) fn u64_len(len: usize) -> Result<u64, SchemaHashError> {
     u64::try_from(len).map_err(|_| SchemaHashError::FactsFailed {
         what: "collection length exceeds u64",
     })

@@ -142,7 +142,6 @@ pub fn cut_triples<'t>(
         return Err(CutRefused::NothingAsked);
     }
     let mut out = LinearGuard::new(Vec::new(), move |v: Vec<&str>| v.drop_with(alloc));
-    with alloc = alloc { out.try_reserve(targets.len() + 1) }.map_err(CutRefused::Alloc)?;
     let mut recorded = with alloc = alloc {
         LinearGuard::new(Vec::try_from_slice(recorded).map_err(CutRefused::Alloc)?, move |v: Vec<&str>| v.drop_with(alloc))
     };
@@ -151,21 +150,15 @@ pub fn cut_triples<'t>(
         .iter()
         .map(|t| -> (SideName, &'t str) { (t.side(), t.triple()) })
         .chain(macros.iter().map(|m| -> (SideName, &'t str) { (m.side(), m.triple()) }));
+    with alloc = alloc { out.try_reserve(asked.size_hint().0) }.map_err(CutRefused::Alloc)?;
     for (side, triple) in asked {
         if recorded.binary_search(&triple).is_err() {
             return Err(CutRefused::NotRecorded { side, triple });
         }
-        with alloc = alloc { out.push(triple) }
+        with alloc = alloc { out.try_push(triple) }.map_err(|refused| CutRefused::Alloc(refused.why))?;
     }
     out.sort_unstable();
-    let mut unique = 0;
-    for i in 0..out.len() {
-        if unique == 0 || out[i] != out[unique - 1] {
-            out[unique] = out[i];
-            unique += 1;
-        }
-    }
-    out.truncate(unique);
+    out.dedup();
     Ok(LinearGuard::dismiss(out))
 }
 

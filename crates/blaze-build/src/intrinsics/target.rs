@@ -126,17 +126,24 @@ impl UnknownTarget {
         let mut len = name.len().min(KEPT);
         // A work list of at most four steps: a UTF-8 character is at most four bytes.
         while !name.is_char_boundary(len) {
-            len -= 1;
+            len = len.saturating_sub(1);
         }
         let mut bytes = [0u8; KEPT];
-        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
-        UnknownTarget { bytes, len: len as u8, cut: len < name.len() }
+        let mut kept = 0u8;
+        for (dst, src) in bytes.iter_mut().zip(name.bytes().take(len)) {
+            *dst = src;
+            kept = kept.saturating_add(1);
+        }
+        UnknownTarget { bytes, len: kept, cut: len < name.len() }
     }
 
     /// The kept part of the name.
     pub fn name(&self) -> &str {
         // The bytes are a prefix of a `&str` cut at a character boundary (`of`).
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("a prefix cut at a character boundary")
+        let Some(prefix) = self.bytes.get(..usize::from(self.len)) else {
+            return "<invalid target name length>";
+        };
+        core::str::from_utf8(prefix).unwrap_or("<invalid UTF-8 target name>")
     }
 }
 

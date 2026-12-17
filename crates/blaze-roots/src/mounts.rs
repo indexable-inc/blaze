@@ -53,7 +53,7 @@ pub struct Mounts<'g> {
 
 impl<'g> Mounts<'g> {
     pub fn new(mounts: &'g [Mount<'g>], cwd: Option<&'g [u8]>, roots: &Roots<'_>) -> Result<Mounts<'g>, MountsError> {
-        if cwd.is_some_and(|cwd| !canonical_absolute(cwd)) {
+        if cwd.map_or(false, |cwd| !canonical_absolute(cwd)) {
             return Err(MountsError::Spelling { at: 0 });
         }
         for (at, mount) in mounts.iter().enumerate() {
@@ -154,8 +154,8 @@ fn indexed_distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
         }
         // Only the first chunk.len() indices were initialized. Sorting permutes
         // those same indices, so every lookup below stays within this chunk.
-        let spelling = |index: u8| chunk[usize::from(index)].spelling;
-        indices.sort_unstable_by(|&a, &b| spelling(a).cmp(spelling(b)).then(a.cmp(&b)));
+        let spelling = |index: u8| chunk.get(usize::from(index)).map(|mount| mount.spelling);
+        indices.sort_unstable_by(|&a, &b| spelling(a).cmp(&spelling(b)).then(a.cmp(&b)));
         for (&left, &right) in indices.iter().zip(indices.iter().skip(1)) {
             if spelling(left) == spelling(right) {
                 let candidate = (base + usize::from(right), base + usize::from(left));
@@ -165,14 +165,14 @@ fn indexed_distinct(mounts: &[Mount<'_>]) -> Result<(), MountsError> {
             }
         }
         let end = base + chunk.len();
-        if earliest.is_some_and(|(second, _)| second < end) {
+        if earliest.map_or(false, |(second, _)| second < end) {
             break;
         }
         for (second, later) in mounts.iter().enumerate().skip(end) {
-            if earliest.is_some_and(|(best, _)| second >= best) {
+            if earliest.map_or(false, |(best, _)| second >= best) {
                 break;
             }
-            if let Ok(found) = indices.binary_search_by(|&i| spelling(i).cmp(later.spelling)) {
+            if let Ok(found) = indices.binary_search_by(|&i| spelling(i).cmp(&Some(later.spelling))) {
                 if let Some(&first) = indices.get(found) {
                     earliest = Some((second, base + usize::from(first)));
                     break;

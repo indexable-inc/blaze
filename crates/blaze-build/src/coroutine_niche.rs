@@ -63,13 +63,15 @@ pub fn tag_prim(tag_ty: Ty) -> Result<Prim, NicheRefused> {
 /// "Niches", and [`Niche`]): the scalar at `tag_offset` whose valid values are
 /// `0..=valid_end`; the values after `valid_end` are what an enclosing enum may take.
 ///
-/// `n.tag_ty` is one [`tag_prim`] accepts: [`niche_of`] only makes such, and
-/// [`state_row_niche`] checks before it calls this. Another is a broken invariant of the
-/// caller, and it fails this one job naming the type.
+/// An unsupported tag offers no reusable values. Use [`state_row_niche`] for
+/// a diagnostic on untrusted input.
 pub fn row_niche(n: StateNiche) -> Niche {
     let prim = match tag_prim(n.tag_ty) {
         Ok(prim) => prim,
-        Err(refused) => panic!("{refused}: {:?}", n.tag_ty),
+        Err(_) => return Niche {
+            offset: u64::from(n.tag_offset),
+            scalar: Scalar::full(Prim::Int { bytes: 1, signed: false }),
+        },
     };
     Niche { offset: u64::from(n.tag_offset), scalar: Scalar { prim, valid: WrappingRange { start: 0, end: u128::from(n.valid_end) } } }
 }

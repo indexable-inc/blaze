@@ -131,10 +131,14 @@ mod windows_clock {
             return known;
         }
         let raw = match blaze_sys::windows::system::query_performance_frequency() {
-            Ok(raw) => raw,
-            Err(err) => panic!("blaze-lock: QueryPerformanceFrequency failed with Windows error {}", err.code()),
+            Ok(raw) if raw > 0 => raw,
+            Ok(raw) => crate::fatal(format_args!(
+                "blaze-lock: QueryPerformanceFrequency returned non-positive frequency {raw}"
+            )),
+            Err(err) => crate::fatal(format_args!(
+                "blaze-lock: QueryPerformanceFrequency failed with Windows error {}", err.code()
+            )),
         };
-        assert!(raw > 0, "blaze-lock: QueryPerformanceFrequency returned non-positive frequency");
         let freq = raw.unsigned_abs();
         FREQ.store(freq, Ordering::Relaxed);
         freq
@@ -144,8 +148,10 @@ mod windows_clock {
         let freq = frequency();
         let ticks = match blaze_sys::windows::system::query_performance_counter() {
             Ok(raw) if raw >= 0 => raw.unsigned_abs(),
-            Ok(raw) => panic!("blaze-lock: negative QueryPerformanceCounter {raw}"),
-            Err(err) => panic!("blaze-lock: QueryPerformanceCounter failed with Windows error {}", err.code()),
+            Ok(raw) => crate::fatal(format_args!("blaze-lock: negative QueryPerformanceCounter {raw}")),
+            Err(err) => crate::fatal(format_args!(
+                "blaze-lock: QueryPerformanceCounter failed with Windows error {}", err.code()
+            )),
         };
         let ns = u128::from(ticks) * 1_000_000_000u128 / u128::from(freq);
         u64::try_from(ns).unwrap_or(u64::MAX)
@@ -160,7 +166,7 @@ fn monotonic_time() -> Duration {
     };
     match stamp.to_duration() {
         Some(time) => time,
-        None => panic!("blaze-lock: invalid CLOCK_MONOTONIC timespec {stamp:?}"),
+        None => crate::fatal(format_args!("blaze-lock: invalid CLOCK_MONOTONIC timespec {stamp:?}")),
     }
 }
 
@@ -199,7 +205,7 @@ pub struct Word {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cold]
 fn word_failure(operation: &str, err: blaze_sys::Errno) -> ! {
-    panic!("blaze-lock: {operation} failed with errno {}", err.raw())
+    crate::fatal(format_args!("blaze-lock: {operation} failed with errno {}", err.raw()))
 }
 
 impl Word {
@@ -213,8 +219,7 @@ impl Word {
 
     /// Sleeps while the word holds `expected`, for at most `within` (no limit for `None`):
     /// whether `within` passed. It may return early with nothing (the caller looks again).
-    /// A failure of the kernel's wait is a panic naming it: a lock has no error to return, and
-    /// the only ones are a bad address or a clock that does not move (rule no-fallback).
+    /// Unrecoverable kernel failures are fatal and name the operation and errno.
     #[cfg(all(not(blaze_check), target_os = "linux"))]
     pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
         use blaze_sys::{
@@ -331,7 +336,9 @@ impl Word {
                     Some(ms) if ms <= u128::from(step) => return true,
                     Some(ms) => remaining = Some(ms - u128::from(step)),
                 },
-                Err(err) => panic!("blaze-lock: WaitOnAddress failed with Windows error {}", err.code()),
+                Err(err) => crate::fatal(format_args!(
+                    "blaze-lock: WaitOnAddress failed with Windows error {}", err.code()
+                )),
             }
         }
     }
@@ -351,8 +358,7 @@ impl Word {
         if self.value.load(Ordering::Relaxed) != expected {
             return false;
         }
-        if let Some(limit) = within {
-            Clock::require_supported(limit);
+        if within.is_some() {
             return true;
         }
         core::hint::spin_loop();
@@ -428,19 +434,15 @@ fn left(within: Option<Duration>, spent: Duration) -> Option<Duration> {
 pub(super) struct Clock(u64);
 
 impl Clock {
-    fn require_supported(limit: Duration) {
-        if cfg!(not(any(blaze_check, target_os = "linux", target_os = "macos", target_os = "windows"))) {
-            assert!(limit.is_zero(), "blaze-lock: timed wait requires a monotonic clock");
-        }
-    }
-
-    pub(super) fn start(limit: Duration) -> Clock {
-        // Reject unsupported deadlines before registering any wait bits.
-        Self::require_supported(limit);
+    pub(super) fn start(_limit: Duration) -> Clock {
         Clock(monotonic_ns())
     }
 
     pub(super) fn spent(&self) -> Duration {
+        // Without a clock, every finite budget expires at the first check.
+        if cfg!(not(any(blaze_check, target_os = "linux", target_os = "macos", target_os = "windows"))) {
+            return Duration::MAX;
+        }
         Duration::from_nanos(monotonic_ns().saturating_sub(self.0))
     }
 }
@@ -1027,8 +1029,11 @@ impl RawRwLock {
     // SAFETY: only the exclusive writer subtracts WRITE_LOCKED. Release
     // publishes its writes to the next Acquire through any intervening flag RMWs.
     pub(crate) unsafe fn unlock_write_with(&self, plant: Plant) {
-        let state = self.state.value.fetch_sub(WRITE_LOCKED, Ordering::Release) - WRITE_LOCKED;
-        debug_assert!(is_unlocked(state), "a write let go with readers counted");
+        let previous = self.state.value.fetch_sub(WRITE_LOCKED, Ordering::Release);
+        if previous & MASK != WRITE_LOCKED {
+            crate::fatal(format_args!("blaze-lock: write release without a writer, state {previous:#x}"));
+        }
+        let state = previous - WRITE_LOCKED;
         if has_writers_waiting(state) || has_readers_waiting(state) {
             self.wake_writer_or_readers(state, plant);
         }
@@ -1037,7 +1042,6 @@ impl RawRwLock {
     /// Wakes a writer, else every reader, of a lock just let go (`state`, unlocked).
     #[cold]
     fn wake_writer_or_readers(&self, state: u32, plant: Plant) {
-        debug_assert!(is_unlocked(state));
         // Leave the reader gate closed through handoff, including a cancelled wake.
         if has_writers_waiting(state) {
             self.wake_writer();

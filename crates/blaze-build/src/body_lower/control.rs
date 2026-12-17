@@ -375,7 +375,7 @@ using alloc: Alloc<'a> {
         let is_extended = |entry: &super::Live| -> Result<bool, BuildError> {
             // A `super let` binding promoted out of an extending block (e.g. `core::pin::pin!`)
             // survives with the enclosing `let` scope; one inside a call argument does not.
-            if entry.super_block.is_some_and(|block| extended.contains(&block)) {
+            if entry.super_block.map_or(false, |block| extended.contains(&block)) {
                 return Ok(true);
             }
             let local = self.place_row(entry.place)?.local;
@@ -1475,7 +1475,10 @@ using alloc: Alloc<'a> {
                             let written = self.adts.facts().discriminant(item, i).map_err(missing_record)?;
                             let discr = repr.next_discriminant(prev, written).map_err(malformed)?;
                             prev = Some(discr);
-                            let bits = self.constant(self.operand_type(left_tag)?, ConstKind::Scalar { bits: discr as u128 })?;
+                            let bits = self.constant(
+                                self.operand_type(left_tag)?,
+                                ConstKind::Scalar { bits: u128::from_ne_bytes(discr.to_ne_bytes()) },
+                            )?;
                             let next = self.block(BlockKind::Normal)?;
                             let cond = self.test_value(expr, BinOp::Eq, left_tag, bits)?;
                             self.test_switch(cond, 0, next, span)?;
@@ -1584,13 +1587,13 @@ using alloc: Alloc<'a> {
                     .ok_or(malformed("a tuple pattern list"))?;
                 let skipped = count.checked_sub(elems.len)
                     .ok_or(malformed("a tuple pattern with too many fields"))?;
-                if rest.is_some_and(|rest| rest > elems.len) {
+                if rest.map_or(false, |rest| rest > elems.len) {
                     return Err(malformed("a rest outside its tuple pattern"));
                 }
                 for (i, &child) in pats.iter().enumerate() {
                     let i = ix(i)?;
                     // i < elems.len, so the shifted index is strictly below count.
-                    let index = if rest.is_some_and(|rest| i >= rest) { skipped + i } else { i };
+                    let index = if rest.map_or(false, |rest| i >= rest) { skipped + i } else { i };
                     let ty = self.field_type(ty, variant, index)?;
                     out.push((child, self.project(src, Proj::Field(index), ty)?));
                 }
@@ -1654,7 +1657,7 @@ using alloc: Alloc<'a> {
                     .pat_lists
                     .get(list_range(elems)?)
                     .ok_or(malformed("slice pattern elements"))?;
-                if rest.is_some_and(|rest| rest >= elems.len) {
+                if rest.map_or(false, |rest| rest >= elems.len) {
                     return Err(malformed("a rest outside its slice pattern"));
                 }
                 let min_length = elems.len - u32::from(rest.is_some());
@@ -1668,7 +1671,7 @@ using alloc: Alloc<'a> {
                         }
                         continue;
                     }
-                    let from_end = rest.is_some_and(|rest| j > rest);
+                    let from_end = rest.map_or(false, |rest| j > rest);
                     let offset = if from_end { elems.len - j } else { j };
                     out.push((
                         child,

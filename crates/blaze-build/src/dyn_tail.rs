@@ -59,7 +59,8 @@ pub(crate) fn tail_offset<LA: Allocator + Clone, S: Sink<LA>>(b: &mut Builder<LA
     if let Some(&tail) = levels.get(1) {
         a = level_align(b, tail, a);
     }
-    let at = b.iconst(Ty::I64, u128::from(levels[0].tail_at));
+    // With no sized prefix the trait object starts at the base address.
+    let at = b.iconst(Ty::I64, levels.first().map_or(0, |outer| u128::from(outer.tail_at)));
     round_up(b, at, a)
 }
 

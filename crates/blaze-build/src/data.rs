@@ -170,7 +170,7 @@ pub trait DataRead {
         }
         let last = u32::try_from(n - 1).map_err(|_| DataError::TooLarge)?;
         for a in 0..=last {
-            let alloc = self.alloc(a as usize).ok_or(DataError::Empty)?;
+            let alloc = self.alloc(usize::try_from(a).map_err(|_| DataError::TooLarge)?).ok_or(DataError::Empty)?;
             if alloc.align > MOST_ALIGN {
                 return Err(DataError::Align { alloc: a });
             }
@@ -238,9 +238,9 @@ impl<A: Allocator + Copy> StaticImage<A> {
         let mut order: Vec<&(ItemKey, &DataRecord<B>), A> = Vec::with_capacity_in(statics.len(), alloc);
         order.extend(statics.iter());
         order.sort_unstable_by_key(|row| row.0);
-        for w in order.windows(2) {
-            if w[0].0 == w[1].0 {
-                return Err(DataError::Twice { static_: w[0].0 });
+        for (left, right) in order.iter().zip(order.iter().skip(1)) {
+            if left.0 == right.0 {
+                return Err(DataError::Twice { static_: left.0 });
             }
         }
         // Pass 1: every allocation's offset; the statics' roots.
@@ -308,7 +308,8 @@ impl<A: Allocator + Copy> StaticImage<A> {
 
     /// Static `key`'s offset in the image.
     pub fn static_at(&self, key: ItemKey) -> Option<u32> {
-        self.statics.binary_search_by_key(&key, |r| r.0).ok().map(|k| self.statics[k].1)
+        let Ok(k) = self.statics.binary_search_by_key(&key, |r| r.0) else { return None };
+        self.statics.get(k).map(|row| row.1)
     }
 
     /// Writes the image into `out`, which is placed at address `base` (aligned to the image),

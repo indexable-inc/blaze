@@ -272,8 +272,30 @@ const fn e(name: &'static str, which: Which, meaning: &'static str, built: &'sta
     Entry { name, which, meaning, built, element: ElementArg::None }
 }
 
-/// Every intrinsic blaze builds, sorted by name.
-pub const TABLE: &[Entry] = &[
+// Generate both directions from the same rows. A missing variant is a
+// non-exhaustive match, including when a new intrinsic is added.
+macro_rules! intrinsic_rows {
+    ($(e($name:literal, Which::$op:ident, $meaning:literal, $built:literal $(,)?) $(.stepping($element:expr))?),* $(,)?) => {
+        /// Every scalar intrinsic blaze builds, sorted by name.
+        pub const TABLE: &[Entry] = &[
+            $(e($name, Which::$op, $meaning, $built) $(.stepping($element))?),*
+        ];
+
+        impl Which {
+            pub fn entry(self) -> &'static Entry {
+                match self {
+                    $(Which::$op => {
+                        const ROW: Entry = e($name, Which::$op, $meaning, $built) $(.stepping($element))?;
+                        &ROW
+                    },)*
+                    Which::Simd(op) => op.entry(),
+                }
+            }
+        }
+    };
+}
+
+intrinsic_rows! {
     e(
         "__rust_no_alloc_shim_is_unstable_v2",
         Which::AllocShimMarker,
@@ -1013,7 +1035,7 @@ pub const TABLE: &[Entry] = &[
         "This is an implementation detail of [`crate::ptr::write`] and should not be used anywhere else.",
         "a `store` of a scalar; `memcpy` of an aggregate",
     ),
-];
+}
 
 /// An intrinsic name the table lacks: a finding that names it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1037,18 +1059,10 @@ impl Which {
     /// The table's row for `name` (an intrinsic fn's name, as declared).
     pub fn named(name: &str) -> Result<Which, UnknownIntrinsic<'_>> {
         match TABLE.binary_search_by(|e| e.name.cmp(name)) {
-            Ok(i) => Ok(TABLE[i].which),
+            Ok(i) => TABLE.get(i).map(|e| e.which).ok_or(UnknownIntrinsic { name }),
             // The `simd_*` rows are intrinsics/simd.rs's table.
             Err(_) => simd::named(name).ok_or(UnknownIntrinsic { name }),
         }
-    }
-
-    pub fn entry(self) -> &'static Entry {
-        TABLE
-            .iter()
-            .chain(simd::TABLE)
-            .find(|e| e.which == self)
-            .expect("every `Which` has its row (tested)")
     }
 }
 
@@ -1597,7 +1611,8 @@ pub(crate) fn build_with_runtime_layout<
                 // temporary the walk copies out.
                 None => {
                     let p = Pieces::of(l.size, align).ok_or(IntrinsicError::Unsupported { which: c.which, why: "a volatile load of an aggregate past 512 accesses" })?;
-                    let slot = s.b.slot(l.size as u32, l.align, SlotKind::Temp);
+                    let size = u32::try_from(l.size).map_err(|_| s.shape("volatile load exceeds the slot size limit"))?;
+                    let slot = s.b.slot(size, l.align, SlotKind::Temp);
                     let at = s.b.slot_addr(slot);
                     for off in p.offsets() {
                         let v = s.b.load(p.ty, Flags::VOLATILE, ptr, off, MemAttrs::aligned(p.align));
@@ -1969,7 +1984,7 @@ pub(crate) fn build_with_runtime_layout<
             let Some(PNode::Slice(elem)) = s.node(pointee) else {
                 return Err(s.shape("`slice_get_unchecked` of a `SlicePtr` that is not a pointer to a slice"));
             };
-            if ty_arg(c, 2).is_some_and(|t| t != elem) {
+            if matches!(ty_arg(c, 2), Some(t) if t != elem) {
                 return Err(s.shape("`slice_get_unchecked`'s `T` is not the element of its `SlicePtr`"));
             }
             let (Some(Arg::Place(at)), Some(index)) = (c.args.first().copied(), scalar(1)) else { return Err(shape()) };
@@ -2038,8 +2053,8 @@ pub(crate) fn build_with_runtime_layout<
             }
             let slot = s.b.slot(16, rl.align, SlotKind::Temp);
             let at = s.b.slot_addr(slot);
-            for (off, word) in [(0, bits as u64), (8, (bits >> 64) as u64)] {
-                let v = s.b.iconst(Ty::I64, u128::from(word));
+            for (off, word) in [(0, bits & u128::from(u64::MAX)), (8, bits >> 64)] {
+                let v = s.b.iconst(Ty::I64, word);
                 s.b.store(Flags::NONE, v, at, off, MemAttrs::aligned(rl.align.min(3)));
             }
             Out::At(at)
@@ -2233,14 +2248,14 @@ impl Pieces {
         if count > MOST_PIECES {
             return None;
         }
-        let int = [Ty::I8, Ty::I16, Ty::I32, Ty::I64][usize::from(align)];
+        let int = *[Ty::I8, Ty::I16, Ty::I32, Ty::I64].get(usize::from(align))?;
         let ty = if width == 8 { Ty::PTR } else { int };
         Some(Pieces { ty, int, width, align, count })
     }
 
     /// Each piece's byte offset (below 4 KiB: [`MOST_PIECES`] of at most 8 bytes).
     pub fn offsets(self) -> impl Iterator<Item = i32> {
-        (0..self.count).map(move |k| (k * self.width) as i32)
+        (0..self.count).map_while(move |k| i32::try_from(k.checked_mul(self.width)?).ok())
     }
 }
 
@@ -2402,7 +2417,7 @@ pub fn is_unit_enum(
     tys: PTys<'_>,
     facts: &dyn LayoutFacts,
 ) -> Result<bool, FieldCountError> {
-    Ok(enum_adt(ty, tys, facts)?.is_some_and(|adt| {
+    Ok(enum_adt(ty, tys, facts)?.map_or(false, |adt| {
         adt.variants.iter().all(|v| v.ctor == blaze_typeck::CtorKind::Unit)
     }))
 }
@@ -2525,7 +2540,7 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clon
 ) -> Option<Value> {
     let l = *layouts.get(id);
     let constant = |b: &mut Builder<LA, S>, d: i128| {
-        b.iconst(rty, d as u128 & crate::layout::mask(rty.bits(64)))
+        b.iconst(rty, u128::from_ne_bytes(d.to_ne_bytes()) & crate::layout::mask(rty.bits(64)))
     };
     let Variants::Multiple { tag, tag_offset, encoding, count, .. } = l.variants else {
         // A struct has no discriminants: 0, as `discriminant_value` of a non-enum.
@@ -2556,7 +2571,7 @@ pub fn read_discriminant<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clon
         TagEncoding::Niche { untagged, first, last, start } => {
             let start = b.iconst(tty, start);
             let rel = b.binary(Op::Sub, Flags::NONE, bits, start);
-            let span = b.iconst(tty, u128::from(last - first));
+            let span = b.iconst(tty, u128::from(last.checked_sub(first)?));
             let in_niche = b.icmp(IntCond::Ule, rel, span);
             let rel = resize_in(b, rel, rty, false);
             let first = b.iconst(rty, u128::from(first));
@@ -2617,28 +2632,37 @@ pub(crate) fn caller_location_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocato
     }
     let len = at.file.len();
     let mut path = [0u8; 256];
-    path[..len].copy_from_slice(at.file.as_bytes());
-    let path = b.data(&path[..len + 1], 0, &[]);
+    let bad_path = || shape("a path length outside the location buffer");
+    let path = path.get_mut(..=len).ok_or_else(bad_path)?;
+    path.get_mut(..len).ok_or_else(bad_path)?.copy_from_slice(at.file.as_bytes());
+    let len = u64::try_from(len).map_err(|_| bad_path())?;
+    let bad_row = || shape("a field outside the location row");
+    let size = usize::try_from(l.size).map_err(|_| bad_row())?;
+    let start = usize::try_from(f).map_err(|_| bad_row())?;
     let mut row = [0u8; 64];
-    let size = l.size as usize;
-    let f = f as usize;
-    row[f + 8..f + 16].copy_from_slice(&(len as u64).to_le_bytes());
-    let relocs = [blaze_lir::builder::DataReloc { offset: f as u32, target: path, addend: 0 }];
+    let row = row.get_mut(..size).ok_or_else(bad_row)?;
+    row.get_mut(start..).and_then(|field| field.get_mut(8..16))
+        .ok_or_else(bad_row)?.copy_from_slice(&len.to_le_bytes());
+    let offset = u32::try_from(f).map_err(|_| bad_row())?;
+    let ln = u32::try_from(ln).map_err(|_| bad_row())?;
+    let cl = u32::try_from(cl).map_err(|_| bad_row())?;
+    let path = b.data(path, 0, &[]);
+    let relocs = [blaze_lir::builder::DataReloc { offset, target: path, addend: 0 }];
     let line = blaze_lir::builder::DataPosition {
-        offset: ln as u32,
+        offset: ln,
         item: at.item.0,
         site: at.offset,
         field: blaze_lir::PositionField::Line,
     };
     let col = blaze_lir::builder::DataPosition {
-        offset: cl as u32,
+        offset: cl,
         item: at.item.0,
         site: at.offset,
         field: blaze_lir::PositionField::Col,
     };
     // By offset, as the verifier asks.
     let positions = if ln < cl { [line, col] } else { [col, line] };
-    let r = b.data_with_positions(&row[..size], u32::from(l.align), &relocs, &positions);
+    let r = b.data_with_positions(row, u32::from(l.align), &relocs, &positions);
     Ok(b.data_addr(r))
 }
 

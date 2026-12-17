@@ -18,7 +18,7 @@ const SLAB_BYTES: usize = 64 * 1024;
 
 #[cold]
 fn mapping_failed(operation: &str, len: usize, cause: impl core::fmt::Debug) -> ! {
-    panic!("blaze-lock: {operation} of {len} bytes failed ({cause:?})")
+    crate::fatal(format_args!("blaze-lock: {operation} of {len} bytes failed ({cause:?})"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -198,14 +198,25 @@ impl<T> PageVec<T> {
     }
 
     pub(crate) fn at(&self, index: usize) -> &T {
-        &self.as_slice()[index]
+        match self.as_slice().get(index) {
+            Some(value) => value,
+            None => crate::fatal(format_args!(
+                "blaze-lock: PageVec::at index {index} out of bounds for length {}", self.len
+            )),
+        }
     }
 
     pub(crate) fn iter(&self) -> core::slice::Iter<'_, T> {
         self.as_slice().iter()
     }
 
-    pub(crate) fn push(&mut self, value: T) {
+    /// Reject over-aligned rows before mapping, even for zero-sized types.
+    pub(crate) fn push(&mut self, value: T) -> bool {
+        // PageVec retains the mapping base for unmap, so its first element must
+        // fit the minimum alignment of an OS page on every supported target.
+        if align_of::<T>() > 4096 {
+            return false;
+        }
         if self.len == self.cap {
             self.grow();
         }
@@ -215,10 +226,15 @@ impl<T> PageVec<T> {
             self.ptr.add(self.len).write(value);
         }
         self.len += 1;
+        true
     }
 
     pub(crate) fn swap_remove(&mut self, index: usize) -> T {
-        assert!(index < self.len, "blaze-lock: PageVec::swap_remove index out of bounds");
+        if index >= self.len {
+            crate::fatal(format_args!(
+                "blaze-lock: PageVec::swap_remove index {index} out of bounds for length {}", self.len
+            ));
+        }
         let last = self.len - 1;
         // SAFETY: both indices are initialized, and &mut self excludes slices.
         // Move each value once and shrink len before any operation can unwind.
@@ -235,9 +251,6 @@ impl<T> PageVec<T> {
 
     #[cold]
     fn grow(&mut self) {
-        // PageVec retains the mapping base for unmap, so its first element must
-        // fit the minimum alignment of an OS page on every supported target.
-        assert!(align_of::<T>() <= 4096, "blaze-lock: over-aligned wait table element");
         let elem = size_of::<T>().max(1);
         let requested = if self.mapped_bytes == 0 {
             elem.checked_mul(64).and_then(|bytes| bytes.max(4096).checked_next_power_of_two())
@@ -250,7 +263,11 @@ impl<T> PageVec<T> {
         // Initially at least 64 rows, then doubling the mapping at least doubles capacity.
         let new_cap = new_bytes / elem;
         let raw = map_pages(new_bytes);
-        assert_eq!(raw as usize % align_of::<T>(), 0, "blaze-lock: misaligned page mapping");
+        if raw as usize % align_of::<T>() != 0 {
+            crate::fatal(format_args!(
+                "blaze-lock: page mapping of {new_bytes} bytes lacks {}-byte alignment", align_of::<T>()
+            ));
+        }
         let new_ptr = raw.cast::<T>();
         if self.len > 0 {
             // SAFETY: distinct live mappings, both aligned, len <= old cap <
@@ -261,8 +278,7 @@ impl<T> PageVec<T> {
         }
         let old_ptr = self.ptr;
         let old_bytes = self.mapped_bytes;
-        // Commit before releasing the old pages so even a release error
-        // that unwinds leaves the registry pointing at the new mapping.
+        // Commit the new mapping before releasing the old pages.
         self.ptr = new_ptr;
         self.cap = new_cap;
         self.mapped_bytes = new_bytes;
@@ -283,10 +299,12 @@ mod tests {
     use super::PageVec;
 
     #[test]
-    #[should_panic(expected = "over-aligned wait table element")]
     fn page_alignment_is_required_even_for_zero_sized_rows() {
         #[repr(align(8192))]
         struct OverAligned;
-        PageVec::new().push(OverAligned);
+        let mut rows = PageVec::new();
+        assert!(!rows.push(OverAligned));
+        assert_eq!(rows.len(), 0);
+        assert_eq!(rows.mapped_bytes, 0);
     }
 }

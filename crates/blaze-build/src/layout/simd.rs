@@ -99,7 +99,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let field = match fields {
             [one] => *one,
             [] => return Err(Refusal::Malformed("a `repr(simd)` type without a field")),
-            _ => return Err(Refusal::Unsupported("a `repr(simd)` type of several scalar fields (the older form; the pinned library declares every vector as one array field)")),
+            [_, _, ..] => return Err(Refusal::Unsupported("a `repr(simd)` type of several scalar fields (the older form; the pinned library declares every vector as one array field)")),
         };
         let view = cx.ground.view();
         let PNode::Array(elem, _) = view.node(field).map_err(|_| Refusal::Malformed("a type past the ground table"))? else {
@@ -125,7 +125,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         // The vector's alignment (a power of two: log2 is its trailing zeros), raised as
         // `repr(align(n))` raises a struct's. `packed` is spent by the rule: the one array
         // field is never under-aligned by it (its alignment divides the vector's).
-        let vector_align = align.trailing_zeros() as u8;
+        let vector_align = u8::try_from(align.trailing_zeros()).map_err(|_| Refusal::TooLarge)?;
         let raised = ReprAttrs { packed: None, align: Some(attrs.align.map_or(vector_align, |a| a.max(vector_align))), ..attrs };
         let mut u = self.univariant(fields, Order::Declaration, raised, 0, 0, false, cx.scratch)?;
         // Without `repr(align)`, the struct's size is the rule's: the array rounded up to the

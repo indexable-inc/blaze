@@ -64,8 +64,12 @@ pub(crate) fn prepare<A: Allocator + Copy>(
 {
     let view = air.view();
     let invalid_entry = || BuildError::Malformed { what: "a .do machine without a valid AIR entry" };
+    if matches!(view.stmt_order, Some(order) if order.len() != view.statements.len()) {
+        return Err(BuildError::Malformed { what: "an AIR statement order with the wrong length" });
+    }
     let first = match view.stmt_order {
-        Some(order) => *order.first().ok_or_else(invalid_entry)? as usize,
+        Some(order) => usize::try_from(*order.first().ok_or_else(invalid_entry)?)
+            .map_err(|_| invalid_entry())?,
         None => 0,
     };
     let span = view.statements.get(first).ok_or_else(invalid_entry)?.span;
@@ -86,7 +90,8 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     // Account for the three hidden parameters, prefix, argument projections,
     // initializers and the drop/cancellation blocks before remapping any IDs.
     let extra = if args.is_empty() { 1 } else { 2 };
-    let start = air_column_start(view.stmt_len(), args.len() + extra)?;
+    let count = air_column_start(args.len(), 4)?;
+    let start = air_column_start(view.statements.len(), args.len() + extra)?;
     let unresumed = Block(air_column_start(view.blocks.len(), extra)?);
     air_column_start(view.places.len(), args.len() + 4)?;
     air_column_start(view.tys.len(), 2)?;
@@ -133,8 +138,8 @@ pub(crate) fn prepare<A: Allocator + Copy>(
         body,
         Place { local: Local(1), parent: Some(root), projection: Some(Proj::Deref), ty: tuple },
     );
-    for (index, &ty) in args.iter().enumerate() {
-        let local = Local(index as u32 + 4);
+    for (index, &ty) in (0..count).zip(args.iter()) {
+        let local = Local(index + 4);
         let dest = roots
             .get(local.index())
             .copied()
@@ -145,7 +150,7 @@ pub(crate) fn prepare<A: Allocator + Copy>(
             Place {
                 local: Local(1),
                 parent: Some(prefix),
-                projection: Some(Proj::Field(index as u32)),
+                projection: Some(Proj::Field(index)),
                 ty,
             },
         );
@@ -157,7 +162,6 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     if !args.is_empty() {
         // Only the permutation moves. Block ranges, loans and subset facts
         // all name logical positions in the resulting statement stream.
-        let count = args.len() as u32;
         let initializers = start..start + count;
         if let Some(order) = &mut air.stmt_order {
             order.reserve(args.len() + 2);
@@ -169,16 +173,20 @@ pub(crate) fn prepare<A: Allocator + Copy>(
             order.extend(0..start);
             air.stmt_order = Some(order);
         }
-        body.blocks[0].stmts.end += count;
-        for block in &mut body.blocks[1..] {
-            block.stmts.start += count;
-            block.stmts.end += count;
+        let shift = |pos: u32| pos.checked_add(count).ok_or(BuildError::Malformed {
+            what: "a .do machine statement position exceeds the AIR column index range",
+        });
+        let (entry, rest) = body.blocks.split_first_mut().ok_or_else(invalid_entry)?;
+        entry.stmts.end = shift(entry.stmts.end)?;
+        for block in rest {
+            block.stmts.start = shift(block.stmts.start)?;
+            block.stmts.end = shift(block.stmts.end)?;
         }
         for loan in body.loans.iter_mut() {
-            loan.statement += count;
+            loan.statement = shift(loan.statement)?;
         }
         for edge in body.subsets.iter_mut() {
-            edge.statement += count;
+            edge.statement = shift(edge.statement)?;
         }
     }
     if !args.is_empty() {
@@ -196,7 +204,9 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     air.facts.has_suspend = true;
     air.facts.first_suspend_span.get_or_insert(span);
     let grace_max_steps = if grace_max_steps == 0 {
-        body.statements.iter().filter(|row| matches!(row.kind, StmtKind::Suspend { .. })).count() as u32
+        let suspends = body.statements.iter()
+            .filter(|row| matches!(row.kind, StmtKind::Suspend { .. })).count();
+        air_column_start(suspends, 0)?
     } else {
         grace_max_steps
     };
@@ -223,27 +233,32 @@ fn insert_params<A: Allocator>(
     first: u32, count: u32, pointer: AirTy,
 ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_>
 {
-    if first == 0 || first as usize > body.locals.len() || roots.len() != body.locals.len() {
-        return Err(BuildError::Malformed { what: "inconsistent AIR parameter and root columns" });
+    let invalid = || BuildError::Malformed { what: "inconsistent AIR parameter and root columns" };
+    let extra = usize::try_from(count).map_err(|_| invalid())?;
+    let locals = air_column_start(body.locals.len(), extra)?;
+    if first == 0 || first > locals || roots.len() != body.locals.len() {
+        return Err(invalid());
     }
-    air_column_start(body.locals.len(), count as usize)?;
-    let start = PlaceId(air_column_start(body.places.len(), count as usize)?);
+    let start = PlaceId(air_column_start(body.places.len(), extra)?);
     let remap = |local: Local| {
-        if local.0 < first { local } else { Local(local.0 + count) }
+        if local.0 >= locals {
+            return Err(invalid());
+        }
+        Ok(if local.0 < first { local } else { Local(local.0 + count) })
     };
     for row in body.locals.iter_mut() {
         row.kind = match row.kind {
-            LocalKind::DropFlag(local) => LocalKind::DropFlag(remap(local)),
+            LocalKind::DropFlag(local) => LocalKind::DropFlag(remap(local)?),
             LocalKind::Return | LocalKind::Param(_) | LocalKind::Var(_) | LocalKind::Temp(_) => row.kind,
         };
         if let Some(context) = &mut row.drop_context {
-            context.binding = remap(context.binding);
+            context.binding = remap(context.binding)?;
         }
     }
     for place in body.places.iter_mut() {
-        place.local = remap(place.local);
+        place.local = remap(place.local)?;
         if let Some(Proj::Index(local)) = &mut place.projection {
-            *local = remap(*local);
+            *local = remap(*local)?;
         }
     }
     for row in body.statements.iter_mut() {
@@ -251,7 +266,7 @@ fn insert_params<A: Allocator>(
             StmtKind::DropWith { ctx, .. }
             | StmtKind::StorageLive(ctx)
             | StmtKind::StorageDead(ctx) => {
-                *ctx = remap(*ctx);
+                *ctx = remap(*ctx)?;
             }
             StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::BorrowPlace { .. }
             | StmtKind::TwoPhaseActivate(_) | StmtKind::LoadPlace { .. }
@@ -269,9 +284,10 @@ fn insert_params<A: Allocator>(
         let root = push_place(
             body, Place { local: Local(index), parent: None, projection: None, ty: pointer },
         );
-        roots.insert_shift(index as usize, Some(root));
+        let position = usize::try_from(index).map_err(|_| invalid())?;
+        roots.insert_shift(position, Some(root));
         body.locals.insert_shift(
-            index as usize,
+            position,
             LocalDecl {
                 ty: pointer,
                 kind: LocalKind::Param(index - 1),
@@ -329,7 +345,8 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             .take_while(|row| matches!(row.kind, LocalKind::Param(_)))
             .count();
         let first = air_column_start(params + 1, bounds.len())?;
-        let roots = insert_params(body, &mut air.facts.root_places, first, bounds.len() as u32, pointer)?;
+        let count = air_column_start(bounds.len(), 0)?;
+        let roots = insert_params(body, &mut air.facts.root_places, first, count, pointer)?;
         let callees = &mut air.callees;
         if callees.len() != body.callees.len() {
             return Err(BuildError::Malformed { what: "inconsistent AIR witness callee columns" });
@@ -361,9 +378,10 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
                     what: "a polymorphic AIR call outside the witness method ABI",
                 });
             }
-            let witness = Operand::Copy(PlaceId(roots.0 + table as u32));
+            let table = air_column_start(table, 0)?;
+            let witness = Operand::Copy(PlaceId(roots.0 + table));
             *callee = Callee::WitnessMethod { witness, method: slot };
-            *target = crate::CalleeTarget::WitnessSlot { table: table as u32, slot };
+            *target = crate::CalleeTarget::WitnessSlot { table, slot };
         }
     }
     Ok(())
@@ -382,7 +400,9 @@ fn witness_slot(
         .map_err(|_| invalid("an invalid AIR witness method argument list"))?;
     let mut matched = None;
     for (table, bound) in bounds.iter().enumerate() {
-        if subst.args.get(bound.param_index as usize) != args.first() {
+        let param = usize::try_from(bound.param_index)
+            .map_err(|_| invalid("an invalid AIR witness parameter index"))?;
+        if subst.args.get(param) != args.first() {
             continue;
         }
         let Some(principal) = adts.object_trait(bound.principal) else {
@@ -414,7 +434,8 @@ fn witness_slot(
 
 fn push_place(body: &mut AirBodyBuilder, place: Place) -> PlaceId using alloc: Alloc<'_>
 {
-    let id = PlaceId(body.places.len() as u32);
+    // The caller reserves the full column range with air_column_start before pushing.
+    let id = PlaceId(u32::try_from(body.places.len()).unwrap_or(u32::MAX));
     body.places.push(place);
     id
 }
@@ -423,12 +444,16 @@ fn append<A: Allocator>(
     body: &mut AirBodyBuilder, order: &mut Option<Vec<u32, A>>, kind: StmtKind, span: Span,
 ) using alloc: Alloc<'_>
 {
-    let start = body.statements.len() as u32;
+    // prepare checks the entire statement range, including both trailing blocks.
+    let start = u32::try_from(body.statements.len()).unwrap_or(u32::MAX);
     if let Some(order) = order {
         order.push(start);
     }
     body.statements.push(Statement { kind, span });
-    body.blocks.push(BlockDecl { stmts: Range { start, end: start + 1 }, kind: BlockKind::Normal });
+    body.blocks.push(BlockDecl {
+        stmts: Range { start, end: start.saturating_add(1) },
+        kind: BlockKind::Normal,
+    });
 }
 
 #[cfg(test)]

@@ -18,7 +18,8 @@ impl UsingCapList {
     pub const EMPTY: Self = Self { entries: [UsingCap::Alloc; CAPACITY], len: 0 };
     pub const CALLER_LOCATION: Self = {
         let mut caps = Self::EMPTY;
-        caps.entries[0] = UsingCap::CallerLocation;
+        let [first, ..] = &mut caps.entries;
+        *first = UsingCap::CallerLocation;
         caps.len = 1;
         caps
     };
@@ -33,7 +34,8 @@ impl UsingCapList {
     }
 
     pub fn as_slice(&self) -> &[UsingCap] {
-        &self.entries[..usize::from(self.len)]
+        // Only push grows len, after acquiring a slot in entries.
+        self.entries.split_at(usize::from(self.len)).0
     }
 
     pub fn contains(&self, cap: UsingCap) -> bool {
@@ -45,11 +47,11 @@ impl UsingCapList {
     }
 
     pub fn witness_count(&self) -> u32 {
-        self.as_slice().iter().filter(|&&cap| cap == UsingCap::Witness).count() as u32
+        self.as_slice().iter().map(|&cap| u32::from(cap == UsingCap::Witness)).sum()
     }
 
     pub fn alloc_count(&self) -> u32 {
-        self.as_slice().iter().filter(|&&cap| cap == UsingCap::Alloc).count() as u32
+        self.as_slice().iter().map(|&cap| u32::from(cap == UsingCap::Alloc)).sum()
     }
 
     /// Hidden entry operands declared in the signature. Written capabilities
@@ -68,7 +70,9 @@ impl UsingCapList {
             let first_witness = self.as_slice().iter().position(|&cap| cap == UsingCap::Witness);
             self.push(UsingCap::CallerLocation)?;
             if let Some(first) = first_witness {
-                self.entries[first..usize::from(self.len)].rotate_right(1);
+                let tail = self.entries.get_mut(first..usize::from(self.len))
+                    .ok_or(BuildError::Malformed { what: "a witness outside the capability list" })?;
+                tail.rotate_right(1);
             }
         }
         Ok(self)

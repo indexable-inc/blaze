@@ -514,7 +514,7 @@ impl AbiClass<'_> {
                 return None;
             }
             if let Some(n) = niche.filter(|n| n.offset == field.offset) {
-                let mask = crate::layout::mask((bytes * 8) as u32);
+                let mask = crate::layout::mask(u32::try_from(bytes.checked_mul(8)?).ok()?);
                 let span = n.last_variant.checked_sub(n.first_variant)?;
                 valid_niche = !matches!(field.scalar, Scalar::Vector(_))
                     && n.start <= mask && u128::from(span) < mask
@@ -522,9 +522,9 @@ impl AbiClass<'_> {
             }
             memory |= field.offset % bytes != 0;
             if !memory {
-                let first = (field.offset / 8) as usize;
-                let last = ((end - 1) / 8) as usize;
-                for (i, slot) in slots[first..=last].iter_mut().enumerate() {
+                let first = usize::try_from(field.offset / 8).ok()?;
+                let last = usize::try_from(end.checked_sub(1)? / 8).ok()?;
+                for (i, slot) in slots.get_mut(first..=last)?.iter_mut().enumerate() {
                     match field.scalar {
                         Scalar::Bool | Scalar::Char | Scalar::Pointer { .. } | Scalar::Integer { .. } => *slot = Integer,
                         Scalar::Float(_) | Scalar::Vector(_) => {
@@ -543,11 +543,11 @@ impl AbiClass<'_> {
             TargetAbi::SysV64 => if memory { Passing::Memory } else { Passing::Eightbytes(slots) },
             TargetAbi::AppleArm64 | TargetAbi::Aapcs64 => {
                 if homogeneous && end == size {
-                    Passing::Homogeneous { member, count: fields.len() as u8 }
+                    Passing::Homogeneous { member, count: u8::try_from(fields.len()).ok()? }
                 } else if size > 16 {
                     Passing::Indirect
                 } else {
-                    Passing::Words((size / 8 + u64::from(size % 8 != 0)) as u8)
+                    Passing::Words(u8::try_from(size / 8 + u64::from(size % 8 != 0)).ok()?)
                 }
             }
         })
@@ -661,7 +661,7 @@ fn same_layout<A: Allocator + Copy>(
         }
         if let (Fields::Struct { len, .. }, Fields::Struct { len: other, .. }) = (x.fields, y.fields) {
             return len == other && len <= 64 && (0..len).all(|i| {
-                layouts.field_offset(a, i).is_some_and(|offset| Some(offset) == layouts.field_offset(b, i))
+                layouts.field_offset(a, i).map_or(false, |offset| Some(offset) == layouts.field_offset(b, i))
                     && layouts.field_bit_layout(a, i) == layouts.field_bit_layout(b, i)
             });
         }
@@ -897,7 +897,7 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
         h.write(deps.as_bytes());
         let key = QuotientKey { target, arguments: ShapeArguments::Lowered(h.finish()) };
         self.push_checked(Ok(key), |first| {
-            representative(first).is_some_and(|(other, bindings)| {
+            representative(first).map_or(false, |(other, bindings)| {
                 bindings.as_bytes() == deps.as_bytes() && other.view() == view
             })
         })
@@ -926,42 +926,8 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
                 }
             }
             Ok(key) => {
-                if self.keys.len() * 2 >= self.slots.len() {
-                    let len = (self.slots.len() * 2).max(16);
-                    self.slots.clear();
-                    self.slots.resize(len, 0);
-                    for (index, entry) in self.keys.iter_mut().enumerate() {
-                        let slot = entry.hash & (len - 1);
-                        entry.next = self.slots[slot];
-                        self.slots[slot] = index + 1;
-                    }
-                }
-                let mut state = BucketHash(StableHasher::new("blaze.shape-mono.v1"));
-                key.hash(&mut state);
-                let hash = state.finish() as usize;
-                let slot = hash & (self.slots.len() - 1);
-                let mut row = self.slots[slot];
-                let mut probes = 0;
-                while row != 0 {
-                    let entry = &self.keys[row - 1];
-                    if entry.hash == hash && entry.key == key {
-                        break;
-                    }
-                    probes += 1;
-                    row = entry.next;
-                }
-                // Doubling only splits buckets. Bound every chain even for
-                // adversarial inputs, leaving overflow instances nominal.
-                if row != 0 {
-                    let candidate = self.keys[row - 1].representative;
-                    if verify(candidate.0) {
-                        id = candidate;
-                    } else {
-                        self.stats.ineligible += 1;
-                    }
-                } else if probes < 32 {
-                    self.keys.push(Entry { key, representative: nominal, hash, next: self.slots[slot] });
-                    self.slots[slot] = self.keys.len();
+                if let Some(candidate) = self.intern(key, nominal, verify) {
+                    id = candidate;
                 } else {
                     self.stats.ineligible += 1;
                 }
@@ -971,6 +937,45 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
         self.stats.canonical_shapes += u64::from(id == nominal);
         self.aliases.push(id);
         id
+    }
+
+    fn intern(
+        &mut self,
+        key: QuotientKey<'a>,
+        nominal: CanonicalShapeId,
+        verify: impl FnOnce(usize) -> bool,
+    ) -> Option<CanonicalShapeId> {
+        if self.keys.len() >= self.slots.len() / 2 {
+            let len = self.slots.len().checked_mul(2)?.max(16);
+            self.slots.clear();
+            self.slots.resize(len, 0);
+            for (index, entry) in self.keys.iter_mut().enumerate() {
+                let head = self.slots.get_mut(entry.hash & (len - 1))?;
+                entry.next = *head;
+                *head = index + 1;
+            }
+        }
+        let mut state = BucketHash(StableHasher::new("blaze.shape-mono.v1"));
+        key.hash(&mut state);
+        let hash = usize::try_from(state.finish() & u64::try_from(usize::MAX).ok()?).ok()?;
+        let slot = hash & (self.slots.len() - 1);
+        let head = self.slots.get_mut(slot)?;
+        let mut row = *head;
+        // Doubling only splits buckets. Bound every chain even for
+        // adversarial inputs, leaving overflow instances nominal.
+        for _ in 0..32 {
+            if row == 0 {
+                self.keys.push(Entry { key, representative: nominal, hash, next: *head });
+                *head = self.keys.len();
+                return Some(nominal);
+            }
+            let entry = self.keys.get(row - 1)?;
+            if entry.hash == hash && entry.key == key {
+                return verify(entry.representative.0).then_some(entry.representative);
+            }
+            row = entry.next;
+        }
+        None
     }
 }
 

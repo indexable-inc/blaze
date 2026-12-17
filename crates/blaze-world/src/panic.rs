@@ -100,7 +100,7 @@ pub fn row_panic<'v>(triple: &'v str, atoms: impl Iterator<Item = (&'v str, Opti
                 Some("abort") => ProfilePanic::Abort,
                 written => return Err(UnitPanicError::Value { triple, written }),
             };
-            if found.is_some_and(|prior| prior != strategy) {
+            if matches!(found, Some(prior) if prior != strategy) {
                 return Err(UnitPanicError::Value { triple, written: value });
             }
             found = Some(strategy);

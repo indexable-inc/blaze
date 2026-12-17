@@ -40,7 +40,7 @@ pub fn joined<'w>(input: &CrateInput<'w>, outputs: OutputsRef<'w>, alloc: Bump<'
 pub fn script_subject(package: &str, version: &str, side: crate::Side, features: &[&str], alloc: Alloc<'_>) -> blaze_id::ContentId {
     let mut bytes = GuardedVec::new_in(alloc);
     let mut put = |part: &[u8]| {
-        bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&crate::len_bytes(part.len()));
         bytes.extend_from_slice(part);
     };
     put(package.as_bytes());
@@ -95,8 +95,10 @@ impl<'w> ScriptRecords<'w> {
             served.push(Served { unit, outputs });
         }
         served.sort_unstable_by_key(|s| s.unit);
-        if let Some(pair) = served.windows(2).find(|pair| pair[0].unit == pair[1].unit) {
-            return Err(ScriptRecordsError::Twice { unit: pair[0].unit });
+        for (a, b) in served.iter().zip(served.iter().skip(1)) {
+            if a.unit == b.unit {
+                return Err(ScriptRecordsError::Twice { unit: a.unit });
+            }
         }
         Ok(ScriptRecords { served })
     }
@@ -118,7 +120,10 @@ impl<'w> ScriptRecords<'w> {
     }
 
     fn find(&self, lib: UnitId) -> Option<&Served<'w>> {
-        self.served.binary_search_by_key(&lib, |s| s.unit).ok().map(|at| &self.served[at])
+        match self.served.binary_search_by_key(&lib, |s| s.unit) {
+            Ok(at) => self.served.get(at),
+            Err(_) => None,
+        }
     }
 
     /// The record of the script serving `lib`, read in place.

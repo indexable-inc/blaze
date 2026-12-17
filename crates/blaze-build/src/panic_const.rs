@@ -33,11 +33,16 @@ impl PanicConst {
 
     /// Its `#[lang = ".."]` name (the pinned core's `panic_const!` list).
     pub const fn lang(self) -> &'static str {
-        self.declared_as()[0]
+        let &[name] = self.names();
+        name
     }
 
     /// The names a library declares it under: the pinned core's one name.
     pub const fn declared_as(self) -> &'static [&'static str] {
+        self.names()
+    }
+
+    const fn names(self) -> &'static [&'static str; 1] {
         match self {
             PanicConst::AddOverflow => &["panic_const_add_overflow"],
             PanicConst::SubOverflow => &["panic_const_sub_overflow"],

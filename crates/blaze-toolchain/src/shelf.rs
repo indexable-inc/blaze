@@ -195,9 +195,13 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
     if crate::record::source_pack_kind(krate.pack_kind) != Some(pack.kind()) {
         return Err(error(shelf, Why::Pack(PackRefused::NotTheSource)));
     }
-    let footer: [u8; 32] = held[held.len().saturating_sub(32)..]
+    let footer: [u8; 32] = held
+        .len()
+        .checked_sub(32)
+        .and_then(|start| held.get(start..))
+        .ok_or_else(|| error(shelf, Why::Pack(PackRefused::Form { why: "missing pack footer" })))?
         .try_into()
-        .map_err(|_| error(shelf, Why::Pack(PackRefused::Form { why: "missing pack footer" })))?;
+        .map_err(|_| error(shelf, Why::Pack(PackRefused::Form { why: "wrong pack footer length" })))?;
     if footer != krate.pack {
         return Err(error(shelf, Why::Digest { found: footer }));
     }

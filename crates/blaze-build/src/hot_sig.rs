@@ -39,7 +39,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_typeck::{Mutbl, PNode, PTy, PTys};
 
 use crate::abi::Pass;
-use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema};
+use crate::schema_hash::{SchemaFacts, SchemaHashError, hash_type_schema, u64_len};
 
 /// BLAKE3 derive-key domain for deterministic hot-reload function signature hashes
 /// (single source of truth from `blaze_format_core::FN_SIG_DOMAIN`).
@@ -96,11 +96,7 @@ impl FnSigHash {
     /// Derive a 128-bit [`FnSigHash`] from the low 16 bytes of a 32-byte BLAKE3 digest.
     #[inline]
     pub const fn from_digest(digest: [u8; 32]) -> Self {
-        Self(u128::from_le_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
-            digest[15],
-        ]))
+        Self(crate::hot_schema::digest_to_u128(digest))
     }
 }
 
@@ -216,14 +212,14 @@ impl FnAbiFlags {
     }
 
     #[inline]
-    const fn to_bits(self) -> u8 {
-        (self.is_unsafe as u8)
-            | ((self.is_variadic as u8) << 1)
-            | ((self.track_caller as u8) << 2)
-            | ((self.nounwind as u8) << 3)
-            | ((self.diverges as u8) << 4)
-            | ((self.naked as u8) << 5)
-            | ((self.gpu_convergent as u8) << 6)
+    fn to_bits(self) -> u8 {
+        u8::from(self.is_unsafe)
+            | (u8::from(self.is_variadic) << 1)
+            | (u8::from(self.track_caller) << 2)
+            | (u8::from(self.nounwind) << 3)
+            | (u8::from(self.diverges) << 4)
+            | (u8::from(self.naked) << 5)
+            | (u8::from(self.gpu_convergent) << 6)
     }
 }
 
@@ -412,12 +408,12 @@ pub fn fn_sig_hash_from_view(view: View<'_>) -> Result<FnSigHash, HotSigError> {
     h.update(&abi_attrs.to_le_bytes());
 
     let mut steps = 0usize;
-    h.update(&(sig.params.len() as u64).to_le_bytes());
+    h.update(&u64_len(sig.params.len())?.to_le_bytes());
     for param in sig.params {
         hash_lir_param(&mut h, view, param, &mut steps)?;
     }
 
-    h.update(&(sig.rets.len() as u64).to_le_bytes());
+    h.update(&u64_len(sig.rets.len())?.to_le_bytes());
     for ret in sig.rets {
         hash_lir_param(&mut h, view, ret, &mut steps)?;
     }
@@ -469,13 +465,13 @@ fn hash_lir_ty_iterative(
     steps: &mut usize,
 ) -> Result<(), HotSigError> {
     // Bounded fixed stack — avoids any heap allocation on the LIR hot path.
-    let mut stack = [LirTy::NONE; 64];
+    let mut stack = [root; 64];
+    let overflow = HotSigError::WalkLimitExceeded { limit: stack.len() };
     let mut sp = 1usize;
-    stack[0] = root;
 
     while sp > 0 {
         sp -= 1;
-        let ty = stack[sp];
+        let ty = *stack.get(sp).ok_or(overflow)?;
         *steps = steps.saturating_add(1);
         if *steps > MAX_SIG_WALK {
             return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
@@ -488,14 +484,13 @@ fn hash_lir_ty_iterative(
                 what: "invalid LIR compound row or member span",
             })?;
             h.update(&[LIR_TY_COMPOUND]);
-            h.update(&(members.len() as u64).to_le_bytes());
-            if sp.saturating_add(members.len()) > stack.len() {
-                return Err(HotSigError::WalkLimitExceeded { limit: stack.len() });
+            h.update(&u64_len(members.len())?.to_le_bytes());
+            let end = sp.checked_add(members.len()).ok_or(overflow)?;
+            let slots = stack.get_mut(sp..end).ok_or(overflow)?;
+            for (slot, &m) in slots.iter_mut().zip(members.iter().rev()) {
+                *slot = LirTy(m);
             }
-            for &m in members.iter().rev() {
-                stack[sp] = LirTy(m);
-                sp += 1;
-            }
+            sp = end;
         } else {
             // Non-compound LIR `Ty` is self-describing (scalar, vector lanes, address space).
             h.update(&[LIR_TY_SCALAR]);
@@ -571,7 +566,7 @@ pub fn fn_sig_hash_typed(
             .then_with(|| a.non_escaping.cmp(&b.non_escaping))
     });
     for pair in using_sorted.windows(2) {
-        if pair[0].type_hash == pair[1].type_hash {
+        if matches!(pair, [a, b] if a.type_hash == b.type_hash) {
             return Err(HotSigError::DuplicateUsingParam);
         }
     }
@@ -581,7 +576,7 @@ pub fn fn_sig_hash_typed(
     h.update(&desc.ptr_bits.to_le_bytes());
     h.update(&[desc.conv as u8, desc.flags.to_bits()]);
 
-    h.update(&(desc.params.len() as u64).to_le_bytes());
+    h.update(&u64_len(desc.params.len())?.to_le_bytes());
     for p in desc.params {
         h.update(&p.type_hash);
         h.update(&p.size.to_le_bytes());
@@ -594,7 +589,7 @@ pub fn fn_sig_hash_typed(
     h.update(&desc.ret.align.to_le_bytes());
     hash_pass(&mut h, desc.ret.pass);
 
-    h.update(&(using_sorted.len() as u64).to_le_bytes());
+    h.update(&u64_len(using_sorted.len())?.to_le_bytes());
     for u in using_sorted.as_slice() {
         h.update(&u.type_hash);
         h.update(&[u.mutability as u8, u8::from(u.non_escaping)]);
@@ -649,7 +644,7 @@ pub fn hash_abi_type<F: SchemaFacts>(
                 })?;
                 h.update(&[ABI_TY_FN_PTR]);
                 h.update(&header.bits().to_le_bytes());
-                h.update(&(elems.len() as u64).to_le_bytes());
+                h.update(&u64_len(elems.len())?.to_le_bytes());
                 if elems.len() > remaining {
                     return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
                 }
@@ -664,7 +659,7 @@ pub fn hash_abi_type<F: SchemaFacts>(
                 })?;
                 h.update(&[ABI_TY_FN_DEF]);
                 h.update(&item.0.to_le_bytes());
-                h.update(&(args.len() as u64).to_le_bytes());
+                h.update(&u64_len(args.len())?.to_le_bytes());
                 if args.len() > remaining {
                     return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
                 }
@@ -682,7 +677,7 @@ pub fn hash_abi_type<F: SchemaFacts>(
                     what: "tuple element list past type table",
                 })?;
                 h.update(&[ABI_TY_TUPLE]);
-                h.update(&(elems.len() as u64).to_le_bytes());
+                h.update(&u64_len(elems.len())?.to_le_bytes());
                 if elems.len() > remaining {
                     return Err(HotSigError::WalkLimitExceeded { limit: MAX_SIG_WALK });
                 }

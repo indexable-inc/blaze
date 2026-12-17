@@ -104,9 +104,28 @@ pub enum SimdOp {
     Scatter,
 }
 
-/// The `simd_*` rows, sorted by name; each meaning the first sentence of the declaration's doc
-/// comment in the pinned `library/core/src/intrinsics/simd/mod.rs`.
-pub const TABLE: &[Entry] = &[
+macro_rules! simd_rows {
+    ($(e($name:literal, Which::Simd(SimdOp::$op:ident), $meaning:literal, $built:literal)),* $(,)?) => {
+        /// The `simd_*` rows, sorted by name. Each meaning is the first sentence
+        /// of the declaration in the pinned `library/core/src/intrinsics/simd/mod.rs`.
+        pub const TABLE: &[Entry] = &[
+            $(e($name, Which::Simd(SimdOp::$op), $meaning, $built)),*
+        ];
+
+        impl SimdOp {
+            pub(super) fn entry(self) -> &'static Entry {
+                match self {
+                    $(SimdOp::$op => {
+                        const ROW: Entry = e($name, Which::Simd(SimdOp::$op), $meaning, $built);
+                        &ROW
+                    },)*
+                }
+            }
+        }
+    };
+}
+
+simd_rows! {
     e("simd_add", Which::Simd(SimdOp::Add), "Adds two simd vectors elementwise.", "per lane: `add` (wrapping) or `fadd`"),
     e("simd_and", Which::Simd(SimdOp::And), "\"And\"s vectors elementwise.", "per lane: `and`"),
     e("simd_as", Which::Simd(SimdOp::As), "Numerically casts a vector, elementwise.", "one vector `sext`/`zext`/`trunc`/`fpext`/`fptrunc`/`sitofp`/`uitofp`/`fptosi`/`fptoui` (saturating)"),
@@ -166,11 +185,12 @@ pub const TABLE: &[Entry] = &[
     e("simd_sub", Which::Simd(SimdOp::Sub), "Subtracts `rhs` from `lhs` elementwise.", "per lane: `sub` (wrapping) or `fsub`"),
     e("simd_trunc", Which::Simd(SimdOp::Trunc), "Returns the integer part of each element as an integer-valued float.", "one vector `ftrunc`"),
     e("simd_xor", Which::Simd(SimdOp::Xor), "\"Exclusive ors\" vectors elementwise.", "per lane: `xor`"),
-];
+}
 
 /// The row of `name`, when the `simd_*` table has it.
 pub(super) fn named(name: &str) -> Option<Which> {
-    TABLE.binary_search_by(|e| e.name.cmp(name)).ok().map(|i| TABLE[i].which)
+    let i = TABLE.binary_search_by(|e| e.name.cmp(name)).ok()?;
+    Some(TABLE.get(i)?.which)
 }
 
 /// What a lane is to the operations.
@@ -195,23 +215,27 @@ pub(super) fn lanes<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s:
     s.cx.layouts.lanes(t, s.cx.cx)?.ok_or(s.shape("a type that should be a vector is not a `repr(simd)` type"))
 }
 
-/// Lane `i`'s byte offset. A vector is at most 16 bytes (layout/simd.rs), so it fits.
-fn at(l: &Lanes, i: u64) -> i32 {
-    (i * l.stride) as i32
+/// The byte offset of lane `i` in a LIR memory instruction.
+pub(super) fn at(l: &Lanes, i: u64) -> Option<i32> {
+    i32::try_from(i.checked_mul(l.stride)?).ok()
 }
 
-fn load<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, base: Value, i: u64) -> Value {
-    s.b.load(lir(l.elem).0, Flags::NONE, base, at(l, i), MemAttrs::aligned(l.elem.align()))
+fn load<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, base: Value, i: u64) -> Result<Value, IntrinsicError> {
+    let off = at(l, i).ok_or_else(|| s.shape("vector offset overflow"))?;
+    Ok(s.b.load(lir(l.elem).0, Flags::NONE, base, off, MemAttrs::aligned(l.elem.align())))
 }
 
-fn store<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value, base: Value, i: u64) {
-    s.b.store(Flags::NONE, v, base, at(l, i), MemAttrs::aligned(l.elem.align()));
+fn store<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes, v: Value, base: Value, i: u64) -> Result<(), IntrinsicError> {
+    let off = at(l, i).ok_or_else(|| s.shape("vector offset overflow"))?;
+    s.b.store(Flags::NONE, v, base, off, MemAttrs::aligned(l.elem.align()));
+    Ok(())
 }
 
 /// A fresh temporary of the vector's size and alignment: the result the walk copies out.
-fn temp<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes) -> Value {
-    let slot = s.b.slot(l.size as u32, l.align, SlotKind::Temp);
-    s.b.slot_addr(slot)
+pub(super) fn temp_vec<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, '_, '_, '_, LA, S, A>, l: &Lanes) -> Result<Value, IntrinsicError> {
+    let size = u32::try_from(l.size).map_err(|_| s.shape("vector too large"))?;
+    let slot = s.b.slot(size, l.align, SlotKind::Temp);
+    Ok(s.b.slot_addr(slot))
 }
 
 /// Native 128-bit packed LIR vector chunk type and chunk count (`1` for 128-bit, `2` for 256-bit,
@@ -221,7 +245,7 @@ fn temp<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(s: &mut B<'_, 
 /// registers instead of scalarizing to 8/16 scalar ops.
 pub(super) fn native_vec128_chunks(l: &Lanes) -> Option<(Ty, u64)> {
     if !matches!(l.size, 16 | 32 | 64)
-        || l.size != l.count * l.stride
+        || l.size != l.count.checked_mul(l.stride)?
         || !l.count.is_power_of_two()
         || l.stride > 8
     {
@@ -264,13 +288,6 @@ pub(super) fn store_vec128_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocator +
     off: i32,
 ) {
     s.b.store(Flags::NONE, v, at, off, chunk_mem_attrs(l, off));
-}
-
-pub(super) fn temp_vec<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
-    s: &mut B<'_, '_, '_, '_, LA, S, A>,
-    l: &Lanes,
-) -> Value {
-    temp(s, l)
 }
 
 /// The lane index `v` as a constant: "`idx` must be `const`" (`simd_extract`'s and
@@ -344,7 +361,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             };
             let wide_mul = op == SimdOp::Mul && matches!(kind(l.elem), Kind::Int { .. }) && l.stride > 4;
             if let Some((vt, chunks)) = native_vec128_chunks(&l).filter(|_| !wide_mul) {
-                let out = temp(s, &l);
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let a = load_vec128_at(s, &l, vt, x, off);
@@ -354,12 +371,12 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 }
                 return Ok(Out::At(out));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let a = load(s, &l, x, i);
-                let b = load(s, &l, y, i);
+                let a = load(s, &l, x, i)?;
+                let b = load(s, &l, y, i)?;
                 let r = s.b.binary(lop, Flags::NONE, a, b);
-                store(s, &l, r, out, i);
+                store(s, &l, r, out, i)?;
             }
             Out::At(out)
         }
@@ -373,7 +390,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 Kind::Ptr => return Err(shape(not_int_or_float)),
             };
             if let Some((vt, chunks)) = native_vec128_chunks(&l).filter(|_| matches!(kind(l.elem), Kind::Int { .. })) {
-                let out = temp(s, &l);
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let a = load_vec128_at(s, &l, vt, x, off);
@@ -382,11 +399,11 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 }
                 return Ok(Out::At(out));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let a = load(s, &l, x, i);
+                let a = load(s, &l, x, i)?;
                 let r = s.b.unary(lop, Flags::NONE, a);
-                store(s, &l, r, out, i);
+                store(s, &l, r, out, i)?;
             }
             Out::At(out)
         }
@@ -419,7 +436,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             };
             let cond = if matches!(k, Kind::Int { signed: true }) { signed_cond } else { unsigned_cond };
             if let (Kind::Int { .. }, Some(((vt, chunks), (mt, _)))) = (k, vectors) {
-                let out = temp(s, &m);
+                let out = temp_vec(s, &m)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let a = load_vec128_at(s, &l, vt, x, off);
@@ -433,17 +450,17 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             let (mty, _) = lir(m.elem);
             let ones = s.b.iconst(mty, u128::MAX);
             let zero = s.b.iconst(mty, 0);
-            let out = temp(s, &m);
+            let out = temp_vec(s, &m)?;
             for i in 0..l.count {
-                let a = load(s, &l, x, i);
-                let b = load(s, &l, y, i);
+                let a = load(s, &l, x, i)?;
+                let b = load(s, &l, y, i)?;
                 let bit = match k {
                     Kind::Int { .. } => s.b.icmp(cond, a, b),
                     Kind::Float => s.b.fcmp(float_cond, a, b),
                     Kind::Ptr => return Err(shape(not_int_or_float)),
                 };
                 let lane = s.b.select(Flags::NONE, bit, ones, zero);
-                store(s, &m, lane, out, i);
+                store(s, &m, lane, out, i)?;
             }
             Out::At(out)
         }
@@ -456,15 +473,15 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             if let Some((vt, chunks)) = native_vec128_chunks(&l) {
                 let r = s.b.convert(Op::Splat, Flags::NONE, vt, v);
-                let out = temp(s, &l);
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     store_vec128_at(s, &l, r, out, chunk_off(c));
                 }
                 return Ok(Out::At(out));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                store(s, &l, v, out, i);
+                store(s, &l, v, out, i)?;
             }
             Out::At(out)
         }
@@ -476,7 +493,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let x = place(0)?;
             let idx = const_index(s, scalar(1)?, &l)?;
-            Out::Scalar(load(s, &l, x, idx))
+            Out::Scalar(load(s, &l, x, idx)?)
         }
         // "`T` must be a vector with element type `U`, and `idx` must be `const`."
         SimdOp::Insert => {
@@ -487,10 +504,10 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if s.b.ty(v) != lir(l.elem).0 {
                 return Err(shape("`T` must be a vector with element type `U`"));
             }
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let lane = if i == idx { v } else { load(s, &l, x, i) };
-                store(s, &l, lane, out, i);
+                let lane = if i == idx { v } else { load(s, &l, x, i)? };
+                store(s, &l, lane, out, i)?;
             }
             Out::At(out)
         }
@@ -511,7 +528,7 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             if let Some(((vt, chunks), (mt, _))) = vectors {
                 let zero = s.b.iconst(mt.lane(), 0);
                 let zeros = s.b.convert(Op::Splat, Flags::NONE, mt, zero);
-                let out = temp(s, &l);
+                let out = temp_vec(s, &l)?;
                 for c in 0..chunks {
                     let off = chunk_off(c);
                     let mv = load_vec128_at(s, &m, mt, mask, off);
@@ -524,14 +541,14 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 return Ok(Out::At(out));
             }
             let zero = s.b.iconst(lir(m.elem).0, 0);
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
-                let bits = load(s, &m, mask, i);
+                let bits = load(s, &m, mask, i)?;
                 let set = s.b.icmp(IntCond::Ne, bits, zero);
-                let a = load(s, &l, yes, i);
-                let b = load(s, &l, no, i);
+                let a = load(s, &l, yes, i)?;
+                let b = load(s, &l, no, i)?;
                 let lane = s.b.select(Flags::NONE, set, a, b);
-                store(s, &l, lane, out, i);
+                store(s, &l, lane, out, i)?;
             }
             Out::At(out)
         }
@@ -556,11 +573,14 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let (yes, no) = (place(1)?, place(2)?);
             let mask = c.args.first().copied().ok_or(shape("a missing mask"))?;
-            let out = temp(s, &l);
+            let out = temp_vec(s, &l)?;
             for i in 0..l.count {
                 let (word, bit) = match mask {
                     Arg::Scalar(m) => (m, i),
-                    Arg::Place(at) => (s.b.load(Ty::I8, Flags::NONE, at, (i / 8) as i32, MemAttrs::aligned(0)), i % 8),
+                    Arg::Place(at) => {
+                        let off = i32::try_from(i / 8).map_err(|_| shape("mask offset overflow"))?;
+                        (s.b.load(Ty::I8, Flags::NONE, at, off, MemAttrs::aligned(0)), i % 8)
+                    }
                     Arg::None => return Err(shape("a zero-sized mask")),
                 };
                 let wty = s.b.ty(word);
@@ -569,10 +589,10 @@ pub(super) fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                 let one = s.b.iconst(wty, 1);
                 let low = s.b.binary(Op::And, Flags::NONE, shifted, one);
                 let set = s.b.icmp(IntCond::Eq, low, one);
-                let a = load(s, &l, yes, i);
-                let b = load(s, &l, no, i);
+                let a = load(s, &l, yes, i)?;
+                let b = load(s, &l, no, i)?;
                 let lane = s.b.select(Flags::NONE, set, a, b);
-                store(s, &l, lane, out, i);
+                store(s, &l, lane, out, i)?;
             }
             Out::At(out)
         }
