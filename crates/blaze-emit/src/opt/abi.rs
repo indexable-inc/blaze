@@ -83,7 +83,7 @@ impl SplitColdVariantAbi {
             Self::Aarch64Fast => INTERNAL_FAST_MAX_GPR_RETS,
             Self::NativePair => C_ABI_MAX_GPR_RETS as usize,
         };
-        let count = 1 + max_hot_bytes.div_ceil(8) as usize;
+        let count = 1 + (max_hot_bytes / 8) as usize + usize::from(max_hot_bytes % 8 != 0);
         (max_hot_bytes <= 16 && count <= capacity).then_some(count)
     }
 }
@@ -790,7 +790,7 @@ pub(super) fn take_arg_gpr(
 ) -> Option<(u8, Option<u8>)> {
     debug_assert!(*next <= cap && cap <= MAX_HW_FAST_GPR_ARGS);
     let pair = ty == Ty::I128;
-    let first = if pair && even_pair { (*next).next_multiple_of(2) } else { *next };
+    let first = if pair && even_pair { *next + (*next & 1) } else { *next };
     let end = first + if pair { 2 } else { 1 };
     if end > cap {
         *next = cap;
@@ -991,7 +991,7 @@ fn find_promotable_sret_words(view: View<'_>, params: &[ParamRec], ret_gpr_cap: 
         if facts.size == 0 {
             return None;
         }
-        let words = facts.size.div_ceil(8);
+        let words = 1 + (facts.size - 1) / 8;
         let words_u8 = u8::try_from(words).ok()?;
         if words_u8 > C_ABI_MAX_GPR_RETS && words_u8 <= ret_gpr_cap {
             return Some(words_u8);

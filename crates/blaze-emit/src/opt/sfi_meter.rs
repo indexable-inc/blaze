@@ -48,7 +48,7 @@ fn branch_field(word: u32) -> Option<(u32, u32)> {
 
 fn branch_target(word: u32, at: usize, len: usize, width: u32, shift: u32) -> Option<usize> {
     let left = 32 - width;
-    let delta = ((word >> shift) << left).cast_signed() >> left;
+    let delta = (((word >> shift) << left) as i32) >> left;
     let target = at.checked_add_signed(isize::try_from(delta).ok()?)?;
     (target < len).then_some(target)
 }
@@ -62,7 +62,7 @@ fn patch_branch(word: u32, from: usize, to: usize, width: u32, shift: u32) -> Re
     }
     let mask = (1 << width) - 1;
     let signed = i32::try_from(delta).map_err(|_| MEncodeError::CodeTooLarge)?;
-    Ok((word & !(mask << shift)) | ((signed.cast_unsigned() & mask) << shift))
+    Ok((word & !(mask << shift)) | ((signed as u32 & mask) << shift))
 }
 
 fn refuse(at: usize, what: &'static str) -> MEncodeError {

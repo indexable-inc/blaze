@@ -32,7 +32,7 @@
 
 use blaze_own::{Alloc, Vec};
 use crate::scalar::{
-    at, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of, vec_filled,
+    at, ceil_usize, set_at as set, to_idx, u8_or_max as u8_of, u32_or_max as u32_of, vec_filled,
 };
 
 pub use super::facile::{CalibratedTargetOpts, TargetModel};
@@ -648,7 +648,7 @@ fn analyze_loop_recurrences<'a>(
     }
 
     let num_vregs = func.vreg_class.len();
-    let num_vwords = num_vregs.div_ceil(64);
+    let num_vwords = ceil_usize(num_vregs, 64);
 
     // Reusable per-loop scratch buffers hoisted outside `headers` so mega-functions with
     // hundreds of loop headers never accumulate bump-arena allocations or scan all function
@@ -764,7 +764,7 @@ fn analyze_loop_recurrences<'a>(
             }
         }
 
-        let loop_vwords = local_to_vreg.len().div_ceil(64);
+        let loop_vwords = ceil_usize(local_to_vreg.len(), 64);
         let raw_total_vwords = k_len.saturating_mul(loop_vwords);
         let active_vwords = if raw_total_vwords <= MAX_SSA_LIVENESS_WORDS {
             loop_vwords
@@ -1014,7 +1014,7 @@ impl<'a> SsaLiveness<'a> {
             return None;
         }
         let num_vregs = func.vreg_class.len();
-        let num_vwords = num_vregs.div_ceil(64);
+        let num_vwords = ceil_usize(num_vregs, 64);
         let n_blocks = func.block_insts.len();
 
         let mut gpr_mask = vec_filled(num_vwords, 0u64, alloc);
@@ -1822,7 +1822,7 @@ fn compute_beam_rank(ctx: &WindowCtx<'_>, state: &BeamState, last_u: usize) -> B
             state.cycle.saturating_add(1)
         } else {
             let after_now = rem - avail_now;
-            let extra_cycles = u16::from(after_now.div_ceil(cap));
+            let extra_cycles = u16::from(1 + (after_now - 1) / cap);
             state.cycle.saturating_add(extra_cycles).saturating_add(1)
         };
         if pipe_lb > est_ms {
@@ -1940,7 +1940,7 @@ fn beam_search_window(
             set(&mut ord, i, usize::from(op_u8));
         }
         let cost = simulate_schedule_cost(ctx, ord.get(..ctx.len).unwrap_or(&[]));
-        if best_cost.is_none_or(|bc| cost < bc) {
+        if best_cost.map_or(true, |bc| cost < bc) {
             best_cost = Some(cost);
             best_order = ord;
         }
@@ -2735,7 +2735,7 @@ pub fn schedule_mfunc<'a>(
         }
         if range.start < end {
             // Layout order can differ from storage order.
-            let mut occupied = vec_filled(n_ops.div_ceil(64), 0u64, alloc);
+            let mut occupied = vec_filled(ceil_usize(n_ops, 64), 0u64, alloc);
             for &blk in &func.block_order {
                 for i in func.block_inst_range(blk) {
                     let Some(word) = occupied.get_mut(i >> 6) else { return stats };
@@ -2825,7 +2825,7 @@ pub fn schedule_mfunc<'a>(
                 if r_end < b_end { func.ops.get(r_end).and_then(cbz_tested_reg) } else { None };
 
             // Sub-partition giant barrier-free regions into forward-aligned `<= WINDOW_MAX` windows.
-            let num_windows = r_len.div_ceil(WINDOW_MAX);
+            let num_windows = ceil_usize(r_len, WINDOW_MAX);
             for w_idx in (0..num_windows).rev() {
                 let w_start = r_start + w_idx * WINDOW_MAX;
                 let w_end = w_start.saturating_add(WINDOW_MAX).min(r_end);
@@ -3372,6 +3372,7 @@ mod tests {
 
     #[test]
     fn msched_handles_1000_inst_block_linearly() {
+        const INST_COUNT: usize = 1000;
         let alloc = test_alloc();
         let mut func = new_post_ra(Os::Linux);
         let b0 = func.new_block(false);
@@ -3379,7 +3380,7 @@ mod tests {
         func.begin_block(b0);
         // Emit 1,000 non-barrier instructions including cross-window VFlag chains, loads, muls, and ALU ops.
         let mut next_vflag = 0u32;
-        for i in 0..1000usize {
+        for i in 0..INST_COUNT {
             let rem = i % 64;
             if rem == 62 {
                 // Place `cmp` near the end of window `k` and its `csel` at index 63 (or across boundary!).
@@ -3495,7 +3496,7 @@ mod tests {
         assert_eq!(mverify(&func), Ok(()));
 
         let stats = schedule_mfunc(&mut func, TargetModel::GRAVITON5_NEOVERSE_V3, alloc);
-        let expected_windows = u32_of(1000usize.div_ceil(WINDOW_MAX));
+        let expected_windows = u32_of(1 + (INST_COUNT - 1) / WINDOW_MAX);
         assert!(
             stats.regions_scheduled >= expected_windows,
             "expected >= {expected_windows} sliding windows for 1000 insts: {stats:?}"

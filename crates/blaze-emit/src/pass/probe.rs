@@ -86,7 +86,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let end = self.staging_at.checked_add(staging_bytes).ok_or(too_large)?;
         let copies = super::byval_range(end, self.byval_most, super::MOST_BYVAL_ALIGN)?;
         let slack = most_align.checked_sub(16).ok_or(too_large)?;
-        let frame = u64::from(copies.end).checked_next_multiple_of(16)
+        let frame = crate::scalar::align_u64(u64::from(copies.end), 16)
             .and_then(|n| n.checked_add(slack)).ok_or(too_large)?;
         if frame >= FRAME_LIMIT {
             return Err(too_large);

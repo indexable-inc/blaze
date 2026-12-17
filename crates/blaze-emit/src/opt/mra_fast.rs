@@ -2160,7 +2160,7 @@ impl ForwardBlock<'_, '_, '_> {
                 candidates &= candidates - 1;
                 let vi = to_idx(self.regs.reg_to_vreg[usize::from(bit)]);
                 let key = (self.regs.vreg_spill_off[vi] != NONE_U32, self.remaining[vi]);
-                if best.is_none_or(|(best_key, _)| key > best_key) {
+                if best.map_or(true, |(best_key, _)| key > best_key) {
                     best = Some((key, bit));
                 }
             }

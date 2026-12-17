@@ -139,7 +139,7 @@ fn emit_mem_scaled_disp(buf: &mut impl ByteSink, reg: XReg, base: XReg, disp: i3
         if b_lo == 4 {
             buf.push(sib(0, 4, 4));
         }
-        buf.push(d8.cast_unsigned());
+        buf.push(d8 as u8);
     } else {
         buf.push(modrm(2, reg, base));
         if b_lo == 4 {
@@ -161,7 +161,7 @@ fn emit_mem_sib(buf: &mut impl ByteSink, reg: XReg, base: XReg, idx: XReg, scale
     } else if let Ok(d8) = i8::try_from(disp) {
         buf.push(modrm(1, reg, 4));
         buf.push(sib(scale_log2, idx, base));
-        buf.push(d8.cast_unsigned());
+        buf.push(d8 as u8);
     } else {
         buf.push(modrm(2, reg, 4));
         buf.push(sib(scale_log2, idx, base));
@@ -200,7 +200,7 @@ pub(crate) fn mov_imm64<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, val: u64)
         emit_rex(buf, false, 0, 0, dst);
         buf.push(0xb8 | (dst & 7));
         buf.extend_from_slice(&v32.to_le_bytes());
-    } else if let Ok(s32) = i32::try_from(val.cast_signed()) {
+    } else if let Ok(s32) = i32::try_from(val as i64) {
         // `mov dst64, sign_ext(imm32)` (7 bytes).
         buf.push(rex(true, 0, 0, dst));
         buf.push(0xc7);
@@ -283,7 +283,7 @@ pub(crate) fn alu_ri(buf: &mut impl ByteSink, w64: bool, ext: u8, dst: XReg, imm
     if let Ok(d8) = i8::try_from(imm) {
         buf.push(0x83);
         buf.push(modrm(3, ext, dst));
-        buf.push(d8.cast_unsigned());
+        buf.push(d8 as u8);
     } else {
         buf.push(0x81);
         buf.push(modrm(3, ext, dst));
@@ -330,7 +330,7 @@ pub(crate) fn imul_rri<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg,
     if let Ok(d8) = i8::try_from(imm) {
         buf.push(0x6b);
         buf.push(modrm(3, dst, src));
-        buf.push(d8.cast_unsigned());
+        buf.push(d8 as u8);
     } else {
         buf.push(0x69);
         buf.push(modrm(3, dst, src));
@@ -789,7 +789,7 @@ pub(crate) fn mov_xmm_to_gpr<A: Allocator>(buf: &mut Vec<u8, A>, double: bool, d
 
 /// `jcc rel8` (2-byte short conditional jump).
 pub(crate) fn jcc_rel8<A: Allocator>(buf: &mut Vec<u8, A>, cc: Cc, disp8: i8) {
-    buf.extend_from_slice(&[0x70 | cc.code(), disp8.cast_unsigned()]);
+    buf.extend_from_slice(&[0x70 | cc.code(), disp8 as u8]);
 }
 
 /// `jmp rel32` (returns byte offset of the 4-byte displacement to patch).
@@ -1562,7 +1562,7 @@ pub(crate) fn mov_imm_exact(buf: &mut impl ByteSink, w64: bool, dst: XReg, val: 
         let v32 = if let Ok(u) = u32::try_from(val) {
             u
         } else if let Ok(s) = i32::try_from(val) {
-            s.cast_unsigned()
+            s as u32
         } else {
             return Err("a 32-bit `mov` immediate outside 32-bit range in an x86-64 `asm!` template");
         };
@@ -1581,7 +1581,7 @@ pub(crate) fn mov_imm_exact(buf: &mut impl ByteSink, w64: bool, dst: XReg, val: 
     let v64 = if let Ok(u) = u64::try_from(val) {
         u
     } else if let Ok(s) = i64::try_from(val) {
-        s.cast_unsigned()
+        s as u64
     } else {
         return Err("a 64-bit `mov` immediate outside 64-bit range in an x86-64 `asm!` template");
     };

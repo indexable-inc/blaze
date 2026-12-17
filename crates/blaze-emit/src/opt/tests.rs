@@ -1951,8 +1951,8 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     }
 
     static TEST_STATIC_VAL: u64 = 0x1122_3344_5566_7788;
-    let static_val_addr = u64::try_from(core::ptr::addr_of!(TEST_STATIC_VAL).addr()).unwrap_or(0);
-    let func_target_addr = u64::try_from((add_triple as *const ()).addr()).unwrap_or(0);
+    let static_val_addr = u64::try_from(core::ptr::addr_of!(TEST_STATIC_VAL) as usize).unwrap_or(0);
+    let func_target_addr = u64::try_from(add_triple as *const () as usize).unwrap_or(0);
 
     struct ExtNames;
     impl Names for ExtNames {
@@ -2056,17 +2056,17 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let sym = Symbol::of_name("blaze-emit opt ext test");
     let mut done: Result<(), PlaceError> = Ok(());
     let exec = Executable::written(code_bytes, relro_len + align + 24, |code, data| {
-        let skip = (align - data.as_ptr().addr() % align) % align;
+        let skip = (align - data.as_ptr() as usize % align) % align;
         let got_off = (skip + relro_len + 7) & !7;
         data[got_off..got_off + 8].copy_from_slice(&static_val_addr.to_le_bytes());
         data[got_off + 8..got_off + 16].copy_from_slice(&func_target_addr.to_le_bytes());
-        let data_base = u64::try_from(data.as_ptr().addr()).unwrap_or(0);
+        let data_base = u64::try_from(data.as_ptr() as usize).unwrap_or(0);
         let static_got = data_base + u64::try_from(got_off).unwrap_or(0);
         let func_got = static_got + 8;
         let relro = &mut data[skip..skip + relro_len];
         let at = At {
-            code: u64::try_from(code.as_ptr().addr()).unwrap_or(0),
-            relro: u64::try_from(relro.as_ptr().addr()).unwrap_or(0),
+            code: u64::try_from(code.as_ptr() as usize).unwrap_or(0),
+            relro: u64::try_from(relro.as_ptr() as usize).unwrap_or(0),
         };
         let mut words = ExtWords { static_got, func_got };
         done = blaze_tier::record::place(&rec_view, sym, at, &mut words, code, relro);
@@ -2124,17 +2124,17 @@ fn opt_data_addr_func_addr_call_indirect_and_code_record_seal_on_hardware() {
     let mut done_c: Result<(), PlaceError> = Ok(());
     let align_c = (1usize << view_c.relro_align()).max(8);
     let exec_c = Executable::written(view_c.code().len(), view_c.relro().len() + align_c + 24, |code, data| {
-        let skip = (align_c - data.as_ptr().addr() % align_c) % align_c;
+        let skip = (align_c - data.as_ptr() as usize % align_c) % align_c;
         let got_off = (skip + view_c.relro().len() + 7) & !7;
         data[got_off..got_off + 8].copy_from_slice(&static_val_addr.to_le_bytes());
         data[got_off + 8..got_off + 16].copy_from_slice(&func_target_addr.to_le_bytes());
-        let data_base = u64::try_from(data.as_ptr().addr()).unwrap_or(0);
+        let data_base = u64::try_from(data.as_ptr() as usize).unwrap_or(0);
         let static_got = data_base + u64::try_from(got_off).unwrap_or(0);
         let func_got = static_got + 8;
         let relro = &mut data[skip..skip + view_c.relro().len()];
         let at = At {
-            code: u64::try_from(code.as_ptr().addr()).unwrap_or(0),
-            relro: u64::try_from(relro.as_ptr().addr()).unwrap_or(0),
+            code: u64::try_from(code.as_ptr() as usize).unwrap_or(0),
+            relro: u64::try_from(relro.as_ptr() as usize).unwrap_or(0),
         };
         let mut words = ExtCWords { static_got, func_got };
         done_c = place(&view_c, sym, at, &mut words, code, relro);
@@ -3874,7 +3874,7 @@ block4 normal:
     fn opt_a64_spilled_i128_and_mul_overflow_preserve_both_halves() {
         let alloc = test_alloc();
         let sym = Symbol::of_name("spilled_pair_helper");
-        let helper_addr = u64::try_from((clobber_caller_saved as *const ()).addr()).unwrap_or(0);
+        let helper_addr = u64::try_from(clobber_caller_saved as *const () as usize).unwrap_or(0);
 
         // 1. 8 simultaneously live `u128` values crossing a call force `GprPairSpill` in exact-CFG
         //    regalloc; every low half (including values with `hi == 0` like `8u128`) must survive.
@@ -3986,14 +3986,14 @@ block4 normal:
         for (a, bv) in [
             (7u64, 9u64),
             (1u64 << 40, 1u64 << 30),
-            (i64::MIN.cast_unsigned(), 2u64),
+            (i64::MIN as u64, 2u64),
             (u64::MAX, u64::MAX),
-            ((-5i64).cast_unsigned(), (-7i64).cast_unsigned()),
+            (-5i64 as u64, -7i64 as u64),
         ] {
             let (ulo, uov) = a.overflowing_mul(bv);
-            let (slo, sov) = a.cast_signed().overflowing_mul(bv.cast_signed());
+            let (slo, sov) = (a as i64).overflowing_mul(bv as i64);
             let h1 = clobber_caller_saved(clobber_caller_saved(a));
-            let mut expected = (ulo ^ slo.cast_unsigned())
+            let mut expected = (ulo ^ slo as u64)
                 .wrapping_add(u64::from(uov) << 1)
                 .wrapping_add(u64::from(sov))
                 .wrapping_add(h1);
@@ -5916,7 +5916,7 @@ mod argument_tests {
             let first = walk.next_param(&p, &[row]).expect("valid byval");
             assert_eq!(first, ArgumentPlan::Byval { loc: AbiLoc::Gpr(0), spec, offset: 0 });
             assert_eq!(first.tail_loc(), Err(ArgumentReject::TailByval));
-            let offset = 3u32.next_multiple_of(spec.align);
+            let offset = [3, 4, 4, 8, 16][usize::from(align)];
             assert_eq!(
                 walk.next_param(&p, &[row]),
                 Ok(ArgumentPlan::Byval { loc: AbiLoc::Gpr(1), spec, offset }),

@@ -74,11 +74,11 @@ fn execute_loop(words: &[u32], budget: u64) -> (u32, u64, u64) {
                 pc += 1;
             }
             w if w & 0xff00_001f == 0x5400_0003 => {
-                let delta = (((w >> 5) & 0x7ffff) << 13).cast_signed() >> 13;
+                let delta = ((((w >> 5) & 0x7ffff) << 13) as i32) >> 13;
                 pc = if borrow { branch_target(pc, delta) } else { pc + 1 };
             }
             w if w & 0xfc00_0000 == 0x1400_0000 => {
-                let delta = (w << 6).cast_signed() >> 6;
+                let delta = ((w << 6) as i32) >> 6;
                 pc = branch_target(pc, delta);
                 executed += 1;
             }

@@ -104,8 +104,8 @@ pub(super) fn extract_const_i128(view: &View<'_>, inst: usize) -> Option<(u64, u
     }
     let op = view.op(inst);
     if op == Op::Iconst {
-        let signed = view.operands(inst).imm().cast_signed();
-        Some((i64::from(signed).cast_unsigned(), if signed < 0 { u64::MAX } else { 0 }))
+        let signed = view.operands(inst).imm() as i32;
+        Some((i64::from(signed) as u64, if signed < 0 { u64::MAX } else { 0 }))
     } else if op == Op::IconstWide {
         let words = view.operands(inst).constant();
         Some((iconst_word_pair(words, 0), iconst_word_pair(words, 2)))
@@ -127,7 +127,7 @@ fn view_fconst_bits(view: &View<'_>, inst: usize) -> Option<u64> {
 }
 
 // -----------------------------------------------------------------------------
-// Zero-`as` numeric helpers
+// Numeric helpers
 // -----------------------------------------------------------------------------
 
 #[inline]
@@ -152,10 +152,10 @@ pub(super) const fn bit_mask(bits: u32) -> u64 {
 #[inline]
 pub(super) const fn sign_extend_u64(val: u64, bits: u32) -> i64 {
     if bits == 0 || bits >= 64 {
-        val.cast_signed()
+        val as i64
     } else {
         let shift = 64 - bits;
-        ((val << shift).cast_signed()) >> shift
+        ((val << shift) as i64) >> shift
     }
 }
 
@@ -181,7 +181,7 @@ fn ty_at(view: &View<'_>, i: usize) -> Ty {
 #[inline]
 fn scalar_iconst_bits(raw: u32, bits: u32) -> u64 {
     if bits == 64 {
-        i64::from(raw.cast_signed()).cast_unsigned()
+        i64::from(raw as i32) as u64
     } else {
         u64::from(raw) & bit_mask(bits)
     }
@@ -4104,7 +4104,7 @@ fn emit_ptr_add_const_sink<'a, S: MInstSink<'a>>(
         return emit_plain(sink, MOp::Mov { dst, src: base, wide: true });
     }
     let magnitude = if off > 0 { Some(off) } else { off.checked_neg() };
-    if let Some((imm12, shift12)) = magnitude.and_then(|n| encode_add_sub_imm12(n.cast_unsigned())) {
+    if let Some((imm12, shift12)) = magnitude.and_then(|n| encode_add_sub_imm12(n as u64)) {
         let op = if off > 0 {
             MOp::AddImm { dst, rn: base, imm12, shift12, wide: true, sets_flags: false }
         } else {
@@ -4112,7 +4112,7 @@ fn emit_ptr_add_const_sink<'a, S: MInstSink<'a>>(
         };
         return emit_plain(sink, op);
     }
-    let rm = MReg::V(emit_materialize_int_const_sink(sink, off.cast_unsigned(), true, 1)?);
+    let rm = MReg::V(emit_materialize_int_const_sink(sink, off as u64, true, 1)?);
     emit_plain(sink, MOp::AddReg { dst, rn: base, rm, shift: None, wide: true, sets_flags: false })
 }
 
@@ -5204,7 +5204,7 @@ fn emit_scalar_div_rem_sink<'a, S: MInstSink<'a>>(
             1u64 << 63
         } else {
             let min_narrow = 1u64 << (bits - 1);
-            sign_extend_u64(min_narrow, bits).cast_unsigned() & 0xffff_ffff
+            sign_extend_u64(min_narrow, bits) as u64 & 0xffff_ffff
         };
         let min_v = emit_materialize_int_const_sink(sink, min_val, wide, 1)?;
         let cmp = MOp::CmpImm { rn: b_plus_1, imm12: 0, shift12: false, wide };
@@ -8451,7 +8451,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         if cond_reg != NONE_U32
             && !flag_at(self.inst_sel.flags(), cond_val.index(), SelInstFlags::SKIP, false)
             && !flag_at(self.inst_sel.flags(), cond_val.index(), SelInstFlags::CMP_ALL_FUSED, false)
-            && self.live_cmp.is_none_or(|lc| lc.lir_cmp != cond_val.0)
+            && self.live_cmp.map_or(true, |lc| lc.lir_cmp != cond_val.0)
             && is_scalar_int_or_ptr(res_ty)
         {
             let cv = MReg::V(VReg(cond_reg));
@@ -14172,7 +14172,7 @@ fn emit_sfi_tenant_addr(
                 rn
             } else if rn == MReg::XZR {
                 // ADD/SUB immediate interpret register 31 as SP, never as zero.
-                push_sfi_mov_imm64(out, scratch_num, i64::from(off).cast_unsigned());
+                push_sfi_mov_imm64(out, scratch_num, i64::from(off) as u64);
                 sc
             } else if matches!(off, 0..=4095) {
                 let imm12 = u16::try_from(off).unwrap_or(0);
@@ -14189,7 +14189,7 @@ fn emit_sfi_tenant_addr(
                 );
                 sc
             } else {
-                push_sfi_mov_imm64(out, scratch_num, i64::from(off).cast_unsigned());
+                push_sfi_mov_imm64(out, scratch_num, i64::from(off) as u64);
                 push_sfi_add(out, sc, rn, sc);
                 sc
             }
@@ -14858,7 +14858,8 @@ pub(super) fn build_emitted<'a>(
                 resolved_hdrs.push((byte_off, idx));
             }
         }
-        resolved_hdrs.sort_unstable_by_key(|&(at_off, _)| at_off);
+        // Co-located headers share one record. Keep the first in OSR discovery order.
+        resolved_hdrs.sort_unstable();
 
         let mut hdr_mblks: Vec<(MBlock, u32), Alloc<'a>> =
             Vec::with_capacity_in(resolved_hdrs.len(), alloc);
@@ -15754,10 +15755,9 @@ mod tests {
                     let got = f(a, bv, n_i);
                     let want = eval_u64(
                         func.view(),
-                        &[a.to_bits(), bv.to_bits(), n_i.cast_unsigned()],
+                        &[a.to_bits(), bv.to_bits(), n_i as u64],
                         alloc,
-                    )
-                    .cast_signed();
+                    ) as i64;
                     assert_eq!(got, want, "FP pipeline diverged on ({a}, {bv}, {n_i})");
                 }
             }

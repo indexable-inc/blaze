@@ -168,7 +168,7 @@ fn a64_load_guard(code: &mut Vec<u32>, relocs: &mut Vec<CanaryReloc>, source: Ca
 }
 
 fn a64_access(code: &mut Vec<u32>, load: bool, reg: enc::Reg, base: enc::Reg, scratch: enc::Reg, offset: u32) using alloc: Alloc<'_> {
-    if offset.is_multiple_of(8) && offset / 8 < 4096 {
+    if offset % 8 == 0 && offset / 8 < 4096 {
         code.push(if load {
             enc::ldr(enc::Size::X, reg, base, offset / 8)
         } else {

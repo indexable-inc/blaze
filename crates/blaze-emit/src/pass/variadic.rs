@@ -115,7 +115,8 @@ fn var_class(ty: Ty) -> Result<Scalar, VarRefusal> {
 
 /// The outgoing area for `slots` stacked variable arguments: 8 bytes each, rounded up to 16.
 pub(crate) const fn area_of(slots: u32) -> u32 {
-    (8 * slots).next_multiple_of(16)
+    let bytes = 8 * slots;
+    bytes + (bytes & 8)
 }
 
 /// The offset of the first stacked variable argument's slot, past the named stacked arguments
@@ -123,14 +124,15 @@ pub(crate) const fn area_of(slots: u32) -> u32 {
 /// offset is from here. Both AArch64 emitters place by it (this module's `place_varargs`, opt
 /// isel.rs `Op::Call`).
 pub(crate) const fn slots_base(named_end: u32) -> u32 {
-    named_end.next_multiple_of(8)
+    named_end + (named_end.wrapping_neg() & 7)
 }
 
 /// The outgoing area of a call whose named stacked arguments end at `named_end` and which
 /// stacks `slots` variable ones from [`slots_base`]: rounded up to 16 (AAPCS64 keeps `sp`
 /// 16-aligned at a public interface).
 pub(crate) const fn call_area(named_end: u32, slots: u32) -> u32 {
-    (slots_base(named_end) + area_of(slots)).next_multiple_of(16)
+    let end = slots_base(named_end) + area_of(slots);
+    end + (end & 8)
 }
 
 /// The place of the next variable argument, of type `ty`, on `os`: `regs` is the register walk

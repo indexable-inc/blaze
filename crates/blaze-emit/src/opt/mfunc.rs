@@ -1947,7 +1947,8 @@ pub fn mverify(func: &MFunc<'_>) -> Result<(), MVerifyError> {
     let seen = if n_blocks <= 4096 {
         &mut local[..]
     } else {
-        large = Vec::from_elem_in(0u64, n_blocks.div_ceil(64), *func.block_order.allocator());
+        let words = crate::scalar::ceil_usize(n_blocks, 64);
+        large = Vec::from_elem_in(0u64, words, *func.block_order.allocator());
         large.as_mut_slice()
     };
     for &blk in func.block_order.iter() {

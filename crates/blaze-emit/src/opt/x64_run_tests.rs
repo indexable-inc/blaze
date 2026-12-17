@@ -30,7 +30,7 @@ fn test_alloc() -> Alloc<'static> {
 
 fn addr_u64<T>(ptr: *const T) -> u64 {
     // Relocations and import slots encode addresses later used by native code.
-    u64::try_from(ptr.expose_provenance()).expect("64-bit address")
+    u64::try_from(ptr as usize).expect("64-bit address")
 }
 
 fn low_u64(v: u128) -> u64 {
@@ -102,16 +102,16 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
     let exec = Executable::written(e.code.len(), data_len, |code, data| {
         code.copy_from_slice(&e.code);
         let code_at = addr_u64(code.as_mut_ptr());
-        let poll_skip = (4096 - data.as_ptr().addr() % 4096) % 4096;
+        let poll_skip = (4096 - data.as_ptr() as usize % 4096) % 4096;
         let (poll_and_pad, after_poll) = data.split_at_mut(poll_skip + 4096);
         let poll = &mut poll_and_pad[poll_skip..];
         poll.fill(0);
         let poll_at = addr_u64(poll.as_ptr());
-        let relro_skip = (relro_align - after_poll.as_ptr().addr() % relro_align) % relro_align;
+        let relro_skip = (relro_align - after_poll.as_ptr() as usize % relro_align) % relro_align;
         let (relro, rest) = after_poll[relro_skip..].split_at_mut(e.relro.len());
         relro.copy_from_slice(&e.relro);
         let relro_at = addr_u64(relro.as_mut_ptr());
-        let got_skip = (8 - rest.as_ptr().addr() % 8) % 8;
+        let got_skip = (8 - rest.as_ptr() as usize % 8) % 8;
         let got = &mut rest[got_skip..got_skip + got_bytes];
         let got_at = addr_u64(got.as_mut_ptr());
         let addr = |target: u32| match target {
@@ -139,7 +139,7 @@ fn place_x64(e: &Emitted<'_>) -> Option<Executable> {
                 }
             } else {
                 let field_at = code_at + u64::from(r.at);
-                let disp = addr(r.target).wrapping_add_signed(r.addend).wrapping_sub(field_at).cast_signed();
+                let disp = addr(r.target).wrapping_add_signed(r.addend).wrapping_sub(field_at) as i64;
                 code[at..at + 4].copy_from_slice(&i32::try_from(disp).expect("rel32 reach").to_le_bytes());
             }
         }
@@ -842,7 +842,7 @@ fn x64_stack_parameters_are_read() {
 fn rmw_model(kind: blaze_lir::AtomicRmw, old: u64, v: u64, width: u32) -> u64 {
     use blaze_lir::AtomicRmw;
     let m = mask(width);
-    let sx = |n: u64| (n << (64 - width)).cast_signed() >> (64 - width);
+    let sx = |n: u64| ((n << (64 - width)) as i64) >> (64 - width);
     let r = match kind {
         AtomicRmw::Xchg => v,
         AtomicRmw::Add => old.wrapping_add(v),
@@ -1813,7 +1813,7 @@ fn x64_vector_shifts_not_neg_match_oracle() {
                     a[i].wrapping_shr(counts[i])
                 } else {
                     assert_eq!(op, Op::Ashr);
-                    a[i].cast_signed().wrapping_shr(counts[i]).cast_unsigned()
+                    (a[i] as i32).wrapping_shr(counts[i]) as u32
                 }
             });
             assert_eq!(out, want, "{op:?} features={:#x}", machine.features);
@@ -1913,7 +1913,7 @@ fn x64_runs_i128_overflow_and_bitrev_oracle() {
                 } else if op == Op::UmulOverflow {
                     lhs.overflowing_mul(rhs)
                 } else {
-                    let (a, b) = (lhs.cast_signed(), rhs.cast_signed());
+                    let (a, b) = (lhs as i128, rhs as i128);
                     let (v, o) = if op == Op::SaddOverflow {
                         a.overflowing_add(b)
                     } else if op == Op::SsubOverflow {
@@ -1922,7 +1922,7 @@ fn x64_runs_i128_overflow_and_bitrev_oracle() {
                         assert_eq!(op, Op::SmulOverflow);
                         a.overflowing_mul(b)
                     };
-                    (v.cast_unsigned(), o)
+                    (v as u128, o)
                 };
                 assert_eq!(out, want_val, "{op:?} value mismatch for ({lhs:#x}, {rhs:#x})");
                 assert_eq!(got_ovf, u64::from(want_ovf), "{op:?} overflow mismatch for ({lhs:#x}, {rhs:#x})");
@@ -2239,10 +2239,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
             } else if op == Op::UsubSat {
                 a8[i].saturating_sub(b8[i])
             } else if op == Op::SaddSat {
-                a8[i].cast_signed().saturating_add(b8[i].cast_signed()).cast_unsigned()
+                (a8[i] as i8).saturating_add(b8[i] as i8) as u8
             } else {
                 assert_eq!(op, Op::SsubSat);
-                a8[i].cast_signed().saturating_sub(b8[i].cast_signed()).cast_unsigned()
+                (a8[i] as i8).saturating_sub(b8[i] as i8) as u8
             }
         });
         let machines = [LINUX_X64, LINUX_AVX2];
@@ -2375,10 +2375,10 @@ fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
         // `ReduceSmin` / `ReduceSmax` / `ReduceUmin` / `ReduceUmax` on `<4 x i32>`.
         let s32: [i32; 4] = [-10, 5, i32::MIN, 42];
         for (op, want) in [
-            (Op::ReduceSmin, i32::MIN.cast_unsigned()),
+            (Op::ReduceSmin, i32::MIN as u32),
             (Op::ReduceSmax, 42u32),
             (Op::ReduceUmin, 5u32),
-            (Op::ReduceUmax, (-10i32).cast_unsigned()),
+            (Op::ReduceUmax, (-10i32) as u32),
         ] {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);

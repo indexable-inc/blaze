@@ -79,7 +79,7 @@ fn an_align_64_row_runs_on_64() {
     // remains live until after the row comparison.
     let get = unsafe { exec.as_fn::<extern "C" fn(u64) -> *const u8>() };
     let row = get(0);
-    let at = row.addr() as u64;
+    let at = row as usize as u64;
     assert_eq!(at % 64, 0, "the row at {at:#x}");
     let offset = at.checked_sub(exec.code_address()).expect("row starts inside the code");
     assert_eq!(offset % 64, 0, "a multiple of 64 from the code's first byte");

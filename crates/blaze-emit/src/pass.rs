@@ -15,6 +15,7 @@ use blaze_lir::{
 use crate::{
     EmitError, Fixup, Isa, PositionFix, Reloc, RelocTo, Via,
     enc::{self, Cond, FP, Field, LR, Reg, SP, Size, X8, X9, X10, X11, X16, ZR},
+    scalar::{align_u32, align_u64},
 };
 
 /// `asm!` blocks: operands placed in registers around the template's words (asm.rs).
@@ -307,7 +308,7 @@ fn integer_constant(view: View<'_>, value: Value) -> Option<u64> {
     let mut o = view.operands(value.index());
     let op = view.op(value.index());
     if op == Op::Iconst {
-        Some(i64::from(o.imm().cast_signed()).cast_unsigned())
+        Some(i64::from(o.imm() as i32) as u64)
     } else if op == Op::IconstWide {
         let words = o.constant();
         Some(u64::from(*words.first()?) | (u64::from(*words.get(1).unwrap_or(&0)) << 32))
@@ -334,7 +335,7 @@ fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
         base = add.value();
         let by = add.value();
         let shift = 64u32.checked_sub(view.ty(by).bits(64))?;
-        let delta = ((integer_constant(view, by)? << shift).cast_signed()) >> shift;
+        let delta = ((integer_constant(view, by)? << shift) as i64) >> shift;
         off = i32::try_from(i64::from(off).checked_add(delta)?).ok()?;
     }
     if view.op(base.index()) != Op::FromExposed {
@@ -400,7 +401,7 @@ impl<'a> A64MemOperands<'a> {
                 rewrites.extra.push(view.operands(inst).value().0);
             }
             rewrites.extra.push(raw.0);
-            rewrites.extra.push(off.cast_unsigned());
+            rewrites.extra.push(off as u32);
             uses[raw.index()] += 1;
             rewrites.remove_use(view, &mut uses, old);
         }
@@ -499,7 +500,7 @@ pub(crate) fn run<A: Allocator>(
     let slots = frame::pack_slots(view, cells.end, FRAME_LIMIT, scratch)?;
     let frame_error = EmitError::TooLarge { what: "the frame (16 MiB)" };
     let va_save_at = if !is_naked && is_variadic && isa.os == crate::Os::Linux {
-        Some(slots.end.checked_next_multiple_of(16).ok_or(frame_error)?)
+        Some(align_u64(slots.end, 16).ok_or(frame_error)?)
     } else {
         None
     };
@@ -507,7 +508,7 @@ pub(crate) fn run<A: Allocator>(
         Some(at) => at.checked_add(192).ok_or(frame_error)?,
         None => slots.end,
     };
-    let staging_at = after_va.checked_next_multiple_of(8).ok_or(frame_error)?;
+    let staging_at = align_u64(after_va, 8).ok_or(frame_error)?;
     if staging_at >= FRAME_LIMIT {
         return Err(frame_error);
     }
@@ -659,7 +660,7 @@ pub(crate) fn run<A: Allocator>(
     }
     pass.incoming_stack_bytes = nsaa.end();
     if is_variadic {
-        let stack_off = 16 + nsaa.end().next_multiple_of(8);
+        let stack_off = 16 + variadic::slots_base(nsaa.end());
         pass.va_start = Some(match va_save_at {
             Some(save_at) => {
                 let ngrn = regs.x.min(8) as i32;
@@ -821,7 +822,7 @@ impl Regs {
             return (v < 8).then_some(Loc::V(v, w));
         }
         if ty == Ty::I128 {
-            let x = if self.even { self.x.next_multiple_of(2) } else { self.x };
+            let x = if self.even { self.x + (self.x & 1) } else { self.x };
             self.x = x + 2;
             return (x + 1 < 8).then_some(Loc::Pair(x));
         }
@@ -838,7 +839,7 @@ const MOST_BYVAL_ALIGN: u8 = 4;
 fn byval_range(area: u32, size: u32, align: u8) -> Result<core::ops::Range<u32>, EmitError> {
     let too_large = EmitError::TooLarge { what: "a call's `byval` copies" };
     let alignment = 1u32.checked_shl(u32::from(align)).ok_or(too_large)?;
-    let start = area.checked_next_multiple_of(alignment).ok_or(too_large)?;
+    let start = align_u32(area, alignment).ok_or(too_large)?;
     let end = start.checked_add(size).ok_or(too_large)?;
     if u64::from(end) >= FRAME_LIMIT {
         return Err(EmitError::TooLarge { what: "the frame (16 MiB)" });
@@ -1233,7 +1234,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // wide pairs. A read after a write needs parallel staging. Allocate
         // once per function, then touch only words named by this edge.
         if !to.args.is_empty() && self.edge_writes.is_empty() {
-            let chunks = self.cells_end.div_ceil(8 * 64) as usize;
+            let bytes_per_chunk = 8 * 64;
+            let chunks = (self.cells_end / bytes_per_chunk + u64::from(self.cells_end % bytes_per_chunk != 0)) as usize;
             with alloc = self.scratch { self.edge_writes.resize(chunks, 0); }
         }
         let mut clobbered = false;
@@ -2401,8 +2403,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
     }
 
     fn pad_to(&mut self, align: usize) {
-        let len = self.code.len().next_multiple_of(align);
-        self.code.resize(len, 0);
+        let len = self.code.len();
+        let padding = len.wrapping_neg() & (align - 1);
+        self.code.resize(len + padding, 0);
     }
 }
 

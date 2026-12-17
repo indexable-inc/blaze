@@ -14,7 +14,7 @@ use crate::opt::x86_64::{
     emit_scalar_minmax, emit_x64_intrinsic_trap, extract_const_u64, mem_bytes_of,
     next_x64_arg, patch_rel32, resolve_x64_func,
 };
-use crate::scalar::{to_idx, u32_or_max as u32_of};
+use crate::scalar::{align_u32, to_idx, u32_or_max as u32_of};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TpdeX64Bail {
@@ -30,7 +30,7 @@ type Code<'a> = Vec<u8, Alloc<'a>>;
 fn home(v: u32) -> i32 {
     // Verified SSA references satisfy v < view.len(). The MAX_FRAME gate in
     // emit bounds every eight-byte home, including its negative displacement.
-    -8 * (v.cast_signed() + 1)
+    -8 * (v as i32 + 1)
 }
 
 fn scalar_ty(ty: Ty) -> bool {
@@ -117,7 +117,7 @@ fn arguments(
             | X64ArgLoc::Win64ByvalGpr { .. } | X64ArgLoc::Win64ByvalStack { .. } => return Err(Bail::Abi),
         }
     }
-    Ok(stack + abi.shadow_bytes().cast_unsigned())
+    Ok(stack + abi.shadow_bytes() as u32)
 }
 
 fn results(code: &mut Code<'_>, sig: Sig<'_>, homes: &[i32], returning: bool) {
@@ -163,12 +163,12 @@ fn edge(
         if n == 1 {
             x64::store_disp(code, 8, R10, RBP, home(first));
         } else {
-            x64::store_disp(code, 8, R10, RSP, k.cast_signed() * 8);
+            x64::store_disp(code, 8, R10, RSP, k as i32 * 8);
         }
     }
     if n > 1 {
         for k in 0..n {
-            x64::load_disp(code, 8, R10, RSP, k.cast_signed() * 8);
+            x64::load_disp(code, 8, R10, RSP, k as i32 * 8);
             x64::store_disp(code, 8, R10, RBP, home(first + k));
         }
     }
@@ -224,8 +224,8 @@ pub(crate) fn emit<'a>(
             return Err(Bail::Limit);
         }
         // The low address of a downward-growing allocation must be aligned.
-        locals = (locals + slot.size).next_multiple_of(1 << slot.align);
-        with alloc = alloc { slots.push(-locals.cast_signed()); }
+        locals = align_u32(locals + slot.size, 1 << slot.align).ok_or(Bail::Limit)?;
+        with alloc = alloc { slots.push(-(locals as i32)); }
     }
     if locals > MAX_FRAME {
         return Err(Bail::Limit);
@@ -293,10 +293,10 @@ pub(crate) fn emit<'a>(
                     if second.is_empty() {
                         with alloc = alloc { second.resize(view.len(), 0); }
                     }
-                    locals = locals.next_multiple_of(8) + 8;
-                    second[i] = -locals.cast_signed();
+                    locals = align_u32(locals, 8).ok_or(Bail::Limit)? + 8;
+                    second[i] = -(locals as i32);
                 }
-                results(&mut code, callee, &[dst, -locals.cast_signed()], false);
+                results(&mut code, callee, &[dst, -(locals as i32)], false);
                 continue;
             }
             if ty != Ty::NONE && !scalar_ty(ty) {
@@ -382,7 +382,7 @@ pub(crate) fn emit<'a>(
             }
         }
     }
-    let frame = (locals + outgoing).next_multiple_of(16);
+    let frame = align_u32(locals + outgoing, 16).ok_or(Bail::Limit)?;
     if frame > MAX_FRAME {
         return Err(Bail::Limit);
     }
@@ -506,7 +506,7 @@ fn scalar<'a>(
         if bits < 32 {
             // x86 masks CL modulo 32 or 64. Replicate a narrow rotate
             // operand across the word before applying the register shift.
-            x64::alu_ri(code, false, 4, RCX, bits.cast_signed() - 1);
+            x64::alu_ri(code, false, 4, RCX, bits as i32 - 1);
             if matches!(op, Op::Rotl | Op::Rotr) {
                 x64::mov_imm64(code, R11, u64::MAX / ((1u64 << bits) - 1));
                 x64::imul_rr(code, false, R10, R11);
@@ -539,7 +539,7 @@ fn scalar<'a>(
         Op::Load => {
             let bytes = memory_width(ty)?;
             get(code, R11, arg(0));
-            x64::load_disp(code, bytes, R10, R11, arg(1).cast_signed());
+            x64::load_disp(code, bytes, R10, R11, arg(1) as i32);
             if ty == Ty::I1 {
                 X64EmitCtx::narrow_x64(code, R10, 1);
             }
@@ -547,7 +547,7 @@ fn scalar<'a>(
         Op::Store => {
             let bytes = memory_width(ty_of(arg(0)))?;
             binary(code);
-            x64::store_disp(code, bytes, R10, R11, arg(2).cast_signed());
+            x64::store_disp(code, bytes, R10, R11, arg(2) as i32);
             return Ok(());
         }
         Op::Memcpy | Op::Memset => {
@@ -650,7 +650,7 @@ fn scalar<'a>(
                 // Overflow saturates toward the sign of the first operand.
                 x64::mov_rr(code, true, RAX, R10);
                 x64::shift_ri(code, true, 7, RAX, 63);
-                x64::mov_imm64(code, RDX, i64::MAX.cast_unsigned());
+                x64::mov_imm64(code, RDX, i64::MAX as u64);
                 x64::alu_rr(code, true, 0x31, RAX, RDX);
             } else {
                 x64::mov_imm64(code, RAX, if add { u64::MAX } else { 0 });

@@ -536,7 +536,7 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
     let masked = b.binary(Op::And, Flags::NONE, raw, mask);
     let ptr = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, masked);
     let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
-    let offset = b.iconst(Ty::I64, u128::from((-8i64).cast_unsigned()));
+    let offset = b.iconst(Ty::I64, u128::from(-8i64 as u64));
     let next = b.ptr_add(Flags::NONE, ptr, offset);
     b.store(Flags::NONE, tag, next, 16, MemAttrs::aligned(3));
     b.ret(&[value]);
@@ -613,7 +613,8 @@ fn tbi_aarch64_zero_mask_deref_lsr56_and_canonical_cmp() {
         assert_eq!(unsafe { deref(tagged) }, 42);
         assert_eq!(words, [42, 17]);
         let mut out = core::ptr::null();
-        let tagged_ptr = base.with_addr(tagged as usize).cast_const();
+        let tag_offset = (tagged as usize).wrapping_sub(base as usize);
+        let tagged_ptr = base.cast::<u8>().wrapping_add(tag_offset).cast::<u64>().cast_const();
         // SAFETY: the untagged first word is readable and out is writable. The second
         // argument is only compared, so the null control is valid.
         unsafe {

@@ -1720,7 +1720,7 @@ fn ext_tsp_order<'a>(
                     Reverse(edge.u),
                     Reverse(edge.v),
                 );
-                if best_key.is_none_or(|cur| key > cur) {
+                if best_key.map_or(true, |cur| key > cur) {
                     best_key = Some(key);
                     best_edge_idx = write;
                 }
@@ -1872,7 +1872,7 @@ fn greedy_trace_order<'a>(
             }
             let same_or_deeper = u8::from(u_depth == 0 || v_depth >= u_depth);
             let key = (same_or_deeper, w, Reverse(cfg.rpo_rank(v)), Reverse(v));
-            if best_key.is_none_or(|cur| key > cur) {
+            if best_key.map_or(true, |cur| key > cur) {
                 best_key = Some(key);
                 best = Some(v);
             }

@@ -149,7 +149,7 @@ fn sweep(
     for (bucket, &head) in heads.iter().enumerate() {
         let mut next = head;
         while let Some(event) = events.get(to_idx(next)) {
-            if bucket.is_multiple_of(2) {
+            if bucket % 2 == 0 {
                 active.remove(to_idx(event.vertex));
                 next = event.next_end;
             } else {
@@ -1472,7 +1472,7 @@ mod tests {
         let mut gprs = with alloc = test_alloc() { scratch_vec(Vec::with_capacity(usize::from(shape.gprs))) };
         for i in 1..=shape.gprs {
             let v = gpr(&mut f);
-            if i.is_multiple_of(4) {
+            if i % 4 == 0 {
                 imm(&mut f, v, u64::from(i));
             } else {
                 add_imm(&mut f, v, base, i);
@@ -2014,9 +2014,9 @@ mod tests {
         // as inputs, returns X0, and the frame saves modified nonvolatile registers and LR.
         let call: extern "C" fn(u64, u64) -> u64 = unsafe { exec.as_fn() };
         for base in [0u64, 1, 42, 0x1234] {
-            let swap = if shape.rounds.is_multiple_of(2) { 2 * 5 + 19 } else { 2 * 19 + 5 };
+            let swap = if shape.rounds % 2 == 0 { 2 * 5 + 19 } else { 2 * 19 + 5 };
             let gprs: u64 = (1..=u64::from(shape.gprs))
-                .map(|i| if i.is_multiple_of(4) { i } else { base + i })
+                .map(|i| if i % 4 == 0 { i } else { base + i })
                 .sum();
             let fps: u64 = (1..=u64::from(shape.fps)).map(|i| base + i).sum();
             assert_eq!(call(base, callee.code_address()), swap + gprs + fps);

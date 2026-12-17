@@ -123,6 +123,11 @@ fn carve_poll_page(data: &mut [u8]) -> (u64, &mut [u8]) {
     (poll.as_ptr() as u64, rest)
 }
 
+fn import_word_offset(skip: usize, relro_len: usize) -> usize {
+    let padded = crate::scalar::ceil_usize(relro_len, 8).checked_mul(8).expect("aligned relro fits");
+    skip.checked_add(padded).expect("import word offset fits")
+}
+
 /// `e` sealed, encoded, read back and placed by the one new placer into executable memory: its
 /// code where it runs (a mapping's start, page-aligned), its relro part at its record's
 /// alignment in the data after it.

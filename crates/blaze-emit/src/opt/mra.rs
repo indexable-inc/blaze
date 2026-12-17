@@ -6844,7 +6844,7 @@ pub(super) mod tests {
 
             // 1. Dense bitset fixed-point reference oracle.
             let n_global = global_to_vreg.len();
-            let words_per_block = n_global.div_ceil(64);
+            let words_per_block = n_global / 64 + usize::from(n_global & 63 != 0);
             let total_words = n_blocks * words_per_block;
             let empty_bits = || {
                 let mut bits = Vec::with_capacity_in(total_words, alloc);

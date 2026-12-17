@@ -154,7 +154,7 @@ const fn counter_field(pn: u32) -> u32 {
 #[inline]
 const fn signed_field(value: i32, sign_bit: i32) -> u32 {
     assert!(value >= -sign_bit && value < sign_bit, "signed SVE immediate out of range");
-    value.cast_unsigned() & (2 * sign_bit - 1).cast_unsigned()
+    value as u32 & (2 * sign_bit - 1) as u32
 }
 
 /// `rdsvl xd, #imm6`: set `xd = imm6 * SVL_bytes` (`imm6` in `-32..=31`).

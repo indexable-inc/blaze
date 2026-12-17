@@ -387,7 +387,8 @@ mod runs {
         let view = read_record(bytes.as_slice()).expect("the record reads");
         assert_eq!(view.position_slots(), 0, "this test binder has no source-position resolver");
         let targets = view.targets();
-        let relro_at = (8 * targets).next_multiple_of(16);
+        let pairs = crate::scalar::ceil_usize(targets, 2);
+        let relro_at = pairs.checked_mul(16).expect("aligned target words fit");
         Executable::written(view.code().len(), relro_at + view.relro().len(), |code, data| {
             let (code_at, data_at) = (code.as_ptr() as u64, data.as_ptr() as u64);
             assert!(data.is_empty() || data_at % 16 == 0, "the data is 16-aligned");

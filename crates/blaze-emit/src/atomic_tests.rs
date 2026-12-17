@@ -69,7 +69,9 @@ fn function(
 }
 
 fn attrs(ty: Ty) -> MemAttrs {
-    MemAttrs::aligned(ty.bits(64).div_ceil(8).trailing_zeros() as u8)
+    let bits = ty.bits(64);
+    let bytes = bits / 8 + u32::from(bits % 8 != 0);
+    MemAttrs::aligned(bytes.trailing_zeros() as u8)
 }
 
 /// What `rmw` stores, of `old` and `v` at `width` bits (both zero-extended).

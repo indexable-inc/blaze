@@ -71,7 +71,7 @@ impl Nsaa {
     pub(crate) fn place(&mut self, ty: Ty) -> Option<Stacked> {
         let n = natural(ty)?;
         let bytes = FpAbiTarget::Aapcs64 { apple: self.os == Os::MacOs }.stack_slot(n);
-        let at = self.next.checked_next_multiple_of(bytes)?;
+        let at = crate::scalar::align_u32(self.next, bytes)?;
         self.next = at.checked_add(bytes)?;
         Some(Stacked { at, bytes })
     }

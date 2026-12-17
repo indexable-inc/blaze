@@ -101,7 +101,7 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &Desc) -> Executable {
     let exec = Executable::written(view.code().len(), POLL_PAGE_ROOM + relro_len + align + 8 + 24, |code, data| {
         let (page, rest) = carve_poll_page(data);
         let skip = (align - rest.as_ptr() as usize % align) % align;
-        let words_at = skip + relro_len.next_multiple_of(8);
+        let words_at = super::import_word_offset(skip, relro_len);
         let values = [desc as *const Desc as u64, getter as usize as u64, 0];
         for (k, value) in values.into_iter().enumerate() {
             rest[words_at + 8 * k..words_at + 8 * k + 8].copy_from_slice(&value.to_le_bytes());
