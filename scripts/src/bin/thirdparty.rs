@@ -16,6 +16,8 @@
 //! It adds nothing to the graph it counts: it starts no cargo and reads the manifests and
 //! Cargo.lock with blaze-toml (through blaze-script's `toml`), the workspace's own reader.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"thirdparty: the third-party packages each workspace crate depends on only go down, to none (docs/plan/design/bottom.md, "Also decided on 2026-11-15").
 

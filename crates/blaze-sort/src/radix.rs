@@ -164,12 +164,20 @@ struct Scatter<E: Copy> {
 
 impl<E: Copy> Scatter<E> {
     /// # Safety
-    /// `scratch` is writable for `home.len()` elements, disjoint from `home`
+    /// `scratch` is aligned and writable for `input.len()` elements, disjoint from `input`,
     /// and both buffers are exclusively available until the scatter is dropped.
     unsafe fn new(input: &mut [E], scratch: *mut E) -> Self {
         let len = input.len();
         let home = input.as_mut_ptr();
         Self { home, len, src: home, dst: scratch }
+    }
+
+    #[inline]
+    fn source(&self) -> &[E] {
+        // SAFETY: src starts as the input and changes only after a full pass
+        // initialized all len slots. Only the disjoint dst is written while
+        // this borrow lasts, and swapping the buffers requires it to end.
+        unsafe { core::slice::from_raw_parts(self.src, self.len) }
     }
 }
 
@@ -191,17 +199,21 @@ impl<E: Copy> Drop for Scatter<E> {
 ///
 /// # Safety
 ///
-/// `scratch` has room for `v.len()` values of `E`, is valid for writes and does not overlap
-/// `v`. `key` is pure (`RadixKey`'s first promise), so each pass places exactly as many keys
-/// in a digit's run as it counted: every write is inside `scratch` or `v`.
+/// `scratch` is non-null, aligned and exclusively available for `v.len()` values
+/// of `E`, disjoint from `v` and `digits`. For each position `at`, the whole
+/// computation `key(e).digit(at)` (including `Word::digit`) must return the
+/// same digit for a value and all its copies. Each run then receives exactly
+/// as many keys as counted, keeping every write inside `scratch` or `v`.
 pub(crate) unsafe fn lsd<E: Copy, W: Word>(
     v: &mut [E],
     scratch: *mut E,
     digits: &[u8],
     key: impl Fn(&E) -> W,
 ) {
-    let n = v.len();
     let Some(&first) = digits.first() else { return };
+    if v.len() < 2 || size_of::<E>() == 0 {
+        return;
+    }
     let mut counts = [0usize; 256];
     for e in v.iter() {
         counts[key(e).digit(usize::from(first))] += 1;
@@ -209,40 +221,37 @@ pub(crate) unsafe fn lsd<E: Copy, W: Word>(
     // SAFETY: the scratch contract above.
     let mut pass_buf = unsafe { Scatter::new(v, scratch) };
     for (pass, &at) in digits.iter().enumerate() {
-        let (src, dst) = (pass_buf.src, pass_buf.dst);
+        let dst = pass_buf.dst;
+        let src = pass_buf.source();
         let at = usize::from(at);
         let mut next = starts(&counts);
         let mut following = [0usize; 256];
         match digits.get(pass + 1) {
             Some(&then) => {
                 let then = usize::from(then);
-                for i in 0..n {
-                    // SAFETY: `i < n`, and `src` holds `n` initialized values (`v`, or
-                    // `scratch` after a full pass).
-                    let e = unsafe { src.add(i).read() };
+                for &e in src {
                     let k = key(&e);
                     let d = k.digit(at);
                     // SAFETY: `next[d]` is below the end of digit `d`'s run, inside `dst`'s
                     // `n` slots: the run's length is the count of the keys with digit `d`,
                     // and `key` is pure (the function's contract).
-                    unsafe { dst.add(next[d]).write(e) };
+                    unsafe { dst.wrapping_add(next[d]).write(e) };
                     next[d] += 1;
                     following[k.digit(then)] += 1;
                 }
             }
             None => {
-                for i in 0..n {
-                    // SAFETY: as above.
-                    let e = unsafe { src.add(i).read() };
+                for &e in src {
                     let d = key(&e).digit(at);
-                    // SAFETY: as above.
-                    unsafe { dst.add(next[d]).write(e) };
+                    // SAFETY: the pure key gives the same digit as counted,
+                    // so this slot is in d's run in the disjoint destination.
+                    unsafe { dst.wrapping_add(next[d]).write(e) };
                     next[d] += 1;
                 }
             }
         }
         counts = following;
-        (pass_buf.src, pass_buf.dst) = (dst, src);
+        core::mem::swap(&mut pass_buf.src, &mut pass_buf.dst);
     }
 }
 
@@ -251,7 +260,9 @@ pub(crate) unsafe fn lsd<E: Copy, W: Word>(
 ///
 /// # Safety
 ///
-/// As [`lsd`]'s.
+/// `scratch` is non-null, aligned and exclusively available for `v.len()` values
+/// of `E`, disjoint from `v`. For each position, `byte` returns the same digit
+/// for a value and all its copies during counting and scattering.
 pub(crate) unsafe fn lsd_bytes<E: Copy>(
     v: &mut [E],
     scratch: *mut E,
@@ -259,15 +270,18 @@ pub(crate) unsafe fn lsd_bytes<E: Copy>(
     byte: impl Fn(&E, usize) -> u8,
 ) {
     let n = v.len();
+    if n < 2 || size_of::<E>() == 0 {
+        return;
+    }
     // SAFETY: the scratch contract above.
     let mut pass_buf = unsafe { Scatter::new(v, scratch) };
     let mut skipped_one = false;
     for at in 0..bytes {
-        let (src, dst) = (pass_buf.src, pass_buf.dst);
+        let dst = pass_buf.dst;
+        let src = pass_buf.source();
         let mut counts = [0usize; 256];
-        for i in 0..n {
-            // SAFETY: `i < n`, and `src` holds `n` initialized values.
-            counts[usize::from(byte(unsafe { &*src.add(i) }, at))] += 1;
+        for e in src {
+            counts[usize::from(byte(e, at))] += 1;
         }
         if counts.contains(&n) {
             continue;
@@ -277,16 +291,14 @@ pub(crate) unsafe fn lsd_bytes<E: Copy>(
             continue;
         }
         let mut next = starts(&counts);
-        for i in 0..n {
-            // SAFETY: as in `lsd`.
-            let e = unsafe { src.add(i) };
-            // SAFETY: the previous pass initialized every source slot.
-            let d = usize::from(byte(unsafe { &*e }, at));
-            // SAFETY: as in `lsd`: `byte` is pure, so each run holds what it counted.
-            unsafe { ptr::copy_nonoverlapping(e, dst.add(next[d]), 1) };
+        for e in src {
+            let d = usize::from(byte(e, at));
+            // SAFETY: byte agrees with the count, so next[d] is in d's run.
+            // The destination is disjoint from the entire source slice.
+            unsafe { ptr::copy_nonoverlapping(e, dst.wrapping_add(next[d]), 1) };
             next[d] += 1;
         }
-        (pass_buf.src, pass_buf.dst) = (dst, src);
+        core::mem::swap(&mut pass_buf.src, &mut pass_buf.dst);
     }
 }
 

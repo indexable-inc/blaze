@@ -13,10 +13,10 @@
 //!
 //! One of `intern`'s two unsafe modules (the other is [`crate::typed`]), with a safe API:
 //!
-//! - [`zeroed`] reads fresh pages as a table of [`Zeroed`] types in place. The safe version
+//! - `zeroed` reads fresh pages as a table of `Zeroed` types in place. The safe version
 //!   writes every group and hash of a probe table once more each time it doubles (64 bytes a
 //!   group, as many as the copy into it), and faults in its pages before the first probe.
-//! - [`place`] is `Box::leak` into the region, without the global allocator.
+//! - `place` is `Box::leak` into the region, without the global allocator.
 //! - [`Published`] hands out the `&'static` it was given, from an atomic pointer: the safe
 //!   version is a lock or a reference count per lookup.
 //! - [`Slots`] reads committed region words as atomic pointers in place: the safe version is
@@ -119,10 +119,7 @@ pub(crate) fn claim(layout: Layout) -> NonNull<u8> {
 ///
 /// An implementor's every bit being zero is a valid, initialized value of it. Implemented here
 /// only, for the types [`zeroed`] tables are made of.
-#[cfg_attr(
-    blaze_check,
-    allow(dead_code, reason = "a model build's tables are boxes of the checker's atomics")
-)]
+#[cfg(not(blaze_check))]
 pub(crate) unsafe trait Zeroed {}
 
 // SAFETY: An `AtomicU64` has `u64`'s representation; zero is the integer 0.
@@ -139,10 +136,7 @@ unsafe impl<T> Zeroed for AtomicPtr<T> {}
 unsafe impl Zeroed for Group {}
 
 /// `len` `T`s in fresh claimed space, every byte zero, never freed.
-#[cfg_attr(
-    blaze_check,
-    allow(dead_code, reason = "a model build's tables are boxes of the checker's atomics")
-)]
+#[cfg(not(blaze_check))]
 pub(crate) fn zeroed<T: Zeroed>(len: usize) -> &'static [T] {
     let at = claim(Layout::array::<T>(len).expect("an interner table's layout")).cast::<T>();
     // SAFETY: `claim` gives `len * size_of::<T>()` committed bytes aligned for `T`, all zero
@@ -153,7 +147,7 @@ pub(crate) fn zeroed<T: Zeroed>(len: usize) -> &'static [T] {
 
 /// `value` moved into fresh claimed space, never dropped or freed: `Box::leak` without the
 /// global allocator.
-#[cfg_attr(blaze_check, allow(dead_code, reason = "a model build leaks its tables as boxes"))]
+#[cfg(not(blaze_check))]
 pub(crate) fn place<T>(value: T) -> &'static T {
     let at = claim(Layout::new::<T>()).cast::<T>();
     // SAFETY: `at` is committed, aligned for `T`, room for one, claimed by this call alone and
@@ -197,19 +191,18 @@ impl<T: 'static> Published<T> {
         Published { at: AtomicPtr::new(core::ptr::null_mut()), _shares: PhantomData }
     }
 
-    /// What was stored last, as `order` sees it; `None` before the first store.
+    /// The published value, or `None` if no store is visible yet.
     #[inline]
-    pub(crate) fn load(&self, order: Ordering) -> Option<&'static T> {
-        let at = self.at.load(order);
-        // SAFETY: `at` is null or was a `&'static T` (`store` takes nothing else), so it points
-        // at a `T` that lives, unwritten but through its own atomics, for the process. A pointer
-        // of a shorter life would be read after it was freed.
+    pub(crate) fn load(&self) -> Option<&'static T> {
+        let at = self.at.load(Ordering::Acquire);
+        // SAFETY: `at` is null or came from a shared static reference in `store`. Acquire
+        // pairs with that release, so initialization is visible before forming the reference.
         unsafe { at.as_ref() }
     }
 
     #[inline]
-    pub(crate) fn store(&self, value: &'static T, order: Ordering) {
-        self.at.store(core::ptr::from_ref(value).cast_mut(), order);
+    pub(crate) fn store(&self, value: &'static T) {
+        self.at.store(core::ptr::from_ref(value).cast_mut(), Ordering::Release);
     }
 }
 
@@ -268,7 +261,7 @@ impl<T> Slots<T> {
         let at = self.slots.at(index * SLOT).cast::<AtomicPtr<T>>();
         // SAFETY: the slot is committed (`get` checks the committed length, `ensure` commits it
         // or stops), so inside the reservation, and aligned (a page-aligned base plus a multiple
-        // of 8); committed pages are zeroed by the kernel and never decommitted while the region
+        // of the atomic pointer's size); pages start zeroed and stay committed while the region
         // lives, and zero bytes are a null `AtomicPtr` (`Zeroed`). The reference lives as long as
         // `self`. An uncommitted slot would fault.
         unsafe { at.as_ref() }
@@ -354,12 +347,13 @@ mod tests {
                                 let align = 1 << ((n + worker) % 13);
                                 let at = claim(Layout::from_size_align(size, align).unwrap());
                                 assert_eq!(at.as_ptr().addr() % align.max(LINE), 0);
-                                // SAFETY: `claim` gave `size.max(1)` committed bytes.
-                                let bytes =
-                                    unsafe { core::slice::from_raw_parts(at.as_ptr(), size) };
+                                // SAFETY: This claim owns size.max(1) initialized zero bytes
+                                // exclusively, even for a zero-sized layout.
+                                let bytes = unsafe {
+                                    core::slice::from_raw_parts_mut(at.as_ptr(), size.max(1))
+                                };
                                 assert!(bytes.iter().all(|&byte| byte == 0), "fresh space is zero");
-                                // SAFETY: as above; the bytes are this claim's alone.
-                                unsafe { at.as_ptr().write_bytes(0xa5, size.max(1)) };
+                                bytes.fill(0xa5);
                                 (at.as_ptr().addr(), size.max(1))
                             })
                             .collect::<Vec<_>>()
@@ -401,9 +395,9 @@ mod tests {
         let placed = place([7u64, 8, 9]);
         assert_eq!(*placed, [7, 8, 9]);
         let published = Published::<[u64; 3]>::new();
-        assert!(published.load(Ordering::Acquire).is_none());
-        published.store(placed, Ordering::Release);
-        assert!(std::ptr::eq(published.load(Ordering::Acquire).unwrap(), placed));
+        assert!(published.load().is_none());
+        published.store(placed);
+        assert!(std::ptr::eq(published.load().unwrap(), placed));
     }
 
     /// Slots read null until set, far apart and committed lazily.

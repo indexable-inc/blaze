@@ -77,11 +77,9 @@ pub struct ArrayQueue<T, A: Allocator> {
     one_lap: usize,
 }
 
-// SAFETY: a value moves from the thread that pushed it to the thread that pops it (`T: Send`),
-// and a slot is reached by one thread at a time, as its stamp hands it over; the ring is freed
-// in `A`, which moves with it (`A: Send`).
-unsafe impl<T: Send, A: Allocator + Send> Send for ArrayQueue<T, A> {}
-// SAFETY: as above; a `&ArrayQueue` reaches `A` only to drop the ring, under `&mut`.
+// SAFETY: a successful cursor CAS selects one writer or reader. Release/acquire
+// stamps transfer exclusive payload access between them, so only T: Send is
+// needed. Sharing the owning box shares its allocator (A: Sync).
 unsafe impl<T: Send, A: Allocator + Sync> Sync for ArrayQueue<T, A> {}
 
 impl<T> ArrayQueue<T, Global> {
@@ -146,7 +144,8 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
         // Under the model checker the atomics are not plain bytes: each is made in place.
         #[cfg(blaze_check)]
         for at in 0..cap {
-            // SAFETY: `at < cap`, inside the block just allocated for `cap` slots, written once.
+            // SAFETY: the fresh array is aligned for Slot<T> even for over-aligned
+            // ZSTs. Each index below cap is initialized once before publication.
             unsafe {
                 first.add(at).write(Slot {
                     stamp: AtomicUsize::new(0),
@@ -192,9 +191,9 @@ impl<T, A: Allocator> ArrayQueue<T, A> {
                     Ok(_) => {
                         let at = slot.value.get();
                         sync::wrote(at);
-                        // SAFETY: the tail is this push's, and the slot's stamp said the slot
-                        // was free at it: no other thread reaches the value until the stamp
-                        // below says it holds one.
+                        // SAFETY: the CAS won this turn. Acquire observed the initial
+                        // stamp or the previous pop's release. Only this push writes
+                        // through the cell before publishing the initialized value.
                         unsafe { at.write(MaybeUninit::new(value)) };
                         let publish = if plant.has(QueuePlant::RelaxedPublish) {
                             Ordering::Relaxed
@@ -363,11 +362,11 @@ impl<T, A: Allocator> Drop for ArrayQueue<T, A> {
         crate::drain_on_unwind(|| {
             for at in remaining.by_ref() {
                 let index = if first + at < self.cap { first + at } else { first + at - self.cap };
-                let value = self.buffer[index].value.get();
+                let value = self.buffer[index].value.get_mut();
                 sync::read(value);
                 // SAFETY: The ring is exclusive and each live slot occurs once. The iterator
                 // advances before drop, so a panic cannot revisit this slot.
-                unsafe { (*value).assume_init_drop() };
+                unsafe { value.assume_init_drop() };
             }
         });
     }

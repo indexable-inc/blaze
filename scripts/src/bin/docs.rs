@@ -59,6 +59,8 @@
 //! The words after "the input is not JSON:" are blaze-json's (what, line and column), not
 //! Python's; a key given twice is refused, where Python kept the last.
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},

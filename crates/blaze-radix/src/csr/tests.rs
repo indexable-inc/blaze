@@ -300,8 +300,12 @@ unsafe impl Allocator for Scratch<'_> {
         std::alloc::System.allocate(layout)
     }
 
+    /// # Safety
+    ///
+    /// `ptr` must be a live allocation from this allocator, and `layout` must fit that block.
     unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
-        // SAFETY: `ptr` came from `allocate` above, so from `System`, with this `layout`.
+        // SAFETY: Scratch forwards all allocations unchanged to System, so
+        // the caller's live block and fitting layout meet System's contract.
         unsafe { std::alloc::System.deallocate(ptr, layout) }
     }
 }

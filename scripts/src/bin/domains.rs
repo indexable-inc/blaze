@@ -48,6 +48,8 @@
 //!   when; every other is named in that section's list. So a new switch between two forms of
 //!   one cache is written down with its remover ([`env_problems`]).
 
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeMap,
     path::Path,

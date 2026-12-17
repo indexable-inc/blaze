@@ -27,9 +27,8 @@ impl Text {
 
 /// # Invariant
 ///
-/// `id` names a text of the symbol table: compiled in (`id <= STATIC`), or made by this
-/// process, which never frees it. Two symbols are one string exactly when they are
-/// one ID.
+/// `id` is nonzero. A held ID supplied by the caller may be unknown, so text and key
+/// lookups must check for a compiled-in or published record before reading it.
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub struct Symbol {
     id: NonZeroU32,
@@ -49,7 +48,7 @@ const _: () = assert!(size_of::<Option<Symbol>>() == size_of::<u32>());
 /// `str` needs no check. That is what its one unsafe operation buys: [`Symbol::as_str`] costs a
 /// range check and two loads, where checking the UTF-8 again would scan every byte of the name
 /// each time.
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "the private table preserves UTF-8 across repeated reads")]
 mod text {
     use std::sync::OnceLock;
 
@@ -96,9 +95,9 @@ mod text {
     #[inline]
     pub(super) fn str(id: u32) -> &'static str {
         let bytes = table().bytes(id);
-        // SAFETY: every value of `TABLE` is text (the module's doc): its compiled-in values are
-        // `&str`s and `intern` copies a `&str`. A value that was not would make a `&str` that is
-        // not UTF-8.
+        // SAFETY: `bytes` rejects unknown IDs. Static entries come from `str`, and the
+        // only writer, `intern`, copies a whole `str`. The ID slot's acquire load sees
+        // the initialized bytes, which stay immutable for the life of the process.
         unsafe { core::str::from_utf8_unchecked(bytes) }
     }
 
@@ -232,7 +231,8 @@ impl Symbol {
         }
         match self.order_key().cmp(&other.order_key()) {
             Ordering::Equal => self.as_str().as_bytes().cmp(other.as_str().as_bytes()),
-            unequal => unequal,
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
         }
     }
 

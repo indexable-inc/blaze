@@ -11,6 +11,8 @@
 //! files, the benchmarks' inputs) and prints to standard error; those lines stay on Rust's `std`
 //! until a test is handed bstd's capabilities (std.md, row S5b).
 
+#![forbid(unsafe_code)]
+
 pub mod bench_fixture;
 mod diff;
 #[expect(clippy::print_stderr, reason = "snapshot diagnostics belong on stderr")]

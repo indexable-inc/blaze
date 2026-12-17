@@ -27,6 +27,8 @@
 //! The registry was a hand copy of rustc 1.99's for two weeks after the pin moved to a 1.101
 //! nightly, with nine lints unknown by name (agents row `lang1100-2`).
 
+#![forbid(unsafe_code)]
+
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
 

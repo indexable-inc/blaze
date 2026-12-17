@@ -14,6 +14,8 @@
 //! check held them. Now a crate nothing uses is listed with why it may stay, a replacement is a
 //! row until its old side is deleted, and each concept names its one home.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"homes: one concept, one home (AGENTS.md rules 24 whole-ports and 30 one-concept-one-home).
 

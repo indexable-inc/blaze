@@ -4,6 +4,8 @@
 //!     blaze run -q -p scripts --bin unicode_tables -- '{"ucd": "/tmp/UCD", "version": "17.0.0"}'
 //!     blaze run -q -p scripts --bin unicode_tables -- selftest
 
+#![forbid(unsafe_code)]
+
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
 

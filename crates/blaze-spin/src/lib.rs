@@ -18,6 +18,7 @@
 //! Other non-wasm targets are refused at compile time, naming what is missing.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

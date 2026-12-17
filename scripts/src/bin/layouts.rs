@@ -17,6 +17,8 @@
 //! frozen name tables) with a test of the previous layout each time; others (blaze-kernel's
 //! tables, blaze-vfs's journal) changed their magic with none, and nothing said so.
 
+#![forbid(unsafe_code)]
+
 /// What the usage error prints.
 const DOC: &str = r#"layouts: a persisted layout's constant does not change without a test of its previous layout (rule persisted-state-round-trips).
 

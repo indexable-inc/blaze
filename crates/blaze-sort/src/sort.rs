@@ -295,11 +295,12 @@ fn fill_pairs<'b, T, P: Copy, I: Index>(
     let base = buf.ptr();
     for (at, value) in v.iter().enumerate() {
         // SAFETY: `at < n`, and the buffer has room for `2 * n` pairs.
-        unsafe { base.add(at).write((make(value), I::of(at))) };
+        unsafe { base.wrapping_add(at).write((make(value), I::of(at))) };
     }
     // SAFETY: the first `n` slots were written just now; the next `n` are the buffer's, apart
     // from them, and the borrow of `buf` keeps the buffer alive for `'b`.
-    unsafe { (core::slice::from_raw_parts_mut(base, n), base.add(n)) }
+    let pairs = unsafe { core::slice::from_raw_parts_mut(base, n) };
+    (pairs, base.wrapping_add(n))
 }
 
 /// Moves `v`'s values so that position `i` holds the value that was at `order[i]`'s index: a
@@ -317,14 +318,20 @@ fn permute<T, P: Copy, I: Index>(
 ) -> Result<(), AllocFailure> {
     let n = v.len();
     assert_eq!(order.len(), n, "blaze_sort: a permutation of {} positions for {n} values", order.len());
+    // All key calls are complete. ZSTs have no bytes to permute and retain
+    // all n drop obligations in the original slice.
+    if size_of::<T>() == 0 {
+        return Ok(());
+    }
     if const { size_of::<T>() <= size_of::<(P, I)>() && align_of::<T>() <= align_of::<(P, I)>() } {
         // SAFETY: `spare` has room for `n` pairs apart from `order` and `v`, and a `T` is no
         // larger nor more aligned than a pair, so it has room for `n` values at their
-        // alignment.
+        // alignment. Sorting only moved the n pairs with distinct original indices.
         unsafe { gather(v, order, spare.cast::<T>()) };
     } else {
         let out = RawBuf::<T, Alloc<'_>>::try_with_capacity_in(n, alloc)?;
-        // SAFETY: the buffer has room for `n` values and is its own allocation.
+        // SAFETY: the buffer has room for n values in its own allocation.
+        // Sorting only moved the n pairs with distinct original indices.
         unsafe { gather(v, order, out.ptr()) };
     }
     Ok(())
@@ -336,16 +343,17 @@ fn permute<T, P: Copy, I: Index>(
 /// each index of `0..v.len()` once (the radix sort only moves pairs), with `order.len() ==
 /// v.len()`.
 unsafe fn gather<T, P: Copy, I: Index>(v: &mut [T], order: &[(P, I)], out: *mut T) {
+    let n = v.len();
     let base = v.as_mut_ptr();
-    // SAFETY: each index read is below `n` (the caller's permutation), so each source is in
-    // `v`; every value is copied out once and the block copied back whole, so each is in `v`
-    // exactly once at the end, and nothing between can unwind.
-    unsafe {
-        for (at, pair) in order.iter().enumerate() {
-            ptr::copy_nonoverlapping(base.add(pair.1.at()), out.add(at), 1);
-        }
-        ptr::copy_nonoverlapping(out, base, v.len());
+    for (at, pair) in order.iter().enumerate() {
+        let from = base.wrapping_add(pair.1.at());
+        // SAFETY: both permutation indices are below n. The separate scratch
+        // has no drop glue, so v still owns every element until the block copy.
+        unsafe { ptr::copy_nonoverlapping(from, out.wrapping_add(at), 1) };
     }
+    // SAFETY: out contains each value once, disjoint from v. This single
+    // non-unwinding copy replaces v with the complete permutation.
+    unsafe { ptr::copy_nonoverlapping(out, base, n) };
 }
 
 /// Stable sort of `v` by `Ord`, scratch from `alloc`. For a [`RadixKey`] this is [`sort_in`]:

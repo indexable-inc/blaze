@@ -190,11 +190,10 @@ mod own {
         value: UnsafeCell<MaybeUninit<T>>,
     }
 
-    // SAFETY: a `&Once<T>` hands out `&T` to every thread (so `T: Sync`) and moves a `T` made
-    // on one thread into the cell that another may drop (so `T: Send`), as std's `OnceLock`.
+    // SAFETY: only the unique WRITING claimant writes `value` before publishing `READY` with
+    // Release. Every reader observes `READY` with Acquire before taking `&T` (requiring `T: Sync`),
+    // and the initialized `T` may be dropped on another thread under `&mut self` (requiring `T: Send`).
     unsafe impl<T: Send + Sync> Sync for Once<T> {}
-    // SAFETY: moving the cell moves its `T`.
-    unsafe impl<T: Send> Send for Once<T> {}
 
     impl<T> Default for Once<T> {
         fn default() -> Once<T> {
@@ -219,12 +218,13 @@ mod own {
         fn fill(self, value: T) -> &'a T {
             let cell = self.cell;
             core::mem::forget(self);
-            // SAFETY: this thread moved the state to `WRITING`, so no other writes the value
-            // and none reads it until the `READY` store below.
+            // SAFETY: this thread moved `state` from `EMPTY` to `WRITING`, so no other thread
+            // writes `value` and none reads it until the `READY` release store below.
             unsafe { (*cell.value.get()).write(value) };
             // Release: a reader that loads `READY` sees the value written.
             cell.state.store(READY, Ordering::Release);
-            // SAFETY: just written, and never written again.
+            // SAFETY: `value` was just initialized above and is never mutated or dropped while
+            // `&'a Once<T>` is live; the temporary `&mut T` from `write` has ended before `READY`.
             unsafe { (*cell.value.get()).assume_init_ref() }
         }
     }
@@ -246,8 +246,8 @@ mod own {
         pub fn get(&self) -> Option<&T> {
             // Acquire: pairs with the writer's `READY` release store.
             if self.state.load(Ordering::Acquire) == READY {
-                // SAFETY: `READY` is stored only after the value is written, and the value is
-                // never written again nor dropped while `&self` lives.
+                // SAFETY: `READY` is published with Release only after `value` is initialized,
+                // and `value` is never written again nor dropped while `&self` lives.
                 Some(unsafe { (*self.value.get()).assume_init_ref() })
             } else {
                 None
@@ -301,8 +301,11 @@ mod own {
 
     impl<T> Drop for Once<T> {
         fn drop(&mut self) {
-            if *self.state.get_mut() == READY {
-                // SAFETY: `READY` with `&mut self`: the value is written and nobody reads it.
+            let state = self.state.get_mut();
+            if *state == READY {
+                *state = EMPTY;
+                // SAFETY: `&mut self` guarantees exclusive access, and `state == READY` proves
+                // `value` was initialized once and not yet dropped.
                 unsafe { self.value.get_mut().assume_init_drop() };
             }
         }
@@ -321,11 +324,10 @@ mod own {
         value: UnsafeCell<T>,
     }
 
-    // SAFETY: the flag lets one thread at a time reach the value, which moves between threads
-    // with the guard's hand-over, as a mutex's (`T: Send`).
+    // SAFETY: an acquire swap reading false grants the only guard until its release store.
+    // T: Send permits hand-off, and the guard's marker requires T: Sync for shared access
+    // across threads.
     unsafe impl<T: Send> Sync for Spin<T> {}
-    // SAFETY: moving the lock moves its `T`.
-    unsafe impl<T: Send> Send for Spin<T> {}
 
     impl<T> Spin<T> {
         pub const fn new(name: &'static str, value: T) -> Spin<T> {
@@ -369,15 +371,16 @@ mod own {
         type Target = T;
 
         fn deref(&self) -> &T {
-            // SAFETY: the guard exists only while this thread holds the flag.
+            // SAFETY: this guard owns the flag until drop. Borrowing it keeps it locked
+            // and excludes mutable access through the guard for the returned lifetime.
             unsafe { &*self.lock.value.get() }
         }
     }
 
     impl<T> DerefMut for SpinGuard<'_, T> {
         fn deref_mut(&mut self) -> &mut T {
-            // SAFETY: the guard exists only while this thread holds the flag, and `&mut self`
-            // makes this the one reference through it.
+            // SAFETY: the flag excludes other guards. This exclusive borrow of the sole
+            // guard prevents aliases through it and keeps it locked for the borrow.
             unsafe { &mut *self.lock.value.get() }
         }
     }
