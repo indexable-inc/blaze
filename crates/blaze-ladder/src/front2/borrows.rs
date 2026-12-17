@@ -918,15 +918,15 @@ impl Facts for ReadBy<'_, '_> {
             return None;
         }
         let field_idx = first as usize - row.first_field + field as usize;
-        if let Some((start, len)) = row.suppressed
-            && let Ok(fi) = u32::try_from(field_idx)
-            && self
-                .facts
-                .suppressed_field_regions.as_slice()
-                .get(start as usize..start as usize + len as usize)
-                .is_some_and(|sl| sl.iter().any(|&x| x == fi))
-        {
-            return None;
+        if let Some((start, len)) = row.suppressed {
+            if let Ok(fi) = u32::try_from(field_idx) {
+                if self.facts.suppressed_field_regions.as_slice()
+                    .get(start as usize..start as usize + len as usize)
+                    .is_some_and(|sl| sl.iter().any(|&x| x == fi))
+                {
+                    return None;
+                }
+            }
         }
         row.regions.field(field_idx)
     }
@@ -1089,15 +1089,12 @@ fn trait_self_supers(
     direct.clear();
     self_outlives.clear();
     for sc in def.supertraits.iter() {
-        if let Some((sup, first)) = trait_subject(tys, sc)
-            && matches!(tys.node(first), Ok(tc::PNode::Param(0)))
-        {
+        if let Some((sup, _)) = trait_subject(tys, sc).filter(|&(_, first)| matches!(tys.node(first), Ok(tc::PNode::Param(0)))) {
             direct.push(sup.0);
-        } else if let tc::PClause::TypeOutlives { ty, region } = *sc
-            && matches!(tys.node(ty), Ok(tc::PNode::Param(0)))
-            && !matches!(region, tc::regions::Region::Late { .. })
-        {
-            self_outlives.push(region);
+        } else if let tc::PClause::TypeOutlives { ty, region } = *sc {
+            if matches!(tys.node(ty), Ok(tc::PNode::Param(0))) && !matches!(region, tc::regions::Region::Late { .. }) {
+                self_outlives.push(region);
+            }
         }
     }
     direct.sort_unstable();
@@ -1503,10 +1500,10 @@ fn partial_impls<'r, 'n, S: NamesSource<'n>>(
     shape: tc::Shape,
 ) -> Result<&'r [tc::ItemKey], ImplsUnknown> {
     let b = r.buckets.as_ref().ok_or(ImplsUnknown::NotAnswered)?;
-    if let Some(got) = b.impls_of(trait_, shape)
-        && !got.is_empty()
-    {
-        return Ok(got);
+    if let Some(got) = b.impls_of(trait_, shape) {
+        if !got.is_empty() {
+            return Ok(got);
+        }
     }
     let (candidate, why) = b.trait_gap(trait_, shape).ok_or(ImplsUnknown::NotAnswered)?;
     let mut said = Words::EMPTY;
@@ -1797,17 +1794,17 @@ fn collect_owner_param_traits<'n, 'a, S: NamesSource<'n>>(
             true
         }
     };
-    if let Some(head) = r.store.fns.get(&owner)
-        && let super::types::SelfTy::Trait(lib) = head.self_
-    {
-        let tk = checker_of(lib);
-        let lt_start = lt_pool.len();
-        if let Ok(params) = owner_regions.lifetime_params(tk) {
-            for i in 0..params.count() {
-                lt_pool.push(Some(tc::regions::Region::Param(i)));
+    if let Some(head) = r.store.fns.get(&owner) {
+        if let super::types::SelfTy::Trait(lib) = head.self_ {
+            let tk = checker_of(lib);
+            let lt_start = lt_pool.len();
+            if let Ok(params) = owner_regions.lifetime_params(tk) {
+                for i in 0..params.count() {
+                    lt_pool.push(Some(tc::regions::Region::Param(i)));
+                }
             }
+            param_traits.push((0, tk, lt_start, lt_pool.len() - lt_start));
         }
-        param_traits.push((0, tk, lt_start, lt_pool.len() - lt_start));
     }
     if let Some(p) = r.store.preds.get(&owner) {
         let tys = r.store.tys.view();
@@ -1818,34 +1815,36 @@ fn collect_owner_param_traits<'n, 'a, S: NamesSource<'n>>(
             }
         }
         for (nth, c) in p.clauses.iter().enumerate() {
-            if let Some((trait_, first)) = trait_subject(tys, c)
-                && let Ok(tc::PNode::Param(i)) = tys.node(first)
-            {
-                if Some(trait_) == langs.copy {
-                    g.param_copy.push(i);
-                } else {
-                    let lt_start = lt_pool.len();
-                    let views = match owner_views {
-                        Ok(views) => Some(views),
-                        Err(unread) => {
-                            note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's clause columns, for a parameter's trait lifetimes", unread });
-                            None
+            if let Some((trait_, first)) = trait_subject(tys, c) {
+                if let Ok(tc::PNode::Param(i)) = tys.node(first) {
+                    if Some(trait_) == langs.copy {
+                        g.param_copy.push(i);
+                    } else {
+                        let lt_start = lt_pool.len();
+                        let views = match owner_views {
+                            Ok(views) => Some(views),
+                            Err(unread) => {
+                                note_unread(&mut g.unread, FactUnread::Regions { what: "the owner's clause columns, for a parameter's trait lifetimes", unread });
+                                None
+                            }
+                        };
+                        if let Some(views) = views {
+                            if let Ok(nth_u32) = u32::try_from(nth) {
+                                if let Some(&at) = index.get().0.get(&nth_u32) {
+                                    if let Some(cv) = views.get(at) {
+                                        read_owner_clauses = true;
+                                        for &reg in cv.col.own() {
+                                            lt_pool.push(match reg {
+                                                tc::regions::Region::Static | tc::regions::Region::Param(_) => Some(reg),
+                                                tc::regions::Region::Late { .. } => None,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if let Some(views) = views
-                        && let Ok(nth_u32) = u32::try_from(nth)
-                        && let Some(&at) = index.get().0.get(&nth_u32)
-                        && let Some(cv) = views.get(at)
-                    {
-                        read_owner_clauses = true;
-                        for &reg in cv.col.own() {
-                            lt_pool.push(match reg {
-                                tc::regions::Region::Static | tc::regions::Region::Param(_) => Some(reg),
-                                tc::regions::Region::Late { .. } => None,
-                            });
-                        }
+                        param_traits.push((i, trait_, lt_start, lt_pool.len() - lt_start));
                     }
-                    param_traits.push((i, trait_, lt_start, lt_pool.len() - lt_start));
                 }
             }
         }
@@ -1999,11 +1998,12 @@ fn gather_owner_param_bounds<'n, 'a, S: NamesSource<'n>>(
                 for (at, cv) in views.iter().enumerate().rev() {
                     let index = next_view.len();
                     let mut next = None;
-                    if let Ok(tc::PNode::ExTrait(ct, args)) = tys.node(cv.col.ty())
-                        && let Ok(list) = tys.list(args)
-                        && list.first().is_some_and(|&first| matches!(tys.node(first), Ok(tc::PNode::Param(0))))
-                    {
-                        next = by_trait.insert(ct, index);
+                    if let Ok(tc::PNode::ExTrait(ct, args)) = tys.node(cv.col.ty()) {
+                        if let Ok(list) = tys.list(args) {
+                            if list.first().is_some_and(|&first| matches!(tys.node(first), Ok(tc::PNode::Param(0)))) {
+                                next = by_trait.insert(ct, index);
+                            }
+                        }
                     }
                     next_view.push((at, next));
                 }
@@ -2189,7 +2189,7 @@ fn private_receiver(store: &super::heads::Store<'_>, key: tc::ItemKey) -> Option
     }
     let ih = store.impls.get(&f.container?)?;
     let public = super::head_text::after_outer_trivia(f.text).strip_prefix("pub")
-        .is_some_and(|tail| tail.as_bytes().first().is_none_or(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b'/'));
+        .is_some_and(|tail| tail.as_bytes().first().map_or(true, |b| b.is_ascii_whitespace() || *b == b'(' || *b == b'/'));
     if ih.trait_.is_some() || public {
         return None;
     }
@@ -2448,40 +2448,43 @@ impl Drop for ViewFlight<'_> {
 
 fn method_summary<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method, scratch: Alloc<'_>) -> Result<Summary, FactUnread> {
     let key = method.key;
-    if r.store.method_views.active.is_empty() && !method.lib.is_inner()
-        && let Some(records) = r.names.obligation_records()
-        && !records.method_views_active().get()
-        && let Some((views, langs, lang_id, frame)) = records.method_views(r.index.scope())
-        && let Some(snapshot) = records.solver_snapshot(r.names.impl_tables())
-    {
-        let _flight = ViewFlight(records.method_views_active());
-        _flight.0.set(true);
-        let pinned = views.entries.pin();
-        let incoherent = records.incoherent_crates().map(|(_, id)| id);
-        // Lowering heads directly and importing them produce different read
-        // sets. A hostless refusal must not stand for a host-backed expansion.
-        let identity = (snapshot, lang_id, incoherent, key, r.store.seeds.is_some(), r.store.sources.is_some());
-        let entry = pinned.get_or_insert(identity, ViewCell::new());
-        let mut produced = None;
-        let cached = entry.get_or_init(|| {
-            let result = shared_view(r, method, records, langs, frame, views.alloc, scratch);
-            let publish = match &result {
-                Ok((summary, true)) => Some(summary.clone()),
-                Ok((_, false)) | Err(_) => None,
-            };
-            produced = Some(result);
-            publish
-        });
-        if let Some(result) = produced {
-            return result.map(|(summary, _)| summary);
-        }
-        if let Some(summary) = cached {
-            for &read in &summary.reads {
-                r.names.impls_read(read);
+    if r.store.method_views.active.is_empty() && !method.lib.is_inner() {
+        if let Some(records) = r.names.obligation_records() {
+            if !records.method_views_active().get() {
+                if let Some((views, langs, lang_id, frame)) = records.method_views(r.index.scope()) {
+                    if let Some(snapshot) = records.solver_snapshot(r.names.impl_tables()) {
+                        let _flight = ViewFlight(records.method_views_active());
+                        _flight.0.set(true);
+                        let pinned = views.entries.pin();
+                        let incoherent = records.incoherent_crates().map(|(_, id)| id);
+                        // Lowering heads directly and importing them produce different read
+                        // sets. A hostless refusal must not stand for a host-backed expansion.
+                        let identity = (snapshot, lang_id, incoherent, key, r.store.seeds.is_some(), r.store.sources.is_some());
+                        let entry = pinned.get_or_insert(identity, ViewCell::new());
+                        let mut produced = None;
+                        let cached = entry.get_or_init(|| {
+                            let result = shared_view(r, method, records, langs, frame, views.alloc, scratch);
+                            let publish = match &result {
+                                Ok((summary, true)) => Some(summary.clone()),
+                                Ok((_, false)) | Err(_) => None,
+                            };
+                            produced = Some(result);
+                            publish
+                        });
+                        if let Some(result) = produced {
+                            return result.map(|(summary, _)| summary);
+                        }
+                        if let Some(summary) = cached {
+                            for &read in &summary.reads {
+                                r.names.impls_read(read);
+                            }
+                            return Ok(summary.clone());
+                        }
+                        return shared_view(r, method, records, langs, frame, views.alloc, scratch).map(|(summary, _)| summary);
+                    }
+                }
             }
-            return Ok(summary.clone());
         }
-        return shared_view(r, method, records, langs, frame, views.alloc, scratch).map(|(summary, _)| summary);
     }
     local_view(r, method, scratch)
 }
@@ -2496,12 +2499,14 @@ fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method
     let frame = r.names.unrecorded_frame();
     let local = r.store.method_views.active.is_empty() && r.store.seeds.is_none() && r.store.maps.const_text_reads.is_none()
         && (frame.is_some() || (r.names.solved().is_some() && r.store.sources.is_none()));
-    if local && let Some(hit) = r.store.method_views.local.get(&key) {
-        return Ok(hit.clone());
+    if local {
+        if let Some(hit) = r.store.method_views.local.get(&key) {
+            return Ok(hit.clone());
+        }
     }
     let alloc = ViewAlloc::global();
     let sources = r.store.sources;
-    let host: Option<&'n ViewSources<'n>> = if local && let (Some(frame), Some(inner)) = (frame, sources) {
+    let host: Option<&'n ViewSources<'n>> = if let (true, Some(frame), Some(inner)) = (local, frame, sources) {
         Some(frame.alloc(ViewSources { inner, observed: core::cell::Cell::new(false) }))
     } else {
         None
@@ -2519,7 +2524,7 @@ fn local_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Method
     r.store.sources = sources;
     assert_eq!(r.store.method_views.active.pop(), Some(key));
     let summary = Arc::new_in(result?, alloc);
-    if local && !host.is_some_and(|h| h.observed.get()) && r.names.obligation_records().is_none_or(|records| records.errors().is_empty()) {
+    if local && !host.is_some_and(|h| h.observed.get()) && r.names.obligation_records().map_or(true, |records| records.errors().is_empty()) {
         r.store.method_views.local.insert(key, summary.clone());
     }
     Ok(summary)
@@ -2531,7 +2536,7 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
 ) -> Result<(), FactUnread> using alloc: Alloc<'a> {
     const MAX_METHODS: usize = 32;
     let owner_crate = r.store.fns.get(&owner).map(|f| f.lib.crate_prefix());
-    let eligible = |m: Method| m.key != owner && owner_crate.is_none_or(|prefix| m.lib.crate_prefix() == prefix);
+    let eligible = |m: Method| m.key != owner && owner_crate.map_or(true, |prefix| m.lib.crate_prefix() == prefix);
     let mut queue = Covariant::new(Vec::new(), alloc);
     let mut slots = blaze_hash::HashMap::new_in(alloc);
     // Items are already sorted and unique. Even with more than 32 roots,
@@ -2544,12 +2549,13 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
                 out.push((k, idx, view));
             }
         }
-        if queue.len() < MAX_METHODS && r.consts.is_some() && key != owner
-            && let Some(method) = private_receiver(r.store, key)
-            && eligible(method) && !r.store.method_views.active.contains(&key)
-        {
-            slots.insert(key, queue.len());
-            queue.push(method);
+        if queue.len() < MAX_METHODS && r.consts.is_some() && key != owner {
+            if let Some(method) = private_receiver(r.store, key) {
+                if eligible(method) && !r.store.method_views.active.contains(&key) {
+                    slots.insert(key, queue.len());
+                    queue.push(method);
+                }
+            }
         }
     }
     let roots = queue.len();
@@ -2559,11 +2565,13 @@ fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         let method = queue[summaries.len()];
         let summary = method_summary(r, method, alloc)?;
         for edge in &summary.uses {
-            if queue.len() < MAX_METHODS && let Some(next) = edge.method
-                && eligible(next) && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key)
-            {
-                slots.insert(next.key, queue.len());
-                queue.push(next);
+            if queue.len() < MAX_METHODS {
+                if let Some(next) = edge.method {
+                    if eligible(next) && !slots.contains_key(&next.key) && !r.store.method_views.active.contains(&next.key) {
+                        slots.insert(next.key, queue.len());
+                        queue.push(next);
+                    }
+                }
             }
         }
         views.push(summary.direct);
@@ -2611,83 +2619,86 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
     let items: &[u128] = &work.items;
     let traits: &mut Vec<u128> = &mut work.traits;
     let selected: &mut Vec<(u128, Option<tc::Name>)> = &mut work.selected;
-    if let Some(Origin::Member { container, .. }) = r.keys.origin(owner).cloned()
-        && let Some(ih) = r.store.impls.get(&container)
-        && let Some(tr) = ih.trait_
-    {
-        let tys = r.store.tys.view();
-        let (self_shape, tc_shape) = match tys.node(ih.self_ty) {
-            Ok(tc::PNode::Adt(k, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Adt(k)), Some(tc::Shape::Adt(k))),
-            Ok(tc::PNode::Ref(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ref(m)), Some(tc::Shape::Ref(m))),
-            Ok(tc::PNode::Ptr(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ptr(m)), Some(tc::Shape::Ptr(m))),
-            Ok(tc::PNode::Tuple(l)) => {
-                let n = tys.list(l).ok().and_then(|ks| u32::try_from(ks.len()).ok());
-                (n.map(blaze_typeck::borrow_air::SelfShape::Tuple), n.map(tc::Shape::Tuple))
-            }
-            Ok(tc::PNode::Bool) => (Some(blaze_typeck::borrow_air::SelfShape::Bool), Some(tc::Shape::Bool)),
-            Ok(tc::PNode::Char) => (Some(blaze_typeck::borrow_air::SelfShape::Char), Some(tc::Shape::Char)),
-            Ok(tc::PNode::Int(i)) => (Some(blaze_typeck::borrow_air::SelfShape::Int(i)), Some(tc::Shape::Int(i))),
-            Ok(tc::PNode::Uint(u)) => (Some(blaze_typeck::borrow_air::SelfShape::Uint(u)), Some(tc::Shape::Uint(u))),
-            Ok(tc::PNode::Float(f)) => (Some(blaze_typeck::borrow_air::SelfShape::Float(f)), Some(tc::Shape::Float(f))),
-            Ok(tc::PNode::Str) => (Some(blaze_typeck::borrow_air::SelfShape::Str), Some(tc::Shape::Str)),
-            Ok(tc::PNode::Slice(_)) => (Some(blaze_typeck::borrow_air::SelfShape::Slice), Some(tc::Shape::Slice)),
-            Ok(tc::PNode::Array(..)) => (Some(blaze_typeck::borrow_air::SelfShape::Array), Some(tc::Shape::Array)),
-            Err(_) | Ok(tc::PNode::Never | tc::PNode::Record(..) | tc::PNode::Union(_) | tc::PNode::OutRef(_)
-                | tc::PNode::Pat(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
-                | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(_) | tc::PNode::Alias { .. }
-                | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
-                | tc::PNode::ConstParam(_) | tc::PNode::Dynamic(_) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
-                | tc::PNode::ExAuto(_) | tc::PNode::Foreign(_)) => (None, None),
-        };
-        if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {
-            g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
-                imp: container,
-                trait_: tr,
-                generics: ih.generics,
-                self_shape,
-                is_enclosing: true,
-            });
-            traits.push(tr.0);
-            selected.push((container.0, None));
-            // Also record unique impls of `tr`'s `Self`-supertraits for `SelfTy` (e.g.
-            // `Cloned<I>: Iterator` inside `impl DoubleEndedIterator for Cloned<I>`).
-            let mut work = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
-            let mut seen = Covariant::new(Set::new(), alloc);
-            work.push(tr);
-            seen.insert(tr);
-            while let Some(cur) = work.pop() {
-                if seen.len() >= 32 {
-                    break;
-                }
-                ensure_trait_members(r, cur, &mut g.unread, "the enclosing impl's trait or a supertrait of it");
-                let start = work.len();
-                if let Some(def) = r.store.trait_defs.probe(cur).loaded() {
-                    let tys = r.store.tys.view();
-                    for sc in def.supertraits.iter() {
-                        if let Some((sup, first)) = trait_subject(tys, sc)
-                            && matches!(tys.node(first), Ok(tc::PNode::Param(0)))
-                            && seen.insert(sup)
-                        {
-                            work.push(sup);
-                        }
+    if let Some(Origin::Member { container, .. }) = r.keys.origin(owner).cloned() {
+        if let Some(ih) = r.store.impls.get(&container) {
+            if let Some(tr) = ih.trait_ {
+                let tys = r.store.tys.view();
+                let (self_shape, tc_shape) = match tys.node(ih.self_ty) {
+                    Ok(tc::PNode::Adt(k, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Adt(k)), Some(tc::Shape::Adt(k))),
+                    Ok(tc::PNode::Ref(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ref(m)), Some(tc::Shape::Ref(m))),
+                    Ok(tc::PNode::Ptr(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ptr(m)), Some(tc::Shape::Ptr(m))),
+                    Ok(tc::PNode::Tuple(l)) => {
+                        let n = tys.list(l).ok().and_then(|ks| u32::try_from(ks.len()).ok());
+                        (n.map(blaze_typeck::borrow_air::SelfShape::Tuple), n.map(tc::Shape::Tuple))
                     }
-                }
-                for &sup in &work[start..] {
-                    if let Some(impls) = answer_impls(r, sup, tc_shape)
-                        && let &[imp] = &impls[..]
-                        && let Some(lib) = r.keys.library_in(r.names, imp)
-                        && noted(&mut g.unread, container_head(r, imp, lib, false)).is_some()
-                        && let Some(sup_ih) = r.store.impls.get(&imp)
-                    {
-                        g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
-                            imp,
-                            trait_: sup,
-                            generics: sup_ih.generics,
-                            self_shape,
-                            is_enclosing: false,
-                        });
-                        traits.push(sup.0);
-                        selected.push((imp.0, None));
+                    Ok(tc::PNode::Bool) => (Some(blaze_typeck::borrow_air::SelfShape::Bool), Some(tc::Shape::Bool)),
+                    Ok(tc::PNode::Char) => (Some(blaze_typeck::borrow_air::SelfShape::Char), Some(tc::Shape::Char)),
+                    Ok(tc::PNode::Int(i)) => (Some(blaze_typeck::borrow_air::SelfShape::Int(i)), Some(tc::Shape::Int(i))),
+                    Ok(tc::PNode::Uint(u)) => (Some(blaze_typeck::borrow_air::SelfShape::Uint(u)), Some(tc::Shape::Uint(u))),
+                    Ok(tc::PNode::Float(f)) => (Some(blaze_typeck::borrow_air::SelfShape::Float(f)), Some(tc::Shape::Float(f))),
+                    Ok(tc::PNode::Str) => (Some(blaze_typeck::borrow_air::SelfShape::Str), Some(tc::Shape::Str)),
+                    Ok(tc::PNode::Slice(_)) => (Some(blaze_typeck::borrow_air::SelfShape::Slice), Some(tc::Shape::Slice)),
+                    Ok(tc::PNode::Array(..)) => (Some(blaze_typeck::borrow_air::SelfShape::Array), Some(tc::Shape::Array)),
+                    Err(_) | Ok(tc::PNode::Never | tc::PNode::Record(..) | tc::PNode::Union(_) | tc::PNode::OutRef(_)
+                        | tc::PNode::Pat(..) | tc::PNode::FnDef(..) | tc::PNode::FnPtr(..) | tc::PNode::Closure { .. }
+                        | tc::PNode::Future(..) | tc::PNode::Coroutine { .. } | tc::PNode::Param(_) | tc::PNode::Alias { .. }
+                        | tc::PNode::Opaque(..) | tc::PNode::Infer | tc::PNode::Error | tc::PNode::ConstValue { .. }
+                        | tc::PNode::ConstParam(_) | tc::PNode::Dynamic(_) | tc::PNode::ExTrait(..) | tc::PNode::ExProj { .. }
+                        | tc::PNode::ExAuto(_) | tc::PNode::Foreign(_)) => (None, None),
+                };
+                if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {
+                    g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
+                        imp: container,
+                        trait_: tr,
+                        generics: ih.generics,
+                        self_shape,
+                        is_enclosing: true,
+                    });
+                    traits.push(tr.0);
+                    selected.push((container.0, None));
+                    // Also record unique impls of `tr`'s `Self`-supertraits for `SelfTy` (e.g.
+                    // `Cloned<I>: Iterator` inside `impl DoubleEndedIterator for Cloned<I>`).
+                    let mut work = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
+                    let mut seen = Covariant::new(Set::new(), alloc);
+                    work.push(tr);
+                    seen.insert(tr);
+                    while let Some(cur) = work.pop() {
+                        if seen.len() >= 32 {
+                            break;
+                        }
+                        ensure_trait_members(r, cur, &mut g.unread, "the enclosing impl's trait or a supertrait of it");
+                        let start = work.len();
+                        if let Some(def) = r.store.trait_defs.probe(cur).loaded() {
+                            let tys = r.store.tys.view();
+                            for sc in def.supertraits.iter() {
+                                if let Some((sup, first)) = trait_subject(tys, sc) {
+                                    if matches!(tys.node(first), Ok(tc::PNode::Param(0))) && seen.insert(sup) {
+                                        work.push(sup);
+                                    }
+                                }
+                            }
+                        }
+                        for &sup in &work[start..] {
+                            if let Some(impls) = answer_impls(r, sup, tc_shape) {
+                                if let &[imp] = &impls[..] {
+                                    if let Some(lib) = r.keys.library_in(r.names, imp) {
+                                        if noted(&mut g.unread, container_head(r, imp, lib, false)).is_some() {
+                                            if let Some(sup_ih) = r.store.impls.get(&imp) {
+                                                g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
+                                                    imp,
+                                                    trait_: sup,
+                                                    generics: sup_ih.generics,
+                                                    self_shape,
+                                                    is_enclosing: false,
+                                                });
+                                                traits.push(sup.0);
+                                                selected.push((imp.0, None));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2737,10 +2748,10 @@ fn ensure_selected_impls<'n, S: NamesSource<'n>>(
         }
         last_impl = Some(k);
         let imp = tc::ItemKey(k);
-        if let Some(lib) = r.keys.library_in(r.names, imp)
-            && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
-        {
-            noted(&mut g.unread, container_head(r, imp, lib, false));
+        if let Some(lib) = r.keys.library_in(r.names, imp) {
+            if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl)) {
+                noted(&mut g.unread, container_head(r, imp, lib, false));
+            }
         }
     }
 }
@@ -2817,11 +2828,11 @@ fn gather_transitive_trait_heads<'n, 'a, S: NamesSource<'n>>(
     while ti < traits.len() && traits.len() < 1024 {
         let tk = tc::ItemKey(traits[ti]);
         ti += 1;
-        if let Some(lib) = r.keys.library_in(r.names, tk)
-            && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait))
-        {
-            noted(&mut g.unread, container_head(r, tk, lib, true));
-            r.store.ensure_assoc_regions(r.names, r.keys, lib);
+        if let Some(lib) = r.keys.library_in(r.names, tk) {
+            if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Trait)) {
+                noted(&mut g.unread, container_head(r, tk, lib, true));
+                r.store.ensure_assoc_regions(r.names, r.keys, lib);
+            }
         }
         let stys = r.store.tys.view();
         if let Some(p) = r.store.preds.get(&tk) {
@@ -2924,10 +2935,10 @@ fn gather_alias_copy<'n, 'a, S: NamesSource<'n>>(
                 if let Some(p) = r.store.preds.get(&item) {
                     let tys = r.store.tys.view();
                     for cl in p.clauses.iter() {
-                        if let Some((sup, ty)) = trait_subject(tys, cl)
-                            && tys.node(ty).ok().and_then(copy_subject) == Some(key)
-                        {
-                            candidates.push(sup);
+                        if let Some((sup, ty)) = trait_subject(tys, cl) {
+                            if tys.node(ty).ok().and_then(copy_subject) == Some(key) {
+                                candidates.push(sup);
+                            }
                         }
                     }
                 }
@@ -3053,10 +3064,10 @@ fn gather_rpitit_metadata<'n, 'a, S: NamesSource<'n>>(
     let mut stack = Covariant::new(Vec::new(), alloc);
     for &k in &items[initial..] {
         let impl_fn = tc::ItemKey(k);
-        if !r.store.fns.contains_key(&impl_fn)
-            && let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn)
-        {
-            noted(&mut g.unread, ensure_fact(r, impl_fn, w, "an impl's fn defining a trait's `impl Trait` return"));
+        if !r.store.fns.contains_key(&impl_fn) {
+            if let Some(w) = member_fn_want(r.names, &*r.keys, impl_fn) {
+                noted(&mut g.unread, ensure_fact(r, impl_fn, w, "an impl's fn defining a trait's `impl Trait` return"));
+            }
         }
         if let Some(f) = r.store.fns.get(&impl_fn) {
             let tys = r.store.tys.view();
@@ -3124,8 +3135,10 @@ fn region_roots<'n, S: NamesSource<'n>>(
     let mut last = None;
     for &(k, name) in work.selected.iter() {
         let key = tc::ItemKey(k);
-        if let Some(n) = name && let Ok(col) = regions.impl_assoc(key, n) {
-            visit(col.ty());
+        if let Some(n) = name {
+            if let Ok(col) = regions.impl_assoc(key, n) {
+                visit(col.ty());
+            }
         }
         if last == Some(k) {
             continue;
@@ -3379,15 +3392,12 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
     if let Some((start, len)) = drop_lt_span {
         g.drop_lifetimes.push((k, start, len));
     }
-    let deref_impl = if let Some(deref_tr) = langs.deref
-        && let Some(impls) = answer_impls(r, deref_tr, tc::Shape::Adt(key))
-        && let &[imp] = &impls[..]
-    {
+    let deref_impl = langs.deref.and_then(|tr| {
+        let impls = answer_impls(r, tr, tc::Shape::Adt(key))?;
+        let &[imp] = &impls[..] else { return None };
         g.deref_impls.push((k, imp));
         Some(imp.0)
-    } else {
-        None
-    };
+    });
     let facts = AdtFacts {
         copy: copy_taken,
         drop_impl: drop_impl.unwrap_or(false),
@@ -3484,10 +3494,10 @@ fn gather_inst_drop_and_copy<'n, 'a, S: NamesSource<'n>>(
         }
         g.copy_args.truncate(kept);
         for &adt_k in owner_copy_adts {
-            if let Ok(at) = g.adts.binary_search_by_key(&adt_k, |&(ak, _)| ak)
-                && let Some((_, af)) = g.adts.as_mut_slice().get_mut(at)
-            {
-                af.copy = true;
+            if let Ok(at) = g.adts.binary_search_by_key(&adt_k, |&(ak, _)| ak) {
+                if let Some((_, af)) = g.adts.as_mut_slice().get_mut(at) {
+                    af.copy = true;
+                }
             }
         }
     }
@@ -3954,10 +3964,10 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
     if r.store.regions.made(twin_k).is_some() {
         return;
     }
-    if r.store.regions.made(source).is_none()
-        && let Some(w) = member_fn_want(r.names, &*r.keys, owner)
-    {
-        noted(unread, ensure_fact(r, owner, w, "a provided trait fn, for its `impl Trait` return's regions"));
+    if r.store.regions.made(source).is_none() {
+        if let Some(w) = member_fn_want(r.names, &*r.keys, owner) {
+            noted(unread, ensure_fact(r, owner, w, "a provided trait fn, for its `impl Trait` return's regions"));
+        }
     }
     let Some(src_filed) = r.store.regions.made(source) else {
         return;
@@ -3979,8 +3989,10 @@ fn ensure_twin_opaque_regions<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>
 
     let tys = &r.store.tys;
     let swap_one = |t: tc::PTy| -> Option<tc::PTy> {
-        if let tc::PNode::Opaque(k, args) = tys.view().node(t).ok()? && k == source {
-            return tys.intern_shared(tc::PNode::Opaque(twin_k, args)).ok();
+        if let tc::PNode::Opaque(k, args) = tys.view().node(t).ok()? {
+            if k == source {
+                return tys.intern_shared(tc::PNode::Opaque(twin_k, args)).ok();
+            }
         }
         Some(t)
     };
@@ -4116,19 +4128,20 @@ fn owner_implied_input<'n, 'a, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, owner
         }
         Err(u) => input.unread(owner.0, u),
     }
-    if let Some(Origin::Member { container, .. }) = r.keys.origin(owner)
-        && let Some(lib) = r.keys.library_in(r.names, *container)
-        && matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl))
-    {
-        let imp = *container;
-        match reader.impl_header(imp) {
-            Ok((self_col, trait_col)) => {
-                input.piece(imp.0, tys, &arity, self_col.ty(), self_col.as_slice());
-                if let Some(t) = trait_col {
-                    input.piece(imp.0, tys, &arity, t.ty(), t.as_slice());
+    if let Some(Origin::Member { container, .. }) = r.keys.origin(owner) {
+        if let Some(lib) = r.keys.library_in(r.names, *container) {
+            if matches!(r.names.detail_of(lib), Some(blaze_surface::ItemDetail::Impl)) {
+                let imp = *container;
+                match reader.impl_header(imp) {
+                    Ok((self_col, trait_col)) => {
+                        input.piece(imp.0, tys, &arity, self_col.ty(), self_col.as_slice());
+                        if let Some(t) = trait_col {
+                            input.piece(imp.0, tys, &arity, t.ty(), t.as_slice());
+                        }
+                    }
+                    Err(u) => input.unread(imp.0, u),
                 }
             }
-            Err(u) => input.unread(imp.0, u),
         }
     }
     input
@@ -4206,10 +4219,10 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
                         if seen.len() < MOST_ADTS && seen.insert(a.0) {
                             todo.push(a.0);
                         }
-                    } else if let tc::PNode::ExTrait(tr, _) | tc::PNode::ExProj { trait_: tr, .. } | tc::PNode::Alias { trait_: tr, .. } = node
-                        && traits_seen.insert(tr)
-                    {
-                        traits_found.push(tr);
+                    } else if let tc::PNode::ExTrait(tr, _) | tc::PNode::ExProj { trait_: tr, .. } | tc::PNode::Alias { trait_: tr, .. } = node {
+                        if traits_seen.insert(tr) {
+                            traits_found.push(tr);
+                        }
                     }
                     // A type the walk cannot read is the lay's refusal, by name, below.
                     if let Ok((list, last)) = children(tys, t, node) {
@@ -4222,12 +4235,12 @@ fn adt_facts_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, roots: &
             }
         }
         for &tr in traits_found.iter() {
-            if !r.store.maps.trait_lifetimes.contains_key(&tr)
-                && let Some(lib) = r.keys.library_in(r.names, tr)
-            {
-                // Refused heads have no lifetime row. Laying the field below reports the
-                // missing trait as AdtFactsRefusal and uses VarianceUnknown.
-                let _ = ensure_why(r, Want::Head(lib));
+            if !r.store.maps.trait_lifetimes.contains_key(&tr) {
+                if let Some(lib) = r.keys.library_in(r.names, tr) {
+                    // Refused heads have no lifetime row. Laying the field below reports the
+                    // missing trait as AdtFactsRefusal and uses VarianceUnknown.
+                    let _ = ensure_why(r, Want::Head(lib));
+                }
             }
         }
     }
@@ -4364,7 +4377,7 @@ fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowF
             facts.shape_refused.binary_search_by_key(&callee.0, |&(k, _)| k).ok().map(|i| facts.shape_refused[i].1)
         } else { None };
         BorrowRefused::CallUnrelated { callee, item, head, lacks, shape_why, start, end }
-    } else if refusal.form == Form::UnknownAdt && let Some(&(adt, why)) = facts.unmade().first() {
+    } else if let Some(&(adt, why)) = facts.unmade().first().filter(|_| refusal.form == Form::UnknownAdt) {
         BorrowRefused::AdtNotMade { adt: tc::ItemKey(adt), why, others: facts.unmade().len() as u32 - 1, start, end }
     } else {
         BorrowRefused::Lower(refusal)
@@ -4588,9 +4601,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     }).filter(|of| !of.is_nested(&view));
     let mut forbid_env_escape = Covariant::new(Vec::new(), alloc);
     for of in nested_inner_first(&view, alloc).iter().copied().chain(outer) {
-        let closure_usage = if plant != FactsPlant::NoClosureRequirements
-            && let FlowOf::Closure(closure) = of
-        {
+        let closure_usage = if let (true, FlowOf::Closure(closure)) = (plant != FactsPlant::NoClosureRequirements, of) {
             Some(classify_closure_env_use(closure, &view, done, r.store, &langs, &lowering, alloc))
         } else {
             None
@@ -4614,11 +4625,12 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
             let _ = show_flow(&flow, of, out);
         }
         forbid_env_escape.clear();
-        if let Some(usage) = closure_usage
-            && usage != ClosureEnvUse::FnOnceOnly
-            && let FlowOf::Closure(closure) = of
-        {
-            prepare_closure_env(closure, done, usage, externals.as_deref_mut().expect("closure flow has externals"), &mut forbid_env_escape, alloc);
+        if let Some(usage) = closure_usage {
+            if usage != ClosureEnvUse::FnOnceOnly {
+                if let FlowOf::Closure(closure) = of {
+                    prepare_closure_env(closure, done, usage, externals.as_deref_mut().expect("closure flow has externals"), &mut forbid_env_escape, alloc);
+                }
+            }
         }
         // The control (FactsPlant::NoClosureRequirements): no externals, so no requirement is
         // mapped and each outlives result stays the refusal.
@@ -4634,18 +4646,18 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     // name and those findings dropped (rule 3: never a false finding, never a pass). Move
     // findings read no region: kept. A refusal already made stands (its findings already made
     // are kept, as before, except these).
-    if let Some((c, of)) = coarse
-        && verdict.findings.iter().any(reads_regions)
-    {
-        // Order is established below, so each discarded finding costs one swap.
-        for index in (0..verdict.findings.len()).rev() {
-            if reads_regions(&verdict.findings[index]) {
-                verdict.findings.remove_swap(index);
+    if let Some((c, of)) = coarse {
+        if verdict.findings.iter().any(reads_regions) {
+            // Order is established below, so each discarded finding costs one swap.
+            for index in (0..verdict.findings.len()).rev() {
+                if reads_regions(&verdict.findings[index]) {
+                    verdict.findings.remove_swap(index);
+                }
             }
-        }
-        if verdict.refused.is_none() {
-            verdict.refused = Some(BorrowRefused::Stricter(c));
-            verdict.within = nested_range(&view, of);
+            if verdict.refused.is_none() {
+                verdict.refused = Some(BorrowRefused::Stricter(c));
+                verdict.within = nested_range(&view, of);
+            }
         }
     }
     verdict.findings.sort_unstable();

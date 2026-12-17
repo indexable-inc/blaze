@@ -253,7 +253,7 @@ pub unsafe fn create_key(desc: u64, ender: u64) -> Result<(), PlaceError> {
     }
     // SAFETY: the caller guarantees a nonzero ender is a live C destructor.
     // The assertions above establish the size and alignment of the read.
-    let destructor: PthreadDtor = unsafe { core::ptr::read((&raw const ender).cast::<PthreadDtor>()) };
+    let destructor: PthreadDtor = unsafe { core::ptr::read(core::ptr::addr_of!(ender).cast::<PthreadDtor>()) };
     let mut key: blaze_sys::posix::thread::pthread_key_t = 0;
     // SAFETY: pthread writes one native key to this local and retains only
     // the destructor, which the caller keeps live for every invocation.

@@ -270,7 +270,7 @@ pub unsafe extern "C" fn stopped(stops: *const Stops, stub: u64) -> ! {
     // any lock, so nothing is flushed or unwound.
     blaze_sys::posix::signal::exit_now(OTHER_THREAD_STATUS);
     #[cfg(windows)]
-    blaze_sys::windows::threading::exit_process(OTHER_THREAD_STATUS.cast_unsigned());
+    blaze_sys::windows::threading::exit_process(u32::from_ne_bytes(OTHER_THREAD_STATUS.to_ne_bytes()));
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -322,7 +322,7 @@ mod tests {
         // SAFETY: both are C-convention functions of one pointer argument (the second word is
         // not read); `stops_at_41` is given this `Stops`, which it passes to `stopped` under
         // this `run`.
-        let (plain, stub) = unsafe { (stops.run(returns as *const () as usize, 0, 0), stops.run(stops_at_41 as *const () as usize, (&raw const stops) as usize, 0)) };
+        let (plain, stub) = unsafe { (stops.run(returns as *const () as usize, 0, 0), stops.run(stops_at_41 as *const () as usize, core::ptr::addr_of!(stops) as usize, 0)) };
         let (plain, stub) = (plain.expect("an AArch64 host"), stub.expect("an AArch64 host"));
         assert_eq!((plain.value as i32, plain.stopped), (7, 0));
         assert_eq!((stub.value, stub.stopped), (41, 1));

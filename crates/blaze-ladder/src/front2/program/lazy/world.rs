@@ -4,7 +4,8 @@ use core::alloc::Allocator;
 use core::borrow::Borrow;
 
 use blaze_build::compiled_world::{
-    CheckedBodyRow, CompiledWorldBuf, CompiledWorldView, FnEmitView, WorldConstId,
+    AdtRow, CalleeRefRow, CheckedBodyRow, CompiledWorldBuf, CompiledWorldView, ConstRow,
+    FnEmitView, OpaqueRow, OutlineRow, TableView, WorldAdtId, WorldConstId,
     WorldFnId, WorldFormatError, WorldItemId, WorldOpaqueId,
 };
 use blaze_own::{Alloc, SharedAlloc, Vec};
@@ -104,17 +105,40 @@ impl<'w> SharedWorld<'w> {
 // Checked edges exist before AIR. Take just their validated span and the two
 // lookup columns so the iterator can outlive the borrow of the bridge.
 macro_rules! edges {
-    ($name:ident, $body:ident, $start:ident, $len:ident, $refs:ident.$id:tt, $rows:ident.$item:ident) => {
-        pub fn $name(&self, id: WorldFnId) -> impl Iterator<Item = ItemKey> + 'w + use<'w> {
-            let (body, refs, rows, outlines) = read!(self.image, v =>
-                (v.$body(id), v.$refs(), v.$rows(), v.outlines()));
-            body.into_iter().flat_map(|row| row.$start..row.$start + row.$len).map_while(move |i| {
-                let target = refs.get(i)?.$id;
-                Some(ItemKey(outlines.get(rows.get(target)?.$item)?.item_key))
-            })
+    ($name:ident, $iter:ident, $body:ident, $start:ident, $len:ident,
+     $refs:ident.$id:tt: $ref_ty:ident, $rows:ident.$item:ident: $row_ty:ident) => {
+        pub struct $iter<'w> {
+            span: core::ops::Range<u32>,
+            refs: TableView<'w, $ref_ty>,
+            rows: TableView<'w, $row_ty>,
+            outlines: TableView<'w, OutlineRow>,
+        }
+
+        impl Iterator for $iter<'_> {
+            type Item = ItemKey;
+
+            fn next(&mut self) -> Option<ItemKey> {
+                let target = self.refs.get(self.span.next()?)?.$id;
+                Some(ItemKey(self.outlines.get(self.rows.get(target)?.$item)?.item_key))
+            }
+        }
+
+        impl<'w> WorldBridge<'w> {
+            pub fn $name(&self, id: WorldFnId) -> $iter<'w> {
+                let (body, refs, rows, outlines) = read!(self.image, v =>
+                    (v.$body(id), v.$refs(), v.$rows(), v.outlines()));
+                let span = body.map_or(0..0, |row| row.$start..row.$start + row.$len);
+                $iter { span, refs, rows, outlines }
+            }
         }
     };
 }
+
+edges!(adts, AdtEdges, checked_body, adt_start, adt_len, fn_adt_refs.0: WorldAdtId, adts.item_id: AdtRow);
+edges!(callees, CalleeEdges, checked_body, callee_start, callee_len, fn_callee_refs.target_fn: CalleeRefRow, checked_bodies.fn_item: CheckedBodyRow);
+edges!(opaques, OpaqueEdges, checked_body, opaque_start, opaque_len, fn_opaque_refs.0: WorldOpaqueId, opaques.item_id: OpaqueRow);
+edges!(consts, ConstEdges, checked_body, const_start, const_len, fn_const_refs.0: WorldConstId, consts.item_id: ConstRow);
+edges!(air_deps, AirEdges, air_body, dep_start, dep_len, air_dep_refs.0: WorldFnId, checked_bodies.fn_item: CheckedBodyRow);
 
 impl<'w> WorldBridge<'w> {
     fn new(image: &WorldImage<'w>, alloc: Alloc<'static>) -> Self {
@@ -208,12 +232,6 @@ impl<'w> WorldBridge<'w> {
         if id == u32::MAX { return None; }
         read!(self.image, v => v.opaque_bytes(WorldOpaqueId(id)))
     }
-
-    edges!(adts, checked_body, adt_start, adt_len, fn_adt_refs.0, adts.item_id);
-    edges!(callees, checked_body, callee_start, callee_len, fn_callee_refs.target_fn, checked_bodies.fn_item);
-    edges!(opaques, checked_body, opaque_start, opaque_len, fn_opaque_refs.0, opaques.item_id);
-    edges!(consts, checked_body, const_start, const_len, fn_const_refs.0, consts.item_id);
-    edges!(air_deps, air_body, dep_start, dep_len, air_dep_refs.0, checked_bodies.fn_item);
 }
 
 /// A maker can reuse an existing index or build it from borrowed world columns.
@@ -259,9 +277,7 @@ impl<'w> IntoWorldBridge<'w> for &CompiledWorldView<'w, ()> {
 
 #[test]
 fn sparse_function_ids_resolve_before_air_and_after_framing() -> Result<(), WorldFormatError> {
-    use blaze_build::compiled_world::{
-        AdtRow, AirRow, CalleeRefRow, CompiledWorldBuilder, ConstRow, HeadRow, OpaqueRow, OutlineRow,
-    };
+    use blaze_build::compiled_world::{AirRow, CompiledWorldBuilder, HeadRow};
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut builder = CompiledWorldBuilder::new_in(alloc);

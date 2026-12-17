@@ -188,7 +188,7 @@ fn local_impl_segment(text: &str) -> Option<String> {
     let at = head.match_indices("impl").map(|(i, _)| i).find(|&i| {
         let before = head[..i].chars().next_back();
         let after = head[i + 4..].chars().next();
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) && after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        before.map_or(true, |c| !(c.is_alphanumeric() || c == '_')) && after.map_or(true, |c| !(c.is_alphanumeric() || c == '_'))
     })?;
     Some(impl_shown(&head[at..]))
 }

@@ -22,7 +22,7 @@ struct Grouped;
 
 impl Par for Grouped {
     // The output buffer is supplied by blaze_scope::task::Par.
-    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::Vec<T, blaze_own::Alloc<'_>>) {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_scope::GuardedVec<'_, T>) {
         Serial.map(n, f, out);
     }
 

@@ -1348,7 +1348,7 @@ pub(super) fn use_tree(text: &str) -> &str {
     while let Some(i) = t[from..].find("use") {
         let at = from + i;
         let before = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
-        let after = bytes.get(at + 3).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+        let after = bytes.get(at + 3).map_or(true, |c| !(c.is_ascii_alphanumeric() || *c == b'_'));
         if before && after {
             return t[at + 3..].trim();
         }

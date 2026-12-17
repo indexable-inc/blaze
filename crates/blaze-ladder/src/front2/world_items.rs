@@ -589,18 +589,18 @@ impl<'w, 'n, S: NamesSource<'n>> BodyWorld<'w, 'n, S> {
     ///   is `w`'s need asked once on the store's board ([`super::asks::ask_seed`]); made, the
     ///   question is asked again at once; failed, the round's fill; refused, a gap naming it.
     pub(super) fn store_want<T>(&self, w: Want) -> Fetch<T> {
-        if let Some(seeds) = self.store.seeds
-            && self.store.asks.once()
-        {
-            use super::asks::Imported;
-            return match super::asks::ask_seed(self.store, self.keys, seeds, w) {
-                Ok(Imported::Made) => Err(Missing),
-                Ok(Imported::Read | Imported::Failed) => self.fill(Fill::Store(w)),
-                Err(refused) => {
-                    self.store.asks.take_refused();
-                    self.gap(Gap::Ask(refused))
-                }
-            };
+        if let Some(seeds) = self.store.seeds {
+            if self.store.asks.once() {
+                use super::asks::Imported;
+                return match super::asks::ask_seed(self.store, self.keys, seeds, w) {
+                    Ok(Imported::Made) => Err(Missing),
+                    Ok(Imported::Read | Imported::Failed) => self.fill(Fill::Store(w)),
+                    Err(refused) => {
+                        self.store.asks.take_refused();
+                        self.gap(Gap::Ask(refused))
+                    }
+                };
+            }
         }
         if let Some(seeds) = self.store.seeds {
             let _cost = super::tables::cost::Cost::enter_want(self.store.cost, w);
@@ -1153,15 +1153,15 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 variants: tc::AdtVariantNames::Names(&decl.variant_names),
             }));
         }
-        if let Some(local) = self.store.locals.head(item)
-            && matches!(local.kind, super::locals::LocalKind::Struct | super::locals::LocalKind::Enum | super::locals::LocalKind::Union)
-        {
-            return self.store_want(Want::Head(local.lib));
+        if let Some(local) = self.store.locals.head(item) {
+            if matches!(local.kind, super::locals::LocalKind::Struct | super::locals::LocalKind::Enum | super::locals::LocalKind::Union) {
+                return self.store_want(Want::Head(local.lib));
+            }
         }
-        if let Some(lib) = self.keys.library_in(self.names, item)
-            && matches!(self.resolver().detail(lib), Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union))
-        {
-            return self.store_want(Want::Head(lib));
+        if let Some(lib) = self.keys.library_in(self.names, item) {
+            if matches!(self.resolver().detail(lib), Some(ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union)) {
+                return self.store_want(Want::Head(lib));
+            }
         }
         Ok(None)
     }

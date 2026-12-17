@@ -661,12 +661,14 @@ fn unshadow_pty_eq(tys: blaze_typeck::PTys<'_>, a: PTy, b: PTy, real_kids: &[PTy
     const MAX_STACK: usize = 64;
     const MAX_STEPS: u32 = 256;
     let resolve = |t: PTy| -> PTy {
-        if let Ok(PNode::Param(p)) = tys.node(t)
-            && let Some(off) = p.checked_sub(SHADOW_BASE)
-            && let Ok(k) = usize::try_from(off)
-            && let Some(&real) = real_kids.get(k)
-        {
-            return real;
+        if let Ok(PNode::Param(p)) = tys.node(t) {
+            if let Some(off) = p.checked_sub(SHADOW_BASE) {
+                if let Ok(k) = usize::try_from(off) {
+                    if let Some(&real) = real_kids.get(k) {
+                        return real;
+                    }
+                }
+            }
         }
         t
     };

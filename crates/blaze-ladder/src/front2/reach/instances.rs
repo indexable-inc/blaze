@@ -413,12 +413,12 @@ impl Instances {
                 } else {
                     None
                 };
-                if let Some(lang) = hook_lang
-                    && let Some(hook_lib) = r.index.lang(lang)
-                {
-                    let hook_key = r.keys.file_asked_key(r.names, hook_lib);
-                    queue.push((hook_key, None));
-                    note_edges(&mut census.edges, source, &[(hook_key, None)], &[]);
+                if let Some(lang) = hook_lang {
+                    if let Some(hook_lib) = r.index.lang(lang) {
+                        let hook_key = r.keys.file_asked_key(r.names, hook_lib);
+                        queue.push((hook_key, None));
+                        note_edges(&mut census.edges, source, &[(hook_key, None)], &[]);
+                    }
                 }
             }
             for &shape in shapes.iter() {
@@ -543,11 +543,12 @@ impl Instances {
                         let view = r.store.tys.view();
                         let mut lowered = Covariant::new(CapVec::new(), alloc);
                         for &k in ks.0.iter() {
-                            if let Some(h) = r.store.impls.get(&checker_of(k))
-                                && h.trait_ == Some(trait_)
-                                && let Some(s) = shape_of(view, h.self_ty)
-                            {
-                                lowered.push(s);
+                            if let Some(h) = r.store.impls.get(&checker_of(k)) {
+                                if h.trait_ == Some(trait_) {
+                                    if let Some(s) = shape_of(view, h.self_ty) {
+                                        lowered.push(s);
+                                    }
+                                }
                             }
                         }
                         lowered.sort_unstable();

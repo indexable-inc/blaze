@@ -107,7 +107,7 @@ impl fmt::Display for StaticRecordError {
     }
 }
 
-impl core::error::Error for StaticRecordError {}
+impl std::error::Error for StaticRecordError {}
 
 /// What a `DataTarget::Fn` word in a static or thread-local template points at.
 pub enum StaticFnTarget<'a, 's> {
@@ -249,7 +249,7 @@ where
         for (r, reloc) in a.relocs.iter().enumerate() {
             let refused = StaticRecordError::Reloc { alloc: n as u32, reloc: r as u32 };
             let off = reloc.offset as usize;
-            if off.checked_add(8).is_none_or(|e| e > a.bytes.len()) {
+            if off.checked_add(8).map_or(true, |e| e > a.bytes.len()) {
                 return Err(refused);
             }
             let at = starts.0[n] as usize + off;

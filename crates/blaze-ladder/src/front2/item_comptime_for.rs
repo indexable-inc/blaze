@@ -122,10 +122,10 @@ trait Copy {}
             if view.item_kind[i] != ItemKind::Impl as u8 {
                 continue;
             }
-            if let Ok(idx_u32) = u32::try_from(i)
-                && let Some(receiver) = extract_impl_receiver_name(view, ItemIdx(idx_u32))
-            {
-                out.push((receiver, view.item_sig_hash[i]));
+            if let Ok(idx_u32) = u32::try_from(i) {
+                if let Some(receiver) = extract_impl_receiver_name(view, ItemIdx(idx_u32)) {
+                    out.push((receiver, view.item_sig_hash[i]));
+                }
             }
         }
         out

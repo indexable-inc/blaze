@@ -1274,9 +1274,7 @@ pub fn unmade(x: &u8) -> &u8 { x }
         if !matches!(w, Want::Fn(_) | Want::MemberFn(..) | Want::Members(_)) {
             continue;
         }
-        if let Want::Fn(lib) = w
-            && (lib == named("soft") || lib == named("unmade"))
-        {
+        if matches!(w, Want::Fn(lib) if lib == named("soft") || lib == named("unmade")) {
             continue;
         }
         let mut made = Store::new(sized, frame, a());

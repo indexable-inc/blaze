@@ -319,19 +319,19 @@ impl Gate {
     /// Round 0's walk is over: stops collecting and defers building the [`GateSet`] until a
     /// round actually inspects the gate (a clean round-0 check hashes nothing).
     pub fn freeze(&mut self, _alloc: Alloc<'static>) {
-        if matches!(self, Gate::Collecting(_))
-            && let Gate::Collecting(qs) = core::mem::replace(self, Gate::Off)
-        {
-            *self = Gate::Deferred(qs);
+        if matches!(self, Gate::Collecting(_)) {
+            if let Gate::Collecting(qs) = core::mem::replace(self, Gate::Off) {
+                *self = Gate::Deferred(qs);
+            }
         }
     }
 
     /// Builds the [`GateSet`] from the deferred round-0 prefetch questions on demand.
     pub fn materialize(&mut self, alloc: Alloc<'static>) {
-        if matches!(self, Gate::Deferred(_))
-            && let Gate::Deferred(qs) = core::mem::replace(self, Gate::Off)
-        {
-            *self = Gate::Set(GateSet::of(qs.iter().copied().map(need_of_question), alloc));
+        if matches!(self, Gate::Deferred(_)) {
+            if let Gate::Deferred(qs) = core::mem::replace(self, Gate::Off) {
+                *self = Gate::Set(GateSet::of(qs.iter().copied().map(need_of_question), alloc));
+            }
         }
     }
 

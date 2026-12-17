@@ -173,7 +173,7 @@ pub enum TypedGap {
     Record { key: ItemKey, why: CheckedRecordError },
     /// The record source failed to read the body's record (the command's store: blaze-cli
     /// engine_body_record.rs `TypedReadError`, which names the body and the store key).
-    Read { key: ItemKey, why: Box<dyn core::error::Error> },
+    Read { key: ItemKey, why: Box<dyn std::error::Error> },
 }
 
 impl core::fmt::Display for TypedGap {
@@ -188,7 +188,7 @@ impl core::fmt::Display for TypedGap {
     }
 }
 
-impl core::error::Error for TypedGap {}
+impl std::error::Error for TypedGap {}
 
 /// THE TEST DOUBLE of the typed records: today's second check, in a lazy program of its own over
 /// the same names, each body checked once when it is asked and its columns handed over. What a

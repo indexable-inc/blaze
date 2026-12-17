@@ -747,13 +747,13 @@ impl<'b, 'n, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> 
                 PClause::RowLacks { row, .. } => Some(row),
                 PClause::Const { .. } => return Err(Why::Unsupported("a `where const` condition on an associated type", Range::new(0, 0))),
             };
-            if let Some(s) = first
-                && reaches_alias(tys, s, me)?
-            {
-                return Err(Why::Unsupported(
-                    "a where clause of a generic associated type on the associated type itself (`type Out<T> where Self::Out<T>: Bound`)",
-                    Range::new(0, 0),
-                ));
+            if let Some(s) = first {
+                if reaches_alias(tys, s, me)? {
+                    return Err(Why::Unsupported(
+                        "a where clause of a generic associated type on the associated type itself (`type Out<T> where Self::Out<T>: Bound`)",
+                        Range::new(0, 0),
+                    ));
+                }
             }
         }
         out.append(mine);

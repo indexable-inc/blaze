@@ -147,12 +147,11 @@ fn is_adj_reachable(
     let mut stack: [(usize, u8); 64] = [(0, 0); 64];
     let mut sp = 0usize;
     for &next_u32 in csr_row(adj_offsets, adj, from_node) {
-        if let Ok(next) = usize::try_from(next_u32)
-            && next != from_node
-            && sp < stack.len()
-        {
-            stack[sp] = (next, max_hops - 1);
-            sp += 1;
+        if let Ok(next) = usize::try_from(next_u32) {
+            if next != from_node && sp < stack.len() {
+                stack[sp] = (next, max_hops - 1);
+                sp += 1;
+            }
         }
     }
     while sp > 0 {
@@ -165,13 +164,11 @@ fn is_adj_reachable(
             continue;
         }
         for &next_u32 in csr_row(adj_offsets, adj, cur) {
-            if let Ok(next) = usize::try_from(next_u32)
-                && next != cur
-                && next != from_node
-                && sp < stack.len()
-            {
-                stack[sp] = (next, rem - 1);
-                sp += 1;
+            if let Ok(next) = usize::try_from(next_u32) {
+                if next != cur && next != from_node && sp < stack.len() {
+                    stack[sp] = (next, rem - 1);
+                    sp += 1;
+                }
             }
         }
     }
@@ -302,10 +299,10 @@ pub fn extract_direct_calls(
         if target.space != Space::Func {
             continue;
         }
-        if let Some(&node_idx) = node_by_sym.get(&target.symbol.0)
-            && let Ok(node_u32) = u32::try_from(node_idx)
-        {
-            out.push(node_u32);
+        if let Some(&node_idx) = node_by_sym.get(&target.symbol.0) {
+            if let Ok(node_u32) = u32::try_from(node_idx) {
+                out.push(node_u32);
+            }
         }
     }
     out.sort_unstable();
@@ -487,7 +484,10 @@ fn read_keyed_section<'b, K>(
 
 fn read_fixed_section<'b, const N: usize>(r: &mut ByteReader<'b>) -> Option<&'b [[u8; N]]> {
     let len = r.len()?.checked_mul(N)?;
-    Some(r.take(len)?.as_chunks::<N>().0)
+    match blaze_own::pod::cast_slice(r.take(len)?) {
+        Ok(rows) => Some(rows),
+        Err(_) => None,
+    }
 }
 
 /// Zero-copy validates and decodes a `BLZOLT01` record into a [`CachedLtoView`].
@@ -1788,11 +1788,12 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
     }
 
     fn body(&self, id: BodyId) -> Option<blaze_lir::View<'_>> {
-        if self.allow_intra_batch
-            && let Some(b_idx) = find_body_idx(self.batch_by_sym, id.0)
-            && let Some(Some(cold_func)) = self.cold_batch_funcs.get(b_idx)
-        {
-            return Some(cold_func.view());
+        if self.allow_intra_batch {
+            if let Some(b_idx) = find_body_idx(self.batch_by_sym, id.0) {
+                if let Some(Some(cold_func)) = self.cold_batch_funcs.get(b_idx) {
+                    return Some(cold_func.view());
+                }
+            }
         }
         self.frontier.get_inline_body(&id.0).map(|ib| ib.func.view())
     }
@@ -1991,21 +1992,21 @@ fn resolve_batch_or_frontier_ref<'b, F: FrontierView + ?Sized>(
             return Err(ParLtoErr::BadRef { symbol: start_sym, what: "LTO body index", ref_id: cur_ref.0 });
         };
         let imp_refs = opt.imported_refs();
-        if let Ok(pos) = imp_refs.binary_search_by_key(&cur_ref, |r| r.caller_ref)
-            && let Some(imp) = imp_refs.get(pos)
-        {
-            if let Some(next_idx) = find_body_idx(batch_by_sym, imp.source_body.0) {
-                cur_batch = Some(next_idx);
-                cur_ref = imp.source_ref;
-                continue;
+        if let Ok(pos) = imp_refs.binary_search_by_key(&cur_ref, |r| r.caller_ref) {
+            if let Some(imp) = imp_refs.get(pos) {
+                if let Some(next_idx) = find_body_idx(batch_by_sym, imp.source_body.0) {
+                    cur_batch = Some(next_idx);
+                    cur_ref = imp.source_ref;
+                    continue;
+                }
+                if let Some(ib) = frontier.get_inline_body(&imp.source_body.0) {
+                    cur_batch = None;
+                    cur_frontier = Some(ib);
+                    cur_ref = imp.source_ref;
+                    continue;
+                }
+                return Err(ParLtoErr::UnresolvedImport { symbol: start_sym, source: imp.source_body.0 });
             }
-            if let Some(ib) = frontier.get_inline_body(&imp.source_body.0) {
-                cur_batch = None;
-                cur_frontier = Some(ib);
-                cur_ref = imp.source_ref;
-                continue;
-            }
-            return Err(ParLtoErr::UnresolvedImport { symbol: start_sym, source: imp.source_body.0 });
         }
         let Some(orig) = batch_origins.get(cur_idx) else {
             return Err(ParLtoErr::BadRef { symbol: start_sym, what: "origin body index", ref_id: cur_ref.0 });
@@ -2244,13 +2245,16 @@ fn ensure_frontier_inline_bodies<C: ExportLtoCache, R: LtoRunner>(
                 };
                 let my_scc = node_sccs.get(node_idx).copied();
                 for &callee_u32 in csr_row(adj_offsets, adj, node_idx) {
-                    if let Ok(callee_idx) = usize::try_from(callee_u32)
-                        && node_sccs.get(callee_idx).copied() != my_scc
-                        && let Some(&next_sym) = node_symbols.get(callee_idx)
-                        && (with alloc = alloc { seen.0.insert(next_sym.0) })
-                    {
-                        with alloc = alloc {
-                            next_wave.0.push(next_sym);
+                    if let Ok(callee_idx) = usize::try_from(callee_u32) {
+                        if node_sccs.get(callee_idx).copied() != my_scc {
+                            if let Some(&next_sym) = node_symbols.get(callee_idx) {
+                                let inserted = with alloc = alloc { seen.0.insert(next_sym.0) };
+                                if inserted {
+                                    with alloc = alloc {
+                                        next_wave.0.push(next_sym);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2288,17 +2292,15 @@ fn collect_post_lto_func_deps(
 ) -> Result<Vec<usize, SharedAlloc<'static>>, CodeRecordError> {
     let mut deps: Vec<usize, SharedAlloc<'static>> = Vec::new_in(shared);
     let mut push_sym = |sym: Symbol| {
-        if let Some(target_u) = find_body_idx(node_by_sym, sym.0)
-            && target_u != self_node
-        {
+        if let Some(target_u) = find_body_idx(node_by_sym, sym.0).filter(|&u| u != self_node) {
             deps.push(target_u);
         }
     };
     let mut push_ref = |ref_id: RefId| {
-        if let Some(place) = session::func_place(&view, ref_id)
-            && let Some(&BuiltCallee::Symbol(sym)) = funcs.get(place)
-        {
-            push_sym(sym);
+        if let Some(place) = session::func_place(&view, ref_id) {
+            if let Some(&BuiltCallee::Symbol(sym)) = funcs.get(place) {
+                push_sym(sym);
+            }
         }
     };
     for inst in 0..view.len() {
@@ -2370,10 +2372,10 @@ fn build_batch_pgo_par<R: LtoRunner>(
     let all_sites = persisted.site_entries();
     let all_bodies = persisted.body_entries();
     for mb in mod_bodies.iter() {
-        if let Ok(bi) = all_bodies.binary_search_by_key(&mb.id, |b| b.body)
-            && let Some(&entry) = all_bodies.get(bi)
-        {
-            sub_bodies.push(entry);
+        if let Ok(bi) = all_bodies.binary_search_by_key(&mb.id, |b| b.body) {
+            if let Some(&entry) = all_bodies.get(bi) {
+                sub_bodies.push(entry);
+            }
         }
         // Body weights survive devirtualization. Instruction offsets do not. For these
         // bodies the static table above already describes the new call sites.
@@ -2418,10 +2420,10 @@ fn ensure_batch_callee_ref(
         if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
             continue;
         }
-        if let Some(Callee::Symbol(sym)) = orig.callee_at(rec.place)
-            && sym == callee_sym
-        {
-            return u32::try_from(idx).ok().map(RefId);
+        if let Some(Callee::Symbol(sym)) = orig.callee_at(rec.place) {
+            if sym == callee_sym {
+                return u32::try_from(idx).ok().map(RefId);
+            }
         }
     }
 
@@ -2465,12 +2467,12 @@ fn find_callee_decl<'a, F: FrontierView + ?Sized>(
             }
         }
     }
-    if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok()
-        && let Some(ib) = frontier.get_inline_body(&sym.0)
-    {
-        for (t, n) in ib.declared.iter() {
-            if crate::symbols::fn_symbol_of_name(n.as_slice()) == sym {
-                return Some((*t, n.as_slice()));
+    if adj_callee_syms.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok() {
+        if let Some(ib) = frontier.get_inline_body(&sym.0) {
+            for (t, n) in ib.declared.iter() {
+                if crate::symbols::fn_symbol_of_name(n.as_slice()) == sym {
+                    return Some((*t, n.as_slice()));
+                }
             }
         }
     }
@@ -2628,11 +2630,12 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 continue;
             };
             for &callee_u32 in csr_row(adj_offsets, adj, m_orig.node_idx) {
-                if let Ok(callee_idx) = usize::try_from(callee_u32)
-                    && node_scc.get(callee_idx).copied() != Some(my_scc)
-                    && let Some(&csym) = node_symbols.get(callee_idx)
-                {
-                    adj_callee_syms.0.push(csym);
+                if let Ok(callee_idx) = usize::try_from(callee_u32) {
+                    if node_scc.get(callee_idx).copied() != Some(my_scc) {
+                        if let Some(&csym) = node_symbols.get(callee_idx) {
+                            adj_callee_syms.0.push(csym);
+                        }
+                    }
                 }
             }
         }
@@ -2644,10 +2647,10 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
         addr_taken_by_sig.0.clear();
 
         let lookup_sig_fp = |sym: Symbol| -> Option<u64> {
-            if let Some(bi) = find_body_idx(batch_by_sym, sym.0)
-                && batch_sccs.0.get(bi).copied().flatten() == Some(my_scc)
-            {
-                return batch_sig_fps.0.get(bi).copied().flatten();
+            if let Some(bi) = find_body_idx(batch_by_sym, sym.0) {
+                if batch_sccs.0.get(bi).copied().flatten() == Some(my_scc) {
+                    return batch_sig_fps.0.get(bi).copied().flatten();
+                }
             }
             if adj_callee_syms.0.binary_search_by(|s| s.0.cmp(&sym.0)).is_ok() {
                 return frontier
@@ -2673,25 +2676,25 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
             }
             if let Some(m_mb) = mod_bodies.get(m) {
                 let mv = m_mb.func.view();
-                for inst in 0..mv.len() {
-                    if mv.op(inst) == Op::FuncAddr
-                        && let Some(&rw) = mv.data.get(inst)
-                        && let Some(rec) = m_orig.orig_refs.get(RefId(rw).index())
-                        && RefKind::from_word(rec.kind) == Some(RefKind::Func)
-                        && let Some(Callee::Symbol(fsym)) = m_orig.callee_at(rec.place)
-                        && let Some(fp) = lookup_sig_fp(fsym)
-                    {
+                let mut record_address = |id: RefId| {
+                    let Some(rec) = m_orig.orig_refs.get(id.index()) else { return };
+                    if RefKind::from_word(rec.kind) != Some(RefKind::Func) {
+                        return;
+                    }
+                    let Some(Callee::Symbol(fsym)) = m_orig.callee_at(rec.place) else { return };
+                    if let Some(fp) = lookup_sig_fp(fsym) {
                         addr_taken_by_sig.0.push((fp, fsym));
+                    }
+                };
+                for inst in 0..mv.len() {
+                    if mv.op(inst) == Op::FuncAddr {
+                        if let Some(&rw) = mv.data.get(inst) {
+                            record_address(RefId(rw));
+                        }
                     }
                 }
                 for reloc in mv.data_relocs {
-                    if let Some(rec) = m_orig.orig_refs.get(RefId(reloc.target).index())
-                        && RefKind::from_word(rec.kind) == Some(RefKind::Func)
-                        && let Some(Callee::Symbol(fsym)) = m_orig.callee_at(rec.place)
-                        && let Some(fp) = lookup_sig_fp(fsym)
-                    {
-                        addr_taken_by_sig.0.push((fp, fsym));
-                    }
+                    record_address(RefId(reloc.target));
                 }
             }
         }
@@ -2801,9 +2804,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     let mut matched: [Option<Symbol>; 3] = [None; 3];
                     let mut mlen = 0usize;
                     for &(_, csym) in symbols_for_key(dyn_vt_slots.0.as_slice(), off) {
-                        if let Some(cfp) = lookup_sig_fp(csym)
-                            && cfp != call_sig_fp
-                        {
+                        if lookup_sig_fp(csym).is_some_and(|cfp| cfp != call_sig_fp) {
                             continue;
                         }
                         if let Some(slot) = matched.get_mut(mlen) {
@@ -2814,17 +2815,17 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                             break;
                         }
                     }
-                    if mlen == 1
-                        && let Some(c1) = matched[0]
-                    {
-                        guarded_syms.0.push((inst_u32, sig_id, c1, None));
-                        continue;
+                    if mlen == 1 {
+                        if let Some(c1) = matched[0] {
+                            guarded_syms.0.push((inst_u32, sig_id, c1, None));
+                            continue;
+                        }
                     }
-                    if mlen == 2
-                        && let (Some(c1), Some(c2)) = (matched[0], matched[1])
-                    {
-                        guarded_syms.0.push((inst_u32, sig_id, c1, Some(c2)));
-                        continue;
+                    if mlen == 2 {
+                        if let (Some(c1), Some(c2)) = (matched[0], matched[1]) {
+                            guarded_syms.0.push((inst_u32, sig_id, c1, Some(c2)));
+                            continue;
+                        }
                     }
                 }
 
@@ -2850,9 +2851,9 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     let Some(r1) = ensure_batch_callee_ref(mb, orig, *c1, &(*t1, n1.as_slice()), shared) else {
                         continue;
                     };
-                    if let Some((c2, t2, n2)) = second
-                        && let Some(r2) = ensure_batch_callee_ref(mb, orig, *c2, &(*t2, n2.as_slice()), shared)
-                    {
+                    if let Some(r2) = second.as_ref().and_then(|(c2, t2, n2)| {
+                        ensure_batch_callee_ref(mb, orig, *c2, &(*t2, n2.as_slice()), shared)
+                    }) {
                         targets.0.push(IndirectTarget::bimorphic(*inst_u32, r1, 50, r2, 50, *sig_id));
                     } else {
                         targets.0.push(IndirectTarget::monomorphic(*inst_u32, r1, *sig_id, 100));
@@ -2886,9 +2887,7 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                 let mut overflowed = false;
                 if let Some((None, VtableSlotOffset::Method(off), _)) = find_vtable_load_slot(view, inst) {
                     for &(_, csym) in symbols_for_key(dyn_vt_slots.0.as_slice(), off) {
-                        if let Some(cfp) = lookup_sig_fp(csym)
-                            && cfp != call_sig_fp
-                        {
+                        if lookup_sig_fp(csym).is_some_and(|cfp| cfp != call_sig_fp) {
                             continue;
                         }
                         if !defunc_cand_syms.0[cand_start..].contains(&csym) {
@@ -2936,54 +2935,54 @@ fn devirt_batch_cha_and_vtable<F: FrontierView + ?Sized>(
                     resolved_cands.0.truncate(r_start);
                 }
             }
-            if !resolved_meta.0.is_empty()
-                && let (Some(mb), Some(orig)) = (mod_bodies.get_mut(b_idx), batch_origins.get_mut(b_idx))
-            {
-                let mut ref_pool = guard(CapVec::with_capacity(resolved_cands.0.len()), alloc);
-                let mut ref_ranges = guard(CapVec::with_capacity(resolved_meta.0.len()), alloc);
-                for &(inst_u32, sig_id, start, len) in resolved_meta.0.iter() {
-                    let p_start = ref_pool.0.len();
-                    let mut all_ok = true;
-                    for (csym, tabled, name_copy) in resolved_cands.0.get(start..start + len).unwrap_or(&[]) {
-                        if let Some(r) = ensure_batch_callee_ref(
-                            mb,
-                            orig,
-                            *csym,
-                            &(*tabled, name_copy.as_slice()),
-                            shared,
-                        ) {
-                            if !ref_pool.0[p_start..].contains(&r) {
-                                ref_pool.0.push(r);
+            if !resolved_meta.0.is_empty() {
+                if let (Some(mb), Some(orig)) = (mod_bodies.get_mut(b_idx), batch_origins.get_mut(b_idx)) {
+                    let mut ref_pool = guard(CapVec::with_capacity(resolved_cands.0.len()), alloc);
+                    let mut ref_ranges = guard(CapVec::with_capacity(resolved_meta.0.len()), alloc);
+                    for &(inst_u32, sig_id, start, len) in resolved_meta.0.iter() {
+                        let p_start = ref_pool.0.len();
+                        let mut all_ok = true;
+                        for (csym, tabled, name_copy) in resolved_cands.0.get(start..start + len).unwrap_or(&[]) {
+                            if let Some(r) = ensure_batch_callee_ref(
+                                mb,
+                                orig,
+                                *csym,
+                                &(*tabled, name_copy.as_slice()),
+                                shared,
+                            ) {
+                                if !ref_pool.0[p_start..].contains(&r) {
+                                    ref_pool.0.push(r);
+                                }
+                            } else {
+                                all_ok = false;
+                                break;
                             }
+                        }
+                        let p_len = ref_pool.0.len().saturating_sub(p_start);
+                        if all_ok && p_len >= 2 {
+                            ref_ranges.0.push((inst_u32, sig_id, p_start, p_len));
                         } else {
-                            all_ok = false;
-                            break;
+                            ref_pool.0.truncate(p_start);
                         }
                     }
-                    let p_len = ref_pool.0.len().saturating_sub(p_start);
-                    if all_ok && p_len >= 2 {
-                        ref_ranges.0.push((inst_u32, sig_id, p_start, p_len));
-                    } else {
-                        ref_pool.0.truncate(p_start);
-                    }
-                }
-                if !ref_ranges.0.is_empty() {
-                    let mut sites = guard(CapVec::with_capacity(ref_ranges.0.len()), alloc);
-                    for &(inst_u32, sig_id, p_start, p_len) in ref_ranges.0.iter() {
-                        sites.0.push(
-                            DefuncSite::from_callee_set(
-                                inst_u32,
-                                sig_id,
-                                &ref_pool.0[p_start..p_start + p_len],
-                            )
-                            .with_default_policy(ClosedDefault::ColdIndirectFallback),
-                        );
-                    }
-                    let (def_func, def_stats) = defunctionalize(mb.func.view(), sites.0.as_slice(), alloc)
-                        .map_err(ExportLtoError::Optimize)?;
-                    if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
-                        renumbered.insert(mb.id);
-                        mb.func = def_func.view().to_func_in(shared);
+                    if !ref_ranges.0.is_empty() {
+                        let mut sites = guard(CapVec::with_capacity(ref_ranges.0.len()), alloc);
+                        for &(inst_u32, sig_id, p_start, p_len) in ref_ranges.0.iter() {
+                            sites.0.push(
+                                DefuncSite::from_callee_set(
+                                    inst_u32,
+                                    sig_id,
+                                    &ref_pool.0[p_start..p_start + p_len],
+                                )
+                                .with_default_policy(ClosedDefault::ColdIndirectFallback),
+                            );
+                        }
+                        let (def_func, def_stats) = defunctionalize(mb.func.view(), sites.0.as_slice(), alloc)
+                            .map_err(ExportLtoError::Optimize)?;
+                        if def_stats.sites_defunctionalized > 0 || def_stats.sites_devirt_direct > 0 {
+                            renumbered.insert(mb.id);
+                            mb.func = def_func.view().to_func_in(shared);
+                        }
                     }
                 }
             }
@@ -3261,12 +3260,14 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
             if let Ok(dv) = DatumView::read(vt_bytes.as_slice()) {
                 for ti in 0..dv.targets() {
                     let t = dv.target(ti);
-                    if t.space == Space::Func
-                        && let Some(target_b) = find_body_idx(batch_by_sym, t.symbol.0)
-                        && same_scc(b_idx, target_b)
-                        && let Some(slot) = address_taken.0.get_mut(target_b)
-                    {
-                        *slot = true;
+                    if t.space == Space::Func {
+                        if let Some(target_b) = find_body_idx(batch_by_sym, t.symbol.0) {
+                            if same_scc(b_idx, target_b) {
+                                if let Some(slot) = address_taken.0.get_mut(target_b) {
+                                    *slot = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3275,37 +3276,38 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
         for inst in 0..view.len() {
             match view.op(inst) {
                 Op::Call | Op::Invoke | Op::TailCall => {
-                    if let Some(id) = session::call_ref(&view, inst)
-                        && let Some(c_bidx) = resolve_batch_callee(b_idx, id)
-                    {
-                        if let Some(row) = direct_callees.0.get_mut(b_idx) {
-                            with alloc = alloc {
-                                row.push(c_bidx);
+                    if let Some(id) = session::call_ref(&view, inst) {
+                        if let Some(c_bidx) = resolve_batch_callee(b_idx, id) {
+                            if let Some(row) = direct_callees.0.get_mut(b_idx) {
+                                with alloc = alloc {
+                                    row.push(c_bidx);
+                                }
                             }
-                        }
-                        if let Some(callers) = intra_callers.0.get_mut(c_bidx) {
-                            with alloc = alloc {
-                                callers.push(b_idx);
+                            if let Some(callers) = intra_callers.0.get_mut(c_bidx) {
+                                with alloc = alloc {
+                                    callers.push(b_idx);
+                                }
                             }
                         }
                     }
                 }
                 Op::FuncAddr => {
-                    if let Some(&rw) = view.data.get(inst)
-                        && let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(rw))
-                        && let Some(slot) = address_taken.0.get_mut(t_bidx)
-                    {
-                        *slot = true;
+                    if let Some(&rw) = view.data.get(inst) {
+                        if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(rw)) {
+                            if let Some(slot) = address_taken.0.get_mut(t_bidx) {
+                                *slot = true;
+                            }
+                        }
                     }
                 }
                 _ => {}
             }
         }
         for reloc in view.data_relocs {
-            if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(reloc.target))
-                && let Some(slot) = address_taken.0.get_mut(t_bidx)
-            {
-                *slot = true;
+            if let Some(t_bidx) = resolve_batch_callee(b_idx, RefId(reloc.target)) {
+                if let Some(slot) = address_taken.0.get_mut(t_bidx) {
+                    *slot = true;
+                }
             }
         }
     }
@@ -3532,10 +3534,10 @@ fn rank_hot_symbols_from_heats<'a, 's>(
             if let Some(slot) = caller_bonus.0.get_mut(caller_idx) {
                 *slot = u64::saturating_add(*slot, delta);
             }
-            if let Some(max_slot) = caller_max_callee.0.get_mut(caller_idx)
-                && callee_heat > *max_slot
-            {
-                *max_slot = callee_heat;
+            if let Some(max_slot) = caller_max_callee.0.get_mut(caller_idx) {
+                if callee_heat > *max_slot {
+                    *max_slot = callee_heat;
+                }
             }
         }
 
@@ -3966,7 +3968,7 @@ struct EmitTargets<'a> {
 // Batch and frontier tables stay alive and immutable throughout one emit. Their
 // addresses are local membership keys only, never part of output order or cache keys.
 fn first_source<T>(seen: &mut Guarded<'_, CapSet<[usize; 2]>>, source: &[T]) -> bool {
-    !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr().addr(), source.len()]) })
+    !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr() as usize, source.len()]) })
 }
 
 /// First declaration wins. Only append imported symbol text when its row wins too.
@@ -4235,7 +4237,7 @@ impl CompileSession {
         let record = Vec::from_slice_in(record_tmp.as_slice(), shared);
         let mut live_target_nodes = Vec::new_in(shared);
         let mut record_live = |symbol: Symbol| {
-            if let Some(index) = live_index && let Some(node) = find_body_idx(index, symbol.0) {
+            if let Some(node) = live_index.and_then(|index| find_body_idx(index, symbol.0)) {
                 live_target_nodes.push(node);
             }
         };
@@ -4635,10 +4637,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         EmitProfile::MidOpt => Some(RuleFuel::default()),
         EmitProfile::Fast => None,
     };
-    let rewritten = if let Some(fuel) = fuel
-        && orig.traps.is_empty()
-        && matches!(machine.arch, Arch::Arm64 | Arch::X86_64)
-    {
+    let rewritten = if let Some(fuel) = fuel.filter(|_| orig.traps.is_empty() && matches!(machine.arch, Arch::Arm64 | Arch::X86_64)) {
         let colored = color_stack(input, fn_alloc)
             .map_err(|error| ParLtoErr::Verify { symbol: orig.symbol.0, error })?;
         let view = colored.as_ref().map_or(input, |func| func.view());
@@ -4681,9 +4680,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
     let loop_heat = if is_cold || is_noreturn {
         None
-    } else if !is_hot
-        && let Some(Some(cached_lh)) = pre_loop_heats_slice.get(b_idx).copied()
-    {
+    } else if let Some(Some(cached_lh)) = pre_loop_heats_slice.get(b_idx).copied().filter(|_| !is_hot) {
         Some(cached_lh)
     } else {
         Some(with alloc = fn_alloc { compute_loop_heat(view) })
@@ -4789,11 +4786,10 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 continue;
             }
             let range = view.block(block);
-            if let Some(term) = range.end.checked_sub(1)
-                && term >= range.start
-                && matches!(view.op(term), Op::Trap | Op::Unreachable | Op::Resume)
-            {
-                continue;
+            if let Some(term) = range.end.checked_sub(1) {
+                if term >= range.start && matches!(view.op(term), Op::Trap | Op::Unreachable | Op::Resume) {
+                    continue;
+                }
             }
             for at in range {
                 if !matches!(view.op(at), Op::Call | Op::Invoke | Op::TailCall)
@@ -4803,19 +4799,22 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 }
                 let Some(id) = session::call_ref(&view, at) else { continue };
                 let Some(place) = session::func_place(&view, id) else { continue };
-                if let Some(&Callee::Symbol(csym)) = resolved.funcs.as_slice().get(place)
-                    && csym != orig.symbol
-                    && let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
-                    && (node_scc_slice.get(c_node).copied() == Some(my_scc)
-                        || is_adj_reachable(
-                            adj_offsets_slice,
-                            adj_slice,
-                            orig.node_idx,
-                            c_node,
-                            max_adj_hops,
-                        ))
-                {
-                    hot_callees.push(csym);
+                if let Some(&Callee::Symbol(csym)) = resolved.funcs.as_slice().get(place) {
+                    if csym != orig.symbol {
+                        if let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0) {
+                            if node_scc_slice.get(c_node).copied() == Some(my_scc)
+                                || is_adj_reachable(
+                                    adj_offsets_slice,
+                                    adj_slice,
+                                    orig.node_idx,
+                                    c_node,
+                                    max_adj_hops,
+                                )
+                            {
+                                hot_callees.push(csym);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4834,18 +4833,21 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         for (place, callee) in resolved.funcs.iter().enumerate() {
             let &Callee::Symbol(csym) = callee else { continue };
             let Ok(place) = u32::try_from(place) else { continue };
-            if let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0)
-                && node_scc_slice.get(c_node).copied() != Some(my_scc)
-                && is_adj_reachable(adj_offsets_slice, adj_slice, orig.node_idx, c_node, max_adj_hops)
-                && let Some(clob) = clobbers_lookup.clobbers_of(c_node)
-            {
-                with alloc = fn_alloc { callee_clobbers_buf.0.push((place, clob)); }
+            if let Some(c_node) = find_body_idx(node_by_sym_ref, csym.0) {
+                if node_scc_slice.get(c_node).copied() != Some(my_scc)
+                    && is_adj_reachable(adj_offsets_slice, adj_slice, orig.node_idx, c_node, max_adj_hops)
+                {
+                    if let Some(clob) = clobbers_lookup.clobbers_of(c_node) {
+                        with alloc = fn_alloc { callee_clobbers_buf.0.push((place, clob)); }
+                    }
+                }
             }
-            if let Some(c_bidx) = find_body_idx(batch_by_sym_ref, csym.0)
-                && origins_slice.get(c_bidx).and_then(|o| node_scc_slice.get(o.node_idx).copied()) == Some(my_scc)
-                && batch_abi_slice.get(c_bidx).is_some_and(|d| d.internal_fast)
-            {
-                with alloc = fn_alloc { internal_fast_callees_buf.0.push(place); }
+            if let Some(c_bidx) = find_body_idx(batch_by_sym_ref, csym.0) {
+                if origins_slice.get(c_bidx).and_then(|o| node_scc_slice.get(o.node_idx).copied()) == Some(my_scc)
+                    && batch_abi_slice.get(c_bidx).is_some_and(|d| d.internal_fast)
+                {
+                    with alloc = fn_alloc { internal_fast_callees_buf.0.push(place); }
+                }
             }
         }
     }
@@ -4875,11 +4877,13 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
             ib_decls.push((*t, Vec::from_slice_in(n, shared)));
         }
         for f in funcs_owned.iter() {
-            if let BuiltCallee::Symbol(fsym) = *f
-                && (with alloc = fn_alloc { targets.seen_tf.0.insert(fsym) })
-                && let Some(&(t, ns)) = decl_map.0.get(&fsym)
-            {
-                ib_decls.push((t, Vec::from_slice_in(ns, shared)));
+            if let BuiltCallee::Symbol(fsym) = *f {
+                let inserted = with alloc = fn_alloc { targets.seen_tf.0.insert(fsym) };
+                if inserted {
+                    if let Some(&(t, ns)) = decl_map.0.get(&fsym) {
+                        ib_decls.push((t, Vec::from_slice_in(ns, shared)));
+                    }
+                }
             }
         }
         ib_decls.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
@@ -5029,10 +5033,10 @@ impl CachedHitSink<'_, '_, '_, '_> {
         hdr.each_func_decl(|tabled, name| {
             self.extra.record_func(row, tabled, name);
             let fsym = crate::symbols::fn_symbol_of_name(name);
-            if let Some(target) = find_body_idx(self.node_by_sym, fsym.0)
-                && let Some(slot) = self.nodes.flags_mut().get_mut(target)
-            {
-                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+            if let Some(target) = find_body_idx(self.node_by_sym, fsym.0) {
+                if let Some(slot) = self.nodes.flags_mut().get_mut(target) {
+                    slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                }
             }
         });
         hdr.each_target_static(|item| self.extra.record_static(item));
@@ -5164,9 +5168,7 @@ where
                 let Some(&row) = eligible_rows.get(u) else {
                     return (MissedLirSource::None, 0);
                 };
-                if let Some(slab) = in_memory_lir
-                    && let Some(sz) = slab.size_hint(row)
-                {
+                if let Some(sz) = in_memory_lir.and_then(|slab| slab.size_hint(row)) {
                     return (MissedLirSource::OptsInMemorySlab, u64::try_from(sz).unwrap_or(u64::MAX));
                 }
                 if let Some(sz) = reader.lir_size_hint(row) {
@@ -5224,9 +5226,7 @@ where
             let Some(&row) = eligible_rows.get(u) else {
                 continue;
             };
-            if let Some(slab) = in_memory_lir
-                && let Some(sz) = slab.size_hint(row)
-            {
+            if let Some(sz) = in_memory_lir.and_then(|slab| slab.size_hint(row)) {
                 if let Some(slot) = sources.as_mut_slice().get_mut(u) {
                     *slot = MissedLirSource::OptsInMemorySlab;
                 }
@@ -5392,13 +5392,13 @@ fn propagate_live_deps(
             slot.set(NodeFlags::LIVE_AFTER_INLINE);
         }
         let target = dedup_rep_of.get(dep).copied().flatten().unwrap_or(dep);
-        if let Some(slot) = flags.get_mut(target)
-            && slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
-        {
-            slot.set(NodeFlags::LIVE_AFTER_INLINE);
-            with alloc = alloc {
-                if seen.insert(target) {
-                    worklist.push(target);
+        if let Some(slot) = flags.get_mut(target) {
+            if slot.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED) {
+                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                with alloc = alloc {
+                    if seen.insert(target) {
+                        worklist.push(target);
+                    }
                 }
             }
         }
@@ -5468,10 +5468,10 @@ where
                                 frontier: &mut CapMap<[u8; 32], InlineBody>,
                                 deferred_meta: &mut CapMap<usize, DeferredMeta>|
      -> Result<InlineBody, ExportLtoError> {
-        if let Some(meta) = deferred_meta.get_mut(&u)
-            && let Some(ib) = meta.unkeyed_ib.take()
-        {
-            return Ok(ib);
+        if let Some(meta) = deferred_meta.get_mut(&u) {
+            if let Some(ib) = meta.unkeyed_ib.take() {
+                return Ok(ib);
+            }
         }
         if let Some(ib) = frontier.remove(&sym.0) {
             return Ok(ib);
@@ -5710,9 +5710,7 @@ where
         return Ok(scc_cached);
     }
 
-    let parallel = if let Some(reader) = sync_reader
-        && num_sccs >= 16
-    {
+    let parallel = if let Some(reader) = sync_reader.filter(|_| num_sccs >= 16) {
         Some(par_probe_ready_wave(
             runner,
             reader,
@@ -5829,10 +5827,10 @@ where
             let u = u32_idx(node_u32);
             for &callee_u32 in csr_row(adj_offsets, adj, u) {
                 let v = u32_idx(callee_u32);
-                if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx)
-                    && let Some(rc) = remaining_callers.get_mut(v)
-                {
-                    *rc = rc.saturating_sub(1);
+                if node_sccs.get(v).map(|&s| u32_idx(s)) != Some(scc_idx) {
+                    if let Some(rc) = remaining_callers.get_mut(v) {
+                        *rc = rc.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -6006,10 +6004,10 @@ fn compute_scc_depths<'a>(
         let c_start = scc_callers_offsets.get(scc_idx).copied().unwrap_or(0);
         let c_end = scc_callers_offsets.get(scc_idx.saturating_add(1)).copied().unwrap_or(c_start);
         for &caller_u32 in scc_callers.get(c_start..c_end).unwrap_or(&[]) {
-            if let Some(slot) = depths.0.get_mut(u32_idx(caller_u32))
-                && next_depth > *slot
-            {
-                *slot = next_depth;
+            if let Some(slot) = depths.0.get_mut(u32_idx(caller_u32)) {
+                if next_depth > *slot {
+                    *slot = next_depth;
+                }
             }
         }
     }
@@ -6395,25 +6393,25 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                 *slot = Some(r_scc);
             }
             let u_flags = nodes.flags().get(u).copied().unwrap_or(NodeFlags::EMPTY);
-            if u_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
-                && let Some(slot) = has_live_dup.0.get_mut(cur)
-            {
-                *slot = true;
+            if u_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE) {
+                if let Some(slot) = has_live_dup.0.get_mut(cur) {
+                    *slot = true;
+                }
             }
             let u_rem = nodes.remaining_callers().get(u).copied().unwrap_or(0);
             if !diff_sym {
-                if u_rem > 0
-                    && let Some(slot) = nodes.remaining_callers_mut().get_mut(cur)
-                {
-                    *slot = slot.saturating_add(u_rem);
+                if u_rem > 0 {
+                    if let Some(slot) = nodes.remaining_callers_mut().get_mut(cur) {
+                        *slot = slot.saturating_add(u_rem);
+                    }
                 }
-            } else if u_rem > 0
-                && let Some(slot) = has_live_dup.0.get_mut(cur)
-            {
-                // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
-                // by its callers, so any remaining caller of `u` prevents `cur` from being
-                // prematurely `ForceDeadStripped` during Stage D.
-                *slot = true;
+            } else if u_rem > 0 {
+                if let Some(slot) = has_live_dup.0.get_mut(cur) {
+                    // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
+                    // by its callers, so any remaining caller of `u` prevents `cur` from being
+                    // prematurely `ForceDeadStripped` during Stage D.
+                    *slot = true;
+                }
             }
         }
     }
@@ -6491,14 +6489,15 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
             }
             *skipped_dead_emit = skipped_dead_emit.saturating_add(1);
             out_rows.push(LtoRowResult::DeadStripped { row: dup_row, symbol: dup_sym });
-            if !diff_sym
-                && let (Some(rep_k), Some(dup_k)) = (
+            if !diff_sym {
+                if let (Some(rep_k), Some(dup_k)) = (
                     node_lto_keys.get(rep).copied().flatten(),
                     node_lto_keys.get(u).copied().flatten(),
-                )
-                && let (_, Some(buf)) = copy_cached(inline_only_lto_key(rep_k))
-            {
-                dedup_puts.push((dup_is_tc, inline_only_lto_key(dup_k), buf));
+                ) {
+                    if let (_, Some(buf)) = copy_cached(inline_only_lto_key(rep_k)) {
+                        dedup_puts.push((dup_is_tc, inline_only_lto_key(dup_k), buf));
+                    }
+                }
             }
             continue;
         }
@@ -6533,16 +6532,16 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
                     let rep_key = *rep_key;
                     let inlined_bodies = *inlined_bodies;
                     let mut chosen_key = rep_key;
-                    if !diff_sym
-                        && let Some(dk) = node_lto_keys.get(u).copied().flatten()
-                    {
-                        let dup_persist_key = emitted_lto_key(dk, rep_rec.force_emitted);
-                        if dup_persist_key != rep_key {
-                            let (true, Some(buf)) = copy_cached(rep_key) else {
-                                return Err(ExportLtoError::CacheRecordGone { key: rep_key });
-                            };
-                            dedup_puts.push((dup_is_tc, dup_persist_key, buf));
-                            chosen_key = dup_persist_key;
+                    if !diff_sym {
+                        if let Some(dk) = node_lto_keys.get(u).copied().flatten() {
+                            let dup_persist_key = emitted_lto_key(dk, rep_rec.force_emitted);
+                            if dup_persist_key != rep_key {
+                                let (true, Some(buf)) = copy_cached(rep_key) else {
+                                    return Err(ExportLtoError::CacheRecordGone { key: rep_key });
+                                };
+                                dedup_puts.push((dup_is_tc, dup_persist_key, buf));
+                                chosen_key = dup_persist_key;
+                            }
                         }
                     }
                     Some(LtoRowResult::Cached {
@@ -6569,10 +6568,10 @@ fn materialize_dedup_duplicates<'a, C: ExportLtoCache>(
         }
 
         // `rep` was Skipped (baseline `HomeCodeStore` record kept): mirror tombstone if safe.
-        if !diff_sym
-            && let Some(dk) = node_lto_keys.get(u).copied().flatten()
-        {
-            dedup_puts.push((dup_is_tc, dk, encode_lto_scc_skipped(shared)));
+        if !diff_sym {
+            if let Some(dk) = node_lto_keys.get(u).copied().flatten() {
+                dedup_puts.push((dup_is_tc, dk, encode_lto_scc_skipped(shared)));
+            }
         }
     }
 
@@ -7604,9 +7603,7 @@ fn compute_thin_lto_keys<'a>(
             }
             let csym = node_symbols.get(v).copied().unwrap_or(Symbol([0u8; 32]));
             let sum = summaries.get(v).copied().flatten();
-            let token = if let Some(s) = sum
-                && s.is_inline_candidate
-            {
+            let token = if let Some(s) = sum.filter(|s| s.is_inline_candidate) {
                 let Some(Some(v_lk)) = node_lir_keys.get(v).copied() else {
                     continue 'node;
                 };
@@ -7869,23 +7866,23 @@ fn mark_address_uses<'a>(
             let src_scc = src_node.and_then(|u| node_sccs.get(u).copied());
             for &target_row_u32 in walk.declared(r) {
                 let target_row = u32_idx(target_row_u32);
-                if let Some(&target_node_u32) = row_to_node.0.get(target_row)
-                    && target_node_u32 != u32::MAX
-                {
-                    let target_u = u32_idx(target_node_u32);
-                    if let Some(slot) = node_flags.get_mut(target_u) {
-                        if src_scc != node_sccs.get(target_u).copied() {
-                            slot.set(NodeFlags::EXTERNAL_REF);
-                        }
-                        let is_non_call_ref = match src_node {
-                            None => true,
-                            Some(src_u) => {
-                                src_u != target_u
-                                    && !has_adj_edge(adj_offsets, adj, src_u, target_u)
+                if let Some(&target_node_u32) = row_to_node.0.get(target_row) {
+                    if target_node_u32 != u32::MAX {
+                        let target_u = u32_idx(target_node_u32);
+                        if let Some(slot) = node_flags.get_mut(target_u) {
+                            if src_scc != node_sccs.get(target_u).copied() {
+                                slot.set(NodeFlags::EXTERNAL_REF);
                             }
-                        };
-                        if is_non_call_ref {
-                            slot.set(NodeFlags::ADDR_TAKEN);
+                            let is_non_call_ref = match src_node {
+                                None => true,
+                                Some(src_u) => {
+                                    src_u != target_u
+                                        && !has_adj_edge(adj_offsets, adj, src_u, target_u)
+                                }
+                            };
+                            if is_non_call_ref {
+                                slot.set(NodeFlags::ADDR_TAKEN);
+                            }
                         }
                     }
                 }
@@ -7926,16 +7923,16 @@ fn full_scc_callers<'a>(
                         if let Some(rc) = remaining_callers.get_mut(v) {
                             *rc = rc.saturating_add(1);
                         }
-                        if let Some(mark) = seen_callee_scc.0.get_mut(cs)
-                            && *mark != scc_u32
-                        {
-                            *mark = scc_u32;
-                            if let Some(d) = scc_caller_deg.0.get_mut(cs) {
-                                *d = d.saturating_add(1);
-                            }
-                            let cs_u32 = cs.saturate::<u32>();
-                            with alloc = alloc {
-                                scc_rev_edges.0.push((cs_u32, scc_u32));
+                        if let Some(mark) = seen_callee_scc.0.get_mut(cs) {
+                            if *mark != scc_u32 {
+                                *mark = scc_u32;
+                                if let Some(d) = scc_caller_deg.0.get_mut(cs) {
+                                    *d = d.saturating_add(1);
+                                }
+                                let cs_u32 = cs.saturate::<u32>();
+                                with alloc = alloc {
+                                    scc_rev_edges.0.push((cs_u32, scc_u32));
+                                }
                             }
                         }
                     }
@@ -7988,10 +7985,10 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
         let syms = nodes.symbols();
         let lirs = nodes.lir_keys();
         for u in 0..num_nodes {
-            if let (Some(&sym), Some(Some(lk))) = (syms.get(u), lirs.get(u).copied())
-                && let Some(slot) = summary_keys.0.get_mut(u)
-            {
-                *slot = Some(thin_summary_key(base, sym, lk));
+            if let (Some(&sym), Some(Some(lk))) = (syms.get(u), lirs.get(u).copied()) {
+                if let Some(slot) = summary_keys.0.get_mut(u) {
+                    *slot = Some(thin_summary_key(base, sym, lk));
+                }
             }
         }
     }
@@ -8021,10 +8018,7 @@ fn prepare_thin_schedule<'a, B: ExportLirBuilder, R: LtoRunner, C: ExportLtoCach
             }
             Ok(())
         };
-        if let Some(reader) = sync_reader
-            && num_nodes >= 16
-            && summary_base.is_some()
-        {
+        if let Some(reader) = sync_reader.filter(|_| num_nodes >= 16 && summary_base.is_some()) {
             let hits = runner.par_map(num_nodes, shared, |u, _scratch| {
                 probe_thin_summary(keys.get(u).copied().flatten(), |key, visit| {
                     reader.get_slice_with(key, visit)
@@ -8183,15 +8177,16 @@ where
         // encode_forest writes a u32 root count after the u128 item key,
         // followed by a node count and at least one u32 reference per root.
         let name = walk.name(row);
-        if let Some(forest) = name.get(16..)
-            && let Some(count) = ByteReader::new(forest).u32()
-            && count != 0 && u32_idx(count) <= forest.len().saturating_sub(8) / 4
-        {
-            flags.set(NodeFlags::GENERIC);
-            // A direct call edge cannot disprove a simultaneous FuncAddr,
-            // and root_from may have no declared edge at all. Share only
-            // compilation work. Preserve each nominal ABI and live row.
-            flags.set(NodeFlags::EXTERNAL_REF | NodeFlags::LIVE_AFTER_INLINE);
+        if let Some(forest) = name.get(16..) {
+            if let Some(count) = ByteReader::new(forest).u32() {
+                if count != 0 && u32_idx(count) <= forest.len().saturating_sub(8) / 4 {
+                    flags.set(NodeFlags::GENERIC);
+                    // A direct call edge cannot disprove a simultaneous FuncAddr,
+                    // and root_from may have no declared edge at all. Share only
+                    // compilation work. Preserve each nominal ABI and live row.
+                    flags.set(NodeFlags::EXTERNAL_REF | NodeFlags::LIVE_AFTER_INLINE);
+                }
+            }
         }
         with alloc = alloc {
             nodes.push(NodeRow {
@@ -8438,14 +8433,14 @@ where
                 for &u in missed_nodes.0.iter() {
                     for &callee_u32 in csr_row(adj_offsets, adj, u) {
                         let v = u32_idx(callee_u32);
-                        if v != u
-                            && summaries.0.get(v).copied().flatten().is_some_and(|s| s.is_inline_candidate)
-                            && let Some(mark) = needed_callee_mark.0.get_mut(v)
-                            && !*mark
-                        {
-                            *mark = true;
-                            with alloc = alloc {
-                                needed_callees.0.push(v);
+                        if v != u && summaries.0.get(v).copied().flatten().is_some_and(|s| s.is_inline_candidate) {
+                            if let Some(mark) = needed_callee_mark.0.get_mut(v) {
+                                if !*mark {
+                                    *mark = true;
+                                    with alloc = alloc {
+                                        needed_callees.0.push(v);
+                                    }
+                                }
                             }
                         }
                     }
@@ -8462,13 +8457,14 @@ where
                     let Some(&row) = eligible_rows.get(u) else {
                         continue;
                     };
-                    if !thin_lir_slab.has_row(row)
-                        && let Some(slot) = seen_load.0.get_mut(u)
-                        && !*slot
-                    {
-                        *slot = true;
-                        with alloc = alloc {
-                            extra_to_load.0.push(u);
+                    if !thin_lir_slab.has_row(row) {
+                        if let Some(slot) = seen_load.0.get_mut(u) {
+                            if !*slot {
+                                *slot = true;
+                                with alloc = alloc {
+                                    extra_to_load.0.push(u);
+                                }
+                            }
                         }
                     }
                 }
@@ -8736,8 +8732,10 @@ where
                             break;
                         }
                     }
-                    if any_anc && let Some(slot) = has_missed_ancestor.0.get_mut(cs) {
-                        *slot = true;
+                    if any_anc {
+                        if let Some(slot) = has_missed_ancestor.0.get_mut(cs) {
+                            *slot = true;
+                        }
                     }
                 }
 
@@ -8772,10 +8770,11 @@ where
                                 if callee_scc != scc_idx
                                     && scc_cached.0.get(callee_scc).copied().unwrap_or(false)
                                     && nodes.flags().get(callee_idx).is_some_and(|f| f.has(NodeFlags::HAS_INLINE_BODY))
-                                    && let Some(&csym) = nodes.symbols().get(callee_idx)
                                 {
-                                    with alloc = alloc {
-                                        cached_callee_seeds.0.push(csym);
+                                    if let Some(&csym) = nodes.symbols().get(callee_idx) {
+                                        with alloc = alloc {
+                                            cached_callee_seeds.0.push(csym);
+                                        }
                                     }
                                 }
                             }
@@ -8985,9 +8984,7 @@ where
 
     // Propagate liveness from folded pre-emit dedup duplicates to their representatives (and for
     // skipped representatives, mark duplicate `adj` callees live first) BEFORE Phase D!
-    if let Some(ref plan) = dedup_plan
-        && plan.folded_count > 0
-    {
+    if let Some(plan) = dedup_plan.as_ref().filter(|plan| plan.folded_count > 0) {
         for u in 0..num_nodes {
             let Some(rep) = plan.rep_of.0.get(u).copied().flatten() else {
                 continue;
@@ -9003,10 +9000,10 @@ where
                     if let Some(slot) = nflags.get_mut(c) {
                         slot.set(NodeFlags::LIVE_AFTER_INLINE);
                     }
-                    if let Some(c_rep) = plan.rep_of.0.get(c).copied().flatten()
-                        && let Some(slot) = nflags.get_mut(c_rep)
-                    {
-                        slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                    if let Some(c_rep) = plan.rep_of.0.get(c).copied().flatten() {
+                        if let Some(slot) = nflags.get_mut(c_rep) {
+                            slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                        }
                     }
                 }
             }
@@ -9019,9 +9016,10 @@ where
             let rep_flags = nodes.flags().get(rep).copied().unwrap_or(NodeFlags::EMPTY);
             if rep_flags.has(NodeFlags::DEFERRED | NodeFlags::DEFERRED_CACHED)
                 && u_flags.has(NodeFlags::ROOT | NodeFlags::ADDR_TAKEN | NodeFlags::LIVE_AFTER_INLINE)
-                && let Some(slot) = nodes.flags_mut().get_mut(rep)
             {
-                slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                if let Some(slot) = nodes.flags_mut().get_mut(rep) {
+                    slot.set(NodeFlags::LIVE_AFTER_INLINE);
+                }
             }
         }
     }
@@ -9071,9 +9069,7 @@ where
     }
 
     // Materialize all pre-emit LIR deduped duplicates deterministically from their representatives.
-    if let Some(ref plan) = dedup_plan
-        && plan.folded_count > 0
-    {
+    if let Some(plan) = dedup_plan.as_ref().filter(|plan| plan.folded_count > 0) {
         materialize_dedup_duplicates(
             num_nodes,
             eligible_rows,
@@ -10195,11 +10191,12 @@ mod tests {
         let mut builder = TwoBuilder { build_ws: &build_ws_lir, build_cold: &build_cold_lir };
 
         let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
-            if row == r_ws
-                && let Some(&idx) = node_by_sym.get(&sym_cold.0)
-                && let Ok(u) = u32::try_from(idx)
-            {
-                out.push(u);
+            if row == r_ws {
+                if let Some(&idx) = node_by_sym.get(&sym_cold.0) {
+                    if let Ok(u) = u32::try_from(idx) {
+                        out.push(u);
+                    }
+                }
             }
         };
 
@@ -10999,11 +10996,12 @@ mod tests {
             } else {
                 None
             };
-            if let Some(sym) = target
-                && let Some(&idx) = node_by_sym.get(&sym.0)
-                && let Ok(u) = u32::try_from(idx)
-            {
-                out.push(u);
+            if let Some(sym) = target {
+                if let Some(&idx) = node_by_sym.get(&sym.0) {
+                    if let Ok(u) = u32::try_from(idx) {
+                        out.push(u);
+                    }
+                }
             }
         };
         let row_inlined = |results: &[LtoRowResult], target_row: usize| -> Option<usize> {
@@ -11837,11 +11835,12 @@ mod tests {
             |row, node_by_sym, calls, scratch| with alloc = scratch {
                 calls.clear();
                 // Only `extra_caller -> leaf_v2` is a direct `adj` call; `caller` uses FuncAddr.
-                if row == r_extra2
-                    && let Some(&leaf_node) = node_by_sym.get(&sym_leaf.0)
-                    && let Ok(u) = u32::try_from(leaf_node)
-                {
-                    calls.push(u);
+                if row == r_extra2 {
+                    if let Some(&leaf_node) = node_by_sym.get(&sym_leaf.0) {
+                        if let Ok(u) = u32::try_from(leaf_node) {
+                            calls.push(u);
+                        }
+                    }
                 }
             },
             &mut builder,
@@ -12083,10 +12082,10 @@ mod tests {
             out.clear();
             if row == r_main {
                 for sym in [sym_helper, sym_live] {
-                    if let Some(&u) = node_by_sym.get(&sym.0)
-                        && let Ok(u32_id) = u32::try_from(u)
-                    {
-                        out.push(u32_id);
+                    if let Some(&u) = node_by_sym.get(&sym.0) {
+                        if let Ok(u32_id) = u32::try_from(u) {
+                            out.push(u32_id);
+                        }
                     }
                 }
             }
@@ -12429,11 +12428,12 @@ mod tests {
             } else {
                 None
             };
-            if let Some(sym) = target
-                && let Some(&u) = node_by_sym.get(&sym.0)
-                && let Ok(u32_id) = u32::try_from(u)
-            {
-                out.push(u32_id);
+            if let Some(sym) = target {
+                if let Some(&u) = node_by_sym.get(&sym.0) {
+                    if let Ok(u32_id) = u32::try_from(u) {
+                        out.push(u32_id);
+                    }
+                }
             }
         };
 
@@ -12907,10 +12907,10 @@ mod tests {
             |_| true,
             |row, node_by_sym, calls, scratch| with alloc = scratch {
                 calls.clear();
-                if row == r_caller_a
-                    && let Some(&u) = node_by_sym.get(&sym_leaf_a.0)
-                {
-                    calls.push(u32::try_from(u).unwrap());
+                if row == r_caller_a {
+                    if let Some(&u) = node_by_sym.get(&sym_leaf_a.0) {
+                        calls.push(u32::try_from(u).unwrap());
+                    }
                 }
             },
             &mut builder,
@@ -13468,10 +13468,10 @@ mod tests {
         });
         let leaf_sym = walk.symbol(hinted_leaf);
         let direct_calls = |row: usize, node_by_sym: &SymIndexMap, out: &mut CapVec<u32>, scratch: Alloc<'_>| with alloc = scratch {
-            if row == cold_caller
-                && let Some(&node) = node_by_sym.get(&leaf_sym.0)
-            {
-                out.push(u32::try_from(node).unwrap());
+            if row == cold_caller {
+                if let Some(&node) = node_by_sym.get(&leaf_sym.0) {
+                    out.push(u32::try_from(node).unwrap());
+                }
             }
         };
         let build_slab = |active_rows: &[usize]| {
@@ -13803,10 +13803,10 @@ mod tests {
                 } else {
                     None
                 };
-                if let Some(s) = target
-                    && let Some(&u) = node_by_sym.get(&s.0)
-                {
-                    out.push(u.saturate::<u32>());
+                if let Some(s) = target {
+                    if let Some(&u) = node_by_sym.get(&s.0) {
+                        out.push(u.saturate::<u32>());
+                    }
                 }
             },
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
@@ -13921,10 +13921,10 @@ mod tests {
                 } else {
                     None
                 };
-                if let Some(s) = target
-                    && let Some(&u) = node_by_sym.get(&s.0)
-                {
-                    out.push(u.saturate::<u32>());
+                if let Some(s) = target {
+                    if let Some(&u) = node_by_sym.get(&s.0) {
+                        out.push(u.saturate::<u32>());
+                    }
                 }
             },
             &mut UnusedBuilder("in-memory slab must serve all bodies"),
@@ -14290,11 +14290,12 @@ mod tests {
                 1 => Some(sym_leaf),
                 _ => None,
             };
-            if let Some(sym) = target
-                && let Some(&idx) = node_by_sym.get(&sym.0)
-                && let Ok(u) = u32::try_from(idx)
-            {
-                out.push(u);
+            if let Some(sym) = target {
+                if let Some(&idx) = node_by_sym.get(&sym.0) {
+                    if let Ok(u) = u32::try_from(idx) {
+                        out.push(u);
+                    }
+                }
             }
         };
 

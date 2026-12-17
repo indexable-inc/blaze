@@ -517,11 +517,11 @@ pub fn render_llm_view<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> Own
             } else {
                 let _ = write!(out, "- L{}-{} `{}`", entry.line, entry.end_line, entry.signature.as_str());
             }
-            if let Some(summary) = &entry.doc_summary
-                && !summary.is_empty()
-            {
-                out.push_str(" — ");
-                out.push_str(summary.as_str());
+            if let Some(summary) = &entry.doc_summary {
+                if !summary.is_empty() {
+                    out.push_str(" — ");
+                    out.push_str(summary.as_str());
+                }
             }
             out.push('\n');
         }
@@ -576,28 +576,28 @@ pub fn render_llm_view<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> Own
             if idoc.line > line_num {
                 break;
             }
-            if emitted < MAX_INLINE_DOCS_PER_LINE
-                && let Some(sym) = view.referenced_docs.get(idoc.symbol_index)
-            {
-                for _ in 0..gutter_width {
-                    out.push(' ');
+            if emitted < MAX_INLINE_DOCS_PER_LINE {
+                if let Some(sym) = view.referenced_docs.get(idoc.symbol_index) {
+                    for _ in 0..gutter_width {
+                        out.push(' ');
+                    }
+                    out.push_str(" | ");
+                    out.push_str(indent);
+                    let _ = write!(
+                        out,
+                        "// @doc {} ({}:{}): ",
+                        sym.name.as_str(),
+                        sym.defined_file.as_str(),
+                        sym.defined_line
+                    );
+                    if !sym.summary.is_empty() {
+                        out.push_str(sym.summary.as_str());
+                    } else {
+                        out.push_str(sym.signature.as_str());
+                    }
+                    out.push('\n');
+                    emitted += 1;
                 }
-                out.push_str(" | ");
-                out.push_str(indent);
-                let _ = write!(
-                    out,
-                    "// @doc {} ({}:{}): ",
-                    sym.name.as_str(),
-                    sym.defined_file.as_str(),
-                    sym.defined_line
-                );
-                if !sym.summary.is_empty() {
-                    out.push_str(sym.summary.as_str());
-                } else {
-                    out.push_str(sym.signature.as_str());
-                }
-                out.push('\n');
-                emitted += 1;
             }
             doc_cursor += 1;
         }
@@ -882,10 +882,7 @@ fn collect_file_items<'src, 'mem, A: Allocator + Copy>(
                 Some(ItemKind::Impl | ItemKind::Trait | ItemKind::Enum | ItemKind::Struct | ItemKind::Union)
             );
             let qualified = with alloc = scratch {
-                if let Some(cont) = &frame.container
-                    && !cont.is_empty()
-                    && kind != ItemKind::Impl
-                {
+                if let Some(cont) = frame.container.as_ref().filter(|cont| !cont.is_empty() && kind != ItemKind::Impl) {
                     let mut q = Covariant::new(String::with_capacity(cont.len() + 2 + short_name.len()), alloc);
                     q.push_str(cont.as_str());
                     q.push_str("::");
@@ -979,10 +976,10 @@ fn find_outline_item<'a, A: Allocator>(
     }
     // 2. Suffix match (`::wanted` for a method name when container wasn't given).
     for entry in outline {
-        if let Some((_, tail)) = entry.name.as_str().rsplit_once("::")
-            && tail == wanted
-        {
-            return Some(entry);
+        if let Some((_, tail)) = entry.name.as_str().rsplit_once("::") {
+            if tail == wanted {
+                return Some(entry);
+            }
         }
     }
     None
@@ -1110,13 +1107,13 @@ fn resolve_slice_docs<A: Allocator + Copy>(
             continue;
         }
         // Raw string `r#"..."#` / `br#"..."#`
-        if (b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r')))
-            && let Some(after) = try_skip_raw_string(bytes, i, slice_end)
-        {
-            i = after;
-            prev_was_dot = false;
-            prev_was_decl_kw = false;
-            continue;
+        if b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r')) {
+            if let Some(after) = try_skip_raw_string(bytes, i, slice_end) {
+                i = after;
+                prev_was_dot = false;
+                prev_was_decl_kw = false;
+                continue;
+            }
         }
         // String literal `"..."`
         if b == b'"' {
@@ -1269,11 +1266,11 @@ fn resolve_token_path(
     if is_ignored_ident(last) {
         return None;
     }
-    if let Some(prev_pair) = segs.len().checked_sub(2).and_then(|k| segs.get(k))
-        && let Some(prev) = source.get(prev_pair.0..prev_pair.1)
-    {
-        if let Some(idx) = qualified_index(by_qualified, prev, last) {
-            return Some(idx);
+    if let Some(prev_pair) = segs.len().checked_sub(2).and_then(|k| segs.get(k)) {
+        if let Some(prev) = source.get(prev_pair.0..prev_pair.1) {
+            if let Some(idx) = qualified_index(by_qualified, prev, last) {
+                return Some(idx);
+            }
         }
     }
     by_short.get(last).copied()
@@ -1527,7 +1524,9 @@ fn expand_use_tree<'src, 'mem>(
         if steps > 4096 {
             break;
         }
-        let s = tree.get(entry.rest_start..entry.rest_end).unwrap_or("").trim();
+        let rest = tree.get(entry.rest_start..entry.rest_end).unwrap_or("");
+        let trimmed = rest.trim_start();
+        let s = trimmed.trim_end();
         if s.is_empty() || s == "*" {
             if !entry.prefix.is_empty() {
                 with alloc = scratch { out.push(UseBinding { path: entry.prefix, alias: "*" }) };
@@ -1535,51 +1534,46 @@ fn expand_use_tree<'src, 'mem>(
             continue;
         }
         // Check for a top-level `{ ... }` group.
-        if let Some(open) = find_top_level_byte(s, b'{')
-            && let Some(close) = find_matching_brace_rel(s, open)
-        {
-            let head = s[..open].trim().trim_end_matches("::").trim();
-            let mut base = with alloc = scratch {
-                let mut base = guard(Vec::with_capacity(entry.prefix.len() + 4), alloc);
-                base.0.extend_from_slice(entry.prefix.as_slice());
-                base
-            };
-            with alloc = scratch {
-                base.0.extend_from_iter(head.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()));
-            }
-            let inner = &s[open + 1..close];
-            let inner_base_off = entry.rest_start
-                + usize::try_from(
-                    s.as_ptr().addr().saturating_sub(tree.as_ptr().addr()),
-                )
-                .unwrap_or(0)
-                + open
-                + 1;
-            let mut part_start = 0usize;
-            let mut depth = 0u32;
-            parts.0.clear();
-            for (idx, b) in inner.bytes().enumerate() {
-                match b {
-                    b'{' => depth = depth.saturating_add(1),
-                    b'}' => depth = depth.saturating_sub(1),
-                    b',' if depth == 0 => {
-                        with alloc = scratch { parts.0.push((part_start, idx)) };
-                        part_start = idx + 1;
-                    }
-                    _ => {}
-                }
-            }
-            with alloc = scratch { parts.0.push((part_start, inner.len())) };
-            for &(ps, pe) in parts.0.iter().rev() {
+        if let Some(open) = find_top_level_byte(s, b'{') {
+            if let Some(close) = find_matching_brace_rel(s, open) {
+                let head = s[..open].trim().trim_end_matches("::").trim();
+                let mut base = with alloc = scratch {
+                    let mut base = guard(Vec::with_capacity(entry.prefix.len() + 4), alloc);
+                    base.0.extend_from_slice(entry.prefix.as_slice());
+                    base
+                };
                 with alloc = scratch {
-                    stack.0.push(UseTreeEntry {
-                        prefix: Covariant::new(Vec::from_slice(base.0.as_slice()), alloc),
-                        rest_start: inner_base_off + ps,
-                        rest_end: inner_base_off + pe,
-                    });
+                    base.0.extend_from_iter(head.split("::").map(|seg| seg.trim()).filter(|p| !p.is_empty()));
                 }
+                let inner = &s[open + 1..close];
+                // The entry's start is already relative to the whole tree.
+                let inner_base_off = entry.rest_start + (rest.len() - trimmed.len()) + open + 1;
+                let mut part_start = 0usize;
+                let mut depth = 0u32;
+                parts.0.clear();
+                for (idx, b) in inner.bytes().enumerate() {
+                    match b {
+                        b'{' => depth = depth.saturating_add(1),
+                        b'}' => depth = depth.saturating_sub(1),
+                        b',' if depth == 0 => {
+                            with alloc = scratch { parts.0.push((part_start, idx)) };
+                            part_start = idx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                with alloc = scratch { parts.0.push((part_start, inner.len())) };
+                for &(ps, pe) in parts.0.iter().rev() {
+                    with alloc = scratch {
+                        stack.0.push(UseTreeEntry {
+                            prefix: Covariant::new(Vec::from_slice(base.0.as_slice()), alloc),
+                            rest_start: inner_base_off + ps,
+                            rest_end: inner_base_off + pe,
+                        });
+                    }
+                }
+                continue;
             }
-            continue;
         }
 
         // Leaf: `a::b::C` or `a::b::C as Alias` or `self` or `self as Alias`.
@@ -1665,10 +1659,10 @@ fn unquote_basic_str(raw: &str) -> &str {
         let hashes = rest.bytes().take_while(|&b| b == b'#').count();
         if rest.as_bytes().get(hashes) == Some(&b'"') {
             let after_open = &rest[hashes + 1..];
-            if let Some(end_quote) = after_open.len().checked_sub(hashes + 1)
-                && after_open.as_bytes().get(end_quote) == Some(&b'"')
-            {
-                return &after_open[..end_quote];
+            if let Some(end_quote) = after_open.len().checked_sub(hashes + 1) {
+                if after_open.as_bytes().get(end_quote) == Some(&b'"') {
+                    return &after_open[..end_quote];
+                }
             }
         }
     }
@@ -1840,6 +1834,19 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn nested_use_tree_counts_each_group_offset_once() {
+        let alloc = test_alloc();
+        let mut bindings = guard(Vec::new(), alloc);
+        expand_use_tree("root::{a,  child::{item as alias, self}}", &mut bindings.0, alloc);
+        let [a, item, child] = bindings.0.as_slice() else { panic!("expected three use bindings") };
+        assert_eq!(a.path.as_slice(), &["root", "a"]);
+        assert_eq!(item.path.as_slice(), &["root", "child", "item"]);
+        assert_eq!(item.alias, "alias");
+        assert_eq!(child.path.as_slice(), &["root", "child"]);
+        assert_eq!(child.alias, "child");
     }
 
     #[test]

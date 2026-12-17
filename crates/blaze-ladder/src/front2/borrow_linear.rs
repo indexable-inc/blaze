@@ -224,8 +224,10 @@ fn alternatives(
         if let Err(kind) = used(entry.local, entry.moved_in.is_some()) {
             return Some(Err(kind));
         }
-        if entry.reused && let Err(kind) = used(entry.local, false) {
-            return Some(Err(kind));
+        if entry.reused {
+            if let Err(kind) = used(entry.local, false) {
+                return Some(Err(kind));
+            }
         }
     }
     Some(Ok(()))

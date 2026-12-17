@@ -261,7 +261,7 @@ impl fmt::Display for ReadsError {
     }
 }
 
-impl core::error::Error for ReadsError {}
+impl std::error::Error for ReadsError {}
 
 /// A bug the read-list tests plant, to show the oracle catches it (rule 23).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1588,8 +1588,9 @@ pub fn question(bytes: &[u8], ground: &mut PortableTys<'_>, scratch: Alloc<'_>) 
 fn question_head(bytes: &[u8]) -> Result<(ReadKind, u64, &[u8]), ReadsError> {
     let (&byte, rest) = bytes.split_first().ok_or(ReadsError::Question)?;
     let kind = ReadKind::of(byte).ok_or(ReadsError::Kind { byte })?;
-    let (extra, name) = rest.split_first_chunk::<8>().ok_or(ReadsError::Question)?;
-    Ok((kind, u64::from_le_bytes(*extra), name))
+    let extra = rest.get(..8).ok_or(ReadsError::Question)?;
+    let scalar = u64::from_le_bytes(extra.try_into().map_err(|_| ReadsError::Question)?);
+    Ok((kind, scalar, &rest[8..]))
 }
 
 /// What one verification did ([`verify_today`]).
@@ -1870,6 +1871,18 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_head_requires_the_whole_scalar_and_preserves_the_name() {
+        let bytes = [ReadKind::Adt as u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        for len in 0..9 {
+            assert!(matches!(question_head(&bytes[..len]), Err(ReadsError::Question)));
+        }
+        let (kind, scalar, name) = question_head(&bytes).expect("complete question head");
+        assert_eq!(kind, ReadKind::Adt);
+        assert_eq!(scalar, 0x0807_0605_0403_0201);
+        assert_eq!(name, &[9, 10]);
+    }
 
     #[test]
     fn every_term_variant_has_a_distinct_tag() {

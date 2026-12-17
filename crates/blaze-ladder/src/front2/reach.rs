@@ -657,12 +657,12 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
         }
         // A fn of a crate the walk is not limited to: its head is the store's (made where a
         // body that calls it was checked); it is neither lowered nor walked.
-        if let Some(crates) = within.crates
-            && !key_crate(r, k).is_some_and(|c| crates.contains(&c))
-        {
-            let detail = format!("`{}` is of a crate outside the walk's ({} crates named)", fn_shown(r, k), crates.len());
-            census.fns.push((k, Reached::Failed { class: Box::from(OUTSIDE), detail: detail.into_boxed_str(), refusal: None }));
-            continue;
+        if let Some(crates) = within.crates {
+            if !key_crate(r, k).is_some_and(|c| crates.contains(&c)) {
+                let detail = format!("`{}` is of a crate outside the walk's ({} crates named)", fn_shown(r, k), crates.len());
+                census.fns.push((k, Reached::Failed { class: Box::from(OUTSIDE), detail: detail.into_boxed_str(), refusal: None }));
+                continue;
+            }
         }
         // A fn whose head says it has no body (a foreign fn's declaration, an intrinsic's):
         // nothing to lower; what calls it is the table's to say.

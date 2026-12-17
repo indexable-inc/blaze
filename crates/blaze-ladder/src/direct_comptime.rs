@@ -88,7 +88,7 @@ impl core::fmt::Display for DirectExecError {
     }
 }
 
-impl core::error::Error for DirectExecError {}
+impl std::error::Error for DirectExecError {}
 
 struct PureNoNames;
 impl Names for PureNoNames {

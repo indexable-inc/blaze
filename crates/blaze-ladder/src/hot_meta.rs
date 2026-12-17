@@ -71,7 +71,7 @@ impl fmt::Display for HotMetaDecodeError {
     }
 }
 
-impl core::error::Error for HotMetaDecodeError {}
+impl std::error::Error for HotMetaDecodeError {}
 
 impl CompiledHotMeta {
     /// Extracts [`CompiledHotMeta`] directly from a verified LIR function and its symbol/body metadata.

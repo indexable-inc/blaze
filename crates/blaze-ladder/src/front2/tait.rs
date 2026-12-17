@@ -224,10 +224,10 @@ fn crate_definers<'n, 'a, S: NamesSource<'n>>(names: S, krate: usize, alloc: All
         }
         let Some(it) = names.text_of(key) else { return };
         for path in define_opaque_paths(it.text) {
-            if let Some(ty) = named_type(names, module, path)
-                && !rows.iter().any(|row| row.0 == ty)
-            {
-                rows.push((ty, key));
+            if let Some(ty) = named_type(names, module, path) {
+                if !rows.iter().any(|row| row.0 == ty) {
+                    rows.push((ty, key));
+                }
             }
         }
     });

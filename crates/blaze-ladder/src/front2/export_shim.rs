@@ -423,7 +423,7 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
                     found = Some(key);
                 }
                 Some(_) => {
-                    if second.is_none_or(|s| key < s) {
+                    if second.map_or(true, |s| key < s) {
                         second = Some(key);
                     }
                 }
@@ -463,10 +463,10 @@ pub fn definition_in<'n, 'a, S: NamesSource<'n>>(
     sig_shape: Option<(usize, bool)>,
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
-    if !override_crates.is_empty()
-        && let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, false, alloc)?
-    {
-        return Ok(Some(found));
+    if !override_crates.is_empty() {
+        if let Some(found) = definition_in_tier(names, override_crates, &[], symbol, sig_shape, false, alloc)? {
+            return Ok(Some(found));
+        }
     }
     if let Some(found) = definition_in_tier(names, crates, override_crates, symbol, sig_shape, false, alloc)? {
         return Ok(Some(found));

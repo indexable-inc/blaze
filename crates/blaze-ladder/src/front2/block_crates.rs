@@ -84,10 +84,10 @@ fn after_keywords(text: &str) -> Option<usize> {
             continue;
         }
         let rest = &rest[gap..];
-        if let Some(after) = rest.strip_prefix("crate")
-            && !after.bytes().next().is_some_and(is_ident_byte)
-        {
-            return Some(from + gap + "crate".len());
+        if let Some(after) = rest.strip_prefix("crate") {
+            if !after.bytes().next().is_some_and(is_ident_byte) {
+                return Some(from + gap + "crate".len());
+            }
         }
     }
     None

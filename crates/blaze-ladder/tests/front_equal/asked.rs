@@ -26,7 +26,7 @@ use blaze_ladder::front2::body_reads::ReadsDigest;
 use blaze_ladder::front2::builtins_shim::Builtins;
 use blaze_ladder::front2::const_at::{ConstAtWhy, ConstNeed};
 use blaze_ladder::front2::start::RustStart;
-use blaze_ladder::run::{ClosureTable, RunError};
+use blaze_ladder::run::RunError;
 use blaze_ladder::seam::{CheckedBodies, FnFacts, FrontEnd, LangRefusal, PositionGap, SeamData, SeamRecipe};
 use blaze_ladder::Covariant;
 use blaze_own::Alloc;

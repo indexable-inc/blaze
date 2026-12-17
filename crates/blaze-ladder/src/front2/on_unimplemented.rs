@@ -43,7 +43,7 @@ impl fmt::Display for ReadError {
     }
 }
 
-impl core::error::Error for ReadError {}
+impl std::error::Error for ReadError {}
 
 /// The options of one `#[diagnostic::on_unimplemented(..)]`: the text inside its parentheses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

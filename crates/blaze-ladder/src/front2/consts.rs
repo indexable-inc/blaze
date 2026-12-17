@@ -552,8 +552,10 @@ impl<'n> LitTable<'n> {
         let mut t = LitTable { text, exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
         let put = |text: &mut Cow<'n, str>, range: blaze_zir::body::BodyRange| -> Result<Range, ConstFail> {
             let s = view.text_at(range).map_err(|_| ConstFail::Literal { item })?;
-            if let Cow::Borrowed(_) = text && let Some(raw) = view.item_relative(range) {
-                return Ok(Range { start: raw.start, end: raw.end });
+            if let Cow::Borrowed(_) = text {
+                if let Some(raw) = view.item_relative(range) {
+                    return Ok(Range { start: raw.start, end: raw.end });
+                }
             }
             // If a synthetic expansion has no expansion key, preserve all
             // preceding source offsets by materializing the borrowed text.
@@ -933,10 +935,10 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
     /// where `Want::Members(trait_)` populated `store.fns` without `Want::Head(trait_)` never
     /// emit an unresolved bodiless trait method (e.g. `core::fmt::Debug::fmt<&u32>`).
     fn trait_fn(&self, item: ItemKey) -> Option<ItemKey> {
-        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Fn, .. }) = self.keys.origin(item)
-            && is_trait_container(self.names, self.keys, self.store, *container)
-        {
-            return Some(*container);
+        if let Some(super::keys::Origin::Member { container, kind: super::keys::MemberKind::Fn, .. }) = self.keys.origin(item) {
+            if is_trait_container(self.names, self.keys, self.store, *container) {
+                return Some(*container);
+            }
         }
         self.store
             .fns
@@ -981,12 +983,12 @@ impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
                 if count == 1 {
                     first = Some(m.text);
                 } else {
-                    if count == 2
-                        && let Some(prev) = first
-                        && super::heads::lower_alloc(self.names, owner, prev, self.store.tys.alloc())
-                            .is_ok_and(|low| !low.view().cfg_out())
-                    {
-                        active = Some(prev);
+                    if count == 2 {
+                        if let Some(prev) = first {
+                            if super::heads::lower_alloc(self.names, owner, prev, self.store.tys.alloc()).is_ok_and(|low| !low.view().cfg_out()) {
+                                active = Some(prev);
+                            }
+                        }
                     }
                     if active.is_none()
                         && super::heads::lower_alloc(self.names, owner, m.text, self.store.tys.alloc())
@@ -1085,10 +1087,7 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
             }
             owner
         };
-        let checked: &Checked<'_> = if self.store.maps.const_proofs.is_none()
-            && let Some(pre) = self.prechecked
-            && pre.owner == definer
-        {
+        let checked: &Checked<'_> = if let Some(pre) = self.prechecked.filter(|pre| self.store.maps.const_proofs.is_none() && pre.owner == definer) {
             pre.checked
         } else {
             let Some(&idx) = self.tables.and_then(|t| t.body_by_key.get(&definer)) else {
@@ -1118,14 +1117,14 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
 
 impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
     fn entered_body(&self, item: ItemKey) {
-        if self.store.maps.const_proofs.is_some()
-            && let Some(tables) = self.tables
-        {
-            let owner = tables.body_roots.get(&item).map_or(item, |e| e.owner);
-            if let Some(&idx) = tables.body_by_key.get(&owner)
-                && let Some(body) = self.bodies.get(idx)
-            {
-                self.store.maps.read_inputs(body.inputs.as_ref());
+        if self.store.maps.const_proofs.is_some() {
+            if let Some(tables) = self.tables {
+                let owner = tables.body_roots.get(&item).map_or(item, |e| e.owner);
+                if let Some(&idx) = tables.body_by_key.get(&owner) {
+                    if let Some(body) = self.bodies.get(idx) {
+                        self.store.maps.read_inputs(body.inputs.as_ref());
+                    }
+                }
             }
         }
     }
@@ -1135,19 +1134,20 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
             Some(entry) => (entry.owner, Some(entry.root), entry.skip_adjusts),
             None => (item, None, None),
         };
-        if let Some(pre) = self.prechecked
-            && pre.owner == owner
-            && let Some(pl) = self.tables.and_then(|t| t.prechecked_lits.get(&owner))
-        {
-            let tys = body_types(&pre.body.tys, self.store);
-            let mut view = pre.body.typeck.view(tys);
-            if let Some(root) = root_override {
-                view.root = root;
-                view.params = &[];
+        if let Some(pre) = self.prechecked {
+            if pre.owner == owner {
+                if let Some(pl) = self.tables.and_then(|t| t.prechecked_lits.get(&owner)) {
+                    let tys = body_types(&pre.body.tys, self.store);
+                    let mut view = pre.body.typeck.view(tys);
+                    if let Some(root) = root_override {
+                        view.root = root;
+                        view.params = &[];
+                    }
+                    let mut typed = Typed::new(view, pre.checked, pl.text, pl.lits.lend(), pl.hash);
+                    typed.skip_adjusts = skip_adjusts;
+                    return Ok(Some(typed));
+                }
             }
-            let mut typed = Typed::new(view, pre.checked, pl.text, pl.lits.lend(), pl.hash);
-            typed.skip_adjusts = skip_adjusts;
-            return Ok(Some(typed));
         }
         let &idx = self.tables.and_then(|t| t.body_by_key.get(&owner)).ok_or(Missing)?;
         let b = self.bodies.get(idx).ok_or(Missing)?;
@@ -1548,9 +1548,7 @@ impl<'n> Consts<'n> {
         let from = unit.view();
         // A table of &dyn Trait often has a distinct non-generic ADT per
         // entry. Such a node has no table-local children to walk or remap.
-        let concrete = if let tc::PNode::Adt(item, params) = from.node(vtable.concrete).ok()?
-            && params == List::EMPTY
-        {
+        let concrete = if let tc::PNode::Adt(item, List::EMPTY) = from.node(vtable.concrete).ok()? {
             ground.intern(tc::PNode::Adt(item, List::EMPTY)).ok()?
         } else {
             let list = super::const_at::copy_ground(from, &[vtable.concrete], ground, scratch).ok()?;
@@ -1635,11 +1633,12 @@ impl<'n> Consts<'n> {
             if let Some(b) = r.buckets.as_ref() {
                 b.clear_provisional();
             }
-        } else if let Some(need) = root_need
-            && r.store.clear_provisional_for(need)
-            && let Some(b) = r.buckets.as_ref()
-        {
-            b.clear_provisional();
+        } else if let Some(need) = root_need {
+            if r.store.clear_provisional_for(need) {
+                if let Some(b) = r.buckets.as_ref() {
+                    b.clear_provisional();
+                }
+            }
         }
         out
     }
@@ -1666,10 +1665,10 @@ impl<'n> Consts<'n> {
                 Ok(None) => {
                     if let Some(done_c) = firsts.pop() {
                         r.store.pop_active_const(done_c);
-                        if r.store.clear_provisional_for(done_c)
-                            && let Some(b) = r.buckets.as_ref()
-                        {
-                            b.clear_provisional();
+                        if r.store.clear_provisional_for(done_c) {
+                            if let Some(b) = r.buckets.as_ref() {
+                                b.clear_provisional();
+                            }
                         }
                     }
                 }
@@ -1697,8 +1696,10 @@ impl<'n> Consts<'n> {
         while let Some(c) = firsts.pop() {
             cleared |= r.store.clear_provisional_for(c);
         }
-        if cleared && let Some(b) = r.buckets.as_ref() {
-            b.clear_provisional();
+        if cleared {
+            if let Some(b) = r.buckets.as_ref() {
+                b.clear_provisional();
+            }
         }
         let key = result?;
         self.record_by_key(key).map(|x| &x.record).ok_or(ConstFail::MissingRecord { item, key })
@@ -1721,10 +1722,10 @@ impl<'n> Consts<'n> {
                 Ok(()) => {
                     if let Some(done_c) = firsts.pop() {
                         r.store.pop_active_const(done_c);
-                        if r.store.clear_provisional_for(done_c)
-                            && let Some(b) = r.buckets.as_ref()
-                        {
-                            b.clear_provisional();
+                        if r.store.clear_provisional_for(done_c) {
+                            if let Some(b) = r.buckets.as_ref() {
+                                b.clear_provisional();
+                            }
                         }
                     }
                 }
@@ -1747,8 +1748,10 @@ impl<'n> Consts<'n> {
         while let Some(done_c) = firsts.pop() {
             cleared |= r.store.clear_provisional_for(done_c);
         }
-        if cleared && let Some(b) = r.buckets.as_ref() {
-            b.clear_provisional();
+        if cleared {
+            if let Some(b) = r.buckets.as_ref() {
+                b.clear_provisional();
+            }
         }
         result
     }
@@ -1869,14 +1872,16 @@ impl<'n> Consts<'n> {
         // A root ask does not go through ConstWorld::record as a nested value
         // read does. The same evaluator and ground table serve both.
         let instance = blaze_build::Instance { item, args: root_args };
-        if direct.is_none() && let Some(done) = self.record_by_instance(instance) {
-            r.store.maps.read_inputs(done.inputs.as_ref());
-            let key = done.record.key;
-            self.unit = Some((ground, layout_64, codes));
-            if let Some(l32) = layout_32 {
-                self.layout_32 = Some(l32);
+        if direct.is_none() {
+            if let Some(done) = self.record_by_instance(instance) {
+                r.store.maps.read_inputs(done.inputs.as_ref());
+                let key = done.record.key;
+                self.unit = Some((ground, layout_64, codes));
+                if let Some(l32) = layout_32 {
+                    self.layout_32 = Some(l32);
+                }
+                return Ok(key);
             }
-            return Ok(key);
         }
         let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args: root_args }, MOST_NEEDS, alloc);
         let mut last = None;
@@ -2324,25 +2329,29 @@ fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked:
 /// owning `item` (resolved through library keys, member/anon containers, or local heads).
 fn crate_ptr_bytes<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, mut item: ItemKey) -> u8 {
     for _ in 0..8 {
-        if let Some(lib) = r.keys.library_in(r.names, item)
-            && let Some(krate) = r.names.crate_of(lib)
-            && let Some(atoms) = r.names.cfg_atoms(krate)
-            && let Some(bits) = atoms
-                .iter()
-                .find(|(n, _)| *n == "target_pointer_width")
-                .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
-        {
-            return bits / 8;
+        if let Some(lib) = r.keys.library_in(r.names, item) {
+            if let Some(krate) = r.names.crate_of(lib) {
+                if let Some(atoms) = r.names.cfg_atoms(krate) {
+                    if let Some(bits) = atoms.iter()
+                        .find(|(n, _)| *n == "target_pointer_width")
+                        .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
+                    {
+                        return bits / 8;
+                    }
+                }
+            }
         }
-        if let Some(h) = r.store.locals.head(item)
-            && let Some(krate) = r.names.crate_of(h.module)
-            && let Some(atoms) = r.names.cfg_atoms(krate)
-            && let Some(bits) = atoms
-                .iter()
-                .find(|(n, _)| *n == "target_pointer_width")
-                .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
-        {
-            return bits / 8;
+        if let Some(h) = r.store.locals.head(item) {
+            if let Some(krate) = r.names.crate_of(h.module) {
+                if let Some(atoms) = r.names.cfg_atoms(krate) {
+                    if let Some(bits) = atoms.iter()
+                        .find(|(n, _)| *n == "target_pointer_width")
+                        .and_then(|(_, w)| w.and_then(|w| w.parse::<u8>().ok()))
+                    {
+                        return bits / 8;
+                    }
+                }
+            }
         }
         match r.keys.origin(item) {
             Some(super::keys::Origin::Member { container, .. }) if *container != item => item = *container,

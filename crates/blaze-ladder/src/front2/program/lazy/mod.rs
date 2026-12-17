@@ -424,17 +424,14 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
         let cacheable = store.maps.const_proofs.is_none()
             && !store.maps.qpaths.borrow().is_leaf(c)
             && !store.maps.inherents.borrow().has(c);
-        if cacheable
-            && let Some(&(bits, ty)) = consts.cached_bits.borrow().get().0.get(&c)
-        {
-            store.maps.file_bits_with_ty(c, bits, ty);
-            return Ok(());
+        if cacheable {
+            if let Some(&(bits, ty)) = consts.cached_bits.borrow().get().0.get(&c) {
+                store.maps.file_bits_with_ty(c, bits, ty);
+                return Ok(());
+            }
         }
         let shared = consts.shared.borrow().clone();
-        if cacheable
-            && let Some(ref shared) = shared
-            && let Some((bits, ty)) = shared.get_const_bit(c)
-        {
+        if let Some((bits, ty)) = shared.as_ref().filter(|_| cacheable).and_then(|shared| shared.get_const_bit(c)) {
             with alloc = consts.alloc {
                 consts.cached_bits.borrow_mut().insert(c, (bits, ty));
             }
@@ -467,20 +464,19 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::head::ConstValues<'n> for Sh
             let mut ix = b.into_index();
             ix.clear_for_store();
             let mut slot = consts.bucket_index.borrow_mut();
-            if slot.as_ref().is_none_or(|old| ix.unfiled_crates_len() >= old.unfiled_crates_len()) {
+            if slot.as_ref().map_or(true, |old| ix.unfiled_crates_len() >= old.unfiled_crates_len()) {
                 *slot = Some(ix);
             }
         }
-        if result.is_ok()
-            && cacheable
-            && let Some(&bits) = store.maps.const_bits.get(&c)
-        {
-            let ty = store.maps.const_tys.get(&c).copied();
-            with alloc = consts.alloc {
-                consts.cached_bits.borrow_mut().insert(c, (bits, ty));
-            }
-            if let Some(ref shared) = shared {
-                shared.put_const_bit(c, bits, ty);
+        if result.is_ok() && cacheable {
+            if let Some(&bits) = store.maps.const_bits.get(&c) {
+                let ty = store.maps.const_tys.get(&c).copied();
+                with alloc = consts.alloc {
+                    consts.cached_bits.borrow_mut().insert(c, (bits, ty));
+                }
+                if let Some(ref shared) = shared {
+                    shared.put_const_bit(c, bits, ty);
+                }
             }
         }
         result
@@ -570,17 +566,18 @@ fn seed_parents<'n, S: NamesSource<'n>>(
     mut seed: impl FnMut(crate::front2::heads::Want) -> Result<bool, SeedError>,
 ) -> Result<bool, SeedError> {
     use crate::front2::heads::Want;
-    if let Want::MemberFn(container, _) | Want::Members(container) = need
-        && !seed(Want::Head(container))?
-    {
-        return Ok(false);
+    if let Want::MemberFn(container, _) | Want::Members(container) = need {
+        if !seed(Want::Head(container))? {
+            return Ok(false);
+        }
     }
-    if let Want::MemberFn(container, _) = need
-        && let Some(imp) = store.impls.get(&checker_of(container))
-        && let Some(trait_) = imp.trait_
-        && let Some(lib) = keys.library_in(names, trait_)
-    {
-        return seed(Want::Members(lib));
+    if let Want::MemberFn(container, _) = need {
+        if let Some(lib) = store.impls.get(&checker_of(container))
+            .and_then(|imp| imp.trait_)
+            .and_then(|trait_| keys.library_in(names, trait_))
+        {
+            return seed(Want::Members(lib));
+        }
     }
     Ok(true)
 }
@@ -764,14 +761,14 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
         let shared = self.shared.borrow().clone();
         // Fast path: hit the command-wide sharded frozen-head cache without allocating a
         // secondary per-worker `DirectSeedState` store.
-        if let Some(ref shared) = shared
-            && let Ok(mut cache_guard) = self.import_cache.try_borrow_mut()
-        {
-            let import_cache = cache_guard.get_or_insert_with(|| {
-                crate::front2::tables::head::FrozenImportCache::with_shared_verified(self.alloc, self.verified_bridge)
-            });
-            if try_import_need_from_shared(self.names, shared, store, keys, need, import_cache, scratch)? {
-                return Ok(Seeded::Filed);
+        if let Some(ref shared) = shared {
+            if let Ok(mut cache_guard) = self.import_cache.try_borrow_mut() {
+                let import_cache = cache_guard.get_or_insert_with(|| {
+                    crate::front2::tables::head::FrozenImportCache::with_shared_verified(self.alloc, self.verified_bridge)
+                });
+                if try_import_need_from_shared(self.names, shared, store, keys, need, import_cache, scratch)? {
+                    return Ok(Seeded::Filed);
+                }
             }
         }
         let Ok(mut guard) = self.state.try_borrow_mut() else {
@@ -801,8 +798,10 @@ impl<'n, S: NamesSource<'n>> crate::front2::tables::seeds::HeadSeed<'n> for Lazy
         };
         let ok = seed_parents(self.names, store, keys, need, |parent| {
             // A direct transfer, unlike a frozen import, needs the trait head separately.
-            if let Want::Members(lib) = parent && !transfer(Want::Head(lib))? {
-                return Ok(false);
+            if let Want::Members(lib) = parent {
+                if !transfer(Want::Head(lib))? {
+                    return Ok(false);
+                }
             }
             transfer(parent)
         })?;
@@ -1187,7 +1186,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// needed and returns `(krate, text)` when its text mentions both `linkage` and an export
     /// attribute (`no_mangle` / `export_name`).
     pub(crate) fn local_weak_export_text(&mut self, key: ItemKey) -> Option<(usize, &str)> {
-        if key.0.to_be_bytes().get(8).is_none_or(|&b| b & LibKey::INNER == 0) {
+        if key.0.to_be_bytes().get(8).map_or(true, |&b| b & LibKey::INNER == 0) {
             return None;
         }
         if self.store.locals.head(key).is_none() && !self.store.fns.contains_key(&key) {

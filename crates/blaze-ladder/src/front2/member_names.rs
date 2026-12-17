@@ -66,13 +66,13 @@ pub(super) fn may_declare_assoc<'n, S: NamesSource<'n>>(names: S, owner: LibKey,
     if may_declare(names, owner, name) {
         return true;
     }
-    if names.detail_of(owner) == Some(ItemDetail::Impl)
-        && let Some(item_text) = names.signature_text_of(owner)
-    {
-        let edition = names.crate_of(owner).and_then(|c| names.edition_of(c)).unwrap_or(Edition::E2024);
-        let header = item_text.impl_header.unwrap_or(item_text.text);
-        if blaze_zir::impl_delegate_expr(header, edition).is_some() {
-            return true;
+    if names.detail_of(owner) == Some(ItemDetail::Impl) {
+        if let Some(item_text) = names.signature_text_of(owner) {
+            let edition = names.crate_of(owner).and_then(|c| names.edition_of(c)).unwrap_or(Edition::E2024);
+            let header = item_text.impl_header.unwrap_or(item_text.text);
+            if blaze_zir::impl_delegate_expr(header, edition).is_some() {
+                return true;
+            }
         }
     }
     false

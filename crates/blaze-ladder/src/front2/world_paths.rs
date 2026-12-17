@@ -177,20 +177,21 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         if via_use.is_none()
             && via_glob.is_none()
             && local_type.is_none()
-            && let Some(&(_, i)) = self.params.iter().find(|(n, _)| *n == segments[0])
         {
-            // Type parameters live only in the type namespace, while const parameters live in the
-            // value namespace (the Reference, "Namespaces"). For a single-segment value path
-            // (`Err(x)` inside `fn f<Err>()`), a type parameter must not shadow value-namespace
-            // items like prelude `Result::Err`; only fall back to `Def::TyParam(i)` if module
-            // lookup finds nothing, so `let _ = T;` still reports E0423 (`NotAValue`).
-            let is_type_only_in_value = written.len() == 1
-                && ns == Ns::Value
-                && self.const_params_once(self.owner)?.type_of(i).is_none();
-            if is_type_only_in_value {
-                shadowed_ty_param = Some(i);
-            } else {
-                return Ok(Ok(PathRes { def: Def::TyParam(i), consumed: 1 }));
+            if let Some(&(_, i)) = self.params.iter().find(|(n, _)| *n == segments[0]) {
+                // Type parameters live only in the type namespace, while const parameters live in the
+                // value namespace (the Reference, "Namespaces"). For a single-segment value path
+                // (`Err(x)` inside `fn f<Err>()`), a type parameter must not shadow value-namespace
+                // items like prelude `Result::Err`; only fall back to `Def::TyParam(i)` if module
+                // lookup finds nothing, so `let _ = T;` still reports E0423 (`NotAValue`).
+                let is_type_only_in_value = written.len() == 1
+                    && ns == Ns::Value
+                    && self.const_params_once(self.owner)?.type_of(i).is_none();
+                if is_type_only_in_value {
+                    shadowed_ty_param = Some(i);
+                } else {
+                    return Ok(Ok(PathRes { def: Def::TyParam(i), consumed: 1 }));
+                }
             }
         }
         // A local `use`'s binding stands for its path: `max` of `use core::cmp::max` is
@@ -268,12 +269,16 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
                     && via_use.is_none()
                     && via_glob.is_none()
                     && local_type.is_none()
-                    && let Some(row) = self.store.locals.find(self.owner, Some(scope.0), first, LocalNs::Value)
-                    && row.kind == LocalKind::Use
-                    && let Ok(expanded) = expand_local_use(self.names, &self.store.locals, self.owner, self.module, row, &[], alloc)
-                    && let Ok(t) = self.resolver().path_with(expanded.module, expanded.dollar, expanded.abs, &expanded.segments, Ns::Type)
                 {
-                    return Ok(Err(PathMiss::At { segment: 0, after: None, why: MissWhy::NotAValue(checker_of(t.key)) }));
+                    if let Some(row) = self.store.locals.find(self.owner, Some(scope.0), first, LocalNs::Value) {
+                        if row.kind == LocalKind::Use {
+                            if let Ok(expanded) = expand_local_use(self.names, &self.store.locals, self.owner, self.module, row, &[], alloc) {
+                                if let Ok(t) = self.resolver().path_with(expanded.module, expanded.dollar, expanded.abs, &expanded.segments, Ns::Type) {
+                                    return Ok(Err(PathMiss::At { segment: 0, after: None, why: MissWhy::NotAValue(checker_of(t.key)) }));
+                                }
+                            }
+                        }
+                    }
                 }
                 // rustc_resolve late.rs `resolve_qpath`: a path of two or more segments that
                 // fails, whose first segment is a builtin type's name, is that builtin type
@@ -284,9 +289,10 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 // as long as the written path itself did not start with `::` and had >= 2 segments.
                 if first != "{{root}}"
                     && segments.len() > 1
-                    && let Some(p) = builtin_first(&[first])
                 {
-                    return Ok(Ok(PathRes { def: Def::Prim(p), consumed: 1 }));
+                    if let Some(p) = builtin_first(&[first]) {
+                        return Ok(Ok(PathRes { def: Def::Prim(p), consumed: 1 }));
+                    }
                 }
                 match local_type {
                     Some(row) if written.len() == 1 => return self.gap(Gap::Local(LocalGap { item: row.key, form: row.kind.unplaced(), range: row.range })),
@@ -547,9 +553,7 @@ pub(super) fn expand_local_use<'n, 'a, 'b, 'l: 'a, S: super::source::NamesSource
     }
     let (module, dollar) = if local_type.is_some() {
         (module, None)
-    } else if let Some(&head) = prefix.first()
-        && let Ok(site) = super::item_site::site_in(names, first_mark, head, abs, module)
-    {
+    } else if let Some(Ok(site)) = prefix.first().map(|&head| super::item_site::site_in(names, first_mark, head, abs, module)) {
         (site.module, site.dollar_crate)
     } else {
         let dollar = if abs { None } else { super::glob_uses::dollar_of(prefix.first().copied(), first_mark) };
@@ -657,11 +661,12 @@ where
         if via_use.is_none()
             && via_glob.is_none()
             && local_type.is_none()
-            && let Some(&(_, i)) = params.iter().find(|(n, _)| *n == Name::of(first))
         {
-            let is_type_only_in_value = texts.len() == 1 && ns == Ns::Value && !consts.iter().any(|&(c, _)| c == i);
-            if !is_type_only_in_value {
-                return None;
+            if let Some(&(_, i)) = params.iter().find(|(n, _)| *n == Name::of(first)) {
+                let is_type_only_in_value = texts.len() == 1 && ns == Ns::Value && !consts.iter().any(|&(c, _)| c == i);
+                if !is_type_only_in_value {
+                    return None;
+                }
             }
         }
     }
@@ -841,11 +846,12 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             stamped.reserve(own.len());
             for (idx, &a) in own.iter().enumerate() {
                 let mut a = a;
-                if let Some(&(_, want_ty)) = consts.iter().find(|&&(ci, _)| usize::try_from(ci).ok() == Some(idx))
-                    && let Some(&PNode::ConstValue { ty, bits }) = tys.view().get(a)
-                    && matches!(tys.view().get(ty), Some(PNode::Infer))
-                {
-                    a = super::types::intern(tys, PNode::ConstValue { ty: want_ty, bits })?;
+                if let Some(&(_, want_ty)) = consts.iter().find(|&&(ci, _)| usize::try_from(ci).ok() == Some(idx)) {
+                    if let Some(&PNode::ConstValue { ty, bits }) = tys.view().get(a) {
+                        if matches!(tys.view().get(ty), Some(PNode::Infer)) {
+                            a = super::types::intern(tys, PNode::ConstValue { ty: want_ty, bits })?;
+                        }
+                    }
                 }
                 stamped.push(a);
             }
@@ -861,12 +867,14 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
         };
         if !consts.is_empty() {
             for &(ci, want_ty) in consts {
-                if let Ok(idx) = usize::try_from(ci)
-                    && let Some(slot) = args.get_mut(idx)
-                    && let Some(&PNode::ConstValue { ty, bits }) = tys.view().get(*slot)
-                    && matches!(tys.view().get(ty), Some(PNode::Infer))
-                {
-                    *slot = super::types::intern(tys, PNode::ConstValue { ty: want_ty, bits })?;
+                if let Ok(idx) = usize::try_from(ci) {
+                    if let Some(slot) = args.get_mut(idx) {
+                        if let Some(&PNode::ConstValue { ty, bits }) = tys.view().get(*slot) {
+                            if matches!(tys.view().get(ty), Some(PNode::Infer)) {
+                                *slot = super::types::intern(tys, PNode::ConstValue { ty: want_ty, bits })?;
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -185,7 +185,7 @@ impl FnHead<'_> {
     /// Rows never move or recycle until Store clears both columns. An override with the
     /// same ItemKey must not inherit the old proof. This address never enters a digest.
     pub(super) fn parametric_row(&self) -> usize {
-        core::ptr::from_ref(self).addr()
+        core::ptr::from_ref(self) as usize
     }
 
     pub fn parametric_flags(&self, store: &Store<'_>) -> ParametricHeadFlags {

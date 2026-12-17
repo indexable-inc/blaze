@@ -192,11 +192,12 @@ pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(
         if crate::front2::heads::is_trait_container(names, keys, store, *container) {
             return Some(false);
         }
-        if let Some(head) = store.fns.get(&key)
-            && (store.maps.traits.contains_key(&head.lib)
-                || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait))
-        {
-            return Some(false);
+        if let Some(head) = store.fns.get(&key) {
+            if store.maps.traits.contains_key(&head.lib)
+                || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait)
+            {
+                return Some(false);
+            }
         }
         return None;
     };
@@ -405,7 +406,7 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
     let (krate, file, first) = anchor
         .placement_cached(names, store.tys.alloc(), cache)
         .map_err(|gap| SiteGap::Placement { item: owner, gap })?;
-    let (item, sub) = if !first.is_invocation() && let Some((live, relative)) = local {
+    let (item, sub) = if let Some((live, relative)) = local.filter(|_| !first.is_invocation()) {
         let declaration = base_add.checked_sub(relative).ok_or(SiteGap::BeforeDeclaration {
             item: owner, offset: base_add, first: relative,
         })?;
@@ -769,11 +770,9 @@ impl<'n> Anchor<'n> {
                     }
                     // `#[path]`, `#[path(..)]` or `#[path = ..]` (direct or inside `cfg_attr`):
                     // the attribute macro's own call.
-                    if let Some(after) = path_end(m_start, m_end)
-                        && (after == m_end
-                            || punct(after, '=')
-                            || matches!(kind(after), Some(TokenKind::Open(_))))
-                    {
+                    if path_end(m_start, m_end).is_some_and(|after| {
+                        after == m_end || punct(after, '=') || matches!(kind(after), Some(TokenKind::Open(_)))
+                    }) {
                         return first_byte(direct_hash.unwrap_or(m_start));
                     }
                     let Some(p_end) = any_path_end(m_start, m_end) else { continue };
@@ -789,9 +788,7 @@ impl<'n> Anchor<'n> {
                         "derive" | "derive_const" => {
                             let mut k = p_end + 1;
                             while k < group {
-                                if let Some(after) = path_end(k, group)
-                                    && (after == group || punct(after, ','))
-                                {
+                                if path_end(k, group).is_some_and(|after| after == group || punct(after, ',')) {
                                     return first_byte(k);
                                 }
                                 k = comma(k, group)? + 1;

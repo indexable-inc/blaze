@@ -442,7 +442,7 @@ impl fmt::Display for CodeIdError {
     }
 }
 
-impl core::error::Error for CodeIdError {}
+impl std::error::Error for CodeIdError {}
 
 /// Sans-IO call-graph provider for [`compute_fn_code_id`].
 ///
@@ -567,7 +567,7 @@ fn compute_closure_id<P: CodeGraphProvider>(
             }
         }
         for ffi in node.ffi_calls {
-            if ffi.c_unit_digest.is_none_or(|digest| digest == [0; 32]) {
+            if ffi.c_unit_digest.map_or(true, |digest| digest == [0; 32]) {
                 return Err(CodeIdError::UnpinnedFfi {
                     caller: node.canonical_symbol,
                     symbol: fixed_symbol_name(ffi.symbol_name),

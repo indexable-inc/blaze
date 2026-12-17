@@ -740,13 +740,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let names = self.front.names;
         let alloc = self.alloc;
         // The process's start, declared in a body: its chain by the start rule.
-        if let Some(Entry2::Hosted(lib) | Entry2::CMain(lib)) = self.start
-            && checker_of(lib) == key
-        {
-            let chain = crate::front2::nested_exports::enclosing_bodies(names, alloc, lib).map_err(|r| LazyRefusal::Row { function: self.refused_shown(key), refusal: Box::new(r) })?;
-            let mut targets: Chain<'n> = Vec::new_in(alloc);
-            targets.extend(chain.iter().map(|&k| LowerTarget::Free(k)));
-            return self.lower_chain(key, &targets).and_then(|()| self.filed_local(key, krate, "the start rule's chain of the bodies around the process's exported start"));
+        if let Some(Entry2::Hosted(lib) | Entry2::CMain(lib)) = self.start {
+            if checker_of(lib) == key {
+                let chain = crate::front2::nested_exports::enclosing_bodies(names, alloc, lib).map_err(|r| LazyRefusal::Row { function: self.refused_shown(key), refusal: Box::new(r) })?;
+                let mut targets: Chain<'n> = Vec::new_in(alloc);
+                targets.extend(chain.iter().map(|&k| LowerTarget::Free(k)));
+                return self.lower_chain(key, &targets).and_then(|()| self.filed_local(key, krate, "the start rule's chain of the bodies around the process's exported start"));
+            }
         }
         self.ensure_local_index(key, krate, rows)?;
         if let Some(entry) = self.local_rows.get(&krate).and_then(|ix| ix.by_key.get(&key)).cloned() {

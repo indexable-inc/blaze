@@ -203,7 +203,7 @@ impl fmt::Display for SymbolError {
     }
 }
 
-impl core::error::Error for SymbolError {}
+impl std::error::Error for SymbolError {}
 
 /// An item's identity for keys that must not move when its text does (the symbol's half of a
 /// key; a body's edit is in the body digest, code_records.rs).

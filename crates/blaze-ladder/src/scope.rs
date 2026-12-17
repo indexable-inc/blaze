@@ -361,11 +361,11 @@ mod tests {
                 let path = entry.expect("a directory entry").path();
                 if path.is_dir() {
                     work.push(path);
-                } else if path.extension().is_some_and(|e| e == "rs")
-                    && let Ok(text) = std::fs::read_to_string(&path)
-                {
-                    files += 1;
-                    hits(&path.display().to_string(), &text, &mut found);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        files += 1;
+                        hits(&path.display().to_string(), &text, &mut found);
+                    }
                 }
             }
         }

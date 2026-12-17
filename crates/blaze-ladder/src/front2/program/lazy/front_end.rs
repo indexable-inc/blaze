@@ -408,10 +408,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                     if self.statics.foreign(s).is_some() {
                         return true;
                     }
-                    if let Some(lib) = self.front.keys.library_in(self.front.names, s)
-                        && matches!(self.front.names.extern_abi(lib), Some(Some(_)))
-                    {
-                        return true;
+                    if let Some(lib) = self.front.keys.library_in(self.front.names, s) {
+                        if matches!(self.front.names.extern_abi(lib), Some(Some(_))) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1210,7 +1210,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         let shared = self.shared();
         let can_share = args.is_empty() && self.store.maps.const_proofs.is_none();
         let mut probed_shared = false;
-        if can_share && let Some(ref shared) = shared {
+        if let Some(shared) = shared.as_ref().filter(|_| can_share) {
             match need {
                 crate::front2::const_at::ConstNeed::Item(item) => {
                     probed_shared = true;
@@ -1223,9 +1223,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 | crate::front2::const_at::ConstNeed::Promoted { owner, .. }
                     if !super::shared::is_body_local(owner) && self.spec_orig(owner).is_none() =>
                 {
-                    if let Some(h) = self.store.fns.get(&owner)
-                        && let Some((_, _, key)) = need.in_body(h.text)
-                    {
+                    if let Some((_, _, key)) = self.store.fns.get(&owner).and_then(|h| need.in_body(h.text)) {
                         probed_shared = true;
                         if let Some(cached) = shared.get_pure_const(shared_in_body_const_key(key)) {
                             self.locate_record_statics(&cached);
@@ -1245,10 +1243,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             if !self.store.fns.contains_key(&owner) && !self.store.fn_gaps.contains_key(&owner) {
                 if let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, owner) {
                     let _ = self.store.ensure(self.front.names, &mut self.front.keys, want);
-                } else if self.front.keys.library_in(self.front.names, owner).is_some()
-                    && let Ok(want) = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, owner)
-                {
-                    let _ = self.store.ensure(self.front.names, &mut self.front.keys, want);
+                } else if self.front.keys.library_in(self.front.names, owner).is_some() {
+                    if let Ok(want) = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, owner) {
+                        let _ = self.store.ensure(self.front.names, &mut self.front.keys, want);
+                    }
                 }
             }
         }
@@ -1274,11 +1272,8 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 Some(_) => None,
             }
         };
-        if !probed_shared
-            && let Some(cache_key) = share_key
-            && let Some(ref shared) = shared
-            && let Some(cached) = shared.get_pure_const(cache_key)
-        {
+        if let Some(cached) = share_key.filter(|_| !probed_shared)
+            .and_then(|key| shared.as_ref()?.get_pure_const(key)) {
             self.locate_record_statics(&cached);
             return Ok(cached);
         }
@@ -1287,12 +1282,13 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // const `char::MAX_LEN_UTF8` whose `body_consts` hit `SharedLazyFront::pure_consts`, or
         // a static whose `make_static_value` hit `pure_statics`) is not yet registered in this
         // worker's `front.keys` / `store.statics`.
-        if let Some((owner, _, _)) = body_need
-            && let Some(checked_rows) = build.checked
-            && let Some(&row_u32) = self.rows.by_key.get().0.get(&owner)
-            && let Ok(row) = usize::try_from(row_u32)
-            && let Some(Some(checked)) = checked_rows.get(row)
-        {
+        let checked_row = body_need.and_then(|(owner, _, _)| {
+            let checked_rows = build.checked?;
+            let &row_u32 = self.rows.by_key.get().0.get(&owner)?;
+            let Ok(row) = usize::try_from(row_u32) else { return None };
+            Some((owner, row, checked_rows.get(row)?.as_ref()?))
+        });
+        if let Some((owner, _, checked)) = checked_row {
             for d in checked.expr_defs.column::<1>() {
                 match *d {
                     tc::Def::Const(k) => {
@@ -1300,20 +1296,19 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                             self.prepare_local(k, &[owner]);
                             let _ = self.locate(k);
                         }
-                        if !self.store.fns.contains_key(&k)
-                            && !self.store.fn_gaps.contains_key(&k)
-                            && let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k)
-                        {
-                            let _ = self.make_want(want, k, "const_at (prechecked const head)");
+                        if !self.store.fns.contains_key(&k) && !self.store.fn_gaps.contains_key(&k) {
+                            if let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k) {
+                                let _ = self.make_want(want, k, "const_at (prechecked const head)");
+                            }
                         }
                     }
                     tc::Def::Static(k, _) => {
                         if !self.store.statics.contains_key(&k) {
                             self.prepare_local(k, &[owner]);
-                            if self.locate(k).is_ok()
-                                && let Ok(want) = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, k)
-                            {
-                                let _ = self.make_want(want, k, "const_at (prechecked static head)");
+                            if self.locate(k).is_ok() {
+                                if let Ok(want) = crate::front2::fill::want_of_key(self.front.names, &self.front.keys, k) {
+                                    let _ = self.make_want(want, k, "const_at (prechecked static head)");
+                                }
                             }
                         }
                     }
@@ -1328,11 +1323,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                         self.prepare_local(k, &[owner]);
                         let _ = self.locate(k);
                     }
-                    if !self.store.fns.contains_key(&k)
-                        && !self.store.fn_gaps.contains_key(&k)
-                        && let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k)
-                    {
-                        let _ = self.make_want(want, k, "const_at (prechecked pat const head)");
+                    if !self.store.fns.contains_key(&k) && !self.store.fn_gaps.contains_key(&k) {
+                        if let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k) {
+                            let _ = self.make_want(want, k, "const_at (prechecked pat const head)");
+                        }
                     }
                 }
             }
@@ -1341,11 +1335,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                     self.prepare_local(k, &[owner]);
                     let _ = self.locate(k);
                 }
-                if !self.store.fns.contains_key(&k)
-                    && !self.store.fn_gaps.contains_key(&k)
-                    && let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k)
-                {
-                    let _ = self.make_want(want, k, "const_at (prechecked default field const head)");
+                if !self.store.fns.contains_key(&k) && !self.store.fn_gaps.contains_key(&k) {
+                    if let Some(want) = crate::front2::heads::member_head_want(self.front.names, &self.front.keys, k) {
+                        let _ = self.make_want(want, k, "const_at (prechecked default field const head)");
+                    }
                 }
             }
         }
@@ -1363,10 +1356,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         let made = match body_need {
             None => self.consts.value_with_args(&mut records, prepared, need.item(), from, args, Some(build), alloc),
             Some((owner, root, key)) => {
-                let prechecked = build.checked.and_then(|checked_rows| {
-                    let &row_u32 = self.rows.by_key.get().0.get(&owner)?;
-                    let row = usize::try_from(row_u32).ok()?;
-                    let checked = checked_rows.get(row)?.as_ref()?;
+                let prechecked = checked_row.and_then(|(_, row, checked)| {
                     let slot = usize::try_from((*self.rows.cols.lives().get(row)?)?).ok()?;
                     let live = self.live.as_slice().get(slot)?.as_ref()?;
                     Some(crate::front2::consts::PrecheckedBody { owner, body: &live.made, checked })
@@ -1375,11 +1365,10 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             }
         };
         let record = made.map(crate::front2::const_at::data_record).map_err(crate::front2::const_at::ConstAtWhy::Eval)?;
-        if let Some(cache_key) = share_key
-            && let Some(ref shared) = shared
-            && !self.record_has_foreign_static(&record)
-        {
-            shared.put_pure_const(cache_key, &record);
+        if let (Some(cache_key), Some(shared)) = (share_key, shared.as_ref()) {
+            if !self.record_has_foreign_static(&record) {
+                shared.put_pure_const(cache_key, &record);
+            }
         }
         Ok(record)
     }
@@ -1429,10 +1418,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                     return true;
                 }
             }
-            if let Some(head) = self.store.fns.get(&key)
-                && head.container.is_none()
-                && !head.has_body
-            {
+            if self.store.fns.get(&key).is_some_and(|head| head.container.is_none() && !head.has_body) {
                 return true;
             }
             false
@@ -1460,12 +1446,12 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                 // A trait method with a default body (e.g. `core::ops::Drop::drop`) may only
                 // share an identity resolution when the trait definition and method head were
                 // genuinely loaded in this worker (never an unresolved bypass).
-                if let Some(crate::front2::keys::Origin::Member { container, .. }) = self.front.keys.origin(item)
-                    && crate::front2::heads::is_trait_container(self.front.names, &self.front.keys, &self.store, *container)
-                    && (self.store.trait_defs.probe(*container).loaded().is_none()
-                        || !self.store.fns.contains_key(&item))
-                {
-                    return false;
+                if let Some(crate::front2::keys::Origin::Member { container, .. }) = self.front.keys.origin(item) {
+                    if crate::front2::heads::is_trait_container(self.front.names, &self.front.keys, &self.store, *container)
+                        && (self.store.trait_defs.probe(*container).loaded().is_none() || !self.store.fns.contains_key(&item))
+                    {
+                        return false;
+                    }
                 }
             }
             if hit != item {

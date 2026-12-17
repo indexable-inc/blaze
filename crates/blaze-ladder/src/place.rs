@@ -109,7 +109,7 @@ impl core::fmt::Display for PositionError {
     }
 }
 
-impl core::error::Error for PositionError {}
+impl std::error::Error for PositionError {}
 
 /// The value of each of `code`'s source position fields, in order, from `position` (the front
 /// end's `source_position`): the line or the column it gives.
@@ -350,7 +350,7 @@ impl core::fmt::Display for PlaceError {
     }
 }
 
-impl core::error::Error for PlaceError {}
+impl std::error::Error for PlaceError {}
 
 /// A placed program: the table and code stay mapped for the life of the process.
 pub struct Placed {
@@ -424,7 +424,7 @@ fn symbol(name: &str) -> Option<u64> {
         // Hidden linker symbol in ELF objects (`crtbeginS.o`), never exported to `dlsym`.
         // Matches `blaze-launch-rt`'s `LauncherOwn` / `signals` interception.
         static DSO_HANDLE: u8 = 0;
-        return Some(&raw const DSO_HANDLE as u64);
+        return Some(core::ptr::addr_of!(DSO_HANDLE) as u64);
     }
     let name = CString::new(name).ok()?;
     #[cfg(unix)]
@@ -692,12 +692,12 @@ pub unsafe fn place(
     let mut code_len = 0u64;
     for body in bodies {
         let align = 1u32.checked_shl(u32::from(body.code.align)).ok_or(PlaceError::LayoutOverflow)?;
-        code_len = code_len.checked_next_multiple_of(u64::from(align))
+        code_len = blaze_mem::align::checked_align_up_u64(code_len, u64::from(align))
             .and_then(|at| at.checked_add(body.code.bytes.len() as u64))
             .ok_or(PlaceError::LayoutOverflow)?;
     }
     let minimum = page.checked_mul(16).ok_or(PlaceError::LayoutOverflow)?;
-    let area = code_len.checked_add(page).and_then(|len| len.checked_next_multiple_of(page))
+    let area = code_len.checked_add(page).and_then(|len| blaze_mem::align::checked_align_up_u64(len, page))
         .ok_or(PlaceError::LayoutOverflow)?.max(minimum);
     let slots = u32::try_from(bodies.len()).map_err(|_| PlaceError::LayoutOverflow)?.max(1);
     let mut driver = Driver::new(Config { slots, area }).map_err(PlaceError::Launcher)?;

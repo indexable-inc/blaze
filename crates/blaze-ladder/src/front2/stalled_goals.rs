@@ -489,13 +489,15 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                 }
             }
             // With no chain, the failed field's storage as the decision named it.
-            if steps.is_empty()
-                && let Some(&(_, block, field)) = failed_fields.0.iter().find(|(finding, _, _)| finding == d)
-                && let Err(why) = (with alloc = alloc {
-                    interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
-                })
-            {
-                return check(why);
+            if steps.is_empty() {
+                if let Some(&(_, block, field)) = failed_fields.0.iter().find(|(finding, _, _)| finding == d) {
+                    if let Err(why) = (with alloc = alloc {
+                            interiors.describe_storage(block, field, &written, lowered_view.item(), &mut text)
+                        })
+                    {
+                        return check(why);
+                    }
+                }
             }
             with alloc = alloc {
                 diagnostics.push(BodyDiagnostic { code: d.code.code(), text, start: d.at.start, end: d.at.end, notes });

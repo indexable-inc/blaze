@@ -661,7 +661,7 @@ pub(crate) fn local_impl_header(text: &str) -> Option<&str> {
     let at = head.match_indices("impl").map(|(i, _)| i).find(|&i| {
         let before = head.get(..i).and_then(|s| s.chars().next_back());
         let after = head.get(i + 4..).and_then(|s| s.chars().next());
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) && after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        before.map_or(true, |c| !(c.is_alphanumeric() || c == '_')) && after.map_or(true, |c| !(c.is_alphanumeric() || c == '_'))
     })?;
     head.get(at..)
 }

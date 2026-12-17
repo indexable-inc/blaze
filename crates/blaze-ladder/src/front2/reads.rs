@@ -440,7 +440,7 @@ pub fn facts_with_buckets<'a>(
             Question::ImplsOf(trait_, shape) => {
                 let mut sight_err = None;
                 b.with_trait_reads(trait_, shape, |own, shared| {
-                    let empty = own.is_empty() && shared.is_none_or(|(u, t)| u.is_empty() && t.is_empty());
+                    let empty = own.is_empty() && shared.map_or(true, |(u, t)| u.is_empty() && t.is_empty());
                     if empty {
                         return;
                     }
@@ -491,10 +491,10 @@ pub fn facts_with_buckets<'a>(
     for i in 0..rows.len() {
         let row = rows[i];
         if kept > 0 && rows[kept - 1].fact == row.fact {
-            if let (Some(first), Some(second)) = (rows[kept - 1].answer, row.answer)
-                && first != second
-            {
-                return Err(ReadsError::TwoAnswers { fact: row.fact, first, second });
+            if let (Some(first), Some(second)) = (rows[kept - 1].answer, row.answer) {
+                if first != second {
+                    return Err(ReadsError::TwoAnswers { fact: row.fact, first, second });
+                }
             }
             continue;
         }

@@ -77,7 +77,7 @@ fn is_private_item_text(text: &str) -> bool {
     let rest = &bytes[i..];
     if rest.starts_with(b"pub") {
         let next = rest.get(3).copied();
-        if next.is_none_or(|b| b.is_ascii_whitespace() || b == b'(') {
+        if next.map_or(true, |b| b.is_ascii_whitespace() || b == b'(') {
             return false;
         }
     }
@@ -102,10 +102,10 @@ fn private_inherent_candidate<'n, S: NamesSource<'n>>(
     if f.param_views.iter().any(|&(idx, _)| idx == 0) {
         return None;
     }
-    if let Some(oc) = owner_crate
-        && f.lib.crate_prefix() != oc
-    {
-        return None;
+    if let Some(oc) = owner_crate {
+        if f.lib.crate_prefix() != oc {
+            return None;
+        }
     }
     if !is_private_item_text(f.text) {
         return None;
@@ -157,10 +157,10 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
                 }
             }
         }
-        if let Some((adt, mutbl)) = private_inherent_candidate(r, owner, owner_crate, key)
-            && !work.0.iter().any(|&(existing, _, _)| existing == key)
-        {
-            with alloc = alloc { work.0.push((key, adt, mutbl)) };
+        if let Some((adt, mutbl)) = private_inherent_candidate(r, owner, owner_crate, key) {
+            if !work.0.iter().any(|&(existing, _, _)| existing == key) {
+                with alloc = alloc { work.0.push((key, adt, mutbl)) };
+            }
         }
     }
 
@@ -257,13 +257,15 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
 
         // Queue any transitive private inherent callees on the SAME struct.
         for &(callee_k, param_idx) in &inf.callee_uses {
-            if param_idx == 0
-                && let Some((c_adt, c_mutbl)) = private_inherent_candidate(r, owner, owner_crate, callee_k)
-                && c_adt == struct_adt
-                && work.0.len() < MAX_INFER_METHODS
-                && !work.0.iter().any(|&(wk, _, _)| wk == callee_k)
-            {
-                with alloc = alloc { work.0.push((callee_k, c_adt, c_mutbl)) };
+            if param_idx == 0 {
+                if let Some((c_adt, c_mutbl)) = private_inherent_candidate(r, owner, owner_crate, callee_k) {
+                    if c_adt == struct_adt
+                        && work.0.len() < MAX_INFER_METHODS
+                        && !work.0.iter().any(|&(wk, _, _)| wk == callee_k)
+                    {
+                        with alloc = alloc { work.0.push((callee_k, c_adt, c_mutbl)) };
+                    }
+                }
             }
         }
 
@@ -301,18 +303,18 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             let mut next = views[i];
             for &(callee_k, param_idx) in summaries[i].callee_uses.iter() {
                 // Case A: another inferred private helper in this SCC/worklist (param 0).
-                if param_idx == 0
-                    && let Some(j) = summaries.iter().position(|s| s.key == callee_k)
-                {
-                    next = next.union(&views[j]);
-                    continue;
+                if param_idx == 0 {
+                    if let Some(j) = summaries.iter().position(|s| s.key == callee_k) {
+                        next = next.union(&views[j]);
+                        continue;
+                    }
                 }
                 // Case B: callee has an explicit view on `param_idx`.
-                if let Some(f) = r.store.fns.get(&callee_k)
-                    && let Some(&(_, ev)) = f.param_views.iter().find(|&&(ix, _)| ix == param_idx)
-                {
-                    next = next.union(&ev);
-                    continue;
+                if let Some(f) = r.store.fns.get(&callee_k) {
+                    if let Some(&(_, ev)) = f.param_views.iter().find(|&&(ix, _)| ix == param_idx) {
+                        next = next.union(&ev);
+                        continue;
+                    }
                 }
                 // Case C: unknown / public / un-viewed callee -> conservatively whole receiver.
                 let whole = if summaries[i].mutbl == Mutbl::Mut {

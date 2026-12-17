@@ -289,22 +289,23 @@ fn provisional_pending_assoc_cycle(
     const MOST_WALK: u32 = 1 << 16;
     let matches_pending = |trait_: ItemKey, name: tc::Name| -> Option<blaze_id::ItemKey> {
         for &ck in used {
-            if let Some(p) = store.provisional_impls.get(&ck)
-                && p.head.trait_ == Some(trait_)
-                && p.pending_assoc.iter().any(|&n| n == name)
-            {
-                return Some(p.waiting_const);
+            if let Some(p) = store.provisional_impls.get(&ck) {
+                if p.head.trait_ == Some(trait_) && p.pending_assoc.iter().any(|&n| n == name) {
+                    return Some(p.waiting_const);
+                }
             }
         }
         None
     };
     for proj in done.selected.iter() {
-        if let (Some(name), tc::Selected::Impl { imp, .. }) = (proj.name, proj.selected)
-            && used.iter().any(|&ck| ck == imp)
-            && let Some(p) = store.provisional_impls.get(&imp)
-            && p.pending_assoc.iter().any(|&n| n == name)
-        {
-            return Some(p.waiting_const);
+        if let (Some(name), tc::Selected::Impl { imp, .. }) = (proj.name, proj.selected) {
+            if used.iter().any(|&ck| ck == imp) {
+                if let Some(p) = store.provisional_impls.get(&imp) {
+                    if p.pending_assoc.iter().any(|&n| n == name) {
+                        return Some(p.waiting_const);
+                    }
+                }
+            }
         }
     }
     let Ok(tys) = body.tys.view(&store.tys) else { return None };

@@ -783,11 +783,10 @@ pub fn file_borrow_reads<'a>(verdict: &mut BodyVerdict<'a>, rows: &[Read], alloc
     for i in 0..list.rows.len() {
         let row = list.rows[i];
         if kept > 0 && list.rows[kept - 1].fact == row.fact {
-            if let (Some(first), Some(second)) = (list.rows[kept - 1].answer, row.answer)
-                && first != second
-                && two.is_none()
-            {
-                two = Some(ReadsError::TwoAnswers { fact: row.fact, first, second });
+            if let (Some(first), Some(second)) = (list.rows[kept - 1].answer, row.answer) {
+                if first != second && two.is_none() {
+                    two = Some(ReadsError::TwoAnswers { fact: row.fact, first, second });
+                }
             }
             continue;
         }

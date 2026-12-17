@@ -135,37 +135,39 @@ struct DefinitionSearch<'n, 'a> {
 impl<'n> DefinitionSearch<'n, '_> {
     fn find(&mut self) -> Result<DefinitionSite, DefinitionLost> {
         use super::keys::{MemberKind, checker_of, member_key_of};
-        if let Some((owner, _)) = self.owner
-            && let Some(lib) = self.names.key_beginning(owner.0.to_be_bytes())
-            && let Some(row) = self.record.item(lib)?
-            && matches!(row.kind, ItemKind::Function | ItemKind::TypeAlias)
-        {
-            let decl = Declaration { container: lib, lib, checker: owner, kind: row.kind, member: None };
-            return self.opaque(decl)?.ok_or(DefinitionLost::NoMatch);
+        if let Some((owner, _)) = self.owner {
+            if let Some(lib) = self.names.key_beginning(owner.0.to_be_bytes()) {
+                if let Some(row) = self.record.item(lib)? {
+                    if matches!(row.kind, ItemKind::Function | ItemKind::TypeAlias) {
+                        let decl = Declaration { container: lib, lib, checker: owner, kind: row.kind, member: None };
+                        return self.opaque(decl)?.ok_or(DefinitionLost::NoMatch);
+                    }
+                }
+            }
         }
-        if self.owner.is_none()
-            && let Some(lib) = self.names.key_beginning(self.key.0.to_be_bytes())
-        {
-            if let Some(row) = self.record.item(lib)? {
-                let decl = Declaration { container: lib, lib, checker: self.key, kind: row.kind, member: None };
-                return self.show_item(decl, row.kind.name());
-            }
-            if let Some((adt, index)) = self.record.variant_home(lib)? {
-                let decl = Declaration { container: adt, lib, checker: self.key, kind: ItemKind::Variant, member: None };
-                let text = self.text(decl)?;
-                let lowered = self.lower(decl, text)?;
-                let view = lowered.view();
-                let missing = || DefinitionLost::Missing { item: lib, what: "the variant's name range" };
-                let rows = view.rows(view.list(blaze_zir::body::head::FIELDS)).map_err(|_| missing())?;
-                let variant = blaze_zir::body::form::Variant::decode(*rows.get(index as usize).ok_or_else(missing)?).map_err(|_| missing())?;
-                let name = view.name_range(variant.name).map_err(|_| missing())?;
-                return self.show(decl, "variant", None, view.site(name).map_err(|_| missing())?, view.text_at(name).map_err(|_| missing())?);
-            }
-            if let Some(module) = self.record.module(lib)? {
-                let path = module.path.ok_or(DefinitionLost::Missing { item: lib, what: "the module's path" })?;
-                let mut words = path.to_owned();
-                words.push_str(" (the module row has no declaration range)");
-                return Ok(DefinitionSite { words, kind: "module", opaque: None, unmapped: None });
+        if self.owner.is_none() {
+            if let Some(lib) = self.names.key_beginning(self.key.0.to_be_bytes()) {
+                if let Some(row) = self.record.item(lib)? {
+                    let decl = Declaration { container: lib, lib, checker: self.key, kind: row.kind, member: None };
+                    return self.show_item(decl, row.kind.name());
+                }
+                if let Some((adt, index)) = self.record.variant_home(lib)? {
+                    let decl = Declaration { container: adt, lib, checker: self.key, kind: ItemKind::Variant, member: None };
+                    let text = self.text(decl)?;
+                    let lowered = self.lower(decl, text)?;
+                    let view = lowered.view();
+                    let missing = || DefinitionLost::Missing { item: lib, what: "the variant's name range" };
+                    let rows = view.rows(view.list(blaze_zir::body::head::FIELDS)).map_err(|_| missing())?;
+                    let variant = blaze_zir::body::form::Variant::decode(*rows.get(index as usize).ok_or_else(missing)?).map_err(|_| missing())?;
+                    let name = view.name_range(variant.name).map_err(|_| missing())?;
+                    return self.show(decl, "variant", None, view.site(name).map_err(|_| missing())?, view.text_at(name).map_err(|_| missing())?);
+                }
+                if let Some(module) = self.record.module(lib)? {
+                    let path = module.path.ok_or(DefinitionLost::Missing { item: lib, what: "the module's path" })?;
+                    let mut words = path.to_owned();
+                    words.push_str(" (the module row has no declaration range)");
+                    return Ok(DefinitionSite { words, kind: "module", opaque: None, unmapped: None });
+                }
             }
         }
         // Library members have their own sorted key section. A checker member is keyed
@@ -183,15 +185,16 @@ impl<'n> DefinitionSearch<'n, '_> {
             let lib = self.record.owned_key_at(mid)?.ok_or(DefinitionLost::NoRecord)?;
             if checker_of(lib) < lookup { lo = mid + 1; } else { hi = mid; }
         }
-        if let Some(lib) = self.record.owned_key_at(lo)?
-            && checker_of(lib) == lookup
-            && let Some((container, _)) = self.record.member_owner(lib)?
-        {
-            if self.record.owned_key_at(lo + 1)?.is_some_and(|next| checker_of(next) == lookup) {
-                return Err(DefinitionLost::Ambiguous);
+        if let Some(lib) = self.record.owned_key_at(lo)? {
+            if checker_of(lib) == lookup {
+                if let Some((container, _)) = self.record.member_owner(lib)? {
+                    if self.record.owned_key_at(lo + 1)?.is_some_and(|next| checker_of(next) == lookup) {
+                        return Err(DefinitionLost::Ambiguous);
+                    }
+                    self.members(container, Some(lib))?;
+                    return self.take();
+                }
             }
-            self.members(container, Some(lib))?;
-            return self.take();
         }
         let record = self.record;
         for i in 0..record.items() {
@@ -282,7 +285,7 @@ impl<'n> DefinitionSearch<'n, '_> {
         use blaze_zir::body::{form::TypeId, head, machine::sig};
         let text = self.text(decl)?;
         let alias = decl.kind == ItemKind::TypeAlias;
-        let has_key = |n| self.owner.is_none_or(|(_, tagged)| super::tait::of_alias(tagged) == alias && (tagged & !super::tait::ALIAS_OPAQUE) == n)
+        let has_key = |n| self.owner.map_or(true, |(_, tagged)| super::tait::of_alias(tagged) == alias && (tagged & !super::tait::ALIAS_OPAQUE) == n)
             && opaque_key(decl.checker, n) == self.key;
         // Without a macro, each numbered opaque needs one written 'impl', apart from
         // the implicit future. This upper bound only skips impossible key matches.

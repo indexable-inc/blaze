@@ -986,7 +986,7 @@ impl fmt::Display for NameError {
     }
 }
 
-impl core::error::Error for NameError {}
+impl std::error::Error for NameError {}
 
 /// Each crate-backed item an instance name holds, in name order, without a ground table: the item
 /// itself, then per DISTINCT node the key its tag carries (symbols.rs' table: 12 ADT, 13 fn
@@ -1551,7 +1551,7 @@ impl<E: fmt::Display> fmt::Display for WalkError<E> {
     }
 }
 
-impl<E: fmt::Debug + fmt::Display> core::error::Error for WalkError<E> {}
+impl<E: fmt::Debug + fmt::Display> std::error::Error for WalkError<E> {}
 
 /// A walk's counts: the line a run prints (`summary`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

@@ -198,26 +198,26 @@ fn collect_coroutines<'a>(
                     // fields whose own ADT definition mentions `Opaque`/`Coroutine`/`Future`.
                     // Ordinary data structs (`Provider`, `ArcInner`, `BTreeNode`, `Timeout<F>`)
                     // never pay any `blaze_build::ground` or trait-solver cost here.
-                    if mode == Walk::Inline
-                        && let Ok(PNode::Adt(key, l)) = ground.view().node(inner)
-                    {
-                        let Some(adt) = facts.adt(key) else {
-                            first_askable.get_or_insert(BuildError::NoAdt { adt: key });
-                            continue;
-                        };
-                        args.clear();
-                        args.extend_from_slice(ground.view().list(l).map_err(past)?);
-                        for field in adt.fields {
-                            if !adt_field_mentions_opaque_or_coro(adt.types, field.ty) {
+                    if mode == Walk::Inline {
+                        if let Ok(PNode::Adt(key, l)) = ground.view().node(inner) {
+                            let Some(adt) = facts.adt(key) else {
+                                first_askable.get_or_insert(BuildError::NoAdt { adt: key });
                                 continue;
-                            }
-                            match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
-                                Ok(g) => todo.push((g, Walk::Syntactic)),
-                                Err(e) if is_askable_need(&e) => {
-                                    first_askable.get_or_insert(e);
+                            };
+                            args.clear();
+                            args.extend_from_slice(ground.view().list(l).map_err(past)?);
+                            for field in adt.fields {
+                                if !adt_field_mentions_opaque_or_coro(adt.types, field.ty) {
+                                    continue;
                                 }
-                                Err(e) if !is_lazy_need(&e) => {}
-                                Err(e) => return Err(e),
+                                match blaze_build::ground(adt.types, field.ty, &args, ground, alloc, facts) {
+                                    Ok(g) => todo.push((g, Walk::Syntactic)),
+                                    Err(e) if is_askable_need(&e) => {
+                                        first_askable.get_or_insert(e);
+                                    }
+                                    Err(e) if !is_lazy_need(&e) => {}
+                                    Err(e) => return Err(e),
+                                }
                             }
                         }
                     }
@@ -412,15 +412,15 @@ pub(crate) fn layout_order<'a>(
             };
             top.next += 1;
             let child_key = coro_key(child);
-            if on_stack.contains(&child_key)
-                && let Some(at) = stack.iter().position(|f| f.of == child)
-            {
-                // The cycle, item by item: from the first frame that is `child` to the top,
-                // then `child` again.
-                let mut cycle: Vec<CoroutineOf, Alloc<'a>> = Vec::with_capacity_in(stack.len() - at + 1, alloc);
-                cycle.extend(stack[at..].iter().map(|f| f.of));
-                cycle.push(child);
-                return Err(OrderError::HoldsItself(cycle));
+            if on_stack.contains(&child_key) {
+                if let Some(at) = stack.iter().position(|f| f.of == child) {
+                    // The cycle, item by item: from the first frame that is `child` to the top,
+                    // then `child` again.
+                    let mut cycle: Vec<CoroutineOf, Alloc<'a>> = Vec::with_capacity_in(stack.len() - at + 1, alloc);
+                    cycle.extend(stack[at..].iter().map(|f| f.of));
+                    cycle.push(child);
+                    return Err(OrderError::HoldsItself(cycle));
+                }
             }
             if ordered.contains(&child_key) {
                 continue;

@@ -190,7 +190,7 @@ impl Drop for Entered<'_, '_> {
         if let Some((want, start)) = self.want {
             let took = self.boundary_ns().saturating_sub(start);
             let mut slowest = self.cost.slowest.get();
-            if let Some(at) = slowest.iter().position(|s| s.is_none_or(|(ns, _)| ns < took)) {
+            if let Some(at) = slowest.iter().position(|s| s.map_or(true, |(ns, _)| ns < took)) {
                 slowest.copy_within(at..SLOWEST - 1, at + 1);
                 slowest[at] = Some((took, want));
                 self.cost.slowest.set(slowest);

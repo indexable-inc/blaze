@@ -196,10 +196,10 @@ fn heads_in(edition_name: &str, text: &'static str, asks: &[Ask]) -> Vec<Result<
             }
             let mut outlives: Vec<(Region, Region)> = hr.params.outlives().to_vec();
             for o in hr.outlives.iter() {
-                if let Outlives::Region { long, short } = *o
-                    && !outlives.contains(&(long, short))
-                {
-                    outlives.push((long, short));
+                if let Outlives::Region { long, short } = *o {
+                    if !outlives.contains(&(long, short)) {
+                        outlives.push((long, short));
+                    }
                 }
             }
             Ok(Laid { col, late, outlives })

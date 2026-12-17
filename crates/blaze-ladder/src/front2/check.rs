@@ -283,7 +283,7 @@ pub fn check_body_metered<'n, S: NamesSource<'n>>(
 /// store the head was made in or one filed from its record), as findings of its body's check:
 /// item-relative in the fn's text, as its body's own misses are. A caller's check never asks
 /// for its callee's, so each is said once, by the fn's own body.
-fn signature_misses<'r, 'n, S: NamesSource<'n>>(r: &'r Records<'_, 'n, S>, owner: ItemKey) -> impl Iterator<Item = (tc::DiagCode, tc::Range, Box<str>)> + use<'r, 'n, S> {
+fn signature_misses<'r, 'n, S: NamesSource<'n>>(r: &'r Records<'_, 'n, S>, owner: ItemKey) -> impl Iterator<Item = (tc::DiagCode, tc::Range, Box<str>)> + 'r {
     let misses: &'r [super::type_miss::HeadMiss] = r.store.type_misses.get(&owner).map_or(&[], |m| &m[..]);
     misses.iter().map(super::type_miss::HeadMiss::finding)
 }
@@ -342,7 +342,7 @@ enum RoundCx<'r> {
 
 impl<'r> RoundCx<'r> {
     fn new(alloc: blaze_own::Alloc<'r>, owner: ItemKey, allow_reuse: bool, slot: &mut Option<tc::infer::FactCache<'static>>) -> Self {
-        if allow_reuse && let Some(mut reused) = slot.take() {
+        if let Some(mut reused) = allow_reuse.then(|| slot.take()).flatten() {
             reused.begin_body_reuse(owner);
             RoundCx::Reused { cx: infer_boxed_reused(alloc, reused), committed: false }
         } else {
@@ -509,24 +509,24 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                 }
             }
             Question::Adt(item) => {
-                if !r.store.adts.contains_key(&item)
-                    && let Some(lib) = r.keys.library_in(r.names, item)
-                {
-                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                if !r.store.adts.contains_key(&item) {
+                    if let Some(lib) = r.keys.library_in(r.names, item) {
+                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    }
                 }
             }
             Question::AdtHeader(item) => {
-                if !r.store.adt_declarations.contains_key(&item)
-                    && let Some(lib) = r.keys.library_in(r.names, item)
-                {
-                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                if !r.store.adt_declarations.contains_key(&item) {
+                    if let Some(lib) = r.keys.library_in(r.names, item) {
+                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    }
                 }
             }
             Question::ImplHeader(item) => {
-                if r.store.impl_or_provisional(item).is_none()
-                    && let Some(lib) = r.keys.library_in(r.names, item)
-                {
-                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                if r.store.impl_or_provisional(item).is_none() {
+                    if let Some(lib) = r.keys.library_in(r.names, item) {
+                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    }
                 }
             }
             Question::FnSig(item) => {
@@ -543,34 +543,35 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
             Question::AssocItem(container, _) => {
                 if r.store.impl_or_provisional(container).is_none() {
                     let is_trait = r.keys.library_in(r.names, container).is_some_and(|lib| r.store.maps.traits.contains_key(&lib));
-                    if !is_trait && let Some(lib) = r.keys.library_in(r.names, container) {
-                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    if !is_trait {
+                        if let Some(lib) = r.keys.library_in(r.names, container) {
+                            let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                        }
                     }
                 }
             }
             Question::AssocGenerics(trait_, _) => {
-                if let Some(lib) = r.keys.library_in(r.names, trait_)
-                    && !r.store.maps.traits.contains_key(&lib)
-                {
-                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                if let Some(lib) = r.keys.library_in(r.names, trait_) {
+                    if !r.store.maps.traits.contains_key(&lib) {
+                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    }
                 }
             }
             Question::ConstParams(item) => {
                 let _ = super::by_origin::const_params_of(r.names, r.keys, r.store, item);
             }
             Question::FieldDefaults(adt) => {
-                if !r.store.field_defaults.contains_key(&adt)
-                    && !r.store.adts.contains_key(&adt)
-                    && let Some(lib) = r.keys.library_in(r.names, adt)
-                {
-                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                if !r.store.field_defaults.contains_key(&adt) && !r.store.adts.contains_key(&adt) {
+                    if let Some(lib) = r.keys.library_in(r.names, adt) {
+                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    }
                 }
             }
             Question::TypeAlias(item) => {
-                if let Some(lib) = r.keys.library_in(r.names, item)
-                    && !r.store.maps.aliases.contains_key(&lib)
-                {
-                    let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                if let Some(lib) = r.keys.library_in(r.names, item) {
+                    if !r.store.maps.aliases.contains_key(&lib) {
+                        let _ = crate::resolve::Paths { names: r.names }.detail(lib);
+                    }
                 }
             }
             Question::Attrs(d) => {
@@ -791,10 +792,10 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
                 return Ok(RoundStep::DoneDiags(done));
             }
             if !round_gaps {
-                if !allow_diags
-                    && let Some(inferred_out) = done.inferred_output
-                {
-                    let _ = r.store.file_inferred_output(owner, done.types.view(), inferred_out);
+                if !allow_diags {
+                    if let Some(inferred_out) = done.inferred_output {
+                        let _ = r.store.file_inferred_output(owner, done.types.view(), inferred_out);
+                    }
                 }
                 r.store.goal_hits.clear();
                 r.store.goal_hits.extend_from_slice(round_cx.goal_hits());
@@ -1022,16 +1023,16 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
         } else {
             make_round(r, fills, owner)?
         };
-        if !inferred_targets.is_empty()
-            && let Err(fail) = resolve_inferred_outputs(r, owner, &inferred_targets)
-        {
-            return match fail {
-                InferredErr::Gap(g) => {
-                    all_gaps.push(g);
-                    Err(CheckFail::Gap { owner, gaps: all_gaps })
-                }
-                InferredErr::Fail(e) => Err(e),
-            };
+        if !inferred_targets.is_empty() {
+            if let Err(fail) = resolve_inferred_outputs(r, owner, &inferred_targets) {
+                return match fail {
+                    InferredErr::Gap(g) => {
+                        all_gaps.push(g);
+                        Err(CheckFail::Gap { owner, gaps: all_gaps })
+                    }
+                    InferredErr::Fail(e) => Err(e),
+                };
+            }
         }
         made += filling - dropped;
         if let Some((tally, _)) = count.as_mut() {
@@ -1131,10 +1132,10 @@ fn collect_done_diags<'n, S: NamesSource<'n>>(
     let tys = done.types.view();
     let mut future_goals = blaze_own::Vec::with_capacity_in(done.diags.len(), alloc);
     for d in done.diags.iter() {
-        if let Some(trait_) = future_goal_trait(tys, d)
-            && future_goals.iter().any(|&(at, seen)| at == d.at && seen == trait_)
-        {
-            continue;
+        if let Some(trait_) = future_goal_trait(tys, d) {
+            if future_goals.iter().any(|&(at, seen)| at == d.at && seen == trait_) {
+                continue;
+            }
         }
         if let Some(trait_) = future_goal_trait(tys, d) {
             future_goals.push((d.at, trait_));
@@ -1289,7 +1290,7 @@ fn make_round<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mut Records
             Err(e) => {
                 dropped += 1;
                 let shown = format!("{fill:?}");
-                if refused.as_ref().is_none_or(|(at, _)| shown < *at) {
+                if refused.as_ref().map_or(true, |(at, _)| shown < *at) {
                     refused = Some((shown, e));
                 }
             }
@@ -1642,11 +1643,11 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
                     seq.push(Step::Lit(if inputs.is_empty() { "..." } else { ", ..." }));
                 }
                 seq.push(Step::Lit(")"));
-                if let Some(o) = output
-                    && !matches!(tys.node(o), Ok(tc::PNode::Tuple(u)) if u.len == 0)
-                {
-                    seq.push(Step::Lit(" -> "));
-                    seq.push(Step::Ty(o));
+                if let Some(o) = output {
+                    if !matches!(tys.node(o), Ok(tc::PNode::Tuple(u)) if u.len == 0) {
+                        seq.push(Step::Lit(" -> "));
+                        seq.push(Step::Ty(o));
+                    }
                 }
             }
             // `<Self as Trait<..>>::Name`.
@@ -1706,28 +1707,28 @@ pub(super) fn ty_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::
                 let kids = list(l);
                 seq.push(Step::Lit("dyn "));
                 let mut first = true;
-                if let Some(&p) = kids.first()
-                    && let Ok(tc::PNode::ExTrait(tr, a)) = tys.node(p)
-                {
-                    first = false;
-                    seq.push(Step::Text(item_shown(r, tr)));
-                    let args = list(a);
-                    let mut open = false;
-                    for (i, &k) in args.iter().enumerate() {
-                        seq.push(Step::Lit(if i == 0 { "<" } else { ", " }));
-                        seq.push(Step::Ty(k));
-                        open = true;
-                    }
-                    for &k in kids {
-                        if let Ok(tc::PNode::ExProj { trait_, name, term, .. }) = tys.node(k) {
-                            seq.push(Step::Lit(if open { ", " } else { "<" }));
-                            seq.push(Step::Text(format!("{} = ", assoc_shown(r, trait_, name))));
-                            seq.push(Step::Ty(term));
+                if let Some(&p) = kids.first() {
+                    if let Ok(tc::PNode::ExTrait(tr, a)) = tys.node(p) {
+                        first = false;
+                        seq.push(Step::Text(item_shown(r, tr)));
+                        let args = list(a);
+                        let mut open = false;
+                        for (i, &k) in args.iter().enumerate() {
+                            seq.push(Step::Lit(if i == 0 { "<" } else { ", " }));
+                            seq.push(Step::Ty(k));
                             open = true;
                         }
-                    }
-                    if open {
-                        seq.push(Step::Lit(">"));
+                        for &k in kids {
+                            if let Ok(tc::PNode::ExProj { trait_, name, term, .. }) = tys.node(k) {
+                                seq.push(Step::Lit(if open { ", " } else { "<" }));
+                                seq.push(Step::Text(format!("{} = ", assoc_shown(r, trait_, name))));
+                                seq.push(Step::Ty(term));
+                                open = true;
+                            }
+                        }
+                        if open {
+                            seq.push(Step::Lit(">"));
+                        }
                     }
                 }
                 for &k in kids {
@@ -2673,20 +2674,20 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
         // it, the solver's builtin rule does. Its fn is built at the instance (blaze-ladder
         // clone_shim.rs), and the impls its fields' calls take are reached at their shapes as
         // for a call at an instance (reach/instances.rs).
-        if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out
-            && builtin
-        {
-            let args_slice = ground.view().list(args).map_err(|error| CheckFail::Check { owner, error })?;
-            let mut asked: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::with_capacity_in(args_slice.len(), alloc);
-            asked.extend_from_slice(args_slice);
-            let given = tc::holds(&world, trait_, &asked, ground, alloc).and_then(|given| match (given, copy) {
-                (true, Some(copy)) => tc::holds(&world, copy, &asked[..1], ground, alloc).map(|_| true),
-                (given, _) => Ok(given),
-            });
-            match given {
-                Ok(true) if world.gaps.borrow().is_empty() => return Ok(Target::AtInstance(item)),
-                Ok(_) => {}
-                Err(e) => out = Err(e),
+        if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
+            if builtin {
+                let args_slice = ground.view().list(args).map_err(|error| CheckFail::Check { owner, error })?;
+                let mut asked: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::with_capacity_in(args_slice.len(), alloc);
+                asked.extend_from_slice(args_slice);
+                let given = tc::holds(&world, trait_, &asked, ground, alloc).and_then(|given| match (given, copy) {
+                    (true, Some(copy)) => tc::holds(&world, copy, &asked[..1], ground, alloc).map(|_| true),
+                    (given, _) => Ok(given),
+                });
+                match given {
+                    Ok(true) if world.gaps.borrow().is_empty() => return Ok(Target::AtInstance(item)),
+                    Ok(_) => {}
+                    Err(e) => out = Err(e),
+                }
             }
         }
         let mut fills = world.fills.into_inner();
@@ -2886,10 +2887,10 @@ pub fn reach_capture_copy<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, sc
     let Some(&e) = c.closures.column::<0>().get(ordinal as usize) else { return Ok(()) };
     let mut held: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
     for (p, by) in blaze_build::layout::captures(c, e) {
-        if matches!(by, tc::CaptureKind::ByValue)
-            && let Some(&t) = c.local_ty.get(p.ix())
-        {
-            held.push(t);
+        if matches!(by, tc::CaptureKind::ByValue) {
+            if let Some(&t) = c.local_ty.get(p.ix()) {
+                held.push(t);
+            }
         }
     }
     if held.is_empty() {
@@ -3186,18 +3187,18 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     // A qualified constant leaf of a head's expression (`<B4 as Spec>::BITS`:
     // front2/const_qpath.rs) is answered by selection, with every leaf asked beside it; its
     // refusal is filed for the head that wrote it, as an anonymous constant's is below.
-    if r.consts.is_some()
-        && let Some(res) = super::const_qpath::eval_asked(r, c)
-    {
-        return res;
+    if r.consts.is_some() {
+        if let Some(res) = super::const_qpath::eval_asked(r, c) {
+            return res;
+        }
     }
     // An inherent constant leaf (`Self::MAX_SIZE`: front2/const_inherent.rs) is answered by
     // the impl member constant's evaluation, every asked leaf in the same round, its refusal
     // filed for the head that wrote it.
-    if r.consts.is_some()
-        && let Some(res) = super::const_inherent::eval_asked(r, c)
-    {
-        return res;
+    if r.consts.is_some() {
+        if let Some(res) = super::const_inherent::eval_asked(r, c) {
+            return res;
+        }
     }
     let Some((consts, prepared)) = r.consts.take() else {
         return Err(ConstFail::Nested { item: checker_of(c), shown: lib_shown(r, c) });
@@ -3285,7 +3286,7 @@ pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mu
     for fill in fills {
         if let Err(e) = make(r, fill) {
             let shown = format!("{fill:?}");
-            if refused.as_ref().is_none_or(|(at, _)| shown < *at) {
+            if refused.as_ref().map_or(true, |(at, _)| shown < *at) {
                 refused = Some((shown, e));
             }
         }
@@ -3664,13 +3665,13 @@ fn lower_heads<'n, S: NamesSource<'n>, H: ImplHeads<'n>>(names: S, heads: &mut H
         // header no text makes, so the question's answer is unknown, by the refusal's own
         // words, never "no impl". Only an unread candidate can be one (its row's trait is
         // unread), and the names say which calls were refused.
-        if b.is_unread(k)
-            && let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer)
-        {
-            let erased = blaze_own::Erased::new(&frame);
-            if let Some(row) = names.failed_call(k, erased.bump()) {
-                b.fail(k, refused_derive_words(&row));
-                continue;
+        if b.is_unread(k) {
+            if let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer) {
+                let erased = blaze_own::Erased::new(&frame);
+                if let Some(row) = names.failed_call(k, erased.bump()) {
+                    b.fail(k, refused_derive_words(&row));
+                    continue;
+                }
             }
         }
         let made = heads.make(Want::Impl(k));
@@ -3682,7 +3683,7 @@ fn lower_heads<'n, S: NamesSource<'n>, H: ImplHeads<'n>>(names: S, heads: &mut H
             Ok(Made::Later(why)) => return Ok(Made::Later(why)),
             // A constant the header needs is evaluated by `make`, then the header is retried.
             Err(e) if e.need_const().is_some() => {
-                if refused.as_ref().is_none_or(|(at, _)| k < *at) {
+                if refused.as_ref().map_or(true, |(at, _)| k < *at) {
                     refused = Some((k, e));
                 }
             }

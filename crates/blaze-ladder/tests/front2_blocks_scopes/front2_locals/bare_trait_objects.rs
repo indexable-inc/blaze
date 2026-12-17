@@ -19,7 +19,6 @@ use blaze_ladder::front2::source::NamesSource;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::{NewFront, run};
 use blaze_ladder::seam::FrontEnd;
-use blaze_own::Alloc;
 use blaze_scope::graph::Sysroot;
 use blaze_scope::names::{self, Written};
 use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};

@@ -124,15 +124,16 @@ pub fn extract_pattern(
     let mut delegates = [None; MAX_DELEGATES];
     let mut count = 0usize;
     for clause in clauses {
-        if let tc::PClause::Trait { trait_, args: cargs } = *clause
-            && trait_ == drop_with_tr
-            && let Ok(list) = store_tys.list(cargs)
-            && list.len() >= 2
-            && ptys_equal(store_tys, list[1], store_tys, ctx_ty, 0)
-        {
-            if count < delegates.len() {
-                delegates[count] = Some(list[0]);
-                count += 1;
+        if let tc::PClause::Trait { trait_, args: cargs } = *clause {
+            if trait_ == drop_with_tr {
+                if let Ok(list) = store_tys.list(cargs) {
+                    if list.len() >= 2 && ptys_equal(store_tys, list[1], store_tys, ctx_ty, 0) {
+                        if count < delegates.len() {
+                            delegates[count] = Some(list[0]);
+                            count += 1;
+                        }
+                    }
+                }
             }
         }
     }
@@ -558,10 +559,10 @@ fn select_need(
         return MultiResolveOutcome::Ambiguous { first, second };
     }
     if let Some((need_idx, local)) = ok_match {
-        if let Some(b_loc) = blocked
-            && b_loc != local
-        {
-            return MultiResolveOutcome::Ambiguous { first: local, second: b_loc };
+        if let Some(b_loc) = blocked {
+            if b_loc != local {
+                return MultiResolveOutcome::Ambiguous { first: local, second: b_loc };
+            }
         }
         return MultiResolveOutcome::Resolved { need_idx, local };
     }

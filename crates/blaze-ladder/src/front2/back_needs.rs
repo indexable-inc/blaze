@@ -119,10 +119,10 @@ impl BackNeeds {
                 // written call `W(..)` names it here too: the walk tables each key once.
                 tc::Def::Ctor { adt, variant, kind: tc::CtorKind::Tuple } => {
                     let key = r.store.adts.get(&adt).and_then(|a| a.variants.get(variant as usize)).map(|v| v.key);
-                    if let Some(k) = key
-                        && r.store.ctors.contains_key(&k)
-                    {
-                        queue.push((k, Some(Reached::Ctor)));
+                    if let Some(k) = key {
+                        if r.store.ctors.contains_key(&k) {
+                            queue.push((k, Some(Reached::Ctor)));
+                        }
                     }
                 }
                 _ => {}

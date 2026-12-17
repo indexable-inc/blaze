@@ -246,7 +246,7 @@ pub fn program_image<'a>(
 }
 
 /// The laid-out native image at image-relative addresses (base 0) for `blaze export`'s native
-/// merge (`blaze_export::ProgramIn::natives`).
+/// merge (`blaze_export::RecordsProgramIn::natives`).
 pub fn program_layout<'a>(
     crates: &'a [ProgramCrate<'a>],
     installs: &'a [Linked<'a>],

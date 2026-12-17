@@ -187,9 +187,13 @@ fn scope_traits_and_buckets_read_only_what_may_answer() {
             Says::Clean => said == "clean",
             Says::Diags(holds) => said.starts_with("diagnostics") && said.contains(holds),
         };
-        let counted = heads.is_none_or(|n| n == made);
+        let counted = heads.map_or(true, |n| n == made);
         let _ = proves;
-        let shown = &said[..said.floor_char_boundary(240.min(said.len()))];
+        let mut cut = 240.min(said.len());
+        while !said.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let shown = &said[..cut];
         match heads {
             Some(_) => notes.push(format!("{name}: {shown} (wanted {want:?}); impl heads made: {made}")),
             None => notes.push(format!("{name}: {shown} (wanted {want:?})")),
