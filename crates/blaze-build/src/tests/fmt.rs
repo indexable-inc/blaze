@@ -50,6 +50,47 @@ struct FmtWorld {
     u32_: PTy,
 }
 
+fn fmt_world() -> FmtWorld {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], U64);
+    w.bounds_fn();
+    let u8_ = w.ty(U8);
+    let arg_ty = w.ty(PNode::Adt(ARGUMENT, List::EMPTY));
+    w.strukt(ARGUMENTS.0, "Arguments", &[("template", PNode::Ptr(Mutbl::Not, u8_)), ("args", PNode::Ptr(Mutbl::Not, arg_ty))]);
+    w.strukt(ARGUMENT.0, "Argument", &[("value", USIZE), ("code", U64)]);
+    let t_param = w.ty(PNode::Param(0));
+    w.generic_func(NEW_DISPLAY.0, "new_display", 1, &[PNode::Ref(Mutbl::Not, t_param)], PNode::Adt(ARGUMENT, List::EMPTY));
+    let usize_w = w.ty(USIZE);
+    w.func(FROM_USIZE.0, "from_usize", &[PNode::Ref(Mutbl::Not, usize_w)], PNode::Adt(ARGUMENT, List::EMPTY));
+    w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
+    let u32_ = w.ty(U32);
+    FmtWorld { w, u32_ }
+}
+
+/// Both constructors store the borrowed argument's address and a distinct test code.
+fn argument_ctor(code: u128) -> (BodyBuf, ExprId) {
+    let mut c = BodyBuf::new();
+    let xp = c.bind("x");
+    with alloc = blaze_own::testing::heap().alloc() {
+        c.params.0.push(xp);
+    }
+    let path = c.path("Argument");
+    let x_e = c.local(xp);
+    let value = c.call("transmute", &[x_e]);
+    let k = c.int(code, None);
+    let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
+    with alloc = blaze_own::testing::heap().alloc() {
+        c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
+        c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
+    }
+    let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
+    let croot = c.block(&[], Some(lit));
+    (c, croot)
+}
+
 impl World for FmtWorld {
     fn fn_sig(&self, s: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
         self.w.fn_sig(s, item)
@@ -211,21 +252,7 @@ fn fmt_adts<'a>(
 /// pieces out as a `&[&str]` fails it.
 #[test]
 fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
-    let mut w = TestWorld::new();
-    w.func(1, "main", &[], U64);
-    w.bounds_fn();
-    let u8_ = w.ty(U8);
-    let arg_ty = w.ty(PNode::Adt(ARGUMENT, List::EMPTY));
-    w.strukt(ARGUMENTS.0, "Arguments", &[("template", PNode::Ptr(Mutbl::Not, u8_)), ("args", PNode::Ptr(Mutbl::Not, arg_ty))]);
-    w.strukt(ARGUMENT.0, "Argument", &[("value", USIZE), ("code", U64)]);
-    let t_param = w.ty(PNode::Param(0));
-    w.generic_func(NEW_DISPLAY.0, "new_display", 1, &[PNode::Ref(Mutbl::Not, t_param)], PNode::Adt(ARGUMENT, List::EMPTY));
-    w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    with alloc = blaze_own::testing::heap().alloc() {
-        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
-    }
-    let u32_ = w.ty(U32);
-    let world = FmtWorld { w, u32_ };
+    let world = fmt_world();
 
     // main.
     let mut b = BodyBuf::new();
@@ -295,7 +322,6 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
         ],
         Some(sum),
     );
-    let _ = u8_;
 
     let template = [crate::FmtPiece::Text("a"), crate::FmtPiece::Arg { spec: "" }, crate::FmtPiece::Text("b")];
     let mut ground = PortableTys::new_in(Alloc::global());
@@ -303,22 +329,7 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
     assert!(main.refs.iter().any(|r| r.item == NEW_DISPLAY), "the constructor is called: {:?}", main.refs);
 
     // new_display<T>, at [u32].
-    let mut c = BodyBuf::new();
-    let xp = c.bind("x");
-    with alloc = blaze_own::testing::heap().alloc() {
-        c.params.0.push(xp);
-    }
-    let path = c.path("Argument");
-    let x_e = c.local(xp);
-    let value = c.call("transmute", &[x_e]);
-    let one = c.int(1, None);
-    let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
-    with alloc = blaze_own::testing::heap().alloc() {
-        c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
-        c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: one });
-    }
-    let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
-    let croot = c.block(&[], Some(lit));
+    let (c, croot) = argument_ctor(1);
     let Ok(u32_g) = ground.intern(U32) else { panic!("a type interns") };
     let ctor = build_instance(&world.w, &c, NEW_DISPLAY, croot, &[u32_g], &mut ground).unwrap_or_else(|e| panic!("{e}"));
 
@@ -354,23 +365,7 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
 /// writes the width without its indirect bit fails it.
 #[test]
 fn format_args_reads_a_width_from_an_argument() {
-    let mut w = TestWorld::new();
-    w.func(1, "main", &[], U64);
-    w.bounds_fn();
-    let u8_ = w.ty(U8);
-    let arg_ty = w.ty(PNode::Adt(ARGUMENT, List::EMPTY));
-    w.strukt(ARGUMENTS.0, "Arguments", &[("template", PNode::Ptr(Mutbl::Not, u8_)), ("args", PNode::Ptr(Mutbl::Not, arg_ty))]);
-    w.strukt(ARGUMENT.0, "Argument", &[("value", USIZE), ("code", U64)]);
-    let t_param = w.ty(PNode::Param(0));
-    w.generic_func(NEW_DISPLAY.0, "new_display", 1, &[PNode::Ref(Mutbl::Not, t_param)], PNode::Adt(ARGUMENT, List::EMPTY));
-    let usize_w = w.ty(USIZE);
-    w.func(FROM_USIZE.0, "from_usize", &[PNode::Ref(Mutbl::Not, usize_w)], PNode::Adt(ARGUMENT, List::EMPTY));
-    w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    with alloc = blaze_own::testing::heap().alloc() {
-        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
-    }
-    let u32_ = w.ty(U32);
-    let world = FmtWorld { w, u32_ };
+    let world = fmt_world();
 
     let mut b = BodyBuf::new();
     let Ok(u8_b) = b.types.intern(U8) else { panic!("a type interns") };
@@ -457,29 +452,10 @@ fn format_args_reads_a_width_from_an_argument() {
     assert!(main.refs.iter().any(|r| r.item == FROM_USIZE), "the count's constructor is called: {:?}", main.refs);
 
     // new_display<T> at [u32], code 1; from_usize, code 2.
-    let ctor = |code: u128| {
-        let mut c = BodyBuf::new();
-        let xp = c.bind("x");
-        with alloc = blaze_own::testing::heap().alloc() {
-            c.params.0.push(xp);
-        }
-        let path = c.path("Argument");
-        let x_e = c.local(xp);
-        let value = c.call("transmute", &[x_e]);
-        let k = c.int(code, None);
-        let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
-        with alloc = blaze_own::testing::heap().alloc() {
-            c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
-            c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
-        }
-        let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
-        let croot = c.block(&[], Some(lit));
-        (c, croot)
-    };
-    let (dc, droot) = ctor(1);
+    let (dc, droot) = argument_ctor(1);
     let Ok(u32_g) = ground.intern(U32) else { panic!("a type interns") };
     let display = build_instance(&world.w, &dc, NEW_DISPLAY, droot, &[u32_g], &mut ground).unwrap_or_else(|e| panic!("{e}"));
-    let (uc, uroot) = ctor(2);
+    let (uc, uroot) = argument_ctor(2);
     let count = build_instance(&world.w, &uc, FROM_USIZE, uroot, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
 
     #[cfg(target_arch = "aarch64")]
@@ -498,23 +474,7 @@ fn format_args_reads_a_width_from_an_argument() {
 /// receives `&*r` — the address of `w` itself, NOT the stack slot of `r`.
 #[test]
 fn format_args_reads_a_width_from_a_borrowed_usize() {
-    let mut w = TestWorld::new();
-    w.func(1, "main", &[], U64);
-    w.bounds_fn();
-    let u8_ = w.ty(U8);
-    let arg_ty = w.ty(PNode::Adt(ARGUMENT, List::EMPTY));
-    w.strukt(ARGUMENTS.0, "Arguments", &[("template", PNode::Ptr(Mutbl::Not, u8_)), ("args", PNode::Ptr(Mutbl::Not, arg_ty))]);
-    w.strukt(ARGUMENT.0, "Argument", &[("value", USIZE), ("code", U64)]);
-    let t_param = w.ty(PNode::Param(0));
-    w.generic_func(NEW_DISPLAY.0, "new_display", 1, &[PNode::Ref(Mutbl::Not, t_param)], PNode::Adt(ARGUMENT, List::EMPTY));
-    let usize_w = w.ty(USIZE);
-    w.func(FROM_USIZE.0, "from_usize", &[PNode::Ref(Mutbl::Not, usize_w)], PNode::Adt(ARGUMENT, List::EMPTY));
-    w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    with alloc = blaze_own::testing::heap().alloc() {
-        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
-    }
-    let u32_ = w.ty(U32);
-    let world = FmtWorld { w, u32_ };
+    let world = fmt_world();
 
     let mut b = BodyBuf::new();
     let Ok(u8_b) = b.types.intern(U8) else { panic!("a type interns") };
@@ -615,29 +575,10 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
     let main = build_fmt(&world, &b, &uses, &template, root, &mut ground).unwrap_or_else(|e| panic!("{e}"));
     assert!(main.refs.iter().any(|r| r.item == FROM_USIZE), "the count's constructor is called: {:?}", main.refs);
 
-    let ctor = |code: u128| {
-        let mut c = BodyBuf::new();
-        let xp = c.bind("x");
-        with alloc = blaze_own::testing::heap().alloc() {
-            c.params.0.push(xp);
-        }
-        let path = c.path("Argument");
-        let x_e = c.local(xp);
-        let value = c.call("transmute", &[x_e]);
-        let k = c.int(code, None);
-        let Ok(start) = u32::try_from(c.field_inits.0.len()) else { panic!("fixture fits u32") };
-        with alloc = blaze_own::testing::heap().alloc() {
-            c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
-            c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
-        }
-        let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
-        let croot = c.block(&[], Some(lit));
-        (c, croot)
-    };
-    let (dc, droot) = ctor(1);
+    let (dc, droot) = argument_ctor(1);
     let Ok(u32_g) = ground.intern(U32) else { panic!("a type interns") };
     let display = build_instance(&world.w, &dc, NEW_DISPLAY, droot, &[u32_g], &mut ground).unwrap_or_else(|e| panic!("{e}"));
-    let (uc, uroot) = ctor(2);
+    let (uc, uroot) = argument_ctor(2);
     let count = build_instance(&world.w, &uc, FROM_USIZE, uroot, &[], &mut ground).unwrap_or_else(|e| panic!("{e}"));
 
     #[cfg(target_arch = "aarch64")]

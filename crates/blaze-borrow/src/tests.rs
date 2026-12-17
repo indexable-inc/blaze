@@ -173,7 +173,6 @@ struct Facts {
     opaques: SVec<(ItemKey, u32)>,
     traits: SVec<(ItemKey, u32)>,
     aliases: SVec<(ItemKey, Name, u32)>,
-    fn_defs: SVec<(ItemKey, u32)>,
 }
 
 impl Default for Facts {
@@ -183,7 +182,6 @@ impl Default for Facts {
             opaques: SVec::new_in(TestHeap),
             traits: SVec::new_in(TestHeap),
             aliases: SVec::new_in(TestHeap),
-            fn_defs: SVec::new_in(TestHeap),
         }
     }
 }
@@ -203,10 +201,6 @@ impl Facts {
     }
     fn alias(mut self, trait_: ItemKey, name: Name, lifetimes: u32) -> Facts {
         self.aliases.push((trait_, name, lifetimes));
-        self
-    }
-    fn fn_def(mut self, k: ItemKey, lifetimes: u32) -> Facts {
-        self.fn_defs.push((k, lifetimes));
         self
     }
 }
@@ -2599,6 +2593,7 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
 
 /// Repeated calls through [`crate::call_in`] reuse `CallScratch`'s flattened environment pools
 /// and `impl_seen` buffer without leaking bump-frame memory across calls.
+#[cfg(not(target_pointer_width = "16"))] // The 256 KiB frame exceeds the address space.
 #[test]
 fn call_in_reuses_scratch_in_bump_frame() {
     let mut t = Tys::new();
@@ -2651,6 +2646,7 @@ fn call_in_reuses_scratch_in_bump_frame() {
 
 /// Flattened `Envs::truncate` reclaims `regs`, `late`, and `types` pool space across speculative
 /// environment probes instead of leaking per-`Env` `Vec`s into a bump frame.
+#[cfg(not(target_pointer_width = "16"))] // The 64 KiB frame exceeds the address space.
 #[test]
 fn envs_truncate_reclaims_pool_capacity_in_bump_frame() {
     let frame = blaze_own::Box::new_in(blaze_own::Inline::<{ 64 * 1024 }>::new(), alloc());
@@ -3726,9 +3722,7 @@ fn issue_1609_fn_def_and_fn_ptr_hrtb_implied_bounds() {
         .trait_(T_FN, 0)
         .trait_(T_FN_ONCE, 0)
         .alias(T_FN_ONCE, OUTPUT, 0)
-        .fn_def(F_HELPER, 0)
-        .adt(A_ROW, 1, &[Variance::Co])
-        .fn_def(F_ROW_NAME, 1);
+        .adt(A_ROW, 1, &[Variance::Co]);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
     let helper_params = params(2, &[0, 1]); // 'a, 'b both late-bound
@@ -5976,8 +5970,7 @@ fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
 
     let facts = Facts::default()
         .trait_(T_FN_ONCE, 0)
-        .alias(T_FN_ONCE, OUTPUT, 0)
-        .fn_def(F_STATIC_OUT, 0);
+        .alias(T_FN_ONCE, OUTPUT, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
 
     let static_params = params(0, &[]);
@@ -6129,6 +6122,56 @@ impl Selected for FnEvidence<'_> {
     fn rpitit_target(&self, _: ItemKey, _: &dyn AskArgs) -> Rpitit<'_> { absent() }
 }
 
+/// Both independent capacity boundaries used to turn the input's implied
+/// 'b: 'a into a global constraint between the two rigid placeholders.
+#[test]
+fn wide_fn_inputs_keep_implied_bounds_local() {
+    use blaze_typeck::region_facts::ColView;
+
+    for (width, inner) in [(129, 1), (1024, 1), (1, 32)] {
+        let mut t = Tys::new();
+        let unit = t.unit();
+        let byte = t.u8();
+        let reference = t.r(byte);
+        let fields = t.list(&SVec::from_elem_in(reference, width, TestHeap));
+        let tuple = t.n(PNode::Tuple(fields));
+        let input = t.r(tuple);
+        let sig_ty = t.fnptr(&[input, reference]);
+        let item = t.n(PNode::FnDef(KEEP, List::EMPTY));
+        let p = t.param(0);
+        let inputs = t.list(&[input]);
+        let args = t.n(PNode::Tuple(inputs));
+        let goal = t.exproj(T_CONV, OUTPUT, &[p, args], reference);
+        let facts = Facts::default().trait_(T_CONV, 0).alias(T_CONV, OUTPUT, 0);
+        let cols = Columns::new(t.t.view(), &facts, &facts);
+        let mut sig_slots = SVec::from_slice_in(P0, TestHeap);
+        sig_slots.resize(width + 1, Region::Param(inner));
+        sig_slots.push(Region::Param(0));
+        let col = crate::must_ok(
+            regions::RegionCol::lay(&t.t.view(), sig_ty, &facts, &sig_slots, alloc()),
+            "wide callable signature",
+        );
+        let item_params = params(inner + 1, &[0, inner]);
+        let sel = FnEvidence { params: ParamsView::of(&item_params), sig: ColView::of(&col), views: &[] };
+        let mut slots = SVec::from_slice_in(L00, TestHeap);
+        slots.resize(width + 1, Region::Late { binder: 0, var: 1 });
+        slots.push(Region::Late { binder: 0, var: 0 });
+        let clauses = [ClauseIn::ProjOf { proj: Typed { ty: goal, col: &slots }, binders: 2 }];
+        let ps = params(0, &[]);
+        let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(unit, NONE), clauses: &clauses };
+        let generics = [arg(item, 0, 0)];
+        let (result, rec) = run(
+            &cols, &sel, &Own::default(), 0, Callee::Fn(sig),
+            GenericArgs { lifetimes: SlotRange::EMPTY, types: &generics }, &[], arg(unit, 0, 0),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(rec.placeholders.len(), 2);
+        for &a in &rec.placeholders {
+            assert!(rec.placeholders.iter().all(|&b| a == b || !reach(&rec, a).contains(&b)));
+        }
+    }
+}
+
 /// Even a zero-argument function item must prove the instantiated predicates on
 /// its type parameter. A generic selection is not a proof of an auto trait.
 #[test]
@@ -6146,7 +6189,7 @@ fn fn_item_requires_auto_trait_and_projection_evidence() {
     let goal = t.extrait(T_CONV, &[p, unit]);
     let marker = t.extrait(T_VISITOR, &[p]);
     let projection = t.exproj(T_TR, OUTPUT, &[p], reference);
-    let facts = Facts::default().fn_def(KEEP, 0).trait_(T_CONV, 0).trait_(T_VISITOR, 0).trait_(T_TR, 0).alias(T_TR, OUTPUT, 0);
+    let facts = Facts::default().trait_(T_CONV, 0).trait_(T_VISITOR, 0).trait_(T_TR, 0).alias(T_TR, OUTPUT, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
     let sig_col = crate::must_ok(
         regions::RegionCol::lay(&t.t.view(), signature, &facts, NONE, alloc()),
@@ -6191,7 +6234,7 @@ fn fn_output_cannot_justify_its_own_well_formedness() {
     let item = t.n(PNode::FnDef(KEEP, List::EMPTY));
     let signature = t.fnptr(&[rr]);
     let projection = t.exproj(T_CONV, OUTPUT, &[p, unit], rr);
-    let facts = Facts::default().fn_def(KEEP, 0).trait_(T_CONV, 0).alias(T_CONV, OUTPUT, 0);
+    let facts = Facts::default().trait_(T_CONV, 0).alias(T_CONV, OUTPUT, 0);
     let cols = Columns::new(t.t.view(), &facts, &facts);
     let col = crate::must_ok(
         regions::RegionCol::lay(&t.t.view(), signature, &facts, P01, alloc()),

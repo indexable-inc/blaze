@@ -24,7 +24,7 @@ use blaze_own::Alloc;
 use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{BinOp, Capture, ExprId, PatId};
 
-use super::{Prog, Ran, Script, async_body, async_fn, bin, call_await, let_u64, lit, open_world, run, run_laid};
+use super::{Prog, Ran, Script, async_body, async_fn, bin, call_await, let_u64, lit, open_world, run, run_laid, tuple_field};
 use crate::BuildError;
 use crate::coroutine_state::{
     LaidState, StateName, StateNames, StatePlan, StatePlant, UNNAMED_ACROSS, lay_state, lay_state_with_flags, lay_state_with_upvar_flags,
@@ -176,13 +176,6 @@ fn if_expr(b: &mut blaze_typeck::fixture::Bb, cond: ExprId, then: ExprId, else_:
 fn assign_expr(b: &mut blaze_typeck::fixture::Bb, lhs: ExprId, rhs: ExprId) -> ExprId {
     let e = b.int(None);
     b.exprs[e.ix()] = blaze_typeck::Expr::Assign { lhs, rhs };
-    e
-}
-
-/// `base.<index>` (tuple field).
-fn tuple_field(b: &mut blaze_typeck::fixture::Bb, base: ExprId, index: u32) -> ExprId {
-    let e = b.int(None);
-    b.exprs[e.ix()] = blaze_typeck::Expr::TupleField { base, index };
     e
 }
 

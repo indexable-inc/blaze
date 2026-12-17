@@ -6,7 +6,8 @@ use blaze_typeck::typed_body::{
 };
 
 use super::{
-    AllocRegionId, BuildError, CallCheckKind, CapVec, CheckedCall, CheckedCapture, CheckedReturn, DropAction, DropRefusal,
+    AllocRegionId, BuildError, CallCheckKind, CallRequirement, CapVec, CheckedCall, CheckedCapture, CheckedReturn,
+    DropAction, DropRefusal,
     EmittedDrop, ExprId, IndirectRefWrite, Lower, OriginEdge, OriginRegion, RefTarget, Target, WRONG_ALLOC_DROP,
     WrongAllocatorDrop, ix, malformed, scratch,
 };
@@ -223,11 +224,20 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     // Snapshot both sides at the write. Rebinding a pointer later cannot
     // redirect an earlier write to a different owner.
     pub(super) fn record_flow(&mut self, src: PlaceId, dest: PlaceId) -> Result<(), BuildError> {
+        // Even a scalar projection with no origin still writes its destination.
+        self.record_loop_write(dest);
         let src = match self.deref_target(src)? {
-            Some(RefTarget::Place(owner)) => owner,
+            Some(RefTarget::Place(owner)) => {
+                // A whole-value destructor makes every projection resolve to
+                // its owner. Reading (*r).len must not transfer the allocator
+                // of *r to a call result on the next propagation pass.
+                if !self.has_contextual_obligation(src)? {
+                    return Ok(());
+                }
+                owner
+            }
             Some(RefTarget::Ambiguous | RefTarget::External(_)) | None => src,
         };
-        self.record_loop_write(dest);
         let edge = self.edge(src, dest)?;
         with alloc = self.air.1 { self.work.0.origin_edges.push(edge); }
         if let Some(RefTarget::Place(owner)) = self.deref_target(dest)? {
@@ -249,10 +259,16 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
     }
 
     pub(super) fn record_checked_call(
-        &mut self, mut place: PlaceId, expected_region: AllocRegionId, mut kind: CallCheckKind,
+        &mut self, place: PlaceId, expected_region: AllocRegionId, kind: CallCheckKind,
+    ) -> Result<(), BuildError> {
+        self.defer_call_check(place, CallRequirement::Region(kind, expected_region))
+    }
+
+    pub(super) fn defer_call_check(
+        &mut self, mut place: PlaceId, mut requirement: CallRequirement,
     ) -> Result<(), BuildError> {
         if let Some(target) = self.active_loop() {
-            if kind == CallCheckKind::Ref {
+            if let CallRequirement::Region(CallCheckKind::Ref, region) = requirement {
                 // For &mut r the argument temporary is fresh even when r is
                 // loop-carried. Both must die before the backedge.
                 let slot = if self.contextual_pointee(place)? {
@@ -269,11 +285,11 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 {
                     // Snapshot the owner before the call invalidates the slot.
                     place = owner;
-                    kind = CallCheckKind::Owner;
+                    requirement = CallRequirement::Region(CallCheckKind::Owner, region);
                 }
             }
             let check = CheckedCall {
-                loop_id: target.loop_id, place, epoch: self.current_epoch(place)?, expected_region, kind,
+                loop_id: target.loop_id, place, epoch: self.current_epoch(place)?, requirement,
             };
             with alloc = self.air.1 { self.work.0.checked_calls.push(check); }
         }
@@ -507,21 +523,22 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         for i in 0..self.work.0.checked_calls.len() {
             let check = *self.work.0.checked_calls.get(i).ok_or(malformed("an AIR call check"))?;
             if check.loop_id == loop_id && check.epoch == self.current_epoch(check.place)? {
-                let expected = OriginRegion::Exact(check.expected_region);
-                let valid = match check.kind {
-                    CallCheckKind::Owner => {
+                let valid = match check.requirement {
+                    CallRequirement::Region(CallCheckKind::Owner, region) => {
                         if matches!(self.deref_target(check.place)?, Some(RefTarget::Ambiguous | RefTarget::External(None))) {
                             return Err(BuildError::UnsupportedSig { what: WRONG_ALLOC_DROP });
                         }
                         let origin = self.contextual_origin(check.place)?;
-                        origin == OriginRegion::Unwritten || origin == expected
+                        origin == OriginRegion::Unwritten || origin == OriginRegion::Exact(region)
                     }
-                    CallCheckKind::NoConflict => {
+                    CallRequirement::NoConflict => {
                         !matches!(self.contextual_origin(check.place)?, OriginRegion::Conflict(_))
                     }
-                    CallCheckKind::Ref => self.checked_reference_origin(check.place)? == expected,
-                    CallCheckKind::Provider => {
-                        self.operand_provider_region(Operand::Copy(check.place))? == Some(check.expected_region)
+                    CallRequirement::Region(CallCheckKind::Ref, region) => {
+                        self.checked_reference_origin(check.place)? == OriginRegion::Exact(region)
+                    }
+                    CallRequirement::Region(CallCheckKind::Provider, region) => {
+                        self.operand_provider_region(Operand::Copy(check.place))? == Some(region)
                     }
                 };
                 if !valid {

@@ -253,14 +253,22 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         let mut flag_offsets = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
         let mut rest_bases = scratch_vec(CapVec::<Option<u32>>::new(), scratch);
         if let Some(plan) = planned {
+            let ty = air_view.locals.first().ok_or(BuildError::Malformed {
+                what: "a coroutine without a return local",
+            })?.ty;
+            let refused = |cause| BuildError::AirStageB(StageBError::LayoutAllocation { ty, cause });
             with alloc = scratch {
-                local_offsets.resize(air_view.locals.len(), None);
-                flag_offsets.resize(air_view.places.len(), None);
-                rest_bases.resize(air_view.places.len(), None);
+                local_offsets.try_resize(air_view.locals.len(), None).map_err(refused)?;
+                flag_offsets.try_resize(air_view.places.len(), None).map_err(refused)?;
+                rest_bases.try_resize(air_view.places.len(), None).map_err(refused)?;
             }
             // local_gate creates one root per local. All projections have a parent.
             let root_places = &direct.air.facts.root_places;
-            let mut used_offsets = scratch_vec(CapVec::<u32>::new(), scratch);
+            // Distinct flow locals may share storage. Claim each identity once and
+            // leave byte overlap validation to the LIR split's lifetime check.
+            let mut claimed = with alloc = scratch {
+                scratch_vec(CapVec::try_from_elem(false, plan.names.len()).map_err(refused)?, scratch)
+            };
             for (i, local) in air_view.locals.iter().enumerate() {
                 let Some(id) = local_identities.get(i).copied().flatten() else {
                     continue;
@@ -277,23 +285,25 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                 if align_bytes == 0 {
                     continue;
                 }
-                let fits = |row: crate::coroutine_state::StateName, used: &[u32]| {
-                    row.size == size
-                        && (size == 0
-                            || (u64::from(row.offset) % align_bytes == 0
-                                && !used.contains(&row.offset)))
+                let mut claim = |identity| {
+                    let (index, row) = plan.names.indexed(identity)?;
+                    if row.size != size || (size != 0 && u64::from(row.offset) % align_bytes != 0) {
+                        return None;
+                    }
+                    let used = claimed.get_mut(index)?;
+                    if *used {
+                        return None;
+                    }
+                    *used = true;
+                    Some(row)
                 };
                 let matched = match id {
                     Identity::Temp(e, Role::Value) => [Role::Value, Role::Result, Role::Borrow]
                         .into_iter()
-                        .find_map(|role| {
-                            plan.names
-                                .get(Identity::Temp(e, role))
-                                .filter(|&row| fits(row, &used_offsets))
-                        }),
+                        .find_map(|role| claim(Identity::Temp(e, role))),
                     Identity::Return | Identity::Arg(_) | Identity::Binding(_)
                     | Identity::Temp(_, Role::Borrow | Role::Result | Role::Awaitee | Role::Pin) => {
-                        plan.names.get(id).filter(|&row| fits(row, &used_offsets))
+                        claim(id)
                     }
                 };
                 if let Some(row) = matched {
@@ -301,7 +311,6 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
                         *local_offsets.get_mut(i).ok_or(BuildError::Malformed {
                             what: "a coroutine local outside its offset table",
                         })? = Some(row.offset);
-                        with alloc = scratch { used_offsets.push(row.offset); }
                     }
                     let bad = || BuildError::Malformed { what: "a coroutine root outside the place table" };
                     if let Some(root) = *root_places.get(i).ok_or_else(bad)? {

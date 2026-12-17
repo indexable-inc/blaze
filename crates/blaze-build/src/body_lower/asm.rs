@@ -1,7 +1,7 @@
 use core::alloc::Allocator;
 
 use blaze_typeck::typed_body::{
-    AsmArch, BlockKind, Callee, ConstKind, Operand, PlaceId, Proj, Range, StmtKind, Unwind, Value, ref_kind,
+    AsmArch, BlockKind, BodyError, Callee, ConstKind, Operand, PlaceId, Proj, Range, StmtKind, Unwind, Value, ref_kind,
 };
 use blaze_lir::func::{AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, RefKind, RefRec};
 use blaze_own::{Alloc, cap::Vec, blaze_int::idx};
@@ -181,38 +181,51 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     /// Keep a projected output's address components at the time its operand is evaluated.
     fn asm_output_place(&mut self, place: PlaceId, expr: ExprId) -> Result<PlaceId, BuildError>
     using alloc: Alloc<'a> {
-        let row = self.place_row(place)?;
-        let (Some(parent), Some(projection)) = (row.parent, row.projection) else {
-            return Ok(place);
-        };
-        if matches!(projection, Proj::DerefBox) {
-            let pointee = self.ground_row(row.ty)?;
-            let ptr = self.new_type(PNode::Ptr(blaze_typeck::Mutbl::Mut, pointee))?;
-            let saved = self.temp(ptr, expr)?;
-            self.assign(saved, Value::RawAddress { place, mutable: true }, self.span(expr))?;
-            return self.project(saved, Proj::Deref, row.ty);
-        }
         let snapshot = |this: &mut Self, source: PlaceId| {
             let ty = this.place_row(source)?.ty;
             let saved = this.temp(ty, expr)?;
             this.assign(saved, Value::Use(Operand::Copy(source)), this.span(expr))?;
             Ok::<_, BuildError>(saved)
         };
-        let parent = if projection == Proj::Deref {
-            snapshot(self, parent)?
-        } else {
-            self.asm_output_place(parent, expr)?
-        };
-        let projection = match projection {
-            Proj::Index(index) => {
+        // Walk to the nearest pointer, then replay its projections base first.
+        // The AIR parent chain can be deeper than the host call stack.
+        let mut pending = super::scratch(Vec::new(), alloc);
+        let mut base = place;
+        loop {
+            let row = self.place_row(base)?;
+            let Some(parent) = row.parent else { break };
+            let projection = row.projection.ok_or(malformed("an assembly output without a projection"))?;
+            match projection {
+                Proj::DerefBox => {
+                    let pointee = self.ground_row(row.ty)?;
+                    let ptr = self.new_type(PNode::Ptr(blaze_typeck::Mutbl::Mut, pointee))?;
+                    let saved = self.temp(ptr, expr)?;
+                    self.assign(saved, Value::RawAddress { place: base, mutable: true }, self.span(expr))?;
+                    base = self.project(saved, Proj::Deref, row.ty)?;
+                    break;
+                }
+                Proj::Deref => {
+                    let saved = snapshot(self, parent)?;
+                    base = self.project(saved, projection, row.ty)?;
+                    break;
+                }
+                Proj::Field(_) | Proj::Fields(_) | Proj::Index(_) | Proj::ConstIndex { .. }
+                | Proj::Subslice { .. } | Proj::Downcast(_) => {
+                    pending.try_push((projection, row.ty))
+                        .map_err(|refused| BuildError::AirBody(BodyError::Scratch(refused.why)))?;
+                    base = parent;
+                }
+            }
+        }
+        while let Some((mut projection, ty)) = pending.pop() {
+            if let Proj::Index(index) = projection {
                 let source = self.root_place(index)?;
                 let saved = snapshot(self, source)?;
-                Proj::Index(self.place_row(saved)?.local)
+                projection = Proj::Index(self.place_row(saved)?.local);
             }
-            Proj::Field(_) | Proj::Fields(_) | Proj::Deref | Proj::DerefBox
-            | Proj::ConstIndex { .. } | Proj::Subslice { .. } | Proj::Downcast(_) => projection,
-        };
-        self.project(parent, projection, row.ty)
+            base = self.project(base, projection, ty)?;
+        }
+        Ok(base)
     }
 
     fn asm_sym(&mut self, expr: ExprId) -> Result<u32, BuildError> using alloc: Alloc<'a> {

@@ -25,8 +25,8 @@
 //! would leave a callee unplaced and the run would stop).
 
 use super::{
-    Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, InferCtx, ItemKey,
-    List, MAIN, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, Stmt, Subst, T, test_adts, TestWorld,
+    Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, ItemKey,
+    List, MAIN, Mutbl, PNode, PTy, PatId, PortableTys, Stmt, Subst, T, test_adts, TestWorld,
     UNIT, build_instance, calls_of, fixture_ok, g_lit, g_world, host_g_drop, run_native_with,
 };
 
@@ -120,11 +120,7 @@ fn glue(w: &TestWorld, ground: &mut PortableTys<'static>, t: PTy) -> (List, Buil
     }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, w, Alloc::global());
     let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let args = fixture_ok(ground.intern_list(&[t]), "intern");
     let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
@@ -574,11 +570,7 @@ fn a_call_that_unwinds_after_a_box_move_frees_the_box_alone() {
         // Built as tests/unwind.rs builds (not `build_instance`): the baseline tier's
         // literal-word form refuses unwinding, so this one is not emitted.
         let view = b.view(MAIN, root);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
         let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };

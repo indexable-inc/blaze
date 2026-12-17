@@ -8,6 +8,47 @@ use super::adversarial_soundness_tests::AdvFacts;
 use super::region_fixture::{Decls, FnHead, P0, WithRegions, alloc, checked, run};
 
 #[test]
+fn repeated_empty_spans_preserve_the_exact_associated_field() -> Result<(), Refusal> {
+    use crate::lower::generic_call::ImplAssocSlot;
+    use super::region_fixture::ImplHead;
+
+    let mut fx = Fx::new();
+    let byte = fx.u8();
+    let reference = fx.r(Mutbl::Not, byte);
+    let t = fx.param(0);
+    let u = fx.param(1);
+    let v = fx.param(2);
+    let pattern = fx.tuple(&[t, u, t, v]);
+    let target = fx.record(&[("value", v)]);
+    let tr = fx.tr("Project", 1, Default::default(), &["Target"]);
+    let imp = fx.imp("project", 3, pattern, Some((tr, &[])), &[("Target", target)], Default::default());
+    let empty = fx.tuple(&[byte, reference, byte, reference]);
+    let repeated = fx.tuple(&[reference, reference, reference, reference]);
+    let unit = fx.unit();
+    let owner = fx.func("owner", 0, &[], unit, Default::default());
+    fx.finish();
+    let mut b = Bb::new();
+    let root = b.block(&[], None);
+    let view = b.view(owner, root);
+    let mut ck = checked(&fx, &view);
+    let empty = crate::must_ok(ck.types.copy_from(fx.t.view(), empty, None), "empty spans");
+    let repeated = crate::must_ok(ck.types.copy_from(fx.t.view(), repeated, None), "nonempty spans");
+    let mut decls = Decls::new();
+    decls.trait_(tr, 0);
+    decls.imp(imp, ImplHead { lifetimes: 0, outlives: &[], self_ty: pattern, self_slots: &[], trait_ref: Some((tr, &[], &[])) });
+    decls.impl_assoc(imp, "Target", target, &[]);
+    let regions = decls.lay(fx.t.view(), &mut ck.types);
+    let facts = WithRegions { base: &AdvFacts::default(), regions: &regions };
+    let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
+    let name = blaze_typeck::Name::of("Target");
+    let slots = lower.map_impl_assoc_slots(imp, name, empty, 2, 1, root)?;
+    assert!(matches!(slots.as_deref(), Some([ImplAssocSlot::SelfPos(1)])));
+    // Nonempty occurrences have distinct origins even for identical erased types.
+    assert!(lower.map_impl_assoc_slots(imp, name, repeated, 4, 1, root)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn straight_line_parameter_calls_leave_field_sources_lazy() {
     // A lifetime-bearing input forces signature tracing even though the result is unit.
     let mut fx = Fx::new();

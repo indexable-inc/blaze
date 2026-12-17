@@ -4,7 +4,7 @@ use blaze_typeck::typed_body::{Callee, Operand, PlaceId, Range};
 use blaze_typeck::{PNode, PTy};
 
 use super::{
-    AllocRegionId, BuildError, CallAlloc, CallCheckKind, CapVec, DropAction, Lower, Mutbl, OriginRegion,
+    AllocRegionId, BuildError, CallAlloc, CallCheckKind, CallRequirement, CapVec, DropAction, Lower, Mutbl, OriginRegion,
     RefTarget, WRONG_ALLOC_DROP, malformed, scratch,
 };
 use crate::body_layout::{implements_drop_with, is_canonical_alloc};
@@ -28,8 +28,9 @@ const NEUTRAL_CONTAINERS: &[&str] = &[
     "blaze_own::cap::VecIdx",
     "blaze_own::cap::StringIdx",
     "blaze_own::cap::Soa",
-    "blaze_own::cap::IndexedVec",
-    "blaze_own::cap::IndexedString",
+    "blaze_own::cap::RawBuf",
+    "blaze_own::cap::Heap4",
+    "blaze_own::cap::Lists",
     "blaze_own::cap::BitCol",
     "blaze_own::cap::Buckets",
     "blaze_own::cap::SmallTagCol",
@@ -53,15 +54,17 @@ fn after_generics(path: &str) -> Option<&str> {
     let args = path.strip_prefix("::<").or_else(|| path.strip_prefix('<'));
     let Some(args) = args else { return Some(path) };
     let mut depth = 1usize;
+    let mut previous = None;
     for (offset, byte) in args.bytes().enumerate() {
         if byte == b'<' {
             depth = depth.checked_add(1)?;
-        } else if byte == b'>' {
+        } else if byte == b'>' && previous != Some(b'-') {
             depth = depth.checked_sub(1)?;
             if depth == 0 {
                 return args.get(offset.checked_add(1)?..);
             }
         }
+        previous = Some(byte);
     }
     None
 }
@@ -76,6 +79,12 @@ fn neutral_constructor_type(path: &str) -> Option<&'static str> {
 }
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
+    pub(super) fn has_contextual_obligation(&mut self, place: PlaceId) -> Result<bool, BuildError> {
+        let action = self.work.0.scheduled.get(place.index()).copied().flatten();
+        Ok(matches!(action, Some(DropAction::Fields { .. } | DropAction::Context { region: Some(_), .. }
+            | DropAction::Unresolved)) || self.ty_is_contextual(self.ground_row(self.place_row(place)?.ty)?)?)
+    }
+
     // The field plan is flat. Whole-value destructors instead carry the
     // obligation on the enclosing owner, even for a projected argument.
     pub(super) fn contextual_origin(&mut self, place: PlaceId) -> Result<OriginRegion, BuildError> {
@@ -94,10 +103,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         // A direct operand such as **r has no intervening borrow temporary.
         // Re-resolve its owner here too, including on a deferred loop check.
         let indirect = self.has_deref(place)?;
-        if (indirect || ancestor.is_some())
-            && (matches!(action, DropAction::Fields { .. } | DropAction::Context { region: Some(_), .. }
-                | DropAction::Unresolved) || self.ty_is_contextual(self.ground_row(self.place_row(place)?.ty)?)?)
-        {
+        if (indirect || ancestor.is_some()) && self.has_contextual_obligation(place)? {
             if indirect {
                 let pointee = self.pointee_origin(place)?;
                 if pointee == OriginRegion::Unwritten {
@@ -455,7 +461,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                     }
                 } else {
                     // A plain provider can lose its region after leaving the scope.
-                    self.record_checked_call(owner, AllocRegionId(0), CallCheckKind::NoConflict)?;
+                    self.defer_call_check(owner, CallRequirement::NoConflict)?;
                 }
             }
         }
@@ -626,7 +632,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         }
 
         if matches!(call_alloc, CallAlloc::Active { .. })
-            || (args.is_empty() && self.is_allocator_neutral_ctor(callee, dest)?)
+            || (args.is_empty() && using_args.is_empty() && self.is_allocator_neutral_ctor(callee, dest)?)
         {
             return Ok(origin);
         }
@@ -676,12 +682,20 @@ mod tests {
         for path in [
             "blaze_own::cap::VecIdx::new",
             "blaze_own::cap::VecIdx::<u8, u32>::new",
+            "blaze_own::cap::VecIdx::<fn() -> u8, usize>::new",
             "<blaze_own::cap::VecIdx<app::Pair<u8, app::Id<u32>>, usize>>::new",
         ] {
             assert_eq!(neutral_constructor_type(path), Some("blaze_own::cap::VecIdx"), "{path}");
         }
         assert_eq!(neutral_constructor_type("blaze_hash::cap::Map::new::<u8, i32>"),
             Some("blaze_hash::cap::Map"));
+        for (path, owner) in [
+            ("blaze_own::cap::RawBuf::new", "blaze_own::cap::RawBuf"),
+            ("blaze_own::cap::Heap4::new", "blaze_own::cap::Heap4"),
+            ("blaze_own::cap::Lists::new", "blaze_own::cap::Lists"),
+        ] {
+            assert_eq!(neutral_constructor_type(path), Some(owner));
+        }
     }
 
     #[test]

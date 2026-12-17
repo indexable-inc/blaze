@@ -388,26 +388,13 @@ fn extern_weak_static_evaluates_to_symbol_address_without_deref() {
     let weak_fn_static = ItemKey(61);
     let normal_ptr_static = ItemKey(62);
     let u8_ptr = PNode::Ptr(Mutbl::Mut, w.ty(U8));
-    let u32_ty = w.ty(U32);
-    let Ok(fn_sig) = w.types.intern_list(&[u32_ty]) else { panic!("fn sig list") };
-    let c_fn_ptr = PNode::FnPtr(
-        fn_sig,
-        blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Unsafe, c_variadic: false },
-    );
-    w.enum_(70, &[("None", CtorKind::Unit, &[]), ("Some", CtorKind::Tuple, &[("0", c_fn_ptr)])]);
-    let opt_fn = PNode::Adt(ItemKey(70), List::EMPTY);
 
     w.func(1, "main", &[], u8_ptr);
     w.func(60, "WEAK_PTR", &[], u8_ptr);
-    w.func(61, "WEAK_FN", &[], opt_fn);
     w.func(62, "NORMAL_PTR", &[], u8_ptr);
     with alloc = blaze_own::testing::heap().alloc() {
         w.statics.0.push((
             weak_ptr_static,
-            StaticItem { thread_local: false, mutable: false, extern_weak: true },
-        ));
-        w.statics.0.push((
-            weak_fn_static,
             StaticItem { thread_local: false, mutable: false, extern_weak: true },
         ));
         w.statics.0.push((
@@ -434,16 +421,16 @@ fn extern_weak_static_evaluates_to_symbol_address_without_deref() {
     // 2. Niche-enum `extern_weak` static (`Option<unsafe extern "C" fn() -> u32>`): stores
     //    `data_addr` into a temp slot rather than loading/copying bytes from `data_addr`.
     let mut w_opt = TestWorld::new();
-    let u32_ty2 = w_opt.ty(U32);
-    let Ok(fn_sig2) = w_opt.types.intern_list(&[u32_ty2]) else { panic!("fn sig list") };
-    let c_fn_ptr2 = PNode::FnPtr(
-        fn_sig2,
+    let u32_ty = w_opt.ty(U32);
+    let Ok(fn_sig) = w_opt.types.intern_list(&[u32_ty]) else { panic!("fn sig list") };
+    let c_fn_ptr = PNode::FnPtr(
+        fn_sig,
         blaze_typeck::FnPtrHeader { abi: blaze_typeck::Abi::C, safety: blaze_typeck::Safety::Unsafe, c_variadic: false },
     );
-    w_opt.enum_(70, &[("None", CtorKind::Unit, &[]), ("Some", CtorKind::Tuple, &[("0", c_fn_ptr2)])]);
-    let opt_fn2 = PNode::Adt(ItemKey(70), List::EMPTY);
-    w_opt.func(1, "main", &[], opt_fn2);
-    w_opt.func(61, "WEAK_FN", &[], opt_fn2);
+    w_opt.enum_(70, &[("None", CtorKind::Unit, &[]), ("Some", CtorKind::Tuple, &[("0", c_fn_ptr)])]);
+    let opt_fn = PNode::Adt(ItemKey(70), List::EMPTY);
+    w_opt.func(1, "main", &[], opt_fn);
+    w_opt.func(61, "WEAK_FN", &[], opt_fn);
     with alloc = blaze_own::testing::heap().alloc() {
         w_opt.statics.0.push((
             weak_fn_static,

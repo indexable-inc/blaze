@@ -10,7 +10,7 @@ use super::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::{
-    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, test_adts, host_address, host_g_drop,
+    DROPPED, DROP_IN_PLACE, G_DROP, Subst, test_adts, host_address, host_g_drop,
     run_native_with,
 };
 
@@ -60,11 +60,7 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, mb: &BodyBuf, mroot: ExprI
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => panic!("the check did not finish: {:?}", other.err()),
-        };
+        let checked = crate::tests::checked_fixture(&view, w, Alloc::global());
         let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         let Ok(gty) = ground.intern(g) else { panic!("intern") };
         let Ok(g_args) = ground.intern_list(&[gty]) else { panic!("intern") };

@@ -55,25 +55,14 @@ impl<A: Allocator + Copy> CaptureWalk<A> {
     }
 }
 
-/// The Places layout, restricting the whole-binding case to the owner's
-/// sorted rows. EnvFields otherwise scans all bindings for each empty owner.
-pub(super) fn capture_fields<'a, 'c: 'a>(ck: &'a Checked<'c>, expr: ExprId) -> impl Iterator<Item = blaze_typeck::EnvField> + 'a {
-    let places = !ck.capture_places_of(expr).is_empty();
-    let fields = places.then(|| ck.env_fields_by::<blaze_typeck::Places>(expr));
-    let whole = (!places).then(|| whole_fields(ck, expr));
-    fields.into_iter().flatten().chain(whole.into_iter().flatten())
+/// Borrow lowering uses the same place layout and indexed whole-binding
+/// fallback as typeck, including owners with no captures.
+pub(super) fn capture_fields<'a, 'c>(ck: &'a Checked<'c>, expr: ExprId) -> blaze_typeck::EnvFields<'a, 'c> {
+    ck.env_fields_by::<blaze_typeck::Places>(expr)
 }
 
-pub(super) fn whole_fields<'a, 'c: 'a>(ck: &'a Checked<'c>, expr: ExprId) -> impl Iterator<Item = blaze_typeck::EnvField> + 'a {
-    let rows = ck.captures.column::<0>();
-    let whole = rows.partition_point(|&owner| owner < expr)..rows.partition_point(|&owner| owner <= expr);
-    whole.map(move |i| blaze_typeck::EnvField {
-        base: ck.captures.column::<1>()[i],
-        start: 0,
-        len: 0,
-        how: ck.captures.column::<2>()[i],
-        stored: None,
-    })
+pub(super) fn whole_fields<'a, 'c>(ck: &'a Checked<'c>, expr: ExprId) -> blaze_typeck::EnvFields<'a, 'c> {
+    ck.env_fields_by::<blaze_typeck::WholeBindings>(expr)
 }
 
 /// Captured lifetime groups recorded by [`Lower::lay_slots`] for return-position `impl Trait`
@@ -534,7 +523,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             at: usize,
             binds: Option<ImplBinds<Al>>,
             stack: ScratchVec<(PTy, PTy), Al>,
-            steps: u32,
             failed: bool,
             kind: FrameKind,
         }
@@ -542,14 +530,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let mut root_stack: ScratchVec<(PTy, PTy), A> = ScratchVec::new_in(self.alloc);
         root_stack.push((declared, body_t));
         let mut frames: ScratchVec<Frame<'_, A>, A> = ScratchVec::new_in(self.alloc);
-        frames.push(Frame { slots: FrameSlots::Borrowed(slots), at: 0, binds: None, stack: root_stack, steps: 0, failed: false, kind: FrameKind::Root });
+        frames.push(Frame { slots: FrameSlots::Borrowed(slots), at: 0, binds: None, stack: root_stack, failed: false, kind: FrameKind::Root });
+        // Charge the whole expansion, including substitutions and speculative
+        // projections. A fresh budget per frame permits exponential fanout.
+        let mut remaining = MOST_POSITIONS - 1;
 
         'frames: while let Some(mut frame) = frames.pop() {
             let mut aligned = !frame.failed;
             while aligned {
                 let Some((d, b)) = frame.stack.pop() else { break };
-                frame.steps += 1;
-                if frame.steps > MOST_POSITIONS || out.len() > crate::index32(MOST_POSITIONS) {
+                if out.len() > crate::index32(MOST_POSITIONS) {
                     return self.refuse(Form::Bound, e);
                 }
                 let (dn, bn) = (self.head_node(d, e)?, self.node(b, e)?);
@@ -566,23 +556,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     None
                 };
                 if let Some((sub_ty, sub_slots)) = substitution {
-                    if frames.len() < MAX_IMPL_PROJ_DEPTH {
-                        let mut owned: ScratchVec<Option<Region>, A> = ScratchVec::with_capacity_in(sub_slots.len(), self.alloc);
-                        owned.extend_from_slice(sub_slots);
-                        let mut child_stack: ScratchVec<(PTy, PTy), A> = ScratchVec::new_in(self.alloc);
-                        child_stack.push((sub_ty, b));
-                        frames.push(frame);
-                        frames.push(Frame {
-                            slots: FrameSlots::Owned(owned),
-                            at: 0,
-                            binds: None,
-                            stack: child_stack,
-                            steps: 0,
-                            failed: false,
-                            kind: FrameKind::ParamSub,
-                        });
-                        continue 'frames;
-                    }
+                    // Even at the projection limit, consume the substitution.
+                    // This child has no bindings and cannot substitute again.
+                    // Comparing the raw impl parameter would instead use the
+                    // owner's unrelated parameter with the same number.
+                    let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                    remaining = left;
+                    let owned = ScratchVec::from_slice_in(sub_slots, self.alloc);
+                    let mut child_stack = ScratchVec::new_in(self.alloc);
+                    child_stack.push((sub_ty, b));
+                    frames.push(frame);
+                    frames.push(Frame {
+                        slots: FrameSlots::Owned(owned),
+                        at: 0,
+                        binds: None,
+                        stack: child_stack,
+                        failed: false,
+                        kind: FrameKind::ParamSub,
+                    });
+                    continue 'frames;
                 }
                 // When declared and body are both `PNode::Alias` of the same `(trait_, name)`
                 // (e.g. `impl<N: RpcNodeCore> RpcNodeCore for TempoEthApi<N> { type Evm = N::Evm; }`
@@ -607,6 +599,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         break;
                     }
                     frame.at += own.len();
+                    let Some(left) = remaining.checked_sub(dk.len()) else { return self.refuse(Form::Bound, e) };
+                    remaining = left;
                     for k in (0..dk.len()).rev() {
                         let (Some(x), Some(y)) = (dk.get(k), bk.get(k)) else { return self.refuse(Form::Malformed, e) };
                         frame.stack.push((x, y));
@@ -630,6 +624,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     }
                     PNode::Alias { trait_, name, .. } => {
                         if let Some((vty, vslots, bound)) = self.through_impl(&heads, trait_, name, d, &mine_mapped, frame.binds.as_ref(), frames.len(), e)? {
+                            let Some(left) = remaining.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+                            remaining = left;
                             let before = out.len();
                             let rpit_before = match rpit.as_deref() {
                                 Some(rp) => (rp.slots.len(), rp.groups.len(), rp.caps.len()),
@@ -643,7 +639,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                                 at: 0,
                                 binds: bound,
                                 stack: child_stack,
-                                steps: 0,
                                 failed: false,
                                 kind: FrameKind::ImplProj { trait_, body_ty: b, before, rpit_before },
                             });

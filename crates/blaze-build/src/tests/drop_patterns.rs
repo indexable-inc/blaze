@@ -255,11 +255,7 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
         }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
-        let mut cx = InferCtx::new_in(Alloc::global());
-        let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-            Ok(Outcome::Done(c)) => c,
-            other => return Err(format!("the glue's check did not finish: {:?}", other.err())),
-        };
+        let checked = crate::tests::check_fixture(&view, &w, Alloc::global())?;
         let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
         // The nodes of the ground table (the world's `pair` and `nested` name its own lists):
         // `G`'s first, then `(G, G)`, then `((G, G), G)`, each glue placed after its callees'.

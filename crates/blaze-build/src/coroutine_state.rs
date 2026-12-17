@@ -17,12 +17,13 @@
 //! blocks": "one variant per await point, where each variant stores the data needed to
 //! resume").
 //!
-//! FIRST CUT (stated, owed): no two saved fields share bytes, even when no suspension holds
-//! both (the flow-level overlap follow-up, state_recipe.rs's module doc).
+//! With a storage conflict matrix, fields with disjoint lifetimes may share bytes.
+//! Their identities and drop flags remain distinct.
 
 use core::alloc::Allocator;
 
 use blaze_lir::Ty;
+use blaze_lir::coroutine::FIRST_POINT;
 use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::scratch as scratch_vec;
@@ -76,7 +77,7 @@ pub struct Laid<A: Allocator> {
 }
 
 /// One saved local as the builder looks it up: its identity in the flow, its field's offset
-/// and size, its drop flag's offset, and its optional 8-byte field-flags word (`rest`, for a
+/// and size, its drop flag's offset, and its optional [`REST_BYTES`]-byte bitset (`rest`, for a
 /// partially moved binding). A table of these is sorted by `identity`, each once
 /// (state_recipe.rs refuses a saved identity twice).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,8 +139,17 @@ impl<'a> StateNames<'a> {
 
     /// The saved local of identity `id`, if the flow saves one.
     pub fn get(self, id: Identity) -> Option<StateName> {
+        self.indexed(id).map(|(_, row)| row)
+    }
+
+    pub(super) fn len(self) -> usize {
+        self.rows.len()
+    }
+
+    /// The unique row index identifies a saved local even when its storage is reused.
+    pub(super) fn indexed(self, id: Identity) -> Option<(usize, StateName)> {
         match self.rows.binary_search_by_key(&id, |r| r.identity) {
-            Ok(i) => self.rows.get(i).copied(),
+            Ok(i) => Some((i, *self.rows.get(i)?)),
             Err(_) => None,
         }
     }
@@ -159,8 +169,7 @@ fn align_up(at: u64, align: u8) -> Result<u64, BuildError> {
 /// which those `needs_flag` marks need drop (one `u8` drop flag each, after the saved fields:
 /// main's ruling (ii), blaze-borrow lower/state_recipe.rs), and whose body has `points`
 /// suspensions; the offsets in `alloc`. Refused by name: `needs_flag` not one row per saved
-/// local, an alignment past 2^31, a state past `u32::MAX` bytes, more points than an `i32` tag
-/// numbers.
+/// local, an alignment past 2^31, a state past `u32::MAX` bytes, or a tag count past `u32::MAX`.
 pub fn lay_state<A: Allocator + Copy>(
     env: (u64, u8),
     saved: &[(u64, u8)],
@@ -201,9 +210,9 @@ pub fn lay_state_with_upvar_flags<A: Allocator + Copy>(
     lay_state_with_flags(env, saved, needs_flag, &needs_rest, &upvar_has_flag, &upvar_has_rest, points, scratch, alloc)
 }
 
-/// [`lay_state`] with drop flags (`needs_flag`, 1 byte each) and 8-byte (align 3) partial-move
-/// field-flags words (`needs_rest`) for saved locals, plus extra drop flags (`upvar_has_flag`)
-/// and field-flags words (`upvar_has_rest`) for by-value upvars not in `saved`.
+/// [`lay_state`] with drop flags (`needs_flag`, 1 byte each) and [`REST_BYTES`]-byte partial-move
+/// bitsets (`needs_rest`) for saved locals, plus extra drop flags (`upvar_has_flag`)
+/// and bitsets (`upvar_has_rest`) for by-value upvars not in `saved`.
 #[expect(clippy::too_many_arguments, reason = "explicit layout slices keep lay_state_with_flags allocation-free and clear")]
 pub fn lay_state_with_flags<A: Allocator + Copy>(
     env: (u64, u8),
@@ -257,16 +266,16 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
             return Err(BuildError::Malformed { what: "a coroutine storage conflict matrix with the wrong dimensions" });
         }
     }
-    let tags = u64::from(points) + 3;
+    let tags = points.checked_add(FIRST_POINT).ok_or(BuildError::UnsupportedSig {
+        what: "a coroutine with more tags than fit in the LIR switch count",
+    })?;
     // The same widths as blaze-lir coroutine.rs `plan`.
     let (tag_ty, tag_align) = if tags <= 1 << 8 {
         (Ty::I8, 0u8)
     } else if tags <= 1 << 16 {
         (Ty::I16, 1)
-    } else if tags <= 1 << 31 {
-        (Ty::I32, 2)
     } else {
-        return Err(BuildError::UnsupportedSig { what: "a coroutine with more suspensions than an i32 tag numbers" });
+        (Ty::I32, 2)
     };
     let any_rest = needs_rest.iter().any(|&r| r) || upvar_has_rest.iter().any(|&r| r);
     let region_align = saved.iter().map(|f| f.1).max().unwrap_or(0).max(if any_rest { 3 } else { 0 });
@@ -384,7 +393,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let size = align_up(tag_end, align)?;
     let size = u32::try_from(size).map_err(|_| too_big())?;
     let tag_offset = u32::try_from(tag_offset).map_err(|_| too_big())?;
-    let valid_end = u32::try_from(tags - 1).map_err(|_| too_big())?;
+    let valid_end = tags - 1;
     let start = u32::try_from(start).map_err(|_| too_big())?;
     let shape = StateShape { size, align, tag_offset, tag_ty };
     let niche = crate::StateNiche { tag_offset, tag_ty, valid_end };
@@ -531,6 +540,16 @@ pub fn may_partial_move_temps<'a>(body: &blaze_typeck::BodyView<'_>, alloc: Allo
 #[cfg(test)]
 mod overlap_tests {
     use super::{BuildError, lay_state, lay_state_with_conflicts, lay_state_with_upvar_flags};
+
+    #[test]
+    fn tag_count_uses_the_unsigned_lir_switch_range() {
+        let a = blaze_own::testing::heap().alloc();
+        let last = u32::MAX - super::FIRST_POINT;
+        let plan = |points| lay_state((0, 0), &[], &[], points, a, a);
+        assert!(matches!(plan(last), Ok(laid) if laid.state.shape.tag_ty == super::Ty::I32
+            && laid.state.niche.valid_end == u32::MAX - 1));
+        assert!(matches!(plan(last + 1), Err(BuildError::UnsupportedSig { .. })));
+    }
 
     #[test]
     fn state_must_have_room_for_the_tag_before_rounding() {

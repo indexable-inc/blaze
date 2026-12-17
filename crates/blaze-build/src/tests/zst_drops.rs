@@ -15,8 +15,8 @@
 //! Nothing there reads the type's size: `struct Z1;` has no bytes and has a destructor.
 
 use super::{
-    Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, I32, InferCtx, ItemKey,
-    List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PortableTys, Stmt, Subst, T, test_adts, TestWorld, UNIT,
+    Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, I32, ItemKey,
+    List, MAIN, Mutbl, Name, PNode, Pat, PortableTys, Stmt, Subst, T, test_adts, TestWorld, UNIT,
     build_instance, host_address, run_native_with,
 };
 
@@ -78,11 +78,7 @@ fn glue_of(w: &TestWorld, ground: &mut PortableTys<'_>, t: PNode) -> (List, Buil
     }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, w, Alloc::global());
     let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let Ok(ty) = ground.intern(t) else { panic!("intern") };
     let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };

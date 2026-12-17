@@ -95,6 +95,8 @@ enum BodyMode {
     Signatures,
 }
 
+use super::TypeWalk;
+
 /// Parameter origins are allocated in first-visit order, including for
 /// sparse parameter IDs. The index only controls admission to the column.
 pub(super) struct Params<A: Allocator> {
@@ -345,10 +347,11 @@ pub enum MalformedWhy {
     ValueSlots,
     Narrowed,
     LifetimeRead,
+    CallableStorage,
 }
 
 impl MalformedWhy {
-    pub const ALL: [MalformedWhy; 22] = [
+    pub const ALL: [MalformedWhy; 23] = [
         MalformedWhy::ColumnLength,
         MalformedWhy::LifetimePast,
         MalformedWhy::LifetimeArgs,
@@ -371,6 +374,7 @@ impl MalformedWhy {
         MalformedWhy::ValueSlots,
         MalformedWhy::Narrowed,
         MalformedWhy::LifetimeRead,
+        MalformedWhy::CallableStorage,
     ];
 
     pub const fn index(self) -> usize {
@@ -397,6 +401,7 @@ impl MalformedWhy {
             Self::ValueSlots => 19,
             Self::Narrowed => 20,
             Self::LifetimeRead => 21,
+            Self::CallableStorage => 22,
         }
     }
 
@@ -424,6 +429,7 @@ impl MalformedWhy {
             MalformedWhy::ValueSlots => "adapter: a value's slots past u32",
             MalformedWhy::Narrowed => "an index outside the target integer range",
             MalformedWhy::LifetimeRead => "a lifetime parameter read failed",
+            MalformedWhy::CallableStorage => "could not allocate callable constraints",
         }
     }
 
@@ -446,6 +452,7 @@ impl MalformedWhy {
             Bad::StepBound => MalformedWhy::StepBound,
             Bad::Narrowed(_) | Bad::Index { .. } => MalformedWhy::Narrowed,
             Bad::LifetimeRead { .. } => MalformedWhy::LifetimeRead,
+            Bad::CallableStorage(_) => MalformedWhy::CallableStorage,
         }
     }
 }
@@ -1667,13 +1674,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         if ty.wrap.is_some() {
             return Ok(false);
         }
-        let mut stack = crate::lower::TyStack::new(ty.ty, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = TypeWalk::new(ty.ty, self.alloc, super::range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             let list = match self.node(t, e)? {
                 PNode::Adt(k, l) => {
                     if self.adt_facts(k, e)?.lifetimes != 0 {
@@ -1683,7 +1685,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) => l,
                 PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
-                    stack.push(c);
+                    stack.push(c)?;
                     continue;
                 }
                 PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
@@ -1694,7 +1696,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
                 | PNode::Infer | PNode::Error => return Ok(false),
             };
-            stack.extend_from_slice(self.list(list, e)?);
+            stack.extend(self.list(list, e)?)?;
         }
         Ok(true)
     }
@@ -2387,7 +2389,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     }
                     if let Some(af) = adt.filter(|_| has_alias) {
                         extracted.clear();
-                        super::param_outlives::extract_adt_param_outlives(facts, head_tys, adt_key, af.is_enum, &mut extracted, self.alloc);
+                        if let Err(form) = super::param_outlives::extract_adt_param_outlives(
+                            facts, head_tys, adt_key, af.is_enum, &mut extracted, self.alloc,
+                        ) {
+                            return self.refuse(form, e);
+                        }
                         if !extracted.is_empty() {
                             // Compute each type argument's slot slice inside `slots[cursor..]`.
                             arg_spans.clear();
@@ -3452,16 +3458,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// (`Columns`) part: an opaque type, an alias, a fn item with argument slots, a trait
     /// object with predicate slots, a body's type, an inference leftover.
     fn positions_differ(&self, t: PTy, caller: &BodyTypes<'_>, e: ExprId) -> Result<Option<PTy>, Refusal> {
-        let mut stack = crate::lower::TyStack::new(t, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = TypeWalk::new(t, self.alloc, super::range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Malformed, e);
-            }
             let list = match self.node(t, e)? {
                 PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
-                    stack.push(c);
+                    stack.push(c)?;
                     None
                 }
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::FnPtr(l, _) => Some(l),
@@ -3487,9 +3488,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 | PNode::Foreign(..) => None,
             };
             if let Some(l) = list {
-                for &c in self.list(l, e)? {
-                    stack.push(c);
-                }
+                stack.extend(self.list(l, e)?)?;
             }
         }
         Ok(None)
@@ -3532,13 +3531,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
     /// A closure holds the parameters of its captured values. When
     /// collecting captures, follow nested environments as well.
     fn walk_params(&self, tys: PTys<'_>, t: PTy, e: ExprId, seen: &mut Params<A>, captures: bool) -> Result<(), Refusal> {
-        let mut stack = crate::lower::TyStack::new(t, self.alloc);
-        let mut steps = 0u32;
+        let mut stack = TypeWalk::new(t, self.alloc, super::range_of(self.body, e));
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(if captures { Form::Bound } else { Form::Malformed }, e);
-            }
             let Ok(node) = tys.node(t) else { return self.refuse(Form::Malformed, e) };
             if captures {
                 let expr = if let PNode::Closure { owner, ordinal, .. } = node {
@@ -3558,7 +3552,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 if let Some(expr) = expr {
                     for field in crate::lower::grain::capture_fields(self.ck, expr) {
                         let Some(ty) = field.place_ty(self.ck) else { return self.refuse(Form::Malformed, e) };
-                        stack.push(ty);
+                        stack.push(ty)?;
                     }
                     continue;
                 }
@@ -3569,7 +3563,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     None
                 }
                 PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
-                    stack.push(c);
+                    stack.push(c)?;
                     None
                 }
                 PNode::Tuple(l)
@@ -3583,7 +3577,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 | PNode::ExTrait(_, l)
                 | PNode::Alias { args: l, .. } => Some(l),
                 PNode::ExProj { args, term, .. } => {
-                    stack.push(term);
+                    stack.push(term)?;
                     Some(args)
                 }
                 PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
@@ -3593,9 +3587,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             if let Some(l) = list {
                 let Ok(items) = tys.list(l) else { return self.refuse(Form::Malformed, e) };
-                for &c in items {
-                    stack.push(c);
-                }
+                stack.extend(items)?;
             }
         }
         Ok(())

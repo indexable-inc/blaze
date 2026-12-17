@@ -26,7 +26,7 @@ use core::fmt;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::scratch as scratch_vec;
-use blaze_typeck::{AdtKind, CheckError, ItemKey, PNode, PTy, PortableTys};
+use blaze_typeck::{AdtKind, CheckError, ItemKey, PNode, PTy, PortableTys, UintTy};
 
 use crate::BuildError;
 use crate::instance::ground;
@@ -35,6 +35,16 @@ use crate::layout::LayoutFacts;
 /// The most distinct ground types one question visits (rule 18: a table has a cap). A real
 /// type reaches a few hundred; the cap only bounds a pathological generic nest.
 pub const SEEN_CAP: usize = 1 << 16;
+
+/// Only a ground usize proves an array empty. A symbolic length must
+/// retain element obligations until instantiation.
+pub(crate) fn array_length(tys: blaze_typeck::PTys<'_>, len: PTy) -> Result<Option<u64>, CheckError> {
+    let PNode::ConstValue { ty, .. } = tys.node(len)? else { return Ok(None) };
+    if tys.node(ty)? != PNode::Uint(UintTy::Usize) {
+        return Ok(None);
+    }
+    Ok(tys.value_u64(len))
+}
 
 /// Why [`needs_drop`] gave no answer: each names the type or item it stopped at.
 #[derive(Debug)]
@@ -128,11 +138,10 @@ pub fn needs_drop<'g, E>(
             }
             PNode::Slice(elem) => with alloc = scratch { todo.push(elem) },
             PNode::Array(elem, len) => {
-                let length = ground_tys.view().node(len).map_err(malformed("an array length past the ground table"))?;
-                let PNode::ConstValue { bits, .. } = length else {
-                    return Err(NeedsDropError::ArrayLength { ty: t });
-                };
-                if bits != 0 {
+                let length = array_length(ground_tys.view(), len)
+                    .map_err(malformed("an array length past the ground table"))?
+                    .ok_or(NeedsDropError::ArrayLength { ty: t })?;
+                if length != 0 {
                     with alloc = scratch { todo.push(elem); }
                 }
             }

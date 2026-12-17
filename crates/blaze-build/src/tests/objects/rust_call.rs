@@ -22,7 +22,7 @@ use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
 use blaze_typeck::{Abi as TAbi, BinOp, Expr, ExprId, FnPtrHeader, ItemKey, LangItem, Mutbl, PNode, PortableTys, Safety, UnOp};
 #[cfg(target_arch = "aarch64")]
-use blaze_typeck::{InferCtx, List, Needs, Outcome};
+use blaze_typeck::List;
 
 use super::super::{Tables, run_native_vt};
 use super::{World, build, dyn_ty, ground_of, world};
@@ -260,25 +260,10 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     // Build drop glues for `A` and `Box<dyn Once2>`.
     let Ok(a_ground) = ground.copy_from(w.fx.t.view(), a_ty, None) else { panic!("copy A") };
     let Ok(box_dyn_ground) = ground.copy_from(w.fx.t.view(), box_dyn, None) else { panic!("copy Box<dyn Once2>") };
-    let mut gb = Bb::new();
-    gb.param("p");
-    let groot = gb.block(&[], None);
-    let gview = gb.view(w.boxes.dip, groot);
-    let mut ty_cx = InferCtx::new_in(alloc);
-    let gchecked = match blaze_typeck::check(&gview, &w.fx, &mut ty_cx, &Needs::new_in(alloc), alloc) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
+    let glues = super::glues(&w, &mut ground, &[a_ground, box_dyn_ground]);
+    let [(glue_a_args, glue_a), (glue_box_dyn_args, glue_box_dyn)] = glues.as_slice() else {
+        panic!("expected drop glue for A and Box<dyn Once2>");
     };
-    let Some(gsig) = w.fx.sig_of(w.boxes.dip) else { panic!("`drop_in_place`'s signature") };
-    let mut make_glue = |t| {
-        let Ok(args) = ground.intern_list(&[t]) else { panic!("intern") };
-        let mut subst = crate::Subst { args: &[t], ground: &mut ground, scratch: alloc };
-        let built = crate::build_drop_glue(&gview, &gchecked, &gsig, &mut subst, &super::object_adts(&w, &[]), Default::default())
-            .unwrap_or_else(|e| panic!("glue at {t:?}: {e}"));
-        (args, built)
-    };
-    let (glue_a_args, glue_a) = make_glue(a_ground);
-    let (glue_box_dyn_args, glue_box_dyn) = make_glue(box_dyn_ground);
 
     let shim_item = ItemKey(0xCAFE_0001);
     let impls = [(call_once_tr, a_ground, shim_item)];
@@ -289,8 +274,8 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     super::LOG.with(|l| l.borrow_mut().clear());
     let mut tables = Tables { facts: &facts, impls: &impls, sizes: &sizes, ground: &mut ground, placed: Default::default() };
     let fns = [
-        (w.boxes.dip, Some(glue_a_args), &glue_a),
-        (w.boxes.dip, Some(glue_box_dyn_args), &glue_box_dyn),
+        (w.boxes.dip, Some(*glue_a_args), glue_a),
+        (w.boxes.dip, Some(*glue_box_dyn_args), glue_box_dyn),
         (call_once_a, None, &impl_built),
         (shim_item, None, &shim_built),
         (box_call_once, None, &box_call_once_built),
@@ -304,8 +289,8 @@ fn box_dyn_fnonce_by_value_dispatch_drops_once_and_frees_box() {
     super::LOG.with(|l| l.borrow_mut().clear());
     tables.placed.clear();
     let fns2 = [
-        (w.boxes.dip, Some(glue_a_args), &glue_a),
-        (w.boxes.dip, Some(glue_box_dyn_args), &glue_box_dyn),
+        (w.boxes.dip, Some(*glue_a_args), glue_a),
+        (w.boxes.dip, Some(*glue_box_dyn_args), glue_box_dyn),
         (call_once_a, None, &impl_built),
         (shim_item, None, &shim_built),
         (main_drop, None, &main_drop_built),

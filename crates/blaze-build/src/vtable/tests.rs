@@ -887,6 +887,13 @@ fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
                     let mut changed = tag;
                     changed.spec = SinglePayloadTagSpec::Pointer { offset: 0, start: 1u64 << 32 };
                     assert!(matches!(changed.build(alloc), Err(crate::BuildError::Malformed { .. })));
+                    changed.spec = Niche { offset: u32::MAX - 8, prim_bytes: 16, start: 0 };
+                    assert!(matches!(changed.build(alloc), Err(crate::BuildError::Malformed { .. })));
+                    assert!(matches!(changed.instance(&mut g), Err(crate::BuildError::Malformed { .. })));
+                    let Ok(fake) = g.intern(PNode::ConstValue { ty: u64_, bits: 0 }) else { panic!("fixture word") };
+                    let Ok([kind, _]) = g.view().list(f.args) else { panic!("fixture tag args") };
+                    let Ok(args) = g.intern_list(&[*kind, fake]) else { panic!("fixture list") };
+                    assert_eq!(VwtEnumTag::of(Instance { args, ..f }, g.view()), None);
                 }
                 let integer = VwtEnumTag { is_store, ptr_bytes, spec: Niche { offset: 0, prim_bytes: ptr_bytes, start: 0 } };
                 assert_ne!(tag.key(), integer.key());

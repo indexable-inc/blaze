@@ -257,11 +257,16 @@ fn counts_of(o: Options) -> usize {
 }
 
 struct ArgumentRef<'a> {
-    expr: ExprId,
     value: Operand,
-    /// When both the value and a deref-coerced count use this argument, start the count
-    /// chain from the saved `&T` rather than evaluating the expression again.
-    dual_adjustments: Option<Adjustments<'a>>,
+    count: CountRef<'a>,
+}
+
+/// A dual-use argument can call an overloaded Deref to obtain its count.
+/// Reuse that borrow across all widths and precisions naming the argument.
+#[derive(Clone, Copy)]
+enum CountRef<'a> {
+    Pending(ExprId, Adjustments<'a>),
+    Ready(Operand),
 }
 
 #[derive(Clone, Copy)]
@@ -301,8 +306,12 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             );
             let value = self.adjusted_operand(arg, if dual { adjusts.prefix(1) } else { adjusts })?;
             let value = self.freeze(value, arg)?;
-            let dual_adjustments = dual.then_some(adjusts);
-            refs.push(ArgumentRef { expr: arg, value, dual_adjustments });
+            let count = if dual {
+                CountRef::Pending(arg, adjusts.suffix(1))
+            } else {
+                CountRef::Ready(value)
+            };
+            refs.push(ArgumentRef { value, count });
         }
 
         let Some(template) = template else {
@@ -310,7 +319,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             // expression identity and argument provenance until native lowering has its bytes.
             let mark = self.expr_scratch.0.operands.len();
             for &use_ in uses {
-                let (reference, pointee) = self.format_argument_ref(&refs, use_)?;
+                let (reference, pointee) = self.format_argument_ref(&mut refs, use_)?;
                 if use_.trait_ == FmtTrait::Count {
                     let ty = self.air_type(pointee)?;
                     let reference = self.to_place(reference, expr)?;
@@ -337,7 +346,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             let tagged = self.constant(word, ConstKind::Scalar { bits: (len << 1) | 1 })?;
             self.cast_value(expr, tagged, args_field.pointer, CastKind::FromExposedAddr)?
         } else {
-            self.format_argument_array(expr, uses, &refs, args_field)?
+            self.format_argument_array(expr, uses, &mut refs, args_field)?
         };
 
         let template = self.format_pointer_value(expr, template_field, template_ptr)?;
@@ -391,12 +400,19 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
 
     fn format_argument_ref(
         &mut self,
-        refs: &[ArgumentRef<'_>],
+        refs: &mut [ArgumentRef<'_>],
         use_: FmtUse,
     ) -> Result<(Operand, PTy), BuildError> using alloc: Alloc<'a> {
-        let arg = refs.get(idx(use_.arg)).ok_or(malformed("a format use past its arguments"))?;
-        let value = if let (true, Some(adjusts)) = (use_.trait_ == FmtTrait::Count, &arg.dual_adjustments) {
-            self.apply_adjustments(arg.expr, arg.value, adjusts.suffix(1))?
+        let arg = refs.get_mut(idx(use_.arg)).ok_or(malformed("a format use past its arguments"))?;
+        let value = if use_.trait_ == FmtTrait::Count {
+            match arg.count {
+                CountRef::Ready(value) => value,
+                CountRef::Pending(expr, adjusts) => {
+                    let value = self.apply_adjustments(expr, arg.value, adjusts)?;
+                    arg.count = CountRef::Ready(value);
+                    value
+                }
+            }
         } else {
             arg.value
         };
@@ -410,7 +426,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         &mut self,
         expr: ExprId,
         uses: &[FmtUse],
-        refs: &[ArgumentRef<'_>],
+        refs: &mut [ArgumentRef<'_>],
         args_field: PointerField,
     ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
         let adt = self.adts.fmt_argument_adt()

@@ -688,6 +688,26 @@ fn pattern_types_give_their_range_as_a_niche() {
 }
 
 #[test]
+fn disjoint_patterns_and_structural_digests_keep_the_base_abi() -> Result<(), super::LayoutError> {
+    let w = World::default();
+    let mut g = G::new();
+    let mut ls = Layouts::new_in(Global);
+    let byte = g.n(U8);
+    let tuple = g.tuple(&[byte, byte]);
+    let error = |ty, e| super::LayoutError { ty, why: Refusal::checked_type(e) };
+    let ranges = g.t.pattern(byte, byte, 8, &[(1, 2), (7, 8)]).map_err(|e| error(byte, e))?;
+    let set = g.t.pattern_const_set(tuple, &[u128::MAX]).map_err(|e| error(tuple, e))?;
+    for (ty, base) in [(ranges, byte), (set, tuple)] {
+        let id = lay(&w, &mut g, &mut ls, ty)?;
+        let original = lay(&w, &mut g, &mut ls, base)?;
+        assert_eq!(size_align(&ls, id), size_align(&ls, original));
+        assert_eq!(ls.get(id).call_ty, base);
+        assert_eq!(ls.get(id).niche, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn niches_of_bool_and_char_and_nesting() {
     let mut w = World::default();
     let option = w.option();
@@ -908,6 +928,36 @@ fn fixed_width_option_niches_ignore_pointer_width() -> Result<(), super::LayoutE
             assert_eq!(ls.tag_write(id, 0).map(|tag| tag.value), Some(none));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn target_object_limit_applies_after_padding_and_before_caching() -> Result<(), super::LayoutError> {
+    let w = World::default();
+    let mut g = G::new();
+    let byte = g.n(U8);
+    let unit = g.tuple(&[]);
+    let max = u64::from(u32::MAX) >> 1;
+    let full = g.array(byte, max);
+    let too_long = g.array(byte, max + 1);
+    let pair = g.tuple(&[full, byte]);
+    let too_many = g.array(unit, u64::from(u32::MAX) + 1);
+    let mut ls = Layouts::with_ptr_bytes_in(4, Global);
+    let mut wide = Layouts::with_ptr_bytes_in(8, Global);
+    lay(&w, &mut g, &mut ls, full)?;
+    lay(&w, &mut g, &mut ls, unit)?;
+    let before = ls.mark();
+    for ty in [too_long, pair, too_many] {
+        assert!(matches!(lay(&w, &mut g, &mut ls, ty), Err(super::LayoutError { why: Refusal::TooLarge, .. })));
+        assert!(ls.mark() == before);
+        lay(&w, &mut g, &mut wide, ty)?;
+    }
+    let slice = g.n(PNode::Slice(byte));
+    let word = g.n(U32);
+    let tail = g.tuple(&[word, slice]);
+    let id = lay(&w, &mut g, &mut ls, tail)?;
+    assert_eq!(ls.size_of_val(id, max - 7), Some(max - 3));
+    assert_eq!(ls.size_of_val(id, max - 6), None);
     Ok(())
 }
 

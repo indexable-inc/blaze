@@ -1016,29 +1016,19 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     }
 
     /// Emits `dyn` trait object drop glue: loads vtable slot 0 and calls it with `data` if non-zero.
-    fn emit_dyn_glue(&mut self, data: Value, vt: Value, unwinding: bool) -> Result<(), BuildError> {
-        let word = self.b.load(Ty::I64, Flags::NONE, vt, 0, MemAttrs::aligned(3));
-        let zero = self.b.iconst(Ty::I64, 0);
-        let set = self.b.icmp(IntCond::Ne, word, zero);
+    fn emit_dyn_glue(&mut self, data: Value, vt: Value, unwinding: bool) -> Result<Option<blaze_lir::Block>, BuildError> {
+        let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, MemAttrs::aligned(3));
+        let zero = self.b.null();
+        let set = self.b.icmp(IntCond::Ne, f, zero);
         let yes = self.b.create_block(BlockKind::Normal);
         let next = self.b.create_block(BlockKind::Normal);
         self.b.br(Flags::NONE, set, (yes, &[]), (next, &[]));
         self.b.begin(yes);
-        let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, MemAttrs::aligned(3));
         let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-        if let Some(pad) =
-            self.emit_void_call(ShimTarget::Pointer(f), sig, &[data], true, unwinding)?
-        {
-            let after = self.b.create_block(BlockKind::Normal);
-            self.b.jump((after, &[]));
-            self.b.begin(pad);
-            let exn = self.b.param(Ty::PTR);
-            self.b.resume(exn);
-            self.b.begin(after);
-        }
+        let pad = self.emit_void_call(ShimTarget::Pointer(f), sig, &[data], true, unwinding)?;
         self.b.jump((next, &[]));
         self.b.begin(next);
-        Ok(())
+        Ok(pad)
     }
 
     /// Emits a loop dropping elements `from..len` of type `elem` (stride bytes apart) at `data`.
@@ -1153,20 +1143,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         if let PNode::Dynamic(_) = node {
             let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
             let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
-            let word = self.b.load(Ty::I64, Flags::NONE, vt, 0, MemAttrs::aligned(3));
-            let zero = self.b.iconst(Ty::I64, 0);
-            let set = self.b.icmp(IntCond::Ne, word, zero);
-            let yes = self.b.create_block(BlockKind::Normal);
-            let next = self.b.create_block(BlockKind::Normal);
-            self.b.br(Flags::NONE, set, (yes, &[]), (next, &[]));
-            self.b.begin(yes);
-            let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, MemAttrs::aligned(3));
-            let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-            let pad =
-                self.emit_void_call(ShimTarget::Pointer(f), sig, &[data], true, unwinding)?;
-            self.b.jump((next, &[]));
-            self.b.begin(next);
-            Ok(pad)
+            self.emit_dyn_glue(data, vt, unwinding)
         } else if let PNode::Slice(_) | PNode::Str = node {
             let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
             let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
@@ -1201,6 +1178,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         variant: u32,
     ) -> Result<Guarded<'g, CapVec<(i32, PTy)>>, BuildError> {
         let mut field_tys = scratch_vec(CapVec::<PTy>::new(), self.subst.scratch);
+        let mut union_member: Option<PTy> = None;
         let mut closure_env: Option<(i32, LayoutId)> = None;
         let node = self.node(ty)?;
         if let PNode::Tuple(l) | PNode::Record(_, l) = node {
@@ -1211,6 +1189,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .list(l)
                 .map_err(BuildError::Erasure)?;
             with alloc = self.subst.scratch { field_tys.extend_from_slice(slice); }
+        } else if let PNode::Union(list) = node {
+            // A structural union has one field per variant, unlike an ADT union.
+            let members = self.subst.ground.view().list(list).map_err(BuildError::Erasure)?;
+            let member = members.get(crate::u32_to_usize(variant))
+                .ok_or(self.malformed("a drop variant past its structural union members"))?;
+            union_member = Some(*member);
         } else if let PNode::Closure { owner, ordinal, args } = node {
             let facts = self.adts.facts();
             let c = facts
@@ -1291,7 +1275,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             (0, vlay)
         };
         let mut out = guard(CapVec::new(), self.subst.scratch);
-        for (i, &ft) in field_tys.iter().enumerate() {
+        for (i, &ft) in field_tys.iter().chain(union_member.iter()).enumerate() {
             if !self.needs_drop_of(ft)? {
                 continue;
             }
@@ -1698,30 +1682,21 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             return Err(self.malformed(
                 "a coroutine's `drop_in_place` glue is built by `build_coroutine` (`BuiltCoroutine::drop`), not `build_drop_glue`",
             ));
-        } else if let PNode::Dynamic(_) = node {
-            let &[data, vt] = vals.0.as_slice() else {
-                return Err(
-                    self.malformed("`drop_in_place::<dyn T>` without wide pointer parameters")
-                );
+        } else if let PNode::Dynamic(_) | PNode::Slice(_) | PNode::Str = node {
+            let &[data, meta] = vals.0.as_slice() else {
+                return Err(self.malformed("unsized drop glue without wide pointer parameters"));
             };
-            self.emit_dyn_glue(data, vt, false)?;
+            let pad = if let PNode::Dynamic(_) = node {
+                self.emit_dyn_glue(data, meta, false)?
+            } else {
+                self.emit_slice_glue(g, data, meta, false)?
+            };
             self.b.ret(&[]);
-            return Ok(());
-        } else if let PNode::Slice(_) | PNode::Str = node {
-            let &[data, len] = vals.0.as_slice() else {
-                return Err(
-                    self.malformed("`drop_in_place::<[T]>` without wide pointer parameters")
-                );
-            };
-            if let Some(u_exit) = self.emit_slice_glue(g, data, len, false)? {
-                let after = self.b.create_block(BlockKind::Normal);
-                self.b.jump((after, &[]));
-                self.b.begin(u_exit);
+            if let Some(pad) = pad {
+                self.b.begin(pad);
                 let exn = self.b.param(Ty::PTR);
                 self.b.resume(exn);
-                self.b.begin(after);
             }
-            self.b.ret(&[]);
             return Ok(());
         }
 
@@ -2842,8 +2817,10 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     self.call_clone_field(clone, only, at, me_lay, ret_pass, sret, false)?;
                 return self.ret_value(v, me_lay, ret_pass, sret);
             }
-            if self.layouts.get(me_lay).is_zst() {
-                return self.ret_value(V::None, me_lay, ret_pass, sret);
+            // Even a zero-sized member can have an observable Clone implementation.
+            // Only a union with no possible value can skip the call.
+            if self.layouts.get(me_lay).uninhabited {
+                return self.trap(TrapKind::NeverValue);
             }
             let dst = match sret {
                 Some(p) => p,

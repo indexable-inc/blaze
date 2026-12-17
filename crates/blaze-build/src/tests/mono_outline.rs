@@ -14,7 +14,7 @@
 //!    explicitly dropping `T` mid-region are NOT unsoundly outlined.
 
 use blaze_typeck::{
-    BinOp, Expr, ExprId, InferCtx, IntTy, ItemKey, List, Mutbl, Needs, Outcome, PNode, PortableTys,
+    BinOp, Expr, ExprId, IntTy, ItemKey, List, Mutbl, PNode, PortableTys,
     Stmt, UintTy,
 };
 #[cfg(target_arch = "aarch64")]
@@ -171,20 +171,9 @@ fn check_body(
     root: ExprId,
 ) -> blaze_typeck::Checked<'static> {
     let view = b.view(owner, root);
-    let mut cx = InferCtx::new_in(blaze_own::testing::heap().alloc());
-    match blaze_typeck::check(
-        &view,
-        w,
-        &mut cx,
-        &Needs::new_in(blaze_own::testing::heap().alloc()),
-        blaze_own::testing::heap().alloc(),
-    ) {
-        Ok(Outcome::Done(c)) => {
-            assert!(c.diags.is_empty(), "typeck diagnostics: {:?}", c.diags);
-            c
-        }
-        other => panic!("typeck did not finish: {:?}", other.err()),
-    }
+    let checked = super::fixture_ok(w.check(&view), "type check");
+    assert!(checked.diags.is_empty(), "typeck diagnostics: {:?}", checked.diags);
+    checked
 }
 
 /// Builds a generic function:

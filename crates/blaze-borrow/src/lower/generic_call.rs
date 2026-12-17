@@ -32,6 +32,9 @@ enum Bindings<'a, A: Allocator> {
 
 impl<A: Allocator + Copy> Bindings<'_, A> {
     fn bind(&mut self, p: u32, start: u32, len: u32, ty: PTy) -> bool {
+        // Repeated zero-slot parameters can straddle a lifetime-bearing
+        // argument. Every empty span denotes the same set of positions.
+        let start = if len == 0 { 0 } else { start };
         match self {
             Self::Deref(spans, _) => *spans.entry(p).or_insert((start, len, ty)) == (start, len, ty),
             Self::Index(spans, _) => *spans.entry(p).or_insert((start, len)) == (start, len),
@@ -60,16 +63,22 @@ impl<A: Allocator + Copy> Bindings<'_, A> {
 /// order. A single cursor consumes the column without recounting subtrees.
 fn schedule_output<A: Allocator + Copy>(
     heads: &crate::Columns<'_>,
-    decl: PTy,
-    node: PNode,
+    tys: blaze_typeck::PTys<'_>,
+    (decl, node): (PTy, PNode),
     slots: &mut &[Region],
     stack: &mut ScratchVec<PTy, A>,
     out: &mut ScratchVec<ImplAssocSlot, A>,
     map: impl Fn(Region) -> Option<ImplAssocSlot>,
 ) -> Option<()> {
+    if let PNode::Record(schema, list) = node {
+        // Substituting an open tail can reorder the fields.
+        if tys.record_names(schema)?.len() != crate::index32(list.len) {
+            return None;
+        }
+    }
     match node {
-        PNode::Ref(..) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..)
-        | PNode::Pat(..) | PNode::Tuple(_) | PNode::Adt(..) => {
+        PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Slice(_) | PNode::Array(..)
+        | PNode::Pat(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Adt(..) => {
             let n = usize::try_from(heads.own(decl).ok()?.get()).ok()?;
             if n > slots.len() {
                 return None;
@@ -86,7 +95,7 @@ fn schedule_output<A: Allocator + Copy>(
         }
         PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
         | PNode::Never | PNode::ConstValue { .. } | PNode::ConstParam(_) => {}
-        PNode::Record(..) | PNode::Union(_) | PNode::OutRef(_) | PNode::FnDef(..) | PNode::FnPtr(..)
+        PNode::Union(_) | PNode::FnDef(..) | PNode::FnPtr(..)
         | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
         | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error | PNode::Dynamic(_)
         | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return None,
@@ -122,7 +131,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let facts: &'b F = self.facts;
         let regions = facts.regions();
         let arity = crate::lower::one_call::FactsArity { facts };
-        let heads = crate::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
+        let head_tys = facts.region_tys().unwrap_or(self.tys);
+        let heads = crate::Columns::new(head_tys, &arity, &arity);
 
         let build_frame = |frame_imp: ItemKey,
                            frame_assoc: blaze_typeck::Name,
@@ -264,7 +274,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 } else {
                     return Ok(None);
                 }
-            } else if schedule_output(&heads, decl, dnode, &mut frame.slots, &mut frame.ostack, &mut out, map_reg).is_none() {
+            } else if schedule_output(&heads, head_tys, (decl, dnode), &mut frame.slots, &mut frame.ostack, &mut out, map_reg).is_none() {
                 return Ok(None);
             }
         }
@@ -444,7 +454,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut dslots = decl_slots;
         let mut pos_off = 0u32;
         let mut steps = 0u32;
-        let index = !matches!(&bindings, Bindings::Deref(..));
         while let Some((decl, act)) = work.pop() {
             steps += 1;
             if steps > MOST_POSITIONS {
@@ -462,9 +471,6 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     continue;
                 }
                 (PNode::Ref(_, di), PNode::Ref(_, ai)) | (PNode::OutRef(di), PNode::OutRef(ai)) => {
-                    if !index && matches!(dnode, PNode::OutRef(_)) {
-                        return Ok(false);
-                    }
                     let Some((&r, rest)) = dslots.split_first() else { return Ok(false) };
                     bindings.region(r, pos_off);
                     let Some(next) = pos_off.checked_add(1) else { return Ok(false) };
@@ -479,8 +485,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     continue;
                 }
                 (PNode::Tuple(_), PNode::Tuple(al)) => (al, 0),
-                (PNode::Union(_), PNode::Union(al)) if index => (al, 0),
-                (PNode::Record(ds, _), PNode::Record(as_, al)) if index && ds == as_ => (al, 0),
+                (PNode::Union(_), PNode::Union(al)) if matches!(&bindings, Bindings::Index(..)) => (al, 0),
+                (PNode::Record(declared, _), PNode::Record(actual, al)) if declared == actual => (al, 0),
                 (PNode::Adt(dk, _), PNode::Adt(ak, al)) if dk == ak => (al, self.adt_facts(ak, e)?.lifetimes),
                 (PNode::Bool, PNode::Bool) | (PNode::Char, PNode::Char)
                 | (PNode::Int(_), PNode::Int(_)) | (PNode::Uint(_), PNode::Uint(_))
@@ -638,6 +644,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut out: ScratchVec<ImplAssocSlot, A> = ScratchVec::with_capacity_in(cap, self.alloc);
         let mut ostack = ScratchVec::new_in(self.alloc);
         let mut slots = assoc_slots;
+        let head_tys = self.facts.region_tys().unwrap_or(self.tys);
         ostack.push(assoc_ty);
         let mut osteps = 0u32;
         while let Some(decl) = ostack.pop() {
@@ -663,7 +670,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     out.push(ImplAssocSlot::SelfPos(pos));
                 }
             } else {
-                schedule_output(heads, decl, dnode, &mut slots, &mut ostack, &mut out, map_reg)?;
+                schedule_output(heads, head_tys, (decl, dnode), &mut slots, &mut ostack, &mut out, map_reg)?;
             }
         }
         (slots.is_empty() && out.len() == cap).then_some(out)

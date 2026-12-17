@@ -144,11 +144,11 @@ using alloc: Alloc<'a> {
 
     // Construction and entry must agree even when the provider follows its
     // owner in environment order.
-    fn captured_allocator(
+    fn captured_allocator<T>(
         &self,
         expr: ExprId,
-        owner_alloc: OwnerAlloc,
-    ) -> Result<Option<PlaceId>, BuildError> {
+        mut resolve: impl FnMut(PatId, PlaceId) -> Result<Option<T>, BuildError>,
+    ) -> Result<Option<T>, BuildError> {
         let mut provider = None;
         for capture in self.checked.env_fields_by::<blaze_typeck::Places>(expr) {
             let pat = capture.base;
@@ -157,23 +157,11 @@ using alloc: Alloc<'a> {
             {
                 continue;
             }
-            // Whole captures already carry checked.local_ty[base]. Only consult
-            // checked parameters when the owner signature is unavailable.
-            // scheduled_drop checks the provider type against the owner's DropWith impl.
-            let parameter = match owner_alloc {
-                OwnerAlloc::Signature(binding) => binding == pat,
-                OwnerAlloc::None => false,
-                OwnerAlloc::CheckedParams => self.body.params.contains(&pat),
-            };
-            if parameter || self.checked.call_using_args.iter().any(|arg| arg.binding == pat)
-                || self.body.with_stmts.iter().any(|stmt| {
-                    matches!(self.body.stmts.get(stmt.ix()), Some(Stmt::Let { pat: bound, .. }) if *bound == pat)
-                })
-            {
+            if let Some(candidate) = resolve(pat, self.binding(pat)?)? {
                 if provider.is_some() {
                     return Err(self.unsupported(expr, "ambiguous captured allocator providers"));
                 }
-                provider = Some(self.binding(pat)?);
+                provider = Some(candidate);
             }
         }
         Ok(provider)
@@ -183,16 +171,13 @@ using alloc: Alloc<'a> {
         &self,
         expr: ExprId,
     ) -> Result<Option<(PlaceId, AllocRegionId)>, BuildError> {
-        let Some(source) = self.captured_allocator(expr, OwnerAlloc::CheckedParams)? else {
-            return Ok(None);
-        };
-        // A with binding was declared under the preceding provider. Prefer
-        // its own scope. Nested closures can instead see a receiver field
-        // whose capability was copied into an entry local.
-        if let Some(scope) = self.work.0.alloc_scopes.iter().rev().find(|s| s.source == source) {
-            return Ok(Some((source, scope.region)));
-        }
-        Ok(self.declaration_region(self.place_row(source)?.local)?.map(|region| (source, region)))
+        // Construction has the actual lexical scopes, including receiver
+        // fields for nested closures. A declaration region only tells us
+        // where a local was introduced, never whether it is the provider.
+        self.captured_allocator(expr, |_, source| {
+            Ok(self.work.0.alloc_scopes.iter().rev().find(|s| s.source == source)
+                .map(|scope| (source, scope.region)))
+        })
     }
 
     pub(super) fn validate_capture(
@@ -232,7 +217,40 @@ using alloc: Alloc<'a> {
         receiver: CaptureReceiver,
         owner_alloc: OwnerAlloc,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        if let Some(source) = self.captured_allocator(expr, owner_alloc)? {
+        let provider = self.captured_allocator(expr, |pat, source| {
+            // A parameter named alloc (including &mut T) is not sufficient.
+            // Prefer the declaration. Only checked-only entries without a
+            // signature need type or implicit forwarding evidence.
+            let parameter = match owner_alloc {
+                OwnerAlloc::Signature(binding) => binding == pat,
+                OwnerAlloc::None => false,
+                OwnerAlloc::CheckedParams => {
+                    if let Some(params) = self.adts.using_params(self.body.owner) {
+                        // Written capabilities end the fixed source parameters. ABI
+                        // indices can also count a hidden caller location.
+                        let fixed = match self.adts.c_variadic(self.body.owner) {
+                            Some(count) => self.body.params.get(..crate::u32_to_usize(count))
+                                .ok_or(malformed("a missing fixed parameter in a variadic owner"))?,
+                            None => self.body.params,
+                        };
+                        params.iter().rev()
+                            .filter(|p| p.cap() != crate::UsingCap::CallerLocation)
+                            .zip(fixed.iter().rev())
+                            .any(|(p, &binding)| p.cap() == crate::UsingCap::Alloc && binding == pat)
+                    } else {
+                        let ty = self.ground_row(self.place_row(source)?.ty)?;
+                        self.body.params.contains(&pat)
+                            && (self.checked.call_using_args.iter().any(|arg| arg.binding == pat)
+                                || self.is_alloc_provider(ty)?)
+                    }
+                }
+            };
+            let lexical = self.body.with_stmts.iter().any(|stmt| {
+                matches!(self.body.stmts.get(stmt.ix()), Some(Stmt::Let { pat: bound, .. }) if *bound == pat)
+            });
+            Ok((parameter || lexical).then_some(source))
+        })?;
+        if let Some(source) = provider {
             let place = self.captured_alloc_local(source, expr, receiver)?;
             self.set_entry_alloc_scope((source, place))?;
         }

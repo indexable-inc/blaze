@@ -208,6 +208,38 @@ fn a_closure_requirement_is_the_owners_finding_at_the_closure() {
     }
 }
 
+/// The inferred input of `|x| x` may be shorter than both arguments. Equating
+/// each argument with it forces two unrelated owner lifetimes to coincide.
+#[test]
+fn repeated_calls_can_shorten_independent_references() {
+    let (fx, rs, unit, _, owner) = world();
+    let mut b = Bb::new();
+    let a = b.param("a");
+    let other = b.param("b");
+    let x = b.bind("x");
+    let body = b.local(x);
+    let closure = b.closure(&[x], body);
+    let id = b.bind("id");
+    let mut stmts = vec![b.let_(id, None, closure)];
+    for binding in [a, other] {
+        let callee = b.local(id);
+        let arg = b.local(binding);
+        let call = b.call(callee, &[arg]);
+        stmts.push(b.semi(call));
+    }
+    let root = b.block(&stmts, None);
+    let mut heads = Decls::new();
+    heads.func(owner, FnHead {
+        lifetimes: 2, late: &[0, 1], outlives: &[], inputs: &[rs, rs], output: unit, slots: &[P0, P1],
+    });
+    const ID: [Requirement; 1] = [Requirement { from: Need::Sig(0), into: Need::Sig(1) }];
+    let facts = ClosureFacts(closure, &ID);
+    let got = crate::must_ok(findings(&fx, &b, owner, root, &facts, &heads, Plant::None), "direct calls");
+    assert!(got.is_empty(), "{got:?}");
+    let invariant = crate::must_ok(findings(&fx, &b, owner, root, &facts, &heads, Plant::NoVariance), "control");
+    assert!(invariant.iter().any(|line| line.contains("UnprovenOutlives")), "{invariant:?}");
+}
+
 /// A closure under `&Rows<Map<I, F>>` may require a proof even when the object
 /// trait has no arguments. An unmet signature requirement must still stop erasure.
 #[test]
@@ -233,11 +265,13 @@ fn only_signature_requirements_force_an_impl_proof_for_wrapped_closures() {
     let args = crate::must_ok(ck.types.intern_list(&[map]), "rows argument");
     let rows = crate::must_ok(ck.types.intern(PNode::Adt(ItemKey(12), args)), "rows");
     let borrowed = crate::must_ok(ck.types.intern(PNode::Ref(Mutbl::Not, rows)), "borrow");
+    let out = crate::must_ok(ck.types.intern(PNode::OutRef(rows)), "out reference");
     const RETURN: [Requirement; 1] = [Requirement { from: Need::Capture(0), into: Need::Sig(0) }];
     for (needs, proof) in [(&RETURN, true), (&A_STATIC, false)] {
         let facts = ClosureFacts(closure, needs);
         let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
         assert_eq!(lower.needs_closure_sig_tie(borrowed, closure), Ok(proof));
+        assert_eq!(lower.needs_closure_sig_tie(out, closure), Ok(proof));
         let result = lower.closure_sig_kept(borrowed, closure);
         if proof {
             assert_eq!(crate::must_err(result, "unproved erasure").form, Form::ClosureSigErased);

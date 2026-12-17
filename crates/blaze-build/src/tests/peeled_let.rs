@@ -53,27 +53,13 @@ fn let_struct_and_tuple_patterns_over_a_reference() {
 
     // let s = S { a: 3, b: 4 };
     let s = b.bind("s");
-    let s_path = b.path("S");
-    let three = u32_lit(&mut b, 3);
-    let four = u32_lit(&mut b, 4);
-    let Ok(start) = u32::try_from(b.field_inits.0.len()) else { panic!("fixture index") };
-    with alloc = blaze_own::testing::heap().alloc() {
-        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: three });
-        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: four });
-    }
-    let s_init = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
+    let s_init = struct_init_s(&mut b, 3, 4);
     stmts.push(let_stmt(s, s_init));
 
     // let S { a, b } = &s;
     let a = plain(&mut b, "a");
     let bb = plain(&mut b, "b");
-    let Ok(fstart) = u32::try_from(b.field_pats.0.len()) else { panic!("fixture index") };
-    with alloc = blaze_own::testing::heap().alloc() {
-        b.field_pats.0.push(FieldPat { name: Name::of("a"), pat: a });
-        b.field_pats.0.push(FieldPat { name: Name::of("b"), pat: bb });
-    }
-    let sp_path = b.path("S");
-    let s_pat = b.pat(Pat::Struct { path: sp_path, fields: List { start: fstart, len: 2 }, rest: false });
+    let s_pat = struct_pat_s(&mut b, a, bb);
     let s_use = b.local(s);
     let s_ref = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: s_use });
     stmts.push(let_stmt(s_pat, s_ref));
@@ -93,11 +79,9 @@ fn let_struct_and_tuple_patterns_over_a_reference() {
     stmts.push(let_stmt(pq_tuple, pair_ref));
 
     // *a * 1000 + *b * 100 + *p * 10 + *q
-    let q_use = b.local(q);
-    let mut sum = b.e(Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: q_use });
+    let mut sum = deref_local(&mut b, q);
     for (binding, scale) in [(a, 1000), (bb, 100), (p, 10)] {
-        let v = b.local(binding);
-        let star = b.e(Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: v });
+        let star = deref_local(&mut b, binding);
         let k = u32_lit(&mut b, scale);
         let term = b.bin(BinOp::Mul, star, k);
         sum = b.bin(BinOp::Add, sum, term);

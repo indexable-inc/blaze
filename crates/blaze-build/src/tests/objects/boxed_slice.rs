@@ -29,11 +29,11 @@ use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
-use blaze_typeck::{InferCtx, ItemKey, List, Needs, Outcome, PNode, PTy, PortableTys};
+use blaze_typeck::{ItemKey, List, PNode, PTy, PortableTys};
 
 use super::super::run_native_vt;
-use super::{object_adts, LIVE, LOG, World, build, ground_of, logged, world};
-use crate::{Built, Subst};
+use super::{LIVE, LOG, World, build, glues, ground_of, logged, world};
+use crate::Built;
 
 /// `fn mk_as() -> Box<[A]>`: the box is two words (data, length), an aggregate, returned
 /// through the result pointer, the first argument (lib.rs, "Rust ABI").
@@ -80,30 +80,6 @@ fn world_slices() -> (World, PTy) {
     (w, a)
 }
 
-/// The glue of each of `tys` (in order: callees first), as `drop_in_place::<t>`'s instance.
-fn glues(w: &World, ground: &mut PortableTys<'static>, tys: &[PTy]) -> StdVec<(List, Built<Global>)> {
-    let bx = &w.boxes;
-    let mut gb = Bb::new();
-    gb.param("p");
-    let groot = gb.block(&[], None);
-    let view = gb.view(bx.dip, groot);
-    let mut ty = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w.fx, &mut ty, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check of `drop_in_place` did not finish: {:?}", other.err()),
-    };
-    let Some(sig) = w.fx.sig_of(bx.dip) else { panic!("`drop_in_place`'s signature") };
-    let mut out = StdVec::new();
-    for &t in tys {
-        let Ok(args) = ground.intern_list(&[t]) else { panic!("the ground table is full") };
-        let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
-            .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
-        super::super::emits(&built, &[]);
-        out.push((args, built));
-    }
-    out
-}
 
 /// `{ let x = mk_as(); let y = mk_s(); 5 }` at its end: `y`'s free (108), then `x`'s elements
 /// first to last (4, 5, 6) and its free of 24 bytes (124).

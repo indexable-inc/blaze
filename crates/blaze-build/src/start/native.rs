@@ -11,8 +11,7 @@ use crate::BuildError;
 use crate::abi::Pass;
 use crate::layout::{Layout, LayoutError};
 use crate::shims::layout_error;
-use crate::type_name::TypeNames;
-use blaze_typeck::{IntTy, Mutbl, PNode, PTys, UintTy};
+use blaze_typeck::{IntTy, ItemKey, Mutbl, PNode, PTys, UintTy};
 
 /// Grants available to native entry points. Declaration order determines the
 /// trailing ABI slots (`UsingParam::param_index`).
@@ -47,19 +46,34 @@ impl CapabilityParam {
                 None => (ParamPassing::SharedRef, rest),
             },
         };
-        let path = match name.split_once('<') {
-            Some((path, args)) if args.ends_with('>') => path.trim_end(),
-            Some(_) => return None,
-            None => name,
+        let capability = match name.split_once('<') {
+            None => HostCapability::from_path(name.strip_prefix("r#").unwrap_or(name))?,
+            Some((path, args)) => {
+                // Only the qualified Alloc type takes an argument. Do not erase
+                // arbitrary type arguments before deciding which grant to request.
+                let path = path.trim_end();
+                if !path.contains("::") || HostCapability::from_path(path)? != HostCapability::Alloc {
+                    return None;
+                }
+                let args = args.strip_suffix('>')?.trim();
+                let lifetime = args.strip_suffix(',').unwrap_or(args).trim_end().strip_prefix('\'')?;
+                let mut chars = lifetime.chars();
+                let first = chars.next()?;
+                if !(first == '_' || first.is_alphabetic()) || !chars.all(|c| c == '_' || c.is_alphanumeric()) {
+                    return None;
+                }
+                HostCapability::Alloc
+            }
         };
-        Some(Self { capability: HostCapability::from_path(path)?, passing })
+        Some(Self { capability, passing })
     }
 }
 
 impl HostCapability {
     fn from_path(path: &str) -> Option<Self> {
         Some(match path {
-            "alloc" | "bstd::Alloc" | "blaze_own::Alloc" | "blaze_own::alloc_ref::Alloc" => Self::Alloc,
+            "alloc" | "bstd::Alloc" | "bstd::cap::Alloc" | "bstd::mem::Alloc"
+            | "blaze_own::Alloc" | "blaze_own::alloc_ref::Alloc" => Self::Alloc,
             "out" | "bstd::Out" | "bstd::out::Out" => Self::Out,
             "cx" | "bstd::Cx" | "bstd::cx::Cx" => Self::Cx,
             "fs" | "bstd::Fs" | "bstd::fs::Fs" => Self::Fs,
@@ -67,9 +81,9 @@ impl HostCapability {
             "clock" | "bstd::Clock" | "bstd::clock::Clock" => Self::Clock,
             "args" | "bstd::Args" | "bstd::args::Args" => Self::Args,
             "env" | "bstd::Env" | "bstd::env::Env" => Self::Env,
-            "heap" | "bstd::Heap" | "bstd::mem::Heap" => Self::Heap,
+            "heap" | "bstd::Heap" | "bstd::cap::Heap" | "bstd::mem::Heap" => Self::Heap,
             "rng" | "bstd::Rng" | "bstd::rng::Rng" => Self::Rng,
-            "in" | "r#in" | "bstd::In" | "bstd::input::In" => Self::In,
+            "in" | "bstd::In" | "bstd::input::In" => Self::In,
             "term" | "bstd::Term" | "bstd::term::Term" => Self::Term,
             "code" | "bstd::Code" | "bstd::code::Code" => Self::Code,
             "host" | "bstd::Host" | "bstd::host::Host" => Self::Host,
@@ -172,13 +186,14 @@ pub struct EntryBinding<'a> {
 }
 
 impl<'a> EntryBinding<'a> {
-    /// Resolve by the parameter's definition. The adapter sees the original
-    /// layout, including the reference ABI for a borrowed grant.
+    /// Resolve the ADT key against the driver's trusted grant definitions.
+    /// Different crates can print identical paths. The adapter sees the
+    /// original layout, including the reference ABI for a borrowed grant.
     pub fn checked(
         name: &'a str,
         layout: &Layout,
         ground: PTys<'_>,
-        names: &dyn TypeNames,
+        resolve: impl FnOnce(ItemKey) -> Result<HostCapability, BuildError>,
         adapter: impl FnOnce(&str, CapabilityParam, &Layout, Pass) -> Result<RefId, BuildError>,
     ) -> Result<Self, BuildError> {
         let mut node = ground.node(layout.ty).map_err(BuildError::Erasure)?;
@@ -194,15 +209,7 @@ impl<'a> EntryBinding<'a> {
         let PNode::Adt(item, _) = node else {
             return Err(BuildError::UnsupportedSig { what: "native capability must name a grant type" });
         };
-        let mut found = None;
-        if !names.item_path(item, &mut |path| {
-            if path.starts_with("bstd::") || path.starts_with("blaze_own::") {
-                found = HostCapability::from_path(path);
-            }
-        }) {
-            return Err(BuildError::NoAdt { adt: item });
-        }
-        let capability = found.ok_or(BuildError::UnsupportedSig { what: "unknown native capability definition" })?;
+        let capability = resolve(item)?;
         let pass = rust_pass(layout, ground)?;
         let param = CapabilityParam { capability, passing };
         let bind = adapter(name, param, layout, pass)?;
@@ -323,6 +330,7 @@ pub fn build_resolved<'a, A: Allocator + Clone>(
     let mut seen = [None; MAX_CAPS];
     for (i, binding) in bindings.into_iter().enumerate() {
         let EntryBinding { name, bind, pass, .. } = binding?;
+        let name = name.trim();
         let name = name.strip_prefix("r#").unwrap_or(name);
         if name.is_empty() || seen.contains(&Some(name)) {
             return Err(BuildError::UnsupportedSig { what: "empty or duplicate native entry binding" });
@@ -395,7 +403,7 @@ mod tests {
     use super::{
         BlockKind, BuildError, Builder, CapabilityParam, EntryBinding, EntryReturn, ExitScalar, Ext,
         Full, HostCapability, HostEntry, IntTy, Mutbl, Op, PNode, Param, ParamPassing, Pass, RefId,
-        STATUS, Ty, TypeNames, UintTy, build, build_resolved, layout_error,
+        STATUS, Ty, UintTy, build, build_resolved, layout_error,
     };
     use crate::layout::tests::{F, G, World, lay};
     use crate::layout::{Layouts, ReprAttrs};
@@ -496,6 +504,30 @@ mod tests {
     }
 
     #[test]
+    fn native_grants_respect_reexports_and_type_arguments() {
+        let alloc = CapabilityParam { capability: HostCapability::Alloc, passing: ParamPassing::ByVal };
+        for name in ["r#alloc", "bstd::cap::Alloc<'_>", "bstd::mem::Alloc<'a,>", "blaze_own::Alloc<'static>"] {
+            assert_eq!(CapabilityParam::parse(name), Some(alloc));
+        }
+        assert_eq!(CapabilityParam::parse("bstd::cap::Heap"), CapabilityParam::parse("heap"));
+        for name in ["alloc<'_>", "bstd::Out<Other>", "blaze_own::Alloc<T>", "bstd::mem::Alloc<'a, 'b>"] {
+            assert_eq!(CapabilityParam::parse(name), None);
+        }
+    }
+
+    #[test]
+    fn duplicate_grants_normalize_raw_names_and_whitespace() {
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        let user = b.reference(RefKind::Func, 0);
+        let finish = b.reference(RefKind::Func, 1);
+        let bind = b.reference(RefKind::Func, 2);
+        let result = build(&mut b, HostEntry::Test, user, EntryReturn::Unit, finish, ["in", " r#in "], |_| {
+            Ok((bind, Pass::Ref))
+        });
+        assert!(matches!(result, Err(BuildError::UnsupportedSig { what: "empty or duplicate native entry binding" })));
+    }
+
+    #[test]
     fn borrowed_grants_reject_indirect_value_passes() {
         for name in ["&bstd::Out", "&mut bstd::Out"] {
             let mut b = Builder::<Global, Full>::new_in(64, Global);
@@ -513,19 +545,20 @@ mod tests {
 
     #[test]
     fn typed_grants_preserve_bindings_and_check_definitions() -> Result<(), BuildError> {
-        struct Names(ItemKey, ItemKey);
-        impl TypeNames for Names {
-            fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
-                out(if item == self.0 { "bstd::out::Out" } else if item == self.1 { "bstd::input::In" } else { "app::Alloc" });
-                true
-            }
-        }
         let mut w = World::default();
         let fields = [F::Leaf(PNode::Uint(UintTy::U8))];
         let out = w.strukt(0, &fields, ReprAttrs::RUST);
         let input = w.strukt(0, &fields, ReprAttrs::RUST);
         let unrelated = w.strukt(0, &fields, ReprAttrs::RUST);
-        let names = Names(out, input);
+        let resolve = |item: ItemKey| {
+            if item == out {
+                Ok(HostCapability::Out)
+            } else if item == input {
+                Ok(HostCapability::In)
+            } else {
+                Err(BuildError::UnsupportedSig { what: "unknown native capability definition" })
+            }
+        };
         let mut g = G::new();
         let mut ls = Layouts::new_in(blaze_own::testing::TestHeap);
         let mut b = Builder::<Global, Full>::new_in(64, Global);
@@ -534,7 +567,7 @@ mod tests {
         let refs = [2, 3, 4].map(|place| b.reference(RefKind::Func, place));
         let ty = g.adt(unrelated, &[]);
         let row = lay(&w, &mut g, &mut ls, ty).map_err(layout_error)?;
-        assert!(EntryBinding::checked("alloc", ls.get(row), g.t.view(), &names, |_, _, _, _| {
+        assert!(EntryBinding::checked("alloc", ls.get(row), g.t.view(), resolve, |_, _, _, _| {
             panic!("requested an adapter for app::Alloc")
         }).is_err());
         assert_eq!(CapabilityParam::parse("Alloc"), None);
@@ -553,7 +586,7 @@ mod tests {
                 ParamPassing::ByVal => (inner, Pass::Ref),
             };
             let row = lay(&w, &mut g, &mut ls, ty).map_err(layout_error)?;
-            EntryBinding::checked(name, ls.get(row), g.t.view(), &names, |actual, param, layout, pass| {
+            EntryBinding::checked(name, ls.get(row), g.t.view(), resolve, |actual, param, layout, pass| {
                 assert_eq!(param, CapabilityParam { capability, passing });
                 assert_eq!((actual, layout.ty, pass), (name, ty, expected));
                 Ok(bind)

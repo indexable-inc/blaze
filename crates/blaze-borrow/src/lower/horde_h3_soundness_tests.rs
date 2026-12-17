@@ -1,11 +1,11 @@
 //! Hold the erased body fixed and vary only the region facts being checked.
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{Expr, ExprId, FnPtrHeader, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy};
-use super::horde_region_fixture as fixture;
+use super::tests::region_fixture as fixture;
 use fixture::{Decls, FnHead, ImplHead, P0};
 use super::{
     AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, Form, LowerFacts, NoRegions,
-    Plant, Region, RegionFacts, Requirement, Shape, Ties, Variance,
+    Plant, Region, RegionFacts, Requirement, Shape, Ties, UnreadWhy, Variance,
 };
 
 #[derive(Default)]
@@ -612,7 +612,7 @@ fn missing_head_cannot_hide_an_explicit_generic_argument() {
         let run = fixture::run(&fx, &view, &World::default(), &d, Plant::None);
         if item == generic {
             assert!(matches!(crate::must_err(run, "generic::<T>() needs a head").form,
-                Form::RegionsUnread { item: missing, why: super::UnreadWhy::NoHead } if missing == generic));
+                Form::RegionsUnread { item: missing, why: UnreadWhy::NoHead } if missing == generic));
             d.func(generic, head);
             let known = crate::must_ok(fixture::run(&fx, &view, &World::default(), &d, Plant::None), "declared generic");
             expect_outlives(&known, false);

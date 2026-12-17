@@ -578,6 +578,12 @@ pub const fn mask(bits: u32) -> u128 {
     if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 }
 }
 
+/// Object sizes must fit the target's signed pointer offset, even when the
+/// host and the layout columns can represent a larger number.
+pub(crate) fn fits_object(ptr_bytes: u8, size: u64) -> bool {
+    u128::from(size) <= mask(u32::from(ptr_bytes) * 8) >> 1
+}
+
 /// The value of the low `bits` bits of `v` read as a two's-complement signed number.
 pub const fn sign_extend(v: u128, bits: u32) -> i128 {
     if bits == 0 {
@@ -1874,9 +1880,13 @@ impl<A: Allocator + Clone> Layouts<A> {
         match l.tail {
             Tail::Sized => Some(l.size),
             Tail::Slice { stride } => {
+                if u128::from(len) > mask(u32::from(self.ptr_bytes) * 8) {
+                    return None;
+                }
                 let tail_at = l.size;
                 let end = stride.checked_mul(len)?.checked_add(tail_at)?;
-                align_up(end, l.align).ok()
+                let Ok(size) = align_up(end, l.align) else { return None };
+                fits_object(self.ptr_bytes, size).then_some(size)
             }
             Tail::Dyn => None,
         }
@@ -2044,7 +2054,16 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             let fields = parts.0.get(first..).ok_or_else(|| err(Refusal::Malformed("layout parts past the work stack")))?;
             let node = cx.ground.view().node(t).map_err(|e| err(Refusal::checked_type(e)))?;
-            let id = self.compute(t, node, cx, fields).map_err(err)?;
+            // Check only the selected layout. A discarded tagged candidate can
+            // exceed the target limit even when its niche alternative fits.
+            // Already completed field layouts precede this transaction.
+            let mark = self.mark();
+            let id = self.compute(t, node, cx, fields)
+                .and_then(|id| fits_object(self.ptr_bytes, self.get(id).size).then_some(id).ok_or(Refusal::TooLarge))
+                .map_err(|why| {
+                    self.rollback(mark);
+                    err(why)
+                })?;
             parts.0.truncate(first);
             self.by_ty.set(t, LayoutState::Done(id, core::mem::discriminant(&node)));
             todo.pop();
@@ -2327,36 +2346,49 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             PNode::FnPtr(..) => thin_ptr(nonnull.unwrap_or(WrappingRange::full(ptr_bits)), false),
             // A pattern type (typeck.md, "Pattern types"): its base's layout, its scalar (a
-            // pointer's address, for a wide one) valid only in the node's one canonical range;
+            // pointer's address, for a wide one) narrowed by its canonical ranges;
             // so an enclosing enum finds the niche (`Option<NonZero<u32>>` is 4 bytes).
             PNode::Pat(_, l) => {
                 let base = *self.get(parts.first().and_then(|&part| self.done(part)).ok_or(Refusal::Malformed("a pattern type's base not laid out"))?);
                 let view = cx.ground.view();
                 let values = view.list(l).map_err(Refusal::checked_type)?;
+                // Const sets store structural digests, never in-memory scalar bits.
+                // Preserve the base ABI and only the niches already proven for it.
+                if view.const_set_parts(t).is_some() {
+                    return self.push(Layout { ty: t, ..base });
+                }
+                if values.is_empty() || values.len() % 2 != 0 || values.len() > 2 * blaze_typeck::MAX_PATTERN_RANGES {
+                    return Err(Refusal::Malformed("a pattern type without a bounded list of range pairs"));
+                }
                 let bits = |v: PTy| {
                     let PNode::ConstValue { bits, .. } = view.node(v).map_err(Refusal::checked_type)? else {
                         return Err(Refusal::Malformed("a pattern type's range end that is not a value"));
                     };
                     Ok(bits)
                 };
-                let [start, end] = values else {
-                    return Err(Refusal::Unsupported("a pattern type of other than one range"));
-                };
-                let valid = WrappingRange { start: bits(*start)?, end: bits(*end)? };
                 // The range replaces the base's (rustc's `layout_of_uncached` for `ty::Pat`), so
                 // `char is '\u{1}'..` (core's `NonZeroCharInner`) is `1..=0x10FFFF`. Its ends are
                 // kept to the scalar's width (a signed bound may arrive sign-extended). A range
                 // reaching outside the base's own valid values would call an invalid value
                 // valid: refused by name (typeck admits none).
                 let narrowed = |s: Scalar| -> Result<Scalar, Refusal> {
-                    let bits = s.prim.bits_for(ptr_bytes_u8).ok_or(Refusal::Malformed("invalid target pointer width"))?;
-                    let m = mask(bits);
-                    let r = WrappingRange { start: valid.start & m, end: valid.end & m };
+                    let width = s.prim.bits_for(ptr_bytes_u8).ok_or(Refusal::Malformed("invalid target pointer width"))?;
+                    let m = mask(width);
                     let rel = |v: u128| v.wrapping_sub(s.valid.start) & m;
-                    if s.valid != WrappingRange::full(bits) && (rel(r.start) > rel(r.end) || rel(r.end) > rel(s.valid.end)) {
-                        return Err(Refusal::Malformed("a pattern type whose range reaches outside its base's valid values"));
+                    let mut valid = s.valid;
+                    for pair in values.chunks_exact(2) {
+                        let [start, end] = pair else { return Err(Refusal::Malformed("an incomplete pattern range")) };
+                        let r = WrappingRange { start: bits(*start)? & m, end: bits(*end)? & m };
+                        if s.valid.invalid(width) != 0 && (rel(r.start) > rel(r.end) || rel(r.end) > rel(s.valid.end)) {
+                            return Err(Refusal::Malformed("a pattern type whose range reaches outside its base's valid values"));
+                        }
+                        // A Scalar describes one interval. For disjoint ranges keep
+                        // the proven base range instead of using one member's holes.
+                        if values.len() == 2 {
+                            valid = r;
+                        }
                     }
-                    Ok(Scalar { prim: s.prim, valid: r })
+                    Ok(Scalar { prim: s.prim, valid })
                 };
                 match (base.scalar, base.pair) {
                     (Some(s), _) => {
@@ -2440,6 +2472,9 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             PNode::Array(_, n) => {
                 let n = cx.ground.view().value_u64(n).ok_or(Refusal::Malformed("an array length that is not a value"))?;
+                if u128::from(n) > mask(ptr_bits) {
+                    return Err(Refusal::TooLarge);
+                }
                 let e = parts.first().and_then(|&part| self.done(part)).ok_or(Refusal::Malformed("an element not laid out"))?;
                 let el = *self.get(e);
                 if el.tail != Tail::Sized {
@@ -3014,29 +3049,23 @@ impl<A: Allocator + Clone> Layouts<A> {
         self.dyn_inner.truncate(mark.dyn_inner);
     }
 
-    /// A failed variant layout must leave neither discriminants nor rows referring to
-    /// them. All field types have already been laid out before either producer runs.
+    /// Discriminants and their referring rows share the enclosing type's rollback.
     fn with_discriminants(
         &mut self,
         len: usize,
         mut next: impl FnMut(u32) -> Result<i128, Refusal>,
         build: impl FnOnce(&mut Self, (u32, u32)) -> Result<LayoutId, Refusal>,
     ) -> Result<LayoutId, Refusal> {
-        let mark = self.mark();
-        let (discr_first, count) = column_span(mark.discrs, len)?;
-        let result = (|| {
+        let (discr_first, count) = column_span(self.discrs.len(), len)?;
+        {
             let erased = Erased::new(&self.alloc);
             with alloc = erased.handle() {
                 for v in 0..count {
                     self.discrs.push(next(v)?);
                 }
             }
-            build(self, (discr_first, count))
-        })();
-        if result.is_err() {
-            self.rollback(mark);
         }
-        result
+        build(self, (discr_first, count))
     }
 
     fn enum_(&mut self, t: PTy, key: ItemKey, adt: &Adt<'_>, attrs: ReprAttrs, facts: &dyn LayoutFacts, parts: &[PTy], scratch: Alloc<'_>) -> Result<LayoutId, Refusal> {

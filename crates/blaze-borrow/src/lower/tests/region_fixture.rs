@@ -38,7 +38,7 @@ use blaze_own::Alloc;
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::region_facts::{ClauseRegions, ClauseView, ColView, HeadRegions, Outlives, ParamsView, RegionFacts, RegionsUnread, SigRegions, UnreadWhy};
 use blaze_typeck::regions::{Arity, Count, LifetimeParams, Region, RegionCol};
-use blaze_typeck::{BodyView, Checked, ExprId, FnPtrHeader, InferCtx, ItemKey, List, Name, Needs, Outcome, PNode, PTy, PTys, PortableTys};
+use blaze_typeck::{BodyView, Checked, ExprId, FnPtrHeader, InferCtx, ItemKey, Name, Needs, Outcome, PNode, PTy, PTys, PortableTys};
 
 use crate::lower::{AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, LowerFacts, Plant, Refusal, Requirement, Shape, Stats, Ties, Variance};
 
@@ -394,66 +394,9 @@ fn leak(item: ItemKey, head: HeadRegions<Alloc<'static>>) -> (ItemKey, &'static 
     (item, head, Box::leak(views.into_boxed_slice()))
 }
 
-/// `t` of the table `from`, interned in `into` node by node (children first, as a table holds
-/// them): the same type in the other table.
+/// Use typeck's bounded import so record field names and default tags travel with the type.
 fn import(from: PTys<'_>, t: PTy, into: &mut PortableTys<'_>) -> PTy {
-    let node = from.node(t).unwrap_or_else(|e| panic!("{t:?} is no type of the world's table: {e:?}"));
-    let n = match node {
-        PNode::Bool
-        | PNode::Char
-        | PNode::Int(_)
-        | PNode::Uint(_)
-        | PNode::Float(_)
-        | PNode::Str
-        | PNode::Never
-        | PNode::Param(_)
-        | PNode::Infer
-        | PNode::Error
-        | PNode::ConstParam(_)
-        | PNode::ExAuto(_)
-        | PNode::Foreign(_) => node,
-        PNode::Tuple(l) => PNode::Tuple(import_list(from, l, into)),
-        PNode::Record(s, l) => PNode::Record(s, import_list(from, l, into)),
-        PNode::Union(l) => PNode::Union(import_list(from, l, into)),
-        PNode::Ref(m, c) => PNode::Ref(m, import(from, c, into)),
-        PNode::OutRef(c) => PNode::OutRef(import(from, c, into)),
-        PNode::Ptr(m, c) => PNode::Ptr(m, import(from, c, into)),
-        PNode::Array(elem, len) => {
-            let elem = import(from, elem, into);
-            PNode::Array(elem, import(from, len, into))
-        }
-        PNode::Slice(c) => PNode::Slice(import(from, c, into)),
-        PNode::Pat(base, ranges) => {
-            let base = import(from, base, into);
-            PNode::Pat(base, import_list(from, ranges, into))
-        }
-        PNode::Adt(k, l) => PNode::Adt(k, import_list(from, l, into)),
-        PNode::FnDef(k, l) => PNode::FnDef(k, import_list(from, l, into)),
-        PNode::FnPtr(l, h) => PNode::FnPtr(import_list(from, l, into), h),
-        PNode::Closure { owner, ordinal, args } => PNode::Closure { owner, ordinal, args: import_list(from, args, into) },
-        PNode::Future(e, output, interior) => {
-            let output = import(from, output, into);
-            PNode::Future(e, output, import(from, interior, into))
-        }
-        PNode::Coroutine { owner, ordinal, args } => PNode::Coroutine { owner, ordinal, args: import_list(from, args, into) },
-        PNode::Alias { trait_, name, args } => PNode::Alias { trait_, name, args: import_list(from, args, into) },
-        PNode::Opaque(k, l) => PNode::Opaque(k, import_list(from, l, into)),
-        PNode::ConstValue { ty, bits } => PNode::ConstValue { ty: import(from, ty, into), bits },
-        // The predicates as the world's table holds them: already in `dynamic`'s one form.
-        PNode::Dynamic(l) => PNode::Dynamic(import_list(from, l, into)),
-        PNode::ExTrait(k, l) => PNode::ExTrait(k, import_list(from, l, into)),
-        PNode::ExProj { trait_, name, args, term } => {
-            let args = import_list(from, args, into);
-            PNode::ExProj { trait_, name, args, term: import(from, term, into) }
-        }
-    };
-    into.intern(n).unwrap_or_else(|e| panic!("{n:?} was not interned: {e:?}"))
-}
-
-fn import_list(from: PTys<'_>, l: List, into: &mut PortableTys<'_>) -> List {
-    let kids = from.list(l).unwrap_or_else(|e| panic!("{l:?} is no list of the world's table: {e:?}"));
-    let kids: vec::Vec<PTy> = kids.iter().map(|&c| import(from, c, into)).collect();
-    into.intern_list(&kids).unwrap_or_else(|e| panic!("{kids:?} was not interned: {e:?}"))
+    crate::must_ok(into.copy_from(from, t, None), "import fixture type")
 }
 
 /// The laid heads of one test ([`Decls::lay`]): what `Facts::regions` answers under [`run`].
@@ -673,6 +616,10 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
 }
 
 impl<F: LowerFacts> LowerFacts for WithRegions<'_, F> {
+    fn call_arguments(&self) -> (&[blaze_typeck::CallArgBinding], &[blaze_typeck::CallArgSpec]) {
+        self.base.call_arguments()
+    }
+
     fn from_trait(&self) -> Option<ItemKey> {
         self.base.from_trait()
     }
@@ -742,9 +689,59 @@ pub(crate) fn findings<F: LowerFacts>(fx: &Fx, b: &Bb, owner: ItemKey, root: Exp
 
 /// The fixture itself, each part with a planted control (rule 23).
 mod checks {
-    use blaze_typeck::Mutbl;
+    use blaze_typeck::{FnPtrHeader, Mutbl, Name, RecordSchema};
 
     use super::{Decls, FnHead, Fx, P0, P1, PNode, PortableTys, RegionFacts, RegionsUnread, UnreadWhy, alloc, vec};
+
+    #[test]
+    fn nested_field_outlives_reaches_a_wide_function_argument() {
+        use crate::lower::param_outlives::extract_adt_param_outlives;
+        use crate::lower::tests::adversarial_soundness_tests::AdvFacts;
+        use blaze_typeck::regions::Region;
+
+        let mut fx = Fx::new();
+        let t = fx.param(0);
+        let value = fx.u8();
+        let sig = fx.list(&[t, value]);
+        let callback = fx.ty(PNode::FnPtr(sig, FnPtrHeader::RUST));
+        let borrowed = fx.r(Mutbl::Not, callback);
+        let child = fx.strukt("Child", 1, &[("a", borrowed), ("b", value)]);
+        let mut fields = [value; 33];
+        fields[32] = t;
+        let wide = fx.tuple(&fields);
+        let nested = fx.adt(child, &[wide]);
+        let parent = fx.strukt("Parent", 1, &[("a", nested), ("b", value)]);
+        fx.finish();
+        let mut decls = Decls::new();
+        decls.field(child, 0, 0, borrowed, &[Region::Static]);
+        decls.field(child, 0, 1, value, &[]);
+        decls.field(parent, 0, 0, nested, &[]);
+        decls.field(parent, 0, 1, value, &[]);
+        let mut types = PortableTys::new_in(alloc());
+        let regions = decls.lay(fx.t.view(), &mut types);
+        let mut base = AdvFacts::default();
+        base.s_adt = Some(child);
+        base.pair_adt = Some(parent);
+        let facts = super::WithRegions { base: &base, regions: &regions };
+        let mut implied = blaze_flow::ScratchVec::new_in(alloc());
+        assert_eq!(extract_adt_param_outlives(&facts, types.view(), parent, false, &mut implied, alloc()), Ok(()));
+        assert_eq!(implied.as_slice(), &[(0, Region::Static)]);
+    }
+
+    #[test]
+    fn importing_a_record_preserves_field_names_and_defaults() {
+        let mut src = PortableTys::new_in(alloc());
+        let field = Name::of("enabled");
+        let schema = RecordSchema::of_sorted_names(&[field]);
+        crate::must_ok(src.register_record_schema(schema, &[field]), "register record");
+        let ty = crate::must_ok(src.intern(PNode::Bool), "field type");
+        let fields = crate::must_ok(src.intern_list(&[ty]), "record fields");
+        let record = crate::must_ok(src.intern_record_with_defaults(schema, fields, 7), "record defaults");
+        let mut dst = PortableTys::new_in(alloc());
+        let copied = super::import(src.view(), record, &mut dst);
+        assert_eq!(dst.view().record_field_index(schema, field), Some(0));
+        assert_eq!(dst.view().record_defaults_tag(copied), 7);
+    }
 
     /// `fn pick<'a, 'b>(x: &'a S, y: &'b S) -> &'a S`: its column is laid in the CHECKED table
     /// and reads back as declared, the root's children over the record's own `&S`; its

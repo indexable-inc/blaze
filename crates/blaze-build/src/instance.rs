@@ -13,7 +13,7 @@
 use core::alloc::Allocator;
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Erased, Vec};
+use blaze_own::{Alloc, AllocFailure, Erased, Vec};
 use blaze_own::blaze_int::Cast;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::scratch as scratch_vec;
@@ -1074,6 +1074,31 @@ impl<A: Allocator> IndexSlots<A> {
         Self { slots: CapVec::new(), alloc }
     }
 
+    /// Index a complete slice in one allocation, preserving the first row for equal keys.
+    pub(crate) fn try_for_slice<T>(
+        items: &[T],
+        alloc: A,
+        hash_of: impl FnMut(&T) -> u64,
+    ) -> Result<Self, AllocFailure> {
+        let mut index = Self::new_in(alloc);
+        let len = items.len();
+        if len <= MAP_LINEAR_LIMIT {
+            return Ok(index);
+        }
+        let overflow = AllocFailure::CapacityOverflow { what: "IndexSlots", len, additional: len };
+        // Zero denotes an empty slot, so the final one-based row must fit u32.
+        if len > u32_to_usize(u32::MAX) {
+            return Err(overflow);
+        }
+        let capacity = len.checked_mul(2).and_then(usize::checked_next_power_of_two).ok_or(overflow)?;
+        {
+            let erased = Erased::new(&index.alloc);
+            with alloc = erased.handle() { index.slots.try_resize(capacity, 0)?; }
+        }
+        index.populate(items, hash_of);
+        Ok(index)
+    }
+
     #[inline]
     pub(crate) fn clear(&mut self) {
         self.slots.clear();
@@ -1151,12 +1176,16 @@ impl<A: Allocator> IndexSlots<A> {
         self.clear();
     }
 
-    fn rehash<T>(&mut self, items: &[T], len: usize, mut hash_of: impl FnMut(&T) -> u64) {
+    fn rehash<T>(&mut self, items: &[T], len: usize, hash_of: impl FnMut(&T) -> u64) {
         self.slots.clear();
         {
             let erased = Erased::new(&self.alloc);
             with alloc = erased.handle() { self.slots.resize(len, 0); }
         }
+        self.populate(items, hash_of);
+    }
+
+    fn populate<T>(&mut self, items: &[T], mut hash_of: impl FnMut(&T) -> u64) {
         for (row, item) in (1..=u32::MAX).zip(items) {
             self.insert(hash_of(item), row);
         }

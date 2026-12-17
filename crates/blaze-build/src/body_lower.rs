@@ -691,9 +691,14 @@ struct OriginEdge {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CallCheckKind {
     Owner,
-    NoConflict,
     Ref,
     Provider,
+}
+
+#[derive(Clone, Copy)]
+enum CallRequirement {
+    Region(CallCheckKind, AllocRegionId),
+    NoConflict,
 }
 
 #[derive(Clone, Copy)]
@@ -701,8 +706,7 @@ struct CheckedCall {
     loop_id: u32,
     place: PlaceId,
     epoch: u32,
-    expected_region: AllocRegionId,
-    kind: CallCheckKind,
+    requirement: CallRequirement,
 }
 
 #[derive(Clone, Copy)]

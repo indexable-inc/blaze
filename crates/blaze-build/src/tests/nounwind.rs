@@ -11,7 +11,7 @@
 //! ("Panics because we cannot unwind out of a function").
 
 use super::{
-    Alloc, BodyBuf, Built, Global, InferCtx, ItemKey, MAIN, Needs, Outcome, PNode, PortableTys, Stmt, String,
+    Alloc, BodyBuf, Built, Global, ItemKey, MAIN, PNode, PortableTys, Stmt, String,
     Subst, test_adts, TestWorld, UNIT, format, g_lit, g_world,
 };
 
@@ -44,11 +44,7 @@ fn one_call(panic: crate::Panic, c_abi: bool, local: bool) -> (String, Built<Glo
     stmts.push(Stmt::Expr { expr: call, semi: true });
     let root = b.block(&stmts, None);
     let view = b.view(MAIN, root);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());

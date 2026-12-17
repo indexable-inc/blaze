@@ -541,6 +541,19 @@ fn async_body() -> Bb {
     b
 }
 
+/// The handwritten driver and forwarder reference only functions.
+fn finish_driver(b: Builder<Global, Full>, refs: &[Instance], name: &str) -> Built<Global> {
+    Built {
+        func: fixture_ok(b.finish_verified(), name),
+        refs: refs.to_vec(),
+        statics: StdVec::new(),
+        thread_locals: StdVec::new(),
+        vtables: StdVec::new(),
+        traps: StdVec::new(),
+        copy_insts: 0,
+    }
+}
+
 /// A fn `(ptr, ptr, ptr)` that passes its parameters on to `to` and returns: the placed
 /// `<Twice as Future>::poll`, whose body is the host's (the run names a host fn by item, and
 /// `Future::poll`'s item is the coroutines' entries' too).
@@ -554,12 +567,7 @@ fn forward3(to: ItemKey) -> Built<Global> {
     let callee = b.reference(RefKind::Func, 0);
     b.call(Flags::NONE, callee, own, &[x, y, z]);
     b.ret(&[]);
-    let func = b.finish().unwrap_or_else(|e| panic!("the forwarder is not LIR: {e:?}"));
-    let mut refs = StdVec::new_in(Global);
-    refs.push(Instance { item: to, args: List::EMPTY });
-    let traps = StdVec::new_in(*refs.allocator());
-    let func = blaze_lir::VerifiedFunc::new(func).unwrap_or_else(|e| panic!("the forwarder does not verify: {e}"));
-    Built { func, refs, statics: StdVec::new_in(Global), thread_locals: StdVec::new_in(Global), vtables: StdVec::new_in(Global), traps, copy_insts: 0 }
+    finish_driver(b, &[Instance { item: to, args: List::EMPTY }], "verify coroutine forwarder")
 }
 
 /// `main`, in LIR: a slot of the state's size and alignment; the `async fn` called with it as
@@ -585,12 +593,7 @@ fn main_lir(state: StateShape, refs: [Instance; 4]) -> Built<Global> {
     let drive = b.reference(RefKind::Func, 3);
     let value = b.call(Flags::NONE, drive, driven, &[at, poll, drop_state]);
     b.ret(&[value]);
-    let func = b.finish().unwrap_or_else(|e| panic!("main is not LIR: {e:?}"));
-    let mut all = StdVec::new_in(Global);
-    all.extend(refs);
-    let traps = StdVec::new_in(*all.allocator());
-    let func = blaze_lir::VerifiedFunc::new(func).unwrap_or_else(|e| panic!("main does not verify: {e}"));
-    Built { func, refs: all, statics: StdVec::new_in(Global), thread_locals: StdVec::new_in(Global), vtables: StdVec::new_in(Global), traps, copy_insts: 0 }
+    finish_driver(b, &refs, "verify coroutine main")
 }
 
 /// What one run gave: the executor's value (`u64::MAX`: never ready), its polls, the drops of

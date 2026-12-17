@@ -3504,12 +3504,19 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         Ok(())
     }
 
+    // Eliding storage or an ABI argument must still transfer ownership.
+    fn consume_move(&mut self, operand: Operand) -> Result<(), StageBError> {
+        if let Operand::Move(place) = operand {
+            self.set_drop_flags(place, false)?;
+        }
+        Ok(())
+    }
+
     fn operand(&mut self, operand: Operand) -> Result<Ssa, StageBError> {
         match operand {
-            Operand::Copy(place) => self.read(place),
-            Operand::Move(place) => {
+            Operand::Copy(place) | Operand::Move(place) => {
                 let value = self.read(place)?;
-                self.set_drop_flags(place, false)?;
+                self.consume_move(operand)?;
                 Ok(value)
             }
             Operand::Const(id) => {
@@ -4038,6 +4045,9 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let layout = self.cx.layout_of(ty, self.tys)?;
         let size = layout.size;
         if size == 0 {
+            for &operand in self.operand_range(operands)? {
+                self.consume_move(operand)?;
+            }
             return Ok(());
         }
         let variant = match kind {
@@ -4052,7 +4062,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             | AggregateKind::Coroutine => None,
         };
         let variant_index = variant.map(|(variant, _)| variant);
-        let fields = scratch(Vec::from_slice(variant.map_or(layout.fields, |(_, fields)| fields)), alloc);
+        let fields = scratch(Vec::try_from_slice(variant.map_or(layout.fields, |(_, fields)| fields))
+            .map_err(StageBError::allocation(self.statement, "aggregate field allocation"))?, alloc);
         let operands = self.operand_range(operands)?;
         if fields.len() != operands.len() {
             return Err(StageBError::Layout { ty });
@@ -4121,7 +4132,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let source_pointer = plan.source_pointer;
         let dest_pointer = plan.dest_pointer;
         let metadata = plan.metadata;
-        let copies = scratch(Vec::from_slice(plan.copies), alloc);
+        let copies = scratch(Vec::try_from_slice(plan.copies)
+            .map_err(StageBError::allocation(self.statement, "unsize copy allocation"))?, alloc);
         let source_ptr = if let Some(Ty::PTR) = scalar {
             source
         } else {
@@ -4481,7 +4493,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         let LayoutKind::Closure { entry_offset } = layout.kind else {
             return Err(StageBError::Layout { ty });
         };
-        let fields = scratch(Vec::from_slice(layout.fields), alloc);
+        let fields = scratch(Vec::try_from_slice(layout.fields)
+            .map_err(StageBError::allocation(self.statement, "closure field allocation"))?, alloc);
         let captures = self.operand_range(captures)?;
         if captures.len() != fields.len() {
             return Err(StageBError::Layout { ty });
@@ -4644,7 +4657,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             let meta_offset = offset.checked_add(word).ok_or(StageBError::Layout { ty })?;
             let indirect = match plan.indirect {
                 Some(layout) => {
-                    let copies = scratch(Vec::from_slice(plan.copies), alloc);
+                    let copies = scratch(Vec::try_from_slice(plan.copies)
+                        .map_err(StageBError::allocation(self.statement, "receiver copy allocation"))?, alloc);
                     let pointer_end = layout.pointer_offset.checked_add(u64::from(self.opts.ptr_bits / 8))
                         .ok_or(StageBError::Layout { ty })?;
                     if pointer_end > u64::from(layout.size) {
@@ -4830,9 +4844,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
                 return Err(self.unsupported("indirect tail-call argument requires caller storage"));
             }
             if pass == CallPass::Ignore {
-                if let Operand::Move(place) = arg {
-                    self.set_drop_flags(place, false)?;
-                }
+                self.consume_move(arg)?;
                 continue;
             }
             if abi.c_abi {
@@ -4951,7 +4963,8 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             DropStep::BoxFree(_) => {
                 self.set_drop_flags(place, false)?;
                 let base = self.address(place)?;
-                let calls = scratch(Vec::from_slice(self.cx.box_drop_calls(ty)?), alloc);
+                let calls = scratch(Vec::try_from_slice(self.cx.box_drop_calls(ty)?)
+                    .map_err(StageBError::allocation(self.statement, "box drop call allocation"))?, alloc);
                 self.drop_chain(&calls, unwind, |this, call, unwind| {
                     this.drop_at_offset(base, call, unwind.landing)
                 })?;
@@ -5165,9 +5178,12 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
             }
             DropState::Partial(plan) => {
                 let root = plan.root;
-                let steps = scratch(Vec::from_slice(plan.steps), alloc);
-                let variants = scratch(Vec::from_slice(plan.variants), alloc);
-                let mut active = scratch(Vec::from_elem(false, variants.len()), alloc);
+                let steps = scratch(Vec::try_from_slice(plan.steps)
+                    .map_err(StageBError::allocation(self.statement, "drop step allocation"))?, alloc);
+                let variants = scratch(Vec::try_from_slice(plan.variants)
+                    .map_err(StageBError::allocation(self.statement, "drop variant allocation"))?, alloc);
+                let mut active = scratch(Vec::try_from_elem(false, variants.len())
+                    .map_err(StageBError::allocation(self.statement, "drop activity allocation"))?, alloc);
                 let plan = DropPlan { root, steps: &steps, variants: &variants };
                 self.drop_steps(plan, root, context, handler, active.as_mut_slice())?;
             }
@@ -7533,6 +7549,10 @@ mod tests {
     struct StaticAddrFacts;
 
     impl StageBLowerCx for StaticAddrFacts {
+        fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+            Err(StageBError::CoroutineLayout)
+        }
+
         fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
             let kind = tys.get(ty).ok_or(StageBError::Layout { ty })?;
             let (size, align, kind) = if kind == PortableTy::U8 {
@@ -7580,117 +7600,62 @@ mod tests {
 
     #[test]
     fn static_addr_aggregate_enum_stores_address_without_deref() {
+        use blaze_typeck::typed_body::ref_kind;
+
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            // 1. Pointer-sized aggregate/niche-enum `ConstKind::StaticAddr` (the exact layout of
-            //    `Option<unsafe extern "C" fn(...)>` for `#[linkage = "extern_weak"]` statics):
-            //    MUST store `data_addr` into a temp slot rather than copying bytes FROM `data_addr`.
-            let mut types = PortableTys::new();
-            let opt_fn = types.push(PortableTy::Adt { item: ItemId(0), args: EMPTY });
-            let mut body = AirBodyBuilder::new(types);
-            body.refs.push(blaze_typeck::typed_body::RefEntry::new(
-                blaze_ids::Fingerprint(1),
-                EMPTY,
-                0,
-                blaze_typeck::typed_body::ref_kind::STATIC,
-                0,
-            ));
-            let ret = add_local(&mut body, opt_fn, LocalKind::Return);
-            body.consts.push(ConstDecl { ty: opt_fn, kind: ConstKind::StaticAddr(ItemId(0)) });
-            add_statement(&mut body, StmtKind::Assign {
-                dest: ret,
-                value: Value::Use(Operand::Const(ConstId(0))),
-            });
-            add_statement(&mut body, StmtKind::Return);
-            end_block(&mut body, 0);
-            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
-            let Ok(checked) = body.verify() else { panic!("invalid fixture AIR") };
-            let lowered = match lower_stage_a_to_b(&checked, &mut StaticAddrFacts, OPTS) {
-                Ok(lowered) => lowered,
-                Err(err) => panic!("Stage B lowering failed: {err:?}"),
-            };
-            let text = blaze_lir::print(lowered.view());
-            let Some(addr_val) = text
-                .lines()
-                .find_map(|line| {
-                    line.contains("data_addr")
-                        .then(|| line.trim().split_whitespace().next())
-                        .flatten()
-                })
-            else {
-                panic!("expected data_addr in LIR");
-            };
-            let reads_sym_bytes = text.lines().any(|line| {
-                (line.contains("load") || line.contains("memcpy") || line.contains("memmove"))
-                    && line.contains(addr_val)
-            });
-            assert!(
-                !reads_sym_bytes,
-                "ConstKind::StaticAddr for pointer-sized enum/aggregate must store `{addr_val}` into a slot, never read bytes from `[{addr_val}]`:\n{text}"
-            );
-            assert!(
-                text.lines().any(|line| line.contains("store") && line.contains(addr_val)),
-                "expected store of `{addr_val}` into temp slot:\n{text}"
-            );
-
-            // 2. Pointer-typed `ConstKind::StaticAddr` (`*const u8`): returns `data_addr` directly.
-            let mut types = PortableTys::new();
-            let byte = types.push(PortableTy::U8);
-            let ptr_ty = types.push(PortableTy::RawConst(byte));
-            let mut body = AirBodyBuilder::new(types);
-            body.refs.push(blaze_typeck::typed_body::RefEntry::new(
-                blaze_ids::Fingerprint(2),
-                EMPTY,
-                0,
-                blaze_typeck::typed_body::ref_kind::STATIC,
-                0,
-            ));
-            let ret = add_local(&mut body, ptr_ty, LocalKind::Return);
-            body.consts.push(ConstDecl { ty: ptr_ty, kind: ConstKind::StaticAddr(ItemId(0)) });
-            add_statement(&mut body, StmtKind::Assign {
-                dest: ret,
-                value: Value::Use(Operand::Const(ConstId(0))),
-            });
-            add_statement(&mut body, StmtKind::Return);
-            end_block(&mut body, 0);
-            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
-            let Ok(checked) = body.verify() else { panic!("invalid fixture AIR") };
-            let lowered = match lower_stage_a_to_b(&checked, &mut StaticAddrFacts, OPTS) {
-                Ok(lowered) => lowered,
-                Err(err) => panic!("Stage B lowering failed: {err:?}"),
-            };
-            let text = blaze_lir::print(lowered.view());
-            assert!(text.contains("data_addr"), "expected data_addr:\n{text}");
-            assert!(!text.contains("load"), "pointer StaticAddr must not dereference:\n{text}");
-
-            // 3. Pointer-width integer `ConstKind::StaticAddr` (`usize`): converts via `ptrtoint`.
-            let mut types = PortableTys::new();
-            let usize_ty = types.push(PortableTy::Usize);
-            let mut body = AirBodyBuilder::new(types);
-            body.refs.push(blaze_typeck::typed_body::RefEntry::new(
-                blaze_ids::Fingerprint(3),
-                EMPTY,
-                0,
-                blaze_typeck::typed_body::ref_kind::STATIC,
-                0,
-            ));
-            let ret = add_local(&mut body, usize_ty, LocalKind::Return);
-            body.consts.push(ConstDecl { ty: usize_ty, kind: ConstKind::StaticAddr(ItemId(0)) });
-            add_statement(&mut body, StmtKind::Assign {
-                dest: ret,
-                value: Value::Use(Operand::Const(ConstId(0))),
-            });
-            add_statement(&mut body, StmtKind::Return);
-            end_block(&mut body, 0);
-            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
-            let Ok(checked) = body.verify() else { panic!("invalid fixture AIR") };
-            let lowered = match lower_stage_a_to_b(&checked, &mut StaticAddrFacts, OPTS) {
-                Ok(lowered) => lowered,
-                Err(err) => panic!("Stage B lowering failed: {err:?}"),
-            };
-            let text = blaze_lir::print(lowered.view());
-            assert!(text.contains("data_addr"), "expected data_addr:\n{text}");
-            assert!(text.contains("expose"), "expected expose for usize StaticAddr:\n{text}");
+            for expected in [Op::Store, Op::Return, Op::Expose] {
+                let mut types = PortableTys::new();
+                let ty = if expected == Op::Store {
+                    // Pointer-sized niche enum, e.g. an extern-weak optional function pointer.
+                    types.push(PortableTy::Adt { item: ItemId(1), args: EMPTY })
+                } else if expected == Op::Return {
+                    let byte = types.push(PortableTy::U8);
+                    types.push(PortableTy::RawConst(byte))
+                } else {
+                    types.push(PortableTy::Usize)
+                };
+                let mut body = AirBodyBuilder::new(types);
+                body.refs.push(RefEntry::new(blaze_ids::Fingerprint(1), EMPTY, 0, ref_kind::STATIC, 0));
+                if expected == Op::Store {
+                    body.refs.push(RefEntry::new(blaze_ids::Fingerprint(2), EMPTY, 0, ref_kind::ADT, 0));
+                }
+                let ret = add_local(&mut body, ty, LocalKind::Return);
+                body.consts.push(ConstDecl { ty, kind: ConstKind::StaticAddr(ItemId(0)) });
+                add_statement(&mut body, StmtKind::Assign {
+                    dest: ret, value: Value::Use(Operand::Const(ConstId(0))),
+                });
+                add_statement(&mut body, StmtKind::Return);
+                end_block(&mut body, 0);
+                let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+                let Ok(checked) = body.verify() else { panic!("invalid fixture AIR") };
+                let lowered = match lower_stage_a_to_b(&checked, &mut StaticAddrFacts, OPTS) {
+                    Ok(lowered) => lowered,
+                    Err(err) => panic!("Stage B lowering failed: {err:?}"),
+                };
+                let view = lowered.view();
+                let Some(addr) = (0..view.len()).find(|&i| view.op(i) == Op::DataAddr) else {
+                    panic!("missing static address");
+                };
+                let mut observed = false;
+                for inst in 0..view.len() {
+                    let op = view.op(inst);
+                    let mut operands = view.operands(inst);
+                    if op == expected {
+                        observed |= if op == Op::Return {
+                            operands.values().iter().any(|v| v.index() == addr)
+                        } else {
+                            operands.value().index() == addr
+                        };
+                    } else if op == Op::Load {
+                        assert_ne!(operands.value().index(), addr);
+                    } else if matches!(op, Op::Memcpy | Op::Memmove) {
+                        let _dest = operands.value();
+                        assert_ne!(operands.value().index(), addr);
+                    }
+                }
+                assert!(observed, "expected {expected:?} of the static address");
+            }
         }
     }
 

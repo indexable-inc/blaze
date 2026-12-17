@@ -65,14 +65,25 @@ pub fn tag_prim(tag_ty: Ty) -> Result<Prim, NicheRefused> {
 /// An unsupported tag offers no reusable values. Use [`state_row_niche`] for
 /// a diagnostic on untrusted input.
 pub fn row_niche(n: StateNiche) -> Niche {
-    let prim = match tag_prim(n.tag_ty) {
-        Ok(prim) => prim,
-        Err(_) => return Niche {
+    match checked_row_niche(n) {
+        Ok(niche) => niche,
+        Err(_) => Niche {
             offset: u64::from(n.tag_offset),
             scalar: Scalar::full(Prim::Int { bytes: 1, signed: false }),
         },
-    };
-    Niche { offset: u64::from(n.tag_offset), scalar: Scalar { prim, valid: WrappingRange { start: 0, end: u128::from(n.valid_end) } } }
+    }
+}
+
+fn checked_row_niche(n: StateNiche) -> Result<Niche, NicheRefused> {
+    let prim = tag_prim(n.tag_ty)?;
+    // Even a body without suspension points can return or panic.
+    if n.valid_end < FIRST_POINT - 1 || u128::from(n.valid_end) > mask(prim.bits()) {
+        return Err(NicheRefused::RangePastWidth);
+    }
+    Ok(Niche {
+        offset: u64::from(n.tag_offset),
+        scalar: Scalar { prim, valid: WrappingRange { start: 0, end: u128::from(n.valid_end) } },
+    })
 }
 
 /// The layout row's niche of a state of shape `state` whose tag the world answered as `n`:
@@ -84,16 +95,10 @@ pub fn state_row_niche(n: StateNiche, state: StateShape) -> Result<Option<Niche>
     if n.tag_offset != state.tag_offset || n.tag_ty != state.tag_ty {
         return Err(NicheRefused::OtherTag);
     }
-    let prim = tag_prim(n.tag_ty)?;
-    if u64::from(n.tag_offset) + prim.size() > u64::from(state.size) {
+    let niche = checked_row_niche(n)?;
+    if niche.offset + niche.scalar.prim.size() > u64::from(state.size) {
         return Err(NicheRefused::TagOutside);
     }
-    // Even a body with no suspension points can return or panic. Neither
-    // state may be reused as a discriminant by an enclosing enum.
-    if n.valid_end < FIRST_POINT - 1 || u128::from(n.valid_end) > mask(prim.bits()) {
-        return Err(NicheRefused::RangePastWidth);
-    }
-    let niche = row_niche(n);
     Ok((niche.available(crate::layout::DEFAULT_PTR_BYTES) > 0).then_some(niche))
 }
 
@@ -134,6 +139,8 @@ fn niche_includes_all_mandatory_states() {
     let state = StateShape { size: 1, align: 0, tag_offset: 0, tag_ty: Ty::I8 };
     let niche = |valid_end| state_row_niche(StateNiche { tag_offset: 0, tag_ty: Ty::I8, valid_end }, state);
     assert!(matches!(niche(1), Err(NicheRefused::RangePastWidth)));
+    let incomplete = row_niche(StateNiche { tag_offset: 0, tag_ty: Ty::I8, valid_end: 1 });
+    assert_eq!(incomplete.available(crate::layout::DEFAULT_PTR_BYTES), 0);
     assert!(matches!(niche(2), Ok(Some(_))));
     assert!(matches!(niche(255), Ok(None)));
     assert!(matches!(niche(256), Err(NicheRefused::RangePastWidth)));

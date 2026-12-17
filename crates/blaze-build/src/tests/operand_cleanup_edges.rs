@@ -30,7 +30,7 @@ use blaze_lir::{Block, BlockKind, Op, Value, View};
 
 use super::{
     Alloc, BodyBuf, BuildError, Built, CtorKind, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, H_DROP, I32,
-    InferCtx, Instance, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, PortableTys, Stmt, String, Subst,
+    Instance, ItemKey, List, MAIN, Mutbl, Name, PNode, PortableTys, Stmt, String, Subst,
     test_adts, TestWorld, UNIT, format, g_lit, g_world,
 };
 
@@ -91,11 +91,7 @@ fn build_main(w: &TestWorld, b: &BodyBuf, root: ExprId) -> Result<Built<Global>,
 /// argument list of `drop_in_place::<T>` for a `T` interned again is the one the build made.
 fn build_main_in(w: &TestWorld, b: &BodyBuf, root: ExprId, ground: &mut PortableTys<'static>) -> Result<Built<Global>, BuildError> {
     let view = b.view(MAIN, root);
-    let mut cx = InferCtx::new_in(Alloc::global());
-    let checked = match blaze_typeck::check(&view, w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-        Ok(Outcome::Done(c)) => c,
-        other => panic!("the check did not finish: {:?}", other.err()),
-    };
+    let checked = crate::tests::checked_fixture(&view, w, Alloc::global());
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };

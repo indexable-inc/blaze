@@ -40,7 +40,6 @@ use blaze_flow::ScratchVec;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_flow::flow::Local;
 use blaze_typeck::{BodyView, Mutbl, PTy};
 
 use crate::lower::coroutine::LoweredAsync;
@@ -77,18 +76,33 @@ pub struct StateRecipe<A: Allocator> {
 pub fn state_recipe<A: Allocator + Copy, B: Allocator + Clone>(body: &BodyView<'_>, lowered: &LoweredAsync<A>, alloc: B) -> Result<StateRecipe<B>, Refusal> {
     let range = lowered.range;
     let flow = lowered.flow_for_suspension()?;
-    if lowered.identity.len() != lowered.local_ty.len() {
-        return Err(Refusal { form: Form::Malformed, range });
+    let malformed = Refusal { form: Form::Malformed, range };
+    if lowered.owner != body.owner || lowered.identity.len() != lowered.local_ty.len() {
+        return Err(malformed);
     }
     // `saved_plan` takes the flow's own allocator `A` (its answer is read here and dropped).
     let plan = blaze_flow::saved_plan(flow, *flow.stmts.allocator()).map_err(|cause| {
         Refusal::failure(body.owner, range, crate::lower::LowerCause::SavedPlan(cause))
     })?;
+    if usize::try_from(plan.saved.suspends) != Ok(lowered.point_of.len()) {
+        return Err(malformed);
+    }
     let mut out = Vec::with_capacity_in(plan.locals.len(), alloc);
-    for &Local(l) in plan.locals.iter() {
-        let ty = *lowered.local_ty.get(crate::index32(l)).ok_or(Refusal { form: Form::Malformed, range })?;
-        let wrap = lowered.local_wrap.get(crate::index32(l)).copied().ok_or(Refusal { form: Form::Malformed, range })?;
-        let identity = lowered.identity.get(crate::index32(l)).copied().ok_or(Refusal { form: Form::Malformed, range })?;
+    for &local in plan.locals.iter() {
+        let row = local.index();
+        let &ty = lowered.local_ty.get(row).ok_or(malformed)?;
+        let &wrap = lowered.local_wrap.get(row).ok_or(malformed)?;
+        let &identity = lowered.identity.get(row).ok_or(malformed)?;
+        // Upvars and the return place never occupy saved-local slots. The
+        // builder must be able to resolve every key in this owner's body.
+        let valid = match identity {
+            Identity::Binding(p) => body.pats.get(p.ix()).is_some(),
+            Identity::Temp(e, _) => body.exprs.get(e.ix()).is_some(),
+            Identity::Return | Identity::Arg(_) => false,
+        };
+        if !valid {
+            return Err(malformed);
+        }
         out.push(SavedLocal { ty, wrap, identity });
     }
     // One saved local per key (identity.rs): sorted keys, a neighbour equal is the second.

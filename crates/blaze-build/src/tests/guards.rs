@@ -27,7 +27,7 @@ use super::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::{
-    Built, DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, PTy, Subst, test_adts, host_g_drop,
+    Built, DROPPED, DROP_IN_PLACE, G_DROP, PTy, Subst, test_adts, host_g_drop,
     run_native_with,
 };
 
@@ -325,11 +325,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
                 }
                 let groot = gb.block(&[], None);
                 let view = gb.view(DROP_IN_PLACE, groot);
-                let mut cx = InferCtx::new_in(Alloc::global());
-                let checked = match blaze_typeck::check(&view, &w, &mut cx, &Needs::new_in(Alloc::global()), Alloc::global()) {
-                    Ok(Outcome::Done(c)) => c,
-                    other => panic!("drop_in_place check failed: {:?}", other.err()),
-                };
+                let checked = crate::tests::checked_fixture(&view, &w, Alloc::global());
                 let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("sig") };
                 let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
                 let mut subst = Subst { args: &[ty], ground: &mut *ground, scratch: Alloc::global() };

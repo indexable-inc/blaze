@@ -21,6 +21,7 @@ use std::string::String;
 use std::vec;
 
 use blaze_typeck::fixture::{Bb, Fx};
+use blaze_typeck::regions::{Arity, Count};
 use blaze_typeck::{ExprId, ItemKey, Mutbl, Name, PTy};
 
 use crate::lower::{AdtFacts, CalleeFacts, Facts, Plant, Refusal, Region};
@@ -59,8 +60,11 @@ impl Facts for World {
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
         None
     }
-    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[crate::lower::Variance]> {
-        None
+    fn adt_variances(&self, item: ItemKey) -> Option<&[crate::lower::Variance]> {
+        match self.heads.0.adt_lifetimes(item) {
+            Count::Known(1) => Some(&[crate::lower::Variance::Co]),
+            Count::Known(_) | Count::NotKnown => None,
+        }
     }
     fn implied_bounds(&self) -> Option<(&[(u32, crate::lower::Region)], &[(crate::lower::Region, crate::lower::Region)])> {
         None
@@ -113,8 +117,9 @@ impl Facts for World {
     fn copy_args(&self, _: blaze_typeck::ItemKey) -> Option<&[bool]> {
         None
     }
-    fn adt(&self, _: ItemKey) -> Option<AdtFacts> {
-        Some(AdtFacts { copy: self.copy, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false })
+    fn adt(&self, item: ItemKey) -> Option<AdtFacts> {
+        let Count::Known(lifetimes) = self.heads.0.adt_lifetimes(item) else { return None };
+        Some(AdtFacts { copy: self.copy, drop_impl: false, needs_drop: false, lifetimes, union: false, is_enum: false, is_box: false })
     }
     fn callee(&self, k: ItemKey) -> Option<CalleeFacts> {
         Some(CalleeFacts { writes_lifetimes: k == self.keep, self_ref: false, c_variadic: false })
@@ -193,6 +198,56 @@ fn findings(body: Body, copy: bool, plant: Plant) -> Result<vec::Vec<String>, Re
 
 fn found(got: &Result<vec::Vec<String>, Refusal>) -> bool {
     matches!(got, Ok(lines) if lines.iter().any(|l| l.starts_with("borrow Invalidated")))
+}
+
+#[test]
+fn stored_format_args_extend_the_argument_only_in_extending_contexts() {
+    use blaze_typeck::{Edition, FmtTrait, LangItem};
+    let mut fx = Fx::new();
+    let display = fx.tr("Display", 1, vec![], &[]);
+    fx.lang(LangItem::FmtDisplay, display);
+    let arguments = fx.strukt("Arguments", 0, &[]);
+    fx.lang(LangItem::FormatArguments, arguments);
+    let args_ty = fx.adt(arguments, &[]);
+    let byte = fx.u8();
+    fx.imp("impl Display for u8", 0, byte, Some((display, &[])), &[], vec![]);
+    let unit = fx.unit();
+    let make = fx.func("make", 0, &[], byte, vec![]);
+    let pass = fx.func("pass", 0, &[args_ty], args_ty, vec![]);
+    let owner = fx.func("caller", 0, &[], unit, vec![]);
+    fx.finish();
+    let mut heads = Heads(Decls::new());
+    heads.0.adt(arguments, 1);
+    heads.add(&mut fx, make, 0, &[byte], &[]);
+    heads.add(&mut fx, pass, 1, &[args_ty, args_ty], &[Region::Param(0), Region::Param(0)]);
+    heads.add(&mut fx, owner, 0, &[unit], &[]);
+    let facts = World { copy: true, keep: pass, heads };
+    for edition in [Edition::E2018, Edition::E2021, Edition::E2024] {
+        for direct in [true, false] {
+            let mut b = Bb::new();
+            b.body_edition(edition);
+            let maker = b.path(&["make"]);
+            let value = b.call(maker, &[]);
+            let args = b.format_args(&[value], &[(0, FmtTrait::Display)]);
+            let init = if direct {
+                args
+            } else {
+                let callee = b.path(&["pass"]);
+                b.call(callee, &[args])
+            };
+            let binding = b.bind("saved");
+            let save = b.let_(binding, None, init);
+            let saved = b.local(binding);
+            let read = b.semi(saved);
+            let root = b.block(&[save, read], None);
+            let got = run(&fx, &b, owner, root, &facts, Plant::None);
+            if direct {
+                assert_eq!(got, Ok(vec::Vec::new()), "{edition:?}");
+            } else {
+                assert!(found(&got), "{edition:?} pass cannot extend make(): {got:?}");
+            }
+        }
+    }
 }
 
 #[test]
