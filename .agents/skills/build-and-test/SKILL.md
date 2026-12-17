@@ -478,6 +478,13 @@ escalate, and fix the store bug as **P0** (paired with a deterministic simulatio
 tests that explicitly exercise fresh/empty/corrupt stores, or a deliberate cold-build measurement
 where an empty store is the explicit experiment (never a workaround for a broken shared store).
 
+## Full-send curriculum loop
+
+Once HC13 is green, follow [docs/full-send-speed-playbook.md](../../../docs/full-send-speed-playbook.md). Advance only when the cheaper stage passes.
+Run `perfladder --suite fn-curriculum`, then `perfladder --suite crate-curriculum` and `tasks converge` (245 crates, leaf-first).
+Verify `bootstrap_fixpoint` and exact-tree Mac smoke before `corpus --top 500` (`check -> build -> test`).
+Target 🔅 `<100 ms` for one edit and 🧊 `10–60 s` for a cold self-build. Block merges on `PASS -> FAIL`, `>15%` latency growth or `>25%` peak RSS growth.
+
 ## How a lane runs
 
 From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel):
@@ -487,19 +494,9 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
   integration/smoke/merge pass, removed immediately on merge), in new files or one area's files,
   with the edit tools or `ast-grep` only; a lane writes and commits and runs nothing else, and the
   main agent builds once and admits; never `git stash`.
-- **Pause-and-resume lane coordination.** When a P0 blocker or local `blaze` binary upgrade needs
-  100% CPU or a clean store, message parallel lanes to `HOLD` at zero CPU. Keep their worktrees intact
-  and wake them in small batches once unblocked.
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); in CI, cross-compile all targets in parallel on ONE fast runner (`ix-cpu-32` via `--target` + `Sysroot::Pinned`) and reserve OS-specific runners strictly for native kernel execution checks.
-- **Soft checkpoints vs. stall-only watchdogs (`every-command-has-a-timeout`):** For builds, tests,
-  and `>30s` runs, use **soft wakeup checkpoints** (`NotificationTimeoutSeconds` / `.orc` `at <t>`,
-  which NEVER kill an actively progressing process) paired with a **stall-only watchdog** that kills
-  ONLY on confirmed zero-progress / `0%` CPU hang (taking `sample <pid>` before the kill and
-  quoting it). NEVER wrap an actively progressing build in a hard wall-clock shell `timeout 600` /
-  `timeout 900` (reserve hard `timeout --kill-after=10s <s> <cmd>` strictly for `<30s` deterministic
-  probes).
 - The verifier checks and tests every piece in seconds with `blaze` (`blaze check` and targeted
   `blaze test -p <crate>` — no `cargo`/`rustc`, rule 2), covering the compiler crates, `scripts`,
   user projects, demos, `bstd`, Blaze-edition crates, and end-to-end smokes. Errors go back to the
@@ -512,13 +509,6 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
   explicit milestone static drops.
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit
   (`proof-before-merge`, the `landing` skill).
-- **Fail-fast by cost order & tightest loop first (`sharpen-your-tools`):** Order checks strictly
-  by cost in every pipeline — compiler, CI/release, protocol, test, and agent loops
-  (**µs/ms graph/hash/schema -> ms syntax/sigs -> s unit/check -> min build/release**) — so cheap
-  invariants fail at millisecond 0; **never hide a cheap check behind an expensive stage**. Never
-  pay for a full `std` compile, full-workspace check, or standalone AOT binary when a `#![no_std]`
-  fixture, single-crate test, or filtered unit/E2E check proves the exact seam in ms–s. Escalate to
-  the large loop only *after* cheaper falsifiers and the tight loop are green.
 - Checking a change fast, per commit
   ([docs/contributing.md#checking-a-change-fast](../../../docs/contributing.md#checking-a-change-fast)):
   `blaze check`, then
@@ -534,11 +524,3 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
 - Run harnesses with `RUST_BACKTRACE=0`.
 - Done (`clean-up-lane`): any blaze process the lane left running, any home it made, and its
   merged branch (`git branch -D <branch>`).
-
-## 3-layer exploration, diagnosis, big-edit & pre-test review pyramid
-
-For heavy codebase exploration, bug diagnosis, big/mechanical code edits, and pre-test diff review:
-
-1. **Deterministic `blaze codemod` first (where syntax-driven):** handle mechanical token-pattern, path-rename, and AST rewrites with `blaze codemod` (or `astlog` / `ast-grep`).
-2. **Code-only `codex` (`gpt-6.3-astra`) by default:** delegate heavy codebase exploration, bug diagnosis, big/mechanical multi-file edits (inside an isolated git worktree; escalate to `medium`/`high` only when stuck on a hard bug), and a **fast pre-test/pre-build diff review** (`git diff`) before running builds or tests to catch obvious bugs, missing edge cases, unwired seams, or compile errors up front, via `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c model_reasoning_effort=low`. **Strict boundary — code and read-only analysis ONLY:** external `codex` workers must NEVER run `git push`, `git merge`, `gh pr`, CI, Cloudflare, or deploy/release actions.
-3. **Our `inherit`-model workers own orchestration, verification & landing:** our own workers (using the default `inherit` model) orchestrate lanes, review the diagnosis or worktree diff, run `blaze check` / `blaze test` (and exact-tree Rule-68 smoke), open/merge the PR, and clean up the worktree.
