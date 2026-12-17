@@ -705,8 +705,7 @@ impl<A: Allocator> Facts<'_, A> {
                     let mut o = view.operands(inst);
                     match (self.int(o.value().0), self.int(o.value().0)) {
                         (Some((a, width)), Some((b, _))) => {
-                            let (value, flag) = overflow(op, a, b, width);
-                            Fact::Known(Known::Pair(value, flag))
+                            overflow(op, a, b, width).map_or(Fact::None, |(value, flag)| Fact::Known(Known::Pair(value, flag)))
                         }
                         (None, None) | (None, Some(_)) | (Some(_), None) => Fact::None,
                     }
@@ -764,7 +763,7 @@ impl<A: Allocator> Facts<'_, A> {
                 }
             }
             Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => match self.int(o.value().0) {
-                Some((a, _)) => Fact::Known(Known::Int(unary(op, a, width))),
+                Some((a, _)) => unary(op, a, width).map_or(Fact::None, |v| Fact::Known(Known::Int(v))),
                 None => Fact::None,
             },
             Op::Project => {
@@ -792,7 +791,7 @@ impl<A: Allocator> Facts<'_, A> {
             }
             Op::Select => self.select(inst),
             Op::Zext | Op::Sext | Op::Trunc => match self.int(o.value().0) {
-                Some((a, from)) => Fact::Known(Known::Int(convert(op, a, from, width))),
+                Some((a, from)) => convert(op, a, from, width).map_or(Fact::None, |v| Fact::Known(Known::Int(v))),
                 None => Fact::None,
             },
             Op::FptoUi | Op::FptoSi => {

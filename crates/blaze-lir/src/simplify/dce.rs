@@ -895,7 +895,7 @@ pub(crate) fn empty_return(view: View<'_>) -> Option<EmptyReturn> {
     {
         return None;
     }
-    let sig = view.sig(SigId(view.head.sig));
+    let sig = view.try_sig(SigId(view.head.sig))?;
     let first = sig.params.len();
     if sig.bits != 0
         || !matches!(
@@ -903,21 +903,22 @@ pub(crate) fn empty_return(view: View<'_>) -> Option<EmptyReturn> {
             Some(Conv::C | Conv::SysV64 | Conv::Win64 | Conv::Aapcs | Conv::PreserveMost)
         )
         || sig.rets.len() > 1
-        || view.len() != first + sig.rets.len() + 1
-        || view.op(view.len() - 1) != Op::Return
+        || view.len() != first.checked_add(sig.rets.len() + 1)?
+        || view.checked_op(view.len() - 1)? != Op::Return
         || sig.params.iter().chain(sig.rets).any(|p| p.kind != ParamKind::Value.to_byte())
     {
         return None;
     }
-    let ret = view.data[view.len() - 1] as usize;
+    let ret = *view.data.get(view.len() - 1)? as usize;
+    let words = view.extra.get(ret..)?;
     if sig.rets.is_empty() {
-        return (view.extra[ret] == 0).then_some(EmptyReturn::Void);
+        return (*words.first()? == 0).then_some(EmptyReturn::Void);
     }
     let literal = matches!(
-        view.op(first),
+        view.checked_op(first)?,
         Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
     );
-    (literal && view.extra[ret] == 1 && view.extra[ret + 1] as usize == first)
+    (literal && *words.first()? == 1 && *words.get(1)? as usize == first)
         .then_some(EmptyReturn::Constant(first))
 }
 
@@ -938,7 +939,9 @@ fn is_pure_removable_call(view: &View<'_>, inst: usize) -> bool {
     let Some(&sig_word) = at.checked_add(1).and_then(|i| view.extra.get(i)) else {
         return false;
     };
-    let sig = view.sig(crate::func::SigId(sig_word));
+    let Some(sig) = view.try_sig(crate::func::SigId(sig_word)) else {
+        return false;
+    };
     sig.params.iter().all(|p| p.kind == crate::func::ParamKind::Value.to_byte())
 }
 
@@ -1023,9 +1026,7 @@ fn dead_inner<A: Allocator + Copy>(
     strip_assumes: bool,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
-    if view.blocks() == 0 {
-        return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
-    }
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let len = view.len();
     let mut jump = filled(len, NONE, &alloc);
     let mut any_jump = false;
@@ -1112,7 +1113,6 @@ fn dead_inner<A: Allocator + Copy>(
         }
     }
     if !any_jump && !any_merge && live_count == len && reached.iter().all(|&r| r) {
-        verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);
@@ -1136,9 +1136,7 @@ fn dead_inner<A: Allocator + Copy>(
 /// Coalesces single-predecessor `jump` chains (`A -> Jump(B, args)` when `B` has `A` as its
 /// sole reached predecessor) without altering any live computation, in `alloc`, verified.
 pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
-    if view.blocks() == 0 {
-        return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
-    }
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let blocks = view.blocks();
     let len = view.len();
     let no_jumps = filled(len, NONE, &alloc);
@@ -1168,7 +1166,6 @@ pub fn coalesce_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Fun
         }
     }
     if !any_merge && reached.iter().all(|&r| r) {
-        verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
     let mut stands = Vec::with_capacity_in(len, alloc);

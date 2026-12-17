@@ -193,7 +193,8 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 let w = from.elem().bits(ptr_bits);
                 let (mut values, mut flags) = (0, 0);
                 for i in 0..from.lanes() {
-                    let (value, flag) = overflow(op, lane(a, i, w), lane(b, i, w), w);
+                    let (value, flag) = overflow(op, lane(a, i, w), lane(b, i, w), w)
+                        .ok_or_else(|| refuse("an invalid overflow operation"))?;
                     values = with_lane(values, i, w, value);
                     flags = with_lane(flags, i, 1, u128::from(flag));
                 }
@@ -208,7 +209,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 for i in 0..ty.lanes() {
                     let (x, y) = (lane(a, i, w), lane(b, i, w));
                     let r = match arithmetic {
-                        Arithmetic::Int => match promises::integer(inst, op, self.view.flags(inst), x, Some(y), w) {
+                        Arithmetic::Int => match promises::integer(inst, op, self.view.flags(inst), x, Some(y), w)? {
                             Ok(value) => value,
                             Err(outcome) => return Ok(Some(Resume::Done(outcome))),
                         },
@@ -224,7 +225,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 for i in 0..ty.lanes() {
                     let x = lane(a, i, w);
                     let r = match arithmetic {
-                        Arithmetic::Int => match promises::integer(inst, op, self.view.flags(inst), x, None, w) {
+                        Arithmetic::Int => match promises::integer(inst, op, self.view.flags(inst), x, None, w)? {
                             Ok(value) => value,
                             Err(outcome) => return Ok(Some(Resume::Done(outcome))),
                         },
@@ -253,7 +254,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 for i in 0..ty.lanes() {
                     let x = lane(a, i, fw);
                     let r = match cast {
-                        Cast::Int => convert(op, x, fw, w),
+                        Cast::Int => convert(op, x, fw, w).ok_or_else(|| refuse("an invalid integer conversion"))?,
                         Cast::Float => float_convert(op, from.lane(), ty.lane(), x).map_err(refuse)?,
                         Cast::ToFloat => int_to_float(op, x, fw, ty.lane()).map_err(refuse)?,
                         Cast::ToInt => {

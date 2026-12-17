@@ -46,17 +46,25 @@ macro_rules! root {
             }
         }
 
-        /// Writes `view`'s columns, then the root naming them; returns where the root is.
-        fn write_columns<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> u64 {
+        /// Writes the columns and checks that the relative offsets use the actual root position.
+        pub fn try_write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> Result<u64, RootPlacementError> {
             $( let $name = Placed::push(out, view.$name); )*
-            let at = out.next::<LirRoot>();
+            let expected = out.next::<LirRoot>();
+            // Commit the alignment before computing offsets. Even an infallible Persist
+            // caller must receive references relative to the actual root position.
+            let written = out.pad(core::mem::align_of::<LirRoot>());
             let root = LirRoot {
                 head: view.head,
-                $( $name: $name.slice(at + offset_of!(LirRoot, $name) as u64), )*
+                $( $name: $name.slice(written + offset_of!(LirRoot, $name) as u64), )*
             };
-            let written = out.push(&root);
-            debug_assert_eq!(written, at);
-            at
+            blaze_format::WriteBuffer::extend_from_slice(
+                &mut out.bytes,
+                blaze_format::bytes_of_slice(core::slice::from_ref(&root)),
+            );
+            if written != expected {
+                return Err(RootPlacementError { expected, written });
+            }
+            Ok(written)
         }
 
         /// The columns `root` names in `buffer`, each checked to lie in it.
@@ -108,9 +116,20 @@ impl core::fmt::Display for ReadError {
 
 impl core::error::Error for ReadError {}
 
+/// A writer placed a record somewhere other than its predicted position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootPlacementError {
+    pub expected: u64,
+    pub written: u64,
+}
+
 /// `view` written into `out`, a writer of [`SCHEMA`]: where its root is.
+/// Use [`try_write`] for a custom writer whose placement contract is untrusted.
 pub fn write<P: WriterIn>(view: &View<'_>, out: &mut Writer<P>) -> u64 {
-    write_columns(view, out)
+    match try_write(view, out) {
+        Ok(at) => at,
+        Err(error) => error.written,
+    }
 }
 
 /// `view` encoded into an explicit caller allocator (`blaze_own::Vec<u8, A>`).
@@ -193,8 +212,9 @@ pub const SECTION_ALIGN: usize = blaze_format::ALIGN;
 
 /// Header size in bytes for a container with `N` sections:
 /// `magic (8B) | section_count (u32) | flags (u32) | N × (offset: u64, len: u64)`.
+/// An unrepresentable header saturates to `usize::MAX`, larger than any valid slice.
 pub const fn section_header_len(sections: usize) -> usize {
-    16 + sections * 16
+    sections.saturating_mul(16).saturating_add(16)
 }
 
 /// Why a 16-byte-aligned LIR section table refused to open (Rule 3, Rule 74).
@@ -292,59 +312,170 @@ impl<'a, const N: usize> SectionTableView<'a, N> {
         Ok(Self { bytes, ranges })
     }
 
-    /// Direct zero-copy slice of section `index` inside the mapped buffer.
+    /// Distinguishes an absent section from a present empty section.
+    #[inline]
+    pub fn try_section(&self, index: usize) -> Option<&'a [u8]> {
+        let &(start, end) = self.ranges.get(index)?;
+        self.bytes.get(start..end)
+    }
+
+    /// Direct zero-copy slice of section `index`, empty for an out-of-range index.
     #[inline]
     pub fn section(&self, index: usize) -> &'a [u8] {
-        let (start, end) = self.ranges[index];
-        &self.bytes[start..end]
+        self.try_section(index).unwrap_or(&[])
     }
+}
+
+/// A section write failed before the container could be published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SectionWriteError {
+    Allocation(blaze_own::AllocFailure),
+    Overflow,
+    InvalidStart { index: usize, completed: usize },
+    InvalidEnd { index: usize, completed: usize },
+    BufferLength { expected: usize, actual: usize },
+    Incomplete { completed: usize, required: usize },
+    InvalidFrame(SectionTableError),
 }
 
 /// In-place builder for an `N`-section 16-byte-aligned container header.
 pub struct SectionTableWriter<const N: usize> {
     base: usize,
+    magic: [u8; 8],
+    completed: usize,
+    cursor: SectionCursor,
     ranges: [(u64, u64); N],
+}
+
+enum SectionCursor {
+    Between { end: usize },
+    Active { start: usize },
 }
 
 impl<const N: usize> SectionTableWriter<N> {
     /// Reserves the 16-byte-aligned header (`magic + count + flags + N descriptors`) in `out`.
     pub fn begin<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, magic: &[u8; 8]) -> Option<Self> {
+        match Self::try_begin(out, magic) {
+            Ok(writer) => Some(writer),
+            Err(_) => None,
+        }
+    }
+
+    /// Like [`Self::begin`], preserving the reason for allocation or framing failure.
+    pub fn try_begin<A: core::alloc::Allocator>(
+        out: &mut blaze_own::Vec<u8, A>,
+        magic: &[u8; 8],
+    ) -> Result<Self, SectionWriteError> {
         let base = out.len();
-        let count_u32 = u32::try_from(N).ok()?;
+        let count_u32 = u32::try_from(N).map_err(|_| SectionWriteError::Overflow)?;
         let hdr_len = section_header_len(N);
-        out.reserve(hdr_len);
+        let end = base.checked_add(hdr_len).ok_or(SectionWriteError::Overflow)?;
+        out.try_reserve_exact(hdr_len).map_err(SectionWriteError::Allocation)?;
         out.extend_from_slice(magic);
         out.extend_from_slice(&count_u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.resize(base.checked_add(hdr_len)?, 0);
-        Some(Self { base, ranges: [(0, 0); N] })
+        out.resize(end, 0);
+        Ok(Self {
+            base,
+            magic: *magic,
+            completed: 0,
+            cursor: SectionCursor::Between { end },
+            ranges: [(0, 0); N],
+        })
     }
 
     /// Pads `out` (relative to `begin`) to a 16-byte boundary and records section `index`'s start.
     #[inline]
     pub fn start_section<A: core::alloc::Allocator>(&mut self, out: &mut blaze_own::Vec<u8, A>, index: usize) -> Option<usize> {
-        let rel = out.len().checked_sub(self.base)?;
-        let aligned = rel.next_multiple_of(SECTION_ALIGN);
-        out.resize(self.base.checked_add(aligned)?, 0);
-        self.ranges[index].0 = u64::try_from(aligned).ok()?;
-        Some(out.len())
+        match self.try_start_section(out, index) {
+            Ok(start) => Some(start),
+            Err(_) => None,
+        }
+    }
+
+    /// Opens exactly the next section, reserving its alignment padding before changing state.
+    pub fn try_start_section<A: core::alloc::Allocator>(
+        &mut self,
+        out: &mut blaze_own::Vec<u8, A>,
+        index: usize,
+    ) -> Result<usize, SectionWriteError> {
+        let invalid = SectionWriteError::InvalidStart { index, completed: self.completed };
+        let SectionCursor::Between { end } = self.cursor else { return Err(invalid) };
+        if index != self.completed || index >= N {
+            return Err(invalid);
+        }
+        if out.len() != end {
+            return Err(SectionWriteError::BufferLength { expected: end, actual: out.len() });
+        }
+        let rel = end - self.base;
+        let aligned = rel.checked_next_multiple_of(SECTION_ALIGN).ok_or(SectionWriteError::Overflow)?;
+        let start = self.base.checked_add(aligned).ok_or(SectionWriteError::Overflow)?;
+        out.try_reserve_exact(start - end).map_err(SectionWriteError::Allocation)?;
+        out.resize(start, 0);
+        self.cursor = SectionCursor::Active { start };
+        Ok(start)
     }
 
     /// Records section `index`'s exact byte length after writing its payload.
     #[inline]
     pub fn end_section<A: core::alloc::Allocator>(&mut self, out: &blaze_own::Vec<u8, A>, index: usize) -> Option<()> {
-        let rel = u64::try_from(out.len().checked_sub(self.base)?).ok()?;
-        self.ranges[index].1 = rel.checked_sub(self.ranges[index].0)?;
-        Some(())
+        match self.try_end_section(out, index) {
+            Ok(()) => Some(()),
+            Err(_) => None,
+        }
+    }
+
+    /// Closes the active section, including a valid zero-length payload.
+    pub fn try_end_section<A: core::alloc::Allocator>(
+        &mut self,
+        out: &blaze_own::Vec<u8, A>,
+        index: usize,
+    ) -> Result<(), SectionWriteError> {
+        let invalid = SectionWriteError::InvalidEnd { index, completed: self.completed };
+        let SectionCursor::Active { start } = self.cursor else { return Err(invalid) };
+        if index != self.completed {
+            return Err(invalid);
+        }
+        let len = out.len().checked_sub(start).ok_or(SectionWriteError::BufferLength {
+            expected: start, actual: out.len(),
+        })?;
+        self.ranges[index] = ((start - self.base) as u64, len as u64);
+        self.completed += 1;
+        self.cursor = SectionCursor::Between { end: out.len() };
+        Ok(())
     }
 
     /// Patches the `(offset, len)` descriptors into the header reserved at `begin`.
+    /// On failure discard the unfinished container. Use [`Self::try_finish`] for diagnostics.
     pub fn finish<A: core::alloc::Allocator>(self, out: &mut blaze_own::Vec<u8, A>) {
-        for (i, (off, len)) in self.ranges.into_iter().enumerate() {
-            let desc = self.base + 16 + i * 16;
-            out[desc..desc + 8].copy_from_slice(&off.to_le_bytes());
-            out[desc + 8..desc + 16].copy_from_slice(&len.to_le_bytes());
+        let base = self.base;
+        if self.try_finish(out).is_err() {
+            out.truncate(base);
         }
+    }
+
+    /// Checks completion, exact payload extent, header and padding before returning success.
+    pub fn try_finish<A: core::alloc::Allocator>(
+        self,
+        out: &mut blaze_own::Vec<u8, A>,
+    ) -> Result<(), SectionWriteError> {
+        let incomplete = SectionWriteError::Incomplete { completed: self.completed, required: N };
+        let SectionCursor::Between { end } = self.cursor else { return Err(incomplete) };
+        if self.completed != N {
+            return Err(incomplete);
+        }
+        if out.len() != end {
+            return Err(SectionWriteError::BufferLength { expected: end, actual: out.len() });
+        }
+        // begin reserved the entire header and every subsequent end is at least that large.
+        let container = &mut out[self.base..];
+        let table = &mut container[16..section_header_len(N)];
+        for (desc, (off, len)) in table.chunks_exact_mut(16).zip(self.ranges) {
+            desc[..8].copy_from_slice(&off.to_le_bytes());
+            desc[8..].copy_from_slice(&len.to_le_bytes());
+        }
+        SectionTableView::<N>::open(container, &self.magic).map_err(SectionWriteError::InvalidFrame)?;
+        Ok(())
     }
 }
 
@@ -353,6 +484,38 @@ mod tests {
     use super::*;
     use crate::{BlockKind, Builder, Full, builder::Variadic, func::Conv};
     use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn section_writer_requires_ordered_complete_sections() {
+        let mut bytes = blaze_own::Vec::new_in(TestHeap);
+        let magic = b"sections";
+        let mut writer = SectionTableWriter::<2>::try_begin(&mut bytes, magic).unwrap();
+        assert!(writer.try_end_section(&bytes, 0).is_err());
+        assert!(writer.try_start_section(&mut bytes, 1).is_err());
+        writer.try_start_section(&mut bytes, 0).unwrap();
+        assert!(writer.try_start_section(&mut bytes, 0).is_err());
+        bytes.push(42);
+        assert!(writer.try_end_section(&bytes, 1).is_err());
+        writer.try_end_section(&bytes, 0).unwrap();
+        writer.try_start_section(&mut bytes, 1).unwrap();
+        writer.try_end_section(&bytes, 1).unwrap();
+        writer.try_finish(&mut bytes).unwrap();
+        let view = SectionTableView::<2>::open(&bytes, magic).unwrap();
+        assert_eq!(view.try_section(0), Some(&[42u8][..]));
+        assert_eq!(view.try_section(1), Some(&[][..]));
+        assert_eq!(view.try_section(2), None);
+    }
+
+    #[test]
+    fn section_writer_refuses_missing_payload_and_truncated_header() {
+        let mut bytes = blaze_own::Vec::new_in(TestHeap);
+        let writer = SectionTableWriter::<1>::try_begin(&mut bytes, b"sections").unwrap();
+        assert_eq!(writer.try_finish(&mut bytes), Err(SectionWriteError::Incomplete { completed: 0, required: 1 }));
+        bytes.clear();
+        let writer = SectionTableWriter::<0>::try_begin(&mut bytes, b"sections").unwrap();
+        bytes.truncate(8);
+        assert_eq!(writer.try_finish(&mut bytes), Err(SectionWriteError::BufferLength { expected: 16, actual: 8 }));
+    }
 
     #[test]
     fn owned_reader_detects_both_encodings_even_at_unaligned_offsets() {

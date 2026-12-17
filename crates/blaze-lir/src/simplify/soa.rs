@@ -719,8 +719,11 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 sizes_ok = false;
                 break;
             };
-            let align_log2 = u8::try_from(f.size.trailing_zeros()).expect("u32 has at most 32 trailing zeros")
-                .min(slot_rec.align);
+            let Ok(align) = u8::try_from(f.size.trailing_zeros()) else {
+                sizes_ok = false;
+                break;
+            };
+            let align_log2 = align.min(slot_rec.align);
             with alloc = wave_alloc { col_sizes.push((col_bytes, align_log2)) };
         }
         if !sizes_ok {

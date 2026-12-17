@@ -1285,13 +1285,19 @@ impl<A: Allocator> ActiveFacts<A> {
         Checkpoint { rels: self.facts.len(), bools: self.bool_undo.len() }
     }
 
-    fn push_rel(&mut self, view: &View<'_>, fact: RelFact) {
+    fn push_rel(&mut self, view: &View<'_>, fact: RelFact) -> Result<(), SimplifyError> {
         if to_idx(fact.a) >= self.head.len() || to_idx(fact.b) >= self.head.len() {
-            return;
+            return Err(SimplifyError::Refused { inst: to_idx(fact.a), what: "invalid BCE relation operand" });
         }
         let indexed = FactView::Indexed(self);
         if indexed.for_each_pair(fact.a, fact.b, |f| (f == fact).then_some(())).is_some() {
-            return;
+            return Ok(());
+        }
+        // Each fact adds at least one link, and at most one constant link
+        // per link. Reserving NONE here also bounds both subsidiary indices.
+        let needed = if fact.a == fact.b { 1 } else { 2 };
+        if self.links.len() > to_idx(NONE).saturating_sub(needed) {
+            return Err(SimplifyError::Refused { inst: to_idx(fact.a), what: "BCE relation capacity exceeded" });
         }
         #[cfg(test)]
         self.work_ops.set(self.work_ops.get() + 1);
@@ -1303,6 +1309,7 @@ impl<A: Allocator> ActiveFacts<A> {
         if fact.a != fact.b {
             self.link(view, idx, fact.b, fact.a, fact.cond.swap());
         }
+        Ok(())
     }
 
     fn link(&mut self, view: &View<'_>, fact_idx: u32, val: u32, other: u32, cond: IntCond) {
@@ -1336,26 +1343,33 @@ impl<A: Allocator> ActiveFacts<A> {
         }
     }
 
-    fn unlink(&mut self, val: u32) {
+    fn unlink(&mut self, val: u32) -> Option<()> {
         let i = to_idx(val);
-        let id = self.head[i];
-        let link = self.links.pop().expect("missing BCE operand link");
-        debug_assert_eq!(to_idx(id), self.links.len());
-        self.head[i] = link.prev;
-        self.deg[i] -= 1;
-        let const_id = self.const_head[i];
-        if const_id != NONE && self.const_links[to_idx(const_id)].fact_idx == link.fact_idx {
-            let bound = self.const_links.pop().expect("missing BCE constant link");
-            debug_assert_eq!(to_idx(const_id), self.const_links.len());
-            self.const_head[i] = bound.prev;
+        let head = self.head.get_mut(i)?;
+        let id = *head;
+        let link = self.links.pop()?;
+        if to_idx(id) != self.links.len() || to_idx(link.fact_idx) != self.facts.len() {
+            return None;
         }
-        let first = &mut self.first[i];
+        *head = link.prev;
+        let degree = self.deg.get_mut(i)?;
+        *degree = degree.checked_sub(1)?;
+        let const_head = self.const_head.get_mut(i)?;
+        if *const_head != NONE && self.const_links.get(to_idx(*const_head))?.fact_idx == link.fact_idx {
+            let bound = self.const_links.pop()?;
+            if to_idx(*const_head) != self.const_links.len() {
+                return None;
+            }
+            *const_head = bound.prev;
+        }
+        let first = self.first.get_mut(i)?;
         if first.ugt_nonconst == id {
             first.ugt_nonconst = NONE;
         }
         if first.affine == id {
             first.affine = NONE;
         }
+        Some(())
     }
 
     fn visit_links<T>(
@@ -1392,25 +1406,38 @@ impl<A: Allocator> ActiveFacts<A> {
         (state != 0).then_some(state == 2)
     }
 
-    fn rollback(&mut self, cp: Checkpoint) {
+    fn restore(&mut self, cp: Checkpoint) -> Result<(), SimplifyError> {
+        self.rollback(cp).ok_or(SimplifyError::Refused { inst: 0, what: "inconsistent BCE fact rollback" })
+    }
+
+    // A partial rollback would leak facts across dominator scopes. On failure
+    // the caller must discard the entire pass, including recorded rewrites.
+    fn rollback(&mut self, cp: Checkpoint) -> Option<()> {
+        if cp.rels > self.facts.len() || cp.bools > self.bool_undo.len() {
+            return None;
+        }
         while self.facts.len() > cp.rels {
-            let fact = self.facts.pop().expect("missing BCE fact");
+            let fact = self.facts.pop()?;
             let key = pair_key(fact.a, fact.b);
-            let link = self.pair_links.pop().expect("missing BCE pair link");
+            let link = self.pair_links.pop()?;
+            if to_idx(link.fact_idx) != self.facts.len() {
+                return None;
+            }
             if link.prev == NONE {
                 self.pairs.remove(&key);
             } else {
                 self.pairs.insert(key, link.prev);
             }
             if fact.a != fact.b {
-                self.unlink(fact.b);
+                self.unlink(fact.b)?;
             }
-            self.unlink(fact.a);
+            self.unlink(fact.a)?;
         }
         while self.bool_undo.len() > cp.bools {
-            let (val, old) = self.bool_undo.pop().expect("missing BCE boolean");
-            self.bool_state[to_idx(val)] = old;
+            let (val, old) = self.bool_undo.pop()?;
+            *self.bool_state.get_mut(to_idx(val))? = old;
         }
+        Some(())
     }
 }
 
@@ -1612,9 +1639,9 @@ struct FactScopes<A: Allocator> {
 }
 
 impl<A: Allocator + Copy> FactScopes<A> {
-    fn enter(&mut self, view: &View<'_>, b: usize, derived_limit: usize) {
+    fn enter(&mut self, view: &View<'_>, b: usize, derived_limit: usize) -> Result<(), SimplifyError> {
         if let Some(f) = self.edge_intersect_fact[b] {
-            self.active.push_rel(view, f);
+            self.active.push_rel(view, f)?;
         }
         if let Some(edge) = self.branches[b] {
             self.active.push_bool(edge.cv, edge.truth);
@@ -1622,18 +1649,25 @@ impl<A: Allocator + Copy> FactScopes<A> {
                 self.active.push_bool(edge.raw, edge.raw_truth);
             }
             if let Some(f) = edge.rel {
-                self.active.push_rel(view, f);
+                self.active.push_rel(view, f)?;
             }
         }
         for i in self.ranges[b].clone().take(derived_limit) {
-            self.active.push_rel(view, self.derived[i]);
+            self.active.push_rel(view, self.derived[i])?;
         }
+        Ok(())
     }
 
     // The DFS already holds the exit of idom(header). Replay only the missing
     // suffix. Bound speculative replay per parameter even for a long path or
     // a block with many assumptions or derived facts. The DFS itself is complete.
-    fn push_path(&mut self, view: &View<'_>, cfg: &CfgAnalysis<A>, header: u32, mut blk: u32) {
+    fn push_path(
+        &mut self,
+        view: &View<'_>,
+        cfg: &CfgAnalysis<A>,
+        header: u32,
+        mut blk: u32,
+    ) -> Result<(), SimplifyError> {
         let parent = cfg.idom(header);
         while blk != parent && blk != NONE && self.path.len() < CANDIDATES {
             self.path.push(blk);
@@ -1643,20 +1677,35 @@ impl<A: Allocator + Copy> FactScopes<A> {
             }
             blk = next;
         }
-        while let Some(b) = self.path.pop() {
-            self.enter(view, to_idx(b), CANDIDATES);
-            for inst in view.block(Block(b)).rev().take(CANDIDATES) {
-                if view.op(inst) == Op::Assume {
-                    extract_assume_facts(view, at_u32(view.data, inst), &mut self.active);
+        let cp = self.active.checkpoint();
+        let replay = (|| -> Result<(), SimplifyError> {
+            while let Some(b) = self.path.pop() {
+                self.enter(view, to_idx(b), CANDIDATES)?;
+                for inst in view.block(Block(b)).rev().take(CANDIDATES) {
+                    if view.op(inst) == Op::Assume {
+                        extract_assume_facts(view, at_u32(view.data, inst), &mut self.active)?;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if replay.is_err() {
+            self.path.clear();
+            self.active.restore(cp)?;
         }
+        replay
     }
 }
 
 struct BoundContext<'a, 'v, A: Allocator> {
     view: &'a View<'v>,
     cfg: &'a CfgInfo<'a, A>,
+}
+
+enum Proof {
+    Proven,
+    Unproven,
+    Limit,
 }
 
 /// Iteratively checks whether `start_val <= target_param` (unsigned) is proven at `start_blk`
@@ -1670,211 +1719,218 @@ fn is_proven_ule<A: Allocator + Copy>(
     start_edge_fact: Option<RelFact>,
     start_val: u32,
     target_param: u32,
-) -> bool {
+) -> Result<Proof, SimplifyError> {
     let view = context.view;
     let cfg = context.cfg;
     const MAX_DEPTH: u8 = 6;
     const MAX_STEPS: usize = 32;
 
-    let mut stack = [(0usize, None::<RelFact>, 0u32, 0u8); 32];
-    let mut sp: usize = 0;
-    if let Some(slot) = stack.get_mut(sp) {
-        *slot = (start_blk, start_edge_fact, start_val, 0);
-        sp += 1;
-    }
+    let mut stack = [(start_blk, start_edge_fact, start_val, 0u8); MAX_STEPS];
+    let mut sp = 1usize;
+    // All proof exits (including replay errors) restore the caller's facts.
     let cp = scopes.active.checkpoint();
-    let mut current: Option<usize> = None;
-    let mut steps: usize = 0;
-    while sp > 0 {
-        if steps >= MAX_STEPS {
-            return false;
-        }
-        sp -= 1;
-        steps += 1;
-        let Some(&(blk, edge_fact, val, depth)) = stack.get(sp) else {
-            return false;
-        };
-        if val == target_param {
-            continue;
-        }
-        if current != Some(blk) {
-            scopes.active.rollback(cp);
-            scopes.push_path(view, cfg.cfg, to_u32(loop_hdr), to_u32(blk));
-            current = Some(blk);
-        }
-        let facts = FactView::Indexed(&scopes.active);
-        if eval_fact_extra(view, cfg, facts, edge_fact, IntCond::Ule, val, target_param)
-            == Some(true)
-        {
-            continue;
-        }
-        if depth >= MAX_DEPTH {
-            return false;
-        }
-        let vi = to_idx(val);
-        if vi >= view.len() {
-            return false;
-        }
-        // Downward step `Sub(base, k)` or `Add(base, -k)` (`k >= 1`): if `Flags::NUW` (on `Sub`
-        // only) or `Uge(base, k)` holds at `blk` (including `edge_fact`), then `val < base`, so
-        // proving `base <= target_param` proves `val < target_param` (and thus `val <= target_param`).
-        if let Some((base, k, width, is_nuw)) = decompose_sub_or_add_neg_const(view, val) {
-            if is_nuw || is_proven_uge_const(view, facts, edge_fact, base, k, width) {
-                if sp >= stack.len() {
-                    return false;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = (blk, edge_fact, base, depth + 1);
-                    sp += 1;
-                }
+    let result = (|| -> Result<Proof, SimplifyError> {
+        let mut current: Option<usize> = None;
+        let mut steps: usize = 0;
+        while sp > 0 {
+            if steps >= MAX_STEPS {
+                return Ok(Proof::Limit);
+            }
+            sp -= 1;
+            steps += 1;
+            let Some(&(blk, edge_fact, val, depth)) = stack.get(sp) else {
+                return Ok(Proof::Limit);
+            };
+            if val == target_param {
                 continue;
             }
-        }
-        match view.op(vi) {
-            Op::Select => {
-                let Some(&at_raw) = view.data.get(vi) else {
-                    return false;
-                };
-                let at = to_idx(at_raw);
-                let (Some(&cond_v), Some(&tv), Some(&fv)) =
-                    (view.extra.get(at), view.extra.get(at + 1), view.extra.get(at + 2))
-                else {
-                    return false;
-                };
-                if sp + 2 > stack.len() {
-                    return false;
-                }
-                let (t_ef, f_ef) = if edge_fact.is_none() {
-                    let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(view, cond_v);
-                    let t = icmp_fact(view, raw_cv, !flipped);
-                    let f = t.map(|fact| RelFact { cond: fact.cond.invert(), ..fact });
-                    (t, f)
-                } else {
-                    (edge_fact, edge_fact)
-                };
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = (blk, t_ef, tv, depth + 1);
-                    sp += 1;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = (blk, f_ef, fv, depth + 1);
-                    sp += 1;
-                }
+            if current != Some(blk) {
+                scopes.active.restore(cp)?;
+                scopes.push_path(view, cfg.cfg, to_u32(loop_hdr), to_u32(blk))?;
+                current = Some(blk);
             }
-            Op::Umin | Op::And => {
-                let Some(&at_raw) = view.data.get(vi) else {
-                    return false;
-                };
-                let at = to_idx(at_raw);
-                let (Some(&l), Some(&r)) = (view.extra.get(at), view.extra.get(at + 1)) else {
-                    return false;
-                };
-                let ok = l == target_param
-                    || r == target_param
-                    || eval_fact_extra(view, cfg, facts, edge_fact, IntCond::Ule, l, target_param)
-                        == Some(true)
-                    || eval_fact_extra(view, cfg, facts, edge_fact, IntCond::Ule, r, target_param)
-                        == Some(true);
-                if !ok {
-                    return false;
-                }
+            let facts = FactView::Indexed(&scopes.active);
+            if eval_fact_extra(view, cfg, facts, edge_fact, IntCond::Ule, val, target_param)
+                == Some(true)
+            {
+                continue;
             }
-            Op::UsubSat => {
-                let Some(&at_raw) = view.data.get(vi) else {
-                    return false;
-                };
-                let at = to_idx(at_raw);
-                let Some(&l) = view.extra.get(at) else {
-                    return false;
-                };
-                if sp >= stack.len() {
-                    return false;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = (blk, edge_fact, l, depth + 1);
-                    sp += 1;
-                }
+            if depth >= MAX_DEPTH {
+                return Ok(Proof::Limit);
             }
-            Op::Lshr => {
-                let Some(&at_raw) = view.data.get(vi) else {
-                    return false;
-                };
-                let at = to_idx(at_raw);
-                let (Some(&l), Some(&r)) = (view.extra.get(at), view.extra.get(at + 1)) else {
-                    return false;
-                };
-                let ty = Ty(at_u16(view.tys, vi));
-                let bits = ty.bits(view.head.ptr_bits);
-                if !const_int(view, to_idx(r)).is_some_and(|(k, _)| k < u128::from(bits))
-                    || sp >= stack.len()
-                {
-                    return false;
-                }
-                if let Some(slot) = stack.get_mut(sp) {
-                    *slot = (blk, edge_fact, l, depth + 1);
-                    sp += 1;
-                }
+            let vi = to_idx(val);
+            if vi >= view.len() {
+                return Ok(Proof::Unproven);
             }
-            Op::Param => {
-                let m_u32 = at_u32(cfg.inst_block, vi);
-                let m = to_idx(m_u32);
-                let hdr_u32 = to_u32(loop_hdr);
-                if m == loop_hdr || !cfg.cfg.dominates(hdr_u32, m_u32) {
-                    return false;
-                }
-                let m_params = view.params(Block(m_u32));
-                if vi < m_params.start || vi >= m_params.end {
-                    return false;
-                }
-                let param_pos = vi - m_params.start;
-                let mps = cfg.cfg.preds(m_u32);
-                if mps.is_empty() {
-                    return false;
-                }
-                let mut pushed_any = false;
-                let mut ok = true;
-                for &mp_u32 in mps {
-                    let mp = to_idx(mp_u32);
-                    if !cfg.cfg.dominates(hdr_u32, mp_u32) {
-                        ok = false;
-                        break;
+            // Downward step `Sub(base, k)` or `Add(base, -k)` (`k >= 1`): if `Flags::NUW` (on `Sub`
+            // only) or `Uge(base, k)` holds at `blk` (including `edge_fact`), then `val < base`, so
+            // proving `base <= target_param` proves `val < target_param` (and thus `val <= target_param`).
+            if let Some((base, k, width, is_nuw)) = decompose_sub_or_add_neg_const(view, val) {
+                if is_nuw || is_proven_uge_const(view, facts, edge_fact, base, k, width) {
+                    if sp >= stack.len() {
+                        return Ok(Proof::Limit);
                     }
-                    let term = view.terminator(Block(mp_u32));
-                    each(view, term, |item| {
-                        if !ok {
-                            return;
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (blk, edge_fact, base, depth + 1);
+                        sp += 1;
+                    }
+                    continue;
+                }
+            }
+            match view.op(vi) {
+                Op::Select => {
+                    let Some(&at_raw) = view.data.get(vi) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    let at = to_idx(at_raw);
+                    let (Some(&cond_v), Some(&tv), Some(&fv)) =
+                        (view.extra.get(at), view.extra.get(at + 1), view.extra.get(at + 2))
+                    else {
+                        return Ok(Proof::Unproven);
+                    };
+                    if sp + 2 > stack.len() {
+                        return Ok(Proof::Limit);
+                    }
+                    let (t_ef, f_ef) = if edge_fact.is_none() {
+                        let (raw_cv, flipped) = BoolMode::StrictI1.unwrap_bool_cond(view, cond_v);
+                        let t = icmp_fact(view, raw_cv, !flipped);
+                        let f = t.map(|fact| RelFact { cond: fact.cond.invert(), ..fact });
+                        (t, f)
+                    } else {
+                        (edge_fact, edge_fact)
+                    };
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (blk, t_ef, tv, depth + 1);
+                        sp += 1;
+                    }
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (blk, f_ef, fv, depth + 1);
+                        sp += 1;
+                    }
+                }
+                Op::Umin | Op::And => {
+                    let Some(&at_raw) = view.data.get(vi) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    let at = to_idx(at_raw);
+                    let (Some(&l), Some(&r)) = (view.extra.get(at), view.extra.get(at + 1)) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    let ok = l == target_param
+                        || r == target_param
+                        || eval_fact_extra(view, cfg, facts, edge_fact, IntCond::Ule, l, target_param)
+                            == Some(true)
+                        || eval_fact_extra(view, cfg, facts, edge_fact, IntCond::Ule, r, target_param)
+                            == Some(true);
+                    if !ok {
+                        return Ok(Proof::Unproven);
+                    }
+                }
+                Op::UsubSat => {
+                    let Some(&at_raw) = view.data.get(vi) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    let at = to_idx(at_raw);
+                    let Some(&l) = view.extra.get(at) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    if sp >= stack.len() {
+                        return Ok(Proof::Limit);
+                    }
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (blk, edge_fact, l, depth + 1);
+                        sp += 1;
+                    }
+                }
+                Op::Lshr => {
+                    let Some(&at_raw) = view.data.get(vi) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    let at = to_idx(at_raw);
+                    let (Some(&l), Some(&r)) = (view.extra.get(at), view.extra.get(at + 1)) else {
+                        return Ok(Proof::Unproven);
+                    };
+                    let ty = Ty(at_u16(view.tys, vi));
+                    let bits = ty.bits(view.head.ptr_bits);
+                    if sp >= stack.len() {
+                        return Ok(Proof::Limit);
+                    }
+                    if !const_int(view, to_idx(r)).is_some_and(|(k, _)| k < u128::from(bits)) {
+                        return Ok(Proof::Unproven);
+                    }
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = (blk, edge_fact, l, depth + 1);
+                        sp += 1;
+                    }
+                }
+                Op::Param => {
+                    let m_u32 = at_u32(cfg.inst_block, vi);
+                    let m = to_idx(m_u32);
+                    let hdr_u32 = to_u32(loop_hdr);
+                    if m == loop_hdr || !cfg.cfg.dominates(hdr_u32, m_u32) {
+                        return Ok(Proof::Unproven);
+                    }
+                    let m_params = view.params(Block(m_u32));
+                    if vi < m_params.start || vi >= m_params.end {
+                        return Ok(Proof::Unproven);
+                    }
+                    let param_pos = vi - m_params.start;
+                    let mps = cfg.cfg.preds(m_u32);
+                    if mps.is_empty() {
+                        return Ok(Proof::Unproven);
+                    }
+                    let mut pushed_any = false;
+                    let mut ok = true;
+                    let mut exhausted = false;
+                    for &mp_u32 in mps {
+                        let mp = to_idx(mp_u32);
+                        if !cfg.cfg.dominates(hdr_u32, mp_u32) {
+                            ok = false;
+                            break;
                         }
-                        let Item::Edge(edge) = item else { return };
-                        if to_idx(edge.block) == m {
-                            if let Some((astart, _)) = edge.args.filter(|&(_, argc)| param_pos < argc) {
-                                let arg = at_u32(view.extra, astart + param_pos);
-                                let mp_ef = edge_br_rel(view, mp_u32, to_u32(m), edge.ordinal);
-                                if let Some(slot) = stack.get_mut(sp) {
-                                    *slot = (mp, mp_ef, arg, depth + 1);
-                                    sp += 1;
-                                    pushed_any = true;
+                        let term = view.terminator(Block(mp_u32));
+                        each(view, term, |item| {
+                            if !ok {
+                                return;
+                            }
+                            let Item::Edge(edge) = item else { return };
+                            if to_idx(edge.block) == m {
+                                if let Some((astart, _)) = edge.args.filter(|&(_, argc)| param_pos < argc) {
+                                    let arg = at_u32(view.extra, astart + param_pos);
+                                    let mp_ef = edge_br_rel(view, mp_u32, to_u32(m), edge.ordinal);
+                                    if let Some(slot) = stack.get_mut(sp) {
+                                        *slot = (mp, mp_ef, arg, depth + 1);
+                                        sp += 1;
+                                        pushed_any = true;
+                                    } else {
+                                        exhausted = true;
+                                        ok = false;
+                                    }
                                 } else {
                                     ok = false;
                                 }
-                            } else {
-                                ok = false;
                             }
+                        });
+                        if !ok {
+                            break;
                         }
-                    });
-                    if !ok {
-                        break;
+                    }
+                    if exhausted {
+                        return Ok(Proof::Limit);
+                    }
+                    if !ok || !pushed_any {
+                        return Ok(Proof::Unproven);
                     }
                 }
-                if !ok || !pushed_any {
-                    return false;
-                }
+                Op::Sub | Op::Add | Op::Udiv | Op::Zext | Op::Urem | Op::Iconst | Op::IconstWide | Op::Or
+                | Op::Icmp
+                | other_bce_ops!() => return Ok(Proof::Unproven),
             }
-            Op::Sub | Op::Add | Op::Udiv | Op::Zext | Op::Urem | Op::Iconst | Op::IconstWide | Op::Or
-            | Op::Icmp
-            | other_bce_ops!() => return false,
         }
-    }
-    true
+        Ok(Proof::Proven)
+    })();
+    scopes.active.restore(cp)?;
+    result
 }
 
 /// Checks whether `cond(init_v, bound)` (`cond` is `Ult` or `Ule`) is proven on an entry edge
@@ -1929,7 +1985,7 @@ fn extract_assume_facts<A: Allocator>(
     view: &View<'_>,
     cond_val: u32,
     active: &mut ActiveFacts<A>,
-) {
+) -> Result<(), SimplifyError> {
     let len = view.len();
     let mut work = [(NONE, true); 8];
     let mut sp = 1usize;
@@ -1982,7 +2038,7 @@ fn extract_assume_facts<A: Allocator>(
             }
             Op::Icmp => {
                 if let Some(fact) = icmp_fact(view, raw_cv, eff_true) {
-                    active.push_rel(view, fact);
+                    active.push_rel(view, fact)?;
                 }
             }
             Op::Sub | Op::Add | Op::Lshr | Op::Udiv | Op::And | Op::Zext | Op::Urem | Op::Iconst
@@ -1990,6 +2046,7 @@ fn extract_assume_facts<A: Allocator>(
             | other_bce_ops!() => {}
         }
     }
+    Ok(())
 }
 
 /// Refines a [`ValFact`] for scalar integer `val` of bit width `width` using constant-bound
@@ -2109,7 +2166,7 @@ fn derive_header<A: Allocator + Copy>(
     scopes: &mut FactScopes<A>,
     entry_edges: &mut Vec<(u32, u32, u32), A>,
     h_u32: u32,
-) {
+) -> Result<(), SimplifyError> {
     let context = BoundContext { view: &view, cfg };
     let h = to_idx(h_u32);
     let len = view.len();
@@ -2117,7 +2174,7 @@ fn derive_header<A: Allocator + Copy>(
     let inst_block = cfg.inst_block;
     let h_params = view.params(Block(h_u32));
     if h_params.is_empty() {
-        return;
+        return Ok(());
     }
     let ps = cfg_analysis.preds(h_u32);
     let mut entry_count: usize = 0;
@@ -2130,7 +2187,7 @@ fn derive_header<A: Allocator + Copy>(
         }
     }
     if entry_count == 0 || back_count == 0 {
-        return;
+        return Ok(());
     }
     let start = scopes.derived.len();
     for pos in 0..h_params.len() {
@@ -2153,8 +2210,9 @@ fn derive_header<A: Allocator + Copy>(
                 continue;
             }
             let bterm = view.terminator(Block(bp_u32));
+            let mut proof_status = Ok(());
             each(&view, bterm, |item| {
-                if !all_back_ok {
+                if !all_back_ok || proof_status.is_err() {
                     return;
                 }
                 let Item::Edge(edge) = item else { return };
@@ -2163,7 +2221,6 @@ fn derive_header<A: Allocator + Copy>(
                     if let Some((astart, _)) = edge.args.filter(|&(_, argc)| pos < argc) {
                         let arg = at_u32(view.extra, astart + pos);
                         let ef = edge_br_rel(&view, bp_u32, h_u32, edge.ordinal);
-                        let cp = scopes.active.checkpoint();
                         let proven = is_proven_ule(
                             &context,
                             scopes,
@@ -2173,15 +2230,17 @@ fn derive_header<A: Allocator + Copy>(
                             arg,
                             p_inst,
                         );
-                        scopes.active.rollback(cp);
-                        if !proven {
-                            all_back_ok = false;
+                        match proven {
+                            Ok(Proof::Proven) => {}
+                            Ok(Proof::Unproven | Proof::Limit) => all_back_ok = false,
+                            Err(err) => proof_status = Err(err),
                         }
                     } else {
                         all_back_ok = false;
                     }
                 }
             });
+            proof_status?;
             if !all_back_ok {
                 break;
             }
@@ -2253,7 +2312,7 @@ fn derive_header<A: Allocator + Copy>(
         };
 
         let cp = scopes.active.checkpoint();
-        scopes.push_path(&view, cfg_analysis, h_u32, pre_0);
+        scopes.push_path(&view, cfg_analysis, h_u32, pre_0)?;
         let facts_0 = FactView::Indexed(&scopes.active);
         let ef_0 = edge_br_rel(&view, pre_0, h_u32, ord_0);
 
@@ -2369,14 +2428,14 @@ fn derive_header<A: Allocator + Copy>(
         };
         // Constants and affine offsets can introduce candidates unrelated to init_0.
         let _ = facts_0.visit_candidates(init_0, &mut collect).or_else(|| ef_0.and_then(collect));
-        scopes.active.rollback(cp);
+        scopes.active.restore(cp)?;
 
         // Verify each candidate on every remaining entry, weakening < to <= if needed.
         for &(orig_cond, bound) in cands.iter().take(clen) {
             let mut cond = orig_cond;
             let mut all_entries_ok = true;
             for &(pre_e, ord_e, init_e) in entry_edges.iter().skip(1) {
-                scopes.push_path(&view, cfg_analysis, h_u32, pre_e);
+                scopes.push_path(&view, cfg_analysis, h_u32, pre_e)?;
                 let facts_e = FactView::Indexed(&scopes.active);
                 let ef_e = edge_br_rel(&view, pre_e, h_u32, ord_e);
                 let proves = |c| entry_edge_proves_bound(
@@ -2389,7 +2448,7 @@ fn derive_header<A: Allocator + Copy>(
                         all_entries_ok = false;
                     }
                 }
-                scopes.active.rollback(cp);
+                scopes.active.restore(cp)?;
                 if !all_entries_ok {
                     break;
                 }
@@ -2400,6 +2459,7 @@ fn derive_header<A: Allocator + Copy>(
         }
         scopes.ranges[h] = start..scopes.derived.len();
     }
+    Ok(())
 }
 
 /// Eliminates redundant bounds checks and dominating comparisons implied by dominating branches,
@@ -2574,7 +2634,7 @@ fn eliminate_impl<A: Allocator + Copy>(
     }
     let mut eliminated = 0u32;
 
-    BrandedAlloc::scope(alloc, |balloc| {
+    BrandedAlloc::scope(alloc, |balloc| -> Result<(), SimplifyError> {
         let value_info = LinearGuard::new(ValueInfo::analyze(view, balloc), |v| v.free(balloc));
         let mut scopes = FactScopes {
             active: ActiveFacts::new(len, alloc),
@@ -2594,14 +2654,14 @@ fn eliminate_impl<A: Allocator + Copy>(
                 entry_zero.entry(at_u16(view.tys, inst)).or_insert(to_u32(inst));
             }
         }
-        let mut fold_block = |b_u32: u32, active: &mut ActiveFacts<A>| {
+        let mut fold_block = |b_u32: u32, active: &mut ActiveFacts<A>| -> Result<(), SimplifyError> {
             let b = to_idx(b_u32);
             let blk = Block(b_u32);
             let b_reachable = cfg_analysis.is_reachable(b_u32);
             for inst in view.block(blk) {
                 let op = view.op(inst);
                 if op == Op::Assume {
-                    extract_assume_facts(&view, at_u32(view.data, inst), active);
+                    extract_assume_facts(&view, at_u32(view.data, inst), active)?;
                     continue;
                 }
                 let b_facts = FactView::Indexed(&*active);
@@ -2681,6 +2741,7 @@ fn eliminate_impl<A: Allocator + Copy>(
                     }
                 }
             }
+            Ok(())
         };
 
         let mut stack: Vec<DfsEvent, A> = Vec::new_in(alloc);
@@ -2690,30 +2751,31 @@ fn eliminate_impl<A: Allocator + Copy>(
                 DfsEvent::Enter(b) => {
                     let cp_entry = scopes.active.checkpoint();
                     if dom_converged && blocks <= 4096 && b != 0 {
-                        derive_header(view, &cfg, &mut scopes, &mut entry_edges, b);
+                        derive_header(view, &cfg, &mut scopes, &mut entry_edges, b)?;
                     }
-                    scopes.enter(&view, to_idx(b), usize::MAX);
-                    fold_block(b, &mut scopes.active);
+                    scopes.enter(&view, to_idx(b), usize::MAX)?;
+                    fold_block(b, &mut scopes.active)?;
                     stack.push(DfsEvent::Exit(cp_entry));
                     for &child in cfg_analysis.dom_children(b).iter().rev() {
                         stack.push(DfsEvent::Enter(child));
                     }
                 }
-                DfsEvent::Exit(cp_entry) => scopes.active.rollback(cp_entry),
+                DfsEvent::Exit(cp_entry) => scopes.active.restore(cp_entry)?,
             }
         }
         for b in 0..blocks {
             if !cfg_analysis.is_reachable(to_u32(b)) {
                 let cp = scopes.active.checkpoint();
-                fold_block(to_u32(b), &mut scopes.active);
-                scopes.active.rollback(cp);
+                fold_block(to_u32(b), &mut scopes.active)?;
+                scopes.active.restore(cp)?;
             }
         }
         #[cfg(test)]
         {
             *work = scopes.active.work_ops.get();
         }
-    });
+        Ok(())
+    })?;
 
     // Jump Threading: detect branch-only merge blocks `m` whose terminating `Br` depends solely on
     // one block parameter compared against a constant (e.g. `Option`/`Result` enum discriminant

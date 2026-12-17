@@ -16,7 +16,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear, soa,
+    BrandedAlloc, DropWith, Erased, LinearGuard, soa,
     swap_linear,
 };
 
@@ -3749,14 +3749,7 @@ impl<'id> ValueInfo<'id> {
         view: View<'_>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> &'s Self {
-        if slot.is_none() {
-            let info = Self::analyze(view, alloc);
-            replace_linear(slot, Some(info)).drop_with(alloc);
-        }
-        match slot.as_ref() {
-            Some(info) => info,
-            None => unreachable!("slot was just populated"),
-        }
+        slot.get_or_insert_with(|| Self::analyze(view, alloc))
     }
 
     /// Consumes `self`, freeing all owned SoA and CSR buffers in `alloc` (panic-safe).
@@ -4483,9 +4476,9 @@ mod tests {
                 if !fa.contains(a) {
                     continue;
                 }
-                assert!(not_f.contains(unary(Op::Not, a, w)));
-                assert!(zext_f.contains(convert(Op::Zext, a, w, 8)));
-                assert!(sext_f.contains(convert(Op::Sext, a, w, 8)));
+                assert!(unary(Op::Not, a, w).is_some_and(|v| not_f.contains(v)));
+                assert!(convert(Op::Zext, a, w, 8).is_some_and(|v| zext_f.contains(v)));
+                assert!(convert(Op::Sext, a, w, 8).is_some_and(|v| sext_f.contains(v)));
             }
         }
 
@@ -4505,7 +4498,7 @@ mod tests {
                 if !fa.contains(a) {
                     continue;
                 }
-                assert!(trunc_f.contains(convert(Op::Trunc, a, 8, w)));
+                assert!(convert(Op::Trunc, a, 8, w).is_some_and(|v| trunc_f.contains(v)));
             }
         }
 
@@ -4547,11 +4540,11 @@ mod tests {
                                 if !fb.contains(b) {
                                     continue;
                                 }
-                                let (_, concrete_ov) = crate::arith::overflow(ov_op, a, b, w);
+                                let concrete_ov = crate::arith::overflow(ov_op, a, b, w).map(|(_, flag)| flag);
                                 assert_eq!(
                                     concrete_ov,
-                                    expected,
-                                    "UNSOUND {ov_op:?}({a:#x}, {b:#x}) ov={concrete_ov} != {expected} for fa={fa:?}, fb={fb:?}"
+                                    Some(expected),
+                                    "UNSOUND {ov_op:?}({a:#x}, {b:#x}) ov={concrete_ov:?} != {expected} for fa={fa:?}, fb={fb:?}"
                                 );
                             }
                         }

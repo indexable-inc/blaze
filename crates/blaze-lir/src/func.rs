@@ -1200,25 +1200,43 @@ pub(crate) use columns;
 columns!(define);
 table_columns!(define_tables);
 
+/// A column span is all or nothing, even if adding its two words would overflow.
+pub(crate) fn try_column_slice<T>(column: &[T], first: u32, len: u32) -> Option<&[T]> {
+    column.get(first as usize..)?.get(..len as usize)
+}
+
 impl<'a> LirTablesView<'a> {
+    /// Distinguish empty compounds from missing records and truncated spans.
+    pub fn try_members(&self, ty: Ty) -> Option<&'a [u16]> {
+        let rec = self.compounds.get(ty.compound_row()? as usize)?;
+        try_column_slice(self.compound_tys, rec.first, rec.len)
+    }
+
     /// The members of compound type `ty`.
     pub fn members(&self, ty: Ty) -> &'a [u16] {
-        let Some(row) = ty.compound_row() else { return &[] };
-        let Some(rec) = self.compounds.get(row as usize) else { return &[] };
-        &self.compound_tys[rec.first as usize..][..rec.len as usize]
+        self.try_members(ty).unwrap_or(&[])
+    }
+
+    /// Decode both spans together. A short return list invalidates the signature too.
+    pub fn try_sig(&self, sig: SigId) -> Option<Sig<'a>> {
+        let rec = self.sigs.get(sig.index())?;
+        Conv::from_byte(rec.conv)?;
+        if rec.bits & !SigRec::VARIADIC != 0 || rec.pad != [0; 2] {
+            return None;
+        }
+        let tail = self.sig_params.get(rec.first as usize..)?;
+        let (params, rest) = tail.split_at_checked(rec.params as usize)?;
+        let rets = rest.get(..rec.rets as usize)?;
+        Some(Sig { conv: rec.conv, bits: rec.bits, params, rets })
     }
 
     pub fn sig(&self, sig: SigId) -> Sig<'a> {
-        let rec = self.sigs[sig.index()];
-        let params = &self.sig_params[rec.first as usize..][..rec.params as usize];
-        let rets =
-            &self.sig_params[rec.first as usize + rec.params as usize..][..rec.rets as usize];
-        Sig { conv: rec.conv, bits: rec.bits, params, rets }
+        self.try_sig(sig).unwrap_or(Sig { conv: u8::MAX, bits: 0, params: &[], rets: &[] })
     }
 
     /// The facts of a parameter or return, if it has any.
     pub fn facts(&self, param: &ParamRec) -> Option<&'a ParamFactsRec> {
-        param.facts.checked_sub(1).map(|row| &self.param_facts[row as usize])
+        self.param_facts.get(param.facts.checked_sub(1)? as usize)
     }
 
     /// Memory attributes for an `attrs` word (0 for none, else 1 + row).
@@ -1231,31 +1249,51 @@ impl<'a> LirTablesView<'a> {
         field.checked_sub(1).and_then(|row| self.ranges.get(row as usize))
     }
 
+    pub fn try_reference(&self, id: RefId) -> Option<RefRec> {
+        self.refs.get(id.index()).copied()
+    }
+
     pub fn reference(&self, id: RefId) -> RefRec {
-        self.refs[id.index()]
+        self.try_reference(id).unwrap_or(RefRec { place: NONE, kind: NONE })
     }
 
     /// The bytes of data row `id`.
+    pub fn try_data_bytes_of(&self, id: DataId) -> Option<&'a [u8]> {
+        let rec = self.datas.get(id.index())?;
+        try_column_slice(self.data_bytes, rec.bytes_first, rec.bytes_len)
+    }
+
     pub fn data_bytes_of(&self, id: DataId) -> &'a [u8] {
-        let rec = self.datas[id.index()];
-        &self.data_bytes[rec.bytes_first as usize..][..rec.bytes_len as usize]
+        self.try_data_bytes_of(id).unwrap_or(&[])
     }
 
     /// The addresses in data row `id`.
+    pub fn try_data_relocs_of(&self, id: DataId) -> Option<&'a [DataRelocRec]> {
+        let rec = self.datas.get(id.index())?;
+        try_column_slice(self.data_relocs, rec.relocs_first, rec.relocs_len)
+    }
+
     pub fn data_relocs_of(&self, id: DataId) -> &'a [DataRelocRec] {
-        let rec = self.datas[id.index()];
-        &self.data_relocs[rec.relocs_first as usize..][..rec.relocs_len as usize]
+        self.try_data_relocs_of(id).unwrap_or(&[])
     }
 
     /// The source positions in data row `id`, by offset.
+    pub fn try_data_positions_of(&self, id: DataId) -> Option<&'a [DataPositionRec]> {
+        let rec = self.datas.get(id.index())?;
+        try_column_slice(self.data_positions, rec.positions_first, rec.positions_len)
+    }
+
     pub fn data_positions_of(&self, id: DataId) -> &'a [DataPositionRec] {
-        let rec = self.datas[id.index()];
-        &self.data_positions[rec.positions_first as usize..][..rec.positions_len as usize]
+        self.try_data_positions_of(id).unwrap_or(&[])
+    }
+
+    pub fn try_intrinsic_name(&self, id: IntrinsicId) -> Option<&'a [u8]> {
+        let rec = self.intrinsics.get(id.index())?;
+        try_column_slice(self.names, rec.name_first, rec.name_len)
     }
 
     pub fn intrinsic_name(&self, id: IntrinsicId) -> &'a [u8] {
-        let rec = self.intrinsics[id.index()];
-        &self.names[rec.name_first as usize..][..rec.name_len as usize]
+        self.try_intrinsic_name(id).unwrap_or(&[])
     }
 }
 
@@ -1288,49 +1326,92 @@ impl<'a> View<'a> {
         self.ops.is_empty()
     }
 
-    /// Instruction `inst`'s operation. Panics on a byte that names none, which a built or a
-    /// read function never has.
+    /// Check the opcode and any comparison or atomic operation tag. Other
+    /// operands still require [structural verification](crate::verify::structure).
+    pub fn checked_op(&self, inst: usize) -> Option<Op> {
+        let op = Op::from_byte(*self.ops.get(inst)?)?;
+        // Each of these layouts starts with the tag in extra.
+        if matches!(op, Op::Icmp | Op::Fcmp | Op::AtomicRmw) {
+            let words = self.extra.get(*self.data.get(inst)? as usize..)?;
+            let mut operands = Operands::from_words(words, self.tys, Ty::NONE);
+            if op == Op::Icmp {
+                operands.try_int_cond()?;
+            } else if op == Op::Fcmp {
+                operands.try_float_cond()?;
+            } else {
+                operands.try_rmw()?;
+            }
+        }
+        Some(op)
+    }
+
+    /// A verified instruction's operation. Invalid reads project to a trap. Readers
+    /// validating raw columns must use [Self::checked_op] to distinguish a real trap.
     pub fn op(&self, inst: usize) -> Op {
-        Op::from_byte(self.ops[inst]).expect("an instruction of a checked function")
+        self.checked_op(inst).unwrap_or(Op::Trap)
     }
 
     pub fn flags(&self, inst: usize) -> crate::Flags {
-        crate::Flags(self.flags[inst])
+        crate::Flags(self.flags.get(inst).copied().unwrap_or(0))
     }
 
     /// The type of `value`, the result of its instruction.
     pub fn ty(&self, value: Value) -> Ty {
-        Ty(self.tys[value.index()])
+        self.tys.get(value.index()).copied().map_or(Ty::NONE, Ty)
+    }
+
+    /// Open a cursor after checking the opcode, type and start of the payload.
+    /// Use the cursor's checked methods for individual fields.
+    pub fn try_operands(&self, inst: usize) -> Option<Operands<'a>> {
+        if self.tys.len() != self.len() {
+            return None;
+        }
+        Operands::try_of(*self, inst)
     }
 
     /// Instruction `inst`'s operands, as its layout says.
     pub fn operands(&self, inst: usize) -> Operands<'a> {
-        Operands::of(*self, inst)
+        Operands::try_of(*self, inst).unwrap_or_else(|| Operands::from_words(&[], self.tys, Ty::NONE))
     }
 
-    /// Calls `f` with each value instruction `inst` uses, in operand order.
-    pub fn each_value(&self, inst: usize, mut f: impl FnMut(u32)) {
+    /// Visit value uses in order. On failure the visitor may have seen a prefix.
+    pub fn try_each_value(&self, inst: usize, mut f: impl FnMut(u32)) -> Option<()> {
         use crate::op::{Field, Layout, Word, walk};
-        match self.op(inst).info().layout {
+        if self.tys.len() != self.len() {
+            return None;
+        }
+        let data = *self.data.get(inst)?;
+        let ty = Ty(*self.tys.get(inst)?);
+        match self.checked_op(inst)?.info().layout {
             Layout::None => {}
             Layout::Data(field) => {
                 if field == Field::Value {
-                    f(self.data[inst]);
+                    self.ops.get(data as usize)?;
+                    f(data);
                 }
             }
             Layout::Extra(fields) => {
-                let start = usize::try_from(self.data[inst]).unwrap_or(self.extra.len());
-                let words = self.extra.get(start..).unwrap_or(&[]);
-                let mut visit = |word: Word| -> Result<(), core::convert::Infallible> {
+                let words = self.extra.get(data as usize..)?;
+                let mut visit = |word: Word| -> Result<(), ()> {
                     if let Word::Value(value) = word {
+                        if value as usize >= self.len() {
+                            return Err(());
+                        }
                         f(value);
                     }
                     Ok(())
                 };
-                let walked = walk(words, fields, Ty(self.tys[inst]), self.tys, &mut visit);
-                debug_assert!(walked.is_ok(), "the operands of a verified function walk");
+                if walk(words, fields, ty, self.tys, &mut visit).is_err() {
+                    return None;
+                }
             }
         }
+        Some(())
+    }
+
+    /// Calls `f` with each value a verified instruction uses, in operand order.
+    pub fn each_value(&self, inst: usize, f: impl FnMut(u32)) {
+        let _ = self.try_each_value(inst, f);
     }
 
     pub fn blocks(&self) -> usize {
@@ -1339,13 +1420,23 @@ impl<'a> View<'a> {
 
     /// The instructions of `block`.
     pub fn block(&self, block: Block) -> Range<usize> {
-        let start = self.block_starts[block.index()] as usize;
+        let Some(&start) = self.block_starts.get(block.index()) else { return 0..0 };
+        let start = start as usize;
         let end = self.block_starts.get(block.index() + 1).map_or(self.len(), |&it| it as usize);
+        if start > end || end > self.len() {
+            return 0..0;
+        }
         start..end
     }
 
+    /// Decode a block kind before structural verification.
+    pub fn checked_block_kind(&self, block: Block) -> Option<BlockKind> {
+        BlockKind::from_byte(*self.block_kinds.get(block.index())?)
+    }
+
+    /// A verified block's kind. Invalid reads project to a terminating unwind edge.
     pub fn block_kind(&self, block: Block) -> BlockKind {
-        BlockKind::from_byte(self.block_kinds[block.index()]).expect("a block of a checked function")
+        self.checked_block_kind(block).unwrap_or(BlockKind::Terminate)
     }
 
     /// The block's parameters: its leading `param` instructions.
@@ -1359,83 +1450,113 @@ impl<'a> View<'a> {
 
     /// The block's last instruction, its terminator.
     pub fn terminator(&self, block: Block) -> usize {
-        self.block(block).end - 1
+        self.block(block).last().unwrap_or(self.len())
     }
 
     /// The members of compound type `ty`.
+    pub fn try_members(&self, ty: Ty) -> Option<&'a [u16]> {
+        self.tables().try_members(ty)
+    }
+
     pub fn members(&self, ty: Ty) -> &'a [u16] {
-        let Some(row) = ty.compound_row() else { return &[] };
-        let rec = self.compounds[row as usize];
-        &self.compound_tys[rec.first as usize..][..rec.len as usize]
+        self.tables().members(ty)
+    }
+
+    pub fn try_sig(&self, sig: SigId) -> Option<Sig<'a>> {
+        self.tables().try_sig(sig)
     }
 
     pub fn sig(&self, sig: SigId) -> Sig<'a> {
-        let rec = self.sigs[sig.index()];
-        let params = &self.sig_params[rec.first as usize..][..rec.params as usize];
-        let rets =
-            &self.sig_params[rec.first as usize + rec.params as usize..][..rec.rets as usize];
-        Sig { conv: rec.conv, bits: rec.bits, params, rets }
+        self.tables().sig(sig)
     }
 
     /// The facts of a parameter or return, if it has any.
     pub fn facts(&self, param: &ParamRec) -> Option<&'a ParamFactsRec> {
-        param.facts.checked_sub(1).map(|row| &self.param_facts[row as usize])
+        self.tables().facts(param)
     }
 
     /// Instruction `inst`'s memory attributes, if it has any.
     pub fn mem_attrs(&self, inst: usize) -> Option<&'a MemAttrsRec> {
-        self.attrs.get(inst)?.checked_sub(1).map(|row| &self.mem_attrs[row as usize])
+        self.tables().mem_attrs(*self.attrs.get(inst)?)
     }
 
     /// A range field (0, or 1 + a row).
     pub fn range(&self, field: u32) -> Option<&'a RangeRec> {
-        field.checked_sub(1).map(|row| &self.ranges[row as usize])
+        self.tables().range(field)
     }
 
     /// Instruction `inst`'s source location, if it has one.
     pub fn loc(&self, inst: usize) -> Option<SpanRef> {
-        self.locs.get(inst)?.checked_sub(1).map(|row| self.spans[row as usize])
+        self.spans.get(self.locs.get(inst)?.checked_sub(1)? as usize).copied()
     }
 
     /// `asm_text[first..first + len]`.
+    pub fn try_asm_str(&self, first: u32, len: u32) -> Option<&'a [u8]> {
+        try_column_slice(self.asm_text, first, len)
+    }
+
     pub fn asm_str(&self, first: u32, len: u32) -> &'a [u8] {
-        &self.asm_text[first as usize..][..len as usize]
+        self.try_asm_str(first, len).unwrap_or(&[])
+    }
+
+    pub fn try_reference(&self, id: RefId) -> Option<RefRec> {
+        self.tables().try_reference(id)
     }
 
     pub fn reference(&self, id: RefId) -> RefRec {
-        self.refs[id.index()]
+        self.tables().reference(id)
     }
 
     /// The bytes of data row `id`.
+    pub fn try_data_bytes_of(&self, id: DataId) -> Option<&'a [u8]> {
+        self.tables().try_data_bytes_of(id)
+    }
+
     pub fn data_bytes_of(&self, id: DataId) -> &'a [u8] {
-        let rec = self.datas[id.index()];
-        &self.data_bytes[rec.bytes_first as usize..][..rec.bytes_len as usize]
+        self.tables().data_bytes_of(id)
     }
 
     /// The addresses in data row `id`.
+    pub fn try_data_relocs_of(&self, id: DataId) -> Option<&'a [DataRelocRec]> {
+        self.tables().try_data_relocs_of(id)
+    }
+
     pub fn data_relocs_of(&self, id: DataId) -> &'a [DataRelocRec] {
-        let rec = self.datas[id.index()];
-        &self.data_relocs[rec.relocs_first as usize..][..rec.relocs_len as usize]
+        self.tables().data_relocs_of(id)
     }
 
     /// The source positions in data row `id`, by offset.
+    pub fn try_data_positions_of(&self, id: DataId) -> Option<&'a [DataPositionRec]> {
+        self.tables().try_data_positions_of(id)
+    }
+
     pub fn data_positions_of(&self, id: DataId) -> &'a [DataPositionRec] {
-        let rec = self.datas[id.index()];
-        &self.data_positions[rec.positions_first as usize..][..rec.positions_len as usize]
+        self.tables().data_positions_of(id)
+    }
+
+    pub fn try_intrinsic_name(&self, id: IntrinsicId) -> Option<&'a [u8]> {
+        self.tables().try_intrinsic_name(id)
     }
 
     pub fn intrinsic_name(&self, id: IntrinsicId) -> &'a [u8] {
-        let rec = self.intrinsics[id.index()];
-        &self.names[rec.name_first as usize..][..rec.name_len as usize]
+        self.tables().intrinsic_name(id)
+    }
+
+    pub fn try_asm_pieces_of(&self, id: AsmId) -> Option<&'a [AsmPieceRec]> {
+        let rec = self.asms.get(id.index())?;
+        try_column_slice(self.asm_pieces, rec.pieces_first, rec.pieces_len)
     }
 
     pub fn asm_pieces_of(&self, id: AsmId) -> &'a [AsmPieceRec] {
-        let rec = self.asms[id.index()];
-        &self.asm_pieces[rec.pieces_first as usize..][..rec.pieces_len as usize]
+        self.try_asm_pieces_of(id).unwrap_or(&[])
+    }
+
+    pub fn try_asm_operands_of(&self, id: AsmId) -> Option<&'a [AsmOperandRec]> {
+        let rec = self.asms.get(id.index())?;
+        try_column_slice(self.asm_operands, rec.operands_first, rec.operands_len)
     }
 
     pub fn asm_operands_of(&self, id: AsmId) -> &'a [AsmOperandRec] {
-        let rec = self.asms[id.index()];
-        &self.asm_operands[rec.operands_first as usize..][..rec.operands_len as usize]
+        self.try_asm_operands_of(id).unwrap_or(&[])
     }
 }

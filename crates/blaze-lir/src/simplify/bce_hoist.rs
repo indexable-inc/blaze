@@ -2092,14 +2092,14 @@ fn emit_combined_guard<A: Allocator>(
     guards: &[GuardCond],
     val_map_out: &[u32],
     loc: u32,
-) -> u32 {
-    let (&first, rest) = guards.split_first().expect("BCE versioning requires a runtime guard");
+) -> Option<u32> {
+    let (&first, rest) = guards.split_first()?;
     let mut combined = emit_guard_cond(func, first, val_map_out, loc);
     for &g in rest {
         let g_val = emit_guard_cond(func, g, val_map_out, loc);
         combined = push_bin_at(func, Op::And, Flags::NONE, Ty::I1, combined, g_val, loc);
     }
-    combined
+    Some(combined)
 }
 
 fn emit_redirected_br_preheader<A: Allocator>(
@@ -2365,7 +2365,8 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
     // 2. Emit `dispatch_blk`: all dominators of `plan.preheader` are already mapped in `val_map_out`.
     func.block_starts.push(to_u32(func.ops.len()));
     func.block_kinds.push(BlockKind::Normal.to_byte());
-    let guard = emit_combined_guard(&mut func, plan.unique_guards.as_slice(), &val_map_out, pre_loc);
+    let guard = emit_combined_guard(&mut func, plan.unique_guards.as_slice(), &val_map_out, pre_loc)
+        .ok_or(SimplifyError::Refused { inst: pre_term, what: "BCE versioning without a runtime guard" })?;
     push_br_at(&mut func, guard, fast_pre_blk, &[], slow_pre_blk, &[], pre_loc);
 
     // 3. Emit `fast_pre` (`BlockKind::Normal`) and `L_fast` (`BlockKind::Normal`).

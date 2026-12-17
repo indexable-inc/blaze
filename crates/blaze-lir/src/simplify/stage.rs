@@ -24,13 +24,15 @@ pub enum TrapOrigin {
 /// Bind each input body before inlining or simplification. The inliner copies
 /// Trap's immediate verbatim, even across nested frames. Use one identity
 /// space for all inputs and keep it live through any cloning or pruning.
-/// Returns the number of local Unreachables, or None on identity overflow.
+/// Returns the number of local Unreachables, or None on mismatched columns or identity overflow.
 pub fn bind_traps(
     ops: &mut [u8],
     data: &mut [u32],
     mut intern: impl FnMut(TrapOrigin) -> Option<u32>,
 ) -> Option<u32> {
-    assert_eq!(ops.len(), data.len());
+    if ops.len() != data.len() {
+        return None;
+    }
     let mut count = 0u32;
     for (op, word) in ops.iter_mut().zip(data) {
         let origin = if *op == Op::Unreachable.to_byte() {
@@ -50,14 +52,16 @@ pub fn bind_traps(
 
 /// Restore before selection. Visit every output Unreachable in layout order
 /// with its instruction index, new ordinal and original source index (None
-/// for a new sink). Reject foreign identities and overflowing output counts.
+/// for a new sink). Reject mismatched columns, foreign identities and overflowing output counts.
 pub fn restore_traps(
     ops: &mut [u8],
     data: &mut [u32],
     origins: &[TrapOrigin],
     mut visit: impl FnMut(usize, u32, Option<u32>),
 ) -> Option<()> {
-    assert_eq!(ops.len(), data.len());
+    if ops.len() != data.len() {
+        return None;
+    }
     let mut count = 0u32;
     for (i, (op, word)) in ops.iter_mut().zip(data).enumerate() {
         let source = if *op == Op::Unreachable.to_byte() {

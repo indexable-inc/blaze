@@ -1644,8 +1644,8 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                 MachENode::Unary(op, a) => {
                     let ra = eg.uf.find(a);
                     // Constant fold unary op.
-                    if let Some(ca) = eg.class_const(ra) {
-                        let res = trunc_u64(unary(op, u128::from(ca), bits)) & mask;
+                    if let Some(value) = eg.class_const(ra).and_then(|ca| unary(op, u128::from(ca), bits)) {
+                        let res = trunc_u64(value) & mask;
                         if let Some(c_id) = eg.add(MachENode::Const(res), ty, bits) {
                             unions.push((cid_e, c_id));
                         }

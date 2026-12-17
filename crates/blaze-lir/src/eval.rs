@@ -109,6 +109,8 @@ impl<A: Allocator, B: Allocator> PartialEq<Outcome<B>> for Outcome<A> {
 /// What the evaluator does not model, or a function it cannot run as given.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvalError {
+    /// The root or a resolved callee failed verification in its own body.
+    InvalidBody { body: BodyId, error: crate::VerifyError },
     /// Instruction `inst`'s operation, or this use of it, is outside the modeled core.
     Unsupported { inst: usize, op: Op, what: &'static str },
     /// The entry block takes `want` parameters and the run was given `given`.
@@ -122,6 +124,7 @@ pub enum EvalError {
 impl core::fmt::Display for EvalError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
+            EvalError::InvalidBody { body, error } => write!(f, "body {body:?}: {error}"),
             EvalError::Unsupported { inst, op, what } => {
                 write!(f, "instruction {inst} (`{}`): the evaluator does not model {what}", op.name())
             }
@@ -138,7 +141,14 @@ impl core::fmt::Display for EvalError {
     }
 }
 
-impl core::error::Error for EvalError {}
+impl core::error::Error for EvalError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidBody { error, .. } => Some(error),
+            Self::Unsupported { .. } | Self::Args { .. } | Self::Unset { .. } | Self::Depth { .. } => None,
+        }
+    }
+}
 
 /// One run of a function and the functions it calls: the running body's view and values,
 /// every frame's slots, and the callers waiting on a call.
@@ -155,6 +165,8 @@ struct Run<'a, A: Allocator + Clone> {
     alloc: A,
     /// The running body, as `bodies` names it.
     body: BodyId,
+    /// Cache the proof with the exact immutable view it covers.
+    verified: Vec<(BodyId, crate::Verified<'a>), A>,
     /// The callers waiting on a call, the innermost last: fewer than `calls::MAX_DEPTH`.
     frames: Vec<calls::Frame<'a, A>, A>,
     /// What a direct `call` runs.
@@ -162,7 +174,7 @@ struct Run<'a, A: Allocator + Clone> {
 }
 
 /// Runs `view` from its entry block with `args` for its parameters, at most `fuel`
-/// instructions, every buffer in `alloc`. `view` must be verified (`crate::verify`). It
+/// instructions, every buffer in `alloc`. The evaluator verifies `view` before execution. It
 /// follows no call: [`run_calls_in`] with bodies that give none.
 pub fn run_in<A: Allocator + Clone>(
     view: View<'_>,
@@ -175,7 +187,7 @@ pub fn run_in<A: Allocator + Clone>(
 
 impl<A: Allocator + Clone> Run<'_, A> {
     fn get(&self, inst: usize, value: Value) -> Result<Val, EvalError> {
-        self.values[value.index()].ok_or(EvalError::Unset { inst, value })
+        self.values.get(value.index()).copied().flatten().ok_or(EvalError::Unset { inst, value })
     }
 
     fn int(&self, inst: usize, value: Value) -> Result<(u128, u32), EvalError> {
@@ -250,7 +262,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             | Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
                 let width = self.width(inst)?;
                 let ((a, _), (b, _)) = (self.int(inst, o.value())?, self.int(inst, o.value())?);
-                match promises::integer(inst, op, self.view.flags(inst), a, Some(b), width) {
+                match promises::integer(inst, op, self.view.flags(inst), a, Some(b), width)? {
                     Ok(it) => Val::Int(it),
                     Err(outcome) => return Ok(Resume::Done(outcome)),
                 }
@@ -258,7 +270,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
                 let width = self.width(inst)?;
                 let a = self.int(inst, o.value())?.0;
-                match promises::integer(inst, op, self.view.flags(inst), a, None, width) {
+                match promises::integer(inst, op, self.view.flags(inst), a, None, width)? {
                     Ok(it) => Val::Int(it),
                     Err(outcome) => return Ok(Resume::Done(outcome)),
                 }
@@ -266,13 +278,16 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
             | Op::UmulOverflow | Op::SmulOverflow => {
                 let ((a, width), (b, _)) = (self.int(inst, o.value())?, self.int(inst, o.value())?);
-                let (value, flag) = overflow(op, a, b, width);
+                let (value, flag) = overflow(op, a, b, width)
+                    .ok_or_else(|| self.refuse(inst, "an invalid overflow operation"))?;
                 Val::Pair(value, flag)
             }
             Op::Project => match (self.get(inst, o.value())?, o.imm()) {
                 (Val::Pair(value, _), 0) => Val::Int(value),
                 (Val::Pair(_, flag), 1) => Val::Int(u128::from(flag)),
-                (Val::Tuple { at, len }, k) if k < len => self.tuples[at as usize + k as usize],
+                (Val::Tuple { at, len }, k) if k < len => at.checked_add(k)
+                    .and_then(|index| self.tuples.get(index as usize)).copied()
+                    .ok_or_else(|| self.refuse(inst, "a tuple outside this run"))?,
                 (Val::Pair(..), 2..) | (Val::Tuple { .. }, _)
                 | (Val::Int(_) | Val::Ptr { .. } | Val::Uninit, _) => {
                     return Err(EvalError::Unsupported {
@@ -301,7 +316,8 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Op::Zext | Op::Sext | Op::Trunc => {
                 let width = self.width(inst)?;
                 let (a, from) = self.int(inst, o.value())?;
-                Val::Int(convert(op, a, from, width))
+                Val::Int(convert(op, a, from, width)
+                    .ok_or_else(|| self.refuse(inst, "an invalid integer conversion"))?)
             }
             Op::Freeze => {
                 let value = self.get(inst, o.value())?;
@@ -454,7 +470,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
             }
             Op::Return => {
                 let values = o.values();
-                let mut out = Vec::with_capacity_in(values.len(), self.alloc.clone());
+                let mut out = Vec::new_in(self.alloc.clone());
+                out.try_reserve_exact(values.len())
+                    .map_err(|_| self.refuse(inst, "return values beyond the evaluator's capacity"))?;
                 for value in values.iter() {
                     let result = self.get(inst, value)?;
                     if self.frames.is_empty() && matches!(result, Val::Tuple { .. }) {
@@ -495,7 +513,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 what: "a target given another number of arguments than its parameters",
             });
         }
-        let mut args = Vec::with_capacity_in(to.args.len(), &self.alloc);
+        let mut args = Vec::new_in(&self.alloc);
+        args.try_reserve_exact(to.args.len())
+            .map_err(|_| self.refuse(inst, "block arguments beyond the evaluator's capacity"))?;
         for value in to.args.iter() {
             args.push(self.get(inst, value)?);
         }

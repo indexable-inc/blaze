@@ -3196,9 +3196,19 @@ fn validate_canonical_loop_bv_lrat<'a>(
     match prove_bv(&step_bv, opts, alloc) {
         BvVerdict::Proved(step_cert) => {
             let mut before_text = super::cap_str_writer(alloc, 0);
-            crate::print::write(before, &mut before_text).expect("writing LIR to a string");
+            if crate::print::write(before, &mut before_text).is_err() {
+                let reason = cert_text(alloc, format_args!(
+                    "pass `{pass_name}`: failed to serialize pre-pass LIR for certification"
+                ));
+                return BvTranslationVerdict::Refused { reason };
+            }
             let mut after_text = super::cap_str_writer(alloc, 0);
-            crate::print::write(after, &mut after_text).expect("writing LIR to a string");
+            if crate::print::write(after, &mut after_text).is_err() {
+                let reason = cert_text(alloc, format_args!(
+                    "pass `{pass_name}`: failed to serialize post-pass LIR for certification"
+                ));
+                return BvTranslationVerdict::Refused { reason };
+            }
             let before_blake3 = blake3_bytes(before_text.as_str().as_bytes());
             let after_blake3 = blake3_bytes(after_text.as_str().as_bytes());
             let effects = EffectManifest::pure_total();
@@ -3354,9 +3364,19 @@ pub(crate) fn validate_pass_bv_lrat_with_proofs<'a>(
     match prove_bv(&bv, opts, alloc) {
         BvVerdict::Proved(lrat_cert) => {
             let mut before_text = super::cap_str_writer(alloc, 0);
-            crate::print::write(before, &mut before_text).expect("writing LIR to a string");
+            if crate::print::write(before, &mut before_text).is_err() {
+                let reason = cert_text(alloc, format_args!(
+                    "pass `{pass_name}`: failed to serialize pre-pass LIR for certification"
+                ));
+                return BvTranslationVerdict::Refused { reason };
+            }
             let mut after_text = super::cap_str_writer(alloc, 0);
-            crate::print::write(after, &mut after_text).expect("writing LIR to a string");
+            if crate::print::write(after, &mut after_text).is_err() {
+                let reason = cert_text(alloc, format_args!(
+                    "pass `{pass_name}`: failed to serialize post-pass LIR for certification"
+                ));
+                return BvTranslationVerdict::Refused { reason };
+            }
             let before_blake3 = blake3_bytes(before_text.as_str().as_bytes());
             let after_blake3 = blake3_bytes(after_text.as_str().as_bytes());
             let effects = EffectManifest::pure_total();

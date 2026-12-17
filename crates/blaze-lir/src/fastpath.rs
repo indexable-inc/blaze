@@ -635,8 +635,12 @@ fn fast_half<A: Allocator + Copy>(
         if p.keep[b] {
             continue;
         }
-        let ti = p.targets.binary_search(&b).expect("an exit block");
-        let way = &layout.ways[ti];
+        let ti = p.targets.binary_search(&b).map_err(|_| SimplifyError::Refused {
+            inst: v.terminator(block), what: "a fast path exit without a target",
+        })?;
+        let way = layout.ways.get(ti).ok_or(SimplifyError::Refused {
+            inst: v.terminator(block), what: "a fast path exit without an argument layout",
+        })?;
         // Values can be defined later in layout order. Defer those
         // operands until the final map is complete, just like copied edges.
         let mut args = Vec::new_in(alloc);
@@ -760,7 +764,9 @@ fn slow_half<A: Allocator + Copy>(
     for b in 0..v.blocks() {
         if p.rest[b] {
             blocks[b] = next;
-            next += 1;
+            next = next.checked_add(1).ok_or(SimplifyError::Refused {
+                inst: v.terminator(Block(b as u32)), what: "too many outlined blocks",
+            })?;
         }
     }
     if pads {
@@ -839,6 +845,12 @@ pub fn split_leaf_fastpath<A: Allocator + Copy>(
     if view.blocks() < 3 || view.head.attrs & excluded != 0 {
         return Ok(None);
     }
+    // The public input is a raw view. The CFG and dense value maps below
+    // require valid edges, operand indices and matching entry parameters.
+    let view = verify_in(view, alloc).map_err(SimplifyError::Verify)?.view();
+    if view.refs.len() >= NONE as usize || view.sigs.len() >= NONE as usize {
+        return Ok(None);
+    }
     let sig = view.sig(SigId(view.head.sig));
     if sig.bits & SigRec::VARIADIC != 0 || view.block(Block(0)).any(|i| needs_frame(view, i)) {
         return Ok(None);
@@ -896,7 +908,9 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
     let orig_len = bodies.len();
     let mut ids = Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(orig_len) });
     for body in bodies.iter() {
-        ids.insert(body.id);
+        if !ids.insert(body.id) {
+            return Err(SimplifyError::Refused { inst: 0, what: "duplicate LTO body identity" });
+        }
     }
     let mut splits = OwnVec::new_in(alloc);
     let mut stats = FastpathStats::default();
@@ -917,7 +931,9 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
                     *bit = true;
                 }
             }
-            sym = used.iter().position(|&x| !x).expect("more positions than references") as u32;
+            let Some(free) = used.iter().position(|&x| !x) else { continue };
+            let Ok(place) = u32::try_from(free) else { continue };
+            sym = place;
         }
         let Some(split) = split_leaf_fastpath(v, sym, opts, alloc)? else { continue };
         let parent_id = parent.id;
@@ -932,7 +948,8 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
                 });
             }
         }
-        let summary = FnSummary::compute(split.slow.view(), &alloc);
+        let summary = FnSummary::try_compute(split.slow.view(), &alloc)?;
+        let fast_summary = FnSummary::try_compute(split.fast.view(), &alloc)?;
         let slow = OptimizedBody {
             id: slow_id,
             func: split.slow,
@@ -942,12 +959,15 @@ pub fn split_leaf_fastpaths<A: Allocator + Copy>(
             imported_refs,
             summary_changed: false,
         };
+        let rec = *split.fast.refs.get(slow_ref.index()).ok_or(SimplifyError::Refused {
+            inst: 0, what: "a fast path missing its outlined function reference",
+        })?;
         parent.func = split.fast;
         parent.imported_refs.push(ImportedRef {
             caller_ref: slow_ref, source_body: slow_id, source_ref: ImportedRef::DIRECT_BODY_REF,
-            rec: parent.func.refs[slow_ref.index()],
+            rec,
         });
-        parent.summary = FnSummary::compute(parent.func.view(), &alloc);
+        parent.summary = fast_summary;
         parent.summary_changed = parent.summary.summary_hash != parent.prev_summary.summary_hash;
         bodies.push(slow);
         splits.push(FastpathSplitRecord { parent_id, slow_id, slow_ref });

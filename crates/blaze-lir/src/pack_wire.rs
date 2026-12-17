@@ -112,7 +112,7 @@ static GROUPS: [Group; 256] = {
 trait Output {
     fn write_bytes(&mut self, bytes: &[u8]);
     fn zeros(&mut self, n: usize) -> usize;
-    fn tag_bits(&mut self, offset: usize, bits: u8);
+    fn tag_bits(&mut self, offset: usize, bits: u8) -> Result<()>;
 }
 
 impl Output for usize {
@@ -126,8 +126,11 @@ impl Output for usize {
         start
     }
 
-    fn tag_bits(&mut self, offset: usize, _bits: u8) {
-        debug_assert!(offset < *self);
+    fn tag_bits(&mut self, offset: usize, _bits: u8) -> Result<()> {
+        if offset >= *self {
+            return Err(Error::CorruptStream);
+        }
+        Ok(())
     }
 }
 
@@ -142,23 +145,25 @@ impl<A: Allocator> Output for Bytes<u8, A> {
         start
     }
 
-    fn tag_bits(&mut self, offset: usize, bits: u8) {
-        self[offset] |= bits;
+    fn tag_bits(&mut self, offset: usize, bits: u8) -> Result<()> {
+        *self.get_mut(offset).ok_or(Error::CorruptStream)? |= bits;
+        Ok(())
     }
 }
 
-fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>) {
+fn put_groups(out: &mut impl Output, values: impl ExactSizeIterator<Item = u32>) -> Result<()> {
     let n = values.len();
     if n == 0 {
-        return;
+        return Ok(());
     }
     let tags = out.zeros(n.div_ceil(4));
     for (i, value) in values.enumerate() {
         let len = 4 - (value | 1).leading_zeros() as usize / 8;
-        out.tag_bits(tags + i / 4, ((len - 1) << (2 * (i % 4))) as u8);
+        out.tag_bits(tags + i / 4, ((len - 1) << (2 * (i % 4))) as u8)?;
         out.write_bytes(&value.to_le_bytes()[..len]);
     }
     out.zeros((4 - n % 4) % 4 + 4);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -237,7 +242,7 @@ fn unzig(value: u32) -> u32 {
 
 // Delta each word against the same field in the preceding row. This also
 // handles all CSR first offsets, block starts and the debug index columns.
-fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) {
+fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) -> Result<()> {
     let bytes = bytes_of_slice(rows);
     let stride = size_of::<T>();
     put_groups(
@@ -246,7 +251,7 @@ fn put_rows<T: Record>(out: &mut impl Output, rows: &[T]) {
             let prev = if i * 4 < stride { 0 } else { word(&bytes[i * 4 - stride..]) };
             zig(word(chunk).wrapping_sub(prev))
         }),
-    );
+    )
 }
 
 // A single aligned row, including record_at's required header space. The
@@ -685,10 +690,11 @@ fn get_types<A: Allocator>(col: Column<'_>, dst: &mut Vec<u16, A>, compounds: us
 
 // Avoid an all-zero stream of group tags and lanes for absent locations
 // and memory facts. The directory still charges the full decoded length.
-fn put_optional(out: &mut impl Output, values: &[u32]) {
+fn put_optional(out: &mut impl Output, values: &[u32]) -> Result<()> {
     if values.iter().any(|&v| v != 0) {
-        put_rows(out, values);
+        put_rows(out, values)?;
     }
+    Ok(())
 }
 
 fn get_optional<A: Allocator>(col: Column<'_>, dst: &mut Vec<u32, A>) -> Result<()> {
@@ -711,16 +717,16 @@ macro_rules! encode {
         put_flags(&mut $out, $v.flags)
     };
     (data, u32, $v:ident, $out:ident) => {
-        put_groups(&mut $out, $v.data.iter().copied().map(data_transform::<true>($v.ops)))
+        put_groups(&mut $out, $v.data.iter().copied().map(data_transform::<true>($v.ops)))?
     };
     (extra, u32, $v:ident, $out:ident) => {
-        put_groups(&mut $out, $v.extra.iter().copied().map(extra_transform($v.ops, $v.data)))
+        put_groups(&mut $out, $v.extra.iter().copied().map(extra_transform($v.ops, $v.data)))?
     };
     (attrs, u32, $v:ident, $out:ident) => {
-        put_optional(&mut $out, $v.attrs)
+        put_optional(&mut $out, $v.attrs)?
     };
     (locs, u32, $v:ident, $out:ident) => {
-        put_optional(&mut $out, $v.locs)
+        put_optional(&mut $out, $v.locs)?
     };
     ($name:ident, u8, $v:ident, $out:ident) => {
         $out.write_bytes($v.$name)
@@ -731,10 +737,10 @@ macro_rules! encode {
     // Unlike tys, this count is independent of the instruction stream.
     // Require at least one input byte per member even for a constant list.
     (compound_tys, u16, $v:ident, $out:ident) => {
-        put_groups(&mut $out, $v.compound_tys.iter().copied().map(u32::from))
+        put_groups(&mut $out, $v.compound_tys.iter().copied().map(u32::from))?
     };
     ($name:ident, $ty:ident, $v:ident, $out:ident) => {
-        put_rows(&mut $out, $v.$name)
+        put_rows(&mut $out, $v.$name)?
     };
 }
 
@@ -865,15 +871,17 @@ macro_rules! wire {
                 let start = out.len();
                 encode!($name, $ty, view, out);
                 let len = out.len() - start;
-                out[at..at + 4].copy_from_slice(&(view.$name.len() as u32).to_le_bytes());
-                out[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
+                let desc = out.get_mut(at..at + 8).ok_or(Error::CorruptStream)?;
+                desc[..4].copy_from_slice(&(view.$name.len() as u32).to_le_bytes());
+                desc[4..].copy_from_slice(&(len as u32).to_le_bytes());
                 at += 8;
                 out.resize(out.len().next_multiple_of(4), 0);
             )*
-            debug_assert_eq!(at, HEADER);
+            if at != HEADER || out.len().checked_add(DIGEST) != Some(capacity) {
+                return Err(Error::CorruptStream);
+            }
             let digest = blaze_blake3::hash(&out);
             out.extend_from_slice(&digest[..DIGEST]);
-            debug_assert_eq!(out.len(), capacity);
             Ok(out)
         }
 
@@ -1362,7 +1370,7 @@ mod codec_tests {
         let boundaries = [0, 1, 255, 256, 65535, 65536, 0xff_ffff, 0x100_0000, u32::MAX];
         for n in 0..=boundaries.len() {
             let mut packed = Bytes::<u8, TestHeap>::new_in(TestHeap);
-            put_groups(&mut packed, boundaries[..n].iter().copied());
+            put_groups(&mut packed, boundaries[..n].iter().copied()).unwrap();
             let col = Column { n, bytes: &packed };
             col.check_groups(n).unwrap();
             let mut values = Vec::with_capacity_in(n, TestHeap);
@@ -1383,7 +1391,7 @@ mod codec_tests {
             }
             for n in 1..=4 {
                 let mut packed = Bytes::<u8, TestHeap>::new_in(TestHeap);
-                put_groups(&mut packed, words[..n].iter().copied());
+                put_groups(&mut packed, words[..n].iter().copied()).unwrap();
                 if n == 4 {
                     assert_eq!(packed[0] as usize, tag);
                 }

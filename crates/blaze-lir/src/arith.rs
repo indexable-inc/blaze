@@ -91,6 +91,12 @@ pub(crate) const fn mask(width: u32) -> u128 {
 }
 
 pub(crate) const fn sext(value: u128, width: u32) -> i128 {
+    if width == 0 {
+        return 0;
+    }
+    if width >= 128 {
+        return value as i128;
+    }
     let shift = 128 - width;
     ((value << shift) as i128) >> shift
 }
@@ -146,9 +152,13 @@ fn mulhi(a: u128, b: u128, width: u32, signed: bool) -> u128 {
     high & mask(width)
 }
 
-/// A two-operand integer operation of `width` bits; `Err` for a trap.
-pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Trap> {
+/// A trap carries its reason. `Err(None)` rejects a malformed opcode or width.
+pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Option<Trap>> {
+    if !(1..=128).contains(&width) {
+        return Err(None);
+    }
     let m = mask(width);
+    let (a, b) = (a & m, b & m);
     let (sa, sb) = (sext(a, width), sext(b, width));
     let clamp = |value: i128| value.clamp(smin(width), smax(width)) as u128 & m;
     let amount = (b % u128::from(width)) as u32;
@@ -156,10 +166,10 @@ pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Trap>
         Op::Add => a.wrapping_add(b) & m,
         Op::Sub => a.wrapping_sub(b) & m,
         Op::Mul => a.wrapping_mul(b) & m,
-        Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem if b == 0 => return Err(Trap::DivByZero),
+        Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem if b == 0 => return Err(Some(Trap::DivByZero)),
         Op::Udiv => a / b,
         Op::Urem => a % b,
-        Op::Sdiv if sa == smin(width) && sb == -1 => return Err(Trap::DivOverflow),
+        Op::Sdiv if sa == smin(width) && sb == -1 => return Err(Some(Trap::DivOverflow)),
         Op::Sdiv => sa.wrapping_div(sb) as u128 & m,
         // `MIN % -1` is 0, as Cranelift's `srem` gives.
         Op::Srem => sa.wrapping_rem(sb) as u128 & m,
@@ -185,20 +195,24 @@ pub(crate) fn binary(op: Op, a: u128, b: u128, width: u32) -> Result<u128, Trap>
         Op::SaddSat => clamp(sa + sb),
         Op::SsubSat => clamp(sa - sb),
         int_unary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
-            unreachable!("expected a binary integer operation")
+            return Err(None);
         }
     })
 }
 
 /// An overflow operation's value and whether it overflowed.
-pub(crate) fn overflow(op: Op, a: u128, b: u128, width: u32) -> (u128, bool) {
+pub(crate) fn overflow(op: Op, a: u128, b: u128, width: u32) -> Option<(u128, bool)> {
+    if !(1..=128).contains(&width) {
+        return None;
+    }
     let m = mask(width);
+    let (a, b) = (a & m, b & m);
     let (sa, sb) = (sext(a, width), sext(b, width));
     let signed = |exact: Option<i128>| match exact {
         Some(it) => it < smin(width) || it > smax(width),
         None => true,
     };
-    match op {
+    Some(match op {
         Op::UaddOverflow => {
             let (sum, carry) = a.overflowing_add(b);
             (sum & m, carry || sum > m)
@@ -212,15 +226,19 @@ pub(crate) fn overflow(op: Op, a: u128, b: u128, width: u32) -> (u128, bool) {
         Op::SsubOverflow => (a.wrapping_sub(b) & m, signed(sa.checked_sub(sb))),
         Op::SmulOverflow => (a.wrapping_mul(b) & m, signed(sa.checked_mul(sb))),
         int_binary!() | int_unary!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
-            unreachable!("expected an overflow operation")
+            return None;
         }
-    }
+    })
 }
 
-pub(crate) fn unary(op: Op, a: u128, width: u32) -> u128 {
+pub(crate) fn unary(op: Op, a: u128, width: u32) -> Option<u128> {
+    if !(1..=128).contains(&width) {
+        return None;
+    }
     let m = mask(width);
+    let a = a & m;
     let spare = 128 - width;
-    match op {
+    Some(match op {
         Op::Neg => a.wrapping_neg() & m,
         Op::Not => !a & m,
         Op::Clz => u128::from(a.leading_zeros() - spare),
@@ -231,9 +249,9 @@ pub(crate) fn unary(op: Op, a: u128, width: u32) -> u128 {
         Op::Bswap => a.swap_bytes() >> spare,
         Op::Bitrev => a.reverse_bits() >> spare,
         int_binary!() | int_overflow!() | Op::Sext | Op::Zext | Op::Trunc | float_ops!() | other_ops!() => {
-            unreachable!("expected a unary integer operation")
+            return None;
         }
-    }
+    })
 }
 
 pub(crate) fn compare(cond: IntCond, a: u128, b: u128, width: u32) -> bool {
@@ -253,14 +271,17 @@ pub(crate) fn compare(cond: IntCond, a: u128, b: u128, width: u32) -> bool {
 }
 
 /// `zext`, `sext` or `trunc` of `a`, `from` bits wide, to `to` bits.
-pub(crate) fn convert(op: Op, a: u128, from: u32, to: u32) -> u128 {
-    match op {
+pub(crate) fn convert(op: Op, a: u128, from: u32, to: u32) -> Option<u128> {
+    if !(1..=128).contains(&from) || !(1..=128).contains(&to) {
+        return None;
+    }
+    Some(match op {
         Op::Sext => sext(a, from) as u128 & mask(to),
         Op::Zext | Op::Trunc => a & mask(to),
         int_binary!() | int_unary!() | int_overflow!() | float_ops!() | other_ops!() => {
-            unreachable!("expected an integer conversion")
+            return None;
         }
-    }
+    })
 }
 
 /// The value of `iconst` with the word `word`, of a `width`-bit type: of at most 32 bits, its
@@ -512,10 +533,10 @@ mod tests {
         for width in 1..=128 {
             let min = 1u128 << (width - 1);
             let minus_one = mask(width);
-            assert_eq!(binary(Op::Sdiv, min, minus_one, width), Err(Trap::DivOverflow));
+            assert_eq!(binary(Op::Sdiv, min, minus_one, width), Err(Some(Trap::DivOverflow)));
             assert_eq!(binary(Op::Srem, min, minus_one, width), Ok(0));
             for op in [Op::Udiv, Op::Urem, Op::Sdiv, Op::Srem] {
-                assert_eq!(binary(op, min, 0, width), Err(Trap::DivByZero));
+                assert_eq!(binary(op, min, 0, width), Err(Some(Trap::DivByZero)));
             }
             for op in [Op::Shl, Op::Lshr, Op::Ashr, Op::Rotl, Op::Rotr] {
                 assert_eq!(binary(op, min, u128::from(width), width), Ok(min));

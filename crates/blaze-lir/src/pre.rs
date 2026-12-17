@@ -2011,10 +2011,6 @@ fn pre_round<A: Allocator + Copy>(
     // valid concrete mapping in `func` before `apply_val_fixups` runs.
     let emitted_len = u32_of(func.ops.len());
     for (inst, &mapped) in val_map.iter().enumerate() {
-        debug_assert!(
-            mapped != NONE && mapped < emitted_len,
-            "PRE left instruction {inst} unmapped (mapped={mapped}, emitted_len={emitted_len})"
-        );
         if mapped == NONE || mapped >= emitted_len {
             return Err(SimplifyError::Refused { inst, what: "an unmapped PRE instruction" });
         }

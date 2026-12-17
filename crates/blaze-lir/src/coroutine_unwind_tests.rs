@@ -121,10 +121,8 @@ fn unwinding_case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let made = unwinding_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = made.func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted_with(view, made.shape, Panics::NONE, plant, TestHeap).map_err(|e| match e {
-        CoroutineError::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
-        _ => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
-    })?;
+    let split = split_planted_with(view, made.shape, Panics::NONE, plant, TestHeap)
+        .map_err(|e| split_error(e, view))?;
     agree(view, made.shape, &split, upvars)
 }
 
@@ -237,7 +235,9 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
         world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, layout.tag_offset as i32).expect("the tag is stored");
         match poll_once(&mut world, split, 1).expect("poll 1 runs") {
             Stop::Returned(values) => world.trace.push(Event::Out(values)),
-            _ => panic!("poll 1 does not return Pending"),
+            Stop::Suspended { .. } | Stop::Cancelled | Stop::Trapped(_) | Stop::Unwound => {
+                panic!("poll 1 does not return Pending");
+            }
         }
         assert!(matches!(poll_once(&mut world, split, 2), Ok(Stop::Unwound)), "poll 2 does not unwind");
         assert_eq!(world.trace, [Event::Out(vec![PENDING, PENDING]), Event::Observe(1), Event::Observe(20), Event::Observe(10)]);

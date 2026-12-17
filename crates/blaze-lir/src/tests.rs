@@ -663,11 +663,11 @@ fn corrupted_bytes_are_refused_without_a_panic() {
             bytes[at] ^= byte | 1;
         }
         let aligned = Aligned::copy_from(&bytes);
-        if let Ok(view) = persist::read(&aligned)
-            && verify(view).is_ok()
-        {
-            let text = print(view);
-            assert_eq!(parse_in(&text, TestHeap).map(|it| print(it.view())).as_deref(), Ok(text.as_str()));
+        if let Ok(view) = persist::read(&aligned) {
+            if verify(view).is_ok() {
+                let text = print(view);
+                assert_eq!(parse_in(&text, TestHeap).map(|it| print(it.view())).as_deref(), Ok(text.as_str()));
+            }
         }
     });
 }

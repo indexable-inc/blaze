@@ -273,7 +273,10 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                         IntCond::Eq => a == b,
                         IntCond::Ne => a != b,
                         IntCond::Ult => a < b,
-                        _ => return Err("a condition the test's interpreter has not"),
+                        IntCond::Ule | IntCond::Ugt | IntCond::Uge
+                        | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
+                            return Err("a condition the test's interpreter has not");
+                        }
                     };
                     Some(Val::Int(u64::from(yes)))
                 }
@@ -357,9 +360,36 @@ fn run(world: &mut World, view: View<'_>, frame: &mut Frame, mut block: Block) -
                 }
                 Op::Resume => match get(frame, o.value())? {
                     Val::Int(EXCEPTION) => return Ok(Stop::Unwound),
-                    _ => return Err("a `resume` of something not the exception"),
+                    Val::Int(_) | Val::Ptr { .. } | Val::Undef => {
+                        return Err("a `resume` of something not the exception");
+                    }
                 },
-                _ => return Err("an operation the test's interpreter has not"),
+                Op::Param | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Mul | Op::Neg
+                | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not
+                | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+                | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin
+                | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+                | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
+                | Op::Bitrev | Op::Fcmp | Op::Select | Op::Sext | Op::Fpext | Op::Fptrunc | Op::FptoUi
+                | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul
+                | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+                | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+                | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume
+                | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+                | Op::DataAddr | Op::TlsAddr | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+                | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat
+                | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul
+                | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+                | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+                | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+                | Op::Scatter | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+                | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Unreachable
+                | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
+                | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
+                | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave
+                | Op::StackRestore => {
+                    return Err("an operation the test's interpreter has not");
+                }
             };
             if let Some(value) = made {
                 frame.values[inst] = Some(value);
@@ -384,7 +414,9 @@ fn direct(view: View<'_>, shape: Shape, upvars: [u64; 2], cancel: Option<u32>) -
                 world.trace.push(Event::Cancelled);
                 Ok(world.trace)
             }
-            _ => Err("an unresumed block that does not end in `cancelled`"),
+            Stop::Returned(_) | Stop::Suspended { .. } | Stop::Trapped(_) | Stop::Unwound => {
+                Err("an unresumed block that does not end in `cancelled`")
+            }
         };
     }
     let (mut polls, mut yields) = (1u64, 0u32);
@@ -445,7 +477,9 @@ fn machine<A: Allocator>(split: &Split<A>, upvars: [u64; 2], cancel: Option<u32>
                 world.trace.push(Event::Trap(code));
                 Ok(())
             }
-            _ => Err("a drop glue that does not return"),
+            Stop::Returned(_) | Stop::Suspended { .. } | Stop::Cancelled | Stop::Unwound => {
+                Err("a drop glue that does not return")
+            }
         }
     };
     if cancel == Some(0) {
@@ -862,14 +896,28 @@ fn random_body(t: &Tape) -> Result<Made, BuildError> {
     Ok(Made { func, shape: Shape { state_param: STATE as u32, prefix_size: PREFIX, prefix_align: 3, unresumed }, temps })
 }
 
+fn split_error(e: CoroutineError, view: View<'_>) -> Broke {
+    use crate::coroutine::CoroutineError as Error;
+    match e {
+        Error::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
+        Error::Verify(_) | Error::State { .. } | Error::Shape { .. } | Error::Refused { .. }
+        | Error::PointTwice { .. } | Error::PointRange { .. } | Error::CancelledOnResume { .. }
+        | Error::SuspendOnCancel { .. } | Error::ReturnOnCancel { .. } | Error::Spill { .. }
+        | Error::NotCarried { .. } | Error::TooLarge | Error::PastRegion { .. }
+        | Error::ValueAcrossSuspend { .. } | Error::RegionTag { .. } | Error::RegionAlign { .. }
+        | Error::UnnamedAcrossSuspend { .. } | Error::SlotName { .. } | Error::NameOutside { .. }
+        | Error::NamesOverlap { .. } | Error::Panics { .. } => {
+            Broke::Harness(format!("the pass refused: {e}\n{}", print(view)))
+        }
+    }
+}
+
 fn case(t: &Tape, plant: Plant) -> Result<(), Broke> {
     let made = random_body(t).map_err(|e| Broke::Harness(format!("the generator: {e}")))?;
     let view = made.func.view();
     let upvars = [t.below(50, "an upvar"), t.below(50, "an upvar")];
-    let split = split_planted(view, made.shape, plant, TestHeap).map_err(|e| match e {
-        CoroutineError::Output(..) => Broke::Oracle(format!("{e}\n{}", print(view))),
-        _ => Broke::Harness(format!("the pass refused: {e}\n{}", print(view))),
-    })?;
+    let split = split_planted(view, made.shape, plant, TestHeap)
+        .map_err(|e| split_error(e, view))?;
     for field in split.layout.fields.iter() {
         if let Saved::Slot(slot) = field.what {
             if made.temps.contains(&slot) {

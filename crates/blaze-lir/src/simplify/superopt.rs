@@ -513,8 +513,9 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut EGraph<A>) -> Option<u32> {
                 ENode::Unary(op, a) => {
                     let ra = eg.uf.find(a);
                     // Constant fold unary.
-                    if let Some(ca) = eg.classes.get(to_idx(ra)).and_then(|c| c.const_val) {
-                        let res = trunc_u64(unary(op, u128::from(ca), bits)) & mask;
+                    let ca = eg.classes.get(to_idx(ra)).and_then(|c| c.const_val);
+                    if let Some(value) = ca.and_then(|v| unary(op, u128::from(v), bits)) {
+                        let res = trunc_u64(value) & mask;
                         if let Some(c_id) = eg.add(ENode::Const(res), ty, bits) {
                             unions.push((cid_e, c_id));
                         }

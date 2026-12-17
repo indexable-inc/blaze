@@ -261,11 +261,16 @@ fn speculate_arm_inst<A: Allocator>(
     val_map: &[u32],
     func: &mut Func<A>,
     fixups: &mut Vec<ValFixup, A>,
-) -> u32 {
-    debug_assert!(is_speculable_pure(view.op(inst), Flags(at_u8(view.flags, inst))));
+) -> Result<u32, SimplifyError> {
+    let Some((op, &flags)) = view.checked_op(inst).zip(view.flags.get(inst)) else {
+        return Err(SimplifyError::Refused { inst, what: "invalid if-conversion arm instruction" });
+    };
+    if !is_speculable_pure(op, Flags(flags)) {
+        return Err(SimplifyError::Refused { inst, what: "unsafe speculation of an if-conversion arm" });
+    }
     let mapped = copy_remapped_with_fixups(view, inst, val_map, None, func, fixups);
     set_at(&mut func.flags, to_idx(mapped), Flags::NONE.0);
-    mapped
+    Ok(mapped)
 }
 
 #[inline]
@@ -874,7 +879,7 @@ fn emit_switch_head<A: Allocator + Copy>(
     fixups: &mut Vec<ValFixup, A>,
     func: &mut Func<A>,
     alloc: A,
-) {
+) -> Result<(), SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     // Inline each distinct arm's pure body once into `head`, stripping promise/hint flags so
@@ -885,7 +890,7 @@ fn emit_switch_head<A: Allocator + Copy>(
         let a_params = view.params(Block(arm));
         let aterm = ar.end.saturating_sub(1);
         for inst in a_params.end..aterm {
-            let mapped = speculate_arm_inst(view, inst, val_map, func, fixups);
+            let mapped = speculate_arm_inst(view, inst, val_map, func, fixups)?;
             set_at(val_map, inst, mapped);
         }
     }
@@ -995,6 +1000,7 @@ fn emit_switch_head<A: Allocator + Copy>(
     }
 
     push_jump_emit(ctx.func, sw.join, merged.as_slice(), ctx.fixups);
+    Ok(())
 }
 
 /// Remaps per-block PGO taken-permille biases across `dead` (`fold_trivial = true`) or
@@ -1119,7 +1125,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
 
             let (cond_old, join, t_args_old, e_args_old) = match pat {
                 IfPattern::Switch(sw) => {
-                    emit_switch_head(view, sw, &mut val_map, &mut fixups, &mut func, alloc);
+                    emit_switch_head(view, sw, &mut val_map, &mut fixups, &mut func, alloc)?;
                     continue;
                 }
                 IfPattern::DirectSelect { cond, join, .. } => {
@@ -1155,7 +1161,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, a_params.start + k, mapped);
                     }
                     for inst in a_params.end..aterm {
-                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups)?;
                         set_at(&mut val_map, inst, mapped);
                     }
                     let jat = to_idx(at_u32(view.data, aterm));
@@ -1193,7 +1199,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, t_params.start + k, mapped);
                     }
                     for inst in t_params.end..tterm {
-                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups)?;
                         set_at(&mut val_map, inst, mapped);
                     }
                     let er = view.block(Block(e_arm));
@@ -1208,7 +1214,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, e_params.start + k, mapped);
                     }
                     for inst in e_params.end..eterm {
-                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups)?;
                         set_at(&mut val_map, inst, mapped);
                     }
                     let tjat = to_idx(at_u32(view.data, tterm));

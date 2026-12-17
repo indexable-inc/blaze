@@ -37,6 +37,7 @@ use crate::{
     flags::{Flags, IntCond},
     func::{Block, BlockKind, Conv, Func, RefId, RefKind, SigId, SlotKind, Value},
     op::Op,
+    simplify::{SimplifyError, dce::ValFixup},
     ty::Ty,
 };
 
@@ -166,6 +167,20 @@ fn log2(bytes: u32) -> u8 {
     bytes.trailing_zeros() as u8
 }
 
+/// Select from a nonempty set of candidates. Only the caller's explicit choice
+/// of a new constant (or an empty set) should consume a constant draw.
+fn select_value(tape: &Tape, pool: &[(Value, Ty)], ty: Ty, odds: u64, new_at: u64) -> Result<Option<Value>, BuildError> {
+    let mut candidates = pool.iter().filter(|it| it.1 == ty);
+    let count = candidates.clone().count();
+    if count == 0 || tape.below(odds, "a new constant") == new_at {
+        return Ok(None);
+    }
+    let k = tape.below(count as u64, "which value") as usize;
+    candidates.nth(k)
+        .map(|&(value, _)| Some(value))
+        .ok_or_else(|| generation_error("selected value missing from typed pool"))
+}
+
 /// Builds one [`flat`] program.
 struct Flat<'v, A: Allocator + Copy> {
     vocab: &'v Vocab,
@@ -209,38 +224,38 @@ impl<A: Allocator + Copy> Flat<'_, A> {
     }
 
     /// A value of `ty` from the pool, or a new constant.
-    fn of(&mut self, tape: &Tape, ty: Ty) -> Value {
-        let found = self.pool.iter().filter(|it| it.1 == ty).count();
-        match found == 0 || tape.below(8, "a new constant") == 0 {
-            true => self.constant(tape, ty),
-            false => {
-                let k = tape.below(found as u64, "which value") as usize;
-                self.pool.iter().filter(|it| it.1 == ty).nth(k).map(|it| it.0).expect("k is below the count")
-            }
+    fn of(&mut self, tape: &Tape, ty: Ty) -> Result<Value, BuildError> {
+        match select_value(tape, &self.pool, ty, 8, 0)? {
+            Some(value) => Ok(value),
+            None => Ok(self.constant(tape, ty)),
         }
     }
 
     /// Any integer of the pool, or a new constant.
-    fn any(&mut self, tape: &Tape) -> Value {
+    fn any(&mut self, tape: &Tape) -> Result<Value, BuildError> {
         match self.pool.is_empty() {
             true => {
                 let ty = self.ty(tape, "type");
-                self.constant(tape, ty)
+                Ok(self.constant(tape, ty))
             }
-            false => self.pool[tape.below(self.pool.len() as u64, "which value") as usize].0,
+            false => {
+                let k = tape.below(self.pool.len() as u64, "which value") as usize;
+                self.pool.get(k).map(|it| it.0)
+                    .ok_or_else(|| generation_error("selected value missing from pool"))
+            }
         }
     }
 
-    fn cond(&mut self, tape: &Tape) -> Value {
-        let a = self.any(tape);
-        let b = self.of(tape, self.b.ty(a));
+    fn cond(&mut self, tape: &Tape) -> Result<Value, BuildError> {
+        let a = self.any(tape)?;
+        let b = self.of(tape, self.b.ty(a))?;
         let cond = *tape.one_of(&IntCond::ALL, "condition");
         let cond = self.b.icmp(cond, a, b);
-        self.keep(cond)
+        Ok(self.keep(cond))
     }
 
     /// One operation of the block's body.
-    fn op(&mut self, tape: &Tape) {
+    fn op(&mut self, tape: &Tape) -> Result<(), BuildError> {
         match *tape.one_of(self.vocab.draws, "operation") {
             Draw::Const => {
                 let ty = self.ty(tape, "constant type");
@@ -248,9 +263,9 @@ impl<A: Allocator + Copy> Flat<'_, A> {
             }
             Draw::Binary => {
                 let op = *tape.one_of(self.vocab.binary, "binary");
-                let a = self.any(tape);
+                let a = self.any(tape)?;
                 let ty = self.b.ty(a);
-                let mut b = self.of(tape, ty);
+                let mut b = self.of(tape, ty)?;
                 let divides = matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem);
                 if divides && tape.below(8, "a zero divisor may stay") != 0 {
                     let one = self.b.iconst(ty, 1);
@@ -261,34 +276,34 @@ impl<A: Allocator + Copy> Flat<'_, A> {
             }
             Draw::Unary => {
                 let op = *tape.one_of(self.vocab.unary, "unary");
-                let a = self.any(tape);
+                let a = self.any(tape)?;
                 let value = self.b.unary(op, Flags::NONE, a);
                 self.keep(value);
             }
             Draw::Overflow => {
                 let op = *tape.one_of(&OVERFLOW, "overflow");
-                let a = self.any(tape);
-                let b = self.of(tape, self.b.ty(a));
+                let a = self.any(tape)?;
+                let b = self.of(tape, self.b.ty(a))?;
                 let pair = self.b.overflow(op, a, b);
                 let (value, flag) = (self.b.project(pair, 0), self.b.project(pair, 1));
                 self.keep(value);
                 self.keep(flag);
             }
             Draw::Cmp => {
-                self.cond(tape);
+                self.cond(tape)?;
             }
             Draw::Select => {
-                let cond = self.of(tape, Ty::I1);
-                let a = self.any(tape);
-                let b = self.of(tape, self.b.ty(a));
+                let cond = self.of(tape, Ty::I1)?;
+                let a = self.any(tape)?;
+                let b = self.of(tape, self.b.ty(a))?;
                 let value = self.b.select(Flags::NONE, cond, a, b);
                 self.keep(value);
             }
             Draw::Convert => {
-                let a = self.any(tape);
+                let a = self.any(tape)?;
                 let (from, to) = (self.b.ty(a), self.ty(tape, "conversion type"));
                 let op = match (to.bits(64), from.bits(64)) {
-                    (to, from) if to == from => return,
+                    (to, from) if to == from => return Ok(()),
                     (to, from) if to < from => Op::Trunc,
                     _ if tape.bool("sign") => Op::Sext,
                     _ => Op::Zext,
@@ -297,7 +312,7 @@ impl<A: Allocator + Copy> Flat<'_, A> {
                 self.keep(value);
             }
             Draw::Freeze => {
-                let a = self.any(tape);
+                let a = self.any(tape)?;
                 let value = self.b.unary(Op::Freeze, Flags::NONE, a);
                 self.keep(value);
             }
@@ -311,12 +326,13 @@ impl<A: Allocator + Copy> Flat<'_, A> {
             Draw::Store => {
                 let ty = *tape.one_of(self.vocab.stored, "store type");
                 let size = ty.bits(64) / 8;
-                let value = self.of(tape, ty);
+                let value = self.of(tape, ty)?;
                 let at = size * tape.below(u64::from(DATA / size), "store offset") as u32;
                 let attrs = MemAttrs::aligned(log2(size));
                 self.b.store(Flags::NONE, value, self.data, at as i32, attrs);
             }
         }
+        Ok(())
     }
 
     /// Mixes what the block made into the accumulator: `acc = (acc ^ v) * MIX` for each.
@@ -348,14 +364,14 @@ impl<A: Allocator + Copy> Flat<'_, A> {
     }
 
     /// The arguments block `to` takes, from the pool.
-    fn args(&mut self, tape: &Tape, to: usize) -> Vec<Value, A> {
+    fn args(&mut self, tape: &Tape, to: usize) -> Result<Vec<Value, A>, BuildError> {
         let tys = self.block_params[to].clone();
         let mut args = Vec::with_capacity_in(tys.len(), self.alloc);
         for ty in tys {
-            let value = self.of(tape, ty);
+            let value = self.of(tape, ty)?;
             args.push(value);
         }
-        args
+        Ok(args)
     }
 
     /// A forward target of block `from`. The first edge of a block whose next block nothing
@@ -371,7 +387,7 @@ impl<A: Allocator + Copy> Flat<'_, A> {
     }
 
     /// Block `at`, after its parameters and counter: its body and its end.
-    fn block(&mut self, tape: &Tape, at: usize) {
+    fn block(&mut self, tape: &Tape, at: usize) -> Result<(), BuildError> {
         let last = at + 1 == self.blocks.len();
         let counted = match self.loops[at] {
             true => {
@@ -389,47 +405,47 @@ impl<A: Allocator + Copy> Flat<'_, A> {
         };
         let ops = tape.int_in(0usize..=12, "operations");
         for _ in 0..ops {
-            self.op(tape);
+            self.op(tape)?;
         }
         let acc = self.mix();
         if last {
             self.b.ret(&[acc]);
-            return;
+            return Ok(());
         }
         if let Some(again) = counted {
             // The back edge passes the block's own parameters, shuffled: what a swap is.
-            let (back, on) = (self.args(tape, at), self.forward(tape, at, true));
-            let forth = self.args(tape, on);
+            let (back, on) = (self.args(tape, at)?, self.forward(tape, at, true));
+            let forth = self.args(tape, on)?;
             let (this, next) = (self.blocks[at], self.blocks[on]);
             self.b.br(Flags::NONE, again, (this, &back[..]), (next, &forth[..]));
-            return;
+            return Ok(());
         }
         // A trap only where the next block has a predecessor already.
         match tape.below(8, "terminator") {
             0 if self.reached[at + 1] => self.b.trap(tape.int_in(0u32..=3, "trap code")),
             0..=3 => {
                 let on = self.forward(tape, at, true);
-                let args = self.args(tape, on);
+                let args = self.args(tape, on)?;
                 self.b.jump((self.blocks[on], &args[..]));
             }
             4..=5 => {
-                let cond = self.of(tape, Ty::I1);
+                let cond = self.of(tape, Ty::I1)?;
                 let (a, b) = (self.forward(tape, at, true), self.forward(tape, at, false));
-                let (then, otherwise) = (self.args(tape, a), self.args(tape, b));
+                let (then, otherwise) = (self.args(tape, a)?, self.args(tape, b)?);
                 self.b.br(Flags::NONE, cond, (self.blocks[a], &then[..]), (self.blocks[b], &otherwise[..]));
             }
             _ => {
                 let ty = *tape.one_of(self.vocab.stored, "scrutinee type");
-                let scrutinee = self.of(tape, ty);
+                let scrutinee = self.of(tape, ty)?;
                 let default = self.forward(tape, at, true);
-                let default_args = self.args(tape, default);
+                let default_args = self.args(tape, default)?;
                 let cases = tape.int_in(0usize..=3, "cases");
                 let mut targets: Vec<(u128, usize, Vec<Value, A>), A> = Vec::with_capacity_in(cases, self.alloc);
                 for case in 0..cases {
                     let on = self.forward(tape, at, false);
                     // Small, distinct case values, so drawn scrutinees meet them.
                     let value = case as u128 * 3 + tape.below(3, "case") as u128;
-                    let args = self.args(tape, on);
+                    let args = self.args(tape, on)?;
                     targets.push((value, on, args));
                 }
                 let mut cases: Vec<(u128, (Block, &[Value])), A> = Vec::with_capacity_in(targets.len(), self.alloc);
@@ -439,6 +455,7 @@ impl<A: Allocator + Copy> Flat<'_, A> {
                 self.b.switch(scrutinee, (self.blocks[default], &default_args[..]), &cases);
             }
         }
+        Ok(())
     }
 }
 
@@ -456,6 +473,33 @@ const OVERFLOW: [Op; 6] = [
 /// operations, forward edges plus counted self-loops (a counter in a stack slot, run at most 6
 /// times), every value mixed into an accumulator slot the last block returns.
 pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result<(Func<A>, Vec<Val, A>), BuildError> {
+    // Switch terminators draw from stored even in a vocabulary without loads or stores.
+    if vocab.ints.is_empty() || vocab.stored.is_empty() || vocab.draws.is_empty()
+        || (vocab.draws.contains(&Draw::Binary) && vocab.binary.is_empty())
+        || (vocab.draws.contains(&Draw::Unary) && vocab.unary.is_empty())
+    {
+        return Err(generation_error("empty selectable list in flat vocabulary"));
+    }
+    if vocab.draws.contains(&Draw::Binary) && vocab.binary.iter().any(|op| !FULL.binary.contains(op)) {
+        return Err(generation_error("invalid binary integer operation in flat vocabulary"));
+    }
+    if vocab.draws.contains(&Draw::Unary)
+        && vocab.unary.iter().any(|op| *op != Op::Freeze && !FULL.unary.contains(op))
+    {
+        return Err(generation_error("invalid unary integer operation in flat vocabulary"));
+    }
+    if vocab.most_params > u16::MAX as usize {
+        return Err(BuildError::Full { table: "parameters of a signature" });
+    }
+    for &ty in vocab.ints.iter().chain(vocab.stored) {
+        let bits = ty.bits(64);
+        if bits > 128 || Ty::int(bits) != Some(ty) {
+            return Err(generation_error("flat values require scalar integers up to 128 bits"));
+        }
+    }
+    if vocab.stored.iter().any(|ty| ty.bits(64) % 8 != 0) {
+        return Err(generation_error("flat memory accesses require whole bytes"));
+    }
     let drawn = tape.vec(0..=vocab.most_params, "parameters", |tape| *tape.one_of(vocab.ints, "parameter"));
     let mut params: Vec<Ty, A> = Vec::with_capacity_in(drawn.len(), alloc);
     params.extend(drawn.iter().copied());
@@ -529,7 +573,7 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
         first
     };
     g.made.extend(first);
-    g.block(tape, 0);
+    g.block(tape, 0)?;
     // What the entry block made dominates every block after it.
     g.entry = g.pool.clone();
     for at in 1..n {
@@ -542,9 +586,11 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
             g.pool.push((value, ty));
             g.made.push(value);
         }
-        g.block(tape, at);
+        g.block(tape, at)?;
     }
-    debug_assert!(g.reached.iter().all(|&it| it), "a block no edge reaches");
+    if !g.reached.iter().all(|&it| it) {
+        return Err(generation_error("a block no edge reaches"));
+    }
     Ok((g.b.finish_checked()?, args))
 }
 
@@ -825,14 +871,10 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     }
 
     /// A value of `ty` from the pool, or a new constant.
-    fn of(&mut self, ty: Ty) -> Value {
-        let found = self.pool.iter().filter(|it| it.1 == ty).count();
-        match found == 0 || self.tape.below(6, "a new constant") == 5 {
-            true => self.constant(ty),
-            false => {
-                let k = self.tape.below(found as u64, "which value") as usize;
-                self.pool.iter().filter(|it| it.1 == ty).nth(k).map(|it| it.0).expect("k is below the count")
-            }
+    fn of(&mut self, ty: Ty) -> Result<Value, BuildError> {
+        match select_value(self.tape, &self.pool, ty, 6, 5)? {
+            Some(value) => Ok(value),
+            None => Ok(self.constant(ty)),
         }
     }
 
@@ -872,18 +914,18 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         self.acc = self.b.binary(Op::Mul, Flags::NONE, xored, mix);
     }
 
-    fn cond(&mut self) -> Value {
+    fn cond(&mut self) -> Result<Value, BuildError> {
         let ty = self.int_ty("compared type");
-        let (a, b) = (self.of(ty), self.of(ty));
+        let (a, b) = (self.of(ty)?, self.of(ty)?);
         let cond = *self.tape.one_of(&IntCond::ALL, "condition");
         let c = self.b.icmp(cond, a, b);
-        self.keep(c)
+        Ok(self.keep(c))
     }
 
     /// An address into `mem` or `alias` for an access of `size` bytes and its constant
     /// offset; the two bases are the same bytes 8 apart, and a dynamic part `(v & 3) * 8` may
     /// make two accesses meet only at run time.
-    fn address(&mut self, size: u32) -> (Value, i32) {
+    fn address(&mut self, size: u32) -> Result<(Value, i32), BuildError> {
         let (base, room) = match self.tape.coin("through the alias") {
             false => (self.mem, MEM_BYTES),
             true => {
@@ -896,7 +938,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             false => base,
             true => {
                 self.tape.reach(Shape::DynamicOffset);
-                let v = self.of(Ty::I64);
+                let v = self.of(Ty::I64)?;
                 let three = self.b.iconst(Ty::I64, 3);
                 let low = self.b.binary(Op::And, Flags::NONE, v, three);
                 let eight = self.b.iconst(Ty::I64, 8);
@@ -904,17 +946,17 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.b.ptr_add(Flags::NONE, base, off)
             }
         };
-        (base, offset as i32)
+        Ok((base, offset as i32))
     }
 
     /// One straight-line operation.
-    fn op(&mut self) {
+    fn op(&mut self) -> Result<(), BuildError> {
         match self.tape.below(10, "operation") {
             0 => {
                 let ty = self.int_ty("binary type");
                 let op = *self.tape.one_of(&PASS_BINARY, "binary");
-                let a = self.of(ty);
-                let mut b = if self.tape.below(8, "self-operand") == 0 { a } else { self.of(ty) };
+                let a = self.of(ty)?;
+                let mut b = if self.tape.below(8, "self-operand") == 0 { a } else { self.of(ty)? };
                 let divides = matches!(op, Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem);
                 if divides && self.tape.below(8, "a zero divisor may stay") != 7 {
                     let one = self.b.iconst(ty, 1);
@@ -927,7 +969,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             1 => {
                 let ty = self.int_ty("unary type");
                 let op = *self.tape.one_of(&[Op::Neg, Op::Not, Op::Clz, Op::Ctz, Op::Popcnt, Op::Bswap], "unary");
-                let a = self.of(ty);
+                let a = self.of(ty)?;
                 let v = self.b.unary(op, Flags::NONE, a);
                 self.keep(v);
                 self.mix(v);
@@ -935,7 +977,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             2 => {
                 let ty = self.int_ty("overflow type");
                 let op = *self.tape.one_of(&OVERFLOW, "overflow");
-                let (a, b) = (self.of(ty), self.of(ty));
+                let (a, b) = (self.of(ty)?, self.of(ty)?);
                 let pair = self.b.overflow(op, a, b);
                 let (value, flag) = (self.b.project(pair, 0), self.b.project(pair, 1));
                 self.keep(value);
@@ -943,9 +985,9 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 self.mix(flag);
             }
             3 => {
-                let c = self.cond();
+                let c = self.cond()?;
                 let ty = self.int_ty("selected type");
-                let (a, b) = (self.of(ty), self.of(ty));
+                let (a, b) = (self.of(ty)?, self.of(ty)?);
                 let v = self.b.select(Flags::NONE, c, a, b);
                 self.keep(v);
                 self.mix(v);
@@ -953,9 +995,9 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             4 => {
                 let from = self.int_ty("converted type");
                 let to = self.int_ty("conversion type");
-                let a = self.of(from);
+                let a = self.of(from)?;
                 let op = match (to.bits(64), from.bits(64)) {
-                    (to, from) if to == from => return,
+                    (to, from) if to == from => return Ok(()),
                     (to, from) if to < from => Op::Trunc,
                     _ if self.tape.coin("sign") => Op::Sext,
                     _ => Op::Zext,
@@ -967,7 +1009,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 let raw_ty = self.int_ty("load type");
                 let ty = if raw_ty == Ty::I1 { Ty::I8 } else { raw_ty };
                 let size = ty.bits(64) / 8;
-                let (ptr, offset) = self.address(size);
+                let (ptr, offset) = self.address(size)?;
                 let v = self.b.load(ty, Flags::NONE, ptr, offset, mem_align(size));
                 self.keep(v);
                 self.mix(v);
@@ -976,38 +1018,42 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 let raw_ty = self.int_ty("store type");
                 let ty = if raw_ty == Ty::I1 { Ty::I8 } else { raw_ty };
                 let size = ty.bits(64) / 8;
-                let v = match self.tape.coin("store the running result") {
-                    true if ty == Ty::I64 => self.acc,
-                    _ => self.of(ty),
+                let v = if self.tape.coin("store the running result") && ty == Ty::I64 {
+                    self.acc
+                } else {
+                    self.of(ty)?
                 };
-                let (ptr, offset) = self.address(size);
+                let (ptr, offset) = self.address(size)?;
                 self.b.store(Flags::NONE, v, ptr, offset, mem_align(size));
             }
             _ => {
-                let c = self.cond();
+                let c = self.cond()?;
                 self.mix(c);
             }
         }
+        Ok(())
     }
 
-    fn straight(&mut self) {
+    fn straight(&mut self) -> Result<(), BuildError> {
         let ops = self.tape.int_in(0usize..=6, "operations");
         for _ in 0..ops {
-            self.op();
+            self.op()?;
         }
+        Ok(())
     }
 
     /// One to three regions in sequence.
-    fn seq(&mut self, depth: u32) {
+    fn seq(&mut self, depth: u32) -> Result<(), BuildError> {
         let n = self.tape.int_in(1usize..=3, "regions");
         for _ in 0..n {
-            self.region(depth);
+            self.region(depth)?;
         }
+        Ok(())
     }
 
     /// One region at loop depth `depth`: it starts and ends in the block being built, taking
     /// `acc` and leaving its successor in `acc`.
-    fn region(&mut self, depth: u32) {
+    fn region(&mut self, depth: u32) -> Result<(), BuildError> {
         if self.regions == 0 {
             return self.straight();
         }
@@ -1025,23 +1071,23 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     }
 
     /// A value made here and used only as a block argument of the edge that follows.
-    fn edge_value(&mut self) -> Value {
-        let a = self.of(Ty::I64);
+    fn edge_value(&mut self) -> Result<Value, BuildError> {
+        let a = self.of(Ty::I64)?;
         let k = self.constant(Ty::I64);
         let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::Mul, Op::Sub], "edge value op");
-        self.b.binary(op, Flags::NONE, a, k)
+        Ok(self.b.binary(op, Flags::NONE, a, k))
     }
 
     /// `if c { .. } else { .. }` (or a triangle with no else) joining in `join(acc, v)`, `v` a
     /// value each side passes only on its edge.
-    fn diamond(&mut self, depth: u32) {
+    fn diamond(&mut self, depth: u32) -> Result<(), BuildError> {
         let c = match self.tape.below(6, "a constant condition") {
             0 => {
                 self.tape.reach(Shape::ConstantCondition);
                 let taken = u128::from(self.tape.coin("the constant"));
                 self.b.iconst(Ty::I1, taken)
             }
-            _ => self.cond(),
+            _ => self.cond()?,
         };
         let triangle = self.tape.coin("a triangle");
         self.tape.reach(if triangle { Shape::Triangle } else { Shape::Diamond });
@@ -1049,14 +1095,14 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             self.tape.reach(Shape::NarrowBitwiseReduction);
             let rty = *self.tape.one_of(&[Ty::I1, Ty::I8, Ty::I16], "narrow reduction type");
             let rop = *self.tape.one_of(&[Op::And, Op::Or, Op::Xor, Op::Add], "narrow reduction op");
-            let acc0_n = self.of(rty);
+            let acc0_n = self.of(rty)?;
             let then = self.b.create_block(BlockKind::Normal);
             let join = self.b.create_block(BlockKind::Normal);
             let mark = self.pool.len();
             if triangle {
                 self.b.br(Flags::NONE, c, (then, &[]), (join, &[acc0_n]));
                 self.b.begin(then);
-                let rhs = self.of(rty);
+                let rhs = self.of(rty)?;
                 let upd = self.b.binary(rop, Flags::NONE, acc0_n, rhs);
                 self.b.jump((join, &[upd]));
                 self.pool.truncate(mark);
@@ -1064,12 +1110,12 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 let other = self.b.create_block(BlockKind::Normal);
                 self.b.br(Flags::NONE, c, (then, &[]), (other, &[]));
                 self.b.begin(then);
-                let rhs1 = self.of(rty);
+                let rhs1 = self.of(rty)?;
                 let upd1 = self.b.binary(rop, Flags::NONE, acc0_n, rhs1);
                 self.b.jump((join, &[upd1]));
                 self.pool.truncate(mark);
                 self.b.begin(other);
-                let rhs2 = self.of(rty);
+                let rhs2 = self.of(rty)?;
                 let upd2 = self.b.binary(rop, Flags::NONE, acc0_n, rhs2);
                 self.b.jump((join, &[upd2]));
                 self.pool.truncate(mark);
@@ -1078,14 +1124,14 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             let joined = self.b.param(rty);
             self.keep(joined);
             self.mix(joined);
-            return;
+            return Ok(());
         }
         // One value made before the branch passed by every edge into the join: a parameter
         // that is a copy.
         let shared = match self.tape.below(4, "one value on every edge") {
             0 => {
                 self.tape.reach(Shape::SameOnEveryEdge);
-                Some(self.edge_value())
+                Some(self.edge_value()?)
             }
             _ => None,
         };
@@ -1098,7 +1144,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             None => {
                 let v = match shared {
                     Some(v) => v,
-                    None => self.edge_value(),
+                    None => self.edge_value()?,
                 };
                 self.b.br(Flags::NONE, c, (then, &[]), (join, &[acc0, v]));
             }
@@ -1106,12 +1152,12 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         for arm in [Some(then), other].into_iter().flatten() {
             self.b.begin(arm);
             match self.tape.coin("a nested region") {
-                true => self.region(depth),
-                false => self.straight(),
+                true => self.region(depth)?,
+                false => self.straight()?,
             }
             let v = match shared {
                 Some(v) => v,
-                None => self.edge_value(),
+                None => self.edge_value()?,
             };
             self.b.jump((join, &[self.acc, v]));
             self.pool.truncate(mark);
@@ -1124,6 +1170,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             self.keep(v);
             self.mix(v);
         }
+        Ok(())
     }
 
     /// Notes a loop of `kind` at `depth` whose value leaves it by `exit_style`.
@@ -1149,7 +1196,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
     /// (nested regions, loops to depth 3), one or two latches or a `break` exit carrying a body
     /// value, and an exit that takes the header's `acc` as an argument, reads it as an operand,
     /// or passes it on its own `jump` (the `rotate_loops` shape of 2026-11-28).
-    fn top_tested_loop(&mut self, depth: u32) {
+    fn top_tested_loop(&mut self, depth: u32) -> Result<(), BuildError> {
         let bound = self.bound();
         let shape = self.tape.below(3, "loop shape: plain, break, two latches");
         let exit_style = self.tape.below(3, "exit: argument, operand, jump argument");
@@ -1177,7 +1224,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         let join = self.b.create_block(BlockKind::Normal);
         let (mark, bounds_mark) = (self.pool.len(), self.bounds.len());
         let zero = self.b.iconst(Ty::I64, 0);
-        let c0 = self.of(cty);
+        let c0 = self.of(cty)?;
         match carried {
             true => self.b.jump((header, &[zero, self.acc, c0])),
             false => self.b.jump((header, &[zero, self.acc])),
@@ -1199,7 +1246,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         self.b.begin(body);
         self.acc = a;
         self.bounds.push(i);
-        self.seq(depth + 1);
+        self.seq(depth + 1)?;
         // The carried value changes each iteration, or (an invariant parameter, a copy of its
         // entry value) is passed back as it came.
         let c2 = match c {
@@ -1284,12 +1331,13 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         self.pool.truncate(mark);
         self.b.begin(join);
         self.acc = self.b.param(Ty::I64);
+        Ok(())
     }
 
     /// `do { body; i += 1 } while i < bound` over `header(i, acc)`: the latch is the body's
     /// last block, and the exit takes the latch's `acc` as an argument, reads it, or passes
     /// it on its own `jump`.
-    fn bottom_tested_loop(&mut self, depth: u32) {
+    fn bottom_tested_loop(&mut self, depth: u32) -> Result<(), BuildError> {
         let bound = self.bound();
         let exit_style = self.tape.below(3, "exit: argument, operand, jump argument");
         self.loop_shape(Shape::BottomTestedLoop, depth, exit_style);
@@ -1307,7 +1355,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         self.keep(a);
         self.acc = a;
         self.bounds.push(i);
-        self.seq(depth + 1);
+        self.seq(depth + 1)?;
         let one = self.b.iconst(Ty::I64, 1);
         let i2 = self.b.binary(Op::Add, Flags::NONE, i, one);
         let again = self.b.icmp(IntCond::Ult, i2, bound);
@@ -1334,13 +1382,14 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         self.pool.truncate(mark);
         self.b.begin(join);
         self.acc = self.b.param(Ty::I64);
+        Ok(())
     }
 
     /// `if idx < 8 { arr[idx] .. } else { log(trace, idx); trap }`, the index usually masked
     /// into bounds (so the check is redundant and a pass may drop or hoist it), sometimes not.
-    fn checked_access(&mut self) {
+    fn checked_access(&mut self) -> Result<(), BuildError> {
         self.tape.reach(Shape::CheckedAccess);
-        let raw = self.of(Ty::I64);
+        let raw = self.of(Ty::I64)?;
         let idx = match self.tape.below(4, "an index that may be out of bounds") {
             3 => {
                 self.tape.reach(Shape::UncheckedIndex);
@@ -1367,13 +1416,14 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         if self.tape.coin("store back") {
             self.b.store(Flags::NONE, self.acc, p, 0, MemAttrs::aligned(3));
         }
+        Ok(())
     }
 
     /// Dispatch on `s` (`i1`, `i8`, `i16`, or `i64`) into two to eight arms and a default, joining
     /// in `join(acc)` (or a narrow join param): a `switch`, or a chain of `br (s == k)` (what a
     /// `match` lowers to before a pass makes it a switch, and what an interpreter's dispatch looks
     /// like).
-    fn dispatch(&mut self, depth: u32) {
+    fn dispatch(&mut self, depth: u32) -> Result<(), BuildError> {
         let narrow = self.tape.coin("narrow switch scrutinee");
         let sty = if narrow {
             self.tape.reach(Shape::NarrowSwitch);
@@ -1382,9 +1432,9 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             Ty::I64
         };
         let s = if sty == Ty::I1 {
-            self.of(Ty::I1)
+            self.of(Ty::I1)?
         } else {
-            let s0 = self.of(sty);
+            let s0 = self.of(sty)?;
             let seven = self.b.iconst(sty, 7);
             self.b.binary(Op::And, Flags::NONE, s0, seven)
         };
@@ -1403,7 +1453,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
         let narrow_join = narrow && self.tape.coin("narrow switch join");
         let (jty, base_j) = if narrow_join {
             let jt = *self.tape.one_of(&[Ty::I1, Ty::I8, Ty::I16], "narrow switch join type");
-            let bj = self.of(jt);
+            let bj = self.of(jt)?;
             (jt, bj)
         } else {
             (Ty::I64, self.acc)
@@ -1452,7 +1502,7 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                 let op = *self.tape.one_of(&[Op::Add, Op::Xor, Op::Mul, Op::Sub], "arm op");
                 self.acc = self.b.binary(op, Flags::NONE, self.acc, kv);
                 if self.tape.coin("a nested region in the arm") {
-                    self.region(depth);
+                    self.region(depth)?;
                 }
                 self.b.jump((join, &[self.acc]));
                 self.pool.truncate(mark);
@@ -1463,22 +1513,23 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             self.b.begin(join);
             self.acc = self.b.param(Ty::I64);
         }
+        Ok(())
     }
 
     /// A call of the pure callee (direct or indirect), of the impure one (into the trace, or into
     /// `mem`, which then aliases every access), or both.
-    fn calls(&mut self) {
+    fn calls(&mut self) -> Result<(), BuildError> {
         let which = self.tape.below(4, "calls: pure, indirect, impure, both");
         if which == 0 || which == 3 {
             self.tape.reach(Shape::PureCall);
-            let (x, y) = (self.of(Ty::I64), self.of(Ty::I64));
+            let (x, y) = (self.of(Ty::I64)?, self.of(Ty::I64)?);
             let r = self.b.call(Flags::NONE, PURE_REF, self.pure_sig, &[x, y]);
             self.keep(r);
             self.mix(r);
         }
         if which == 1 || (which == 3 && self.tape.coin("also indirect call")) {
             self.tape.reach(Shape::IndirectCall);
-            let (x, y) = (self.of(Ty::I64), self.of(Ty::I64));
+            let (x, y) = (self.of(Ty::I64)?, self.of(Ty::I64)?);
             let fp = self.b.func_addr(PURE_REF);
             let r = self.b.call_indirect(Flags::NONE, fp, self.pure_sig, &[x, y]);
             self.keep(r);
@@ -1495,18 +1546,19 @@ impl<A: Allocator + Copy> Structured<'_, A> {
                     self.mem
                 }
             };
-            let x = self.of(Ty::I64);
+            let x = self.of(Ty::I64)?;
             let r = self.b.call(Flags::NONE, LOG_REF, self.log_sig, &[into, x]);
             self.keep(r);
             self.mix(r);
         }
+        Ok(())
     }
 
     /// `jump next(acc, v)` with `v` made here and read nowhere but on the edge; `next` reads
     /// its parameter or leaves it dead.
-    fn edge_hop(&mut self) {
+    fn edge_hop(&mut self) -> Result<(), BuildError> {
         self.tape.reach(Shape::EdgeHop);
-        let v = self.edge_value();
+        let v = self.edge_value()?;
         let next = self.b.create_block(BlockKind::Normal);
         self.b.jump((next, &[self.acc, v]));
         self.b.begin(next);
@@ -1516,7 +1568,12 @@ impl<A: Allocator + Copy> Structured<'_, A> {
             self.keep(p);
             self.mix(p);
         }
+        Ok(())
     }
+}
+
+fn generation_error(rule: &'static str) -> BuildError {
+    BuildError::Verify(crate::VerifyError { at: crate::verify::At::Func, rule })
 }
 
 /// Reorders blocks `1..blocks` of `func` according to `order` (a permutation of `0..blocks` with
@@ -1530,12 +1587,18 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
     let view = func.view();
     let blocks = view.blocks();
     let len = view.len();
-    debug_assert_eq!(order.len(), blocks);
-    debug_assert_eq!(order.first().copied(), Some(0));
+    if order.len() != blocks || order.first().copied() != Some(0) {
+        return Err(generation_error("invalid block permutation length or entry"));
+    }
 
-    let mut blk_map = crate::simplify::dce::filled(blocks, 0u32, &alloc);
+    let mut blk_map = crate::simplify::dce::filled(blocks, crate::simplify::dce::NONE, &alloc);
     for (new_idx, &old_blk) in order.iter().enumerate() {
-        blk_map[old_blk as usize] = new_idx as u32;
+        let slot = blk_map.get_mut(old_blk as usize)
+            .ok_or(BuildError::NoSuchBlock { block: Block(old_blk) })?;
+        if *slot != crate::simplify::dce::NONE {
+            return Err(BuildError::Begun { block: Block(old_blk) });
+        }
+        *slot = new_idx as u32;
     }
 
     let mut out = view.to_func_in(alloc);
@@ -1550,11 +1613,13 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
     out.block_kinds.clear();
 
     let mut val_map = crate::simplify::dce::filled(len, crate::simplify::dce::NONE, &alloc);
-    let mut fixups: Vec<crate::simplify::dce::ValFixup, A> = Vec::new_in(alloc);
+    let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for &old_blk in order {
         out.block_starts.push(out.ops.len() as u32);
-        out.block_kinds.push(view.block_kinds[old_blk as usize]);
+        let &kind = view.block_kinds.get(old_blk as usize)
+            .ok_or_else(|| generation_error("missing block kind in permutation"))?;
+        out.block_kinds.push(kind);
         for inst in view.block(Block(old_blk)) {
             let mapped = crate::simplify::dce::copy_remapped_with_fixups(
                 &view,
@@ -1567,8 +1632,30 @@ fn permute_non_entry_blocks<A: Allocator + Copy>(
             val_map[inst] = mapped;
         }
     }
-    if crate::simplify::dce::apply_val_fixups(&mut out, &val_map, &fixups, "permute_non_entry_blocks").is_err() {
-        unreachable!("every block of `view` was emitted in `permute_non_entry_blocks`");
+    for fixup in fixups.iter() {
+        crate::simplify::dce::apply_val_fixups(
+            &mut out,
+            &val_map,
+            core::slice::from_ref(fixup),
+            "unmapped operand in block permutation",
+        )
+        .map_err(|error| match error {
+            SimplifyError::Build(error) => error,
+            SimplifyError::Verify(error) => BuildError::Verify(error),
+            SimplifyError::Refused { inst, what } => {
+                let table = match fixup {
+                    ValFixup::Data { .. } => "data",
+                    ValFixup::Extra { .. } => "extra",
+                };
+                match u32::try_from(inst) {
+                    Ok(row) => BuildError::Verify(crate::VerifyError {
+                        at: crate::verify::At::Row { table, row },
+                        rule: what,
+                    }),
+                    Err(_) => BuildError::Full { table },
+                }
+            }
+        })?;
     }
     crate::verify::verify_in(out.view(), alloc).map_err(BuildError::Verify)?;
     Ok(out)
@@ -1583,7 +1670,9 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
     // The references first, so they are rows 0 and 1 (`PURE_REF`, `LOG_REF`).
     let pure_ref = b.reference(RefKind::Func, 0);
     let log_ref = b.reference(RefKind::Func, 1);
-    debug_assert!(pure_ref == PURE_REF && log_ref == LOG_REF, "the callees' reference rows");
+    if pure_ref != PURE_REF || log_ref != LOG_REF {
+        return Err(generation_error("unexpected callee reference rows"));
+    }
     let (pure_sig, log_sig) = pass_sigs(&mut b);
     let params = [Param::of(PASS_PARAMS[0]), Param::of(PASS_PARAMS[1]), Param::of(PASS_PARAMS[2])];
     let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I64)]);
@@ -1654,7 +1743,7 @@ pub fn pass_input<A: Allocator + Copy>(tape: &Tape, alloc: A) -> Result<PassInpu
         log_sig,
     };
     g.mix(x);
-    g.seq(0);
+    g.seq(0)?;
     // The return: the memory image and the trace, word by word, into the result.
     for k in 0..MEM_BYTES / 8 {
         let w = g.b.load(Ty::I64, Flags::NONE, g.mem, 8 * k as i32, MemAttrs::aligned(3));

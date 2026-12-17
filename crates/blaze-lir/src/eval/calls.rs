@@ -66,7 +66,7 @@ pub(super) enum Resume<A: Allocator> {
 
 /// Runs `view`, the body `root`, from its entry block with `args` for its parameters, at most
 /// `fuel` instructions over every frame, following each direct `call` whose callee `bodies`
-/// gives, every buffer in `alloc`. Each body must be verified (`crate::verify`).
+/// gives, every buffer in `alloc`. Verify each body before reading its layout.
 pub fn run_calls_in<A: Allocator + Clone>(
     view: View<'_>,
     root: BodyId,
@@ -75,11 +75,14 @@ pub fn run_calls_in<A: Allocator + Clone>(
     bodies: &dyn Bodies,
     alloc: A,
 ) -> Result<Outcome<A>, EvalError> {
+    let proof = crate::verify_in(view, &alloc)
+        .map_err(|error| EvalError::InvalidBody { body: root, error })?;
+    let view = proof.view();
     let entry = view.params(Block(0));
     if entry.len() != args.len() {
         return Err(EvalError::Args { want: entry.len(), given: args.len() });
     }
-    let mut values = fresh(view, &alloc);
+    let mut values = fresh(view, &alloc)?;
     for (inst, &arg) in entry.zip(args) {
         // The verifier checks the function, not these external values. Arithmetic relies
         // on zero high bits and tuple indices can only originate in this run.
@@ -118,18 +121,46 @@ pub fn run_calls_in<A: Allocator + Clone>(
     };
     let frames = Vec::new_in(alloc.clone());
     let tuples = Vec::new_in(alloc.clone());
-    let mut run = Run { view, values, memory, base, tuples, alloc, body: root, frames, bodies };
+    let mut verified = Vec::new_in(alloc.clone());
+    verified.try_reserve_exact(1).map_err(|_| EvalError::Unsupported {
+        inst: 0, op: view.op(0), what: "a verification cache beyond the evaluator's capacity",
+    })?;
+    verified.push((root, proof));
+    let mut run = Run { view, values, memory, base, tuples, alloc, body: root, verified, frames, bodies };
     run.go(Block(0), fuel)
 }
 
 /// A body's values, none set. Its stack slots are opened in the run's memory.
-fn fresh<A: Allocator + Clone>(view: View<'_>, alloc: &A) -> Vec<Option<Val>, A> {
-    let mut values = Vec::with_capacity_in(view.len(), alloc.clone());
+fn fresh<A: Allocator + Clone>(view: View<'_>, alloc: &A) -> Result<Vec<Option<Val>, A>, EvalError> {
+    let mut values = Vec::new_in(alloc.clone());
+    values.try_reserve_exact(view.len()).map_err(|_| EvalError::Unsupported {
+        inst: 0, op: view.op(0), what: "a frame beyond the evaluator's capacity",
+    })?;
     values.resize(view.len(), None);
-    values
+    Ok(values)
 }
 
 impl<'a, A: Allocator + Clone> Run<'a, A> {
+    /// Direct and indirect calls share a proof, never applying it to fresh bytes.
+    pub(super) fn verified_callee(
+        &mut self,
+        inst: usize,
+        body: BodyId,
+        view: View<'a>,
+    ) -> Result<View<'a>, EvalError> {
+        match self.verified.binary_search_by_key(&body, |entry| entry.0) {
+            Ok(at) => Ok(self.verified[at].1.view()),
+            Err(at) => {
+                let proof = crate::verify_in(view, &self.alloc)
+                    .map_err(|error| EvalError::InvalidBody { body, error })?;
+                self.verified.try_reserve(1)
+                    .map_err(|_| self.refuse(inst, "a verification cache beyond the evaluator's capacity"))?;
+                self.verified.insert(at, (body, proof));
+                Ok(proof.view())
+            }
+        }
+    }
+
     /// The direct call `inst`: the caller waits in a frame and the callee's entry block takes
     /// the arguments. Returns the callee's first instruction.
     pub(super) fn call(&mut self, inst: usize) -> Result<usize, EvalError> {
@@ -145,6 +176,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let Some((callee, view)) = bodies.callee(self.body, reference) else {
             return Err(EvalError::Unsupported { inst, op, what: "a call whose callee the run's bodies do not give" });
         };
+        let view = self.verified_callee(inst, callee, view)?;
         let want = self.view.sig(sig);
         let have = view.sig(SigId(view.head.sig));
         if self.view.head.ptr_bits != view.head.ptr_bits
@@ -179,7 +211,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
                 what: "a call passing another number of arguments than its callee's entry takes",
             });
         }
-        let mut values = fresh(view, &self.alloc);
+        let mut values = fresh(view, &self.alloc)?;
         for (param, value) in entry.zip(args.iter()) {
             values[param] = Some(self.get(inst, value)?);
         }

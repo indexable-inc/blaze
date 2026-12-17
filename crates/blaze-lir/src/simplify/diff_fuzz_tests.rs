@@ -140,7 +140,12 @@ fn outcomes_match(
                 })
         }
         (Outcome::Trapped(a), Outcome::Trapped(b)) => a == b,
-        _ => false,
+        (Outcome::Returned(_), Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel)
+        | (Outcome::Trapped(_), Outcome::Returned(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel)
+        | (
+            Outcome::Undefined { .. } | Outcome::OutOfFuel,
+            Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel,
+        ) => false,
     }
 }
 

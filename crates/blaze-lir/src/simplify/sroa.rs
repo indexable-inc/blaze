@@ -2654,7 +2654,7 @@ impl<A: Allocator + Copy> Reaching<A> {
             match self.undo.pop() {
                 Some(Undo::Field(field, old)) => self.fields[to_idx(field)] = old,
                 Some(Undo::Reset(slot, old)) => self.generation[to_idx(slot)] = old,
-                None => unreachable!("nonempty SROA undo log"),
+                None => break,
             }
         }
     }
@@ -2735,7 +2735,12 @@ fn rename<A: Allocator + Copy>(
                         // on both sides. Snapshot before any overlapping writes.
                         let src = found.fields_in(src_slot, src_offset, len);
                         let dst = found.fields_in(access.slot, access.offset, len);
-                        debug_assert_eq!(src.len(), dst.len());
+                        if src.len() != dst.len() {
+                            return Err(SimplifyError::Refused {
+                                inst: view.terminator(Block(b)),
+                                what: "inconsistent scalar copy layouts in block",
+                            });
+                        }
                         copy_snap.clear();
                         for (from, to) in src.zip(dst) {
                             with alloc = wave_alloc { copy_snap.push((to, cur.read(src_slot, from))) };

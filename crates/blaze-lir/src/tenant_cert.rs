@@ -710,13 +710,13 @@ impl TenantProofCheck {
                 why: "ambient clock access present in tenant closure",
             });
         }
-        verify_no_raw_timers(&view)?;
+        check_timer_ops(&view)?;
 
         // 8. no_shared_threads (forbids raw OS threads, shared-memory atomics, and TLS).
         if !attestation.no_raw_threads {
             return Err(TenantViolation::SharedThreadForbidden { inst: None, op: None });
         }
-        verify_no_shared_threads(&view)?;
+        check_thread_ops(&view)?;
 
         let code_digest = fuel_proof.func_digest();
         let policy_digest = policy.digest();
@@ -788,19 +788,22 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
     }
 
     // Cycle check on `G \ S`: iterative 3-color DFS over all reachable vertices NOT in `is_guard`.
-    // Any Gray edge inside `G \ S` witnesses a directed cycle that visits zero fuel guards.
-    const WHITE: u8 = 0;
-    const GRAY: u8 = 1;
-    const BLACK: u8 = 2;
-    let mut color = Vec::from_elem_in(WHITE, blocks, alloc);
+    // An edge to a visiting vertex witnesses a cycle that visits zero fuel guards.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Color {
+        Unvisited,
+        Visiting,
+        Visited,
+    }
+    let mut color = Vec::from_elem_in(Color::Unvisited, blocks, alloc);
     let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
 
     for &start in cfg.rpo.iter() {
         let si = start as usize;
-        if is_guard[si] || color[si] != WHITE {
+        if is_guard[si] || color[si] != Color::Unvisited {
             continue;
         }
-        color[si] = GRAY;
+        color[si] = Color::Visiting;
         stack.push((start, 0));
         while let Some((u, next_i)) = stack.pop() {
             let succs = cfg.succs(u);
@@ -811,18 +814,17 @@ pub fn verify_fuel_coverage<A: Allocator + Copy>(
                     continue;
                 }
                 match color[vi] {
-                    WHITE => {
-                        color[vi] = GRAY;
+                    Color::Unvisited => {
+                        color[vi] = Color::Visiting;
                         stack.push((v, 0));
                     }
-                    GRAY => {
+                    Color::Visiting => {
                         return Err(TenantViolation::UncoveredCycle { block: v });
                     }
-                    BLACK => {}
-                    3..=u8::MAX => unreachable!("invalid DFS color"),
+                    Color::Visited => {}
                 }
             } else {
-                color[u as usize] = BLACK;
+                color[u as usize] = Color::Visited;
             }
         }
     }
@@ -942,11 +944,11 @@ fn const_u64(view: &View<'_>, val: Value) -> Option<u64> {
         iconst_value(view.data[idx], 64)
     } else if op == Op::IconstWide {
         let start = view.data[idx] as usize;
-        wide_value(view.extra.get(start..start + 2)?, 64)
+        wide_value(view.extra.get(start..)?.get(..2)?, 64)
     } else {
         return None;
     };
-    Some(u64::try_from(bits).expect("64-bit constant"))
+    Some((bits & u128::from(u64::MAX)) as u64)
 }
 
 /// Report the actual subtraction, which may be smaller than the guard threshold.
@@ -1050,6 +1052,11 @@ fn verify_no_unsafe_ops(view: &View<'_>) -> Result<(), TenantViolation> {
 
 /// Verifies that tenant LIR contains zero raw timers (`asm!`, `cntvct`, `rdtsc`, `clock`, `time`).
 pub fn verify_no_raw_timers(view: &View<'_>) -> Result<(), TenantViolation> {
+    verify::structure(*view).map_err(TenantViolation::InvalidLir)?;
+    check_timer_ops(view)
+}
+
+fn check_timer_ops(view: &View<'_>) -> Result<(), TenantViolation> {
     for inst in 0..view.len() {
         let op = view.op(inst);
         if matches!(op, Op::Asm | Op::AsmBr) {
@@ -1108,6 +1115,11 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
 /// Verifies that tenant LIR contains zero shared-memory atomics, fences, or TLS accesses
 /// (eliminating `SharedArrayBuffer`-style synthetic counter threads).
 pub fn verify_no_shared_threads(view: &View<'_>) -> Result<(), TenantViolation> {
+    verify::structure(*view).map_err(TenantViolation::InvalidLir)?;
+    check_thread_ops(view)
+}
+
+fn check_thread_ops(view: &View<'_>) -> Result<(), TenantViolation> {
     for inst in 0..view.len() {
         let op = view.op(inst);
         if matches!(
@@ -1339,8 +1351,8 @@ pub fn harden_spectre<A: Allocator + Copy>(
     verify::verify_in(view, alloc).map_err(TenantViolation::InvalidLir)?;
 
     if policy == SpectrePolicy::Strict {
-        verify_no_raw_timers(&view)?;
-        verify_no_shared_threads(&view)?;
+        check_timer_ops(&view)?;
+        check_thread_ops(&view)?;
     }
 
     #[derive(Clone, Copy)]

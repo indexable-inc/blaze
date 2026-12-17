@@ -529,7 +529,7 @@ impl IndirectSiteEntry {
         self.total_count = u64::try_from(total).unwrap_or(u64::MAX);
         for (slot, (count, target)) in self.top_targets.iter_mut().zip(best) {
             let scaled = if total <= u128::from(u64::MAX) {
-                u64::try_from(count).expect("target count bounded by total")
+                u64::try_from(count).unwrap_or(u64::MAX)
             } else if let Ok(n) = u64::try_from(count) {
                 scale_count(n, u64::MAX, total).max(u64::from(n != 0))
             } else {
@@ -542,7 +542,7 @@ impl IndirectSiteEntry {
                     quotient = quotient * 2 + rem / total;
                     rem %= total;
                 }
-                u64::try_from(quotient).expect("scaled count bounded by u64::MAX")
+                u64::try_from(quotient).unwrap_or(u64::MAX)
             };
             *slot = IndirectTargetCount { target, count: scaled };
         }
@@ -1142,7 +1142,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         let per_body = runner.par_map(module.len(), alloc, |idx, scratch| {
             let mb = &module[idx];
             let view = mb.func.view();
-            let summary = FnSummary::compute(view, &scratch);
+            let summary = FnSummary::try_compute(view, &scratch)?;
             let is_cold = summary.is_cold;
             let body_w = if is_cold {
                 0
@@ -1174,15 +1174,17 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                     }
                 }
             }
-            (body_entry, sites)
+            Ok::<_, crate::summary::MalformedView>((body_entry, sites))
         })?;
         let mut total_sites = 0usize;
-        for (_, sites) in per_body.iter() {
+        for result in per_body.iter() {
+            let (_, sites) = result.as_ref().map_err(|error| *error)?;
             total_sites = total_sites.saturating_add(sites.len());
         }
         let mut raw_sites = OwnVec::with_capacity_in(total_sites, alloc);
         let mut raw_bodies = OwnVec::with_capacity_in(module.len(), alloc);
-        for (body_entry, sites) in per_body {
+        for result in per_body {
+            let (body_entry, sites) = result?;
             raw_bodies.push(body_entry);
             raw_sites.extend_from_slice(sites.as_slice());
         }
@@ -1314,26 +1316,32 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         const IDENTITY_BYTES: usize = 96;
         const TRAILER: usize = 32;
 
+        fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], PgoRecordError> {
+            let (field, rest) = input.split_first_chunk::<N>().ok_or(PgoRecordError::TooShort)?;
+            *input = rest;
+            Ok(*field)
+        }
+
         if bytes.len() < HEADER + TRAILER {
             return Err(PgoRecordError::TooShort);
         }
-        if bytes[0..4] != PGO_MAGIC {
+        let (payload, trailer) = bytes.split_last_chunk::<TRAILER>().ok_or(PgoRecordError::TooShort)?;
+        let mut input = payload;
+        if take::<4>(&mut input)? != PGO_MAGIC {
             return Err(PgoRecordError::BadMagic);
         }
-        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let version = u32::from_le_bytes(take(&mut input)?);
         if version != PGO_VERSION {
             return Err(PgoRecordError::BadVersion(version));
         }
-        let default_weight = u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        let nsites = usize::try_from(u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]))
+        let default_weight = u64::from_le_bytes(take(&mut input)?);
+        let nsites = usize::try_from(u32::from_le_bytes(take(&mut input)?))
             .map_err(|_| PgoRecordError::LimitExceeded)?;
-        let nbodies = usize::try_from(u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]))
+        let nbodies = usize::try_from(u32::from_le_bytes(take(&mut input)?))
             .map_err(|_| PgoRecordError::LimitExceeded)?;
-        let nindirect = usize::try_from(u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]))
+        let nindirect = usize::try_from(u32::from_le_bytes(take(&mut input)?))
             .map_err(|_| PgoRecordError::LimitExceeded)?;
-        let nidentities = usize::try_from(u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]))
+        let nidentities = usize::try_from(u32::from_le_bytes(take(&mut input)?))
             .map_err(|_| PgoRecordError::LimitExceeded)?;
         if nsites > MAX_PGO_SITES
             || nbodies > MAX_PGO_BODIES
@@ -1358,64 +1366,36 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         if bytes.len() != expected {
             return Err(PgoRecordError::LengthMismatch);
         }
-        let payload = &bytes[..bytes.len() - TRAILER];
         let mut hasher = blaze_ids::Hasher::new(PGO_RECORD_DOMAIN);
         hasher.update(payload);
-        if hasher.finish().0 != bytes[bytes.len() - TRAILER..] {
+        if hasher.finish().0 != *trailer {
             return Err(PgoRecordError::BadDigest);
         }
 
-        let mut cur = HEADER;
         let mut raw_sites = OwnVec::with_capacity_in(nsites, alloc);
         for _ in 0..nsites {
-            let mut caller = [0u8; 32];
-            caller.copy_from_slice(&bytes[cur..cur + 32]);
-            cur += 32;
-            let site_inst = u32::from_le_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]);
-            cur += 4;
-            let weight = u64::from_le_bytes([
-                bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3],
-                bytes[cur + 4], bytes[cur + 5], bytes[cur + 6], bytes[cur + 7],
-            ]);
-            cur += 8;
+            let caller = take(&mut input)?;
+            let site_inst = u32::from_le_bytes(take(&mut input)?);
+            let weight = u64::from_le_bytes(take(&mut input)?);
             raw_sites.push(SiteEntry { caller: BodyId(caller), site_inst, weight });
         }
         let mut raw_bodies = OwnVec::with_capacity_in(nbodies, alloc);
         for _ in 0..nbodies {
-            let mut body = [0u8; 32];
-            body.copy_from_slice(&bytes[cur..cur + 32]);
-            cur += 32;
-            let weight = u64::from_le_bytes([
-                bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3],
-                bytes[cur + 4], bytes[cur + 5], bytes[cur + 6], bytes[cur + 7],
-            ]);
-            cur += 8;
+            let body = take(&mut input)?;
+            let weight = u64::from_le_bytes(take(&mut input)?);
             raw_bodies.push(BodyWeight { body: BodyId(body), weight });
         }
         let mut raw_indirect = OwnVec::with_capacity_in(nindirect, alloc);
         for _ in 0..nindirect {
-            let mut caller = [0u8; 32];
-            caller.copy_from_slice(&bytes[cur..cur + 32]);
-            cur += 32;
-            let site_inst = u32::from_le_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]);
-            cur += 4;
+            let caller = take(&mut input)?;
+            let site_inst = u32::from_le_bytes(take(&mut input)?);
             let mut top_targets = [IndirectTargetCount::EMPTY; MAX_INDIRECT_TARGETS];
             for slot in &mut top_targets {
-                let mut target = [0u8; 32];
-                target.copy_from_slice(&bytes[cur..cur + 32]);
-                cur += 32;
-                let count = u64::from_le_bytes([
-                    bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3],
-                    bytes[cur + 4], bytes[cur + 5], bytes[cur + 6], bytes[cur + 7],
-                ]);
-                cur += 8;
+                let target = take(&mut input)?;
+                let count = u64::from_le_bytes(take(&mut input)?);
                 *slot = IndirectTargetCount { target: BodyId(target), count };
             }
-            let total_count = u64::from_le_bytes([
-                bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3],
-                bytes[cur + 4], bytes[cur + 5], bytes[cur + 6], bytes[cur + 7],
-            ]);
-            cur += 8;
+            let total_count = u64::from_le_bytes(take(&mut input)?);
             let entry = IndirectSiteEntry {
                 caller: BodyId(caller),
                 site_inst,
@@ -1429,24 +1409,18 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
         let mut raw_identities = OwnVec::with_capacity_in(nidentities, alloc);
         for _ in 0..nidentities {
-            let mut body = [0u8; 32];
-            body.copy_from_slice(&bytes[cur..cur + 32]);
-            cur += 32;
-            let mut item_path_hash = [0u8; 32];
-            item_path_hash.copy_from_slice(&bytes[cur..cur + 32]);
-            cur += 32;
-            let mut cfg_shape_digest = [0u8; 32];
-            cfg_shape_digest.copy_from_slice(&bytes[cur..cur + 32]);
-            cur += 32;
             let identity = BodyIdentity {
-                body: BodyId(body),
-                item_path_hash,
-                cfg_shape_digest,
+                body: BodyId(take(&mut input)?),
+                item_path_hash: take(&mut input)?,
+                cfg_shape_digest: take(&mut input)?,
             };
             if !identity.is_valid() {
                 return Err(PgoRecordError::MalformedEntry);
             }
             raw_identities.push(identity);
+        }
+        if !input.is_empty() {
+            return Err(PgoRecordError::LengthMismatch);
         }
         Ok(PgoSiteTable::new_with_identities_in(
             &raw_sites,

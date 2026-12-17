@@ -972,14 +972,14 @@ fn elides_chained_temp_memset_and_memcpy() {
     let mut memmoves = 0u32;
     let mut memset_inst = None;
     for inst in 0..ev.len() {
-        match ev.op(inst) {
-            Op::Memset => {
-                memsets += 1;
-                memset_inst = Some(inst);
-            }
-            Op::Memcpy => memcpys += 1,
-            Op::Memmove => memmoves += 1,
-            _ => {}
+        let op = ev.op(inst);
+        if op == Op::Memset {
+            memsets += 1;
+            memset_inst = Some(inst);
+        } else if op == Op::Memcpy {
+            memcpys += 1;
+        } else if op == Op::Memmove {
+            memmoves += 1;
         }
     }
     assert_eq!(memsets, 1, "must collapse to exactly 1 Op::Memset(out, fill, 1024)");

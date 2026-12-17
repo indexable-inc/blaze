@@ -46,7 +46,7 @@ pub(super) struct Addressed<A: Allocator> {
 /// The pass's may-analysis of slot storage (the module's first rule): the one place it is
 /// computed, read by `kept_slots` (which slots a suspend sees) and by [`conflicts`] (which
 /// pairs share a point).
-pub(super) fn addressed<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Addressed<A> {
+pub(super) fn addressed<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result<Addressed<A>, CoroutineError> {
     let view = &body.view;
     let (blocks, slots) = (view.blocks(), view.slots.len());
     let words = slots.div_ceil(64);
@@ -100,9 +100,9 @@ pub(super) fn addressed<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> A
                 queued[to] = true;
                 work.push(to as u32);
             }
-        });
+        })?;
     }
-    Addressed { words, at_start, at_end }
+    Ok(Addressed { words, at_start, at_end })
 }
 
 /// Calls `f` with the index of each bit set in `bits`, rising.

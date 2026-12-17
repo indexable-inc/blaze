@@ -149,19 +149,19 @@ fn format_bv_counterexample<'a>(
     let mut first = true;
     for (name, width, val) in cex.bv_values.as_slice() {
         if !first {
-            msg.write_str(", ").expect("writing separator");
+            let _ = msg.write_str(", ");
         }
         first = false;
-        write!(&mut msg, "{}:bv{}={}", name.as_str(), width, val).expect("writing counterexample");
+        let _ = write!(&mut msg, "{}:bv{}={}", name.as_str(), width, val);
     }
     for (name, val) in cex.bool_values.as_slice() {
         if !first {
-            msg.write_str(", ").expect("writing separator");
+            let _ = msg.write_str(", ");
         }
         first = false;
-        write!(&mut msg, "{}:bool={}", name.as_str(), val).expect("writing counterexample");
+        let _ = write!(&mut msg, "{}:bool={}", name.as_str(), val);
     }
-    msg.write_char(']').expect("writing counterexample");
+    let _ = msg.write_char(']');
     msg
 }
 
@@ -313,12 +313,12 @@ impl<'a> CertifiedParamProof<'a> {
         builder.set_goal(goal);
 
         let mut fact_desc = super::cap_str_writer(alloc, 48);
-        write!(&mut fact_desc, "param[{param_idx}]:bv{width} != 0").expect("writing proof fact");
+        let _ = write!(&mut fact_desc, "param[{param_idx}]:bv{width} != 0");
         let mut spec_desc = super::cap_str_writer(alloc, item_name.len() + 84);
-        write!(
+        let _ = write!(
             &mut spec_desc,
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=NonZero"
-        ).expect("writing proof specification");
+        );
         let proof = ParamProof {
             param_idx: param_idx_usize,
             non_zero: true,
@@ -402,12 +402,12 @@ impl<'a> CertifiedParamProof<'a> {
 
         let sign_tag = if signed { "signed" } else { "unsigned" };
         let mut fact_desc = super::cap_str_writer(alloc, 96);
-        write!(&mut fact_desc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}").expect("writing proof fact");
+        let _ = write!(&mut fact_desc, "param[{param_idx}]:bv{width} in {sign_tag} {lo}..={hi}");
         let mut spec_desc = super::cap_str_writer(alloc, item_name.len() + 144);
-        write!(
+        let _ = write!(
             &mut spec_desc,
             "semproof:v1:item={item_name}:param={param_idx}:width={width}:fact=Range({sign_tag},{lo}..={hi})"
-        ).expect("writing proof specification");
+        );
         let proof = ParamProof {
             param_idx: param_idx_usize,
             non_zero: false,
