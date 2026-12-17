@@ -610,7 +610,10 @@ mod tests {
         fixture::{Bb, Fx},
     };
 
-    use crate::{Adts, StaticItem, Subst, layout::{LayoutFacts, Missing, ReprAttrs, ValidRange}};
+    use crate::{
+        Adts, OverflowChecks, StaticItem, Subst, UbChecks,
+        layout::{LayoutFacts, Missing, ReprAttrs, ValidRange},
+    };
 
     #[test]
     fn classifies_all_place_kinds() {
@@ -698,6 +701,22 @@ mod tests {
 
         fn facts(&self) -> &dyn LayoutFacts {
             self
+        }
+
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+
+        fn ub_checks(&self) -> UbChecks {
+            UbChecks::Off
+        }
+
+        fn drop_impl(
+            &self,
+            _: PTy,
+            _: &mut PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> {
+            Ok(None)
         }
 
         fn static_item(&self, item: ItemKey) -> Option<StaticItem> {

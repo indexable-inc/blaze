@@ -2590,12 +2590,12 @@ mod contract_erasure_tests {
     use blaze_typeck::typed_body::StmtKind;
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{
-        Adt, BinOp, InferCtx, ItemKey, Needs, Outcome, PortableTys,
+        Adt, BinOp, InferCtx, ItemKey, Needs, Outcome, PTy, PortableTys,
         fixture::{Bb, Fx},
     };
 
     use crate::{
-        Adts, Subst,
+        Adts, BuildError, OverflowChecks, Subst, UbChecks,
         layout::{LayoutFacts, Missing, ReprAttrs, ValidRange},
     };
 
@@ -2628,6 +2628,22 @@ mod contract_erasure_tests {
 
         fn facts(&self) -> &dyn LayoutFacts {
             self
+        }
+
+        fn overflow_checks(&self) -> OverflowChecks {
+            OverflowChecks::Off
+        }
+
+        fn ub_checks(&self) -> UbChecks {
+            UbChecks::Off
+        }
+
+        fn drop_impl(
+            &self,
+            _: PTy,
+            _: &mut PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> {
+            Ok(None)
         }
     }
 
