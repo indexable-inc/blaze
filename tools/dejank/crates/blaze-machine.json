@@ -107,6 +107,25 @@
         "crates/blaze-machine/src/tests/record.rs",
         "crates/blaze-machine/src/tests/task_frame.rs"
       ]
+    },
+    {
+      "lane": "H338",
+      "severity": "P2",
+      "summary": "Check machine graph and automata bounds, durable wire access, numeric conversions and task frame operations",
+      "mechanism": "Used checked access and iterators for graph verification, Buchi searches, minimization and quotient proof checks. Checked CBOR and journal lengths, preserved SHA-256 and stop-event byte order, and removed casts in the batch and workflow ABI. Converted the lease size guard to a compile-time bound and propagated failed frame access through existing fallible APIs.",
+      "files": [
+        "crates/blaze-machine/src/buchi.rs",
+        "crates/blaze-machine/src/durable/codec.rs",
+        "crates/blaze-machine/src/durable/handler.rs",
+        "crates/blaze-machine/src/durable/journal.rs",
+        "crates/blaze-machine/src/graph.rs",
+        "crates/blaze-machine/src/lease.rs",
+        "crates/blaze-machine/src/lib.rs",
+        "crates/blaze-machine/src/myhill_nerode/minimize.rs",
+        "crates/blaze-machine/src/myhill_nerode/mod.rs",
+        "crates/blaze-machine/src/myhill_nerode/verify.rs",
+        "crates/blaze-machine/src/task_frame.rs"
+      ]
     }
   ],
   "open": [
@@ -127,6 +146,7 @@
   "conclusions": [
     "Preserved #![no_std] and #![forbid(unsafe_code)] (zero unsafe blocks outside race.rs); removed let-chains, lint allowances, and finite-enum wildcards across all audited files (#3914, #3971, H209).",
     "TaskFrame cross-frame DMA completion (P0), BufferRing cross-ring lease identity (P1), ID exhaustion/slot-accounting panics, and DMA-busy Debug access are closed by construction while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914, H209).",
-    "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs decomposed cleanly in H122 (#3971), with H209 tightening durable replay/checkpoint/hibernation, Buchi witness validation, Lean keyword escaping, and Script/drive edge cases; crates/blaze-machine/src/race.rs remains strictly untouched for HC12."
+    "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs decomposed cleanly in H122 (#3971), with H209 tightening durable replay/checkpoint/hibernation, Buchi witness validation, Lean keyword escaping, and Script/drive edge cases; crates/blaze-machine/src/race.rs remains strictly untouched for HC12.",
+    "H338 reviewed all 14 in-scope production modules without compilation. Public declarations and tests are unchanged. Infallible TaskFrame methods retain DMA preconditions and one live-pair invariant panic. The HC12 race.rs exclusion remains open."
   ]
 }

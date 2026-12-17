@@ -21,6 +21,14 @@ pub enum JournalKind {
 }
 
 impl JournalKind {
+    const fn wire_tag(self) -> u64 {
+        match self {
+            Self::Event => 0,
+            Self::Request => 1,
+            Self::Answer => 2,
+        }
+    }
+
     pub const fn from_u64(v: u64) -> Option<Self> {
         match v {
             0 => Some(Self::Event),
@@ -215,16 +223,17 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         } else {
             self.entries.len()
         };
-        w.write_array(entry_count as u64)?;
+        let count = u64::try_from(entry_count)
+            .map_err(|_| DurableError::Cbor { at: w.pos, why: "array length too large" })?;
+        w.write_array(count)?;
         for entry in self.entries.as_slice().iter().take(entry_count) {
             w.write_array(4)?;
             w.write_uint(entry.seq)?;
             w.write_bytes(&entry.schema_hash.0)?;
-            w.write_uint(entry.kind as u64)?;
+            w.write_uint(entry.kind.wire_tag())?;
             w.write_bytes(entry.payload.as_slice())?;
         }
-        let prefix_len = w.pos;
-        let digest = sha256_one_shot(&w.buf[..prefix_len]);
+        let digest = sha256_one_shot(encoded(w.buf, w.pos)?);
         w.write_bytes(&digest)?;
         Ok(w.pos)
     }
@@ -306,7 +315,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
             return Err(DurableError::TrailingBytes { at: r.pos });
         }
         if !plant.has(DurablePlant::SkipIntegrityCheck) {
-            let expected = sha256_one_shot(&bytes[..prefix_end]);
+            let expected = sha256_one_shot(encoded(bytes, prefix_end)?);
             if stored_digest != expected {
                 return Err(DurableError::IntegrityMismatch);
             }

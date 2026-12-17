@@ -45,6 +45,8 @@ use crate::planted::Plants;
 pub const MAX_MINIMIZE_EDGES: usize = 1024;
 
 const NONE_U16: u16 = u16::MAX;
+const INVALID_METADATA: MinimizeError =
+    MinimizeError::QuotientVerificationFailed(QuotientError::InvalidMetadata);
 
 /// Typed error returned when minimizing a [`MachineGraph`] fails validation or exceeds bounds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -231,8 +233,9 @@ fn validate_graph(graph: &MachineGraph<'_>) -> Result<usize, MinimizeError> {
             max: MAX_MINIMIZE_EDGES,
         });
     }
-    for (i, state) in graph.states.iter().enumerate() {
-        if graph.states[i + 1..].iter().any(|other| other.id == state.id) {
+    let mut states = graph.states.iter();
+    while let Some(state) = states.next() {
+        if states.clone().any(|other| other.id == state.id) {
             return Err(MinimizeError::DuplicateStateId(state.id));
         }
     }
@@ -280,17 +283,17 @@ impl<'a> IndexedGraph<'a> {
         };
         for &id in terminals {
             let i = find_state_idx(graph.states, id).ok_or(MinimizeError::InvalidTerminalState(id))?;
-            index.terminal[i] = true;
+            *index.terminal.get_mut(i).ok_or(INVALID_METADATA)? = true;
         }
         let mut source = [0usize; MAX_MINIMIZE_EDGES];
         for (i, e) in graph.edges.iter().enumerate() {
             let u = find_state_idx(graph.states, e.from).ok_or(MinimizeError::InvalidEdgeSource(e.from))?;
-            if index.terminal[u] {
+            if *index.terminal.get(u).ok_or(INVALID_METADATA)? {
                 return Err(MinimizeError::TransitionFromTerminalState(e.from));
             }
-            source[i] = u;
-            index.start[u + 1] += 1;
-            index.target[i] = match e.kind {
+            *source.get_mut(i).ok_or(INVALID_METADATA)? = u;
+            *index.start.get_mut(u + 1).ok_or(INVALID_METADATA)? += 1;
+            *index.target.get_mut(i).ok_or(INVALID_METADATA)? = match e.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => Some(
                     find_state_idx(graph.states, to)
                         .ok_or(MinimizeError::InvalidEdgeTarget { from: e.from, to })?,
@@ -298,37 +301,41 @@ impl<'a> IndexedGraph<'a> {
                 EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => None,
             };
         }
-        for i in 0..graph.states.len() {
-            index.start[i + 1] += index.start[i];
+        let mut total = 0;
+        for end in index.start.iter_mut().skip(1).take(graph.states.len()) {
+            total += *end;
+            *end = total;
         }
         let mut cursor = index.start;
-        for (i, &u) in source[..graph.edges.len()].iter().enumerate() {
-            index.rows[cursor[u]] = to_u16(i).expect("validated edge count");
-            cursor[u] += 1;
+        for (i, &u) in source.iter().take(graph.edges.len()).enumerate() {
+            let slot = cursor.get_mut(u).ok_or(INVALID_METADATA)?;
+            *index.rows.get_mut(*slot).ok_or(INVALID_METADATA)? = to_u16(i).ok_or(INVALID_METADATA)?;
+            *slot += 1;
         }
 
         // Every reachable state has a unique incoming mask. Merging equal-looking
         // Abandon states with different obligations would create a conflicting join.
-        index.mask[entry] = graph.states[entry].initial_handles;
-        index.rank[entry] = 0;
+        *index.mask.get_mut(entry).ok_or(INVALID_METADATA)? =
+            graph.states.get(entry).ok_or(INVALID_METADATA)?.initial_handles;
+        *index.rank.get_mut(entry).ok_or(INVALID_METADATA)? = 0;
         let full = MinimizeError::TooManyStates { count: graph.states.len(), max: MAX_GRAPH_STATES };
         index.order.push(entry).map_err(|_| full)?;
         let mut head = 0;
-        while head < index.order.len() {
-            let u = index.order.as_slice()[head];
+        while let Some(&u) = index.order.as_slice().get(head) {
             head += 1;
-            if index.terminal[u] && index.mask[u] != 0 {
+            let incoming = *index.mask.get(u).ok_or(INVALID_METADATA)?;
+            if *index.terminal.get(u).ok_or(INVALID_METADATA)? && incoming != 0 {
                 return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleLeakedOnTerminal {
-                    state: graph.states[u].id,
-                    live_mask: index.mask[u],
+                    state: graph.states.get(u).ok_or(INVALID_METADATA)?.id,
+                    live_mask: incoming,
                 }));
             }
-            for &row in &index.rows[index.start[u]..index.start[u + 1]] {
+            for &row in index.rows.get(index.row_range(u)?).ok_or(INVALID_METADATA)? {
                 let i = usize::from(row);
-                let edge = graph.edges[i];
-                let mask = crate::graph::apply_handle_op(edge.from, index.mask[u], edge.handle_op)
+                let edge = graph.edges.get(i).ok_or(INVALID_METADATA)?;
+                let mask = crate::graph::apply_handle_op(edge.from, incoming, edge.handle_op)
                     .map_err(MinimizeError::HandleError)?;
-                let Some(v) = index.target[i] else {
+                let Some(v) = *index.target.get(i).ok_or(INVALID_METADATA)? else {
                     let from = edge.from;
                     let live_mask = mask;
                     let error = match edge.kind {
@@ -344,13 +351,15 @@ impl<'a> IndexedGraph<'a> {
                     }
                     continue;
                 };
-                if index.rank[v] == NONE_U16 {
-                    index.mask[v] = mask;
-                    index.rank[v] = to_u16(index.order.len()).ok_or(full)?;
+                let rank = index.rank.get_mut(v).ok_or(INVALID_METADATA)?;
+                let known = index.mask.get_mut(v).ok_or(INVALID_METADATA)?;
+                if *rank == NONE_U16 {
+                    *known = mask;
+                    *rank = to_u16(index.order.len()).ok_or(full)?;
                     index.order.push(v).map_err(|_| full)?;
-                } else if index.mask[v] != mask {
+                } else if *known != mask {
                     return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleMaskConflict {
-                        state: graph.states[v].id, a: index.mask[v], b: mask,
+                        state: graph.states.get(v).ok_or(INVALID_METADATA)?.id, a: *known, b: mask,
                     }));
                 }
             }
@@ -358,39 +367,63 @@ impl<'a> IndexedGraph<'a> {
         Ok(index)
     }
 
-    fn outgoing(&self, u: usize) -> &[u16] {
-        &self.rows[self.start[u]..self.start[u + 1]]
+    fn row_range(&self, u: usize) -> Result<core::ops::Range<usize>, MinimizeError> {
+        let start = *self.start.get(u).ok_or(INVALID_METADATA)?;
+        let end = *self.start.get(u + 1).ok_or(INVALID_METADATA)?;
+        Ok(start..end)
     }
 
-    fn same_symbol(&self, i: usize, j: usize) -> bool {
-        let a = self.graph.edges[i];
-        let b = self.graph.edges[j];
-        a.label == b.label && a.handle_op == b.handle_op
+    fn outgoing(&self, u: usize) -> Result<&[u16], MinimizeError> {
+        self.rows.get(self.row_range(u)?).ok_or(INVALID_METADATA)
+    }
+
+    fn same_symbol(&self, i: usize, j: usize) -> Result<bool, MinimizeError> {
+        let a = self.graph.edges.get(i).ok_or(INVALID_METADATA)?;
+        let b = self.graph.edges.get(j).ok_or(INVALID_METADATA)?;
+        Ok(a.label == b.label && a.handle_op == b.handle_op
             && match a.kind {
                 EdgeKind::Ask { .. } => matches!(b.kind, EdgeKind::Ask { .. }),
                 EdgeKind::CancelCleanup { .. } => matches!(b.kind, EdgeKind::CancelCleanup { .. }),
                 EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => a.kind == b.kind,
-            }
+            })
     }
 
-    fn same_signature(&self, u: usize, v: usize, classes: &[u16; MAX_GRAPH_STATES]) -> bool {
-        if self.graph.states[u].loop_state != self.graph.states[v].loop_state
-            || self.terminal[u] != self.terminal[v] || self.mask[u] != self.mask[v]
-        {
-            return false;
+    fn same_signature(
+        &self,
+        u: usize,
+        v: usize,
+        classes: &[u16; MAX_GRAPH_STATES],
+    ) -> Result<bool, MinimizeError> {
+        let observation = |s: usize| {
+            Ok::<_, MinimizeError>((
+                self.graph.states.get(s).ok_or(INVALID_METADATA)?.loop_state,
+                *self.terminal.get(s).ok_or(INVALID_METADATA)?,
+                *self.mask.get(s).ok_or(INVALID_METADATA)?,
+            ))
+        };
+        if observation(u)? != observation(v)? {
+            return Ok(false);
         }
-        for (a, b) in [(u, v), (v, u)] {
-            for &row in self.outgoing(a) {
+        let target_class = |i: usize| {
+            self.target.get(i).ok_or(INVALID_METADATA)?
+                .map(|t| classes.get(t).copied().ok_or(INVALID_METADATA))
+                .transpose()
+        };
+        let left = self.outgoing(u)?;
+        let right = self.outgoing(v)?;
+        for (a, b) in [(left, right), (right, left)] {
+            'rows: for &row in a {
                 let i = usize::from(row);
-                if !self.outgoing(b).iter().any(|&other| {
+                let target = target_class(i)?;
+                for &other in b {
                     let j = usize::from(other);
-                    self.same_symbol(i, j)
-                        && self.target[i].map(|t| classes[t]) == self.target[j].map(|t| classes[t])
-                }) {
-                    return false;
+                    if self.same_symbol(i, j)? && target == target_class(j)? {
+                        continue 'rows;
+                    }
                 }
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }

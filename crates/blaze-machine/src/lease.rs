@@ -61,7 +61,8 @@ pub struct LeasedBuf<'io> {
     _brand: Brand<'io>,
 }
 
-const _: () = assert!(size_of::<LeasedBuf<'_>>() <= 12);
+// A larger handle makes the array length underflow at compile time.
+const _: usize = 12 - size_of::<LeasedBuf<'_>>();
 
 impl<'io> LeasedBuf<'io> {
     /// Buffer group (`bgid`) that owns this leased Rx slot.

@@ -1,5 +1,6 @@
 //! Independent Moore refinement and quotient verification.
 
+use super::QuotientError::{InvalidMetadata, InvalidOriginal};
 use super::{
     IndexedGraph, NONE_U16, QuotientError, StateEquivalenceMap, UnverifiedMinimization, to_u16,
 };
@@ -76,8 +77,7 @@ pub fn verify_minimality_with_terminals(
     candidate: &UnverifiedMinimization,
     terminal_states: &[StateId],
 ) -> Result<MinimalityProof, QuotientError> {
-    let index = IndexedGraph::new(original, terminal_states)
-        .map_err(|_| QuotientError::InvalidOriginal)?;
+    let index = IndexedGraph::new(original, terminal_states).map_err(|_| InvalidOriginal)?;
     let map = &candidate.map;
     let min = &candidate.graph;
     let count = min.states.len();
@@ -89,13 +89,11 @@ pub fn verify_minimality_with_terminals(
         || map.entries().len() != original.states.len() || map.class_count() != count
         || map.reachable_count() != index.order.len()
     {
-        return Err(QuotientError::InvalidMetadata);
+        return Err(InvalidMetadata);
     }
-    for (i, entry) in map.entries().iter().enumerate() {
-        if entry.original != original.states[i].id
-            || (index.rank[i] == NONE_U16 && entry.minimized.is_some())
-        {
-            return Err(QuotientError::InvalidMetadata);
+    for ((entry, state), &rank) in map.entries().iter().zip(original.states).zip(&index.rank) {
+        if entry.original != state.id || (rank == NONE_U16 && entry.minimized.is_some()) {
+            return Err(InvalidMetadata);
         }
     }
 
@@ -112,19 +110,24 @@ pub fn verify_minimality_with_terminals(
         let mut refined = [0u16; MAX_GRAPH_STATES];
         let mut blocks = 0;
         for &u in index.order.as_slice() {
-            let b = usize::from(classes[u]);
-            let mut rep = first[b];
-            while rep != NONE_U16 && !index.same_signature(u, usize::from(rep), &classes) {
-                rep = next[usize::from(rep)];
+            let b = usize::from(*classes.get(u).ok_or(InvalidMetadata)?);
+            let head = first.get_mut(b).ok_or(InvalidMetadata)?;
+            let mut rep = *head;
+            while rep != NONE_U16
+                && !index.same_signature(u, usize::from(rep), &classes).map_err(|_| InvalidOriginal)?
+            {
+                rep = *next.get(usize::from(rep)).ok_or(InvalidMetadata)?;
             }
-            if rep == NONE_U16 {
-                next[u] = first[b];
-                first[b] = to_u16(u).expect("validated state index");
-                refined[u] = to_u16(blocks).expect("validated state count");
+            let class = if rep == NONE_U16 {
+                *next.get_mut(u).ok_or(InvalidMetadata)? = *head;
+                *head = to_u16(u).ok_or(InvalidMetadata)?;
+                let class = to_u16(blocks).ok_or(InvalidMetadata)?;
                 blocks += 1;
+                class
             } else {
-                refined[u] = refined[usize::from(rep)];
-            }
+                *refined.get(usize::from(rep)).ok_or(InvalidMetadata)?
+            };
+            *refined.get_mut(u).ok_or(InvalidMetadata)? = class;
         }
         classes = refined;
         if initial_count == 0 {
@@ -141,40 +144,49 @@ pub fn verify_minimality_with_terminals(
     let mut image = [None; MAX_GRAPH_STATES];
     let mut deterministic = true;
     for &u in index.order.as_slice() {
-        let state = original.states[u].id;
-        let class = map.entries()[u].minimized.ok_or(QuotientError::UnmappedReachableState(state))?;
+        let state = original.states.get(u).ok_or(InvalidOriginal)?.id;
+        let class = map.entries().get(u).ok_or(InvalidMetadata)?.minimized
+            .ok_or(QuotientError::UnmappedReachableState(state))?;
         let c = usize::from(class.0);
         if c >= count {
             return Err(QuotientError::InvalidClassId { state, class, class_count: map.class_count });
         }
-        if let Some(v) = representatives[c] {
-            if classes[u] != classes[v] {
-                let state_a = original.states[v].id;
-                return Err(if initial[u] != initial[v] {
+        let block = *classes.get(u).ok_or(InvalidMetadata)?;
+        let representative = representatives.get_mut(c).ok_or(InvalidMetadata)?;
+        if let Some(v) = *representative {
+            if block != *classes.get(v).ok_or(InvalidMetadata)? {
+                let state_a = original.states.get(v).ok_or(InvalidOriginal)?.id;
+                let observable_mismatch =
+                    initial.get(u).ok_or(InvalidMetadata)? != initial.get(v).ok_or(InvalidMetadata)?;
+                return Err(if observable_mismatch {
                     QuotientError::ObservableMismatch { state_a, state_b: state, class }
                 } else {
                     QuotientError::TransitionMismatch { state_a, state_b: state, class }
                 });
             }
         } else {
-            representatives[c] = Some(u);
+            *representative = Some(u);
         }
-        let b = usize::from(classes[u]);
-        if let Some(other) = image[b] {
+        let mapped = image.get_mut(usize::from(block)).ok_or(InvalidMetadata)?;
+        if let Some(other) = *mapped {
             if class != other {
                 return Err(QuotientError::NotMinimal { class_a: other, class_b: class });
             }
         }
-        image[b] = Some(class);
+        *mapped = Some(class);
 
-        let rows = index.outgoing(u);
-        for (k, &row) in rows.iter().enumerate() {
+        let rows = index.outgoing(u).map_err(|_| InvalidOriginal)?;
+        'pairs: for (k, &row) in rows.iter().enumerate() {
             let i = usize::from(row);
-            if index.target[i].is_some() && rows[..k].iter().any(|&other| {
+            let Some(target) = *index.target.get(i).ok_or(InvalidOriginal)? else { continue };
+            for &other in rows.iter().take(k) {
                 let j = usize::from(other);
-                index.target[i] != index.target[j] && index.same_symbol(i, j)
-            }) {
-                deterministic = false;
+                if Some(target) != *index.target.get(j).ok_or(InvalidOriginal)?
+                    && index.same_symbol(i, j).map_err(|_| InvalidOriginal)?
+                {
+                    deterministic = false;
+                    break 'pairs;
+                }
             }
         }
     }
@@ -184,23 +196,24 @@ pub fn verify_minimality_with_terminals(
     let mut cursor = 0;
     let edges = min.edges.as_slice();
     for (c, node) in min.states.as_slice().iter().enumerate() {
-        let class = StateId(to_u16(c).expect("bounded class count"));
+        let class = StateId(to_u16(c).ok_or(InvalidMetadata)?);
         let mismatch = QuotientError::MinimizedEdgeMismatch { class };
-        let u = representatives[c].ok_or(mismatch)?;
-        let rep = original.states[u];
+        let u = representatives.get(c).copied().flatten().ok_or(mismatch)?;
+        let rep = original.states.get(u).ok_or(InvalidOriginal)?;
         let initial_handles = if c == 0 { rep.initial_handles } else { 0 };
-        if classes[u] != class.0 || node.id != class || node.name != rep.name
+        if *classes.get(u).ok_or(InvalidMetadata)? != class.0
+            || node.id != class || node.name != rep.name
             || node.loop_state != rep.loop_state
             || node.initial_handles != initial_handles
         {
             return Err(mismatch);
         }
         let start = cursor;
-        for &row in index.outgoing(u) {
-            let edge = original.edges[usize::from(row)];
+        for &row in index.outgoing(u).map_err(|_| InvalidOriginal)? {
+            let edge = *original.edges.get(usize::from(row)).ok_or(InvalidOriginal)?;
             let kind = mapped_edge_kind(edge.kind, map).ok_or(mismatch)?;
             let expected = GraphEdge { from: class, kind, ..edge };
-            if !edges[start..cursor].contains(&expected) {
+            if !edges.get(start..cursor).ok_or(mismatch)?.contains(&expected) {
                 if edges.get(cursor) != Some(&expected) {
                     return Err(mismatch);
                 }
@@ -211,12 +224,13 @@ pub fn verify_minimality_with_terminals(
     if let Some(extra) = edges.get(cursor) {
         return Err(QuotientError::MinimizedEdgeMismatch { class: extra.from });
     }
-    let splits = to_u16(old_count - initial_count).expect("bounded refinement count");
+    let splits = to_u16(old_count.checked_sub(initial_count).ok_or(InvalidMetadata)?)
+        .ok_or(InvalidMetadata)?;
     if candidate.refinement_splits != splits || candidate.deterministic != deterministic {
-        return Err(QuotientError::InvalidMetadata);
+        return Err(InvalidMetadata);
     }
     Ok(MinimalityProof {
-        original_states: to_u16(original.states.len()).expect("validated state count"),
+        original_states: to_u16(original.states.len()).ok_or(InvalidOriginal)?,
         reachable_states: map.reachable_count,
         minimized_states: map.class_count,
         refinement_splits: splits,

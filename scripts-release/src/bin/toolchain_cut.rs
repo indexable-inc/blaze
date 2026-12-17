@@ -970,7 +970,7 @@ fn cut_target(graphs: &[(Origin, &UnitGraph<'static>, &Side)], facts: &mut BTree
     for (origin, graph, side) in graphs {
         let mut next = u32::try_from(out.len()).unwrap_or_else(|e| fail(&format!("unit count: {e}")));
         // Old unit id -> new index, for the units kept.
-        let mut index = Vec::with_capacity(graph.units.len());
+        let mut index = Vec::with_capacity(graph.units.len().min(4096));
         for u in graph.units.iter() {
             if kind_of(&u.kind).is_some() {
                 index.push(Some(next));
