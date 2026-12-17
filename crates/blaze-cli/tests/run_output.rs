@@ -1,9 +1,9 @@
-//! `blaze run` and `blaze export` as processes:
+//! `blaze run` and `blaze build` as processes:
 //! - `blaze run` on a clean rung: its standard output is byte-equal to the rung's `expected`, its
 //!   standard error carries Cargo-style persistent status lines (`Checking`/`Finished`/`Running`,
 //!   plain without ANSI when piped), `-q` / `--quiet` leaves standard error empty, and its status
 //!   is the program's.
-//! - `blaze export` on `no_core`, `std`, multi-threaded `#[thread_local]`/`thread_local!`, and
+//! - `blaze build --aot-experimental` on `no_core`, `std`, multi-threaded `#[thread_local]`/`thread_local!`, and
 //!   multi-package workspaces (`-p`, `--bin`, `-o`, `--workers`, `--stats`): executes the emitted
 //!   standalone native binary directly with `env_clear()` (no `blaze-launcher`) and verifies its
 //!   stdout, exit status, and executable permissions.
@@ -108,6 +108,7 @@ fn export_is_no_command_and_names_build() {
     let output = Command::new(env!("CARGO_BIN_EXE_blaze"))
         .arg("export")
         .env("HOME", base.join("home"))
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", base.join("home/.cargo"))
         .stdin(Stdio::null())
         .output()
@@ -365,6 +366,7 @@ extern "C" fn worker(arg: *mut c_void) -> *mut c_void {
     RAW_TLS.set(raw_start + 100);
     COUNT.set(count_start + 20);
     GUARD.with(|_| {});
+    // SAFETY: main passes its initialized ChildOut exclusively to this worker until join.
     unsafe {
         let out = &mut *(arg as *mut ChildOut);
         out.raw_start = raw_start;
@@ -380,12 +382,18 @@ fn main() -> ExitCode {
     COUNT.set(COUNT.get() + 6);
     let mut child = ChildOut { raw_start: 0, raw_end: 0, count_start: 0, count_end: 0 };
     let mut tid: usize = 0;
+    // SAFETY: tid is writable, null selects default attributes, and child stays
+    // live and untouched by main until it joins the worker.
     let rc = unsafe {
         pthread_create(&mut tid, std::ptr::null(), worker, (&mut child as *mut ChildOut).cast::<c_void>())
     };
     assert_eq!(rc, 0);
+    // SAFETY: successful creation gave us this joinable thread. We discard its return value.
     let jrc = unsafe { pthread_join(tid, std::ptr::null_mut()) };
-    assert_eq!(jrc, 0);
+    if jrc != 0 {
+        // The worker may still hold a pointer into this frame.
+        std::process::abort();
+    }
     println!(
         "main=({},{}) child=({},{},{},{}) drops={}",
         RAW_TLS.get(),
@@ -572,6 +580,8 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    // SAFETY: the harness supplies argv[0] as "guest" (five bytes), and the
+    // greeting literal has six readable bytes. Neither buffer escapes write.
     unsafe {
         write(1, b"hello\n" as *const u8, 6);
         write(1, *argv, 5);
@@ -610,6 +620,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 
 #[test]
 fn build_and_run_hot_bundle() {
+    use blaze_export::bundle::LocateError;
     use blaze_launch::{BUNDLE_HOT_IMAGE_FLAG, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE, STUB_SLOT_UNPATCHED_HEADER};
 
     let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
@@ -635,6 +646,7 @@ unsafe extern "C" {
 
 #[inline(never)]
 fn cold() -> i32 {
+    // SAFETY: the static byte string contains exactly five readable bytes.
     unsafe { write(1, b"cold\n" as *const u8, 5); }
     42
 }
@@ -649,6 +661,7 @@ fn first() -> i32 { second() }
 pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
     match argc {
         1 => {
+            // SAFETY: the static byte string contains exactly four readable bytes.
             unsafe { write(1, b"hot\n" as *const u8, 4); }
             0
         }
@@ -669,17 +682,19 @@ pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
 
     let file = std::fs::read(&executable).expect("read bundled executable");
     let trailer = blaze_export::bundle::locate(file.len() as u64, true, |offset, out| {
-        let at = offset as usize;
-        let src = file.get(at..at + out.len()).ok_or("read past executable")?;
+        let at = usize::try_from(offset).map_err(|_| "offset does not fit usize")?;
+        let src = file.get(at..).and_then(|tail| tail.get(..out.len())).ok_or("read past executable")?;
         out.copy_from_slice(src);
         Ok::<(), &str>(())
     })
-    .ok()
-    .flatten()
+    .unwrap_or_else(|error| match error {
+        LocateError::Read(reason) => panic!("read BZBUNDL1 trailer: {reason}"),
+        LocateError::Format(reason) => panic!("invalid BZBUNDL1 trailer: {reason:?}"),
+    })
     .expect("locate BZBUNDL1 trailer");
     let payload_start = trailer.payload_offset as usize;
     let payload = &file[payload_start..payload_start + trailer.payload_len as usize];
-    assert!(trailer.verify(payload).is_ok(), "verify BZBUNDL1 payload");
+    trailer.verify(payload).expect("verify BZBUNDL1 payload");
     let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(payload).expect("decode BZBA01");
     let image = archive.boot_image();
     let view = blaze_launch_rt::bzex::BzexView::verify(image).expect("verify embedded boot graph");

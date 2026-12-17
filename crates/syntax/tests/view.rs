@@ -48,8 +48,10 @@ fn corpus() -> Vec<(PathBuf, String)> {
     assert!(paths.len() > 500, "the corpus is {} files", paths.len());
     paths
         .into_iter()
-        .filter_map(|path| Some((fs::read_to_string(&path).ok()?, path)))
-        .map(|(text, path)| (path, text))
+        .map(|path| {
+            let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"));
+            (path, text)
+        })
         .collect()
 }
 
@@ -134,7 +136,7 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
     let same = |v: Option<view::Element<'_>>, h: Option<SyntaxElement>| match (v, h) {
         (Some(v), Some(h)) => v == views[index[&h]],
         (None, None) => true,
-        _ => false,
+        (Some(_), None) | (None, Some(_)) => false,
     };
     for (i, (h, &v)) in handles.iter().zip(&views).enumerate() {
         let at = || format!("{path:?}, element {i} {:?}", key(h));
@@ -221,7 +223,10 @@ fn check(path: &Path, parse: &Parse<SourceFile>) {
                     at()
                 );
             }
-            _ => panic!("{}: a node in one walk and a token in the other", at()),
+            (NodeOrToken::Node(_), NodeOrToken::Token(_))
+            | (NodeOrToken::Token(_), NodeOrToken::Node(_)) => {
+                panic!("{}: a node in one walk and a token in the other", at())
+            }
         }
     }
     assert_eq!(
@@ -287,8 +292,7 @@ fn views_answer_as_handles_on_every_fixture_and_file() {
 #[test]
 fn an_outline_walked_by_views_parses_what_handles_parse() {
     for (path, text) in corpus().into_iter().take(200) {
-        let [full, _] = parses(&text);
-        let outline = SourceFile::parse_outline(text.as_str(), Edition::CURRENT);
+        let [full, outline] = parses(&text);
         // Walked by views only: every lazy body is parsed by the walk, to the full parse's tree.
         let walked: Vec<Key> = outline.root().descendants_with_tokens().map(view_key).collect();
         let whole: Vec<Key> = full.root().descendants_with_tokens().map(view_key).collect();

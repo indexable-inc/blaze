@@ -34,7 +34,12 @@ impl Names for TestNames {
         match of {
             Outside::Func(0) => Some(Named::Symbol(self.add_sym)),
             Outside::Func(1) => Some(Named::C("exit")),
-            _ => None,
+            Outside::Func(_)
+            | Outside::Static(_)
+            | Outside::Vtable(_)
+            | Outside::Tls(_)
+            | Outside::TlsDesc
+            | Outside::TlsGetter => None,
         }
     }
 

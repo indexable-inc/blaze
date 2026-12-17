@@ -63,6 +63,7 @@ fn run_own_not_run_a_blocked_records_folder_exits_125() {
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

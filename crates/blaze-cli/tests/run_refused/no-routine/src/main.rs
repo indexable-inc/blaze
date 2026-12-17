@@ -21,6 +21,8 @@ trait Drop {
     fn drop(&mut self);
 }
 
+/// # Safety
+/// The compiler supplies an exclusive reference to a live value at its drop point.
 #[lang = "drop_glue"]
 unsafe fn drop_glue<T>(_: &mut T) {}
 

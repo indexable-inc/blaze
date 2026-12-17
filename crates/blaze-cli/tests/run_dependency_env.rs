@@ -39,6 +39,8 @@
 //!
 //! Run: `cargo test -p blaze-cli --test run_dependency_env`.
 
+#![cfg(target_os = "macos")]
+
 mod support;
 
 use std::path::Path;
@@ -106,6 +108,7 @@ fn blaze(dir: &Path, home: &Path, command: &str, args: &[&str]) -> Said {
         .current_dir(dir)
         .env("PWD", dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("NOT_SET_ANYWHERE", "from the shell")
         .stdin(Stdio::null())
@@ -140,7 +143,6 @@ fn assert_no_host_refusal(said: &Said, what: &str) {
 
 /// 1. `check`, then `test`: the dependency's static and fn run; the twin reads `app`'s name.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_dependencys_include_and_env_run_after_a_check() {
     let files = [("Cargo.toml", WORKSPACE), ("app/Cargo.toml", APP), ("app/src/lib.rs", APP_LIB), ("dep/Cargo.toml", DEP), ("dep/src/lib.rs", DEP_LIB), ("dep/src/data.txt", DATA)];
     fixture("run_dependency_env_test", &files, |dir, home| {
@@ -156,7 +158,6 @@ fn a_dependencys_include_and_env_run_after_a_check() {
 
 /// 2. `run` of the bin: the run path's rows (`program_of`), the same environments.
 #[test]
-#[cfg(target_os = "macos")]
 fn a_dependencys_include_and_env_print_through_run() {
     let files = [("Cargo.toml", WORKSPACE), ("app/Cargo.toml", APP), ("app/src/main.rs", APP_MAIN), ("dep/Cargo.toml", DEP), ("dep/src/lib.rs", DEP_LIB), ("dep/src/data.txt", DATA)];
     fixture("run_dependency_env_run", &files, |dir, home| {
@@ -170,7 +171,6 @@ fn a_dependencys_include_and_env_print_through_run() {
 /// 3. CONTROL: a variable no crate's environment holds is Rust's error, by name, and its test
 /// is NOT RUN; the shell's value is never taken, and the host never refuses.
 #[test]
-#[cfg(target_os = "macos")]
 fn an_env_no_crate_holds_is_an_error_never_the_shells_value() {
     let files = [("Cargo.toml", WORKSPACE), ("app/Cargo.toml", APP), ("app/src/lib.rs", APP_LIB_MISSING), ("dep/Cargo.toml", DEP), ("dep/src/lib.rs", DEP_LIB_MISSING), ("dep/src/data.txt", DATA)];
     fixture("run_dependency_env_missing", &files, |dir, home| {

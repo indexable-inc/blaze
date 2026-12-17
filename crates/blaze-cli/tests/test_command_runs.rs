@@ -19,6 +19,8 @@
 //! ...
 //! --------------------------------------------------------------------------------
 //! FAILED fails: panicked
+//! FAILED by cause: 1 tests, 1 causes
+//!   1 panicked: fails
 //! test result: FAILED. ran 2: 1 passed, 1 failed; 0 reused from kept results; 0 not kept; 0 ignored; 0 benches not run; 0 filtered out; 0 flaky
 //! ```
 //!
@@ -30,7 +32,7 @@
 //!
 //! and its status is 0. "panicked": a harnessed test's panic unwinds into the launcher's
 //! catch-all frame (`End::Return`), writes its unwind marker and exits 101, so `blaze test`
-//! reports `panicked` with the message extracted from stderr (leaving genuine `SIGABRT`s as
+//! reports `panicked` with the completion payload (leaving genuine `SIGABRT`s as
 //! `ended by signal 6`).
 //!
 //! THE CONTROL (rule 23): [`judge`] is the one check both cases use, and `every_test_passes_is
@@ -90,7 +92,7 @@ fn write_source(path: &Path, text: &str, what: &str) {
     std::fs::write(path, text).unwrap_or_else(|error| panic!("writing {what}: {error}"));
 }
 
-fn read_file_bytes(path: &Path, what: &str) -> impl AsRef<[u8]> + use<> {
+fn read_file_bytes(path: &Path, what: &str) -> std::vec::Vec<u8> {
     std::fs::read(path).unwrap_or_else(|error| panic!("reading {what}: {error}"))
 }
 
@@ -133,6 +135,7 @@ fn run_cmd(dir: &Path, home: &Path, subcommand: &str, args: &[&str]) -> Said {
         .args(args)
         .current_dir(dir)
         .env("PWD", dir)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("HOME", home)
         .env("CARGO_HOME", home.join(".cargo"))
         .stdin(Stdio::null())
@@ -265,7 +268,11 @@ fn byte_evidence(why: &str, code: Option<i32>, stderr: &[u8], stdout: &[u8]) -> 
 /// the package (with `fails` when `failing`), else what differs.
 fn judge(said: &Said, failing: bool) -> Result<(), String> {
     let lines: Vec<&str> = said.stdout.lines().collect();
-    let tail = if failing { ["FAILED fails: panicked", BOTH_SUMMARY].as_slice() } else { [PASS_SUMMARY].as_slice() };
+    let tail: &[&str] = if failing {
+        &["FAILED fails: panicked", "FAILED by cause: 1 tests, 1 causes", "  1 panicked: fails", BOTH_SUMMARY]
+    } else {
+        &[PASS_SUMMARY]
+    };
     if lines.len() < tail.len() || lines[lines.len() - tail.len()..] != *tail {
         return Err(format!("the summary is not\n{}\n", tail.join("\n")));
     }
@@ -298,7 +305,9 @@ fn judge(said: &Said, failing: bool) -> Result<(), String> {
         if header.strip_suffix(" bytes").and_then(|n| n.parse::<usize>().ok()).is_none() {
             return Err("the failure's output header has no byte count".into());
         }
-        let rule = lines.iter().position(|line| line.len() >= 4 && line.bytes().all(|b| b == b'-'));
+        let rule = lines.iter().enumerate().skip(header_idx + 1)
+            .find(|(_, line)| line.len() >= 4 && line.bytes().all(|b| b == b'-'))
+            .map(|(index, _)| index);
         let Some(rule) = rule else { return Err("the failure's output block is not closed by a rule".into()) };
         if !lines[header_idx + 1..rule].iter().any(|line| line.contains("panicked at ") && line.ends_with("src/lib.rs:6:5:")) {
             return Err("the panic's location is not the assert_eq! invocation at src/lib.rs:6:5".into());
@@ -330,15 +339,14 @@ fn a_pass_and_a_failure() {
         let result = std::panic::catch_unwind(|| run(dir, home, &["--", "--deadline", "20s"]));
         let stderr = read_file_bytes(&home.join("test.stderr"), "the command's stderr bytes");
         let stdout = read_file_bytes(&home.join("test.stdout"), "the command's stdout bytes");
-        let (stderr, stdout) = (stderr.as_ref(), stdout.as_ref());
         let said = match result {
             Ok(said) => said,
             Err(payload) => {
-                eprintln!("{}", byte_evidence("the command runner did not return a status", None, stderr, stdout));
+                eprintln!("{}", byte_evidence("the command runner did not return a status", None, &stderr, &stdout));
                 std::panic::resume_unwind(payload);
             }
         };
-        (said, stderr.to_vec(), stdout.to_vec())
+        (said, stderr, stdout)
     });
     let report = |why: &str| byte_evidence(why, said.code, &stderr, &stdout);
     let diagnostic = std::str::from_utf8(&stderr);
@@ -636,7 +644,7 @@ fn the_inventory_oracle_catches_one_unit_and_display_path_identity() {
     assert!(!listed_each_unit(&by_display_path, Some(0)));
 }
 
-const REFUSED: &str = "a `ref` binding or a binding with a subpattern";
+const REFUSED: &str = "reached the recursion limit while instantiating";
 const REFUSED_SUMMARY: &str = "test result: FAILED. ran 1: 1 passed, 0 failed, 1 not run (code not built)";
 
 fn only_dependent_test_refused(stdout: &str, code: Option<i32>) -> bool {
@@ -645,6 +653,8 @@ fn only_dependent_test_refused(stdout: &str, code: Option<i32>) -> bool {
     let Some(instance_and_cause) = refusal.strip_prefix("NOT RUN a_needs_callee: ") else { return false };
     instance_and_cause.contains("refused_callee")
         && instance_and_cause.contains(REFUSED)
+        && lines.next() == Some("NOT RUN by cause: 1 tests, 1 causes")
+        && lines.next().is_some_and(|cause| cause.starts_with("  1 ") && cause.ends_with(": a_needs_callee"))
         && lines.next().is_some_and(|summary| summary.starts_with(REFUSED_SUMMARY))
         && lines.next().is_none()
         && code.is_some_and(|status| status != 0)
@@ -653,11 +663,14 @@ fn only_dependent_test_refused(stdout: &str, code: Option<i32>) -> bool {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn refused_first_call_does_not_hide_the_next_test() {
-    // A `let` binding with an `@` subpattern is refused in walk.rs `plain_binding` with
-    // `REFUSED`. Keep it in the *callee* so the launcher first enters a successfully built test.
-    let lib = "fn refused_callee() { let _word @ _ = 7u8; }\n\
-               #[test] fn a_needs_callee() { refused_callee(); }\n\
-               #[test] fn b_returns() {}\n";
+    // Each call declares a new instance. The walk refuses that test's instance at
+    // the default recursion limit of 128 (blaze_ladder::body_ids::WalkError::RecursionLimit).
+    let lib = r#"fn refused_callee<T>(depth: u32) {
+    if depth > 0 { refused_callee::<(T,)>(depth - 1); }
+}
+#[test] fn a_needs_callee() { refused_callee::<u8>(132); }
+#[test] fn b_returns() {}
+"#;
     let said = fixture("test_command_refused_call", &[("Cargo.toml", MANIFEST), ("src/lib.rs", lib)], |dir, home| {
         run(dir, home, &["--", "--test-threads", "1", "--deadline", "20s"])
     });
@@ -667,7 +680,7 @@ fn refused_first_call_does_not_hide_the_next_test() {
 #[test]
 fn the_refusal_oracle_catches_one_stopped_and_not_run_as_pass() {
     let refusal = format!("NOT RUN a_needs_callee: refused_callee: {REFUSED}");
-    let correct = format!("{refusal}\n{REFUSED_SUMMARY}\n");
+    let correct = format!("{refusal}\nNOT RUN by cause: 1 tests, 1 causes\n  1 {REFUSED}: a_needs_callee\n{REFUSED_SUMMARY}\n");
     assert!(only_dependent_test_refused(&correct, Some(1)));
     let one_stopped = format!("{refusal}\n");
     assert!(!only_dependent_test_refused(&one_stopped, Some(1)));
@@ -755,7 +768,7 @@ fn every_test_passes_is_caught() {
     let rule = "-".repeat(80);
     let quiet = Said {
         stdout: format!(
-            "FAILED fails after 0.012 s: panicked: assertion `left == right` failed\n---- fails output: 79 bytes ----\nthread 'main' (1) panicked at src/lib.rs:6:5:\nassertion `left == right` failed\n{rule}\nFAILED fails: panicked\n{BOTH_SUMMARY}\n"
+            "FAILED fails after 0.012 s: panicked: assertion `left == right` failed\n---- fails output: 79 bytes ----\nthread 'main' (1) panicked at src/lib.rs:6:5:\nassertion `left == right` failed\n{rule}\nFAILED fails: panicked\nFAILED by cause: 1 tests, 1 causes\n  1 panicked: fails\n{BOTH_SUMMARY}\n"
         ),
         stderr: String::new(),
         code: Some(0),
@@ -837,6 +850,13 @@ fn incremental_reruns_only_changed_test_and_reuses_unchanged() {
     });
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn clock_note(line: &str) -> bool {
+    let Some(reason) = line.strip_prefix("note  1 test not cached (")
+        .and_then(|text| text.strip_suffix(") · pass --verbose to list")) else { return false };
+    reason == "read the real clock" || reason.starts_with("read the real clock: ")
+}
+
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn impure_test_is_not_kept_and_reruns() {
@@ -848,8 +868,8 @@ fn impure_test_is_not_kept_and_reruns() {
             let first = lines.next().unwrap_or("");
             let second = lines.next().unwrap_or("");
             assert!(
-                first.starts_with("not kept reads_clock: ")
-                    && second.starts_with("test result: ok. ran 1: 1 passed, 0 failed; 0 reused from kept results; 1 not kept (")
+                first.starts_with("test result: ok. ran 1: 1 passed, 0 failed; 0 reused from kept results; 1 not kept (1 read the real clock)")
+                    && clock_note(second)
                     && lines.next().is_none(),
                 "{}",
                 evidence(label, said),
@@ -990,18 +1010,18 @@ fn scoped_test_checks_only_selected_member_and_its_deps() {
 /// Scans CAS segment files under `store_root` for `BZTH` suite head records (zeroing only the
 /// per-row 8-byte `micros` wall-time field so every `TestId`, outcome tag, `NotKept` reason,
 /// 32-byte `BZTR` address, asks table, and read table are compared byte-for-byte) and counts
-/// kept `BZTR` pass records (`kept == 0`).
+/// distinct kept pass addresses. Output-free passes share the same canonical BZTR bytes,
+/// so their payloads cannot distinguish tests. Warm runs below verify actual reuse.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn collect_bzth_and_bztr(store_root: &Path) -> (Scratch<'static, u8>, usize) {
     let alloc = blaze_own::testing::heap().alloc();
     let mut head = None;
-    let mut bztr_kept = with alloc = alloc { Scratch::new() };
     let listed = Command::new("/usr/bin/find").arg(store_root).args(["-type", "f"]).output().expect("list store files");
     assert!(listed.status.success(), "find store files failed");
     let paths = core::str::from_utf8(&listed.stdout).expect("utf8 store paths");
     for file in paths.lines() {
         let raw = read_file_bytes(Path::new(file), file);
-        let bytes = raw.as_ref();
+        let bytes = raw.as_slice();
         let mut i = 0usize;
         while i + 24 <= bytes.len() {
             if &bytes[i..i + 4] == b"BZTH" {
@@ -1031,27 +1051,20 @@ fn collect_bzth_and_bztr(store_root: &Path) -> (Scratch<'static, u8>, usize) {
                         continue;
                     }
                 }
-            } else if i + 64 <= bytes.len()
-                && &bytes[i..i + 4] == b"BZTR"
-                && bytes[i + 4] == 1
-                && bytes[i + 5] == 0
-                && bytes[i + 6..i + 16] == [0u8; 10]
-                && bytes[i + 56..i + 64] == [0u8; 8]
-            {
-                let mut rec = [0u8; 64];
-                rec.copy_from_slice(&bytes[i..i + 64]);
-                with alloc = alloc { bztr_kept.push(rec); }
-                i += 64;
-                continue;
             }
             i += 1;
         }
     }
-    // Background GC compaction may copy records into a newer segment while the superseded
-    // segment is still within its retention grace window; deduplicate identical records.
-    bztr_kept.sort_unstable();
-    dedup_sorted(&mut bztr_kept);
-    (head.expect("expected one BZTH head record"), bztr_kept.len())
+    let head = head.expect("expected one BZTH head record");
+    let mut passes = with alloc = alloc { Scratch::new() };
+    for row in blaze_run::head::Head::open(head.as_slice()).expect("valid suite head").rows() {
+        if let blaze_run::plan::Last::Passed { address } = row.kept.last {
+            with alloc = alloc { passes.push(address); }
+        }
+    }
+    passes.sort_unstable();
+    dedup_sorted(&mut passes);
+    (head, passes.len())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1064,7 +1077,7 @@ fn copy_dir_files(src: &Path, dst: &Path) {
 /// - compiles cold workspace functions, transitive statics (`BASE -> TABLE`), and body-local items
 ///   across 4 parallel code workers via `FromRecord` (`SnapshotTyped`);
 /// - preserves pure vs impure (`NotKept::Clock`) classification and warm cache reuse;
-/// - produces byte-for-byte identical `BZTR` test-result records as `--workers 1` (`Codes::Serial`),
+/// - produces byte-for-byte identical `BZTR` addresses as `--workers 1` (`Codes::Serial`),
 ///   and cross-reuses kept results in both directions (`Pooled -> Serial` and `Serial -> Pooled`).
 #[test]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1111,8 +1124,14 @@ fn impure_clock() {
 }
 "#;
     fixture("test_command_pooled_vs_serial", &[("Cargo.toml", MANIFEST), ("src/lib.rs", lib)], |dir, home| {
-        let expect_cold = "test result: ok. ran 5: 5 passed, 0 failed; 0 reused from kept results; 1 not kept (1 read the real clock); 0 ignored; 0 benches not run; 0 filtered out; 0 flaky\n";
-        let expect_warm = "test result: ok. ran 1: 1 passed, 0 failed; 4 reused from kept results; 1 not kept (1 read the real clock); 0 ignored; 0 benches not run; 0 filtered out; 0 flaky\n";
+        let expect_cold = "test result: ok. ran 5: 5 passed, 0 failed; 0 reused from kept results; 1 not kept (1 read the real clock); 0 ignored; 0 benches not run; 0 filtered out; 0 flaky";
+        let expect_warm = "test result: ok. ran 1: 1 passed, 0 failed; 4 reused from kept results; 1 not kept (1 read the real clock); 0 ignored; 0 benches not run; 0 filtered out; 0 flaky";
+
+        let check_clock = |said: &Said, expected: &str| {
+            let mut lines = said.stdout.lines().rev();
+            assert!(lines.next().is_some_and(clock_note), "{}", evidence("clock cache note", said));
+            assert_eq!(lines.next(), Some(expected), "{}", evidence(expected, said));
+        };
 
         // 0. Warm `blaze check` once via `--list` and snapshot the checked store (empty code store)
         //    so both `--workers 1` (`Codes::Serial`) and `--workers 4` (`Codes::Pooled`) compile
@@ -1126,14 +1145,14 @@ fn impure_clock() {
         // 1. Cold serial (`--workers 1`).
         let serial_cold = run(dir, home, &["--workers", "1", "--", "--deadline", "20s"]);
         assert_eq!(serial_cold.code, Some(0), "{}", evidence("serial cold passes", &serial_cold));
-        assert!(serial_cold.stdout.ends_with(expect_cold), "{}", evidence(expect_cold, &serial_cold));
+        check_clock(&serial_cold, expect_cold);
         let (serial_head, serial_passes) = collect_bzth_and_bztr(&store_dir);
         assert_eq!(serial_passes, 4, "serial run must keep exactly the 4 pure tests (got {serial_passes})");
 
         // 2. Cross-mode reuse (Serial -> Pooled): `--workers 4` reuses all 4 serial-kept passes.
         let pooled_on_serial = run(dir, home, &["--workers", "4", "--", "--deadline", "20s"]);
         assert_eq!(pooled_on_serial.code, Some(0), "{}", evidence("pooled reuses serial cache", &pooled_on_serial));
-        assert!(pooled_on_serial.stdout.ends_with(expect_warm), "{}", evidence(expect_warm, &pooled_on_serial));
+        check_clock(&pooled_on_serial, expect_warm);
 
         // 3. Restore the warm-checked / empty-code-store snapshot and run cold pooled (`--workers 4`).
         let rm_ok = Command::new("/bin/rm").arg("-rf").arg(&store_dir).status().expect("rm -rf store");
@@ -1141,7 +1160,7 @@ fn impure_clock() {
         copy_dir_files(&checked_snapshot, &store_dir);
         let pooled_cold = run(dir, home, &["--workers", "4", "--", "--deadline", "20s"]);
         assert_eq!(pooled_cold.code, Some(0), "{}", evidence("pooled cold passes", &pooled_cold));
-        assert!(pooled_cold.stdout.ends_with(expect_cold), "{}", evidence(expect_cold, &pooled_cold));
+        check_clock(&pooled_cold, expect_cold);
 
         // 4. Rule 25 determinism: `BZTH` head records (every TestId, outcome, NotKept reason,
         //    32-byte `BZTR` address, asks table, and read table) and kept `BZTR` pass count must
@@ -1157,12 +1176,12 @@ fn impure_clock() {
         // 5. Warm pooled (`--workers 4`): reuses all 4 pure tests, reruns only impure_clock.
         let pooled_warm = run(dir, home, &["--workers", "4", "--", "--deadline", "20s"]);
         assert_eq!(pooled_warm.code, Some(0), "{}", evidence("pooled warm passes", &pooled_warm));
-        assert!(pooled_warm.stdout.ends_with(expect_warm), "{}", evidence(expect_warm, &pooled_warm));
+        check_clock(&pooled_warm, expect_warm);
 
         // 6. Cross-mode reuse (Pooled -> Serial): `--workers 1` reuses all 4 pooled-kept passes.
         let serial_on_pooled = run(dir, home, &["--workers", "1", "--", "--deadline", "20s"]);
         assert_eq!(serial_on_pooled.code, Some(0), "{}", evidence("serial reuses pooled cache", &serial_on_pooled));
-        assert!(serial_on_pooled.stdout.ends_with(expect_warm), "{}", evidence(expect_warm, &serial_on_pooled));
+        check_clock(&serial_on_pooled, expect_warm);
     });
 }
 

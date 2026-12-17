@@ -27,10 +27,10 @@ const COMPILE_MOST: Duration = Duration::from_secs(120);
 /// The `blaze` binary to compile each refusal fixture with.
 fn blaze_bin() -> String {
     #[expect(clippy::disallowed_methods, reason = "refusal test resolves an explicit blaze binary override from env")]
-    if let Ok(path) = std::env::var("BLAZE_BIN")
-        && !path.is_empty()
-    {
-        return path;
+    if let Ok(path) = std::env::var("BLAZE_BIN") {
+        if !path.is_empty() {
+            return path;
+        }
     }
     "blaze".to_owned()
 }

@@ -77,13 +77,13 @@ fn causal_source(edit: Option<(&str, &str, &str)>) -> FixedString<32768> {
     ] {
         let (head, body) = match edit {
             Some((target, head, body)) if target == name => (head, body),
-            _ => (head, body),
+            Some(_) | None => (head, body),
         };
         writeln!(&mut source, "{head} {{ {body} }}").unwrap();
     }
     let value = match edit {
         Some(("LIMIT", _, value)) => value,
-        _ => "42",
+        Some(_) | None => "42",
     };
     writeln!(&mut source, "pub const LIMIT: usize = {value};").unwrap();
     source

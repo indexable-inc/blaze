@@ -13,17 +13,13 @@
 //! `blaze_world::procs::identify` the member's folder from the layout's member directories, so
 //! the identity holds `files <sha256>` (`blaze_proc_macro::module::files_digest`: each file's
 //! path relative to the package and its bytes) and the module store is looked up under that
-//! key. This test's home has an empty module store, so the lookup ends in the one named line
-//! "mac 0.1.0: no compiled proc-macro module in .. (key <k>)": the module is built by the
-//! bootstrap builder (D52) from the same files under the same key.
+//! key. Read the keys from the native modules published in each fresh home.
 //!
 //! Checked: (1) no "a path macro crate whose folder was not given" (before the fix every member
 //! macro crate said it: macros.rs passed `|_| None` as the folder); (2) the same workspace at two
-//! different paths, under two homes, prints the same key (no machine path in it, rule 25);
-//! (3) one byte more in `mac/src/lib.rs` prints another key (the files are in it, rule 21).
+//! different paths, under two homes, publishes the same key (no machine path in it, rule 25);
+//! (3) one byte more in `mac/src/lib.rs` publishes another key (the files are in it, rule 21).
 //!
-//! Expected (`--test member_macro_module`): "test blaze-cli: exit 0; 1 passed, 0 failed", the
-//! test printing "keyed: <64 hex> then <64 hex>".
 //! Control: with macros.rs's `list` passing `|_| None` again, it fails with "the folder of a
 //! member macro crate was not given".
 
@@ -75,6 +71,7 @@ fn check(dir: &Path, home: &Path) -> String {
         .arg("check")
         .current_dir(dir)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", dir)
         .stdin(Stdio::null())
@@ -84,9 +81,9 @@ fn check(dir: &Path, home: &Path) -> String {
         .expect("blaze starts");
     let started = Instant::now();
     // Waiting for: `blaze check` of pm-small's shape, at most DEADLINE.
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > DEADLINE => {
                 let _ = child.kill();
                 let reaped = Instant::now();
@@ -103,20 +100,23 @@ fn check(dir: &Path, home: &Path) -> String {
                 panic!("waiting for `blaze check` in {}: {error}", dir.display());
             }
         }
-    }
-    std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()))
+    };
+    let text = std::fs::read_to_string(&said).unwrap_or_else(|error| panic!("reading {}: {error}", said.display()));
+    assert!(status.success(), "`blaze check` in {} exited with {status}:\n{text}", dir.display());
+    text
 }
 
 /// The published module key(s) under `<home>/.blaze/proc-macro/modules` (64 hex chars each).
 fn published_keys(home: &Path, said: &str, at: &Path) -> Vec<String> {
     assert!(!said.contains(NOT_GIVEN), "the folder of a member macro crate was not given ({}):\n{said}", at.display());
     assert!(!said.contains("error[macro-call-failed]"), "the self-compiled native proc-macro failed ({}):\n{said}", at.display());
+    assert!(said.lines().any(|line| line == "0 errors: blaze check"), "missing successful check in {}:\n{said}", at.display());
     let dir = home.join(blaze_paths::home::PROC_MACRO).join("modules");
     let mut keys: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|error| panic!("reading {} after check ({}): {error}\n{said}", dir.display(), at.display()))
-        .filter_map(Result::ok)
+        .map(|entry| entry.expect("a published module directory entry"))
         .filter(|entry| entry.path().join(blaze_proc_macro::module::NATIVE_MODULE_FILE).is_file())
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .map(|entry| entry.file_name().into_string().expect("a UTF-8 module key"))
         .collect();
     keys.sort();
     for k in &keys {

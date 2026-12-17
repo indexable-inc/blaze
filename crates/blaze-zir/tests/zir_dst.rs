@@ -36,7 +36,9 @@ impl fmt::Display for Failure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Topology(item) => write!(out, "topology at item {item}"),
-            other => write!(out, "{other:?}"),
+            Self::Record | Self::Outline | Self::Signature | Self::Body | Self::Item
+            | Self::SurfaceSignature | Self::Names | Self::Expansion | Self::Hygiene
+            | Self::Origins | Self::Holes => write!(out, "{self:?}"),
         }
     }
 }
@@ -109,7 +111,7 @@ fn render(
                 Some(tape) if ch == ' ' && piece < MACRO_RULES_PIECE => source.write_str(
                     tape.one_of(&[" ", "\n\t", " /* trivia */ ", " // trivia\n"], "token gap"),
                 ).unwrap(),
-                _ => source.write_char(ch).unwrap(),
+                Some(_) | None => source.write_char(ch).unwrap(),
             }
         }
         ranges[piece] = start..source.len() as u32;
@@ -279,7 +281,7 @@ fn expand<'a>(
 ) -> Result<Expansion<'a>, Failure> {
     match blaze_expand::expand(def, &Call::fn_like(input, site), &NoReads, alloc) {
         Ok(Expanded::Expansion(expansion)) if expansion.diagnostics.is_empty() => Ok(expansion),
-        _ => Err(Failure::Expansion),
+        Ok(Expanded::Expansion(_) | Expanded::NeedsExpanded(_)) | Err(_) => Err(Failure::Expansion),
     }
 }
 

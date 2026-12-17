@@ -90,6 +90,7 @@ fn engine_check(ws: &Path, home: &Path, what: &str) -> String {
         .arg("engine-check")
         .current_dir(ws)
         .env("HOME", home)
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("PWD", ws)
         .env_remove("SDKROOT")

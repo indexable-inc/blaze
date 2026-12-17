@@ -5,6 +5,8 @@
 //! `rustc --cfg=anyhow_build_probe --edition=2018 --crate-name=anyhow --crate-type=lib
 //!  --cap-lints=allow --emit=dep-info,metadata --out-dir <out> <snippet.rs> --target <host>`.
 
+#![cfg(unix)]
+
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::path::Path;

@@ -111,7 +111,9 @@ fn text(result: &Result<Expanded<'static>, ExpandError>) -> String {
         Ok(Expanded::Expansion(exp)) => (0..exp.tokens.len())
             .map(|at| match exp.tokens.tokens()[at].kind {
                 TokenKind::Punct { char, .. } => char.to_string(),
-                _ => exp.tokens.text_at(at).to_owned(),
+                TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => {
+                    exp.tokens.text_at(at).to_owned()
+                }
             })
             .collect::<Vec<_>>()
             .join(" "),

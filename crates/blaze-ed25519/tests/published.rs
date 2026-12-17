@@ -26,7 +26,11 @@ fn said(verdict: Result<(), Refused>) -> String {
         Ok(()) => "Ok".to_owned(),
         Err(Refused::KeyEncoding(why)) => format!("KeyEncoding.{why:?}"),
         Err(Refused::REncoding(why)) => format!("REncoding.{why:?}"),
-        Err(why) => format!("{why:?}"),
+        Err(Refused::KeySmallOrder) => "KeySmallOrder".to_owned(),
+        Err(Refused::KeyMixedOrder) => "KeyMixedOrder".to_owned(),
+        Err(Refused::SNotBelowOrder) => "SNotBelowOrder".to_owned(),
+        Err(Refused::RSmallOrder) => "RSmallOrder".to_owned(),
+        Err(Refused::Mismatch) => "Mismatch".to_owned(),
     }
 }
 

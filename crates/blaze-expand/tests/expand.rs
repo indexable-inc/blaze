@@ -885,8 +885,11 @@ fn an_attribute_macro_sees_the_attributes_a_later_cfg_attr_leaves() {
          #[cfg_attr(not(feature = \"alloc\"), zerovec::skip_derive(ZeroMapKV, ToOwned))] pub struct List { size: u32 }",
     ));
     let attr = match walk.next(&mut no_alloc).expect("the attributes read") {
-        blaze_expand::NextAttr::Call { path, attr } if path.as_str() == "zerovec::make_varule" => attr,
-        _ => panic!("the first attribute is the macro's call"),
+        blaze_expand::NextAttr::Call { path, attr } => {
+            assert_eq!(path.as_str(), "zerovec::make_varule");
+            attr
+        }
+        blaze_expand::NextAttr::Removed | blaze_expand::NextAttr::End => panic!("the first attribute is the macro's call"),
     };
     let call = walk.attr_call(attr).expect("the call is made");
     assert_eq!(
@@ -1353,14 +1356,17 @@ fn a_cfg_predicate_in_three_values_agrees_with_two() {
             match (&tri, &two) {
                 (Ok(_), Ok(b)) => outcomes[usize::from(*b)] = true,
                 (Err(_), Err(_)) => return Ok(()),
-                _ => return Err(Broke::Oracle(format!("`{text}`: one form refused it and the other did not: {tri:?} against {two:?}"))),
+                (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+                    return Err(Broke::Oracle(format!("`{text}`: one form refused it and the other did not: {tri:?} against {two:?}")));
+                }
             }
         }
         let tri = tri.map_err(|why| Broke::Oracle(format!("`{text}` refused: {why:?}")))?;
         let want = match outcomes {
             [true, false] => Tri::No,
             [false, true] => Tri::Yes,
-            _ => Tri::Unknown,
+            [true, true] => Tri::Unknown,
+            [false, false] => return Err(Broke::Oracle(format!("`{text}`: no completion evaluated"))),
         };
         // Kleene is sound, not complete: `all(unix, not(unix))` is `No` in every completion and
         // `Unknown` here. So a known outcome must be every completion's, and with every atom
@@ -1368,7 +1374,7 @@ fn a_cfg_predicate_in_three_values_agrees_with_two() {
         let all_known = known.iter().all(Option::is_some);
         let fine = match tri {
             Tri::Unknown => !all_known,
-            known_tri => known_tri == want,
+            Tri::Yes | Tri::No => tri == want,
         };
         if !fine {
             return Err(Broke::Oracle(format!("`{text}` under {known:?}: three values say {tri:?}, its completions say {want:?}")));
@@ -1441,7 +1447,8 @@ fn a_proc_macro_warning_keeps_its_tokens_and_an_error_drops_them() {
         let emits: &'static [Emit] = match level {
             ProcLevel::Warning => &[Emit::Level(ProcLevel::Warning)],
             ProcLevel::Note => &[Emit::Level(ProcLevel::Note)],
-            _ => &[Emit::Level(ProcLevel::Help)],
+            ProcLevel::Help => &[Emit::Level(ProcLevel::Help)],
+            ProcLevel::Error => panic!("errors are tested separately"),
         };
         let exp = done(echo(emits));
         assert_eq!(show(&exp.tokens), "a b", "{level:?}");
@@ -1820,7 +1827,7 @@ fn asm_expands_to_the_parser_s_typed_form_with_each_operand_s_kind() {
                 operands.push(format!("{kind:?}").trim_end_matches("_KW").to_lowercase());
                 in_dir = false;
             }
-            _ => {}
+            Step::Enter { .. } | Step::Token { .. } | Step::FloatSplit { .. } | Step::Exit => {}
         }
     }
     assert_eq!((asm, options, abis), (1, 1, 1));
