@@ -474,7 +474,7 @@ pub(crate) struct Scripts<'f> {
     script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
     /// (subject, script unit, side), sorted: each run a crate of the world reads, by the world's
     /// own subject (names.rs `Names::script_runs`): the runs a `Script` part can name.
-    by_subject: &'f [(ContentId, UnitId, Side)],
+    by_subject: crate::guarded::Scratch<'f, (ContentId, UnitId, Side)>,
     sources: StoreSources<'f, 'f, 'f, SourcesDir<'f>>,
     lock: &'f Lock<'f>,
     /// Each checkout path package's lock entry, folder (checkout-relative), and kind (member vs
@@ -673,7 +673,7 @@ impl<'f> Scripts<'f> {
     ) -> Result<Scripts<'f>, SetupError<'f>> {
         let by_subject = {
             let _cx = cx.span("scripts: the world's runs by subject");
-            names.script_runs(frame)
+            names.script_runs(frame.arena().alloc())
         };
         let graph = Self::decode_graph(cx, graph_record, frame)?;
         Self::finish_open(cx, env, graph, None, by_subject, graph_record, lock, members, frame)
@@ -718,7 +718,7 @@ impl<'f> Scripts<'f> {
             blaze_world::script_world(graph, listed, &NO_CHECKOUT, bump).map_err(|e| SetupError::Setting(said(frame, format_args!("script world: {e}"))))?
         };
         let sw: &'f blaze_world::ScriptWorld<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(sw, frame));
-        let by_subject = names.script_runs(frame);
+        let by_subject = names.script_runs(frame.arena().alloc());
         Self::finish_open(cx, env, graph, Some(sw), by_subject, graph_record, lock, members, frame)
     }
 
@@ -738,7 +738,7 @@ impl<'f> Scripts<'f> {
         env: &FetchEnv<'_>,
         graph: &'f UnitGraph<'f>,
         script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
-        by_subject: blaze_own::Vec<(ContentId, UnitId, Side), &'f Frame>,
+        by_subject: crate::guarded::Scratch<'f, (ContentId, UnitId, Side)>,
         graph_record: &'f [u8],
         lock: Option<&'f Lock<'static>>,
         members: Option<&[crate::graph::CheckoutDir]>,
@@ -761,7 +761,7 @@ impl<'f> Scripts<'f> {
         let sources = StoreSources::new(lock, dir, blaze_fetch::pack::PackView::open_source_put, alloc).map_err(|error| SetupError::Sources(said(frame, format_args!("{error}"))))?;
         Ok(Scripts {
             native_table: None, shared: None, graph_record, graph, script_world,
-            by_subject: by_subject.into_bump_slice(), sources, lock, members,
+            by_subject, sources, lock, members,
             files: blaze_build_script::guarded::GuardedVec::new_in(alloc),
             dep_files: blaze_build_script::guarded::GuardedVec::new_in(Alloc::of(frame)),
             setups_opened: 0,

@@ -72,13 +72,9 @@ impl fmt::Write for SpanLabel {
         if room == 0 {
             return Ok(());
         }
-        let mut take = s.len().min(room);
-        while take > 0 && !s.is_char_boundary(take) {
-            take -= 1;
-        }
-        let end = start + take;
-        self.bytes.get_mut(start..end).ok_or(fmt::Error)?
-            .copy_from_slice(s.as_bytes().get(..take).ok_or(fmt::Error)?);
+        let prefix = bstd::safety::truncate_utf8(s, room);
+        let end = start + prefix.len();
+        self.bytes.get_mut(start..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
         self.len = u8::try_from(end).map_err(|_| fmt::Error)?;
         Ok(())
     }

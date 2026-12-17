@@ -79,7 +79,7 @@ use core::fmt;
 use core::time::Duration;
 
 use blaze_build_script::guarded::GuardedVec;
-use blaze_own::{FrameTexts, Vec};
+use blaze_own::Vec;
 use bstd::clock::Clock;
 use bstd::cx::Cx;
 use bstd::fs::{Changes, Cursor, Dir, Fs, FsKind, JournalError, Lost, ReadWrite, ReplayTimes};
@@ -285,11 +285,7 @@ impl fmt::Write for Said {
             self.len += text.len();
             return Ok(());
         }
-        let mut end = room;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        for part in [&text[..end], Said::CUT] {
+        for part in [bstd::safety::truncate_utf8(text, room), Said::CUT] {
             self.bytes[self.len..self.len + part.len()].copy_from_slice(part.as_bytes());
             self.len += part.len();
         }
@@ -471,8 +467,9 @@ impl<'f> Heard<'f> {
 
 /// A request's replays, taken before any file of the checkout is read.
 pub(crate) struct Taken<'f> {
-    names: FrameTexts<'f>,
-    units: Vec<Unit<'f>, &'f Frame>,
+    frame: &'f Frame,
+    names: sweep::CapTexts<'f>,
+    units: crate::guarded::Scratch<'f, Unit<'f>>,
     pub(crate) journal: JournalUse,
     pub(crate) events: u64,
     /// The oldest saved event ID a checkout unit was replayed from by its events.
@@ -604,11 +601,6 @@ impl<'m> Stored<'m> {
         self.trailer()?.get(8..8 + HELPER_PLACE)?.try_into().ok()
     }
 
-    /// `helper` appended to places [`Stored::encode_units`] just wrote WITH a `taken` (the
-    /// form keeps a helper's place only after one).
-    pub(crate) fn encode_helper(helper: [u8; HELPER_PLACE], out: &mut Vec<u8, &Frame>) {
-        out.extend_from_slice(&helper);
-    }
 
     /// The bytes of this form, as [`Stored::of`] read them (journal_checkpoint.rs keeps them in
     /// a checkpoint record).
@@ -871,8 +863,9 @@ impl<'t> Taken<'t> {
         let taken_wall_ns = clock.wall().as_ns();
         let git = worktree_git_needs_check(cx, fs, root, stored.taken_wall_ns(), taken_wall_ns, frame)?;
         Ok(Taken {
-            names: FrameTexts::new(),
-            units: Vec::new_in(frame),
+            frame,
+            names: sweep::CapTexts::new(),
+            units: with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() },
             journal: JournalUse::Used,
             events: 0,
             since: None,
@@ -898,8 +891,8 @@ impl<'t> Taken<'t> {
     /// new place is one moment with the journal's `journal`. Judged as a replay's answer is
     /// ([`judge`]: the unit's stored place and `journal` must be one journal, in order).
     pub(crate) fn vouched(&mut self, stored: Stored<'_>, names: &'t [&'t str], journal: Cursor) {
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, "");
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, ""));
         let since = stored.cursor_of(Where::Checkout, "");
         let heard = Heard { replayed: None, asked: names };
         self.heard(Where::Checkout, "", name_at, since, journal, None, heard);
@@ -922,10 +915,10 @@ impl<'t> Taken<'t> {
     /// when no prior checkout cursor was stored: equivalent to replaying from `Cursor::None` and
     /// then calling [`Taken::pair_with_helper`], without opening a redundant OS journal stream.
     pub(crate) fn refused_with_helper_place(&mut self, journal: Cursor, helper: [u8; HELPER_PLACE]) {
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, "");
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, ""));
         self.refuse(Refused::NoCursor);
-        self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: Some(journal), since: None, heard: None });
+        with alloc = self.frame.arena().alloc() { self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: Some(journal), since: None, heard: None }); }
         self.helper_place = Some(helper);
     }
 
@@ -934,11 +927,11 @@ impl<'t> Taken<'t> {
     /// faster than paying FSEvents stream setup). Leaves `cursor: None` so no stale cursor is
     /// written; every leaf of the checkout is statted.
     pub(crate) fn refused_without_replay(&mut self) {
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, "");
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, ""));
         self.refuse(Refused::NoCursor);
         self.direct_sweep = true;
-        self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None });
+        with alloc = self.frame.arena().alloc() { self.units.push(Unit { at: Where::Checkout, name: name_at, cursor: None, since: None, heard: None }); }
     }
 
     /// Zero-I/O direct-sweep constructor for [`crate::journal_ask::ReplayPolicy::use_direct_sweep`]:
@@ -947,8 +940,9 @@ impl<'t> Taken<'t> {
     /// unconditionally (`direct_sweep = true`, `cursor = None`, `heard = None`, `marked_for_io = None`).
     pub(crate) fn direct_sweep(clock: &Clock, frame: &'t Frame) -> Taken<'t> {
         let mut taken = Taken {
-            names: FrameTexts::new(),
-            units: Vec::new_in(frame),
+            frame,
+            names: sweep::CapTexts::new(),
+            units: with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() },
             journal: JournalUse::Used,
             events: 0,
             since: None,
@@ -1005,8 +999,8 @@ impl<'t> Taken<'t> {
     /// One unit replayed; where the system keeps no journal, none and every row statted.
     fn replay(&mut self, cx: &Cx, clock: &Clock, dir: &Dir<ReadWrite>, at: Where, name: &str, stored: Stored<'_>) {
         let cx = cx.span("sweep: one folder's journal replayed");
-        let arena = (*self.units.allocator()).arena();
-        let name_at = self.names.push(&arena, name);
+        let arena = self.frame.arena();
+        let name_at = bstd::int::idx(self.names.push(&arena, name));
         let since = stored.cursor_of(at, name);
         let started = clock.now();
         let asked = dir.changes_since(&cx, since.unwrap_or(Cursor::None));
@@ -1022,7 +1016,7 @@ impl<'t> Taken<'t> {
             }
             Err(error) => {
                 self.refuse(Refused::Failed(error));
-                self.units.push(Unit { at, name: name_at, cursor: None, since, heard: None });
+                with alloc = self.frame.arena().alloc() { self.units.push(Unit { at, name: name_at, cursor: None, since, heard: None }); }
                 return;
             }
         };
@@ -1062,7 +1056,7 @@ impl<'t> Taken<'t> {
                 };
             }
         }
-        self.units.push(Unit { at, name: name_at, cursor, since, heard });
+        with alloc = self.frame.arena().alloc() { self.units.push(Unit { at, name: name_at, cursor, since, heard }); }
     }
 
     /// What the journal says changed in the checkout, for a change-driven answer (E3: the git
@@ -1104,7 +1098,7 @@ impl<'t> Taken<'t> {
 
     /// Which rows of `last` the sweep looks at. With neither journal nor snapshot
     /// proof, `None` means all rows. Otherwise one mark per row, in table order.
-    pub(crate) fn marked<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<Vec<bool, &'f Frame>> {
+    pub(crate) fn marked<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<GuardedVec<'f, bool>> {
         self.marked_why(last, frame).map(|(marks, _)| marks)
     }
 
@@ -1115,7 +1109,7 @@ impl<'t> Taken<'t> {
 
     /// [`Taken::marked`]: [`marks`] of each unit's names, then a build script's reads by
     /// [`ServedReach`]; and why each row is looked at.
-    fn marked_why<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<(Vec<bool, &'f Frame>, SweepParts)> {
+    fn marked_why<'f>(&self, last: &Leaves<'_>, frame: &'f Frame) -> Option<(GuardedVec<'f, bool>, SweepParts)> {
         let tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
         let same_tree = tree.as_deref().map_or(false, |tree| last.matches_tree(tree));
         let virtual_rows = tree.is_some() || last.has_snapshot();
@@ -1194,7 +1188,7 @@ impl<'t> Taken<'t> {
         }
         if let Some(helper) = self.helper_place {
             // After the `taken` just written, as the form keeps it.
-            Stored::encode_helper(helper, out);
+            out.extend_from_slice(&helper);
         }
     }
 
@@ -1232,8 +1226,8 @@ pub(crate) struct UnitView<'a> {
 
 /// Which rows of `last` the sweep looks at (sans-IO), one mark a row, in its order: a row is
 /// looked at when it is in no unit, or its unit's index is none or reaches it.
-pub(crate) fn marks<'f>(last: &Leaves<'_>, units: &[UnitView<'_>], plant: JournalPlant, frame: &'f Frame) -> Vec<bool, &'f Frame> {
-    let mut marks = Vec::with_capacity_in(last.len(), frame);
+pub(crate) fn marks<'f>(last: &Leaves<'_>, units: &[UnitView<'_>], plant: JournalPlant, frame: &'f Frame) -> GuardedVec<'f, bool> {
+    let mut marks = GuardedVec::with_capacity_in(last.len(), frame.arena().alloc());
     for i in 0..last.len() {
         let row = last.row(i);
         // A row in no replayed unit (the fact mount's, the home's) is looked at.

@@ -1076,11 +1076,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 made.out = parts_out(&made.parts);
                 return Ok(Ok(made));
             }
-            let real = crate::sweep::real_path(slot, flags, scratch);
-            let path = core::str::from_utf8(&real).map_err(|why| Unread::Text(match why.error_len() {
-                None => "a path ends in an incomplete UTF-8 sequence",
-                Some(_) => "a path contains an invalid UTF-8 sequence",
-            }))?;
+            let path = crate::sweep::real_path(slot, flags, scratch);
             let mut bytes = Bytes::new_in(scratch, "a source file");
             crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
             let text = match verified_text(job, bytes.as_slice()) {

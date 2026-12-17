@@ -19,10 +19,11 @@
 //! - **Read**: a run's record is marked in the names stage, whose crate task hands it to
 //!   names/scope.rs `prepare` by its key (the store holds it after the phase's put).
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
 use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, StoredPages as _, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
-use blaze_own::{Arena, BTreeMap, FrameSoa, SharedAlloc, Vec};
+use blaze_own::{BTreeMap, SharedAlloc, Vec, cap, replace_linear};
 use bstd::int::Int as _;
 use blaze_proc_macro::patches::{build_scripts, is_registered_build_script};
 use blaze_text::PutDisplay as _;
@@ -1054,11 +1055,11 @@ pub(crate) struct ScriptsStage<'f> {
     ///   proc-macro subjects (distinct feature sets or host-feature sides) each validate against
     ///   their own unit's planned probe state rather than colliding by subject.
     /// - `planned_script_probes` is keyed by `MacroModule` subject for build scripts.
-    planned_macro_probes: Vec<(blaze_unit_graph::UnitId, PlannedProbe), &'f Frame>,
+    planned_macro_probes: GuardedVec<'f, (blaze_unit_graph::UnitId, PlannedProbe)>,
     identity_pack: Option<ContentId>,
     /// Sorted module subjects and exact releases whose complete packs passed at planning.
     verified_packs: Vec<(ContentId, &'static str, &'static str), &'f Frame>,
-    planned_script_probes: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    planned_script_probes: GuardedVec<'f, (ContentId, PlannedProbe)>,
     /// Each planned task's reads, by name, sorted: what its plan hands it.
     reads: Vec<(Name, Vec<Name, &'f Frame>), &'f Frame>,
     runs: Vec<RunPlan<'f>, &'f Frame>,
@@ -1069,7 +1070,7 @@ pub(crate) struct ScriptsStage<'f> {
     /// out, `None` when it failed.
     made: Vec<(Name, Option<(Key, ContentId)>), &'f Frame>,
     /// Each task's result, in the order entered.
-    pub(crate) results: Vec<Published<'f>, &'f Frame>,
+    pub(crate) results: GuardedVec<'f, Published<'f>>,
     /// Each planned `Given` cell of a build script's read, by name, sorted, with today's answer
     /// from the sweep's row (engine_script_reads.rs `plan`).
     given: Vec<(Name, ContentId, crate::engine_script_reads::ReadKind), &'f Frame>,
@@ -1207,20 +1208,21 @@ pub(crate) struct PlannedDepProbes<'f> {
     /// Subject whose complete identity-macro pack was authenticated for this graph.
     identity_pack: Option<ContentId>,
     /// Per-subject aggregated probe tags for `MacroModule` task keying & ready-wake validation.
-    pub(crate) proc_macros: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    pub(crate) proc_macros: GuardedVec<'f, (ContentId, PlannedProbe)>,
     /// Per-unit exact probe tags for `macros::list` (distinguishes duplicate proc-macro subjects
     /// with distinct feature sets or host-feature sides).
-    pub(crate) proc_macro_units: Vec<(blaze_unit_graph::UnitId, PlannedProbe), &'f Frame>,
-    pub(crate) script_modules: Vec<(ContentId, PlannedProbe), &'f Frame>,
+    proc_macro_units: GuardedVec<'f, (blaze_unit_graph::UnitId, PlannedProbe)>,
+    pub(crate) script_modules: GuardedVec<'f, (ContentId, PlannedProbe)>,
 }
 
 impl<'f> PlannedDepProbes<'f> {
     pub(crate) fn empty(frame: &'f Frame) -> Self {
+        let alloc = frame.arena().alloc();
         Self {
-            proc_macros: Vec::new_in(frame),
-            proc_macro_units: Vec::new_in(frame),
+            proc_macros: GuardedVec::new_in(alloc),
+            proc_macro_units: GuardedVec::new_in(alloc),
             identity_pack: None,
-            script_modules: Vec::new_in(frame),
+            script_modules: GuardedVec::new_in(alloc),
         }
     }
 
@@ -1250,10 +1252,10 @@ impl<'f> PlannedDepProbes<'f> {
     }
 }
 
-pub(crate) struct ScopedModuleSets<'f> {
-    pub(crate) scripts: Vec<Name, &'f Frame>,
-    pub(crate) script_modules: Vec<ContentId, &'f Frame>,
-    pub(crate) macro_modules: Vec<ContentId, &'f Frame>,
+struct ScopedModuleSets<'f> {
+    scripts: &'f [Name],
+    script_modules: &'f [ContentId],
+    macro_modules: &'f [ContentId],
 }
 
 fn scoped_module_sets<'f>(
@@ -1304,7 +1306,11 @@ fn scoped_module_sets<'f>(
     script_modules.dedup();
     macro_modules.sort_unstable();
     macro_modules.dedup();
-    ScopedModuleSets { scripts: allowed_scripts, script_modules, macro_modules }
+    ScopedModuleSets {
+        scripts: allowed_scripts.into_bump_slice(),
+        script_modules: script_modules.into_bump_slice(),
+        macro_modules: macro_modules.into_bump_slice(),
+    }
 }
 
 /// Classifies in-scope proc-macro and build-script units in `graph` against `scoped_sets`,
@@ -1684,19 +1690,20 @@ impl<'f> ScriptsStage<'f> {
         { false }
     }
     pub(crate) fn new(frame: &'f Frame) -> ScriptsStage<'f> {
+        let alloc = frame.arena().alloc();
         ScriptsStage {
             scripts: None,
             macros: None,
-            planned_macro_probes: Vec::new_in(frame),
+            planned_macro_probes: GuardedVec::new_in(alloc),
             identity_pack: None,
             verified_packs: Vec::new_in(frame),
-            planned_script_probes: Vec::new_in(frame),
+            planned_script_probes: GuardedVec::new_in(alloc),
             reads: Vec::new_in(frame),
             runs: Vec::new_in(frame),
             completed: BTreeMap::new_in(frame),
             previous: BTreeMap::new_in(frame),
             made: Vec::new_in(frame),
-            results: Vec::new_in(frame),
+            results: GuardedVec::new_in(alloc),
             given: Vec::new_in(frame),
             made_given: BTreeMap::new_in(frame),
             fresh: Vec::new_in(frame),
@@ -3043,36 +3050,50 @@ const NR_UNSETTLED: u8 = 1 << 2;
 /// (`deps_left`) and cascades finished crates/scripts through reverse CSR `dependents` so
 /// `Pipeline::admit` avoids `O(N^2 * W)` transitive `producers_ready`/`unsettled` scans.
 struct NamesReadiness<'s> {
+    frame: &'s Frame,
     initialized: bool,
     /// Per-crate `(deps_left, flags)` in one SoA slab (`NR_SELF_UNSETTLED | NR_IN_FLIGHT | NR_UNSETTLED`).
-    states: FrameSoa<'s, (u32, u8)>,
+    states: cap::Soa<(u32, u8)>,
     /// Each `(crate_idx, producer_name)` where `producer_name` is `Kind::Script` or `Kind::MacroModule`.
-    script_blocked: Vec<(usize, Name), &'s Frame>,
-    just_finished: Vec<usize, &'s Frame>,
-    need_check: Vec<usize, &'s Frame>,
+    script_blocked: cap::Vec<(usize, Name)>,
+    just_finished: cap::Vec<usize>,
+    need_check: cap::Vec<usize>,
     ready_pending: usize,
     scripts_moved: bool,
-    cascade: Vec<usize, &'s Frame>,
-    asked_ready: Vec<usize, &'s Frame>,
+    cascade: cap::Vec<usize>,
+    asked_ready: cap::Vec<usize>,
+}
+
+impl Drop for NamesReadiness<'_> {
+    fn drop(&mut self) {
+        // All six buffers grow in the jobs frame, which reclaims their storage together.
+        replace_linear(&mut self.states, cap::Soa::new()).drop_in_bump();
+        replace_linear(&mut self.script_blocked, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.just_finished, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.need_check, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.cascade, cap::Vec::new()).drop_in_bump();
+        replace_linear(&mut self.asked_ready, cap::Vec::new()).drop_in_bump();
+    }
 }
 
 impl<'s> NamesReadiness<'s> {
     fn new(frame: &'s Frame) -> Self {
         Self {
+            frame,
             initialized: false,
-            states: FrameSoa::new(),
-            script_blocked: Vec::new_in(frame),
-            just_finished: Vec::new_in(frame),
-            need_check: Vec::new_in(frame),
+            states: cap::Soa::new(),
+            script_blocked: cap::Vec::new(),
+            just_finished: cap::Vec::new(),
+            need_check: cap::Vec::new(),
             ready_pending: 0,
             scripts_moved: false,
-            cascade: Vec::new_in(frame),
-            asked_ready: Vec::new_in(frame),
+            cascade: cap::Vec::new(),
+            asked_ready: cap::Vec::new(),
         }
     }
 
     fn note_crate_finished(&mut self, at: usize) {
-        self.just_finished.push(at);
+        with alloc = self.frame.arena().alloc() { self.just_finished.push(at); }
     }
 
     fn note_script_finished(&mut self) {
@@ -3097,15 +3118,17 @@ impl<'s> NamesReadiness<'s> {
             return;
         }
         self.cascade.clear();
-        for u in self.just_finished.drain(..) {
+        let alloc = self.frame.arena().alloc();
+        for &u in self.just_finished.as_slice() {
             if let Some((left, flags)) = self.states.get_mut(u) {
                 *flags &= !(NR_IN_FLIGHT | NR_SELF_UNSETTLED);
                 if (*flags & NR_UNSETTLED) != 0 && *left == 0 {
                     *flags &= !NR_UNSETTLED;
-                    self.cascade.push(u);
+                    with alloc = alloc { self.cascade.push(u); }
                 }
             }
         }
+        self.just_finished.clear();
         while let Some(u) = self.cascade.pop() {
             for &v_u32 in dag.dependents_of(u) {
                 let Ok(v) = usize::try_from(v_u32) else { continue };
@@ -3117,7 +3140,7 @@ impl<'s> NamesReadiness<'s> {
                                 self.ready_pending = self.ready_pending.saturating_add(1);
                             }
                         } else {
-                            self.need_check.push(v);
+                            with alloc = alloc { self.need_check.push(v); }
                         }
                     }
                 }
@@ -3128,7 +3151,6 @@ impl<'s> NamesReadiness<'s> {
     /// Initializes once in O(V + E) or resolves script/early-cutoff checks using `unsettled_fn`.
     fn sync_with_engine(
         &mut self,
-        arena: &Arena<'s>,
         names: &NamesStage<'_>,
         scripts: &ScriptsStage<'_>,
         dag: &crate::engine_names::NamesDag,
@@ -3140,9 +3162,10 @@ impl<'s> NamesReadiness<'s> {
         #[cfg(not(test))]
         let drop_scripts = false;
 
+        let alloc = self.frame.arena().alloc();
         if !self.initialized {
             let count = dag.len();
-            self.states.resize(arena, count, (0, 0));
+            with alloc = alloc { self.states.resize(count, (0, 0)); }
             self.script_blocked.clear();
             self.ready_pending = 0;
             for u in 0..count {
@@ -3162,7 +3185,7 @@ impl<'s> NamesReadiness<'s> {
                         if let Some((left, _)) = self.states.get_mut(u) {
                             *left = left.saturating_add(1);
                         }
-                        self.script_blocked.push((u, producer));
+                        with alloc = alloc { self.script_blocked.push((u, producer)); }
                     }
                 }
             }
@@ -3227,7 +3250,7 @@ impl<'s> NamesReadiness<'s> {
                                     self.ready_pending = self.ready_pending.saturating_add(1);
                                 }
                             } else {
-                                self.need_check.push(w);
+                                with alloc = alloc { self.need_check.push(w); }
                             }
                         }
                     }
@@ -3248,11 +3271,11 @@ impl<'s> NamesReadiness<'s> {
         self.scripts_moved = false;
         let mut kept = 0usize;
         for i in 0..self.script_blocked.len() {
-            let Some(&(u, producer)) = self.script_blocked.get(i) else { continue };
+            let Some(&(u, producer)) = self.script_blocked.as_slice().get(i) else { continue };
             let still_blocked = !drop_producers
                 && (unsettled_fn(producer) || !scripts.producers_ready(producer, unsettled_fn, script_reads));
             if still_blocked {
-                if let Some(dst) = self.script_blocked.get_mut(kept) {
+                if let Some(dst) = self.script_blocked.get_mut_at(kept) {
                     *dst = (u, producer);
                 }
                 kept = kept.saturating_add(1);
@@ -3264,7 +3287,7 @@ impl<'s> NamesReadiness<'s> {
                             self.ready_pending = self.ready_pending.saturating_add(1);
                         }
                     } else {
-                        self.need_check.push(u);
+                        with alloc = self.frame.arena().alloc() { self.need_check.push(u); }
                     }
                 }
             }
@@ -3288,13 +3311,14 @@ impl<'s> NamesReadiness<'s> {
             }
         }
         let mut stood_any = false;
-        for at in self.asked_ready.drain(..) {
+        for &at in self.asked_ready.as_slice() {
             if !self.states.get(at).map_or(false, |(_, &f)| (f & NR_IN_FLIGHT) != 0) {
                 self.ready_pending = self.ready_pending.saturating_sub(1);
-                self.just_finished.push(at);
+                with alloc = self.frame.arena().alloc() { self.just_finished.push(at); }
                 stood_any = true;
             }
         }
+        self.asked_ready.clear();
         stood_any
     }
 }
@@ -3448,11 +3472,10 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             self.script_reads.clear();
             self.names_readiness.asked_ready.clear();
             let mut synced = false;
-            let jobs_arena = self.scripts.jobs.arena();
             let phase = engine.next_phase_in(Stage::Names, &mut |name, pending| {
                 if let Some(dag) = names.dag() {
                     if !synced {
-                        self.names_readiness.sync_with_engine(&jobs_arena, names, scripts, dag, pending, &mut self.script_reads);
+                        self.names_readiness.sync_with_engine(names, scripts, dag, pending, &mut self.script_reads);
                         synced = true;
                     }
                     let Some(at) = names.names.as_ref().and_then(|world| world.crate_at(name.subject)) else {
@@ -3460,7 +3483,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                     };
                     let ready = self.names_readiness.is_ready(at);
                     if ready {
-                        self.names_readiness.asked_ready.push(at);
+                        with alloc = self.names_readiness.frame.arena().alloc() { self.names_readiness.asked_ready.push(at); }
                     }
                     ready
                 } else {
@@ -3892,9 +3915,8 @@ mod readiness_tests {
         let dag = crate::engine_names::build_names_dag(edges.len(), |_| true, |at| edges[at].iter().copied(), |_| false, &frame).expect("acyclic");
 
         // Cold build: all 5 crates initially pending.
-        let arena = frame.arena();
         let mut r = NamesReadiness::new(&frame);
-        r.states.resize(&arena, 5, (0, NR_SELF_UNSETTLED));
+        with alloc = frame.arena().alloc() { r.states.resize(5, (0, NR_SELF_UNSETTLED)); }
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
             let mut left = 0u32;
@@ -4017,14 +4039,15 @@ mod readiness_tests {
         let mm_both = Name::new(Kind::MacroModule, ContentId::of("readiness-mm", b"pm_with_script"));
         let script_both = Name::new(Kind::Script, ContentId::of("readiness-script", b"pm_with_script"));
 
-        let arena = frame.arena();
         let mut r = NamesReadiness::new(&frame);
-        r.states.resize(&arena, 5, (0, NR_SELF_UNSETTLED));
-        r.states.column_mut::<0>()[1] = 1;
-        r.script_blocked.push((1, mm_pm));
-        r.states.column_mut::<0>()[3] = 2;
-        r.script_blocked.push((3, script_both));
-        r.script_blocked.push((3, mm_both));
+        with alloc = frame.arena().alloc() {
+            r.states.resize(5, (0, NR_SELF_UNSETTLED));
+            r.states.column_mut::<0>()[1] = 1;
+            r.script_blocked.push((1, mm_pm));
+            r.states.column_mut::<0>()[3] = 2;
+            r.script_blocked.push((3, script_both));
+            r.script_blocked.push((3, mm_both));
+        }
         for &u_u32 in dag.topo() {
             let u = usize::try_from(u_u32).expect("small");
             let mut left = r.states.column::<0>()[u];
@@ -4244,11 +4267,7 @@ mod readiness_tests {
 
         // 1. Pruned scope (`ScopedModuleSets` empty): 0 script modules classified and 0 probe init.
         let holder = crate::scripts::SharedCommandProbes::new();
-        let empty_sets = ScopedModuleSets {
-            scripts: Vec::new_in(&frame),
-            script_modules: Vec::new_in(&frame),
-            macro_modules: Vec::new_in(&frame),
-        };
+        let empty_sets = ScopedModuleSets { scripts: &[], script_modules: &[], macro_modules: &[] };
         let pruned = classify_dep_probe_tags(
             &cx,
             &graph,
@@ -4266,13 +4285,7 @@ mod readiness_tests {
         // 2. Negative control: when ONLY `broken_subj` is in `ScopedModuleSets`, only `broken_subj`
         //    is classified and `opt_subj` stays excluded.
         let holder_ctrl = crate::scripts::SharedCommandProbes::new();
-        let mut only_broken = Vec::new_in(&frame);
-        only_broken.push(broken_subj);
-        let ctrl_sets = ScopedModuleSets {
-            scripts: Vec::new_in(&frame),
-            script_modules: only_broken,
-            macro_modules: Vec::new_in(&frame),
-        };
+        let ctrl_sets = ScopedModuleSets { scripts: &[], script_modules: &[broken_subj], macro_modules: &[] };
         let ctrl = classify_dep_probe_tags(
             &cx,
             &graph,

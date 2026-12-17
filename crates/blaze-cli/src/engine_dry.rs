@@ -280,7 +280,7 @@ impl<'d, 'a> Dry<'d, 'a> {
             let hit = if leaf.flags & (sweep::AT_MOD_RS | sweep::AT_BL) == 0 {
                 slot == path
             } else {
-                sweep::real_path(slot, leaf.flags, self.frame).as_slice() == path.as_bytes()
+                sweep::real_path(slot, leaf.flags, self.frame) == path
             };
             if hit {
                 return Some((slot, leaf.flags, leaf.id));
@@ -331,8 +331,7 @@ impl<'d, 'a> Dry<'d, 'a> {
         let made = work::outline_file(cx, self.root, &job, frame, alloc)?;
         let source = crate::engine_tasks::edition_source(id, edition);
         let outline_source = crate::engine_tasks::outline_source(source, flags, external);
-        let mut real = SVec::new_in(alloc);
-        real.extend_from_slice(&sweep::real_path(slot, flags, frame));
+        let real = Outlined::path_in(slot, flags, alloc);
         let outlined = [Outlined { name: file, path: real, source, outline_source, edition, made }];
         let tasks = Tasks { outlined: &outlined };
         let overlay = Overlay::new_in(Answer::new_in(alloc), Gen(0), blaze_engine::Plant::None, alloc)?;

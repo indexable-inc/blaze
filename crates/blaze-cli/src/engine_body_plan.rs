@@ -46,7 +46,7 @@ use core::fmt;
 
 use blaze_drive::cells::Cell;
 use blaze_drive::key::ABSENT;
-use blaze_drive::view::{MemberView, UnitView, ViewKey, ViewPlan, at_view};
+use blaze_drive::view::{MemberView, ViewKey, ViewPlan, at_view};
 use blaze_drive::{Kind, Locate, Name};
 use blaze_engine::{CellId, Task, View};
 use blaze_hash::HashSet;
@@ -343,8 +343,8 @@ impl<'f> Holders<'f> {
     /// What a row is a function of: its `passed` unit's not-held cells (`NameCell::Files` when the
     /// file itself is not held; `NameCell::Files` + `NameCell::CfgAtoms` when the file is held but
     /// the entry is cfg'd out, as its enclosing cfg chain is already folded into its task key) and
-    /// its refusal's `reads`, in the phase frame. A checked body canonicalizes these with its other IDs.
-    pub(crate) fn cells<'a>(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], frame: &'a Frame) -> Vec<CellId, &'a Frame> {
+    /// its refusal's `reads`, sorted and deduplicated in the phase frame.
+    pub(crate) fn cells<'a>(unit_cells: &[UnitCells], decided: Decision, passed: &[u32], reads: &[CellId], frame: &'a Frame) -> &'a [CellId] {
         let file_only = matches!(decided, Decision::NotHeld);
         let extra = if file_only { passed.len() } else { passed.len().saturating_mul(2) };
         let mut ids = Vec::with_capacity_in(extra + reads.len(), frame);
@@ -357,7 +357,9 @@ impl<'f> Holders<'f> {
             }
         }
         ids.extend_from_slice(reads);
-        ids
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_bump_slice()
     }
 }
 
@@ -1059,8 +1061,8 @@ impl Reach {
     /// any file in `files`, sorted and deduplicated: passed as `closed` to `read_needed` in
     /// `ready_pre_heads` so every member reaching an entering `Signature` task has its complete
     /// module tree outlined before `HeadsStage::run_phase` runs.
-    pub(crate) fn roots_reaching(&self, files: &[Name], out: &mut Vec<Name, blaze_own::Alloc<'static>>) {
-        let mut visited = HashSet::new_in(*out.allocator());
+    pub(crate) fn roots_reaching(&self, files: &[Name], out: &mut blaze_own::cap::Vec<Name>) using alloc: blaze_own::Alloc<'_> {
+        let mut visited = HashSet::new_in(alloc);
         for &file in files {
             for &(_, rank) in self.ranks(file) {
                 if visited.insert(rank) {
@@ -1088,18 +1090,9 @@ impl Reach {
 
     /// The views of the units with a row of the body of `file` whose cut is `cut`, in rank,
     /// into `views` (cleared first): what [`ViewPlan::view_of`] is asked over.
-    pub(crate) fn views_into<A: core::alloc::Allocator>(&self, file: Name, cut: Cut, views: &mut Vec<ViewKey, A>) {
+    pub(crate) fn views_into(&self, file: Name, cut: Cut, views: &mut blaze_own::cap::Vec<ViewKey>) using alloc: blaze_own::Alloc<'_> {
         views.clear();
-        views.extend(self.body_ranks(file, cut).filter_map(|rank| usize::try_from(rank).ok().and_then(|i| self.units.get(i))).map(|one| one.view));
-    }
-
-    /// The view of the unit at `rank` among the rows of the body of `file` whose cut is `cut`
-    /// under `P`; `None` when the unit has no row of it (it does not reach the file, or its
-    /// `test` cuts the entry). `views`: scratch.
-    pub(crate) fn view_in<P: ViewPlan, A: core::alloc::Allocator>(&self, file: Name, cut: Cut, rank: u32, views: &mut Vec<ViewKey, A>) -> Option<UnitView> {
-        let at = self.body_ranks(file, cut).position(|one| one == rank)?;
-        self.views_into(file, cut, views);
-        Some(P::view_of(views, at))
+        views.extend_from_iter(self.body_ranks(file, cut).filter_map(|rank| self.units.get(idx(rank))).map(|one| one.view));
     }
 
     /// Whether the unit at `rank` keeps its row of a body whose cut is `cut` only because plan
@@ -2107,8 +2100,11 @@ mod tests {
         assert_eq!(reach.disagrees(swarm_unit, &expected_walked), None);
         assert_eq!(reach.disagrees(swarm_unit, &[swarm_root]), Some(swarm_ui));
         assert_eq!(reach.disagrees(docs_unit, &[]), Some(docs_root));
-        let mut roots: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
-        reach.roots_reaching(&[swarm_ui], &mut roots);
+        let roots = with alloc = g {
+            let mut roots = crate::guarded::Scratch::new();
+            reach.roots_reaching(&[swarm_ui], &mut roots);
+            roots
+        };
         let mut expected_roots = [swarm_root, swarm_found];
         expected_roots.sort_unstable();
         assert_eq!(

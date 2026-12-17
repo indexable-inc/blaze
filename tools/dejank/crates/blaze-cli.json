@@ -739,9 +739,38 @@
         "crates/blaze-cli/src/unused_deps.rs",
         "crates/blaze-cli/src/work.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H417",
+      "severity": "P1",
+      "summary": "Include prepare_for_edition in the expander producer identity and retire the CLI's legacy frame text and SoA containers",
+      "mechanism": "CapTexts uses frame-scoped cap::CompactVec columns for UTF-8 bytes and end offsets, checking that both the entry count and byte ends fit u32. Readiness owns cap::Soa and five queues. Listings, replay units and layout reads use guarded storage. Shared safety primitives cover UTF-8 prefixes, scope cleanup and the bounded listener poll.",
+      "files": [
+        "crates/blaze-cli/src/producers.rs",
+        "crates/blaze-cli/src/engine_scripts.rs",
+        "crates/blaze-cli/src/sweep.rs",
+        "crates/blaze-cli/src/journal_sweep.rs",
+        "crates/blaze-cli/src/macro_files.rs",
+        "crates/blaze-cli/src/units.rs",
+        "crates/blaze-cli/src/unused_deps.rs"
+      ]
     }
   ],
   "open": [
+    {
+      "lane": "H417",
+      "severity": "P1",
+      "summary": "Forward the caller's Blaze edition at production ExpandCx hosts. The CLI defines zero implementations. Its proc callbacks receive syntax Edition only, and HostWhy cannot report the edition-specific diagnostic.",
+      "files": [
+        "crates/blaze-cli/src/names/scope.rs",
+        "crates/blaze-cli/src/job_texts.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "crates/blaze-cli/src/probe_checker.rs",
+        "crates/blaze-cli/src/proc_runner.rs"
+      ],
+      "blocked_by": "blaze-scope resolve.rs Host and ParHost, refused.rs Watched. blaze-ladder front2/body_host.rs BodyHost. blaze-zir body/by_name.rs BodyCx. blaze-build-script cx.rs ScriptCx. blaze-bootstrap lower.rs TypeHost and scope.rs BodyHost. These inherit None. Ladder front2/body.rs NoHost has no caller context. blaze-proc-macro hook.rs ProcCx already delegates."
+    },
     {
       "severity": "P1",
       "summary": "Enable CompletionProtocol::CompletionV1 live in test_drive.rs (flip WRAPPED_ENTRIES and read full fd-4 frames on Linux) once guest test entries emit __blaze_test_return_v1/__blaze_test_panic_v1",
@@ -763,7 +792,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942/#3963/#4014 upstream wirings, #3966 TestCompletion/PanicPayload client decoding, non-HC12 #[allow(] / Stage-0 / finite-enum wildcard / arithmetic / panic-free sweep, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986, #4034, H203), leaving only live CompletionV1 activation (blocked on blaze-ladder/blaze-build guest entry callbacks + blaze-std Linux UnwoundChannel frame reading) and the HC12-owned engine_answer.rs try_encode_par migration. H268 verified the blaze-scope integration and repeated the Stage-0 sweep outside HC12. H309 kept the Rust 1.75 run iterator in blaze-cli and bounds checks with the relevant readers."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); Wave-2/3/4 in-crate findings, #3927/#3926/#3929/#3921/#3942/#3963/#4014 upstream wirings, #3966 TestCompletion/PanicPayload client decoding, non-HC12 #[allow(] / Stage-0 / finite-enum wildcard / arithmetic / panic-free sweep, and the Miri-grade unsafe audit outside HC12 scope are resolved (#3891, #3904, #3931, #3962, #3986, #4034, H203), leaving live CompletionV1 activation (blocked on blaze-ladder/blaze-build guest entry callbacks + blaze-std Linux UnwoundChannel frame reading) and the HC12-owned engine_answer.rs try_encode_par migration. H268 verified the blaze-scope integration and repeated the Stage-0 sweep outside HC12. H309 kept the Rust 1.75 run iterator in blaze-cli and bounds checks with the relevant readers."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
@@ -777,6 +806,7 @@
     "H203 hardened inline run/test argv parsing (main.rs, test_args.rs, single_file.rs, run_line.rs), adopted #4014 SealedShardView::classify_dependency_heads and SealedShardView<DependencyHeads>::from_bytes_with in engine_check/global.rs, and completed the non-HC12 Stage-0, finite-enum wildcard, checked alignment/narrowing, and reachable panic-free sweep across 166 files while preserving CompletionProtocol::WRAPPED_ENTRIES = false.",
     "H268 audited 356 non-HC12 files through #4132 and aligned section encoding and resolver callbacks with blaze-scope #4122. CompletionProtocol::WRAPPED_ENTRIES = false remains in effect. CompletionV1 activation and the HC12-owned engine_answer.rs migration remain open.",
     "H309 hardened non-HC12 production paths by static review only. CompletionProtocol::WRAPPED_ENTRIES = false remains unchanged. No build or tests ran.",
-    "H366 aligned the native proc-macro publisher with the loader limits and retained WRAPPED_ENTRIES = false. The review was static, with validation limited to diff whitespace and JSON syntax. No compilation or tests ran, including the new catalog boundary tests."
+    "H366 aligned the native proc-macro publisher with the loader limits and retained WRAPPED_ENTRIES = false. The review was static, with validation limited to diff whitespace and JSON syntax. No compilation or tests ran, including the new catalog boundary tests.",
+    "H417 confirmed CrateInput preserves implicit, including StdIs::Bstd for Blaze packages. The native shim uses Rust 2024 and probes already refuse proc macros. HC12 directly consumes Rows.rows, Leaves::bytes_in, active_packages, seal and both journal encoders. In engine_answer.rs tests, five Leaf.path initializers use u32::try_from on the result of rows.names.push, which already returns u32. WRAPPED_ENTRIES remains false. Static review only."
   ]
 }

@@ -670,7 +670,7 @@ fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts(
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Query).expect("frame");
     let alloc = blaze_own::testing::heap().shared();
     let mut now = Rows::new_in(&frame);
-    let mut was = blaze_own::Vec::new_in(&frame);
+    let mut was = blaze_build_script::guarded::GuardedVec::new_in(frame.arena().alloc());
     let old = ContentId([1; 32]);
     let new = ContentId([2; 32]);
     for path in ["/blaze/facts/pins", "a", "b", "c"] {

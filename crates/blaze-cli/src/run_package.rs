@@ -1203,7 +1203,7 @@ fn collect_local_workspace_members<'f>(
                 Need::Listing(dir) => {
                     let listing = crate::sweep::list_dir(cx, here, dir.as_str(), frame)?;
                     let listed_entries: Option<Scratch<'_, Entry<'_>>> = listing.as_ref().map(|listing| {
-                        let mut dir_entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.dirs.len()) };
+                        let mut dir_entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.len()) };
                         with alloc = Alloc::of(frame) { dir_entries.extend_from_iter(listing.entries().map(|(name, is_dir)| Entry { name, is_dir })); }
                         dir_entries
                     });
@@ -1576,7 +1576,7 @@ fn workspace_reaches_parent(cx: &Cx, here: &Dir<ReadWrite>, root: &str, frame: &
                 Need::Listing(dir) => {
                     let listing = crate::sweep::list_dir(cx, here, dir.as_str(), frame)?;
                     let entries: Option<Scratch<'_, Entry<'_>>> = listing.as_ref().map(|listing| {
-                        let mut entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.dirs.len()) };
+                        let mut entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.len()) };
                         with alloc = Alloc::of(frame) { entries.extend_from_iter(listing.entries().map(|(name, is_dir)| Entry { name, is_dir })); }
                         entries
                     });
@@ -1968,8 +1968,8 @@ pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Se
 /// workspace has in total (so a selection of every member with no `--bin` runs the whole-workspace
 /// check while a strict subset or `--bin` scopes the check to its transitive unit closure).
 pub(crate) struct TestSelection<'f> {
-    pub(crate) packages: Vec<&'f str, &'f Frame>,
-    pub(crate) bin_roots: Vec<&'f str, &'f Frame>,
+    pub(crate) packages: &'f [&'f str],
+    pub(crate) bin_roots: &'f [&'f str],
     pub(crate) total_members: usize,
 }
 
@@ -2050,16 +2050,13 @@ pub(crate) fn test_selection_with_manifest<'f>(
     }
     selected.sort_unstable_by(|a, b| a.name.cmp(b.name));
     dedup_sorted_by_key(&mut selected, |member| core::ptr::from_ref(*member));
-    let mut names = Vec::with_capacity_in(selected.len(), frame);
-    for &member in selected.iter() {
-        names.push(member.name);
-    }
-    Ok(TestSelection { packages: names, bin_roots, total_members })
+    let packages = frame.alloc_slice_from_iter(selected.iter().map(|member| member.name));
+    Ok(TestSelection { packages, bin_roots: bin_roots.into_bump_slice(), total_members })
 }
 
 /// The packages `blaze test` runs the tests of, by name, sorted, each once (run_names.rs
 /// `tests_of` selects the unit graph's units by them).
-pub(crate) fn test_packages<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<Vec<&'f str, &'f Frame>, CliError> {
+pub(crate) fn test_packages<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Select<'_>, frame: &'f Frame) -> Result<&'f [&'f str], CliError> {
     Ok(test_selection(cx, root, select, frame)?.packages)
 }
 
@@ -2651,7 +2648,7 @@ fn with_layout_inner<'f, T>(
                         }
                     }
                     let entries: Option<Scratch<'_, Entry<'_>>> = listing.as_ref().map(|listing| {
-                        let mut entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.dirs.len()) };
+                        let mut entries = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.len()) };
                         with alloc = Alloc::of(frame) { entries.extend_from_iter(listing.entries().map(|(name, is_dir)| Entry { name, is_dir })); }
                         entries
                     });
@@ -2790,9 +2787,9 @@ mod tests {
                 files.push(("src/main.rs", "fn main() {}"));
                 checkout(&files, |cx, root| {
                     let defaults = test_packages(cx, root, Select::NONE, cx.frame()).expect("test's default packages");
-                    assert_eq!(defaults.as_slice(), expected);
+                    assert_eq!(defaults, expected);
                     let explicit = test_packages(cx, root, asked(&["tool", "app", "tool"]), cx.frame()).expect("the named packages");
-                    assert_eq!(explicit.as_slice(), ["app", "tool"]);
+                    assert_eq!(explicit, ["app", "tool"]);
                     refused_as(
                         test_packages(cx, root, asked(&["absent", "app"]), cx.frame()),
                         |e| matches!(e, CliError::RunPackage(PickError::NoSuchPackage { .. })),
@@ -2956,7 +2953,7 @@ mod tests {
                 assert_eq!((located.at, located.member), ("", "a"), "given {given}");
                 let here = Select { member: located.member, ..Select::NONE };
                 let tested = test_packages(cx, &located.root, here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-                assert_eq!(tested.as_slice(), ["a"]);
+                assert_eq!(tested, ["a"]);
                 let program = pick(cx, &located.root, here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
                 assert_eq!((program.package, program.manifest, program.root, program.edition), ("a", "a/Cargo.toml", "a/src/main.rs", "2021"));
             }
@@ -2964,7 +2961,7 @@ mod tests {
             let located = locate(cx, fs, &Checkout::Here, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
             assert_eq!((located.at, located.member), ("", ""));
             let tested = test_packages(cx, &located.root, Select::NONE, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!(tested.as_slice(), ["a", "b"]);
+            assert_eq!(tested, ["a", "b"]);
             // Control: the member's folder as the checkout itself.
             let alone = fs.root().subdir(&Path::new("a").expect("a path"));
             match pick(cx, &alone, Select::NONE, cx.frame()) {
@@ -3016,7 +3013,7 @@ mod tests {
             let located = locate(cx, fs, &Checkout::Under(Path::new("ws/b").expect("a path")), cx.frame()).unwrap_or_else(|error| panic!("{error}"));
             assert_eq!((located.at, located.member), ("ws", "b"));
             let tested = test_packages(cx, &located.root, Select { member: located.member, ..Select::NONE }, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!(tested.as_slice(), ["b"]);
+            assert_eq!(tested, ["b"]);
         });
     }
 
@@ -3028,9 +3025,9 @@ mod tests {
         started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
             let root = fs.root();
             let both = test_packages(cx, &root, asked(&["b", "a", "b"]), cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!(both.as_slice(), ["a", "b"]);
+            assert_eq!(both, ["a", "b"]);
             let over = test_packages(cx, &root, Select { member: "a", ..asked(&["b"]) }, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!(over.as_slice(), ["b"]);
+            assert_eq!(over, ["b"]);
             match test_packages(cx, &root, asked(&["c"]), cx.frame()) {
                 Err(CliError::RunPackage(why)) => {
                     assert_eq!(why, PickError::NoSuchPackage { asked: owned("c"), packages: strings(&["a", "b"]) });
@@ -3073,7 +3070,7 @@ mod tests {
         started(&as_files(&files), std::vec::Vec::new(), |cx, fs| {
             let root = fs.root();
             let kept = test_packages(cx, &root, Select { bin: Some("a"), ..Select::NONE }, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!(kept.as_slice(), ["a"]);
+            assert_eq!(kept, ["a"]);
             match test_packages(cx, &root, Select { bin: Some("nope"), ..Select::NONE }, cx.frame()) {
                 Err(CliError::RunPackage(why)) => assert_eq!(why, PickError::TestBin { asked: owned("nope"), bins: strings(&["a/a"]) }),
                 other => panic!("an unknown `--bin` is refused: {:?}", other.map(|names| names.len())),
@@ -3270,7 +3267,7 @@ shared.workspace = true
 
             let sel = test_selection_with_manifest(cx, &located.root, Select::NONE, Some("apps/Cargo.toml"), cx.frame())
                 .unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(sel.packages.as_slice(), &["demo"]);
+            assert_eq!(sel.packages, &["demo"]);
             assert_eq!(sel.total_members, 2);
 
             let member_loc = locate_with_manifest(cx, fs, &Checkout::Here, Some("apps/demo/Cargo.toml"), cx.frame())
@@ -3405,7 +3402,7 @@ inner = { path = \"../../../libs/inner\" }
         let (h0, m0) = pkg_index_counts();
         let sel1 = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("cold -p alpha");
         let (h1, m1) = pkg_index_counts();
-        bstd::test::assert_eq!(sel1.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel1.packages, ["alpha"]);
         bstd::test::assert_eq!(sel1.total_members, 2);
         bstd::test::assert_eq!(h1 - h0, 0, "cold call must not hit");
         bstd::test::assert_eq!(m1 - m0, 1, "cold call must miss once");
@@ -3413,21 +3410,21 @@ inner = { path = \"../../../libs/inner\" }
         // 2. Same-tick repeat (no clock advance): racy stamps must NOT be trusted as a hit.
         let sel_racy = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("racy repeat");
         let (h2, m2) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_racy.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel_racy.packages, ["alpha"]);
         bstd::test::assert_eq!(h2 - h1, 0, "racy same-tick write must not hit");
         bstd::test::assert_eq!(m2 - m1, 1, "racy repeat must miss");
 
         // 3. Advance clock past granularity (50 ms): first call settles stamps on disk, then repeat HITS!
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("advance clock");
         let sel_settle = test_selection(&cx, &root, asked(&["beta"]), cx.frame()).expect("settle -p beta");
-        bstd::test::assert_eq!(sel_settle.packages.as_slice(), ["beta"]);
+        bstd::test::assert_eq!(sel_settle.packages, ["beta"]);
         let (h3, m3) = pkg_index_counts();
         bstd::test::assert_eq!(h3 - h2, 0, "re-indexing after racy write misses once to write settled stamps");
         bstd::test::assert_eq!(m3 - m2, 1);
 
         let sel_hit = test_selection(&cx, &root, asked(&["alpha"]), cx.frame()).expect("warm hit -p alpha");
         let (h4, m4) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_hit.packages.as_slice(), ["alpha"]);
+        bstd::test::assert_eq!(sel_hit.packages, ["alpha"]);
         bstd::test::assert_eq!(sel_hit.total_members, 2);
         bstd::test::assert_eq!(h4 - h3, 1, "warm settled repeat MUST hit BPI1 index");
         bstd::test::assert_eq!(m4 - m3, 0, "warm settled repeat must not miss");
@@ -3446,14 +3443,14 @@ inner = { path = \"../../../libs/inner\" }
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle rename");
         let sel_renamed = test_selection(&cx, &root, asked(&["alpha-renamed"]), cx.frame()).expect("renamed pkg");
         let (h6, m6) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_renamed.packages.as_slice(), ["alpha-renamed"]);
+        bstd::test::assert_eq!(sel_renamed.packages, ["alpha-renamed"]);
         bstd::test::assert_eq!(h6 - h5, 0, "manifest edit MUST invalidate BPI1 index");
         bstd::test::assert_eq!(m6 - m5, 1);
 
         // Next call after settled refresh hits again.
         let sel_hit2 = test_selection(&cx, &root, asked(&["alpha-renamed"]), cx.frame()).expect("warm hit after rename");
         let (h7, m7) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_hit2.packages.as_slice(), ["alpha-renamed"]);
+        bstd::test::assert_eq!(sel_hit2.packages, ["alpha-renamed"]);
         bstd::test::assert_eq!(h7 - h6, 1);
         bstd::test::assert_eq!(m7 - m6, 0);
 
@@ -3464,7 +3461,7 @@ inner = { path = \"../../../libs/inner\" }
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle new crate");
         let sel_gamma = test_selection(&cx, &root, asked(&["gamma"]), cx.frame()).expect("new glob member");
         let (h8, m8) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_gamma.packages.as_slice(), ["gamma"]);
+        bstd::test::assert_eq!(sel_gamma.packages, ["gamma"]);
         bstd::test::assert_eq!(sel_gamma.total_members, 3);
         bstd::test::assert_eq!(h8 - h7, 0, "new glob directory MUST invalidate BPI1 index");
         bstd::test::assert_eq!(m8 - m7, 1);
@@ -3474,7 +3471,7 @@ inner = { path = \"../../../libs/inner\" }
         clock.sleep(&cx, core::time::Duration::from_millis(50)).expect("settle defaults edit");
         let sel_defaults = test_selection(&cx, &root, Select::NONE, cx.frame()).expect("default-members");
         let (h9, m9) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_defaults.packages.as_slice(), ["beta"]);
+        bstd::test::assert_eq!(sel_defaults.packages, ["beta"]);
         bstd::test::assert_eq!(sel_defaults.total_members, 3);
         bstd::test::assert_eq!(h9 - h8, 0, "root Cargo.toml edit MUST invalidate BPI1 index");
         bstd::test::assert_eq!(m9 - m8, 1);
@@ -3484,7 +3481,7 @@ inner = { path = \"../../../libs/inner\" }
         root.publish(&cx, &idx_path, Content::bytes(b"BPI0corrupt"), Durable::No).expect("corrupt index");
         let sel_rebuilt = test_selection(&cx, &root, asked(&["gamma"]), cx.frame()).expect("rebuilt after corrupt");
         let (h10, m10) = pkg_index_counts();
-        bstd::test::assert_eq!(sel_rebuilt.packages.as_slice(), ["gamma"]);
+        bstd::test::assert_eq!(sel_rebuilt.packages, ["gamma"]);
         bstd::test::assert_eq!(h10 - h9, 0, "corrupt/older magic must miss and rebuild");
         bstd::test::assert_eq!(m10 - m9, 1);
     }

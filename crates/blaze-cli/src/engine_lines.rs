@@ -1227,7 +1227,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
     let mut runs: Vec<(Option<&'f str>, usize, usize), &Frame> = Vec::new_in(&scratch_frame);
     let mut seen: blaze_own::BTreeMap<Seen<'f>, usize, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
     // The waiters, and the failures' own words by task: what a waiter's cause line names.
-    let mut waits: Vec<crate::not_checked::waited::Wait<'f>, &'f Frame> = Vec::new_in(frame);
+    let mut waits = with alloc = frame.arena().alloc() { crate::guarded::Scratch::new() };
     let mut failed: blaze_own::BTreeMap<Name, &'f str, &Frame> = blaze_own::BTreeMap::new_in(&scratch_frame);
     // The noted findings of a `Kind::Grouped` rule (a body under a refused call or the plan's
     // refusal), printed a line a cause key ([`grouped_lines`]) unless `--each`.
@@ -1353,7 +1353,9 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
                             tally.failures += 1;
                             tally.waited += 1;
                             let (on, label) = crate::not_checked::waited::read(words.as_bytes())?;
-                            waits.push(crate::not_checked::waited::Wait { name, on, label: work::held_str(label, frame), file: None });
+                            with alloc = frame.arena().alloc() {
+                                waits.push(crate::not_checked::waited::Wait { name, on, label: work::held_str(label, frame), file: None });
+                            }
                         }
                         // Printed grouped by reason (engine_head_notes.rs `print_grouped`).
                         Class::Head => tally.heads += 1,
@@ -1606,7 +1608,7 @@ fn grouped_lines<'f>(cx: &Cx, grouped: &mut Vec<blaze_report::finding::Finding<'
 /// with no block, or the machine's own) is named by its task. Causes in name order (rule 25).
 fn waited_lines<'f>(
     cx: &Cx,
-    waits: &mut Vec<crate::not_checked::waited::Wait<'f>, &'f Frame>,
+    waits: &mut blaze_own::cap::Vec<crate::not_checked::waited::Wait<'f>>,
     failed: &blaze_own::BTreeMap<Name, &'f str, &Frame>,
     shown: &mut print::Shown<'f>,
     scratch: &mut print::Scratch,
@@ -1741,10 +1743,10 @@ impl<'f> Sources<'f> {
             if row.flags & (ABSENT | BOTH | crate::sweep::ROOT_MARKS) != 0 {
                 continue;
             }
-            let physical = (row.flags & (AT_MOD_RS | AT_BL) != 0).then(|| crate::sweep::real_path(slot, row.flags, self.frame));
-            let path = match &physical {
-                None => slot,
-                Some(bytes) => core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "a rendered answer's module path is not UTF-8" })?,
+            let path = if row.flags & (AT_MOD_RS | AT_BL) != 0 {
+                crate::sweep::real_path(slot, row.flags, self.frame)
+            } else {
+                slot
             };
             if let Some((name, expected)) = files.get_key_value(path) {
                 if *expected != row.id {
@@ -2207,8 +2209,7 @@ fn texts_of<'f>(rows: &crate::sweep::Rows<'_>, frame: &'f Frame) -> Result<Texts
         if row.flags & (ABSENT | BOTH | ROOT_MARKS) != 0 {
             continue;
         }
-        let physical = crate::sweep::real_path(slot, row.flags, frame);
-        let path = core::str::from_utf8(physical.into_bump_slice()).map_err(|_| CliError::Text { what: "a sweep row's path is not UTF-8" })?;
+        let path = crate::sweep::real_path(slot, row.flags, frame);
         match texts.get(path).copied() {
             None => {
                 texts.insert(path, Some(row.id));
