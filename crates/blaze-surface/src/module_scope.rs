@@ -814,7 +814,7 @@ pub const GLOBS_DOMAIN: &str = "blaze surface globs 2";
 /// its names. A finished scope holds no undetermined binding, so there is none to digest.
 pub fn globs_digest(edges: &[GlobEdge], krate: CrateItemKey, chain: &[ItemKey], alloc: Alloc<'_>) -> ContentId {
     BrandedAlloc::scope(alloc, |cx| {
-        let mut bytes = scoped_vec(cx, 0);
+        let mut bytes = scoped_vec::<u8>(cx, 0);
         for e in edges {
             let (kind, shape) = e.source.kind.to_record();
             let (vis, vis_key) = e.vis.to_record();
@@ -840,7 +840,7 @@ pub const TEXTUAL_DOMAIN: &str = "blaze surface textual 2";
 /// written by one driver holds against another's answers.
 pub fn textual_digest<N: AsRef<str>>(defs: &[TextualDef<N>], alloc: Alloc<'_>) -> ContentId {
     BrandedAlloc::scope(alloc, |cx| {
-        let mut bytes = scoped_vec(cx, 0);
+        let mut bytes = scoped_vec::<u8>(cx, 0);
         for d in defs {
             let name = d.name.as_ref();
             bytes.extend_from_slice(cx, &name.len().widen_to::<u64>().to_le_bytes());
@@ -990,7 +990,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         let alloc = *cx.alloc();
         let mut strings = Strings::new_in(alloc);
         let mut paths = PathTable::new_in(cx);
-        let mut vis_keys = scoped_vec(cx, 0);
+        let mut vis_keys = scoped_vec::<ContentId>(cx, 0);
         // Only the vector sets serialization order. Index first occurrences across all three columns.
         let mut vis_index = scratch_map::<ContentId, u16>(alloc);
         let mut intern_vis = |vis: Visibility| -> Result<(VisibilityTag, u16), BuildError> {
@@ -1010,7 +1010,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
             Ok((tag, idx))
         };
 
-        let mut order = scoped_vec(cx, self.bindings.len());
+        let mut order = scoped_vec::<usize>(cx, self.bindings.len());
         order.extend_from_iter(cx, 0..self.bindings.len());
         let bindings = &self.bindings;
         let slot = |at: &usize| (bindings[*at].ns, bindings[*at].name.as_ref());
@@ -1020,7 +1020,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         if let Some(pair) = order.windows(2).find(|pair| slot(&pair[0]) == slot(&pair[1])) {
             return Err(BuildError::Twice { table: "ModuleScope bindings", key: bindings[pair[1]].binding.def.key.0 });
         }
-        let mut rows = scoped_vec(cx, order.len());
+        let mut rows = scoped_vec::<BindingRow>(cx, order.len());
         for &at in order.iter() {
             let e = bindings[at];
             let (def, def_kind, shape) = def_parts(Some(e.binding.def));
@@ -1042,21 +1042,21 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
             });
         }
 
-        let mut errors = scoped_vec(cx, self.errors.len());
+        let mut errors = scoped_vec::<ErrorRow>(cx, self.errors.len());
         for error in self.errors.iter() {
             errors.push(cx, error_row(cx, error, &mut paths, &mut strings)?);
         }
-        let mut textual = scoped_vec(cx, self.textual.len());
+        let mut textual = scoped_vec::<TextualRow>(cx, self.textual.len());
         textual_rows(cx, &self.textual, &mut strings, &mut textual)?;
-        let mut macro_exports = scoped_vec(cx, self.macro_exports.len());
+        let mut macro_exports = scoped_vec::<TextualRow>(cx, self.macro_exports.len());
         textual_rows(cx, &self.macro_exports, &mut strings, &mut macro_exports)?;
 
-        let mut glob_order = scoped_vec(cx, self.globs.len());
+        let mut glob_order = scoped_vec::<usize>(cx, self.globs.len());
         glob_order.extend_from_iter(cx, 0..self.globs.len());
         if sort {
             glob_order.sort_unstable_by_key(|&i| self.globs.get(i).map(|g| g.source.key.0));
         }
-        let mut globs = scoped_vec(cx, glob_order.len());
+        let mut globs = scoped_vec::<GlobRow>(cx, glob_order.len());
         for edge in glob_order.iter().filter_map(|&i| self.globs.get(i)) {
             let (source, def_kind, shape) = def_parts(Some(edge.source));
             let (vis, vis_key) = intern_vis(edge.vis)?;
@@ -1065,7 +1065,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         if let Some(pair) = globs.windows(2).find(|pair| pair[0].source == pair[1].source) {
             return Err(BuildError::Twice { table: "ModuleScope globs", key: pair[1].source });
         }
-        let mut marks = scoped_vec(cx, self.marks.len());
+        let mut marks = scoped_vec::<MarkRow>(cx, self.marks.len());
         marks.extend_from_iter(cx, self.marks.iter().map(|m| MarkRow { len: m.len, child: m.child.0 }));
         if sort {
             marks.sort_unstable_by_key(|m| m.child);
@@ -1073,7 +1073,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         if let Some(pair) = marks.windows(2).find(|pair| pair[0].child == pair[1].child) {
             return Err(BuildError::Twice { table: "ModuleScope marks", key: pair[1].child });
         }
-        let mut traits = scoped_vec(cx, self.traits.len());
+        let mut traits = scoped_vec::<TraitRow>(cx, self.traits.len());
         for t in self.traits.iter() {
             let (def, def_kind, shape) = def_parts(Some(t.def));
             let (vis, vis_key) = intern_vis(t.vis)?;

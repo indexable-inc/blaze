@@ -487,20 +487,20 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
         let mut paths = PathTable::new_in(cx);
         let name = text_or_none(info.name.as_ref(), &mut strings)?;
 
-        let mut items = scoped_vec(cx, self.items.len());
+        let mut items = scoped_vec::<ItemRow>(cx, self.items.len());
         for it in self.items.iter() {
             let name = strings.push(it.name.as_ref(), TABLE)?;
             let (vis, vis_path) = vis_row(cx, &it.vis, &mut paths, &mut strings, TABLE)?;
             let (kind, shapes) = it.def.kind.to_record();
             items.push(cx, ItemRow { name, vis_path, key: it.def.key.0, ns: it.ns, kind, shapes, vis });
         }
-        let mut mods = scoped_vec(cx, self.mods.len());
+        let mut mods = scoped_vec::<ModRow>(cx, self.mods.len());
         for m in self.mods.iter() {
             let name = strings.push(m.name.as_ref(), TABLE)?;
             let (vis, vis_path) = vis_row(cx, &m.vis, &mut paths, &mut strings, TABLE)?;
             mods.push(cx, ModRow { name, vis_path, pos: m.pos, module: m.module.0, vis, macro_use: m.macro_use, pad: 0 });
         }
-        let mut uses = scoped_vec(cx, self.uses.len());
+        let mut uses = scoped_vec::<UseRow>(cx, self.uses.len());
         for u in self.uses.iter() {
             let path = paths.push(cx, &u.path, &mut strings, TABLE)?;
             let (form, rename_tag, rename, types_only) = match u.leaf {
@@ -513,8 +513,8 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
             let (vis, vis_path) = vis_row(cx, &u.vis, &mut paths, &mut strings, TABLE)?;
             uses.push(cx, UseRow { rename, path, vis_path, pos: u.pos, form, rename_tag, types_only, vis });
         }
-        let mut externs = scoped_vec(cx, self.extern_crates.len());
-        let mut macro_use_names = scoped_vec(cx, 0);
+        let mut externs = scoped_vec::<ExternCrateRow>(cx, self.extern_crates.len());
+        let mut macro_use_names = scoped_vec::<Text>(cx, 0);
         for ec in self.extern_crates.iter() {
             let (target_tag, target) = match &ec.target {
                 ExternTarget::Dep(name) => (ExternTargetTag::Dep, strings.push(name.as_ref(), TABLE)?),
@@ -547,12 +547,12 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
                 macro_use,
             });
         }
-        let mut rules = scoped_vec(cx, self.macro_rules.len());
+        let mut rules = scoped_vec::<RulesRow>(cx, self.macro_rules.len());
         for mr in self.macro_rules.iter() {
             let name = strings.push(mr.name.as_ref(), TABLE)?;
             rules.push(cx, RulesRow { name, pos: mr.pos, def: mr.def.0, export: mr.export, shapes: mr.shapes, pad2: 0 });
         }
-        let mut calls = scoped_vec(cx, self.calls.len());
+        let mut calls = scoped_vec::<CallRow>(cx, self.calls.len());
         for c in self.calls.iter() {
             let path = paths.push(cx, &c.path, &mut strings, TABLE)?;
             let item = match c.item {

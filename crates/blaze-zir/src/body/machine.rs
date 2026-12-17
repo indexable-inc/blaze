@@ -1081,7 +1081,7 @@ fn is_binder(kind: SyntaxKind) -> bool {
     )
 }
 
-static BIN_OP: [Option<(BinOp, bool)>; SYNTAX_KINDS] = syntax_table(None, &[
+static BIN_OP: [Option<(BinOp, bool)>; SYNTAX_KINDS] = syntax_table(Option::<(BinOp, bool)>::None, &[
     (PLUS, Some((BinOp::Add, false))),
     (MINUS, Some((BinOp::Sub, false))),
     (STAR, Some((BinOp::Mul, false))),
