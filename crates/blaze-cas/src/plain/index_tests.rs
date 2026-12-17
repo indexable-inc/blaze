@@ -37,7 +37,7 @@ use super::{
     format::aligned,
     test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok, must_some};
 
 /// A tag no store owns: the test's own listing.
 const OWN: u64 = 1 << 60;
@@ -54,7 +54,7 @@ const GARBAGE: u32 = 6;
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn dir() -> FileName {
-    FileName::new("plain").expect("a name")
+    must_some(FileName::new("plain"), "store directory")
 }
 
 fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
@@ -237,7 +237,7 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
         },
         false,
     )?;
-    let index = index.expect("the first command made the index");
+    let index = must_some(index, "the first command made the index");
     {
         let r = w.open(Plant::None)?;
         match r.get(&index) {
@@ -314,7 +314,7 @@ fn history(plant: Plant, root: &Frame) -> Result<Vec<String>, String> {
 #[test]
 fn an_indexed_root_keeps_what_its_indexes_hold() {
     let root = test_root();
-    let problems = history(Plant::None, &root).expect("the history runs");
+    let problems = must_ok(history(Plant::None, &root), "run indexed root history");
     assert!(problems.is_empty(), "{problems:?}");
     std::println!("indexed roots: {PROGRAM} records through one index kept by 2 roots; {DEAD} dead swept; expiry lets go");
 }
@@ -325,7 +325,7 @@ fn an_indexed_root_keeps_what_its_indexes_hold() {
 #[test]
 fn reach_that_does_not_follow_an_index_is_caught() {
     let root = test_root();
-    let problems = history(Plant::IndexNotFollowed, &root).expect("the history runs");
+    let problems = must_ok(history(Plant::IndexNotFollowed, &root), "run history with unfollowed index");
     assert!(problems.iter().any(|it| it.contains("a live root reaches do not read back")), "the planted reach was not caught: {problems:?}");
     std::println!("indexed roots control: the index not followed: {}", problems[0]);
 }

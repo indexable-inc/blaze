@@ -111,6 +111,18 @@
         "crates/blaze-pack/src/pack.rs",
         "crates/blaze-pack/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "pr": null,
+      "severity": "P2",
+      "summary": "Make tree test imports explicit and centralize pack test assertions",
+      "mechanism": "Replace the tree test glob and 99 test calls with explicit imports and caller-tracked helpers. Preserve the glob and lint attribute in the pinned RUST_DICT compression bytes. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-pack/src/lib.rs",
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
     }
   ],
   "open": [],

@@ -49,7 +49,7 @@ use super::{
     format::record_crc,
     Temperature, test_root,
 };
-use crate::Key;
+use crate::{Key, must_ok};
 
 const TAG: Tag = Tag(1);
 const CAP: u64 = 64 << 10;
@@ -493,7 +493,7 @@ fn run_gc_recovery(tape: &Tape, control: GcRecoveryPlant) -> RecoveryResult<()> 
 
     let mut cold = recover_gc(&mut sim, d, 1, 1, Plant::None, cap, &frame)?;
     cold.set_temperature(Temperature::Cold);
-    let cold_len = usize::try_from(cap / 2).unwrap();
+    let cold_len = must_ok(usize::try_from(cap / 2), "half the cap fits usize");
     for id in 0..4 {
         put(&mut cold, id, cold_len)?;
     }
@@ -534,7 +534,8 @@ fn run_gc_recovery(tape: &Tape, control: GcRecoveryPlant) -> RecoveryResult<()> 
     warm.set_temperature(Temperature::Warm);
     let mut order = [4, 5, 6];
     for pos in 0..2 {
-        let next = pos + usize::try_from(tape.below(blaze_int::Cast::<usize, u64>::widen(order.len() - pos), "put order")).unwrap();
+        let offset = tape.below(blaze_int::Cast::<usize, u64>::widen(order.len() - pos), "put order");
+        let next = pos + must_ok(usize::try_from(offset), "put order offset fits usize");
         order.swap(pos, next);
     }
     for id in order {
@@ -973,7 +974,7 @@ fn run_cap_history(tape: &Tape, cap_plant: CapPlant) -> Result<(), Broken<CapBro
     {
         let mut s = open_capped(&mut sim, d, &mut next_id, boot, durable, plant, true, &root)?;
         let big_k = key_of("cap single too big", 9999);
-        let big_v = payload_of(9999, (usize::try_from(CAP).unwrap()) + 64);
+        let big_v = payload_of(9999, must_ok(usize::try_from(CAP), "segment cap fits usize") + 64);
         s.put(big_k, Namespace::LOCAL, TAG, &big_v)
             .map_err(|why| Broken::Oracle(CapBroken::Store { doing: "put single too big", why: why.into_store(TAG) }))?;
         let mut fx = Vec::new_in(Global);
@@ -2074,8 +2075,8 @@ impl blaze_keyed::store::Source for MemSegmentSource {
                 wanted: range.end.saturating_sub(range.start),
             });
         }
-        let start = usize::try_from(range.start).unwrap();
-        let end = usize::try_from(range.end).unwrap();
+        let start = must_ok(usize::try_from(range.start), "range start fits usize");
+        let end = must_ok(usize::try_from(range.end), "range end fits usize");
         let Some(slice) = self.bytes.get(start..end) else {
             return Err(StoreError::Fetched {
                 segment: segment.digest(),
@@ -2405,8 +2406,8 @@ fn run_hostile_proof_and_fault_dst(
         let mut rot_bytes = sim.contents(&rot_file);
         let described = super::format::check_segment(&rot_bytes)
             .map_err(|why| hostile_err("describe rot-hdr", why))?;
-        let place_off = usize::try_from(described.index_at).unwrap() + 32;
-        let orig_place = u64::from_le_bytes(rot_bytes[place_off..place_off + 8].try_into().expect("8 bytes"));
+        let place_off = must_ok(usize::try_from(described.index_at), "index offset fits usize") + 32;
+        let orig_place = u64::from_le_bytes(must_ok(rot_bytes[place_off..place_off + 8].try_into(), "8 bytes"));
         let rotted_place = orig_place & !((1u64 << 40) - 1);
         rot_bytes[place_off..place_off + 8].copy_from_slice(&rotted_place.to_le_bytes());
         sim.change(&rot_file, &rot_bytes);

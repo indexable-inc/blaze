@@ -214,7 +214,7 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
 
 #[cfg(test)]
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    read_u32(bytes, at).expect("test field")
+    crate::must_some(read_u32(bytes, at), "test field")
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
@@ -565,7 +565,7 @@ impl Layer<'_> {
 
     #[cfg(test)]
     fn line(self, i: usize) -> Line {
-        self.read_line(i).expect("test line")
+        crate::must_some(self.read_line(i), "test line")
     }
 
     fn end(self, i: usize, domain: usize) -> usize {
@@ -594,13 +594,17 @@ fn upper_bound_by(mut range: Range<usize>, mut before: impl FnMut(usize) -> bool
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CHECKSUM_AT, DIRECTORY, Error, HEADER, Layer, RePgm, RePgmView, SEGMENT, Slope,
+        checksum, stride, u32_at,
+    };
+    use crate::must_ok;
     use blaze_mem::{Kept, Tag};
 
     fn check(view: RePgmView<'_>, keys: &[u64], values: &[usize], key: u64, epsilon: u16) {
-        let found = keys.binary_search(&key);
-        let want = match found {
-            Ok(rank) | Err(rank) => rank,
+        let (want, expected) = match keys.binary_search(&key) {
+            Ok(rank) => (rank, Some(&values[rank])),
+            Err(rank) => (rank, None),
         };
         let range = view.predict_range(key);
         assert!(range.len() <= 2 * usize::from(epsilon) + 1);
@@ -610,15 +614,14 @@ mod tests {
         }
         assert_eq!(view.lower_bound(keys, key), want);
         assert_eq!(view.rank(keys, key), want);
-        let expected = found.ok().map(|rank| &values[rank]);
         assert_eq!(view.get(keys, values, key), expected);
     }
 
     fn check_keys(keys: &[u64], epsilon: u16) -> (usize, usize) {
-        let owned = RePgm::build(keys, epsilon, Kept(Tag::Store)).expect("build index");
+        let owned = must_ok(RePgm::build(keys, epsilon, Kept(Tag::Store)), "build index");
         let mut unaligned = std::vec![0];
         unaligned.extend_from_slice(owned.as_bytes());
-        let view = RePgmView::from_bytes(&unaligned[1..]).expect("borrow unaligned image");
+        let view = must_ok(RePgmView::from_bytes(&unaligned[1..]), "borrow unaligned image");
         let values: std::vec::Vec<_> = (0..keys.len()).collect();
         for &key in keys {
             for probe in [key.saturating_sub(1), key, key.saturating_add(1)] {
@@ -636,8 +639,8 @@ mod tests {
 
     #[test]
     fn re_pgm_edge_ranks_and_malformed_images() {
-        for n in [0, 1, 2, 3, 16, 64] {
-            let keys: std::vec::Vec<_> = (0..u64::try_from(n).unwrap()).map(|i| u64::MAX - (u64::try_from(n).unwrap() - 1 - i) * 3).collect();
+        for n in [0u64, 1, 2, 3, 16, 64] {
+            let keys: std::vec::Vec<_> = (0..n).map(|i| u64::MAX - (n - 1 - i) * 3).collect();
             for epsilon in [0, 1, 8, u16::MAX] {
                 check_keys(&keys, epsilon);
             }
@@ -651,7 +654,7 @@ mod tests {
                 Err(Error::Unsorted { index: 1 })
             ));
         }
-        let image = RePgm::build(&[1, 2, 3, u64::MAX], 0, Kept(Tag::Store)).expect("build image");
+        let image = must_ok(RePgm::build(&[1, 2, 3, u64::MAX], 0, Kept(Tag::Store)), "build image");
         let bytes = image.as_bytes();
         for n in 0..bytes.len() {
             assert!(RePgmView::from_bytes(&bytes[..n]).is_err());
@@ -674,9 +677,9 @@ mod tests {
     #[test]
     fn re_pgm_rejects_corrupted_slope_numerator() {
         let keys = [0, 1, 2];
-        let image = RePgm::build(&keys, 0, Kept(Tag::Store)).expect("build index");
+        let image = must_ok(RePgm::build(&keys, 0, Kept(Tag::Store)), "build index");
         let mut bytes = image.as_bytes().to_vec();
-        let view = RePgmView::from_bytes(&bytes).expect("validate original image");
+        let view = must_ok(RePgmView::from_bytes(&bytes), "validate original image");
         assert_eq!(view.lower_bound(&keys, 1), 1);
         let rise = HEADER + 24;
         assert_ne!(u32_at(&bytes, rise), 0);
@@ -685,7 +688,7 @@ mod tests {
 
         let integrity = checksum(&bytes);
         bytes[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
-        let flat = RePgmView::from_bytes(&bytes).expect("structurally valid line");
+        let flat = must_ok(RePgmView::from_bytes(&bytes), "structurally valid line");
         assert_eq!(flat.get(&keys, &keys, 2), Some(&2));
         assert_eq!(flat.rank(&keys, 3), keys.len());
 
@@ -719,15 +722,15 @@ mod tests {
     #[test]
     fn re_pgm_greedy_segments_match_pairwise_oracle() {
         let mut state = 17u64;
-        for seed in 0..256 {
+        for seed in 0..256u16 {
             let mut keys = [0; 64];
             for i in 1..keys.len() {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 keys[i] = keys[i - 1] + 1 + ((state >> 60) << (state >> 57 & 7));
             }
-            let epsilon = u16::try_from(seed % 5).unwrap();
-            let index = RePgm::build(&keys, epsilon, Kept(Tag::Store)).expect("fit keys");
-            let view = RePgmView::from_bytes(index.as_bytes()).expect("validate model");
+            let epsilon = seed % 5;
+            let index = must_ok(RePgm::build(&keys, epsilon, Kept(Tag::Store)), "fit keys");
+            let view = must_ok(RePgmView::from_bytes(index.as_bytes()), "validate model");
             let count = blaze_int::idx(u32_at(view.directory, 0));
             let layer = Layer { records: &view.records[..count * SEGMENT] };
             for i in 0..count {
@@ -748,7 +751,7 @@ mod tests {
         const EPSILON: u16 = 16;
         let uniform: std::vec::Vec<_> = (0..blaze_int::Cast::<usize, u64>::widen(N)).map(|i| 11 + i * 4096).collect();
         let skewed: std::vec::Vec<_> = (0..blaze_int::Cast::<usize, u64>::widen(N))
-            .map(|i| u64::try_from(u128::from(i).pow(4) / 8).unwrap() + i + 13)
+            .map(|i| must_ok(u64::try_from(u128::from(i).pow(4) / 8), "skewed key") + i + 13)
             .collect();
         let mut clustered = std::vec::Vec::with_capacity(N);
         let mut key = 17u64;
@@ -764,7 +767,7 @@ mod tests {
             assert!(bytes < N, "expected at least an eightfold reduction from 8 bytes/key");
             if i != 0 {
                 assert!(height > 1, "exercise sampled routing on nonuniform keys");
-                let index = RePgm::build(keys, EPSILON, Kept(Tag::Store)).expect("fit keys");
+                let index = must_ok(RePgm::build(keys, EPSILON, Kept(Tag::Store)), "fit keys");
                 let view = index.as_view();
                 for entries in view.directory.windows(2 * DIRECTORY).step_by(DIRECTORY) {
                     let child = blaze_int::idx(u32_at(entries, 0));
@@ -778,11 +781,13 @@ mod tests {
         }
         let [(u, uh), (s, sh), (c, ch)] = metrics;
         let window_limit = 2 * usize::from(EPSILON) + 1;
+        let count = f64::from(must_ok(u32::try_from(N), "key count"));
+        let bytes_per_key = |bytes: usize| f64::from(must_ok(u32::try_from(bytes), "index size")) / count;
         std::eprintln!(
             "RE_PGM_METRICS: {N} keys per distribution, window <= {window_limit}; uniform {u} bytes ({:.5} B/key) height={uh}; skewed {s} bytes ({:.5} B/key) height={sh}; clustered {c} bytes ({:.5} B/key) height={ch}",
-            f64::from(u32::try_from(u).unwrap()) / f64::from(u32::try_from(N).unwrap()),
-            f64::from(u32::try_from(s).unwrap()) / f64::from(u32::try_from(N).unwrap()),
-            f64::from(u32::try_from(c).unwrap()) / f64::from(u32::try_from(N).unwrap()),
+            bytes_per_key(u),
+            bytes_per_key(s),
+            bytes_per_key(c),
         );
     }
 }

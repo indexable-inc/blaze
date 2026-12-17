@@ -1,9 +1,6 @@
-//! Zero-proc-macro, `#![no_std]`, `#![forbid(unsafe_code)]` declarative binary record codec
-//! derivation (`blaze_record!`): one declarative struct definition generates deterministic
-//! little-endian encoding, a zero-copy `View<'b>` with O(1) scalar getters and bounds-checked
-//! slice/str/row accessors, a verify-once `open()` verifier (Rule 74), an O(1) header-only
-//! `open_verified_segment()` path for boot-verified segments, and a compile-time BLAKE3
-//! `SCHEMA_HASH` under [`crate::SCHEMA_DOMAIN`].
+//! Little-endian record primitives. [`FieldSpec`] describes header slots and payloads.
+//! [`verify_preamble`] checks the fixed header before full or segment field validation.
+//! [`compute_schema_hash`] hashes the layout under [`crate::SCHEMA_DOMAIN`].
 //!
 //! # Wire layout (100% deterministic little-endian, zero uninitialized padding)
 //!
@@ -45,18 +42,18 @@ pub const DIGEST_LEN: usize = 32;
 /// Header flag bit 0: a 32-byte BLAKE3 content digest is appended after the payload.
 pub const FLAG_HAS_DIGEST: u32 = 1 << 0;
 
-/// Bitmask of all recognized header flag bits; any other bit is rejected by `open()`.
+/// Bitmask of all recognized header flag bits; [`verify_preamble`] rejects any other bit.
 pub const KNOWN_FLAGS_MASK: u32 = FLAG_HAS_DIGEST;
 
-/// BLAKE3 key-derivation domain for optional `blaze_record!` content digests.
+/// BLAKE3 key-derivation domain for optional record content digests.
 pub const DIGEST_DOMAIN: &str = "blaze v2 derive-record digest 1";
 
-/// Maximum number of fields supported by `blaze_record!` compile-time schema hashing.
+/// Maximum number of fields supported by record compile-time schema hashing.
 pub const MAX_RECORD_FIELDS: usize = 64;
 
 const MAX_SCHEMA_PARTS: usize = 4 + 3 * MAX_RECORD_FIELDS;
 
-/// Typed error returned by `blaze_record!` encoding and opening operations (Rule 3).
+/// Typed error returned by record encoding and opening operations (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeriveRecordError {
     /// Buffer shorter than required header or digest trailer.
@@ -71,7 +68,7 @@ pub enum DeriveRecordError {
     LengthMismatch { declared: u64, actual: u64 },
     /// Header `schema_hash` did not match `SCHEMA_HASH`.
     SchemaMismatch { expected: SchemaHash, found: SchemaHash },
-    /// `open_with_digest()` required a content digest trailer, but `FLAG_HAS_DIGEST` was unset.
+    /// The caller required a content digest trailer, but `FLAG_HAS_DIGEST` was unset.
     MissingDigest,
     /// Trailing BLAKE3 content digest did not match the record body bytes.
     DigestMismatch { expected: ContentId, computed: ContentId },
@@ -95,7 +92,7 @@ pub enum DeriveRecordError {
     RowEncodeLengthMismatch { field: &'static str, expected: usize, actual: usize },
     /// Offset or length arithmetic overflowed `usize` / `u64`.
     LengthOverflow { field: &'static str },
-    /// The caller's allocator refused memory during `encode_in`.
+    /// The caller's allocator refused memory during encoding.
     AllocFailed(blaze_own::AllocFailure),
 }
 
@@ -171,7 +168,7 @@ pub const fn usize_to_u64(n: usize) -> u64 {
     blaze_own::blaze_int::Cast::<usize, u64>::widen(n)
 }
 
-/// Compile-time metadata for one field of a `blaze_record!` struct.
+/// Compile-time metadata for one field of a record.
 #[derive(Clone, Copy, Debug)]
 pub struct FieldMeta {
     pub name: &'static str,
@@ -509,27 +506,27 @@ pub fn read_content_digest(bytes: &[u8]) -> Option<ContentId> {
     read_le_array::<32>(bytes, start).map(ContentId)
 }
 
-/// Marker type for a trailing length-prefixed / offset-indexed raw byte slice in `blaze_record!`.
+/// Marker type for a trailing length-prefixed / offset-indexed raw byte slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bytes;
 
-/// Marker type for a trailing UTF-8 string slice in `blaze_record!` (verified once at `open()`).
+/// Marker type for a trailing UTF-8 string slice (verified by [`FieldSpec::open_full`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Str;
 
-/// Marker type for a trailing contiguous POD row slice in `blaze_record!`.
+/// Marker type for a trailing contiguous POD row slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rows<R: PodRow>(PhantomData<fn() -> R>);
 
-/// Marker type for a trailing ascending-sorted POD row slice in `blaze_record!` (verified once at `open()`).
+/// Marker type for a trailing ascending-sorted POD row slice (verified by [`FieldSpec::open_full`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SortedRows<R: SortedPodRow>(PhantomData<fn() -> R>);
 
-/// Zero-copy string accessor returned by `View<'b>` for `Str` fields.
+/// Zero-copy string accessor for [`Str`] fields.
 ///
-/// - When opened via `open()`, UTF-8 was verified once at the boundary (`StrField::Verified`) and
+/// - When opened via [`FieldSpec::open_full`], UTF-8 was verified once at the boundary (`StrField::Verified`) and
 ///   [`StrField::as_str`] returns `Ok(s)` in O(1) with zero scanning (Rule 74).
-/// - When opened via `open_verified_segment()`, construction is strictly O(1) without touching
+/// - When opened via [`FieldSpec::open_segment_o1`], construction is strictly O(1) without touching
 ///   payload bytes (`StrField::Segment`), [`StrField::as_bytes`] is O(1), and [`StrField::as_str`]
 ///   checks UTF-8 safely on demand without `unsafe`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,7 +536,7 @@ pub enum StrField<'b> {
 }
 
 impl<'b> StrField<'b> {
-    /// Returns the UTF-8 string slice (O(1) when opened via `open()`).
+    /// Returns the UTF-8 string slice (O(1) when opened via [`FieldSpec::open_full`]).
     #[inline]
     pub fn as_str(&self) -> Result<&'b str, DeriveRecordError> {
         match *self {
@@ -571,7 +568,7 @@ impl<'b> StrField<'b> {
         self.as_bytes().is_empty()
     }
 
-    /// `true` when UTF-8 was already verified at `open()`.
+    /// `true` when UTF-8 was already verified during full validation.
     #[inline]
     pub const fn is_verified(&self) -> bool {
         matches!(*self, StrField::Verified(_))
@@ -586,7 +583,7 @@ pub trait PodRow: Copy + Sized + 'static {
     const ALIGN: usize;
     /// Deterministic BLAKE3 [`SchemaHash`] of this row type.
     const SCHEMA: SchemaHash;
-    /// Set to `true` if `open()` must run [`Self::validate_row`] on every row.
+    /// Set to `true` to run [`Self::validate_row`] on every row.
     /// Plain all-bit-patterns-valid POD rows leave this `false` for O(1) slice validation.
     const NEEDS_ROW_VALIDATION: bool = false;
 
@@ -599,7 +596,7 @@ pub trait PodRow: Copy + Sized + 'static {
     /// Decodes one row from `bytes` (which has length `Self::WIRE_SIZE`).
     fn decode_row(bytes: &[u8]) -> Option<Self>;
 
-    /// Optional per-row invariant check executed once at `open()` when [`Self::NEEDS_ROW_VALIDATION`] is `true`.
+    /// Optional per-row invariant check executed once during full validation when [`Self::NEEDS_ROW_VALIDATION`] is `true`.
     fn validate_row(_bytes: &[u8]) -> Result<(), DeriveRecordError> {
         Ok(())
     }
@@ -607,7 +604,7 @@ pub trait PodRow: Copy + Sized + 'static {
 
 /// A [`PodRow`] with a canonical total order for [`SortedRows`].
 pub trait SortedPodRow: PodRow {
-    /// Ordering key checked in non-decreasing ascending order at `open()`.
+    /// Ordering key checked in non-decreasing ascending order during full validation.
     type Key: Ord;
 
     /// Extracts the ordering key from a decoded row.
@@ -882,7 +879,7 @@ impl<'b, R: SortedPodRow> IntoIterator for SortedRowSlice<'b, R> {
     }
 }
 
-/// Planned payload placement produced in pass 1 of `encode_in`.
+/// Planned payload placement returned by [`FieldSpec::plan_encode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncodePlan {
     pub offset: usize,
@@ -895,9 +892,9 @@ pub struct EncodePlan {
 pub trait FieldSpec {
     /// Field type stored on the owned/borrowed input builder struct.
     type Input<'a>;
-    /// Field state stored inside `View<'b>` (`()` for scalars; zero-copy slices for trailing sections).
+    /// Field state in a borrowed view (`()` for scalars; zero-copy slices for trailing sections).
     type ViewField<'b>: Copy + PartialEq + Eq;
-    /// Return type of the generated getter on `View<'b>`.
+    /// Return type of a field getter.
     type GetterOut<'b>;
 
     /// Exact byte width of this field's fixed slot in the record header.
@@ -905,14 +902,14 @@ pub trait FieldSpec {
     /// Deterministic BLAKE3 schema hash of this field's type.
     const SCHEMA: SchemaHash;
 
-    /// Pass 1 of `encode_in`: computes trailing payload offset and advances `payload_cursor`.
+    /// Computes trailing payload offset and advances `payload_cursor`.
     fn plan_encode(
         field: &'static str,
         input: &Self::Input<'_>,
         payload_cursor: &mut usize,
     ) -> Result<EncodePlan, DeriveRecordError>;
 
-    /// Pass 3 of `encode_in`: writes this field's fixed header slot (scalar LE bytes or 16-byte descriptor).
+    /// Writes this field's fixed header slot (scalar LE bytes or 16-byte descriptor).
     fn write_header_slot(
         field: &'static str,
         input: &Self::Input<'_>,
@@ -920,7 +917,7 @@ pub trait FieldSpec {
         out: &mut ByteVec<u8>,
     ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_>;
 
-    /// Pass 4 of `encode_in`: writes any trailing payload bytes (with canonical zero alignment padding).
+    /// Writes any trailing payload bytes (with canonical zero alignment padding).
     fn write_payload(
         field: &'static str,
         input: &Self::Input<'_>,
@@ -929,7 +926,7 @@ pub trait FieldSpec {
         out: &mut ByteVec<u8>,
     ) -> Result<(), DeriveRecordError> using alloc: Alloc<'_>;
 
-    /// Full verify-once `open()` check for this field.
+    /// Checks the field and advances the header and payload cursors.
     fn open_full<'b>(
         field: &'static str,
         bytes: &'b [u8],
@@ -938,7 +935,7 @@ pub trait FieldSpec {
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError>;
 
-    /// O(1) header-only `open_verified_segment()` check for this field (zero payload scanning).
+    /// Checks the header in O(1) for a previously verified segment.
     fn open_segment_o1<'b>(
         field: &'static str,
         bytes: &'b [u8],
@@ -947,7 +944,7 @@ pub trait FieldSpec {
         payload_end: usize,
     ) -> Result<Self::ViewField<'b>, DeriveRecordError>;
 
-    /// O(1) getter called by `View<'b>::<field>(&self)`.
+    /// Reads a field from its slot in O(1).
     fn get_field<'b>(
         bytes: &'b [u8],
         header_offset: usize,
@@ -1725,410 +1722,15 @@ impl<R: SortedPodRow> FieldSpec for SortedRows<R> {
     }
 }
 
-/// Declares a canonical little-endian binary record with zero proc macros and zero `unsafe`:
-///
-/// Generates:
-/// - `MAGIC: [u8; 8]`, `VERSION: u32`, `HEADER_LEN: usize`, and compile-time BLAKE3 `SCHEMA_HASH`
-/// - Owned/borrowed input struct `$name<'a>` with `encode_in` and `encode_with_digest_in`
-/// - Zero-copy view struct `View<'b>` (or `$view<'b>`) with O(1) scalar getters and bounds-checked
-///   slice/str/row accessors (0 heap allocations on open)
-/// - Single-pass `open(bytes: &'b [u8]) -> Result<View<'b>, DeriveRecordError>`
-/// - Digest-enforcing `open_with_digest(bytes: &'b [u8]) -> Result<View<'b>, DeriveRecordError>`
-/// - O(1) header-only `open_verified_segment(bytes: &'b [u8]) -> Result<View<'b>, DeriveRecordError>`
-///
-/// Three syntactic forms are supported:
-/// 1. Single struct in a dedicated module (`pub struct Foo { ... }` -> generates `Foo<'a>` + `View<'b>`).
-/// 2. Explicit view name (`pub struct Foo => FooView { ... }` -> multiple records in one module).
-/// 3. Module-scoped (`pub mod foo { ... }` -> generates `foo::Record<'a>`, `foo::View<'b>`,
-///    `foo::MAGIC`, `foo::VERSION`, `foo::HEADER_LEN`, `foo::SCHEMA_HASH`, `foo::open`,
-///    `foo::open_with_digest`, and `foo::open_verified_segment`).
-#[macro_export]
-macro_rules! blaze_record {
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident => $view:ident {
-            magic: $magic:expr,
-            version: $version:expr,
-            $(
-                $(#[$field_meta:meta])*
-                $field_vis:vis $field:ident : $ty:ty
-            ),+ $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis struct $name<'a> {
-            $(
-                $(#[$field_meta])*
-                $field_vis $field: <$ty as $crate::derive_record::FieldSpec>::Input<'a>,
-            )+
-        }
-
-        /// Zero-copy view over an encoded record buffer.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        $vis struct $view<'b> {
-            __blaze_record_bytes: &'b [u8],
-            __blaze_record_verified: bool,
-            $(
-                $field: <$ty as $crate::derive_record::FieldSpec>::ViewField<'b>,
-            )+
-        }
-
-        impl<'a> $name<'a> {
-            /// 8-byte record magic header.
-            $vis const MAGIC: [u8; 8] = $magic;
-            /// Wire format version.
-            $vis const VERSION: u32 = $version;
-            /// Compile-time field metadata table used for offsets and BLAKE3 schema hashing.
-            $vis const FIELD_META: &'static [$crate::derive_record::FieldMeta] = &[
-                $(
-                    $crate::derive_record::FieldMeta {
-                        name: ::core::stringify!($field),
-                        slot_size: <$ty as $crate::derive_record::FieldSpec>::HEADER_SLOT_SIZE,
-                        schema: <$ty as $crate::derive_record::FieldSpec>::SCHEMA,
-                    },
-                )+
-            ];
-            /// Exact fixed byte length of the record header (preamble + scalar slots + slice descriptors).
-            $vis const HEADER_LEN: usize =
-                $crate::derive_record::PREAMBLE_LEN
-                $( + <$ty as $crate::derive_record::FieldSpec>::HEADER_SLOT_SIZE )+;
-            /// Deterministic BLAKE3 schema hash under `blaze_format_core::SCHEMA_DOMAIN`.
-            $vis const SCHEMA_HASH: $crate::SchemaHash = {
-                ::core::assert!(Self::FIELD_META.len() <= $crate::derive_record::MAX_RECORD_FIELDS);
-                $crate::derive_record::compute_schema_hash(
-                    ::core::stringify!($name),
-                    Self::MAGIC,
-                    Self::VERSION,
-                    Self::FIELD_META,
-                )
-            };
-
-            /// Encodes `self` in canonical little-endian wire format into `out` without a digest trailer.
-            /// On error, discards all bytes appended for this record.
-            $vis fn encode_in(
-                &self,
-                __blaze_rec_out: &mut $crate::derive_record::ByteVec<u8>,
-            ) -> ::core::result::Result<(), $crate::derive_record::DeriveRecordError>
-            using alloc: $crate::derive_record::Alloc<'_> {
-                self.encode_inner(__blaze_rec_out, false)
-            }
-
-            /// Encodes `self` in canonical little-endian wire format into `out` with a trailing
-            /// 32-byte BLAKE3 content digest verified automatically by `open()`.
-            /// On error, discards all bytes appended for this record.
-            $vis fn encode_with_digest_in(
-                &self,
-                __blaze_rec_out: &mut $crate::derive_record::ByteVec<u8>,
-            ) -> ::core::result::Result<(), $crate::derive_record::DeriveRecordError>
-            using alloc: $crate::derive_record::Alloc<'_> {
-                self.encode_inner(__blaze_rec_out, true)
-            }
-
-            fn encode_inner(
-                &self,
-                __blaze_rec_out: &mut $crate::derive_record::ByteVec<u8>,
-                __blaze_rec_with_digest: bool,
-            ) -> ::core::result::Result<(), $crate::derive_record::DeriveRecordError>
-            using alloc: $crate::derive_record::Alloc<'_> {
-                let __blaze_rec_start = __blaze_rec_out.len();
-                let result = self.append_record(__blaze_rec_out, __blaze_rec_with_digest, __blaze_rec_start);
-                if result.is_err() {
-                    __blaze_rec_out.truncate(__blaze_rec_start);
-                }
-                result
-            }
-
-            fn append_record(
-                &self,
-                __blaze_rec_out: &mut $crate::derive_record::ByteVec<u8>,
-                __blaze_rec_with_digest: bool,
-                __blaze_rec_start: usize,
-            ) -> ::core::result::Result<(), $crate::derive_record::DeriveRecordError>
-            using alloc: $crate::derive_record::Alloc<'_> {
-                let mut __blaze_rec_payload_cursor: usize = Self::HEADER_LEN;
-                $(
-                    let $field = <$ty as $crate::derive_record::FieldSpec>::plan_encode(
-                        ::core::stringify!($field),
-                        &self.$field,
-                        &mut __blaze_rec_payload_cursor,
-                    )?;
-                )+
-                let __blaze_rec_body_len = __blaze_rec_payload_cursor;
-                let __blaze_rec_total_len = if __blaze_rec_with_digest {
-                    __blaze_rec_body_len
-                        .checked_add($crate::derive_record::DIGEST_LEN)
-                        .ok_or($crate::derive_record::DeriveRecordError::LengthOverflow {
-                            field: ::core::stringify!($name),
-                        })?
-                } else {
-                    __blaze_rec_body_len
-                };
-                let __blaze_rec_flags: u32 = if __blaze_rec_with_digest {
-                    $crate::derive_record::FLAG_HAS_DIGEST
-                } else {
-                    0
-                };
-                let __blaze_rec_total_len_u64 = $crate::derive_record::usize_to_u64(__blaze_rec_total_len);
-                // Prefer geometric growth, but a fixed allocator may have room
-                // for the requested record without room for spare capacity.
-                __blaze_rec_out
-                    .try_reserve(__blaze_rec_total_len)
-                    .or_else(|_| __blaze_rec_out.try_reserve_exact(__blaze_rec_total_len))
-                    .map_err($crate::derive_record::DeriveRecordError::AllocFailed)?;
-
-                $crate::derive_record::write_preamble(
-                    __blaze_rec_out,
-                    Self::MAGIC,
-                    Self::VERSION,
-                    __blaze_rec_flags,
-                    __blaze_rec_total_len_u64,
-                    Self::SCHEMA_HASH,
-                )?;
-                $(
-                    <$ty as $crate::derive_record::FieldSpec>::write_header_slot(
-                        ::core::stringify!($field),
-                        &self.$field,
-                        $field,
-                        __blaze_rec_out,
-                    )?;
-                )+
-                $(
-                    <$ty as $crate::derive_record::FieldSpec>::write_payload(
-                        ::core::stringify!($field),
-                        &self.$field,
-                        $field,
-                        __blaze_rec_start,
-                        __blaze_rec_out,
-                    )?;
-                )+
-                if __blaze_rec_with_digest {
-                    $crate::derive_record::append_digest(
-                        __blaze_rec_out,
-                        __blaze_rec_start,
-                        __blaze_rec_body_len,
-                    )?;
-                }
-                ::core::result::Result::Ok(())
-            }
-
-            /// Single-pass verify-once opener (Rule 74): validates magic, version, flags, exact
-            /// length, schema hash, alignment, zero padding, contiguous slice bounds, UTF-8 on
-            /// `Str`, ascending sort order on `SortedRows`, and optional BLAKE3 content digest.
-            /// Performs zero heap allocations.
-            $vis fn open<'b>(
-                __blaze_rec_bytes: &'b [u8],
-            ) -> ::core::result::Result<$view<'b>, $crate::derive_record::DeriveRecordError> {
-                Self::open_inner(__blaze_rec_bytes, true, false)
-            }
-
-            /// Single-pass opener that additionally requires `FLAG_HAS_DIGEST` to be present and valid.
-            $vis fn open_with_digest<'b>(
-                __blaze_rec_bytes: &'b [u8],
-            ) -> ::core::result::Result<$view<'b>, $crate::derive_record::DeriveRecordError> {
-                Self::open_inner(__blaze_rec_bytes, true, true)
-            }
-
-            /// O(1) header-only opener for records backed by a boot-verified segment: validates
-            /// preamble and descriptor bounds without scanning payload bytes, UTF-8, sort order,
-            /// or recomputing BLAKE3 digests. Performs zero heap allocations.
-            $vis fn open_verified_segment<'b>(
-                __blaze_rec_bytes: &'b [u8],
-            ) -> ::core::result::Result<$view<'b>, $crate::derive_record::DeriveRecordError> {
-                Self::open_inner(__blaze_rec_bytes, false, false)
-            }
-
-            fn open_inner<'b>(
-                __blaze_rec_bytes: &'b [u8],
-                __blaze_rec_full: bool,
-                __blaze_rec_require_digest: bool,
-            ) -> ::core::result::Result<$view<'b>, $crate::derive_record::DeriveRecordError> {
-                let __blaze_rec_preamble = $crate::derive_record::verify_preamble(
-                    __blaze_rec_bytes,
-                    Self::MAGIC,
-                    Self::VERSION,
-                    Self::SCHEMA_HASH,
-                    Self::HEADER_LEN,
-                )?;
-                if __blaze_rec_require_digest && !__blaze_rec_preamble.has_digest {
-                    return ::core::result::Result::Err(
-                        $crate::derive_record::DeriveRecordError::MissingDigest,
-                    );
-                }
-                if __blaze_rec_full && __blaze_rec_preamble.has_digest {
-                    $crate::derive_record::verify_digest(
-                        __blaze_rec_bytes,
-                        __blaze_rec_preamble.payload_end,
-                    )?;
-                }
-                let mut __blaze_rec_header_cursor: usize = $crate::derive_record::PREAMBLE_LEN;
-                let mut __blaze_rec_payload_cursor: usize = Self::HEADER_LEN;
-                $(
-                    let $field = if __blaze_rec_full {
-                        <$ty as $crate::derive_record::FieldSpec>::open_full(
-                            ::core::stringify!($field),
-                            __blaze_rec_bytes,
-                            &mut __blaze_rec_header_cursor,
-                            &mut __blaze_rec_payload_cursor,
-                            __blaze_rec_preamble.payload_end,
-                        )?
-                    } else {
-                        <$ty as $crate::derive_record::FieldSpec>::open_segment_o1(
-                            ::core::stringify!($field),
-                            __blaze_rec_bytes,
-                            &mut __blaze_rec_header_cursor,
-                            Self::HEADER_LEN,
-                            __blaze_rec_preamble.payload_end,
-                        )?
-                    };
-                )+
-                if __blaze_rec_full
-                    && __blaze_rec_payload_cursor != __blaze_rec_preamble.payload_end
-                {
-                    return ::core::result::Result::Err(
-                        $crate::derive_record::DeriveRecordError::TrailingBytes {
-                            expected_end: __blaze_rec_payload_cursor,
-                            actual_end: __blaze_rec_preamble.payload_end,
-                        },
-                    );
-                }
-                ::core::result::Result::Ok($view {
-                    __blaze_record_bytes: __blaze_rec_bytes,
-                    __blaze_record_verified: __blaze_rec_full,
-                    $( $field, )+
-                })
-            }
-        }
-
-        impl<'b> $view<'b> {
-            /// Underlying encoded record bytes in O(1).
-            #[inline]
-            $vis const fn raw_bytes(&self) -> &'b [u8] {
-                self.__blaze_record_bytes
-            }
-
-            /// `true` when opened via full verify-once `open()`; `false` via `open_verified_segment()`.
-            #[inline]
-            $vis const fn is_fully_verified(&self) -> bool {
-                self.__blaze_record_verified
-            }
-
-            /// `true` when the record carries a 32-byte BLAKE3 content digest trailer.
-            #[inline]
-            $vis fn has_digest(&self) -> bool {
-                ($crate::derive_record::header_flags(self.__blaze_record_bytes)
-                    & $crate::derive_record::FLAG_HAS_DIGEST)
-                    != 0
-            }
-
-            /// Trailing BLAKE3 content digest if `FLAG_HAS_DIGEST` is set.
-            #[inline]
-            $vis fn content_digest(&self) -> ::core::option::Option<$crate::derive_record::ContentId> {
-                $crate::derive_record::read_content_digest(self.__blaze_record_bytes)
-            }
-
-            $(
-                #[inline]
-                $vis fn $field(&self) -> <$ty as $crate::derive_record::FieldSpec>::GetterOut<'b> {
-                    const OFFSET: usize = $crate::derive_record::field_offset_by_name(
-                        <$name<'static>>::FIELD_META,
-                        ::core::stringify!($field),
-                    );
-                    <$ty as $crate::derive_record::FieldSpec>::get_field(
-                        self.__blaze_record_bytes,
-                        OFFSET,
-                        self.$field,
-                    )
-                }
-            )+
-        }
-    };
-
-    (
-        $(#[$meta:meta])*
-        $vis:vis struct $name:ident {
-            magic: $magic:expr,
-            version: $version:expr,
-            $(
-                $(#[$field_meta:meta])*
-                $field_vis:vis $field:ident : $ty:ty
-            ),+ $(,)?
-        }
-    ) => {
-        $crate::blaze_record! {
-            $(#[$meta])*
-            $vis struct $name => View {
-                magic: $magic,
-                version: $version,
-                $(
-                    $(#[$field_meta])*
-                    $field_vis $field : $ty,
-                )+
-            }
-        }
-    };
-
-    (
-        $(#[$meta:meta])*
-        $vis:vis mod $mod_name:ident {
-            magic: $magic:expr,
-            version: $version:expr,
-            $(
-                $(#[$field_meta:meta])*
-                $field_vis:vis $field:ident : $ty:ty
-            ),+ $(,)?
-        }
-    ) => {
-        $(#[$meta])*
-        $vis mod $mod_name {
-            $crate::blaze_record! {
-                pub struct Record => View {
-                    magic: $magic,
-                    version: $version,
-                    $(
-                        $(#[$field_meta])*
-                        $field_vis $field : $ty,
-                    )+
-                }
-            }
-
-            pub const MAGIC: [u8; 8] = Record::MAGIC;
-            pub const VERSION: u32 = Record::VERSION;
-            pub const HEADER_LEN: usize = Record::HEADER_LEN;
-            pub const SCHEMA_HASH: $crate::SchemaHash = Record::SCHEMA_HASH;
-
-            #[inline]
-            pub fn open<'b>(
-                bytes: &'b [u8],
-            ) -> ::core::result::Result<View<'b>, $crate::derive_record::DeriveRecordError> {
-                Record::open(bytes)
-            }
-
-            #[inline]
-            pub fn open_with_digest<'b>(
-                bytes: &'b [u8],
-            ) -> ::core::result::Result<View<'b>, $crate::derive_record::DeriveRecordError> {
-                Record::open_with_digest(bytes)
-            }
-
-            #[inline]
-            pub fn open_verified_segment<'b>(
-                bytes: &'b [u8],
-            ) -> ::core::result::Result<View<'b>, $crate::derive_record::DeriveRecordError> {
-                Record::open_verified_segment(bytes)
-            }
-        }
-    };
-}
-
 #[cfg(test)]
 mod tests {
     use blaze_own::{Alloc, AllocFailure, DropWith, Erased, Inline, LinearGuard};
 
-    use crate::{Part, SCHEMA_DOMAIN, SchemaHash, blaze_record, schema_of};
+    use crate::{Part, SCHEMA_DOMAIN, SchemaHash, schema_of};
 
     use super::{
         ByteVec, Bytes, ContentId, DIGEST_LEN, DeriveRecordError, FLAG_HAS_DIGEST, PREAMBLE_LEN,
-        PodRow, Rows, SortedPodRow, SortedRows, Str, read_le_u32, read_le_u64,
+        FieldMeta, FieldSpec, PodRow, Rows, SortedPodRow, SortedRows, Str, read_le_u32, read_le_u64,
     };
 
     /// Custom 16-byte LE POD row with 8-byte alignment.
@@ -2196,55 +1798,310 @@ mod tests {
         }
     }
 
-    blaze_record! {
-        #[derive(Debug)]
-        struct FullRecord => FullRecordView {
-            magic: *b"BZTEST01",
-            version: 7,
-            tag: u8,
-            kind: u16,
-            flags: u32,
-            crate_id: u64,
-            fingerprint: u128,
-            digest_hint: [u8; 16],
-            module_name: Str,
-            raw_blob: Bytes,
-            entries: Rows<SymRow>,
-            sorted_index: SortedRows<SymRow>,
-        }
+    const fn meta<F: FieldSpec>(name: &'static str) -> FieldMeta {
+        FieldMeta { name, slot_size: F::HEADER_SLOT_SIZE, schema: F::SCHEMA }
     }
 
-    blaze_record! {
-        struct VersionV1 => VersionV1View {
-            magic: *b"BZVERS01",
-            version: 1,
-            id: u64,
-            nums: Rows<u32>,
-            keys: SortedRows<u64>,
+    const fn header_len(mut fields: &[FieldMeta]) -> usize {
+        let mut len = PREAMBLE_LEN;
+        while let [field, tail @ ..] = fields {
+            len += field.slot_size;
+            fields = tail;
         }
+        len
     }
 
-    blaze_record! {
-        struct VersionV2 => VersionV2View {
-            magic: *b"BZVERS01",
-            version: 2,
-            id: u64,
-            nums: Rows<u32>,
-            keys: SortedRows<u64>,
-        }
-    }
+    trait Fixture {
+        const MAGIC: [u8; 8];
+        const VERSION: u32;
+        const FIELDS: &'static [FieldMeta];
+        const NAME: &'static str;
+        const HEADER_LEN: usize = header_len(Self::FIELDS);
+        const SCHEMA_HASH: SchemaHash =
+            super::compute_schema_hash(Self::NAME, Self::MAGIC, Self::VERSION, Self::FIELDS);
 
-    mod single_struct_form {
-        use crate::blaze_record;
-        use super::Str;
+        fn append(&self, out: &mut ByteVec<u8>, digest: bool, start: usize)
+            -> Result<(), DeriveRecordError> using alloc: Alloc<'_>;
 
-        blaze_record! {
-            pub(super) struct SingleRecord {
-                magic: *b"BZSING01",
-                version: 1,
-                pub(super) id: u64,
-                pub(super) label: Str,
+        fn encode(&self, out: &mut ByteVec<u8>, digest: bool)
+            -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
+            let start = out.len();
+            let result = self.append(out, digest, start);
+            if result.is_err() {
+                out.truncate(start);
             }
+            result
+        }
+
+        fn begin(out: &mut ByteVec<u8>, body: usize, digest: bool)
+            -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
+            let total = body.checked_add(if digest { DIGEST_LEN } else { 0 })
+                .ok_or(DeriveRecordError::LengthOverflow { field: Self::NAME })?;
+            out.try_reserve(total)
+                .or_else(|_| out.try_reserve_exact(total))
+                .map_err(DeriveRecordError::AllocFailed)?;
+            let flags = if digest { FLAG_HAS_DIGEST } else { 0 };
+            super::write_preamble(out, Self::MAGIC, Self::VERSION, flags, super::usize_to_u64(total), Self::SCHEMA_HASH)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Check {
+        Full,
+        RequireDigest,
+        Segment,
+    }
+
+    struct Reader<'b> {
+        bytes: &'b [u8],
+        header: usize,
+        payload: usize,
+        end: usize,
+        check: Check,
+    }
+
+    impl<'b> Reader<'b> {
+        fn new<F: Fixture>(bytes: &'b [u8], check: Check) -> Result<Self, DeriveRecordError> {
+            let preamble = super::verify_preamble(bytes, F::MAGIC, F::VERSION, F::SCHEMA_HASH, F::HEADER_LEN)?;
+            if check == Check::RequireDigest && !preamble.has_digest {
+                return Err(DeriveRecordError::MissingDigest);
+            }
+            if check != Check::Segment && preamble.has_digest {
+                super::verify_digest(bytes, preamble.payload_end)?;
+            }
+            Ok(Self { bytes, header: PREAMBLE_LEN, payload: F::HEADER_LEN, end: preamble.payload_end, check })
+        }
+
+        fn field<F: FieldSpec>(&mut self, name: &'static str) -> Result<F::GetterOut<'b>, DeriveRecordError> {
+            let offset = self.header;
+            let slot = match self.check {
+                Check::Full | Check::RequireDigest =>
+                    F::open_full(name, self.bytes, &mut self.header, &mut self.payload, self.end)?,
+                Check::Segment =>
+                    F::open_segment_o1(name, self.bytes, &mut self.header, self.payload, self.end)?,
+            };
+            Ok(F::get_field(self.bytes, offset, slot))
+        }
+
+        fn finish(self) -> Result<(), DeriveRecordError> {
+            if self.check != Check::Segment && self.payload != self.end {
+                return Err(DeriveRecordError::TrailingBytes { expected_end: self.payload, actual_end: self.end });
+            }
+            Ok(())
+        }
+    }
+
+    struct FullRecord<'a> {
+        tag: u8,
+        kind: u16,
+        flags: u32,
+        crate_id: u64,
+        fingerprint: u128,
+        digest_hint: [u8; 16],
+        module_name: <Str as FieldSpec>::Input<'a>,
+        raw_blob: <Bytes as FieldSpec>::Input<'a>,
+        entries: <Rows<SymRow> as FieldSpec>::Input<'a>,
+        sorted_index: <SortedRows<SymRow> as FieldSpec>::Input<'a>,
+    }
+
+    impl Fixture for FullRecord<'_> {
+        const MAGIC: [u8; 8] = *b"BZTEST01";
+        const VERSION: u32 = 7;
+        const NAME: &'static str = "FullRecord";
+        const FIELDS: &'static [FieldMeta] = &[
+            meta::<u8>("tag"),
+            meta::<u16>("kind"),
+            meta::<u32>("flags"),
+            meta::<u64>("crate_id"),
+            meta::<u128>("fingerprint"),
+            meta::<[u8; 16]>("digest_hint"),
+            meta::<Str>("module_name"),
+            meta::<Bytes>("raw_blob"),
+            meta::<Rows<SymRow>>("entries"),
+            meta::<SortedRows<SymRow>>("sorted_index"),
+        ];
+
+        fn append(&self, out: &mut ByteVec<u8>, digest: bool, start: usize)
+            -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
+            let mut body = Self::HEADER_LEN;
+            let tag = u8::plan_encode("tag", &self.tag, &mut body)?;
+            let kind = u16::plan_encode("kind", &self.kind, &mut body)?;
+            let flags = u32::plan_encode("flags", &self.flags, &mut body)?;
+            let crate_id = u64::plan_encode("crate_id", &self.crate_id, &mut body)?;
+            let fingerprint = u128::plan_encode("fingerprint", &self.fingerprint, &mut body)?;
+            let digest_hint = <[u8; 16]>::plan_encode("digest_hint", &self.digest_hint, &mut body)?;
+            let module_name = Str::plan_encode("module_name", &self.module_name, &mut body)?;
+            let raw_blob = Bytes::plan_encode("raw_blob", &self.raw_blob, &mut body)?;
+            let entries = Rows::<SymRow>::plan_encode("entries", &self.entries, &mut body)?;
+            let sorted_index = SortedRows::<SymRow>::plan_encode("sorted_index", &self.sorted_index, &mut body)?;
+            Self::begin(out, body, digest)?;
+            u8::write_header_slot("tag", &self.tag, tag, out)?;
+            u16::write_header_slot("kind", &self.kind, kind, out)?;
+            u32::write_header_slot("flags", &self.flags, flags, out)?;
+            u64::write_header_slot("crate_id", &self.crate_id, crate_id, out)?;
+            u128::write_header_slot("fingerprint", &self.fingerprint, fingerprint, out)?;
+            <[u8; 16]>::write_header_slot("digest_hint", &self.digest_hint, digest_hint, out)?;
+            Str::write_header_slot("module_name", &self.module_name, module_name, out)?;
+            Bytes::write_header_slot("raw_blob", &self.raw_blob, raw_blob, out)?;
+            Rows::<SymRow>::write_header_slot("entries", &self.entries, entries, out)?;
+            SortedRows::<SymRow>::write_header_slot("sorted_index", &self.sorted_index, sorted_index, out)?;
+            Str::write_payload("module_name", &self.module_name, module_name, start, out)?;
+            Bytes::write_payload("raw_blob", &self.raw_blob, raw_blob, start, out)?;
+            Rows::<SymRow>::write_payload("entries", &self.entries, entries, start, out)?;
+            SortedRows::<SymRow>::write_payload("sorted_index", &self.sorted_index, sorted_index, start, out)?;
+            if digest {
+                super::append_digest(out, start, body)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct FullRecordView<'b> {
+        bytes: &'b [u8],
+        check: Check,
+        tag: u8,
+        kind: u16,
+        flags: u32,
+        crate_id: u64,
+        fingerprint: u128,
+        digest_hint: [u8; 16],
+        module_name: <Str as FieldSpec>::GetterOut<'b>,
+        raw_blob: <Bytes as FieldSpec>::GetterOut<'b>,
+        entries: <Rows<SymRow> as FieldSpec>::GetterOut<'b>,
+        sorted_index: <SortedRows<SymRow> as FieldSpec>::GetterOut<'b>,
+    }
+
+    impl FullRecord<'_> {
+        fn open(bytes: &[u8], check: Check) -> Result<FullRecordView<'_>, DeriveRecordError> {
+            let mut reader = Reader::new::<Self>(bytes, check)?;
+            let view = FullRecordView {
+                bytes,
+                check,
+                tag: reader.field::<u8>("tag")?,
+                kind: reader.field::<u16>("kind")?,
+                flags: reader.field::<u32>("flags")?,
+                crate_id: reader.field::<u64>("crate_id")?,
+                fingerprint: reader.field::<u128>("fingerprint")?,
+                digest_hint: reader.field::<[u8; 16]>("digest_hint")?,
+                module_name: reader.field::<Str>("module_name")?,
+                raw_blob: reader.field::<Bytes>("raw_blob")?,
+                entries: reader.field::<Rows<SymRow>>("entries")?,
+                sorted_index: reader.field::<SortedRows<SymRow>>("sorted_index")?,
+            };
+            reader.finish()?;
+            Ok(view)
+        }
+    }
+
+    struct Versioned<'a, const V: u32> {
+        id: u64,
+        nums: <Rows<u32> as FieldSpec>::Input<'a>,
+        keys: <SortedRows<u64> as FieldSpec>::Input<'a>,
+    }
+
+    impl<const V: u32> Fixture for Versioned<'_, V> {
+        const MAGIC: [u8; 8] = *b"BZVERS01";
+        const VERSION: u32 = V;
+        const NAME: &'static str = "Versioned";
+        const FIELDS: &'static [FieldMeta] = &[
+            meta::<u64>("id"),
+            meta::<Rows<u32>>("nums"),
+            meta::<SortedRows<u64>>("keys"),
+        ];
+
+        fn append(&self, out: &mut ByteVec<u8>, digest: bool, start: usize)
+            -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
+            let mut body = Self::HEADER_LEN;
+            let id = u64::plan_encode("id", &self.id, &mut body)?;
+            let nums = Rows::<u32>::plan_encode("nums", &self.nums, &mut body)?;
+            let keys = SortedRows::<u64>::plan_encode("keys", &self.keys, &mut body)?;
+            Self::begin(out, body, digest)?;
+            u64::write_header_slot("id", &self.id, id, out)?;
+            Rows::<u32>::write_header_slot("nums", &self.nums, nums, out)?;
+            SortedRows::<u64>::write_header_slot("keys", &self.keys, keys, out)?;
+            Rows::<u32>::write_payload("nums", &self.nums, nums, start, out)?;
+            SortedRows::<u64>::write_payload("keys", &self.keys, keys, start, out)?;
+            if digest {
+                super::append_digest(out, start, body)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct VersionedView<'b> {
+        bytes: &'b [u8],
+        check: Check,
+        id: u64,
+        nums: <Rows<u32> as FieldSpec>::GetterOut<'b>,
+        keys: <SortedRows<u64> as FieldSpec>::GetterOut<'b>,
+    }
+
+    impl<const V: u32> Versioned<'_, V> {
+        fn open(bytes: &[u8], check: Check) -> Result<VersionedView<'_>, DeriveRecordError> {
+            let mut reader = Reader::new::<Self>(bytes, check)?;
+            let view = VersionedView {
+                bytes,
+                check,
+                id: reader.field::<u64>("id")?,
+                nums: reader.field::<Rows<u32>>("nums")?,
+                keys: reader.field::<SortedRows<u64>>("keys")?,
+            };
+            reader.finish()?;
+            Ok(view)
+        }
+    }
+
+    struct SingleRecord<'a> {
+        id: u64,
+        label: <Str as FieldSpec>::Input<'a>,
+    }
+
+    impl Fixture for SingleRecord<'_> {
+        const MAGIC: [u8; 8] = *b"BZSING01";
+        const VERSION: u32 = 1;
+        const NAME: &'static str = "SingleRecord";
+        const FIELDS: &'static [FieldMeta] = &[
+            meta::<u64>("id"),
+            meta::<Str>("label"),
+        ];
+
+        fn append(&self, out: &mut ByteVec<u8>, digest: bool, start: usize)
+            -> Result<(), DeriveRecordError> using alloc: Alloc<'_> {
+            let mut body = Self::HEADER_LEN;
+            let id = u64::plan_encode("id", &self.id, &mut body)?;
+            let label = Str::plan_encode("label", &self.label, &mut body)?;
+            Self::begin(out, body, digest)?;
+            u64::write_header_slot("id", &self.id, id, out)?;
+            Str::write_header_slot("label", &self.label, label, out)?;
+            Str::write_payload("label", &self.label, label, start, out)?;
+            if digest {
+                super::append_digest(out, start, body)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SingleRecordView<'b> {
+        bytes: &'b [u8],
+        check: Check,
+        id: u64,
+        label: <Str as FieldSpec>::GetterOut<'b>,
+    }
+
+    impl SingleRecord<'_> {
+        fn open(bytes: &[u8], check: Check) -> Result<SingleRecordView<'_>, DeriveRecordError> {
+            let mut reader = Reader::new::<Self>(bytes, check)?;
+            let view = SingleRecordView {
+                bytes,
+                check,
+                id: reader.field::<u64>("id")?,
+                label: reader.field::<Str>("label")?,
+            };
+            reader.finish()?;
+            Ok(view)
         }
     }
 
@@ -2286,13 +2143,7 @@ mod tests {
             sorted_index: sorted,
         };
         let mut buf = buffer(alloc);
-        let res = with alloc = alloc {
-            if with_digest {
-                rec.encode_with_digest_in(&mut buf)
-            } else {
-                rec.encode_in(&mut buf)
-            }
-        };
+        let res = with alloc = alloc { rec.encode(&mut buf, with_digest) };
         assert_eq!(res, Ok(()));
         buf
     }
@@ -2306,45 +2157,45 @@ mod tests {
 
         for with_digest in [false, true] {
             let buf = encode_sample(&entries, &sorted, with_digest, inline.handle());
-            let view = match FullRecord::open(buf.as_slice()) {
+            let view = match FullRecord::open(buf.as_slice(), Check::Full) {
                 Ok(v) => v,
                 Err(err) => panic!("open failed (with_digest={with_digest}): {err}"),
             };
-            assert!(view.is_fully_verified());
-            assert_eq!(view.has_digest(), with_digest);
-            assert_eq!(view.content_digest().is_some(), with_digest);
-            assert_eq!(view.raw_bytes(), buf.as_slice());
+            assert_eq!(view.check, Check::Full);
+            assert_eq!(super::header_flags(view.bytes) & FLAG_HAS_DIGEST != 0, with_digest);
+            assert_eq!(super::read_content_digest(view.bytes).is_some(), with_digest);
+            assert_eq!(view.bytes, buf.as_slice());
 
-            assert_eq!(view.tag(), 0xAB);
-            assert_eq!(view.kind(), 0x1234);
-            assert_eq!(view.flags(), 0xDEAD_BEEF);
-            assert_eq!(view.crate_id(), 0x0102_0304_0506_0708);
-            assert_eq!(view.fingerprint(), 0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F);
+            assert_eq!(view.tag, 0xAB);
+            assert_eq!(view.kind, 0x1234);
+            assert_eq!(view.flags, 0xDEAD_BEEF);
+            assert_eq!(view.crate_id, 0x0102_0304_0506_0708);
+            assert_eq!(view.fingerprint, 0xF0E1_D2C3_B4A5_9687_7869_5A4B_3C2D_1E0F);
             assert_eq!(
-                view.digest_hint(),
+                view.digest_hint,
                 [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
             );
 
-            assert!(view.module_name().is_verified());
-            assert_eq!(view.module_name().as_str(), Ok("blaze::core::format"));
-            assert_eq!(view.raw_blob(), b"\x00\xffhello-blob");
+            assert!(view.module_name.is_verified());
+            assert_eq!(view.module_name.as_str(), Ok("blaze::core::format"));
+            assert_eq!(view.raw_blob, b"\x00\xffhello-blob");
 
-            assert_eq!(view.entries().len(), 2);
-            assert_eq!(view.entries().get(0), Some(entries[0]));
-            assert_eq!(view.entries().get(1), Some(entries[1]));
-            assert_eq!(view.entries().get(2), None);
+            assert_eq!(view.entries.len(), 2);
+            assert_eq!(view.entries.get(0), Some(entries[0]));
+            assert_eq!(view.entries.get(1), Some(entries[1]));
+            assert_eq!(view.entries.get(2), None);
 
-            assert_eq!(view.sorted_index().len(), 3);
-            assert_eq!(view.sorted_index().binary_search_by_key(&42), Ok(1));
-            assert_eq!(view.sorted_index().binary_search_by_key(&50), Err(2));
-            assert_eq!(view.sorted_index().find(&900), Some(sorted[2]));
-            assert_eq!(view.sorted_index().find(&901), None);
+            assert_eq!(view.sorted_index.len(), 3);
+            assert_eq!(view.sorted_index.binary_search_by_key(&42), Ok(1));
+            assert_eq!(view.sorted_index.binary_search_by_key(&50), Err(2));
+            assert_eq!(view.sorted_index.find(&900), Some(sorted[2]));
+            assert_eq!(view.sorted_index.find(&901), None);
 
             if with_digest {
-                assert!(FullRecord::open_with_digest(buf.as_slice()).is_ok());
+                assert!(FullRecord::open(buf.as_slice(), Check::RequireDigest).is_ok());
             } else {
                 assert_eq!(
-                    FullRecord::open_with_digest(buf.as_slice()),
+                    FullRecord::open(buf.as_slice(), Check::RequireDigest),
                     Err(DeriveRecordError::MissingDigest)
                 );
             }
@@ -2357,8 +2208,12 @@ mod tests {
         assert_eq!(FullRecord::VERSION, 7);
         // Preamble (56) + u8(1) + u16(2) + u32(4) + u64(8) + u128(16) + [u8;16](16) + 4*16(64) = 167.
         assert_eq!(FullRecord::HEADER_LEN, PREAMBLE_LEN + 1 + 2 + 4 + 8 + 16 + 16 + 64);
-        assert_ne!(VersionV1::SCHEMA_HASH, VersionV2::SCHEMA_HASH);
-        assert_ne!(FullRecord::SCHEMA_HASH, VersionV1::SCHEMA_HASH);
+        assert_eq!(
+            super::field_offset_by_name(FullRecord::FIELDS, "sorted_index"),
+            FullRecord::HEADER_LEN - super::DESCRIPTOR_LEN
+        );
+        assert_ne!(Versioned::<1>::SCHEMA_HASH, Versioned::<2>::SCHEMA_HASH);
+        assert_ne!(FullRecord::SCHEMA_HASH, Versioned::<1>::SCHEMA_HASH);
         assert_ne!(FullRecord::SCHEMA_HASH.0, ContentId([0u8; 32]));
         assert_eq!(SCHEMA_DOMAIN, "blaze v2 schema 1");
     }
@@ -2390,8 +2245,8 @@ mod tests {
         let inline = Inline::<1024>::new();
         let inline = Erased::new(&inline);
         let mut out = buffer(inline.handle());
-        let record = VersionV1 { id: 7, nums: &[], keys: &[] };
-        assert_eq!((with alloc = inline.handle() { record.encode_with_digest_in(&mut out) }), Ok(()));
+        let record = Versioned::<1> { id: 7, nums: &[], keys: &[] };
+        assert_eq!((with alloc = inline.handle() { record.encode(&mut out, true) }), Ok(()));
         assert!(super::read_content_digest(out.as_slice()).is_some());
         assert_eq!(super::read_content_digest(&out[..out.len() - 1]), None);
         out[16..24].copy_from_slice(&super::usize_to_u64(PREAMBLE_LEN).to_le_bytes());
@@ -2399,80 +2254,79 @@ mod tests {
     }
 
     #[test]
-    fn primitive_rows_version_mismatch_and_single_struct_view_form() {
+    fn primitive_rows_version_mismatch_and_string_view() {
         let inline = Inline::<4096>::new();
         let inline = Erased::new(&inline);
 
-        // Exercise VersionV1 and VersionV2 completely (including primitive Rows<u32> and SortedRows<u64>).
+        // Exercise primitive rows under both schema versions.
         let nums = [10u32, 20, 30];
         let keys = [1u64, 50, 999];
-        let v1 = VersionV1 { id: 77, nums: &nums, keys: &keys };
+        let v1 = Versioned::<1> { id: 77, nums: &nums, keys: &keys };
         let mut buf_v1 = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v1.encode_in(&mut buf_v1) }), Ok(()));
+        assert_eq!((with alloc = inline.handle() { v1.encode(&mut buf_v1, false) }), Ok(()));
         let mut buf_v1_dig = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v1.encode_with_digest_in(&mut buf_v1_dig) }), Ok(()));
+        assert_eq!((with alloc = inline.handle() { v1.encode(&mut buf_v1_dig, true) }), Ok(()));
 
-        let view_v1 = match VersionV1::open(buf_v1.as_slice()) {
+        let view_v1 = match Versioned::<1>::open(buf_v1.as_slice(), Check::Full) {
             Ok(v) => v,
             Err(err) => panic!("VersionV1 open failed: {err}"),
         };
-        assert_eq!(view_v1.id(), 77);
-        assert_eq!(view_v1.nums().len(), 3);
-        assert_eq!(view_v1.nums().get(1), Some(20));
-        assert_eq!(view_v1.keys().binary_search_by_key(&50), Ok(1));
-        assert_eq!(view_v1.keys().find(&999), Some(999));
-        assert!(view_v1.is_fully_verified());
-        assert!(!view_v1.has_digest());
-        assert_eq!(view_v1.content_digest(), None);
-        assert_eq!(view_v1.raw_bytes(), buf_v1.as_slice());
-        assert!(VersionV1::open_with_digest(buf_v1_dig.as_slice()).is_ok());
-        assert!(VersionV1::open_verified_segment(buf_v1.as_slice()).is_ok());
+        assert_eq!(view_v1.id, 77);
+        assert_eq!(view_v1.nums.len(), 3);
+        assert_eq!(view_v1.nums.get(1), Some(20));
+        assert_eq!(view_v1.keys.binary_search_by_key(&50), Ok(1));
+        assert_eq!(view_v1.keys.find(&999), Some(999));
+        assert_eq!(view_v1.check, Check::Full);
+        assert_eq!(super::header_flags(view_v1.bytes) & FLAG_HAS_DIGEST, 0);
+        assert_eq!(super::read_content_digest(view_v1.bytes), None);
+        assert_eq!(view_v1.bytes, buf_v1.as_slice());
+        assert!(Versioned::<1>::open(buf_v1_dig.as_slice(), Check::RequireDigest).is_ok());
+        assert!(Versioned::<1>::open(buf_v1.as_slice(), Check::Segment).is_ok());
 
-        // Opening VersionV1 bytes as VersionV2 must fail with BadVersion.
+        // Version 2 must reject version 1 bytes.
         assert_eq!(
-            VersionV2::open(buf_v1.as_slice()),
+            Versioned::<2>::open(buf_v1.as_slice(), Check::Full),
             Err(DeriveRecordError::BadVersion { expected: 2, found: 1 })
         );
 
-        let v2 = VersionV2 { id: 88, nums: &nums, keys: &keys };
+        let v2 = Versioned::<2> { id: 88, nums: &nums, keys: &keys };
         let mut buf_v2 = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v2.encode_in(&mut buf_v2) }), Ok(()));
+        assert_eq!((with alloc = inline.handle() { v2.encode(&mut buf_v2, false) }), Ok(()));
         let mut buf_v2_dig = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { v2.encode_with_digest_in(&mut buf_v2_dig) }), Ok(()));
-        let view_v2 = match VersionV2::open(buf_v2.as_slice()) {
+        assert_eq!((with alloc = inline.handle() { v2.encode(&mut buf_v2_dig, true) }), Ok(()));
+        let view_v2 = match Versioned::<2>::open(buf_v2.as_slice(), Check::Full) {
             Ok(v) => v,
             Err(err) => panic!("VersionV2 open failed: {err}"),
         };
-        assert_eq!(view_v2.id(), 88);
-        assert_eq!(view_v2.nums().get(2), Some(30));
-        assert_eq!(view_v2.keys().get(0), Some(1));
-        assert!(view_v2.is_fully_verified());
-        assert!(!view_v2.has_digest());
-        assert_eq!(view_v2.content_digest(), None);
-        assert_eq!(view_v2.raw_bytes(), buf_v2.as_slice());
-        assert!(VersionV2::open_with_digest(buf_v2_dig.as_slice()).is_ok());
-        assert!(VersionV2::open_verified_segment(buf_v2.as_slice()).is_ok());
+        assert_eq!(view_v2.id, 88);
+        assert_eq!(view_v2.nums.get(2), Some(30));
+        assert_eq!(view_v2.keys.get(0), Some(1));
+        assert_eq!(view_v2.check, Check::Full);
+        assert_eq!(super::header_flags(view_v2.bytes) & FLAG_HAS_DIGEST, 0);
+        assert_eq!(super::read_content_digest(view_v2.bytes), None);
+        assert_eq!(view_v2.bytes, buf_v2.as_slice());
+        assert!(Versioned::<2>::open(buf_v2_dig.as_slice(), Check::RequireDigest).is_ok());
+        assert!(Versioned::<2>::open(buf_v2.as_slice(), Check::Segment).is_ok());
 
-        // Exercise single-struct form (`SingleRecord` + generated `View<'b>`).
-        let single = single_struct_form::SingleRecord { id: 1234, label: "single-view" };
+        let single = SingleRecord { id: 1234, label: "single-view" };
         let mut single_buf = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { single.encode_in(&mut single_buf) }), Ok(()));
+        assert_eq!((with alloc = inline.handle() { single.encode(&mut single_buf, false) }), Ok(()));
         let mut single_dig = buffer(inline.handle());
-        assert_eq!((with alloc = inline.handle() { single.encode_with_digest_in(&mut single_dig) }), Ok(()));
-        let single_view: single_struct_form::View<'_> =
-            match single_struct_form::SingleRecord::open(single_buf.as_slice()) {
+        assert_eq!((with alloc = inline.handle() { single.encode(&mut single_dig, true) }), Ok(()));
+        let single_view: SingleRecordView<'_> =
+            match SingleRecord::open(single_buf.as_slice(), Check::Full) {
                 Ok(v) => v,
                 Err(err) => panic!("SingleRecord open failed: {err}"),
             };
-        assert_eq!(single_view.id(), 1234);
-        assert_eq!(single_view.label().as_str(), Ok("single-view"));
-        assert!(single_view.is_fully_verified());
-        assert!(!single_view.has_digest());
-        assert_eq!(single_view.content_digest(), None);
-        assert_eq!(single_view.raw_bytes(), single_buf.as_slice());
-        assert!(single_struct_form::SingleRecord::open_with_digest(single_dig.as_slice()).is_ok());
+        assert_eq!(single_view.id, 1234);
+        assert_eq!(single_view.label.as_str(), Ok("single-view"));
+        assert_eq!(single_view.check, Check::Full);
+        assert_eq!(super::header_flags(single_view.bytes) & FLAG_HAS_DIGEST, 0);
+        assert_eq!(super::read_content_digest(single_view.bytes), None);
+        assert_eq!(single_view.bytes, single_buf.as_slice());
+        assert!(SingleRecord::open(single_dig.as_slice(), Check::RequireDigest).is_ok());
         assert!(
-            single_struct_form::SingleRecord::open_verified_segment(single_buf.as_slice()).is_ok()
+            SingleRecord::open(single_buf.as_slice(), Check::Segment).is_ok()
         );
     }
 
@@ -2497,27 +2351,25 @@ mod tests {
         let inline = Erased::new(&inline);
         let mut buf = encode_sample(&entries, &sorted, true, inline.handle());
 
-        // Corrupt the trailing BLAKE3 digest AND invert two sorted keys inside the payload.
-        // `open()` must reject, whereas `open_verified_segment()` trusts the boot-verified
-        // segment and validates only the fixed header + descriptor bounds in O(1).
+        // A full check rejects a corrupt digest. Segment mode checks only header and descriptor bounds.
         let last = buf.len() - 1;
         buf[last] ^= 0xFF;
 
         assert!(matches!(
-            FullRecord::open(buf.as_slice()),
+            FullRecord::open(buf.as_slice(), Check::Full),
             Err(DeriveRecordError::DigestMismatch { .. })
         ));
-        let seg_view = match FullRecord::open_verified_segment(buf.as_slice()) {
+        let seg_view = match FullRecord::open(buf.as_slice(), Check::Segment) {
             Ok(v) => v,
             Err(err) => panic!("open_verified_segment failed: {err}"),
         };
-        assert!(!seg_view.is_fully_verified());
-        assert!(!seg_view.module_name().is_verified());
-        assert_eq!(seg_view.crate_id(), 0x0102_0304_0506_0708);
-        assert_eq!(seg_view.module_name().as_bytes(), b"blaze::core::format");
-        assert_eq!(seg_view.module_name().as_str(), Ok("blaze::core::format"));
-        assert_eq!(seg_view.entries().len(), 2);
-        assert_eq!(seg_view.sorted_index().len(), 3);
+        assert_eq!(seg_view.check, Check::Segment);
+        assert!(!seg_view.module_name.is_verified());
+        assert_eq!(seg_view.crate_id, 0x0102_0304_0506_0708);
+        assert_eq!(seg_view.module_name.as_bytes(), b"blaze::core::format");
+        assert_eq!(seg_view.module_name.as_str(), Ok("blaze::core::format"));
+        assert_eq!(seg_view.entries.len(), 2);
+        assert_eq!(seg_view.sorted_index.len(), 3);
     }
 
     #[test]
@@ -2530,13 +2382,13 @@ mod tests {
 
         // 1. Truncated header
         assert!(matches!(
-            FullRecord::open(&valid.as_slice()[..16]),
+            FullRecord::open(&valid.as_slice()[..16], Check::Full),
             Err(DeriveRecordError::Truncated { .. })
         ));
 
         // 2. Truncated body (declared total_len > actual)
         assert!(matches!(
-            FullRecord::open(&valid.as_slice()[..valid.len() - 1]),
+            FullRecord::open(&valid.as_slice()[..valid.len() - 1], Check::Full),
             Err(DeriveRecordError::LengthMismatch { .. })
         ));
 
@@ -2545,7 +2397,7 @@ mod tests {
         assert_eq!((with alloc = inline.handle() { bad_magic.try_extend_from_slice(valid.as_slice()) }), Ok(()));
         bad_magic[0] = b'X';
         assert!(matches!(
-            FullRecord::open(bad_magic.as_slice()),
+            FullRecord::open(bad_magic.as_slice(), Check::Full),
             Err(DeriveRecordError::BadMagic { .. })
         ));
 
@@ -2554,7 +2406,7 @@ mod tests {
         assert_eq!((with alloc = inline.handle() { bad_ver.try_extend_from_slice(valid.as_slice()) }), Ok(()));
         bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
         assert_eq!(
-            FullRecord::open(bad_ver.as_slice()),
+            FullRecord::open(bad_ver.as_slice(), Check::Full),
             Err(DeriveRecordError::BadVersion { expected: 7, found: 99 })
         );
 
@@ -2563,7 +2415,7 @@ mod tests {
         assert_eq!((with alloc = inline.handle() { bad_flags.try_extend_from_slice(valid.as_slice()) }), Ok(()));
         bad_flags[12..16].copy_from_slice(&(FLAG_HAS_DIGEST | 0x80).to_le_bytes());
         assert_eq!(
-            FullRecord::open(bad_flags.as_slice()),
+            FullRecord::open(bad_flags.as_slice(), Check::Full),
             Err(DeriveRecordError::UnknownFlags { flags: FLAG_HAS_DIGEST | 0x80 })
         );
 
@@ -2572,7 +2424,7 @@ mod tests {
         assert_eq!((with alloc = inline.handle() { bad_schema.try_extend_from_slice(valid.as_slice()) }), Ok(()));
         bad_schema[24] ^= 0x01;
         assert!(matches!(
-            FullRecord::open(bad_schema.as_slice()),
+            FullRecord::open(bad_schema.as_slice(), Check::Full),
             Err(DeriveRecordError::SchemaMismatch { .. })
         ));
     }
@@ -2603,7 +2455,7 @@ mod tests {
         };
         let mut tmp = buffer(inline.handle());
         assert_eq!(
-            (with alloc = inline.handle() { bad_rec.encode_in(&mut tmp) }),
+            (with alloc = inline.handle() { bad_rec.encode(&mut tmp, false) }),
             Err(DeriveRecordError::UnsortedRows { field: "sorted_index", index: 1 })
         );
 
@@ -2614,7 +2466,7 @@ mod tests {
         // `module_name` starts immediately at `HEADER_LEN`.
         bad_utf8[FullRecord::HEADER_LEN] = 0xFF;
         assert_eq!(
-            FullRecord::open(bad_utf8.as_slice()),
+            FullRecord::open(bad_utf8.as_slice(), Check::Full),
             Err(DeriveRecordError::InvalidUtf8 { field: "module_name", valid_up_to: 0 })
         );
 
@@ -2631,7 +2483,7 @@ mod tests {
         // Set row 0's key to 500 while row 1's key is 42.
         bad_sort[sorted_offset..sorted_offset + 8].copy_from_slice(&500u64.to_le_bytes());
         assert_eq!(
-            FullRecord::open(bad_sort.as_slice()),
+            FullRecord::open(bad_sort.as_slice(), Check::Full),
             Err(DeriveRecordError::UnsortedRows { field: "sorted_index", index: 1 })
         );
 
@@ -2649,7 +2501,7 @@ mod tests {
         assert_eq!((with alloc = inline.handle() { bad_pad.try_extend_from_slice(valid.as_slice()) }), Ok(()));
         bad_pad[blob_end] = 0x42;
         assert_eq!(
-            FullRecord::open(bad_pad.as_slice()),
+            FullRecord::open(bad_pad.as_slice(), Check::Full),
             Err(DeriveRecordError::NonZeroPadding { at: blob_end })
         );
 
@@ -2663,7 +2515,7 @@ mod tests {
         bad_align[FullRecord::HEADER_LEN - 32..FullRecord::HEADER_LEN - 24]
             .copy_from_slice(&bad_off_u64.to_le_bytes());
         assert_eq!(
-            FullRecord::open(bad_align.as_slice()),
+            FullRecord::open(bad_align.as_slice(), Check::Full),
             Err(DeriveRecordError::MisalignedSlice {
                 field: "entries",
                 offset: entries_offset + 1,
@@ -2678,7 +2530,7 @@ mod tests {
         let body_byte = digested.len() - DIGEST_LEN - 1;
         bad_body[body_byte] ^= 0x01;
         assert!(matches!(
-            FullRecord::open(bad_body.as_slice()),
+            FullRecord::open(bad_body.as_slice(), Check::Full),
             Err(DeriveRecordError::DigestMismatch { .. })
         ));
     }
@@ -2688,23 +2540,23 @@ mod tests {
         let inline = Inline::<8192>::new();
         let inline = Erased::new(&inline);
         let mut out = buffer(inline.handle());
-        let record = VersionV1 { id: 77, nums: &[], keys: &[] };
+        let record = Versioned::<1> { id: 77, nums: &[], keys: &[] };
         let mut growths = 0;
         for _ in 0..16 {
             let start = out.len();
             let capacity = out.capacity();
-            assert_eq!((with alloc = inline.handle() { record.encode_with_digest_in(&mut out) }), Ok(()));
+            assert_eq!((with alloc = inline.handle() { record.encode(&mut out, true) }), Ok(()));
             if capacity != out.capacity() {
                 growths += 1;
             }
-            assert!(VersionV1::open_with_digest(&out[start..]).is_ok());
+            assert!(Versioned::<1>::open(&out[start..], Check::RequireDigest).is_ok());
         }
         assert!(growths <= 5);
-        let tight = Inline::<{ 3 * (VersionV1::HEADER_LEN + DIGEST_LEN) }>::new();
+        let tight = Inline::<{ 3 * (Versioned::<1>::HEADER_LEN + DIGEST_LEN) }>::new();
         let tight = Erased::new(&tight);
         let mut limited = buffer(tight.handle());
         for _ in 0..3 {
-            assert_eq!((with alloc = tight.handle() { record.encode_with_digest_in(&mut limited) }), Ok(()));
+            assert_eq!((with alloc = tight.handle() { record.encode(&mut limited, true) }), Ok(()));
         }
         assert_eq!(limited.as_slice(), &out[..limited.len()]);
         let first_end = out.len() / 16;
@@ -2731,9 +2583,9 @@ mod tests {
                 tag: 1, kind: 2, flags: 0, crate_id: 0, fingerprint: 0, digest_hint: [0; 16],
                 module_name: "", raw_blob: &[], entries: &entries, sorted_index: &[],
             };
-            assert_eq!((with alloc = inline.handle() { record.encode_in(&mut out) }), Err(error));
+            assert_eq!((with alloc = inline.handle() { record.encode(&mut out, false) }), Err(error));
             assert_eq!(out.as_slice(), b"prefix");
-            assert_eq!((with alloc = inline.handle() { record.encode_with_digest_in(&mut out) }), Err(error));
+            assert_eq!((with alloc = inline.handle() { record.encode(&mut out, true) }), Err(error));
             assert_eq!(out.as_slice(), b"prefix");
         }
     }
@@ -2758,7 +2610,7 @@ mod tests {
         };
         let mut buf = buffer(tiny.handle());
         assert!(matches!(
-            (with alloc = tiny.handle() { rec.encode_in(&mut buf) }),
+            (with alloc = tiny.handle() { rec.encode(&mut buf, false) }),
             Err(DeriveRecordError::AllocFailed(AllocFailure::Refused { .. }))
         ));
         assert!(buf.is_empty());

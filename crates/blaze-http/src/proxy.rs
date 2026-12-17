@@ -1187,15 +1187,16 @@ fn socks5_says(reply: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{Handshake, NoProxy, Proxies, ProxyWhy, TunnelWhy, Var, parse_proxy};
-    use blaze_own::{String, format_in, testing::heap};
+    use crate::{must_ok, must_some};
+    use blaze_own::{String, testing::heap};
 
     #[test]
     fn no_proxy_respects_ports_and_label_boundaries() {
         let alloc = heap().shared();
-        let proxy = parse_proxy("all_proxy", "proxy.test", alloc).unwrap();
-        let no_proxy = NoProxy::parse(
+        let proxy = must_ok(parse_proxy("all_proxy", "proxy.test", alloc), "parse default proxy");
+        let no_proxy = must_ok(NoProxy::parse(
             "NO_PROXY", "  *.Example.test.:443,\t[::1]:8080 , 192.0.2.1:80,::2", alloc,
-        ).unwrap();
+        ), "parse proxy exclusions");
         let proxies = Proxies { http: Some(proxy.clone()), https: Some(proxy), no_proxy };
         assert!(proxies.of(true, "a.EXAMPLE.test").is_none());
         assert!(proxies.of(false, "example.test").is_some());
@@ -1217,12 +1218,12 @@ mod tests {
     fn proxy_diagnostics_hide_credentials_even_before_parsing() {
         let alloc = heap().shared();
         let raw = "http://hidden:secret@proxy.test";
-        let mut proxy = parse_proxy("https_proxy", raw, alloc).unwrap();
+        let mut proxy = must_ok(parse_proxy("https_proxy", raw, alloc), "parse authenticated proxy");
         let var = Var::Text(raw);
-        let debug = format_in!(alloc, "{var:?} {proxy:?}");
+        let debug = blaze_own::text::format(alloc, core::format_args!("{var:?} {proxy:?}"));
         assert!(!debug.contains("hidden") && !debug.contains("secret"));
         proxy.host = String::from_str_in(raw, alloc);
-        assert!(!format_in!(alloc, "{proxy:?}").contains("secret"));
+        assert!(!blaze_own::text::format(alloc, core::format_args!("{proxy:?}")).contains("secret"));
         assert!(proxy.at(alloc).is_err());
         assert!(Handshake::new(&proxy, "example.test", 443, alloc).is_err());
     }
@@ -1230,13 +1231,15 @@ mod tests {
     #[test]
     fn basic_auth_rejects_decoded_controls_before_connect() {
         let alloc = heap().shared();
-        let proxy = parse_proxy("https_proxy", "a%3Ab:p@proxy.test", alloc).unwrap();
-        assert_eq!(proxy.auth.unwrap().basic(alloc), Err(TunnelWhy::Credentials(ProxyWhy::BasicUserColon)));
-        let proxy = parse_proxy("https_proxy", "a:b%3Ac@proxy.test", alloc).unwrap();
-        assert!(proxy.auth.unwrap().basic(alloc).is_ok());
+        let proxy = must_ok(parse_proxy("https_proxy", "a%3Ab:p@proxy.test", alloc), "parse encoded username");
+        let auth = must_some(proxy.auth, "proxy credentials");
+        assert_eq!(auth.basic(alloc), Err(TunnelWhy::Credentials(ProxyWhy::BasicUserColon)));
+        let proxy = must_ok(parse_proxy("https_proxy", "a:b%3Ac@proxy.test", alloc), "parse encoded password");
+        assert!(must_some(proxy.auth, "proxy credentials").basic(alloc).is_ok());
         for raw in ["a%00b:p@proxy.test", "a:p%0D%0A@proxy.test", "a:%7F@proxy.test"] {
-            let proxy = parse_proxy("https_proxy", raw, alloc).unwrap();
-            assert_eq!(proxy.auth.as_ref().unwrap().basic(alloc), Err(TunnelWhy::Credentials(ProxyWhy::BasicControl)));
+            let proxy = must_ok(parse_proxy("https_proxy", raw, alloc), "parse encoded credentials");
+            let auth = must_some(proxy.auth.as_ref(), "proxy credentials");
+            assert_eq!(auth.basic(alloc), Err(TunnelWhy::Credentials(ProxyWhy::BasicControl)));
             assert!(Handshake::new(&proxy, "example.test", 443, alloc).is_err());
         }
     }
@@ -1244,11 +1247,11 @@ mod tests {
     #[test]
     fn connect_rejects_controls_before_buffering_a_whole_line() {
         let alloc = heap().shared();
-        let proxy = parse_proxy("https_proxy", "proxy.test", alloc).unwrap();
+        let proxy = must_ok(parse_proxy("https_proxy", "proxy.test", alloc), "parse HTTPS proxy");
         for byte in [0, 1, 11, 31, 127] {
-            let mut tunnel = Handshake::new(&proxy, "example.test", 443, alloc).unwrap();
+            let mut tunnel = must_ok(Handshake::new(&proxy, "example.test", 443, alloc), "start CONNECT");
             assert!(!tunnel.outgoing().is_empty());
-            assert!(tunnel.received(b"HTTP/1.1 200 OK\r\nX: ").unwrap().is_none());
+            assert!(must_ok(tunnel.received(b"HTTP/1.1 200 OK\r\nX: "), "receive partial header").is_none());
             assert!(tunnel.received(&[byte]).is_err());
             assert!(tunnel.received(b"\r\n\r\n").is_err());
         }
@@ -1257,18 +1260,18 @@ mod tests {
     #[test]
     fn connect_keeps_one_head_budget_and_rejects_ambiguous_framing() {
         let alloc = heap().shared();
-        let proxy = parse_proxy("https_proxy", "proxy.test", alloc).unwrap();
-        let mut tunnel = Handshake::new(&proxy, "example.test", 443, alloc).unwrap();
+        let proxy = must_ok(parse_proxy("https_proxy", "proxy.test", alloc), "parse HTTPS proxy");
+        let mut tunnel = must_ok(Handshake::new(&proxy, "example.test", 443, alloc), "start CONNECT");
         assert!(!tunnel.outgoing().is_empty());
         let ambiguous = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(tunnel.received(ambiguous).is_err());
 
-        let mut tunnel = Handshake::new(&proxy, "example.test", 443, alloc).unwrap();
+        let mut tunnel = must_ok(Handshake::new(&proxy, "example.test", 443, alloc), "restart CONNECT");
         assert!(!tunnel.outgoing().is_empty());
         let interim = b"HTTP/1.1 103 Early Hints\r\n\r\n";
-        let most = usize::try_from(crate::client::ANSWER.most_head).unwrap();
+        let most = must_ok(usize::try_from(crate::client::ANSWER.most_head), "header limit fits usize");
         for _ in 0..most.saturating_sub(1) / interim.len() {
-            assert!(tunnel.received(interim).unwrap().is_none());
+            assert!(must_ok(tunnel.received(interim), "receive interim response").is_none());
         }
         assert!(tunnel.received(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err());
     }

@@ -21,7 +21,7 @@ use blaze_keyed::kind::ReservedTag;
 use super::core::{GRACE_NS, LEASE_NS, Plant, ROOT_LIFE_NS, beside_key};
 use super::index_tests::{World, key, readable};
 use super::test_root;
-use crate::Key;
+use crate::{Key, must_ok};
 
 const MINUTE: Duration = Duration::from_secs(60);
 /// The owner's record.
@@ -88,7 +88,7 @@ fn history(beside: bool, root: &Frame) -> Result<Vec<String>, String> {
 #[test]
 fn an_index_beside_its_owner_keeps_what_was_put_with_it() {
     let root = test_root();
-    let problems = history(true, &root).expect("the history runs");
+    let problems = must_ok(history(true, &root), "the history runs");
     assert!(problems.is_empty(), "{problems:?}");
     std::println!("beside: the owner and its {} records kept through the sweep", BESIDE.len());
 }
@@ -99,7 +99,7 @@ fn an_index_beside_its_owner_keeps_what_was_put_with_it() {
 #[test]
 fn a_root_without_the_index_beside_loses_what_was_put_with_it() {
     let root = test_root();
-    let problems = history(false, &root).expect("the history runs");
+    let problems = must_ok(history(false, &root), "the history runs");
     assert!(problems.iter().any(|it| it.contains("read back after the sweep")), "the missing index beside was not caught: {problems:?}");
     std::println!("beside control: no index beside named: {}", problems[0]);
 }

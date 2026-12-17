@@ -6,7 +6,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Int, Map, ShapeError, ToValue, Value};
-use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec, cap, format_in};
+use blaze_own::{Alloc, DropWith, Int as _, LinearGuard, String, Vec, cap};
 
 use crate::{
     Duplicates, Expected, FromTabError, KeyOrder, Limits, ReadError, Style, TableMode, What, WriteError, WriteOptions,
@@ -494,7 +494,7 @@ fn adversarial_errors_report_offset_line_col_and_path() {
     assert_eq!(dup.what, What::DuplicateKey);
     assert_eq!(dup.path.as_str(), "outer.k");
     assert_eq!((dup.line, dup.col), (4, 5));
-    let rendered = format_in!(heap(), "{dup}");
+    let rendered = blaze_own::text::format(heap(), core::format_args!("{dup}"));
     assert!(rendered.as_str().contains("4:5") && rendered.as_str().contains("outer.k"));
 
     // Duplicates::LastWins accepts duplicate keys.
@@ -892,7 +892,7 @@ fn oversized_headers_are_refused_and_wide_maps_stay_maps() {
     let mut row = Map::new_in(a);
     let mut header = String::from_str_in("[[", a);
     for index in 0..Limits::MOST_COLUMNS {
-        let key = format_in!(a, "c{index}");
+        let key = blaze_own::text::format(a, core::format_args!("c{index}"));
         header.push_str(key.as_str());
         header.push(' ');
         row.insert(key, V::Null);

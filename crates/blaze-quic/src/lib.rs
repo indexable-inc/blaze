@@ -22,6 +22,33 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 pub use config::{ClientConfig, DEFAULT_MAX_UDP_PAYLOAD, EndpointConfig, ServerConfig, TransportConfig};
 pub use conn::{Chunk, Chunks, Connection, Datagrams, RecvStream, SendStream, Streams};
 pub use endpoint::Endpoint;

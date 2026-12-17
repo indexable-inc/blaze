@@ -98,6 +98,17 @@
         "crates/blaze-cbor/src/event.rs",
         "crates/blaze-cbor/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Remove 66 unwrap-family calls from CBOR tests.",
+      "mechanism": "Check successful and failed results with caller-tracked test helpers. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/lib.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
     }
   ],
   "open": [],

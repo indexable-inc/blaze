@@ -55,6 +55,24 @@ pub mod write;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_ok<T, E: fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn must_err<T: fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
 pub use event::{Decoder, Encoder, Event, Item, StreamError, StreamWhat, check};
 pub use plant::CborPlant;
 pub use reader::Reader;

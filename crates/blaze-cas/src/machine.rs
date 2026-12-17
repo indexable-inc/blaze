@@ -886,7 +886,7 @@ mod tests {
         CasPublishError, CasPublishOpts, CasPublishPlant, CasPublished, CasRecordPublishMachine,
         cas_publish_graph,
     };
-    use crate::Key;
+    use crate::{Key, must_ok, must_some};
 
     #[test]
     fn cas_publish_graph_verifies_and_emits_lean() {
@@ -895,7 +895,7 @@ mod tests {
 
         let mut lean = FixedString::<8192>::new();
         assert_eq!(emit_lean(&graph, &mut lean), Ok(()));
-        let text = lean.text().expect("Lean output fits in 8192 bytes");
+        let text = must_ok(lean.text(), "Lean output fits in 8192 bytes");
         assert!(text.contains("namespace CasRecordPublish"), "missing namespace:\n{text}");
         assert!(text.contains("inductive State where"), "missing State:\n{text}");
         assert!(
@@ -915,7 +915,7 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let key = Key(Hasher::new("cas name test").update(b"new").finish());
-        let file = FileName::new("record").unwrap();
+        let file = must_some(FileName::new("record"), "valid record path");
         let mut sim = Sim::new(12, Faults::default());
         sim.change(&file, b"old");
         with_brand(|brand| {
@@ -936,7 +936,7 @@ mod tests {
                 bytes: 3,
                 state: super::State::Opening {
                     tmp: file.clone(),
-                    final_name: FileName::new("other").unwrap(),
+                    final_name: must_some(FileName::new("other"), "valid record path"),
                     record_buf: DmaBuf::from_slice_in(b"new", alloc),
                 },
                 plant: super::NoPlant,
@@ -944,7 +944,7 @@ mod tests {
             let cancelled = waiting.on_cancel(Stopped::cancelled(GraceBudget::DEFAULT), &mut ());
             assert!(matches!(cancelled, CancelAction::Abandon));
 
-            let tmp = FileName::new("record.tmp").unwrap();
+            let tmp = must_some(FileName::new("record.tmp"), "valid record path");
             handler.sim_mut().fail_syncs(tmp.clone());
             let machine = CasRecordPublishMachine::new(CasPublishOpts {
                 dir: handler.root(),
@@ -965,14 +965,14 @@ mod tests {
         let h = heap();
         let alloc = h.alloc();
         let key = Key(Hasher::new("cas nested test").update(b"new").finish());
-        let file = FileName::new("cas/segments/record").unwrap();
+        let file = must_some(FileName::new("cas/segments/record"), "valid record path");
         let mut sim = Sim::new(13, Faults::default());
         with_brand(|brand| {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, alloc);
             let machine = CasRecordPublishMachine::new(CasPublishOpts {
                 dir: handler.root(),
                 key,
-                tmp: FileName::new("cas/segments/record.tmp").unwrap(),
+                tmp: must_some(FileName::new("cas/segments/record.tmp"), "valid record path"),
                 final_name: file.clone(),
                 record_buf: DmaBuf::from_slice_in(b"new", alloc),
             });
@@ -995,8 +995,8 @@ mod tests {
             byte
         });
         let key = Key(Hasher::new("cas publish test").update(payload.as_slice()).finish());
-        let tmp = FileName::new("seg-0001.tmp").expect("valid tmp name");
-        let final_name = FileName::new("seg-0001.obj").expect("valid final name");
+        let tmp = must_some(FileName::new("seg-0001.tmp"), "valid tmp name");
+        let final_name = must_some(FileName::new("seg-0001.obj"), "valid final name");
 
         let mut sim = Sim::new(42, Faults::default());
         with_brand(|brand| {
@@ -1062,8 +1062,8 @@ mod tests {
 
         let payload = [0x5Au8; 1024];
         let key = Key(Hasher::new("cas fault test").update(&payload).finish());
-        let tmp = FileName::new("seg-fault.tmp").expect("valid tmp name");
-        let final_name = FileName::new("seg-fault.obj").expect("valid final name");
+        let tmp = must_some(FileName::new("seg-fault.tmp"), "valid tmp name");
+        let final_name = must_some(FileName::new("seg-fault.obj"), "valid final name");
 
         // 1. Normal machine: `Sim::fill(tmp, 0)` lets `OpenWrite` succeed (Truncate) and faults
         //    `WriteFrom` with `NoSpace`. The machine closes its linear `File` via `ClosingOnError`

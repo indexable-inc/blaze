@@ -1419,11 +1419,11 @@ fn der_sequence_depth_is_per_branch() {
         0x30, 16, 0x30, 14, 0x30, 12, 0x30, 10, 0x30, 8, 0x30, 6, 0x30, 4, 0x30, 2, 0x30, 0,
         0x30, 0,
     ]);
-    let (mut child, _) = cursor.read_sequence().unwrap();
+    let (mut child, _) = crate::must_ok(cursor.read_sequence(), "outer sequence");
     for _ in 1..MAX_SEQUENCE_DEPTH {
-        child = child.read_sequence().unwrap().0;
+        child = crate::must_ok(child.read_sequence(), "nested sequence").0;
     }
-    assert_eq!(child.read_sequence().unwrap_err(), X509Error::InvalidDerLength);
+    assert_eq!(crate::must_err(child.read_sequence(), "depth limit"), X509Error::InvalidDerLength);
     assert_eq!(child.remaining(), &[0x30, 0]);
     assert!(cursor.read_sequence().is_ok());
     assert!(cursor.is_empty());
@@ -1442,18 +1442,24 @@ fn der_oid_requires_minimal_terminated_arcs() {
 #[test]
 fn certificate_chain_byte_budget_includes_leaf_and_intermediates() {
     let roots = RootCertStore::empty();
-    let name = ServerName::try_from_str("test.org").unwrap();
+    let name = crate::must_ok(ServerName::try_from_str("test.org"), "test hostname");
     let half = &[0u8; crate::HS_REASSEMBLY_CAP / 2];
     assert_eq!(
-        verify_server_chain(half, &[half], &roots, &name, 0).unwrap_err(),
+        crate::must_err(verify_server_chain(half, &[half], &roots, &name, 0), "untrusted chain"),
         X509Error::UnknownIssuer
     );
     assert_eq!(
-        verify_server_chain(half, &[half, &[0]], &roots, &name, 0).unwrap_err(),
+        crate::must_err(
+            verify_server_chain(half, &[half, &[0]], &roots, &name, 0),
+            "oversized chain",
+        ),
         X509Error::InvalidDerLength
     );
     assert_eq!(
-        parse_certificate(&[0; crate::HS_REASSEMBLY_CAP + 1]).unwrap_err(),
+        crate::must_err(
+            parse_certificate(&[0; crate::HS_REASSEMBLY_CAP + 1]),
+            "oversized certificate",
+        ),
         X509Error::InvalidDerLength
     );
 }

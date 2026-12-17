@@ -611,12 +611,13 @@ pub(crate) fn decode(
 mod tests {
     use blaze_own::{SharedAlloc, testing};
 
-    use super::*;
+    use super::{CODES, HuffmanError, Scratch, decode};
+    use crate::{must_ok, must_some};
 
     fn encode(input: &[u8], alloc: SharedAlloc<'static>) -> Scratch<'static, u8> {
         let (mut acc, mut bits, mut out) = (0u64, 0u32, Scratch::new(alloc));
         for byte in input {
-            let &(code, len) = CODES.get(usize::from(*byte)).expect("byte symbol");
+            let &(code, len) = must_some(CODES.get(usize::from(*byte)), "byte symbol");
             acc = (acc << len) | u64::from(code);
             bits += u32::from(len);
             while bits >= 8 {
@@ -646,7 +647,7 @@ mod tests {
         let alloc = testing::heap().shared();
         for (bytes, text) in cases {
             let mut out = Scratch::new(alloc);
-            decode(bytes, &mut out, text.len()).unwrap();
+            must_ok(decode(bytes, &mut out, text.len()), "decode RFC vector");
             assert_eq!(out.as_slice(), text.as_bytes());
             assert_eq!(encode(text.as_bytes(), alloc).as_slice(), bytes);
         }
@@ -655,9 +656,9 @@ mod tests {
     #[test]
     fn every_byte_round_trips_and_the_table_is_prefix_free() {
         let alloc = testing::heap().shared();
-        let all: [u8; 256] = core::array::from_fn(|it| u8::try_from(it).expect("byte index"));
+        let all: [u8; 256] = core::array::from_fn(|it| must_ok(u8::try_from(it), "byte index"));
         let mut out = Scratch::new(alloc);
-        decode(encode(&all, alloc).as_slice(), &mut out, all.len()).unwrap();
+        must_ok(decode(encode(&all, alloc).as_slice(), &mut out, all.len()), "decode all bytes");
         assert_eq!(out.as_slice(), all);
         for (a, &(code_a, len_a)) in CODES.iter().enumerate() {
             for &(code_b, len_b) in CODES.iter().skip(a + 1) {

@@ -104,7 +104,7 @@ pub(super) fn try_encode_delta(
 
 #[cfg(test)]
 pub(super) fn encode(generation: u64, checksum: [u8; 32], rows: impl Iterator<Item = (Key, ExtentLoc)>) -> Vec<u8> {
-    try_encode(generation, checksum, rows).expect("valid checkpoint fixture")
+    crate::must_ok(try_encode(generation, checksum, rows), "valid checkpoint fixture")
 }
 
 #[cfg(test)]
@@ -114,7 +114,7 @@ fn encode_delta(
     prev: Option<(u64, [u8; 32])>,
     rows: impl Iterator<Item = (Key, ExtentLoc)>,
 ) -> Vec<u8> {
-    try_encode_delta(generation, checksum, prev, rows).expect("valid delta fixture")
+    crate::must_ok(try_encode_delta(generation, checksum, prev, rows), "valid delta fixture")
 }
 
 fn location(row: &[u8; ROW]) -> Option<ExtentLoc> {
@@ -306,7 +306,7 @@ fn a_bad_log_never_visits_even_a_whole_first_frame() {
         payload_len: spec.extent.len,
         spec,
     };
-    let key = spec.key().unwrap();
+    let key = crate::must_ok(spec.key(), "extent key");
     let mut log = encode(1, [1; 32], core::iter::once((key, loc)));
     log.extend(encode_delta(2, [2; 32], Some((1, [1; 32])), core::iter::empty()));
     let mut seen = None;
@@ -347,7 +347,7 @@ fn delta_replay_rejects_concurrent_same_size_checkpoint_and_unlinked_tail() {
             payload_len: spec.extent.len,
             spec,
         };
-        (spec.key().unwrap(), loc)
+        (crate::must_ok(spec.key(), "extent key"), loc)
     };
     let (k1, l1) = make_loc(1, b"first");
     let (k2, l2) = make_loc(2, b"second");

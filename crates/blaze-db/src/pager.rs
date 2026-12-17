@@ -1608,43 +1608,48 @@ fn read_u64_le(src: &[u8], off: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BITMAP_DATA_BYTES, DriverRef, PageRef, Pager, Superblock, encode_bitmap_page, set_bitmap_bit,
+    };
     use blaze_own::testing::TestHeap;
-    use bstd::storage::SimBlockVol;
+    use bstd::storage::{Lba, SimBlockVol};
+    use crate::{DbError, must_ok};
 
     #[test]
     fn committed_page_cannot_be_retired_twice() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
-        pager.begin_tx().expect("begin");
-        let root = crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b")
-            .expect("insert").root_pba;
-        pager.commit_tx().expect("commit");
-        pager.begin_tx().expect("begin");
-        pager.retire_page(root.pba).expect("retire");
+        let mut pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
+        must_ok(pager.begin_tx(), "begin");
+        let root =
+            must_ok(crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b"), "insert").root_pba;
+        must_ok(pager.commit_tx(), "commit");
+        must_ok(pager.begin_tx(), "begin");
+        must_ok(pager.retire_page(root.pba), "retire");
         assert_eq!(
             pager.retire_page(root.pba),
             Err(DbError::CorruptPage { page: root.pba, reason: "page already retired" })
         );
-        pager.rollback_tx().expect("rollback");
-        pager.require_live(root).expect("still live");
+        must_ok(pager.rollback_tx(), "rollback");
+        must_ok(pager.require_live(root), "still live");
     }
 
     #[test]
     fn authenticated_successor_cannot_shrink_volume_or_high_water_mark() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let mut pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let first = pager.committed_superblock();
-        pager.begin_tx().expect("begin");
-        pager.commit_tx().expect("commit");
+        must_ok(pager.begin_tx(), "begin");
+        must_ok(pager.commit_tx(), "commit");
         let second = pager.committed_superblock();
         drop(pager);
         for older in [
             Superblock { page_count: second.page_count + 1, ..first },
             Superblock { next_page: second.next_page + 1, ..first },
         ] {
-            disk.write_unsynced(Lba(1), &older.encode()).map_err(DbError::from).expect("write");
-            disk.sync_platter().map_err(DbError::from).expect("sync");
+            must_ok(disk.write_unsynced(Lba(1), &older.encode()).map_err(DbError::from), "write");
+            must_ok(disk.sync_platter().map_err(DbError::from), "sync");
             assert!(matches!(
                 Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
                 Err(DbError::CorruptSuperblock { lba: 0, reason: "regressing volume bounds" })
@@ -1655,10 +1660,11 @@ mod tests {
     #[test]
     fn authenticated_successor_cannot_keep_trimmed_bitmap_live() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let mut pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let retired = pager.committed_superblock().free_bitmap_pba.pba;
-        pager.begin_tx().expect("begin");
-        pager.commit_tx().expect("commit");
+        must_ok(pager.begin_tx(), "begin");
+        must_ok(pager.commit_tx(), "commit");
         let mut sb = pager.committed_superblock();
         let mut bits = [0u8; BITMAP_DATA_BYTES];
         bits.copy_from_slice(pager.buffers.committed_bitmap.as_slice());
@@ -1666,9 +1672,9 @@ mod tests {
         set_bitmap_bit(&mut bits, retired);
         let (bitmap, block) = encode_bitmap_page(sb.free_bitmap_pba.pba, sb.txg, &bits);
         sb.free_bitmap_pba = bitmap;
-        disk.write_unsynced(Lba(bitmap.pba), &block).map_err(DbError::from).expect("bitmap");
-        disk.write_unsynced(Lba(0), &sb.encode()).map_err(DbError::from).expect("slot");
-        disk.sync_platter().map_err(DbError::from).expect("sync");
+        must_ok(disk.write_unsynced(Lba(bitmap.pba), &block).map_err(DbError::from), "bitmap");
+        must_ok(disk.write_unsynced(Lba(0), &sb.encode()).map_err(DbError::from), "slot");
+        must_ok(disk.sync_platter().map_err(DbError::from), "sync");
         assert!(matches!(
             Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
             Err(DbError::CorruptPage { page, reason: "previous bitmap still allocated" })
@@ -1679,23 +1685,24 @@ mod tests {
     #[test]
     fn lazy_tree_roots_must_own_a_live_page() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let mut pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         assert!(pager.require_live(pager.committed_superblock().free_bitmap_pba).is_err());
-        pager.begin_tx().expect("begin");
-        let (catalog, _) = crate::Catalog::empty(TestHeap)
-            .save(&mut pager, PageRef::EMPTY).expect("catalog");
+        must_ok(pager.begin_tx(), "begin");
+        let (catalog, _) =
+            must_ok(crate::Catalog::empty(TestHeap).save(&mut pager, PageRef::EMPTY), "catalog");
         assert_ne!(catalog, PageRef::EMPTY);
         assert!(pager.require_live(catalog).is_err());
-        let root = crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b")
-            .expect("insert").root_pba;
-        pager.require_live(root).expect("staged");
-        pager.commit_tx().expect("commit");
-        pager.begin_tx().expect("begin");
+        let root =
+            must_ok(crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b"), "insert").root_pba;
+        must_ok(pager.require_live(root), "staged");
+        must_ok(pager.commit_tx(), "commit");
+        must_ok(pager.begin_tx(), "begin");
         assert!(pager.require_live(catalog).is_err());
-        pager.require_live(root).expect("committed");
-        pager.retire_page(root.pba).expect("retire");
+        must_ok(pager.require_live(root), "committed");
+        must_ok(pager.retire_page(root.pba), "retire");
         assert!(pager.require_live(root).is_err());
-        pager.commit_tx().expect("commit");
+        must_ok(pager.commit_tx(), "commit");
         assert!(pager.require_live(root).is_err());
         assert_eq!(pager.stats().disk_reads, 0);
     }
@@ -1703,7 +1710,8 @@ mod tests {
     #[test]
     fn superblock_rejects_unhashed_padding() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let sb = pager.committed_superblock();
         for offset in [160, 4051] {
             let mut block = sb.encode();
@@ -1718,13 +1726,14 @@ mod tests {
     #[test]
     fn reject_nonconsecutive_authenticated_slots() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let mut stale_pair = pager.committed_superblock();
         drop(pager);
         stale_pair.txg = 4;
         stale_pair.free_bitmap_pba.txg = 4;
-        disk.write_unsynced(Lba(0), &stale_pair.encode()).map_err(DbError::from).expect("write");
-        disk.sync_platter().map_err(DbError::from).expect("sync");
+        must_ok(disk.write_unsynced(Lba(0), &stale_pair.encode()).map_err(DbError::from), "write");
+        must_ok(disk.sync_platter().map_err(DbError::from), "sync");
         assert!(matches!(
             Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
             Err(DbError::CorruptSuperblock { reason: "nonconsecutive superblock generations", .. })
@@ -1734,21 +1743,22 @@ mod tests {
     #[test]
     fn only_torn_frames_allow_previous_generation_recovery() {
         let mut disk = SimBlockVol::<8, 4>::new();
-        let pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let pager =
+            must_ok(Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap), "format");
         let mut bad = pager.committed_superblock();
         drop(pager);
         bad.txg = 2; // Checksummed successor still points at the generation-one bitmap.
         let mut block = bad.encode();
-        disk.write_unsynced(Lba(0), &block).map_err(DbError::from).expect("write");
-        disk.sync_platter().map_err(DbError::from).expect("sync");
+        must_ok(disk.write_unsynced(Lba(0), &block).map_err(DbError::from), "write");
+        must_ok(disk.sync_platter().map_err(DbError::from), "sync");
         assert!(matches!(
             Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
             Err(DbError::CorruptSuperblock { lba: 0, .. })
         ));
 
         block.as_bytes_mut()[80] ^= 1;
-        disk.write_unsynced(Lba(0), &block).map_err(DbError::from).expect("corrupt");
-        disk.sync_platter().map_err(DbError::from).expect("sync");
+        must_ok(disk.write_unsynced(Lba(0), &block).map_err(DbError::from), "corrupt");
+        must_ok(disk.sync_platter().map_err(DbError::from), "sync");
         assert!(matches!(
             Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
             Err(DbError::CorruptSuperblock { lba: 0, reason: "superblock BLAKE3 checksum mismatch" })
@@ -1756,9 +1766,10 @@ mod tests {
 
         block.as_bytes_mut()[80] ^= 1;
         block.as_bytes_mut()[4095] ^= 1;
-        disk.write_unsynced(Lba(0), &block).map_err(DbError::from).expect("tear");
-        disk.sync_platter().map_err(DbError::from).expect("sync");
-        let old = Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap).expect("recover");
+        must_ok(disk.write_unsynced(Lba(0), &block).map_err(DbError::from), "tear");
+        must_ok(disk.sync_platter().map_err(DbError::from), "sync");
+        let old =
+            must_ok(Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap), "recover");
         assert_eq!(old.committed_txg(), 1);
     }
 }

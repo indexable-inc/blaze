@@ -11,8 +11,8 @@ use core::{net::SocketAddr, time::Duration};
 use std::time::Instant;
 
 use blaze_core::sim::Rng;
-use blaze_own::{BTreeMap, FixedVec, String, format_in};
-use crate::Scratch;
+use blaze_own::{BTreeMap, FixedVec, String};
+use crate::{Scratch, must_err, must_ok, must_some};
 
 use super::{
     super::{
@@ -196,12 +196,12 @@ struct World {
 
 fn client(epoch: Instant, pin: [u8; 32]) -> Endpoint<'static> {
     let config = ClientConfig { trust: pinned(pin), transport: Transport::default() };
-    Endpoint::new(epoch, None, Some(config), alloc()).unwrap()
+    must_ok(Endpoint::new(epoch, None, Some(config), alloc()), "create HTTP/3 client")
 }
 
 fn server(epoch: Instant, identity: Identity) -> Endpoint<'static> {
     let config = ServerConfig { identity, transport: Transport::default(), requests: true };
-    Endpoint::new(epoch, Some(config), None, alloc()).unwrap()
+    must_ok(Endpoint::new(epoch, Some(config), None, alloc()), "create HTTP/3 server")
 }
 
 /// `text` in the test heap.
@@ -221,7 +221,7 @@ impl World {
                 let [byte, ..] = rng.next_u64().to_le_bytes();
                 byte
             }), alloc());
-            objects.insert(format_in!(alloc(), "/o/{i}"), bytes);
+            objects.insert(blaze_own::text::format(alloc(), format_args!("/o/{i}")), bytes);
         }
         World {
             epoch,
@@ -256,7 +256,7 @@ impl World {
         self.process += 1;
         self.cancels.clear();
         for ticket in self.tickets.as_slice() {
-            self.client.add_ticket(ticket).unwrap();
+            must_ok(self.client.add_ticket(ticket), "add ticket");
         }
         self.heard_server = false;
         self.client_sent.clear();
@@ -335,20 +335,23 @@ impl World {
         let Some(object) = self.objects.get(path) else {
             return self.server.respond(request, 404, &[], &[]);
         };
-        let etag = format_in!(alloc(), "\"{}\"", object.len());
+        let etag = blaze_own::text::format(alloc(), format_args!("\"{}\"", object.len()));
         if method == "HEAD" {
-            let len = format_in!(alloc(), "{}", object.len());
+            let len = blaze_own::text::format(alloc(), format_args!("{}", object.len()));
             let headers = [("content-length", len.as_str()), ("etag", etag.as_str())];
             return self.server.respond(request, 200, &headers, &[]);
         }
         if method != "GET" {
             return self.server.respond(request, 405, &[], &[]);
         }
-        let range = range.map(|it| Range::parse(it).expect("the client sends one closed range"));
+        let range = range.map(|it| must_some(Range::parse(it), "the client sends one closed range"));
         let (status, bytes) = match range {
             Some(range) => {
-                let at = usize::try_from(range.at).expect("range starts inside the test object");
-                let last = usize::try_from(range.last().expect("closed range")).expect("range ends inside the test object");
+                let at = must_ok(usize::try_from(range.at), "range starts inside the test object");
+                let last = must_ok(
+                    usize::try_from(must_some(range.last(), "closed range")),
+                    "range ends inside the test object",
+                );
                 let Some(bytes) = object.as_slice().get(at..=last) else {
                     return self.server.respond(request, 416, &[], &[]);
                 };
@@ -361,7 +364,7 @@ impl World {
             body.push(0xa5);
             return self.server.respond(request, status, &[("etag", etag.as_str())], body.as_slice());
         }
-        let length = format_in!(alloc(), "{}", bytes.len());
+        let length = blaze_own::text::format(alloc(), format_args!("{}", bytes.len()));
         let headers = [("content-length", length.as_str()), ("etag", etag.as_str())];
         self.server.respond(request, status, &headers, bytes)
     }
@@ -443,10 +446,10 @@ impl World {
         let object = if self.rng.one_in(MISSING_ONE_IN) {
             text("/o/missing")
         } else {
-            format_in!(alloc(), "/o/{}", self.rng.index(OBJECTS))
+            blaze_own::text::format(alloc(), format_args!("/o/{}", self.rng.index(OBJECTS)))
         };
         let size = self.objects.get(object.as_str()).map_or(MOST_OBJECT, |it| {
-            u64::try_from(it.len()).expect("object length fits u64")
+            must_ok(u64::try_from(it.len()), "object length fits u64")
         });
         let head = self.rng.one_in(HEAD_ONE_IN);
         let range = (!head && !self.rng.one_in(WHOLE_ONE_IN)).then(|| {
@@ -461,13 +464,13 @@ impl World {
             Early::get(text(AUTHORITY), object.clone(), range, length, deadline)
         };
         let id = if early {
-            self.client.request_early(conn, asked).unwrap()
+            must_ok(self.client.request_early(conn, asked), "queue early request")
         } else {
-            self.client.request(conn, asked.request().clone()).unwrap()
+            must_ok(self.client.request(conn, asked.request().clone()), "queue request")
         };
         if self.rng.one_in(CANCEL_ONE_IN) {
             let at = self.now + Duration::from_millis(self.rng.below(MOST_CANCEL_AFTER_MS));
-            self.cancels.push((at, id)).expect("at most one cancellation per request");
+            must_ok(self.cancels.push((at, id)), "at most one cancellation per request");
         }
         self.note(id, object, range, head);
         id
@@ -487,7 +490,7 @@ impl World {
             if ends != 1 {
                 return Err(why(format_args!("request {id:?} of {object} ended {ends} times")));
             }
-            let heard = heard.unwrap();
+            let heard = must_some(heard, "one recorded outcome");
             let (at, end) = &heard.ends.as_slice()[0];
             if *at > asked.deadline {
                 return Err(why(format_args!(
@@ -535,7 +538,7 @@ impl World {
 
 /// A connection, its first requests, and a ticket from it: the first process of a run.
 fn first_connection(world: &mut World, early: bool) {
-    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
     for _ in 0..REQUESTS {
         let early = early && world.rng.one_in(2);
         world.ask_one(conn, early);
@@ -553,7 +556,7 @@ fn run(seed: u64, lossy: bool, serving: Serving, plant: Plant) -> World {
     first_connection(&mut world, true);
     world.serving = serving;
     world.new_client();
-    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
     world.client.plant(conn, plant);
     for _ in 0..REQUESTS {
         world.ask_one(conn, true);
@@ -582,10 +585,14 @@ fn closed_ranges_require_digits_and_a_representable_length() {
 fn invalid_request_fields_are_refused_before_queueing() {
     let (_, pin) = identity();
     let mut client = client(Instant::now(), pin);
-    let conn = client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(client.connect_requests(SERVER, NAME), "connect requests");
     for bad in ["a\rb", "a\nb", "a\0b"] {
         let authority = Early::head(text(bad), text("/"), DEADLINE);
-        let path = Early::head(text(AUTHORITY), format_in!(alloc(), "/{bad}"), DEADLINE);
+        let path = Early::head(
+            text(AUTHORITY),
+            blaze_own::text::format(alloc(), format_args!("/{bad}")),
+            DEADLINE,
+        );
         assert!(client.request_early(conn, authority).is_err());
         assert!(client.request(conn, path.request().clone()).is_err());
     }
@@ -593,7 +600,7 @@ fn invalid_request_fields_are_refused_before_queueing() {
         text(AUTHORITY), text("/"), Some(Range { at: u64::MAX, len }), Length::Exactly(len), DEADLINE,
     );
     assert!(client.request_early(conn, get(2)).is_err());
-    assert_eq!(client.request_early(conn, get(1)).unwrap().n, 0);
+    assert_eq!(must_ok(client.request_early(conn, get(1)), "queue valid range").n, 0);
 }
 
 #[test]
@@ -608,11 +615,11 @@ fn malformed_response_fields_fail_before_the_client_sees_a_head() {
     ] {
         let mut world = World::new(7, false);
         world.serving = Serving::Hold;
-        let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+        let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
         let get = Early::get(text(AUTHORITY), text("/"), None, Length::Exactly(0), DEADLINE);
-        let id = world.client.request(conn, get.request().clone()).unwrap();
+        let id = must_ok(world.client.request(conn, get.request().clone()), "queue request");
         world.run(DEADLINE, |it| it.held.is_some());
-        let request = world.held.expect("the server received the request");
+        let request = must_some(world.held, "the server received the request");
         let stream = world.server.raw_response(request, &[(":status", "200"), field, field]);
         world.run(world.now + HOLD, |_| false);
         let heard = &world.heard[&world.key(id)];
@@ -638,7 +645,7 @@ fn malformed_request_fields_are_refused_before_dispatch() {
     ];
     for &fields in cases {
         let mut world = World::new(8, false);
-        let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+        let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
         world.run(DEADLINE, |it| it.client.peer_settings(conn).is_some());
         let mut request = Scratch::from_slice_in(&[
             (":method", "GET"), (":scheme", "https"), (":authority", AUTHORITY),
@@ -665,12 +672,12 @@ fn malformed_request_fields_are_refused_before_dispatch() {
 fn refusing_a_malformed_answer_leaves_the_request_answerable() {
     let mut world = World::new(6, false);
     world.serving = Serving::Hold;
-    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
     let get = Early::get(text(AUTHORITY), text("/"), None, Length::Exactly(1), DEADLINE);
-    let id = world.client.request(conn, get.request().clone()).unwrap();
+    let id = must_ok(world.client.request(conn, get.request().clone()), "queue request");
     world.note(id, text("/"), None, false);
     world.run(DEADLINE, |it| it.held.is_some());
-    let request = world.held.expect("the server received the request");
+    let request = must_some(world.held, "the server received the request");
     for status in [101, 600] {
         assert!(world.server.respond(request, status, &[], b"x").is_err());
     }
@@ -687,7 +694,7 @@ fn refusing_a_malformed_answer_leaves_the_request_answerable() {
         let repeated = [(name, "1"), (name, "1")];
         assert!(world.server.respond(request, 200, &repeated, b"x").is_err(), "{name}");
     }
-    world.server.respond(request, 200, &[("content-length", "1")], b"x").unwrap();
+    must_ok(world.server.respond(request, 200, &[("content-length", "1")], b"x"), "respond with one byte");
     world.run(DEADLINE, World::all_ended);
     let heard = &world.heard[&world.key(id)];
     assert_eq!(heard.status, Some(200));
@@ -718,7 +725,7 @@ fn the_oracle_catches_a_body_delivered_past_its_asked_length() {
     let honest = run(1, false, Serving::OneByteMore, Plant::None);
     assert_eq!(honest.check(), Ok(()), "the core refuses the extra byte, so the oracle passes");
     let planted = run(1, false, Serving::OneByteMore, Plant::NoBodyBound);
-    let caught = planted.check().expect_err("a body past its length is caught");
+    let caught = must_err(planted.check(), "a body past its length is caught");
     assert!(caught.contains("past the"), "{caught}");
 }
 
@@ -727,7 +734,7 @@ fn the_oracle_catches_a_request_left_without_an_outcome_when_its_connection_clos
     let honest = run(2, false, Serving::Hold, Plant::None);
     assert_eq!(honest.check(), Ok(()), "every held request ends as its connection closes");
     let planted = run(2, false, Serving::Hold, Plant::NoOutcomeOnClose);
-    let caught = planted.check().expect_err("a request with no outcome is caught");
+    let caught = must_err(planted.check(), "a request with no outcome is caught");
     assert!(caught.contains("ended 0 times"), "{caught}");
 }
 
@@ -736,7 +743,7 @@ fn the_oracle_catches_a_non_idempotent_request_sent_early() {
     let mut world = World::new(3, false);
     first_connection(&mut world, false);
     world.new_client();
-    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
     let post = Request {
         method: crate::Method::Post,
         authority: text(AUTHORITY),
@@ -745,10 +752,10 @@ fn the_oracle_catches_a_non_idempotent_request_sent_early() {
         length: Length::AtMost(0),
         deadline: world.now + DEADLINE,
     };
-    let id = world.client.plant_early(conn, post).unwrap();
+    let id = must_ok(world.client.plant_early(conn, post), "plant early POST");
     world.note(id, text("/o/0"), None, true);
     world.run(world.now + DEADLINE + AFTER, World::all_ended);
-    let caught = world.check().expect_err("a POST in early data is caught");
+    let caught = must_err(world.check(), "a POST in early data is caught");
     assert!(caught.contains("a POST came to the server in early data"), "{caught}");
 }
 
@@ -790,27 +797,30 @@ fn long_types(mut datagram: &[u8]) -> Scratch<'static, u8> {
 fn persisted_tickets_do_not_bypass_new_pins_or_a_new_name() {
     let mut world = World::new(4, false);
     first_connection(&mut world, false);
-    let ticket = world.tickets.as_slice().first().expect("server issued a ticket");
+    let ticket = must_some(world.tickets.as_slice().first(), "server issued a ticket");
     let mut changed = world.pin;
     changed[0] ^= 1;
-    let make = |pin| super::super::config::client(
-        &ClientConfig { trust: pinned(pin), transport: Transport::default() },
-        alloc(),
-    ).unwrap().tickets;
+    let make = |pin| must_ok(
+        super::super::config::client(
+            &ClientConfig { trust: pinned(pin), transport: Transport::default() },
+            alloc(),
+        ),
+        "configure ticket store",
+    ).tickets;
     let mut tickets = make(changed);
-    tickets.add(ticket, alloc()).unwrap();
+    must_ok(tickets.add(ticket, alloc()), "add ticket");
     assert!(tickets.take(NAME).is_none());
 
     let mut tickets = make(world.pin);
     let mut renamed = ticket.clone();
     renamed.server_name = text("other.test");
-    tickets.add(&renamed, alloc()).unwrap();
+    must_ok(tickets.add(&renamed, alloc()), "add ticket");
     assert!(tickets.take("other.test").is_none());
     let mut legacy = ticket.clone();
     drop(legacy.bytes.drain(..36));
-    tickets.add(&legacy, alloc()).unwrap();
+    must_ok(tickets.add(&legacy, alloc()), "add ticket");
     assert!(tickets.take(NAME).is_none());
-    tickets.add(ticket, alloc()).unwrap();
+    must_ok(tickets.add(ticket, alloc()), "add ticket");
     assert!(tickets.take(NAME).is_some());
 }
 
@@ -819,11 +829,11 @@ fn a_resumed_connection_sends_its_first_get_as_0rtt_before_hearing_the_server() 
     let mut world = World::new(4, false);
     first_connection(&mut world, false);
     world.new_client();
-    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
     let range = Some(Range { at: 0, len: 1 });
     let deadline = world.now + DEADLINE;
     let get = Early::get(text(AUTHORITY), text("/o/0"), range, Length::Exactly(1), deadline);
-    let id = world.client.request_early(conn, get).unwrap();
+    let id = must_ok(world.client.request_early(conn, get), "queue early request");
     world.note(id, text("/o/0"), range, false);
     world.client.advance_clock(world.now);
     world.exchange();
@@ -849,14 +859,17 @@ fn refused_early_data_sends_each_early_request_again_exactly_once() {
     // refuses the early data and makes a full handshake.
     world.server = server(world.epoch, world.identity.clone());
     world.new_client();
-    let conn = world.client.connect_requests(SERVER, NAME).unwrap();
+    let conn = must_ok(world.client.connect_requests(SERVER, NAME), "connect requests");
     let mut ids = Scratch::new(alloc());
     for i in 0..3 {
-        let object = format_in!(alloc(), "/o/{i}");
-        let length = Length::Exactly(u64::try_from(world.objects[&object].len()).expect("object length fits u64"));
+        let object = blaze_own::text::format(alloc(), format_args!("/o/{i}"));
+        let length = Length::Exactly(must_ok(
+            u64::try_from(world.objects[&object].len()),
+            "object length fits u64",
+        ));
         let deadline = world.now + DEADLINE;
         let get = Early::get(text(AUTHORITY), object.clone(), None, length, deadline);
-        let id = world.client.request_early(conn, get).unwrap();
+        let id = must_ok(world.client.request_early(conn, get), "queue early request");
         world.note(id, object, None, false);
         ids.push(id);
     }

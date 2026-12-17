@@ -86,7 +86,10 @@ mod tests {
     fn gzip_expansion_budget_spans_feeds() {
         let alloc = blaze_own::testing::heap().shared();
         let mut compressed = Vec::new_in(alloc);
-        blaze_deflate::gzip(&[0; 65536], blaze_deflate::Level::Default, alloc, &mut compressed).unwrap();
+        crate::must_ok(
+            blaze_deflate::gzip(&[0; 65536], blaze_deflate::Level::Default, alloc, &mut compressed),
+            "compress the test body",
+        );
         for width in [1, compressed.len()] {
             let mut decoder = Gunzip::new(u64::MAX, alloc);
             let result = compressed.chunks(width).try_for_each(|piece| decoder.feed(piece, alloc).map(drop));

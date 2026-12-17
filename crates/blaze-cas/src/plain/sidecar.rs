@@ -296,7 +296,7 @@ fn checked_record_crc(record: &[u8], raw_len: usize) -> Option<u32> {
 
 #[cfg(test)]
 fn record_crc(record: &[u8], raw_len: usize) -> u32 {
-    checked_record_crc(record, raw_len).expect("complete test record")
+    crate::must_some(checked_record_crc(record, raw_len), "complete test record")
 }
 
 /// Offset and layout of one framed record. A mapped handle borrows its shared mapping at use.
@@ -995,7 +995,7 @@ impl SidecarIndex {
         let mut local = 0;
         for seg in manifest.segments.iter().filter(|seg| seg.local) {
             local += 1;
-            let live = self.segments.get(&seg.digest.0).expect("live local segment");
+            let live = crate::must_some(self.segments.get(&seg.digest.0), "live local segment");
             assert_eq!((live.count, live.sealed), (seg.count, seg.sealed));
             let present = if seg.sealed { self.has_sealed(seg) } else { self.has(seg) };
             if mapped(seg.id) && !present {
@@ -1019,7 +1019,13 @@ impl SidecarIndex {
 #[cfg(test)]
 mod tests {
     use super::super::par::{Serial, ShuffledPar};
-    use super::*;
+    use super::{
+        CRC_AT, ContentId, ENTRY, IndexProbe, Int, Key, Mapping, PendingRoots, RECORD_HEADER, RePgm,
+        Root, SIDECAR_ALLOC, SIDECAR_OWNER, Segment, SidecarBuilder, SidecarDelta, SidecarIndex,
+        SidecarRecord, SidecarRef, Width, format, probe_segment, read_u32, record_crc,
+        reset_root_filter_digest_calls, root_filter_digest, root_filter_digest_calls,
+    };
+    use crate::{must_ok, must_some};
     use blaze_keyed::kind::Namespace;
 
     #[test]
@@ -1040,24 +1046,27 @@ mod tests {
         let digest = ContentId::of("sidecar fallback test", run.as_slice());
         let key = Key(format::key_at(run.as_slice(), 64));
         let mut record = SidecarBuilder::build_sealed_from_run(run.as_slice(), &digest);
-        let (_, layout) = SidecarRef::parse(record.as_slice(), 0, 0).unwrap();
+        let (_, layout) = must_some(SidecarRef::parse(record.as_slice(), 0, 0), "parse sidecar frame");
         assert!(layout.valid(record.as_slice()));
         assert!(!layout.valid(&record.as_slice()[..RECORD_HEADER - 1]));
         let hash = RECORD_HEADER + layout.ribbon_len;
         let rows = hash + layout.ptrhash_len;
-        let end = layout.raw_len().unwrap();
+        let end = must_some(layout.raw_len(), "sidecar length");
         assert_eq!(end - rows, 256 * 4);
         // A stale but in-bounds permutation still passes structural checks.
         record.as_mut_slice()[rows..end].rotate_left(4);
         let crc = record_crc(record.as_slice(), end);
         record.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-        let (_, layout) = SidecarRef::parse(record.as_slice(), 0, 0).unwrap();
+        let (_, layout) = must_some(SidecarRef::parse(record.as_slice(), 0, 0), "parse sidecar frame");
         assert!(layout.valid(record.as_slice()));
         assert!(matches!(probe_segment(layout.parts(record.as_slice()), run.as_slice(), &key), IndexProbe::Sorted(Some(64))));
 
         // A model for a disjoint run of the same size predicts an empty window.
-        let model = RePgm::build_by(256, |i| 256 + i.widen_to::<u64>(), 8, SIDECAR_ALLOC).unwrap();
-        let mut accel = layout.parts(record.as_slice()).unwrap();
+        let model = must_ok(
+            RePgm::build_by(256, |i| 256 + i.widen_to::<u64>(), 8, SIDECAR_ALLOC),
+            "build disjoint model",
+        );
+        let mut accel = must_some(layout.parts(record.as_slice()), "sidecar parts");
         accel.hash = &[];
         accel.rows = &[];
         accel.learned = model.as_bytes();
@@ -1067,7 +1076,7 @@ mod tests {
             record.as_mut_slice()[hash + 7] = tag;
             let crc = record_crc(record.as_slice(), end);
             record.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-            let (_, layout) = SidecarRef::parse(record.as_slice(), 0, 0).unwrap();
+            let (_, layout) = must_some(SidecarRef::parse(record.as_slice(), 0, 0), "parse sidecar frame");
             assert!(!layout.valid(record.as_slice()));
         }
 
@@ -1075,7 +1084,7 @@ mod tests {
         empty.as_mut_slice()[40..44].copy_from_slice(&256u32.to_le_bytes());
         let crc = record_crc(empty.as_slice(), RECORD_HEADER + 5);
         empty.as_mut_slice()[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
-        let (_, layout) = SidecarRef::parse(empty.as_slice(), 0, 0).unwrap();
+        let (_, layout) = must_some(SidecarRef::parse(empty.as_slice(), 0, 0), "parse sidecar frame");
         assert!(!layout.valid(empty.as_slice()));
     }
 
@@ -1088,7 +1097,7 @@ mod tests {
         }
         let digest = ContentId::of("sidecar test run", run.as_slice());
         let seg = Segment {
-            id: u64::from_le_bytes(digest.0[..8].try_into().unwrap()),
+            id: format::segment_id(&digest),
             digest,
             count: 128,
             len: run.as_slice().len().widen_to::<u64>(),
@@ -1111,7 +1120,7 @@ mod tests {
         index.set_mapping(Mapping::copy(bytes.as_slice()));
         index.index_manifest(&[seg], &[]);
         assert!(index.has_torn_tail());
-        assert_eq!(index.shared.as_ref().unwrap().0.states.len(), 1);
+        assert_eq!(must_some(index.shared.as_ref(), "shared mapping").0.states.len(), 1);
         assert_eq!(index.raw_record_digest(&seg.digest), Some(sealed.as_slice()));
         assert!(index.has_sealed(&seg));
         assert!(index.snapshot_ref(&Segment { count: 127, ..seg }, false).is_none());
@@ -1127,7 +1136,8 @@ mod tests {
             let mut old = SidecarBuilder::build_ribbon_from_run(run.as_slice(), &digest);
             old.as_mut_slice()[4..8].copy_from_slice(&version.to_le_bytes());
             old.as_mut_slice()[RECORD_HEADER + 4] = width;
-            let end = RECORD_HEADER + read_u32(old.as_slice(), 44).unwrap().widen_to::<usize>();
+            let ribbon_len = must_some(read_u32(old.as_slice(), 44), "ribbon length");
+            let end = RECORD_HEADER + ribbon_len.widen_to::<usize>();
             // Zero planes solve every homogeneous system, including v1.
             old.as_mut_slice()[RECORD_HEADER + 5..end].fill(0);
             let crc = record_crc(old.as_slice(), end);
@@ -1178,7 +1188,7 @@ mod tests {
         let mut index = SidecarIndex::new();
         index.set_mapping(Mapping::copy(bytes.as_slice()));
         index.index_manifest(&[seg, other], &[]);
-        let stale = index.snapshot_ref(&seg, false).unwrap();
+        let stale = must_some(index.snapshot_ref(&seg, false), "snapshot before repair");
         let shared = index.shared_mapped();
         let repaired_len = sealed.as_slice().len().widen_to::<u64>();
         index.insert_owned(sealed, |_| true);
@@ -1281,7 +1291,7 @@ mod tests {
         delta.resolve(&index, PendingRoots::new());
         index.apply(delta, |_| false);
         assert_eq!(root_filter_digest_calls(), roots.len());
-        assert_eq!(index.shared.as_ref().unwrap().0.states.len(), records.len());
+        assert_eq!(must_some(index.shared.as_ref(), "shared mapping").0.states.len(), records.len());
         for (digest, range) in records.iter() {
             assert_eq!(index.raw_record_digest(digest), Some(&bytes.as_slice()[range.clone()]));
         }

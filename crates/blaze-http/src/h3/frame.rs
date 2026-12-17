@@ -364,7 +364,13 @@ pub(crate) fn put_close(out: &mut Scratch<'_, u8>, code: u32, reason: &str) {
 mod tests {
     use blaze_own::{String, testing};
 
-    use super::*;
+    use super::{
+        CLOSE_WEBTRANSPORT_SESSION, DATA, ENABLE_CONNECT_PROTOCOL, ENABLE_WEBTRANSPORT, FrameError,
+        FrameWhy, H3_DATAGRAM, MOST_FRAME, MOST_SETTINGS, SETTINGS, Scratch, Settings, WT_FIRST,
+        WT_LAST, code, h3_to_wt, next, next_capsule, parse_settings, put_close, put_settings,
+        varint, wt_to_h3,
+    };
+    use crate::{must_err, must_ok, must_some};
 
     #[test]
     fn webtransport_codes_map_both_ways_and_skip_grease() {
@@ -386,27 +392,27 @@ mod tests {
         let mut out = Scratch::new(testing::heap().shared());
         put_settings(&mut out);
         let out = out.as_slice();
-        let frame = next(out).unwrap().unwrap();
+        let frame = must_some(must_ok(next(out), "read frame"), "complete frame");
         assert_eq!((frame.ty, frame.len), (SETTINGS, out.len()));
-        let settings = parse_settings(frame.payload).unwrap();
+        let settings = must_ok(parse_settings(frame.payload), "parse settings");
         assert_eq!(settings.serves_webtransport(), Ok(()));
         assert_eq!((settings.qpack_max_table_capacity, settings.webtransport_max_sessions), (0, 1));
-        assert!(next(&out[..out.len() - 1]).unwrap().is_none(), "a cut frame waits for the rest");
+        assert!(must_ok(next(&out[..out.len() - 1]), "partial frame").is_none(), "a cut frame waits for the rest");
 
         // A GREASE id (0x21 + 0x1f) is ignored.
-        assert_eq!(parse_settings(&[0x40, 0x40, 0x05]).unwrap(), Settings::default());
-        assert_eq!(parse_settings(&[0x02, 0x00]).unwrap_err().code, code::H3_SETTINGS_ERROR);
+        assert_eq!(must_ok(parse_settings(&[0x40, 0x40, 0x05]), "parse settings"), Settings::default());
+        assert_eq!(must_err(parse_settings(&[0x02, 0x00]), "invalid settings").code, code::H3_SETTINGS_ERROR);
         assert_eq!(
-            parse_settings(&[0x33, 0x01, 0x33, 0x01]).unwrap_err().code,
+            must_err(parse_settings(&[0x33, 0x01, 0x33, 0x01]), "invalid settings").code,
             code::H3_SETTINGS_ERROR
         );
-        assert_eq!(parse_settings(&[0x33]).unwrap_err().code, code::H3_FRAME_ERROR);
+        assert_eq!(must_err(parse_settings(&[0x33]), "invalid settings").code, code::H3_FRAME_ERROR);
     }
 
     #[test]
     fn settings_past_the_table_are_excessive_load() {
         let mut payload = Scratch::new(testing::heap().shared());
-        let most = u64::try_from(MOST_SETTINGS).expect("settings limit fits u64");
+        let most = must_ok(u64::try_from(MOST_SETTINGS), "settings limit fits u64");
         for n in 0..most {
             varint::put(&mut payload, 0x100 + n);
             varint::put(&mut payload, 0);
@@ -425,9 +431,9 @@ mod tests {
         let alloc = testing::heap().shared();
         let mut out = Scratch::new(alloc);
         put_close(&mut out, 1, "bad_token");
-        let frame = next(out.as_slice()).unwrap().unwrap();
+        let frame = must_some(must_ok(next(out.as_slice()), "read frame"), "complete frame");
         assert_eq!(frame.ty, DATA);
-        let (ty, payload, len) = next_capsule(frame.payload).unwrap().unwrap();
+        let (ty, payload, len) = must_some(must_ok(next_capsule(frame.payload), "read capsule"), "complete capsule");
         assert_eq!((ty, len), (CLOSE_WEBTRANSPORT_SESSION, frame.payload.len()));
         assert_eq!(&payload[..4], &1u32.to_be_bytes());
         assert_eq!(&payload[4..], b"bad_token");
@@ -437,8 +443,8 @@ mod tests {
         }
         let mut long = Scratch::new(alloc);
         put_close(&mut long, 0, &reason);
-        let frame = next(long.as_slice()).unwrap().unwrap();
-        let (_, payload, _) = next_capsule(frame.payload).unwrap().unwrap();
+        let frame = must_some(must_ok(next(long.as_slice()), "read frame"), "complete frame");
+        let (_, payload, _) = must_some(must_ok(next_capsule(frame.payload), "read capsule"), "complete capsule");
         assert_eq!(
             payload.len(),
             4 + 1024,
@@ -452,11 +458,11 @@ mod tests {
             let mut payload = Scratch::new(testing::heap().shared());
             varint::put(&mut payload, id);
             varint::put(&mut payload, 2);
-            assert_eq!(parse_settings(payload.as_slice()).unwrap_err().code, code::H3_SETTINGS_ERROR);
+            assert_eq!(must_err(parse_settings(payload.as_slice()), "invalid settings").code, code::H3_SETTINGS_ERROR);
         }
         for ty in [2u8, 6, 8, 9] {
-            assert_eq!(next(&[ty, 0]).unwrap_err().code, code::H3_FRAME_UNEXPECTED);
-            assert_eq!(next_capsule(&[ty, 0]).unwrap().unwrap().0, u64::from(ty));
+            assert_eq!(must_err(next(&[ty, 0]), "invalid frame").code, code::H3_FRAME_UNEXPECTED);
+            assert_eq!(must_some(must_ok(next_capsule(&[ty, 0]), "read capsule"), "complete capsule").0, u64::from(ty));
         }
     }
 
@@ -465,7 +471,7 @@ mod tests {
         let mut out = Scratch::new(testing::heap().shared());
         varint::put(&mut out, DATA);
         varint::put(&mut out, MOST_FRAME + 1);
-        assert_eq!(next(out.as_slice()).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
-        assert_eq!(next_capsule(out.as_slice()).unwrap_err().code, code::H3_EXCESSIVE_LOAD);
+        assert_eq!(must_err(next(out.as_slice()), "invalid frame").code, code::H3_EXCESSIVE_LOAD);
+        assert_eq!(must_err(next_capsule(out.as_slice()), "oversized capsule").code, code::H3_EXCESSIVE_LOAD);
     }
 }

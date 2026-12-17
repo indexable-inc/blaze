@@ -2021,12 +2021,13 @@ mod held_tests {
 
     use super::{CommittedLend, ContentId, Driven, Key, Lent, Namespace, ReservedTag, Tag};
     use crate::plain::{root_commit_tests::durable_local, test_root};
+    use crate::{must_ok, must_some};
 
     fn with_held_leaf(frame: &Frame) -> (Lent<Sim, &Frame>, Key) {
         let sim = Sim::new(722, Faults::default());
-        let mut store = Driven::with(sim, Path::new("/sim"), durable_local(1, 722, frame), frame).expect("open");
+        let mut store = must_ok(Driven::with(sim, Path::new("/sim"), durable_local(1, 722, frame), frame), "open");
         let leaf = Key(ContentId::of("held leaf", b"value"));
-        store.put(leaf, Namespace::LOCAL, Tag(1), b"value").expect("put before Lent");
+        must_ok(store.put(leaf, Namespace::LOCAL, Tag(1), b"value"), "put before Lent");
         (Lent::new(store, frame), leaf)
     }
 
@@ -2034,15 +2035,15 @@ mod held_tests {
     fn committed_lends_require_a_segment_mapping() {
         let frame = test_root();
         let (lent, leaf) = with_held_leaf(&frame);
-        let index = lent.index(&[leaf]).expect("index");
-        let root = lent.root("held", &[leaf]).expect("root");
+        let index = must_ok(lent.index(&[leaf]), "index");
+        let root = must_ok(lent.root("held", &[leaf]), "root");
         for key in [leaf, index, root] {
-            assert!(matches!(lent.get_committed(&key).expect("probe batch"), CommittedLend::InArena));
+            assert!(matches!(must_ok(lent.get_committed(&key), "probe batch"), CommittedLend::InArena));
         }
         assert_eq!(lent.counts().held_bytes, 0);
-        lent.commit().expect("commit");
+        must_ok(lent.commit(), "commit");
         for key in [leaf, index, root] {
-            let CommittedLend::Found(record) = lent.get_committed(&key).expect("probe segment") else {
+            let CommittedLend::Found(record) = must_ok(lent.get_committed(&key), "probe segment") else {
                 panic!("missing committed record {key:?}");
             };
             assert!(!record.own);
@@ -2054,13 +2055,13 @@ mod held_tests {
     fn held_lends_survive_batch_growth_and_commit() {
         let frame = test_root();
         let (mut lent, leaf) = with_held_leaf(&frame);
-        let index = lent.index(&[leaf]).expect("index");
-        let root = lent.root("held", &[leaf]).expect("root");
-        let empty = lent.index(&[]).expect("empty index");
-        let value = lent.get(&leaf).expect("get").expect("held leaf");
-        let indexed = lent.get(&index).expect("get").expect("held index");
-        let rooted = lent.get(&root).expect("get").expect("held root");
-        let zero = lent.get(&empty).expect("get").expect("empty index");
+        let index = must_ok(lent.index(&[leaf]), "index");
+        let root = must_ok(lent.root("held", &[leaf]), "root");
+        let empty = must_ok(lent.index(&[]), "empty index");
+        let value = must_some(must_ok(lent.get(&leaf), "get"), "held leaf");
+        let indexed = must_some(must_ok(lent.get(&index), "get"), "held index");
+        let rooted = must_some(must_ok(lent.get(&root), "get"), "held root");
+        let zero = must_some(must_ok(lent.get(&empty), "get"), "empty index");
         for record in [value, indexed, rooted, zero] {
             assert!(record.own && !record.shared);
             assert_eq!(record.namespace, Namespace::LOCAL);
@@ -2078,12 +2079,12 @@ mod held_tests {
         check();
         for n in 0..512u32 {
             let key = Key(ContentId::of("held growth", &n.to_le_bytes()));
-            let next = lent.index(&[key]).expect("grow the batch");
-            let record = lent.get(&next).expect("get").expect("grow the pinned list");
+            let next = must_ok(lent.index(&[key]), "grow the batch");
+            let record = must_some(must_ok(lent.get(&next), "get"), "grow the pinned list");
             assert_eq!(record.bytes, &key.0.0[..]);
         }
         check();
-        lent.commit().expect("free the batch");
+        must_ok(lent.commit(), "free the batch");
         check();
         let before = lent.counts();
         assert_eq!(lent.reclaim_between_requests(), 515);

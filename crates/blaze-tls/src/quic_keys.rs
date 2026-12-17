@@ -2408,9 +2408,21 @@ fn client_groups_for_policy(policy: TlsPolicy) -> &'static [NamedGroup] {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{RootCertStore, RootStoreVerifier};
-    use QuicEncryptionLevel::{Handshake, Initial};
+    use super::{
+        EXT_COOKIE, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES,
+        EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME, EXT_SIGNATURE_ALGORITHMS,
+        EXT_SUPPORTED_VERSIONS, HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED,
+        HT_NEW_SESSION_TICKET, HT_SERVER_HELLO, MAX_ALPN_LEN, MAX_OPAQUE_TICKET_LEN,
+        MAX_QUIC_TRANSPORT_PARAMS_LEN, QuicEncryptionLevel::{self, Handshake, Initial},
+        QuicPacketKeys, QuicTicketData, QuicTlsClient, QuicTlsOutput, QuicTlsServer,
+        ServerTicketSpec, derive_initial_keys, hash_stable_transport_params, open_server_ticket,
+        seal_server_ticket,
+    };
+    use crate::{
+        AlertDescription, AlpnList, CipherSuite, ClientEntropy, HandshakeError, RecordError,
+        RootCertStore, RootStoreVerifier, SecretBytes, ServerEntropy, ServerName, TlsClientConfig,
+        TlsError, TlsPolicy, must_ok, must_some,
+    };
 
     const TICKET_KEY: [u8; 32] = [7; 32];
     const ISSUED: u64 = 100;
@@ -2421,9 +2433,9 @@ mod tests {
         let keys = QuicPacketKeys::from_secret(CipherSuite::TlsAes128GcmSha256, &secret);
         let max = (1u64 << 62) - 1;
         let mut payload = *b"data";
-        let tag = keys.try_seal_in_place(max, b"header", &mut payload).unwrap();
+        let tag = must_ok(keys.try_seal_in_place(max, b"header", &mut payload), "seal packet");
         let ciphertext = payload;
-        keys.open_in_place(max, b"header", &mut payload, &tag).unwrap();
+        must_ok(keys.open_in_place(max, b"header", &mut payload, &tag), "open packet");
         assert_eq!(&payload, b"data");
 
         for pn in [1u64 << 62, u64::MAX] {
@@ -2448,15 +2460,17 @@ mod tests {
     ) -> (QuicTlsClient, QuicTlsOutput) {
         let mut config = TlsClientConfig::with_policy(TlsPolicy::ClassicalOnly);
         assert!(config.alpn.push(b"h3"));
-        QuicTlsClient::new(
-            &config,
-            ServerName::try_from_str(name).unwrap(),
-            &[],
-            ticket,
-            ClientEntropy::from_seed([1; 64]),
-            now,
+        must_ok(
+            QuicTlsClient::new(
+                &config,
+                must_ok(ServerName::try_from_str(name), "server name"),
+                &[],
+                ticket,
+                ClientEntropy::from_seed([1; 64]),
+                now,
+            ),
+            "start client",
         )
-        .unwrap()
     }
 
     fn server(now: u64) -> QuicTlsServer {
@@ -2465,7 +2479,10 @@ mod tests {
         config.policy = TlsPolicy::ClassicalOnly;
         config.accept_early_data = true;
         config.ticket_key = TICKET_KEY;
-        QuicTlsServer::new(&config, &[], ServerEntropy::from_seed([2; 64]), now).unwrap()
+        must_ok(
+            QuicTlsServer::new(&config, &[], ServerEntropy::from_seed([2; 64]), now),
+            "start server",
+        )
     }
 
     fn ticket_spec<'a>(psk: &'a SecretBytes, alpn: &'a [u8]) -> ServerTicketSpec<'a> {
@@ -2478,7 +2495,10 @@ mod tests {
             age_add: 42,
             psk,
             alpn,
-            tp_hash: hash_stable_transport_params(&[]).unwrap(),
+            tp_hash: must_some(
+                hash_stable_transport_params(&[]),
+                "hash empty transport parameters",
+            ),
         }
     }
 
@@ -2488,7 +2508,10 @@ mod tests {
         let mut alpn = [0; MAX_ALPN_LEN];
         alpn[..2].copy_from_slice(b"h3");
         let mut ticket = [0; MAX_OPAQUE_TICKET_LEN];
-        let ticket_len = seal_server_ticket(&TICKET_KEY, &spec, &mut ticket).unwrap();
+        let ticket_len = must_some(
+            seal_server_ticket(&TICKET_KEY, &spec, &mut ticket),
+            "seal ticket",
+        );
         QuicTicketData {
             suite: spec.suite,
             issued_unix_s: spec.issued_unix_s,
@@ -2528,7 +2551,10 @@ mod tests {
             seal_server_ticket(&TICKET_KEY, &ticket_spec(&psk, &long_alpn), &mut blob).is_none()
         );
         assert_eq!(blob, [0xaa; MAX_OPAQUE_TICKET_LEN]);
-        let len = seal_server_ticket(&[0; 32], &ticket_spec(&psk, &[]), &mut blob).unwrap();
+        let len = must_some(
+            seal_server_ticket(&[0; 32], &ticket_spec(&psk, &[]), &mut blob),
+            "seal ticket with zero key",
+        );
         assert!(open_server_ticket(&[0; 32], &blob[..len]).is_none());
     }
 
@@ -2545,7 +2571,7 @@ mod tests {
         assert_eq!(
             QuicTlsClient::new(
                 &config,
-                ServerName::try_from_str("example.com").unwrap(),
+                must_ok(ServerName::try_from_str("example.com"), "server name"),
                 &[],
                 None,
                 ClientEntropy::from_seed([1; 64]),
@@ -2619,7 +2645,10 @@ mod tests {
     fn client_hello_rejects_empty_alpn_entry_after_a_match() {
         let (_, ch) = client("example.com", None, ISSUED);
         let mut bytes = ch.crypto_initial().to_vec();
-        let at = bytes.windows(9).position(|w| w == [0, 16, 0, 5, 0, 3, 2, b'h', b'3']).unwrap();
+        let at = must_some(
+            bytes.windows(9).position(|w| w == [0, 16, 0, 5, 0, 3, 2, b'h', b'3']),
+            "ALPN extension",
+        );
         bytes[at + 6..at + 9].copy_from_slice(&[1, b'h', 0]);
         let mut s = server(ISSUED);
         assert!(s.config.alpn.push(b"h"));
@@ -2659,10 +2688,15 @@ mod tests {
 
         let (mut c, ch) = client("example.com", Some(&t), ISSUED);
         assert!(c.has_0rtt());
-        let sh = server(ISSUED - 1).handle_crypto(Initial, ch.crypto_initial(), |_| false).unwrap();
+        let sh = must_ok(
+            server(ISSUED - 1).handle_crypto(Initial, ch.crypto_initial(), |_| false),
+            "process ClientHello",
+        );
         assert!(!sh.early_data_accepted);
-        c.handle_crypto(Initial, sh.crypto_initial(), &RootStoreVerifier(&RootCertStore::empty()))
-            .unwrap();
+        must_ok(
+            c.handle_crypto(Initial, sh.crypto_initial(), &RootStoreVerifier(&RootCertStore::empty())),
+            "process ServerHello",
+        );
         assert!(!c.psk_accepted);
     }
 
@@ -2671,7 +2705,7 @@ mod tests {
         let (_, ch) = client("example.com", Some(&ticket()), ISSUED);
         let mut bytes = ch.crypto_initial().to_vec();
         // The binder is the last field of the last extension.
-        *bytes.last_mut().unwrap() ^= 1;
+        *must_some(bytes.last_mut(), "binder byte") ^= 1;
         let mut s = server(ISSUED);
         let mut out = QuicTlsOutput::empty();
         assert_eq!(
@@ -2689,7 +2723,10 @@ mod tests {
         let (_, ch) = client("example.com", None, ISSUED);
         let mut bytes = ch.crypto_initial().to_vec();
         // Rename the signature_algorithms extension without changing framing.
-        let at = bytes.windows(6).position(|w| w == [0, 13, 0, 14, 0, 12]).unwrap();
+        let at = must_some(
+            bytes.windows(6).position(|w| w == [0, 13, 0, 14, 0, 12]),
+            "signature algorithms extension",
+        );
         bytes[at..at + 2].copy_from_slice(&0xfefeu16.to_be_bytes());
         assert_eq!(
             server(ISSUED).handle_crypto(Initial, &bytes, |_| false).err(),
@@ -2729,7 +2766,7 @@ mod tests {
             Err(HandshakeError::UnexpectedExtension(EXT_SERVER_NAME).into());
         assert_eq!(ip.on_encrypted_extensions(&empty, &empty), invalid);
         assert_eq!(dns.on_encrypted_extensions(&nonempty, &nonempty), invalid);
-        dns.on_encrypted_extensions(&empty, &empty).unwrap();
+        must_ok(dns.on_encrypted_extensions(&empty, &empty), "acknowledge DNS name");
     }
 
     #[test]
@@ -2766,8 +2803,8 @@ mod tests {
         );
         body[13] = 8;
         let mut out = QuicTlsOutput::empty();
-        c.on_new_session_ticket(&body[..22], &mut out).unwrap();
-        assert!(out.new_ticket.unwrap().early_data_allowed);
+        must_ok(c.on_new_session_ticket(&body[..22], &mut out), "accept session ticket");
+        assert!(must_some(out.new_ticket, "session ticket").early_data_allowed);
     }
 
     #[test]
@@ -2790,7 +2827,10 @@ mod tests {
                 );
                 continue;
             }
-            s.handle_crypto_into(Initial, ch.crypto_initial(), |_| false, &mut flight).unwrap();
+            must_ok(
+                s.handle_crypto_into(Initial, ch.crypto_initial(), |_| false, &mut flight),
+                "process ClientHello",
+            );
             assert!(flight.early_data_accepted);
             let mut reply = QuicTlsOutput::empty();
             if boundary == 1 {
@@ -2801,7 +2841,10 @@ mod tests {
                 );
                 continue;
             }
-            c.handle_crypto_into(Initial, flight.crypto_initial(), &verifier, &mut reply).unwrap();
+            must_ok(
+                c.handle_crypto_into(Initial, flight.crypto_initial(), &verifier, &mut reply),
+                "process ServerHello",
+            );
             if boundary == 2 {
                 assert!(flight.crypto_handshake.try_extend(&[HT_NEW_SESSION_TICKET]));
                 assert_eq!(
@@ -2815,8 +2858,10 @@ mod tests {
                 );
                 continue;
             }
-            c.handle_crypto_into(Handshake, flight.crypto_handshake(), &verifier, &mut reply)
-                .unwrap();
+            must_ok(
+                c.handle_crypto_into(Handshake, flight.crypto_handshake(), &verifier, &mut reply),
+                "process server handshake",
+            );
             assert!(reply.handshake_complete);
             if boundary == 3 {
                 assert!(reply.crypto_handshake.try_extend(&[HT_NEW_SESSION_TICKET]));
@@ -2832,8 +2877,10 @@ mod tests {
                 continue;
             }
             s.config.ticket_key.fill(0);
-            s.handle_crypto_into(Handshake, reply.crypto_handshake(), |_| false, &mut flight)
-                .unwrap();
+            must_ok(
+                s.handle_crypto_into(Handshake, reply.crypto_handshake(), |_| false, &mut flight),
+                "process client handshake",
+            );
             assert!(flight.handshake_complete && flight.crypto_one_rtt().is_empty());
         }
     }

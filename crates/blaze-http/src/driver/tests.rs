@@ -25,14 +25,14 @@ use blaze_core::{
     sim::{Faults, Sim},
     wait::Deadline,
 };
-use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, format_in, testing::heap};
+use blaze_own::{Arc, BTreeMap, CollectIn, SharedAlloc, String, Vec, VecDeque, testing::heap, text::format};
 use blaze_sim::{Broke, Config as SimConfig, Tape};
 
 use super::{
     Answer, Asker, FetchEvent, Fetched, IN_FLIGHT_MOST, Inbox, Loop, Message, NEXT_EVENT, PeerDriver, PeerState, Plant,
     ProbeStopped, Shared, SpawnError, TAG_UDP_RECV, Told, UDP_BASE, UdpBindWhy, UdpOut, UdpState, serve,
 };
-use crate::{Client, Config, Event, Kind, NetDone, Request, RequestId, Step, client::ConfigOpts, mailbox::Unanswered};
+use crate::{Client, Config, Event, Kind, NetDone, Request, RequestId, Step, client::ConfigOpts, mailbox::Unanswered, must_ok, must_some};
 
 /// Every request's timeout: the client's deadline for an answer that does not come.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,17 +60,17 @@ fn at() -> SocketAddr {
 }
 
 fn client() -> Client<'static> {
-    let tls = crate::roots::with_roots(crate::roots::empty_roots()).unwrap();
+    let tls = must_ok(crate::roots::with_roots(crate::roots::empty_roots()), "configure test TLS");
     Client::new(Config::new(ConfigOpts { tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: a() }))
 }
 
 /// Exercise TLS construction on the driver's stack, independent of the test harness's stack.
 #[test]
 fn https_client_hello_fits_driver_stack() {
-    crate::driver_thread("blaze-http h1")
+    let driver = crate::driver_thread("blaze-http h1")
         .spawn(|| {
             let mut client = client();
-            client.request(RequestId(1), Request::get("https://example.test/", a())).unwrap();
+            must_ok(client.request(RequestId(1), Request::get("https://example.test/", a())), "queue HTTPS request");
             let Some(crate::Io::Connect { conn, port: 443, .. }) = client.next_io() else {
                 panic!("expected an HTTPS connection");
             };
@@ -81,16 +81,15 @@ fn https_client_hello_fits_driver_stack() {
             assert_eq!(on, conn);
             assert_eq!(bytes.as_slice().first(), Some(&0x16), "TLS handshake record");
             assert_eq!(bytes.as_slice().get(5), Some(&1), "ClientHello after the five-byte record header");
-        })
-        .expect("start the HTTP driver thread")
-        .join()
-        .expect("construct and send the ClientHello");
+        });
+    let thread = must_ok(driver, "start the HTTP driver thread");
+    must_ok(thread.join(), "construct and send the ClientHello");
 }
 
 /// What `it` displays as, in the test heap: a reason is matched by its words whether the
 /// client carries it as text or typed.
 fn said(it: impl core::fmt::Display) -> Text {
-    format_in!(a(), "{it}")
+    format(a(), core::format_args!("{it}"))
 }
 
 /// What `serve` and its handles share, its inbox waking `waker`.
@@ -184,7 +183,7 @@ impl Server {
         };
         let len: usize = parts.next()?.parse().ok()?;
         let body = body_of(len);
-        let head = format_in!(a(), "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+        let head = format(a(), core::format_args!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"));
         let sent = if cut { &body[..len / 2] } else { &body[..] };
         let mut bytes = std::vec::Vec::new();
         bytes.extend_from_slice(head.as_bytes());
@@ -291,7 +290,10 @@ impl Seen {
 fn requests() -> Vec<(Text, Text), SharedAlloc<'static>> {
     let mut asked = Vec::new_in(a());
     for (i, len) in [0usize, 10, 70_000, 200_000].into_iter().enumerate() {
-        asked.push((format_in!(a(), "http://127.0.0.1:8080/n/{len}/{i}"), format_in!(a(), "/n/{len}/{i}")));
+        asked.push((
+            format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{i}")),
+            format(a(), core::format_args!("/n/{len}/{i}")),
+        ));
     }
     asked.push((String::from_str_in("http://origin.test:8080/n/5/4", a()), String::from_str_in("/n/5/4", a())));
     asked.push((String::from_str_in("http://127.0.0.1:8080/silent/5", a()), String::from_str_in("/silent/5", a())));
@@ -321,7 +323,7 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
             let (id, ends) = match &told {
                 Told::Event(event) => (event.request(), event.ends()),
                 Told::TimedOut(id) => (*id, true),
-                Told::Woke(key) => return Err(format_in!(a(), "woke sleep {key}, which no one asked")),
+                Told::Woke(key) => return Err(format(a(), core::format_args!("woke sleep {key}, which no one asked"))),
             };
             let it = seen.entry(id).or_insert_with(Seen::new);
             if it.ends > 0 {
@@ -356,36 +358,36 @@ fn run(seed: u64, faults: Faults, plant: Plant) -> Result<(), Text> {
     }
     for (i, (url, path)) in (0u64..).zip(asked.iter()) {
         let id = RequestId(i);
-        let Some(it) = seen.get(&id) else { return Err(format_in!(a(), "seed {seed}: {url} told nothing")) };
+        let Some(it) = seen.get(&id) else { return Err(format(a(), core::format_args!("seed {seed}: {url} told nothing"))) };
         if it.ends != 1 || it.after_end {
-            return Err(format_in!(a(), "seed {seed}: {url} ended {} times (told after its end: {})", it.ends, it.after_end));
+            return Err(format(a(), core::format_args!(
+                "seed {seed}: {url} ended {} times (told after its end: {})", it.ends, it.after_end
+            )));
         }
         let ended = it.ended_at.unwrap_or(Duration::MAX);
         if ended > TIMEOUT + SLACK {
-            return Err(format_in!(a(), "seed {seed}: {url} ended at {ended:?}, past its deadline"));
+            return Err(format(a(), core::format_args!("seed {seed}: {url} ended at {ended:?}, past its deadline")));
         }
         let silent = path.starts_with("/silent");
         let sent = server.sent.get(path.as_str());
         match (silent, it.done) {
-            (true, true) => return Err(format_in!(a(), "seed {seed}: {url} is never answered, and was done")),
+            (true, true) => return Err(format(a(), core::format_args!("seed {seed}: {url} is never answered, and was done"))),
             (true, false) => {}
             (false, true) if it.status == Some(200) && sent == Some(&it.body) => {}
             (false, true) => {
-                return Err(format_in!(
-                    a(),
+                return Err(format(a(), core::format_args!(
                     "seed {seed}: {url} was done with {:?} and {} bytes; the server sent {:?} bytes",
                     it.status,
                     it.body.len(),
                     sent.map(|it| it.len())
-                ));
+                )));
             }
             (false, false) if faulty => {}
             (false, false) => {
-                return Err(format_in!(
-                    a(),
+                return Err(format(a(), core::format_args!(
                     "seed {seed}: {url} failed with no fault drawn; the server sent {:?} bytes",
                     sent.map(|it| it.len())
-                ));
+                )));
             }
         }
     }
@@ -403,8 +405,8 @@ fn faults(fail_one_in: u32) -> Faults {
 #[test]
 fn every_request_ends_once_by_its_deadline_with_the_servers_bytes() {
     for seed in 0..SEEDS {
-        run(seed, faults(0), Plant::None).unwrap();
-        run(seed, faults(16), Plant::None).unwrap();
+        must_ok(run(seed, faults(0), Plant::None), "run without faults");
+        must_ok(run(seed, faults(16), Plant::None), "run with faults");
     }
 }
 
@@ -438,7 +440,7 @@ fn the_oracle_catches_a_deadline_never_armed() {
 #[test]
 fn a_request_asked_after_a_long_wait_is_timed_from_its_start() {
     let refused = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-    let url = format_in!(a(), "http://{refused}/a");
+    let url = format(a(), core::format_args!("http://{refused}/a"));
     let refused_said = said(refused);
     for seed in 0..SEEDS {
         let mut sim = Sim::new(seed, faults(0));
@@ -498,14 +500,14 @@ fn denied_request_index_rolls_back_queued_entry() {
     use blaze_own::{Erased, testing::FailAt};
 
     let grant = Erased::new(FailAt::never(a()));
-    let tls = crate::roots::with_roots(crate::roots::empty_roots()).unwrap();
+    let tls = must_ok(crate::roots::with_roots(crate::roots::empty_roots()), "configure test TLS");
     let config = Config::new(ConfigOpts {
         tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: grant.shared(),
     });
     let mut core = Loop::new(Client::new(config), 0, 1);
     // Make the ID index the only allocation in ask.
     let reserved = with alloc = grant.shared().local() { core.queued.try_reserve(1) };
-    reserved.unwrap();
+    must_ok(reserved, "reserve the request queue entry");
     grant.inner().fail_at(grant.inner().seen());
     core.ask(RequestId(1), Request::get("http://127.0.0.1/", a()), None);
     assert!(core.failure().is_some());
@@ -569,10 +571,16 @@ fn requests_past_the_bound_wait_and_an_askers_deadline_ends_one() {
             }
         }
     }
-    let first = told.iter().position(|(_, it)| matches!(it, Told::TimedOut(RequestId(0)))).expect("the first request timed out");
+    let first = must_some(
+        told.iter().position(|(_, it)| matches!(it, Told::TimedOut(RequestId(0)))),
+        "the first request timed out",
+    );
     let (when, _) = &told[first];
     assert!(*when >= within && *when < within + SLACK, "timed out at {when:?}");
-    let second = told.iter().position(|(_, it)| matches!(it, Told::Event(Event::Head { request: RequestId(1), .. }))).expect("the second was answered");
+    let second = must_some(
+        told.iter().position(|(_, it)| matches!(it, Told::Event(Event::Head { request: RequestId(1), .. }))),
+        "the second was answered",
+    );
     assert!(second > first, "the second started before the first ended: the bound was not held");
     assert!(told.iter().any(|(_, it)| matches!(it, Told::Event(Event::Done { request: RequestId(1) }))));
     assert_eq!(told.iter().filter(|(_, it)| matches!(it, Told::TimedOut(_))).count(), 1);
@@ -702,8 +710,8 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
             tape.reached("a request was posted after an idle past its timeout");
         }
         let url = match what {
-            Asked::Answered { len } => format_in!(a(), "http://127.0.0.1:8080/n/{len}/{key}"),
-            Asked::Refused => format_in!(a(), "http://127.0.0.1:{REFUSED}/r/{key}"),
+            Asked::Answered { len } => format(a(), core::format_args!("http://127.0.0.1:8080/n/{len}/{key}")),
+            Asked::Refused => format(a(), core::format_args!("http://127.0.0.1:{REFUSED}/r/{key}")),
         };
         // clone: the shared inbox, the answer's sender and the address, for the other thread's act
         let (posting, to, asking) = (Arc::clone(&shared), to.clone(), url.clone());
@@ -747,7 +755,7 @@ fn served_run(tape: &Tape, fault: Fault) -> Result<(), Broke> {
         }
         match (what, fetched) {
             (Asked::Answered { len }, Fetched::Answered { status: 200, body, .. })
-                if server.sent.get(format_in!(a(), "/n/{len}/{i}").as_str()) == Some(body) =>
+                if server.sent.get(format(a(), core::format_args!("/n/{len}/{i}")).as_str()) == Some(body) =>
             {
                 tape.reached("a request was answered");
             }
@@ -868,8 +876,13 @@ fn collecting_a_full_window_resumes_reads_before_poll() {
     // A single receive can deliver a window of decoded bytes before the last
     // chunk. The next receive depends on the collector's acknowledgement.
     let mut zipped = Vec::new_in(a());
-    blaze_deflate::gzip(&body_of(crate::WINDOW), blaze_deflate::Level::Default, a(), &mut zipped).unwrap();
-    let head = format_in!(a(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", zipped.len());
+    must_ok(
+        blaze_deflate::gzip(&body_of(crate::WINDOW), blaze_deflate::Level::Default, a(), &mut zipped),
+        "compress a window of test data",
+    );
+    let head = format(a(), core::format_args!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", zipped.len()
+    ));
     let mut wire = std::vec::Vec::new();
     wire.extend_from_slice(head.as_bytes());
     wire.extend_from_slice(&zipped);

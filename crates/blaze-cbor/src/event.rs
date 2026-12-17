@@ -373,12 +373,12 @@ fn payload_is_charged_before_utf8_and_only_once() {
     let storage = blaze_own::Inline::<1024>::new();
     let bytes = [0xa1, 0x61, b'k', 0x82, 0x41, 1, 0x61, 0xff];
     let limits = Limits { most_bytes: usize::MAX, ..Limits::SHIPPED };
-    let mut decoder = Decoder::new_in(&bytes, limits, &storage).unwrap();
+    let mut decoder = crate::must_ok(Decoder::new_in(&bytes, limits, &storage), "create decoder");
     assert_eq!(decoder.payload_left, Limits::SHIPPED.most_bytes);
     // Exercise the boundary without a 256 MiB fixture.
     decoder.payload_left = 2;
     for _ in 0..4 {
-        assert!(decoder.next().unwrap().is_some());
+        assert!(crate::must_ok(decoder.next(), "decode event").is_some());
     }
     for _ in 0..2 {
         assert_eq!(decoder.next(), Err(Error { at: 6, why: why::TOO_MUCH_PAYLOAD }));

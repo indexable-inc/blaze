@@ -370,7 +370,11 @@ pub fn parse_in<'p, 'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use blaze_own::FixedString;
+    use blaze_text::Put;
+
+    use super::{HEADER, Kind, ParseProblem, TreeEntry, TreeProblem, check_in, listing_in, parse_in};
+    use crate::{Blake3, must_ok};
 
     fn file(path: &str) -> TreeEntry<'_> {
         TreeEntry { path, kind: Kind::File, blake3: Blake3([0xab; 32]), len: 0 }
@@ -384,30 +388,31 @@ mod tests {
             out.put_str(" abababababababababababababababababababababababababababababababab ");
             out.put_str(rest);
         }
-        out.text().expect("fixture fits");
+        must_ok(out.text(), "fixture fits");
         out
     }
 
     #[test]
     fn listing_round_trips_borrowed_paths_and_all_modes() {
         let alloc = blaze_own::testing::heap().alloc();
-        let empty = listing_in(&mut [], alloc).unwrap();
+        let empty = must_ok(listing_in(&mut [], alloc), "list empty tree");
         assert_eq!(empty.as_slice(), HEADER.as_bytes());
-        assert!(parse_in(&empty, alloc).unwrap().is_empty());
+        assert!(must_ok(parse_in(&empty, alloc), "parse empty tree").is_empty());
         let mut entries = [
             TreeEntry { kind: Kind::Submodule, len: 20, ..file("v8") },
             TreeEntry { kind: Kind::Link, len: 1, ..file("d/l") },
             file(" a b\t\r"),
             TreeEntry { kind: Kind::Exec, len: u64::MAX, ..file("d/é") },
         ];
-        let bytes = listing_in(&mut entries, alloc).unwrap();
+        let bytes = must_ok(listing_in(&mut entries, alloc), "list all modes");
         let expected = listing(&[("file", "0  a b\t\r\n"), ("link", "1 d/l\n"),
             ("exec", "18446744073709551615 d/é\n"), ("submodule", "20 v8\n")]);
         assert_eq!(bytes.as_slice(), expected.as_bytes());
-        let mut parsed = parse_in(&bytes, alloc).unwrap();
+        let mut parsed = must_ok(parse_in(&bytes, alloc), "parse all modes");
         assert_eq!(parsed.as_slice(), &entries[..]);
         assert!(bytes.as_slice().as_ptr_range().contains(&parsed[0].path.as_ptr()));
-        assert_eq!(listing_in(&mut parsed, alloc).unwrap().as_slice(), bytes.as_slice());
+        let relisted = must_ok(listing_in(&mut parsed, alloc), "relist parsed entries");
+        assert_eq!(relisted.as_slice(), bytes.as_slice());
     }
 
     #[test]
@@ -422,14 +427,15 @@ mod tests {
     #[test]
     fn parse_and_relist_propagate_allocation_failures() {
         let bytes = listing(&[("file", "0 é/a\n"), ("file", "0 é/b\n")]);
-        blaze_own::testing::every_failure(&blaze_own::testing::heap().alloc(), |allocator| {
+        let result = blaze_own::testing::every_failure(&blaze_own::testing::heap().alloc(), |allocator| {
             let erased = blaze_own::Erased::new(allocator);
             let alloc = erased.handle();
             let mut entries = parse_in(bytes.as_bytes(), alloc)?;
             let listing = listing_in(&mut entries, alloc).map_err(ParseProblem::Tree)?;
             assert_eq!(listing.as_slice(), bytes.as_bytes());
             Ok::<(), ParseProblem>(())
-        }).expect("each failed allocation returns an error and releases prior allocations");
+        });
+        must_ok(result, "each failed allocation returns an error and releases prior allocations");
     }
 
     #[test]

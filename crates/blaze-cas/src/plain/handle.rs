@@ -606,12 +606,13 @@ mod tests {
     use blaze_ids::ContentId;
     use blaze_keyed::kind::Certificate;
 
-    use super::*;
+    use super::{Driven, Global, Key, KeyOf, Kind, Namespace, Ordering, PlainStore, Put, PutError, Store, StoreError};
+    use crate::{must_ok, must_some};
     use crate::plain::{Liveness, LockStep, PlainConfig};
 
     fn store() -> PlainStore<Sim, Global> {
         let cfg = PlainConfig {
-            dir: FileName::new("plain").expect("store directory"),
+            dir: must_some(FileName::new("plain"), "store directory"),
             tags: 0,
             cap_bytes: u64::MAX,
             boot: 1,
@@ -624,23 +625,23 @@ mod tests {
             lock_step: LockStep::Backoff,
         };
         let sim = Sim::new(17, Faults::default());
-        let writer = Driven::with(sim, Path::new("/sim"), cfg, Global).expect("open");
-        PlainStore::new(writer).expect("map")
+        let writer = must_ok(Driven::with(sim, Path::new("/sim"), cfg, Global), "open");
+        must_ok(PlainStore::new(writer), "map")
     }
 
     #[test]
     fn a_refresh_cannot_make_a_previously_retired_record_visible() {
         let store = store();
-        let lane = store.lane().expect("lane");
+        let lane = must_ok(store.lane(), "lane");
         let key = Key(ContentId::of("retired", b"old"));
-        store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old").expect("put");
-        store.commit_lanes().expect("commit");
-        let (mapped, _) = store.find(&store.reads, &key.0).expect("live");
+        must_ok(store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old"), "put");
+        must_ok(store.commit_lanes(), "commit");
+        let (mapped, _) = must_some(store.find(&store.reads, &key.0), "live");
         mapped.live.store(false, Ordering::Release);
         // A later refresh has published replacements for unrelated records.
         store.table_epoch.fetch_add(1, Ordering::Release);
         assert!(store.get(None, &key, Global).is_none());
-        assert_eq!(store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old").expect("put again"), Put::Written);
+        assert_eq!(must_ok(store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, b"old"), "put again"), Put::Written);
     }
 
     #[test]
@@ -662,10 +663,10 @@ mod tests {
                     scope.spawn(move || {
                         let value = [worker, round];
                         let key = KeyOf::<Certificate>::from_id(ContentId::of("lane read", &value));
-                        assert_eq!(store.put(&key, Namespace::LOCAL, &value).expect("put"), Put::Written);
-                        let lane = store.own_lane().expect("put created a lane");
+                        assert_eq!(must_ok(store.put(&key, Namespace::LOCAL, &value), "put"), Put::Written);
+                        let lane = must_some(store.own_lane(), "put created a lane");
                         let (published, done) = mpsc::channel();
-                        ready.send(published).expect("committer waiting");
+                        must_ok(ready.send(published), "committer waiting");
                         drop(ready);
                         loop {
                             let finished = match done.try_recv() {
@@ -673,9 +674,9 @@ mod tests {
                                 Err(mpsc::TryRecvError::Empty) => false,
                                 Err(mpsc::TryRecvError::Disconnected) => panic!("committer stopped before publication"),
                             };
-                            let (_, bytes, _) = store.get(Some(lane), &Key(key.id()), Global).expect("own get");
+                            let (_, bytes, _) = must_some(store.get(Some(lane), &Key(key.id()), Global), "own get");
                             assert_eq!(bytes.as_slice(), &value);
-                            let read = store.read(&key, Global).expect("read").expect("own read");
+                            let read = must_some(must_ok(store.read(&key, Global), "read"), "own read");
                             assert_eq!(read.bytes.as_slice(), &value);
                             match store.map(&key) {
                                 Ok(Some(mapped)) => assert_eq!(mapped.bytes, &value),
@@ -692,9 +693,9 @@ mod tests {
                 drop(ready);
                 let workers: Vec<mpsc::Sender<()>> = workers.into_iter().collect();
                 assert_eq!(workers.len(), 2);
-                store.commit_lanes().expect("commit both lanes");
+                must_ok(store.commit_lanes(), "commit both lanes");
                 for published in workers {
-                    published.send(()).expect("reader waiting");
+                    must_ok(published.send(()), "reader waiting");
                 }
             });
         }
@@ -703,11 +704,11 @@ mod tests {
     #[test]
     fn conflicting_put_during_release_cannot_poison_the_next_commit() {
         let store = store();
-        let lane = store.lane().expect("lane");
+        let lane = must_ok(store.lane(), "lane");
         for round in 0..32u8 {
             let key = Key(ContentId::of("lane conflict", &[round]));
             let put = |value: &[u8]| store.put_in(lane, key, Namespace::LOCAL, Certificate::TAG, value);
-            assert_eq!(put(b"first").expect("put"), Put::Written);
+            assert_eq!(must_ok(put(b"first"), "put"), Put::Written);
             thread::scope(|scope| {
                 let commit = scope.spawn(|| store.commit_lanes());
                 loop {
@@ -716,15 +717,15 @@ mod tests {
                         Err(why) => panic!("unexpected refusal in round {round}: {why:?}"),
                         Ok(outcome) => panic!("conflicting put accepted in round {round}: {outcome:?}"),
                     }
-                    assert_eq!(put(b"first").expect("repeat put"), Put::Same);
+                    assert_eq!(must_ok(put(b"first"), "repeat put"), Put::Same);
                     if commit.is_finished() {
                         break;
                     }
                 }
-                commit.join().expect("committer").expect("first commit");
+                must_ok(must_ok(commit.join(), "committer"), "first commit");
             });
-            store.commit_lanes().expect("no conflicting record left in the lane");
-            assert_eq!(store.get(None, &key, Global).expect("committed").1, b"first");
+            must_ok(store.commit_lanes(), "no conflicting record left in the lane");
+            assert_eq!(must_some(store.get(None, &key, Global), "committed").1, b"first");
         }
     }
 }

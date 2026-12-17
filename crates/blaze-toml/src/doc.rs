@@ -47,7 +47,7 @@ impl Kind {
 
 /// How a table or array came to be, which decides what may add to it later (TOML 1.1's
 /// rules, as makepad/relax's reader states them).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// Named only on the way to another: `a` in `[a.b]`. A later `[a]` may define it once.
     Implicit,
@@ -62,7 +62,29 @@ pub enum Origin {
     Value,
 }
 
-blaze_text::debug_variants!(Origin { Implicit, Header, Dotted, Inline, Value });
+impl Origin {
+    fn debug_name(self) -> &'static str {
+        match self {
+            Self::Implicit => "Implicit",
+            Self::Header => "Header",
+            Self::Dotted => "Dotted",
+            Self::Inline => "Inline",
+            Self::Value => "Value",
+        }
+    }
+}
+
+impl fmt::Debug for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.debug_name())
+    }
+}
+
+impl DebugForm for Origin {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str(self.debug_name());
+    }
+}
 
 /// Text that is either a range of the source or of the arena.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

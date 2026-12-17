@@ -447,7 +447,7 @@ fn initial_refusal_spends_amplification_budget_once() {
     // before authentication. Its 18-byte header leaves 1182 packet bytes.
     let header = [0xc0, 0, 0, 0, 1, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x44, 0x9e];
     let mut packet = [0; 1200];
-    packet.get_mut(..header.len()).unwrap().copy_from_slice(&header);
+    crate::must_some(packet.get_mut(..header.len()), "Initial header fits").copy_from_slice(&header);
     let Some(DatagramEvent::NewConnection(incoming)) = endpoint.handle(Duration::ZERO, remote, &packet)
     else {
         panic!("expected an unrouted Initial");

@@ -503,7 +503,7 @@ fn record_fragment_lengths_and_types() {
         (ContentType::Alert, b"x".as_slice()),
         (ContentType::Alert, b"xxxx".as_slice()),
     ] {
-        let len = u8::try_from(fragment.len()).unwrap();
+        let len = crate::must_ok(u8::try_from(fragment.len()), "fragment length");
         let header = [ct.to_u8(), 3, 3, 0, len];
         assert_eq!(
             inspect_record(&header, false, 32),
@@ -563,12 +563,13 @@ fn record_inner_limit_includes_padding() {
     for len in [MAX_INNER_LEN, MAX_INNER_LEN + 1] {
         let mut cipher = RecordCipher::from_raw(CipherSuite::TlsAes128GcmSha256, &[1; 16], [2; 12]);
         buf.fill(0);
-        let wire_len = len.checked_add(AEAD_TAG_LEN).unwrap();
-        let payload = buf.get_mut(..wire_len).unwrap();
-        let [hi, lo] = u16::try_from(wire_len).unwrap().to_be_bytes();
+        let wire_len = crate::must_some(len.checked_add(AEAD_TAG_LEN), "wire length");
+        let payload = crate::must_some(buf.get_mut(..wire_len), "wire payload");
+        let [hi, lo] = crate::must_ok(u16::try_from(wire_len), "record length").to_be_bytes();
         let header = [23, 3, 3, hi, lo];
         let (body, tag) = payload.split_at_mut(len);
-        *body.first_mut().unwrap() = ContentType::ApplicationData.to_u8();
+        *crate::must_some(body.first_mut(), "inner content type") =
+            ContentType::ApplicationData.to_u8();
         tag.copy_from_slice(&Aes128Gcm::new([1; 16]).seal_in_place([2; 12], &header, body));
         let result = cipher.open_record(header, payload, MAX_PLAINTEXT_LEN);
         if len == MAX_INNER_LEN {
@@ -596,13 +597,11 @@ fn record_sequence_exhaustion_leaves_buffers_untouched() {
     assert_eq!(send.seal_record(kind, b"y", 1, &mut wire), Err(RecordError::SequenceOverflow));
     assert_eq!(wire, saved);
     let (head, payload) = wire.split_at_mut(RECORD_HEADER_LEN);
-    let header = (&*head).try_into().unwrap();
+    let header = crate::must_ok((&*head).try_into(), "record header");
     assert_eq!(recv.open_record(header, payload, 1), Ok((kind, 1)));
     let mut replay = saved;
-    assert_eq!(
-        recv.open_record(header, replay.get_mut(RECORD_HEADER_LEN..).unwrap(), 1),
-        Err(RecordError::SequenceOverflow)
-    );
+    let payload = crate::must_some(replay.get_mut(RECORD_HEADER_LEN..), "replay payload");
+    assert_eq!(recv.open_record(header, payload, 1), Err(RecordError::SequenceOverflow));
     assert_eq!(replay, saved);
     assert_eq!((send.seq, recv.seq), (u64::MAX, u64::MAX));
 }

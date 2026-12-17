@@ -9,6 +9,8 @@ use blaze_id::ContentId;
 use blaze_own::{Alloc, DropWith, LenIdx, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
 
 use crate::bytes::{arr, len64, put_u32, put_u64, u32_at, u64_at};
+#[cfg(test)]
+use crate::{must_err, must_ok, must_some};
 use crate::segment::{CellsView, DictView, OwedView, RowView, RowsBytes, RowsView, RunView, SegmentKind};
 use crate::{AnswerError, COMPACT_AT, CellDigest, CellNo, FORMAT, LinesKey, MAX_RUNS, MAX_SEGMENTS, MAX_SUMMARY, Plant, ROOT, ROOT_MAGIC, Serial, TaskId, TreeDigest};
 
@@ -185,10 +187,10 @@ fn root_limits_are_checked_before_following_children() {
     bytes[..4].copy_from_slice(&ROOT_MAGIC);
     bytes[4..8].copy_from_slice(&FORMAT.to_le_bytes());
     bytes[ROOT_HEAD - 4..ROOT_HEAD].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") }));
+    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "summary bytes", cap: must_ok(u64::try_from(MAX_SUMMARY), "summary cap fits in u64") }));
     bytes[ROOT_HEAD - 4..ROOT_HEAD].fill(0);
     bytes[ROOT_HEAD..ROOT_HEAD + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "segments a root", cap: u64::try_from(MAX_SEGMENTS).expect("segment cap fits in u64") }));
+    assert_eq!(refusal(&bytes), Some(AnswerError::Cap { what: "segments a root", cap: must_ok(u64::try_from(MAX_SEGMENTS), "segment cap fits in u64") }));
 
     bytes[ROOT_HEAD..ROOT_HEAD + 4].copy_from_slice(&2u32.to_le_bytes());
     bytes[ROOT_HEAD + 4] = SegmentKind::Owed.as_u8();
@@ -791,13 +793,19 @@ fn a_disordered_posting_slice_names_its_segment() {
 
     let alloc = blaze_own::testing::heap().alloc();
     let mut entries = [(7, 1, 1), (7, 3, 1)];
-    let bytes = with (alloc = alloc) { encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1)) }.unwrap().unwrap();
+    let bytes = with (alloc = alloc) {
+        encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1))
+    };
+    let bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");
     let mut bytes = LinearGuard::new(bytes, |v: CapVec<u8>| v.drop_with(alloc));
     let last = bytes.len() - 4;
     bytes[last..].copy_from_slice(&0u32.to_le_bytes());
-    let run = RunView::open(&bytes, SegmentKind::Run, 5).unwrap();
+    let run = must_ok(RunView::open(&bytes, SegmentKind::Run, 5), "open run");
     assert_eq!(
-        with (alloc = alloc) { summed(SegmentKind::Run, &[(5, run)], 7) }.unwrap_err(),
+        must_err(
+            with (alloc = alloc) { summed(SegmentKind::Run, &[(5, run)], 7) },
+            "reject disordered postings",
+        ),
         AnswerError::Unsorted { segment: 5, section: "matched run slice", at: 1 }
     );
 }
@@ -807,12 +815,12 @@ fn a_disordered_posting_slice_names_its_segment() {
 fn parsed_directory_still_authenticates_and_checks_child_ids() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let child = with (alloc = alloc) { crate::segment::encode_owed(&[0], Serial(1)) }.unwrap();
+    let child = must_ok(with (alloc = alloc) { crate::segment::encode_owed(&[0], Serial(1)) }, "encode child");
     let mut child = LinearGuard::new(child, |v: CapVec<u8>| v.drop_with(alloc));
     let one = SegmentRef::of(SegmentKind::Owed, &child);
     let root = with (alloc = alloc) { encode_root(Serial(1), &TreeDigest::default(), &LinesKey::default(), &[], &[one]) };
     let root = LinearGuard::new(root, |v: CapVec<u8>| v.drop_with(alloc));
-    let parsed = RootView::parse(&root).unwrap();
+    let parsed = must_ok(RootView::parse(&root), "parse root");
     let error = AnswerView::from_root(parsed, |_| Some(&child), Plant::None, heap.shared()).err();
     assert_eq!(error, Some(AnswerError::Bounds { segment: 0, section: "owed task", at: 0 }));
     child[0] ^= 1;
@@ -834,7 +842,7 @@ fn owed_tasks_must_exist_at_their_request_serial() {
     let names = LinearGuard::new(names, |v: CapVec<u8>| v.drop_with(alloc));
     let dictionary = SegmentRef::of(SegmentKind::Dict, &names);
     for (serial, dict_first) in [(Serial(1), true), (Serial(2), true), (Serial(2), false)] {
-        let owed = with (alloc = alloc) { encode_owed(&[0], serial) }.unwrap();
+        let owed = must_ok(with (alloc = alloc) { encode_owed(&[0], serial) }, "encode owed tasks");
         let owed = LinearGuard::new(owed, |v: CapVec<u8>| v.drop_with(alloc));
         let tasks = SegmentRef::of(SegmentKind::Owed, &owed);
         let refs = if dict_first { [dictionary, tasks] } else { [tasks, dictionary] };
@@ -846,7 +854,7 @@ fn owed_tasks_must_exist_at_their_request_serial() {
         if serial == Serial(1) {
             assert_eq!(result.err(), Some(AnswerError::Bounds { segment: 1, section: "owed task", at: 0 }));
         } else {
-            assert!(result.unwrap().is_owed(TaskId(0)));
+            assert!(must_ok(result, "open answer with owed task").is_owed(TaskId(0)));
         }
     }
 }
@@ -874,8 +882,8 @@ fn dictionary_extensions_cannot_reassign_names_or_cells() {
         let next = make(1, add_name);
         let mut view = AnswerView::empty(Plant::None, heap.shared());
         with (alloc = alloc) {
-            view.tables.dicts.push(((1, 1), DictView::open(&first, 1).unwrap()));
-            view.tables.dicts.push(((0, 0), DictView::open(&next, 0).unwrap()));
+            view.tables.dicts.push(((1, 1), must_ok(DictView::open(&first, 1), "open initial dictionary")));
+            view.tables.dicts.push(((0, 0), must_ok(DictView::open(&next, 0), "open dictionary extension")));
         }
         assert_eq!(view.verify(), Err(AnswerError::Unsorted { segment: 0, section, at: 0 }));
     }
@@ -889,18 +897,21 @@ fn later_addition_cannot_hide_an_initial_removal() {
     let alloc = heap.alloc();
     let kind = SegmentKind::Run;
     let make = |sign, serial| {
-        let bytes = with (alloc = alloc) { encode_run(kind, &mut [(0, 0, sign)], RunSums::Request, Plant::None, Serial(serial)) }.unwrap().unwrap();
+        let bytes = with (alloc = alloc) {
+            encode_run(kind, &mut [(0, 0, sign)], RunSums::Request, Plant::None, Serial(serial))
+        };
+        let bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");
         LinearGuard::new(bytes, |v: CapVec<u8>| v.drop_with(alloc))
     };
     let add = make(1, 2);
     let remove = make(-1, 1);
     let mut view = AnswerView::empty(Plant::None, heap.shared());
     view.tasks = 1;
-    with (alloc = alloc) { view.tables.runs.push((0, RunView::open(&add, kind, 0).unwrap())); }
+    with (alloc = alloc) { view.tables.runs.push((0, must_ok(RunView::open(&add, kind, 0), "open addition"))); }
     assert_eq!(view.verify(), Err(AnswerError::Bounds { segment: 0, section: "run key or task", at: 0 }));
     view.cell_count = 1;
     assert_eq!(view.verify(), Ok(()));
-    with (alloc = alloc) { view.tables.runs.push((1, RunView::open(&remove, kind, 1).unwrap())); }
+    with (alloc = alloc) { view.tables.runs.push((1, must_ok(RunView::open(&remove, kind, 1), "open removal"))); }
     assert_eq!(view.verify(), Err(AnswerError::ReadersSum { kind, cell: CellNo(0), task: TaskId(0), sum: -1 }));
 }
 
@@ -935,14 +946,15 @@ fn a_row_cannot_define_another_tasks_cell() {
     let bytes = with (alloc = alloc) {
         rows.push(head, 0, &[0; 4], core::iter::once((0, [1; 32])));
         rows.encode(Serial(1))
-    }.unwrap();
+    };
+    let bytes = must_ok(bytes, "encode rows");
     let bytes = LinearGuard::new(bytes, |v: CapVec<u8>| v.drop_with(alloc));
     let mut view = AnswerView::empty(Plant::None, heap.shared());
     view.tasks = 2;
     view.cell_count = 1;
     with (alloc = alloc) {
-        view.tables.dicts.push(((1, 1), DictView::open(&names, 1).unwrap()));
-        view.tables.rows.push((0, RowsView::open(&bytes, 0).unwrap()));
+        view.tables.dicts.push(((1, 1), must_ok(DictView::open(&names, 1), "open dictionary")));
+        view.tables.rows.push((0, must_ok(RowsView::open(&bytes, 0), "open rows")));
     }
     assert_eq!(view.verify(), Err(AnswerError::NotDefiner { task: TaskId(1), cell: CellNo(0) }));
 }

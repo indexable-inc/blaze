@@ -273,7 +273,7 @@ mod tests {
         let mut roots = RootCertStore::empty();
         assert_eq!(roots.remaining_der, blaze_core::trust::MOST_FILE);
         // Exercise the last certificate without building a full-sized bundle.
-        roots.remaining_der = u64::try_from(der.len()).unwrap();
+        roots.remaining_der = crate::must_ok(u64::try_from(der.len()), "DER length fits in the root budget");
         assert!(roots.add_der(b"invalid").is_err());
         assert!(roots.add_der(&der).is_ok());
         assert_eq!(roots.remaining_der, 0);

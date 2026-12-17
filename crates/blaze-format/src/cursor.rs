@@ -468,7 +468,14 @@ pub trait Put {
     /// `bytes` as they are, no length.
     fn put_bytes(&mut self, bytes: &[u8]);
     /// A `u32` length, then `bytes`. Panics past `u32::MAX` bytes: the format can't say so.
-    fn put_bytes_u32(&mut self, bytes: &[u8]);
+    #[inline]
+    fn put_bytes_u32(&mut self, bytes: &[u8]) {
+        let Ok(len) = u32::try_from(bytes.len()) else {
+            panic!("at most u32::MAX bytes behind a u32 length");
+        };
+        self.put_u32(len);
+        self.put_bytes(bytes);
+    }
     /// A `u64` length, then `bytes`.
     fn put_bytes_u64(&mut self, bytes: &[u8]);
     /// An unsigned LEB128 length, then `bytes`.
@@ -547,13 +554,6 @@ impl Put for std::vec::Vec<u8> {
 
     #[inline]
     fn put_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-
-    #[inline]
-    fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len()).expect("at most u32::MAX bytes behind a u32 length");
-        self.put_u32(len);
         self.extend_from_slice(bytes);
     }
 
@@ -656,14 +656,6 @@ mod own {
 
         #[inline]
         fn put_bytes(&mut self, bytes: &[u8]) {
-            self.extend_from_slice(bytes);
-        }
-
-        #[inline]
-        fn put_bytes_u32(&mut self, bytes: &[u8]) {
-            let len =
-                u32::try_from(bytes.len()).expect("at most u32::MAX bytes behind a u32 length");
-            self.put_u32(len);
             self.extend_from_slice(bytes);
         }
 

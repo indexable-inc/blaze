@@ -15,6 +15,7 @@ use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls, 
 
 use crate::{
     Error, Event, Field, Kind, Limits, Links, Make, PathWhy, PlantedReader, PlantedWriter, TarPlant, Why,
+    must_err, must_ok, must_some,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -75,7 +76,7 @@ fn read_all(
                     bytes: StdVec::new(),
                 }),
                 Some(Event::Data { bytes, .. }) => {
-                    got.last_mut().expect("data after an entry").bytes.extend_from_slice(bytes);
+                    must_some(got.last_mut(), "data after an entry").bytes.extend_from_slice(bytes);
                 }
             }
         }
@@ -109,11 +110,11 @@ fn entries(tape: &Tape, shape: Shape) -> Entries {
         let depth = tape.int_in(0usize..=shape.most_depth, "depth");
         let mut path = String::new();
         for d in 0..depth {
-            let len = *tape.pick(&[1usize, 8, 40, 99, 160], "dir len").expect("lens");
+            let len = *must_some(tape.pick(&[1usize, 8, 40, 99, 160], "dir len"), "lens");
             path.push_str(&"d".repeat(len));
             path.push_str(&format!("{d}/"));
         }
-        let len = *tape.pick(&[1usize, 30, 99, 100, 101, 200], "name len").expect("lens");
+        let len = *must_some(tape.pick(&[1usize, 30, 99, 100, 101, 200], "name len"), "lens");
         path.push_str(&"f".repeat(len));
         path.push_str(&format!("{i}"));
         match tape.below(4, "make") {
@@ -129,9 +130,9 @@ fn write_all(entries: &[(String, Make<'_>, StdVec<u8>)], plant: impl Planted<Tar
     let mut w = PlantedWriter::new_planted(plant);
     let mut out = Vec::new_in(heap());
     for (path, make, bytes) in entries {
-        w.entry(path, *make, bytes, &mut out).expect("written");
+        must_ok(w.entry(path, *make, bytes, &mut out), "written");
     }
-    w.finish(&mut out).expect("finished");
+    must_ok(w.finish(&mut out), "finished");
     out
 }
 
@@ -227,8 +228,8 @@ fn round_trip(tape: &Tape, plant: impl Planted<TarPlant>) -> Result<(), Broken<T
         let path = path.to_str().unwrap_or("").trim_end_matches('/').to_owned();
         // The generator emits only contiguous files and directories. Use the
         // reference reader's payload boundaries, including any PAX overrides.
-        let start = usize::try_from(entry.raw_file_position()).expect("offset in the generated archive");
-        let len = usize::try_from(entry.size()).expect("generated entry size");
+        let start = must_ok(usize::try_from(entry.raw_file_position()), "offset in the generated archive");
+        let len = must_ok(usize::try_from(entry.size()), "generated entry size");
         let bytes = archive.get(start..).and_then(|tail| tail.get(..len));
         if want.get(n).map_or(true, |w| w.path != path || Some(w.bytes.as_slice()) != bytes) {
             return Err(Broken::Oracle(TripBroken::ReferenceDiffers { entry: n, path }));
@@ -261,10 +262,10 @@ fn reads_what_the_reference_writes() {
         header.set_size(data.len().widen_to::<u64>());
         header.set_mode(0o644);
         header.set_entry_type(tar::EntryType::Regular);
-        builder.append_data(&mut header, path, data).expect("the reference writes");
+        must_ok(builder.append_data(&mut header, path, data), "the reference writes");
     }
-    let archive = builder.into_inner().expect("the reference finishes");
-    let got = read_all(&archive, LIMITS, &[], NoPlant).expect("read");
+    let archive = must_ok(builder.into_inner(), "the reference finishes");
+    let got = must_ok(read_all(&archive, LIMITS, &[], NoPlant), "read");
     assert_eq!(got.len(), 2);
     assert_eq!(got[0].path, "pkg-1.0.0/Cargo.toml");
     assert_eq!(got[1].path, long);
@@ -344,7 +345,7 @@ fn every_escape_is_refused() {
     for extension in [raw(b'K', b"n", b"", b"../x\0"), raw(b'x', b"n", b"", b"17 linkpath=../x\n")] {
         assert_eq!(refused(&[extension, raw(b'2', b"a/b/l", b"x", b"")], LIMITS), Why::TargetEscapes);
     }
-    let got = read_all(&archive(&[raw(b'2', b"a/b/l", b"./c", b"")]), LIMITS, &[], NoPlant).expect("inside");
+    let got = must_ok(read_all(&archive(&[raw(b'2', b"a/b/l", b"./c", b"")]), LIMITS, &[], NoPlant), "inside");
     assert_eq!(got[0].what, "symlink a/b/c");
 }
 
@@ -365,7 +366,7 @@ fn symlink_aliases_guard_both_header_orders_without_lending_hard_link_identity()
     let hard = || raw(b'1', b"h", b"pkg/file", b"");
     assert_eq!(refused(&[file(b"Pkg/File"), hard()], LIMITS), Why::HardLinkTarget);
     let valid = archive(&[file(b"Pkg/File"), file(b"pkg/file"), hard()]);
-    assert_eq!(read_all(&valid, LIMITS, &[], NoPlant).expect("exact spellings").len(), 3);
+    assert_eq!(must_ok(read_all(&valid, LIMITS, &[], NoPlant), "exact spellings").len(), 3);
 }
 
 #[test]
@@ -405,18 +406,18 @@ fn writer_refuses_to_discard_data_and_keeps_pax_base_fields_valid() {
     let mut writer = crate::Writer::new();
     let mut out = Vec::new_in(heap());
     for make in [Make::Dir, Make::Symlink { target: "x" }] {
-        let err = writer.entry("p", make, b"x", &mut out).expect_err("non-file data");
+        let err = must_err(writer.entry("p", make, b"x", &mut out), "non-file data");
         assert_eq!(err.why, crate::WriteWhy::Size { declared: 0, written: 1 });
         assert!(out.is_empty());
     }
     let path = format!("{}é", "p".repeat(99));
     let target = format!("{}é", "t".repeat(99));
-    writer.entry(&path, Make::Symlink { target: &target }, &[], &mut out).expect("long link");
-    writer.finish(&mut out).expect("end");
+    must_ok(writer.entry(&path, Make::Symlink { target: &target }, &[], &mut out), "long link");
+    must_ok(writer.finish(&mut out), "end");
     let base = &out[1024..1536];
     assert!(core::str::from_utf8(&base[..100]).is_ok());
     assert!(core::str::from_utf8(&base[157..257]).is_ok());
-    let got = read_all(&out, LIMITS, &[1, 512, 513], NoPlant).expect("pax overrides both");
+    let got = must_ok(read_all(&out, LIMITS, &[1, 512, 513], NoPlant), "pax overrides both");
     assert_eq!(got[0].path, path);
     assert_eq!(got[0].what, format!("symlink {target}"));
 }
@@ -427,22 +428,28 @@ fn failed_growth_releases_pax_buffers_and_component_keys() {
 
     let path = format!("Pkg/{}", "A".repeat(160));
     let target = "target".repeat(20);
-    every_failure(&heap(), |alloc| {
-        let mut out = Vec::new_in(alloc);
-        crate::Writer::new().entry(&path, Make::Symlink { target: &target }, &[], &mut out)
-    }).expect("writer releases scratch on every refusal");
+    must_ok(
+        every_failure(&heap(), |alloc| {
+            let mut out = Vec::new_in(alloc);
+            crate::Writer::new().entry(&path, Make::Symlink { target: &target }, &[], &mut out)
+        }),
+        "writer releases scratch on every refusal",
+    );
 
     let archive = archive(&[
         raw(b'L', b"long", b"", path.as_bytes()),
         raw(b'K', b"link", b"", target.as_bytes()),
         raw(b'2', b"base", b".", b""),
     ]);
-    every_failure(&heap(), |alloc| {
-        let mut reader = crate::Reader::new_in(LIMITS, alloc);
-        let step = reader.step(&archive)?;
-        assert!(matches!(step.event, Some(Event::Entry(entry)) if entry.path == path.as_str()));
-        Ok::<(), Error>(())
-    }).expect("reader releases pending names and trie keys on every refusal");
+    must_ok(
+        every_failure(&heap(), |alloc| {
+            let mut reader = crate::Reader::new_in(LIMITS, alloc);
+            let step = reader.step(&archive)?;
+            assert!(matches!(step.event, Some(Event::Entry(entry)) if entry.path == path.as_str()));
+            Ok::<(), Error>(())
+        }),
+        "reader releases pending names and trie keys on every refusal",
+    );
 }
 
 #[test]
@@ -452,7 +459,7 @@ fn metadata_must_have_one_unambiguous_consumer() {
     for (kind, why) in [(b'L', Why::Path(too_long)), (b'K', Why::Target(too_long))] {
         let header = raw(kind, b"n", b"", b"abcd");
         let mut reader = crate::Reader::new_in(short, heap());
-        assert_eq!(reader.step(&header[..512]).expect_err("length alone exceeds bound").why, why);
+        assert_eq!(must_err(reader.step(&header[..512]), "length alone exceeds bound").why, why);
     }
     let pax = |data: &[u8]| raw(b'x', b"pax", b"", data);
     let file = || raw(b'0', b"f", b"", b"");
@@ -472,7 +479,7 @@ fn metadata_must_have_one_unambiguous_consumer() {
         raw(b'0', b"f", b"", b"ab"),
         file(),
     ]);
-    let got = read_all(&valid, LIMITS, &[511, 1, 2], NoPlant).expect("global comment and local overrides");
+    let got = must_ok(read_all(&valid, LIMITS, &[511, 1, 2], NoPlant), "global comment and local overrides");
     assert_eq!(got[0].path, "x");
     assert_eq!(got[0].bytes, b"a");
     assert_eq!(got[1].path, "f");
@@ -496,7 +503,7 @@ fn signed_legacy_checksum_counts_non_ascii_bytes_as_i8() {
     file[148..156].fill(b' ');
     let sum: i32 = file[..512].iter().map(|&b| i32::from(i8::from_ne_bytes([b]))).sum();
     file[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
-    let got = read_all(&archive(&[file]), LIMITS, &[], NoPlant).expect("signed legacy checksum");
+    let got = must_ok(read_all(&archive(&[file]), LIMITS, &[], NoPlant), "signed legacy checksum");
     assert_eq!(got[0].path, "é");
 }
 
@@ -522,7 +529,7 @@ fn directory_obligations_survive_header_order() {
         raw(b'2', b"d/xy", b"x/child", b""),
         raw(b'1', b"alias", b"./d/x/child", b""),
     ]);
-    let got = read_all(&valid, LIMITS, &[1, 511, 12], NoPlant).expect("directory after child, distinct sibling");
+    let got = must_ok(read_all(&valid, LIMITS, &[1, 511, 12], NoPlant), "directory after child, distinct sibling");
     assert_eq!(got[2].what, "symlink d/x/child");
     assert_eq!(got[3].what, "hardlink d/x/child");
 }
@@ -532,13 +539,15 @@ fn shared_link_prefixes_stay_distinct_across_index_growth() {
     let mut out = Vec::new_in(heap());
     let mut writer = crate::Writer::new();
     for i in (0..1024).rev() {
-        writer.entry(&format!("pkg/l{i}"), Make::Symlink { target: "lib/tool" }, &[], &mut out)
-            .expect("sibling link");
+        must_ok(
+            writer.entry(&format!("pkg/l{i}"), Make::Symlink { target: "lib/tool" }, &[], &mut out),
+            "sibling link",
+        );
     }
-    writer.entry("pkg/l1024", Make::File { exec: false }, b"x", &mut out).expect("distinct name");
-    writer.entry("pkg/lib", Make::Symlink { target: "other" }, &[], &mut out).expect("late link");
-    writer.finish(&mut out).expect("finish");
-    let error = read_all(&out, LIMITS, &[511, 1, 513], NoPlant).expect_err("shared target directory");
+    must_ok(writer.entry("pkg/l1024", Make::File { exec: false }, b"x", &mut out), "distinct name");
+    must_ok(writer.entry("pkg/lib", Make::Symlink { target: "other" }, &[], &mut out), "late link");
+    must_ok(writer.finish(&mut out), "finish");
+    let error = must_err(read_all(&out, LIMITS, &[511, 1, 513], NoPlant), "shared target directory");
     assert_eq!(error.entry, 1025);
     assert_eq!(error.why, Why::UnderTarget);
 }
@@ -562,7 +571,7 @@ fn hard_links_require_a_prior_file_and_unambiguous_names() {
 #[test]
 fn a_refused_link_cannot_be_followed_by_a_successful_finish() {
     let mut reader = crate::Reader::new_in(LIMITS, heap());
-    let error = reader.step(&raw(b'2', b"l", b"../x", b"")).expect_err("escapes");
+    let error = must_err(reader.step(&raw(b'2', b"l", b"../x", b"")), "escapes");
     assert_eq!(error.why, Why::TargetEscapes);
     assert_eq!(reader.step(&[0; 1024]), Err(error));
     assert_eq!(reader.finish(), Err(error));
@@ -572,13 +581,13 @@ fn a_refused_link_cannot_be_followed_by_a_successful_finish() {
 fn a_short_entry_stays_open_until_all_its_bytes_arrive() {
     let mut writer = crate::Writer::new();
     let mut out = Vec::new_in(heap());
-    writer.begin("x", Make::File { exec: false }, 1, &mut out).expect("header");
-    assert_eq!(writer.end(&mut out).expect_err("short").why, crate::WriteWhy::Size { declared: 1, written: 0 });
-    assert_eq!(writer.finish(&mut out).expect_err("still open").why, crate::WriteWhy::Order);
-    writer.data(b"x", &mut out).expect("complete the file");
-    writer.end(&mut out).expect("pad");
-    writer.finish(&mut out).expect("finish");
-    assert_eq!(read_all(&out, LIMITS, &[], NoPlant).expect("valid")[0].bytes.as_slice(), b"x");
+    must_ok(writer.begin("x", Make::File { exec: false }, 1, &mut out), "header");
+    assert_eq!(must_err(writer.end(&mut out), "short").why, crate::WriteWhy::Size { declared: 1, written: 0 });
+    assert_eq!(must_err(writer.finish(&mut out), "still open").why, crate::WriteWhy::Order);
+    must_ok(writer.data(b"x", &mut out), "complete the file");
+    must_ok(writer.end(&mut out), "pad");
+    must_ok(writer.finish(&mut out), "finish");
+    assert_eq!(must_ok(read_all(&out, LIMITS, &[], NoPlant), "valid")[0].bytes.as_slice(), b"x");
 }
 
 /// The escape oracle's invariants: a hostile archive is refused.
@@ -674,8 +683,10 @@ fn format_faults_are_refused() {
     assert_eq!(refused(&[raw(b'0', b"f", b"", b"xyz")], small), Why::EntryOver { size: 3, most: 2 });
     assert_eq!(refused(&[raw(b'L', b"././@LongLink", b"", b"0123456789\0")], small), Why::MetaOver { size: 11, most: 8 });
     // The error names its entry: the second, at byte 1024.
-    let e = read_all(&archive(&[raw(b'0', b"ok", b"", b"x"), raw(b'0', b"../bad", b"", b"")]), LIMITS, &[], NoPlant)
-        .expect_err("refused");
+    let e = must_err(
+        read_all(&archive(&[raw(b'0', b"ok", b"", b"x"), raw(b'0', b"../bad", b"", b"")]), LIMITS, &[], NoPlant),
+        "refused",
+    );
     assert_eq!((e.entry, e.at, e.name.bytes()), (1, 1024, &b"../bad"[..]));
 }
 
@@ -793,9 +804,9 @@ fn headers(archive: &[u8]) -> StdVec<(u8, u64)> {
         if block.iter().all(|&b| b == 0) {
             break;
         }
-        let size = crate::read::number(&block[124..136], Field::Size).expect("our writer's size field");
+        let size = must_ok(crate::read::number(&block[124..136], Field::Size), "our writer's size field");
         out.push((block[156], size));
-        let len = usize::try_from(size).expect("generated entry fits in memory");
+        let len = must_ok(usize::try_from(size), "generated entry fits in memory");
         let blocks = len / 512 + if len % 512 == 0 { 0 } else { 1 };
         at += 512 + blocks * 512;
     }

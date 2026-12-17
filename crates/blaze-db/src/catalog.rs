@@ -892,15 +892,20 @@ fn read_u64_le_unchecked(src: &[u8], off: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use blaze_own::testing::TestHeap;
-    use blaze_sql::schema::Column;
+    use super::{
+        CAT_HEADER_LEN, Catalog, catalog_page_tag, copy_into, decode_catalog_stream,
+        encode_catalog_page, encode_catalog_stream, verify_catalog_page,
+    };
+    use blaze_own::{Erased, String, testing::TestHeap};
+    use blaze_sql::desc::Storage;
+    use blaze_sql::schema::{Column, Schema, Table};
+    use crate::{DbError, PageRef, Pager, must_ok};
 
     #[test]
     fn ambiguous_columns_roll_back_schema_registration() {
         let mut cat = Catalog::empty(TestHeap);
         let existing = Table { name: "existing", columns: &[] };
-        cat.create_table(&existing, TestHeap).unwrap();
+        must_ok(cat.create_table(&existing, TestHeap), "create table");
         let column = Column {
             name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
             nullable: false, primary_key: false,
@@ -919,10 +924,12 @@ mod tests {
     fn column_reservation_cannot_borrow_the_next_table_header() {
         let mut cat = Catalog::empty(TestHeap);
         for name in ["a", "b"] {
-            cat.create_table(&Table { name, columns: &[] }, TestHeap).unwrap();
+            must_ok(cat.create_table(&Table { name, columns: &[] }, TestHeap), "create table");
         }
         let heap = Erased::new(TestHeap);
-        let mut stream = with (alloc = heap.handle()) { encode_catalog_stream(&cat).unwrap() };
+        let mut stream = with (alloc = heap.handle()) {
+            must_ok(encode_catalog_stream(&cat), "encode catalog stream")
+        };
         let first_column_count = 14 + 4 + 1 + PageRef::LEN + 8 + 5;
         stream[first_column_count] = 1;
         assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
@@ -931,12 +938,13 @@ mod tests {
 
     #[test]
     fn catalog_refuses_tree_roots_on_metadata_or_free_pages() {
-        let mut pager = Pager::format(bstd::storage::SimBlockVol::<8, 8>::new(), TestHeap).unwrap();
+        let mut pager =
+            must_ok(Pager::format(bstd::storage::SimBlockVol::<8, 8>::new(), TestHeap), "format");
         let mut cat = Catalog::empty(TestHeap);
-        cat.create_table(&Table { name: "t", columns: &[] }, TestHeap).unwrap();
+        must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         for target in [0, 1, 2] {
-            pager.begin_tx().unwrap();
-            let pba = pager.alloc_page().unwrap();
+            must_ok(pager.begin_tx(), "begin tx");
+            let pba = must_ok(pager.alloc_page(), "alloc page");
             let txg = pager.active_txg();
             cat.tables[0].root_pba = match target {
                 0 => PageRef { pba, txg, tag: 7 },
@@ -944,21 +952,25 @@ mod tests {
                 _ => PageRef { pba: 7, txg, tag: 7 },
             };
             let heap = Erased::new(TestHeap);
-            let stream = with (alloc = heap.handle()) { encode_catalog_stream(&cat).unwrap() };
+            let stream = with (alloc = heap.handle()) {
+                must_ok(encode_catalog_stream(&cat), "encode catalog stream")
+            };
             let (root, block) = encode_catalog_page(pba, PageRef::EMPTY, txg, stream.as_slice());
-            pager.write_page(root, block).unwrap();
-            pager.set_catalog_root(root, cat.schema_hash()).unwrap();
+            must_ok(pager.write_page(root, block), "write page");
+            must_ok(pager.set_catalog_root(root, cat.schema_hash()), "set catalog root");
             assert!(Catalog::load(&mut pager, root, TestHeap).is_err());
-            pager.rollback_tx().unwrap();
+            must_ok(pager.rollback_tx(), "rollback tx");
         }
     }
 
     #[test]
     fn index_count_cannot_reuse_table_bytes() {
         let mut cat = Catalog::empty(TestHeap);
-        cat.create_table(&Table { name: "t", columns: &[] }, TestHeap).unwrap();
+        must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         let heap = Erased::new(TestHeap);
-        let mut stream = with (alloc = heap.handle()) { encode_catalog_stream(&cat).unwrap() };
+        let mut stream = with (alloc = heap.handle()) {
+            must_ok(encode_catalog_stream(&cat), "encode catalog stream")
+        };
         stream[10] = 1;
         assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
             Err(DbError::CorruptCatalog { reason: "index count exceeds remaining catalog bytes" })));
@@ -976,9 +988,11 @@ mod tests {
             Err(DbError::CorruptPage { reason: "nonzero catalog padding", .. })));
 
         let mut cat = Catalog::empty(TestHeap);
-        cat.create_table(&Table { name: "t", columns: &[] }, TestHeap).unwrap();
+        must_ok(cat.create_table(&Table { name: "t", columns: &[] }, TestHeap), "create table");
         let heap = Erased::new(TestHeap);
-        let mut stream = with (alloc = heap.handle()) { encode_catalog_stream(&cat).unwrap() };
+        let mut stream = with (alloc = heap.handle()) {
+            must_ok(encode_catalog_stream(&cat), "encode catalog stream")
+        };
         let unused_index = 14 + 4 + 1 + PageRef::LEN + 8 + 1;
         stream[unused_index] = 1;
         assert!(matches!(decode_catalog_stream(stream.as_slice(), 1, TestHeap, |_| Ok(())),
@@ -992,11 +1006,13 @@ mod tests {
             name: "id", storage: Storage::Integer, rust: Storage::Integer.plain(),
             nullable: false, primary_key: true,
         };
-        cat.create_table(&Table { name: "t", columns: &[column] }, TestHeap).unwrap();
-        cat.create_index("ix", "T", "ID", false, TestHeap).unwrap();
+        must_ok(cat.create_table(&Table { name: "t", columns: &[column] }, TestHeap), "create table");
+        must_ok(cat.create_index("ix", "T", "ID", false, TestHeap), "create index");
         let decode = |cat: &Catalog<TestHeap>| {
             let heap = Erased::new(TestHeap);
-            let bytes = with (alloc = heap.handle()) { encode_catalog_stream(cat).unwrap() };
+            let bytes = with (alloc = heap.handle()) {
+                must_ok(encode_catalog_stream(cat), "encode catalog stream")
+            };
             decode_catalog_stream(bytes.as_slice(), 1, TestHeap, |_| Ok(()))
         };
         assert!(decode(&cat).is_ok());
@@ -1018,7 +1034,7 @@ mod tests {
         assert!(decode(&cat).is_err());
         cat.indexes[0].root_pba.pba = 4;
         assert!(decode(&cat).is_ok());
-        cat.create_table(&Table { name: "u", columns: &[column] }, TestHeap).unwrap();
+        must_ok(cat.create_table(&Table { name: "u", columns: &[column] }, TestHeap), "create table");
         cat.tables[1].name = String::from_str_in("T", TestHeap);
         assert!(decode(&cat).is_err());
     }

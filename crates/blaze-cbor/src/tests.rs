@@ -12,7 +12,7 @@ use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Planted, Point, PointId,
 
 use crate::{
     CborPlant, Decoder, Encoder, Error, Event, Head, Limits, Reader, StreamError, StreamWhat, major,
-    read_in, to_vec_in, why, write_into_planted,
+    must_err, must_ok, read_in, to_vec_in, why, write_into_planted,
 };
 
 fn test_bytes<'a>(capacity: usize) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a> using alloc: Alloc<'a> {
@@ -26,7 +26,7 @@ fn hex<'a>(text: &str, alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u8>, impl FnOnc
         let len = digits.len() / 2;
         let mut bytes = test_bytes(len);
         bytes.resize(len, 0);
-        blaze_hex::decode_into(&digits, &mut bytes).unwrap();
+        assert_eq!(blaze_hex::decode_into(&digits, &mut bytes), Ok(len));
         bytes
     }
 }
@@ -58,7 +58,7 @@ fn map_value<'a, const N: usize>(alloc: Alloc<'a>, entries: [(&str, Value<Alloc<
 /// as the same bytes.
 #[test]
 fn appendix_a_reads_and_writes_back() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let ints: &[(&str, Value<Alloc<'_>>)] = &[
@@ -134,7 +134,7 @@ fn appendix_a_reads_and_writes_back() {
 /// Appendix A's vectors that have no `Value` or break the deterministic rules: refused, by name.
 #[test]
 fn appendix_a_outside_the_rules_is_refused() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let cases: &[(&str, usize, &str)] = &[
@@ -171,7 +171,7 @@ fn appendix_a_outside_the_rules_is_refused() {
 /// Each rule of RFC 8949 4.2.1, a canonical input read and a non-canonical one refused.
 #[test]
 fn each_deterministic_rule_refuses_its_breach() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     // Shortest heads: numbers, and every length's head.
@@ -214,15 +214,24 @@ fn each_deterministic_rule_refuses_its_breach() {
 
 #[test]
 fn bounds_are_parameters_and_refused() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let limits = Limits { most_depth: 2, ..Limits::DEFAULT };
     assert!(read_in(&hex("818100", alloc), limits, alloc).is_ok());
-    assert_eq!(read_in(&hex("81818100", alloc), limits, alloc).unwrap_err(), Error { at: 2, why: why::TOO_DEEP });
-    assert_eq!(read_in(&hex("a1616181a0", alloc), limits, alloc).unwrap_err(), Error { at: 4, why: why::TOO_DEEP });
+    assert_eq!(
+        must_err(read_in(&hex("81818100", alloc), limits, alloc), "enforce read limit"),
+        Error { at: 2, why: why::TOO_DEEP },
+    );
+    assert_eq!(
+        must_err(read_in(&hex("a1616181a0", alloc), limits, alloc), "enforce read limit"),
+        Error { at: 4, why: why::TOO_DEEP },
+    );
     let limits = Limits { most_bytes: 2, ..Limits::DEFAULT };
-    assert_eq!(read_in(&hex("1903e8", alloc), limits, alloc).unwrap_err(), Error { at: 0, why: why::TOO_LARGE });
+    assert_eq!(
+        must_err(read_in(&hex("1903e8", alloc), limits, alloc), "enforce read limit"),
+        Error { at: 0, why: why::TOO_LARGE },
+    );
     // A length is checked against the input before anything is sized by it.
     assert_eq!(refused("9affffffff00", alloc), Error { at: 0, why: why::ARRAY_PAST_INPUT });
     assert_eq!(refused("baffffffff00", alloc), Error { at: 0, why: why::MAP_PAST_INPUT });
@@ -241,7 +250,7 @@ fn bounds_are_parameters_and_refused() {
 /// offset and reason. The control: a key out of order, refused at its offset by name.
 #[test]
 fn check_agrees_with_the_reader() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let inputs = [
@@ -283,16 +292,16 @@ fn nested<'a>(n: usize, alloc: Alloc<'a>) -> LinearGuard<cap::Vec<u8>, impl FnOn
 
 #[test]
 fn deep_nesting_reads_writes_copies_and_drops() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     for (n, limits) in [(128, Limits::DEFAULT), (1_000_000, Limits { most_depth: 1_000_000, ..Limits::DEFAULT })] {
         let bytes = nested(n, alloc);
-        let value = read_in(&bytes, limits, alloc).unwrap();
+        let value = must_ok(read_in(&bytes, limits, alloc), "read nested value");
         assert_eq!(to_vec_in(&value, alloc).as_slice(), bytes.as_slice(), "write(read(bytes)) is the bytes");
         let copy = value.copy_in(alloc);
         assert_eq!(to_vec_in(&copy, alloc).as_slice(), bytes.as_slice(), "the copy writes the same");
-        assert_eq!(read_in(&nested(n + 1, alloc), limits, alloc).unwrap_err().why, why::TOO_DEEP);
+        assert_eq!(must_err(read_in(&nested(n + 1, alloc), limits, alloc), "enforce read limit").why, why::TOO_DEEP);
         drop(value);
         drop(copy);
     }
@@ -301,7 +310,7 @@ fn deep_nesting_reads_writes_copies_and_drops() {
 /// The field reader blaze-watch's records are read with, as it was moved.
 #[test]
 fn the_field_reader_reads_records() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let mut out = Vec::new_in(alloc);
@@ -311,13 +320,13 @@ fn the_field_reader_reads_records() {
     crate::bytes(&mut out, &[7; 32]);
     crate::boolean(&mut out, true);
     let mut r = Reader::new(out.as_slice());
-    r.array_of(4).unwrap();
-    assert_eq!(r.uint_most(1000, "too many").unwrap(), 500);
+    assert_eq!(r.array_of(4), Ok(()));
+    assert_eq!(r.uint_most(1000, "too many"), Ok(500));
     assert_eq!(r.text(3, "a name past three bytes"), Err(Error { at: 4, why: "a name past three bytes" }));
-    assert_eq!(r.text(64, "a name past 64 bytes").unwrap(), "name");
-    assert_eq!(r.fixed::<32>().unwrap(), [7; 32]);
-    assert!(r.boolean().unwrap());
-    r.end().unwrap();
+    assert_eq!(r.text(64, "a name past 64 bytes"), Ok("name"));
+    assert_eq!(r.fixed::<32>(), Ok([7; 32]));
+    assert_eq!(r.boolean(), Ok(true));
+    assert_eq!(r.end(), Ok(()));
     let mut r = Reader::new(out.as_slice());
     assert_eq!(r.array_of(3), Err(Error { at: 0, why: why::RECORD_LENGTH }));
     assert_eq!(Head::new(major::TEXT, 300).as_bytes(), [0x79, 0x01, 0x2c]);
@@ -336,12 +345,12 @@ fn field_lengths_require_whole_pairs_and_checked_ranges() {
     assert_eq!(r.map(1, "cap"), Ok(1));
     assert_eq!(r.take(usize::MAX), Err(Error { at: 1, why: why::END_IN_VALUE }));
     assert_eq!(r.at(), 1);
-    assert_eq!(r.take(2).unwrap(), &[0, 1]);
+    assert_eq!(r.take(2), Ok([0, 1].as_slice()));
 }
 
 #[test]
 fn dense_containers_share_one_value_budget() {
-    let frame = Frame::with_reserve(16usize << 20, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(16usize << 20, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let most = Limits::MOST_VALUES;
@@ -356,7 +365,7 @@ fn dense_containers_share_one_value_budget() {
         }
         let error = Error { at: 0, why: why::TOO_MANY_VALUES };
         assert_eq!(crate::check(bytes.as_slice(), Limits::DEFAULT, alloc), Err(error));
-        assert_eq!(read_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap_err(), error);
+        assert_eq!(must_err(read_in(bytes.as_slice(), Limits::DEFAULT, alloc), "enforce read limit"), error);
     }
 
     // [ {"": 0}, [0, ...] ] uses four slots before the inner list's children.
@@ -369,12 +378,13 @@ fn dense_containers_share_one_value_budget() {
             let end = bytes.len() + len;
             bytes.resize(end, 0);
         }
-        let mut decoder = Decoder::new_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap();
+        let mut decoder = must_ok(Decoder::new_in(bytes.as_slice(), Limits::DEFAULT, alloc), "create decoder");
         for _ in 0..5 {
-            assert!(decoder.next().unwrap().is_some());
+            assert!(must_ok(decoder.next(), "decode event").is_some());
         }
         if len == most - 4 {
-            assert_eq!(decoder.next().unwrap().unwrap().event, Event::StartList { len });
+            let event = must_ok(decoder.next(), "decode inner list").map(|item| item.event);
+            assert_eq!(event, Some(Event::StartList { len }));
         } else {
             let error = Error { at: 4, why: why::TOO_MANY_VALUES };
             for _ in 0..2 {
@@ -382,7 +392,7 @@ fn dense_containers_share_one_value_budget() {
                 assert_eq!(decoder.at(), error.at);
             }
             assert_eq!(crate::check(bytes.as_slice(), Limits::DEFAULT, alloc), Err(error));
-            assert_eq!(read_in(bytes.as_slice(), Limits::DEFAULT, alloc).unwrap_err(), error);
+            assert_eq!(must_err(read_in(bytes.as_slice(), Limits::DEFAULT, alloc), "enforce read limit"), error);
         }
     }
 }
@@ -396,7 +406,7 @@ fn allocation_refusal_preserves_the_item_offset() {
         assert_eq!(crate::check(&bytes, Limits::DEFAULT, &storage), Ok(()));
         assert_eq!(read_in(&bytes, Limits::DEFAULT, &storage).map(drop), Err(error));
     }
-    let mut decoder = Decoder::new_in(&[0x81, 0], Limits::DEFAULT, &storage).unwrap();
+    let mut decoder = must_ok(Decoder::new_in(&[0x81, 0], Limits::DEFAULT, &storage), "create decoder");
     for _ in 0..2 {
         assert_eq!(decoder.next(), Err(error));
         assert_eq!(decoder.at(), 0);
@@ -405,7 +415,7 @@ fn allocation_refusal_preserves_the_item_offset() {
 
 #[test]
 fn maximal_lengths_fail_before_reservation() {
-    let frame = Frame::with_reserve(1usize << 20, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(1usize << 20, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     for (major, why) in [
@@ -417,13 +427,13 @@ fn maximal_lengths_fail_before_reservation() {
         let head = Head::new(major, u64::MAX);
         let error = Error { at: 0, why };
         assert_eq!(crate::check(head.as_bytes(), Limits::DEFAULT, alloc), Err(error));
-        assert_eq!(read_in(head.as_bytes(), Limits::DEFAULT, alloc).unwrap_err(), error);
+        assert_eq!(must_err(read_in(head.as_bytes(), Limits::DEFAULT, alloc), "enforce read limit"), error);
     }
 }
 
 #[test]
 fn rejected_values_do_not_advance_the_stream() {
-    let frame = Frame::with_reserve(1usize << 20, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(1usize << 20, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     for (text, events, at, why) in [
@@ -460,9 +470,9 @@ fn rejected_values_do_not_advance_the_stream() {
         let error = Error { at, why };
         assert_eq!(crate::check(&bytes, Limits::DEFAULT, alloc), Err(error));
         assert_eq!(read_in(&bytes, Limits::DEFAULT, alloc).map(drop), Err(error));
-        let mut decoder = Decoder::new_in(&bytes, Limits::DEFAULT, alloc).unwrap();
+        let mut decoder = must_ok(Decoder::new_in(&bytes, Limits::DEFAULT, alloc), "create decoder");
         for _ in 0..events {
-            assert!(decoder.next().unwrap().is_some());
+            assert!(must_ok(decoder.next(), "decode event").is_some());
         }
         for _ in 0..2 {
             assert_eq!(decoder.next(), Err(error));
@@ -479,10 +489,10 @@ fn writers_append_after_existing_bytes() {
     crate::negative(&mut out, 24);
     crate::bytes_head(&mut out, 0);
     let mut encoder = Encoder::new_in(&mut out, &stack);
-    encoder.event(&Event::StartList { len: 1 }).unwrap();
-    encoder.event(&Event::Null).unwrap();
-    encoder.event(&Event::EndList).unwrap();
-    encoder.finish().unwrap();
+    must_ok(encoder.event(&Event::StartList { len: 1 }), "encode event");
+    must_ok(encoder.event(&Event::Null), "encode event");
+    must_ok(encoder.event(&Event::EndList), "encode event");
+    must_ok(encoder.finish(), "finish stream");
     let value = Value::Text(String::from_str_in("a", &stack));
     crate::write_into(&value, &mut out, &stack);
     assert_eq!(out.as_slice(), &[0x38, 24, 0x40, 0x81, 0xf6, 0x61, b'a']);
@@ -490,14 +500,14 @@ fn writers_append_after_existing_bytes() {
 
 #[test]
 fn events_stream_both_ways() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let bytes = hex("a2 6161 01 6162 82 f6 43010203", alloc);
-    let mut decoder = Decoder::new_in(&bytes, Limits::DEFAULT, alloc).unwrap();
+    let mut decoder = must_ok(Decoder::new_in(&bytes, Limits::DEFAULT, alloc), "create decoder");
     let mut events = LinearGuard::new(cap::Vec::<(usize, Event<'_>)>::new(), move |v| v.drop_with(alloc));
     with alloc = alloc {
-        while let Some(item) = decoder.next().unwrap() {
+        while let Some(item) = must_ok(decoder.next(), "decode event") {
             events.push((item.at, item.event));
         }
     }
@@ -518,38 +528,38 @@ fn events_stream_both_ways() {
     let mut out = Vec::new_in(alloc);
     let mut encoder = Encoder::new_in(&mut out, alloc);
     for (_, event) in events.as_slice() {
-        encoder.event(event).unwrap();
+        must_ok(encoder.event(event), "encode event");
     }
-    encoder.finish().unwrap();
+    must_ok(encoder.finish(), "finish stream");
     assert_eq!(out.as_slice(), bytes.as_slice());
 
     let mut out = Vec::new_in(alloc);
     let mut e = Encoder::new_in(&mut out, alloc);
-    assert_eq!(e.event(&Event::Key("a")).unwrap_err().what, StreamWhat::KeyNotDue);
-    e.event(&Event::StartMap { len: 2 }).unwrap();
-    assert_eq!(e.event(&Event::Null).unwrap_err().what, StreamWhat::KeyDue);
-    e.event(&Event::Key("b")).unwrap();
-    e.event(&Event::Null).unwrap();
-    assert_eq!(e.event(&Event::Key("a")).unwrap_err().what, StreamWhat::KeyOrder, "refused, not moved");
-    assert_eq!(e.event(&Event::Key("b")).unwrap_err().what, StreamWhat::KeyTwice);
-    assert_eq!(e.event(&Event::EndMap).unwrap_err().what, StreamWhat::TooFew);
-    assert_eq!(e.event(&Event::EndList).unwrap_err().what, StreamWhat::Unbalanced);
-    e.event(&Event::Key("aa")).unwrap();
-    e.event(&Event::Bool(true)).unwrap();
-    assert_eq!(e.event(&Event::Key("ab")).unwrap_err().what, StreamWhat::TooMany);
-    e.event(&Event::EndMap).unwrap();
-    assert_eq!(e.event(&Event::Null).unwrap_err().what, StreamWhat::AfterEnd);
-    e.finish().unwrap();
+    assert_eq!(must_err(e.event(&Event::Key("a")), "reject invalid event").what, StreamWhat::KeyNotDue);
+    must_ok(e.event(&Event::StartMap { len: 2 }), "encode event");
+    assert_eq!(must_err(e.event(&Event::Null), "reject invalid event").what, StreamWhat::KeyDue);
+    must_ok(e.event(&Event::Key("b")), "encode event");
+    must_ok(e.event(&Event::Null), "encode event");
+    assert_eq!(must_err(e.event(&Event::Key("a")), "reject invalid event").what, StreamWhat::KeyOrder, "refused, not moved");
+    assert_eq!(must_err(e.event(&Event::Key("b")), "reject invalid event").what, StreamWhat::KeyTwice);
+    assert_eq!(must_err(e.event(&Event::EndMap), "reject invalid event").what, StreamWhat::TooFew);
+    assert_eq!(must_err(e.event(&Event::EndList), "reject invalid event").what, StreamWhat::Unbalanced);
+    must_ok(e.event(&Event::Key("aa")), "encode event");
+    must_ok(e.event(&Event::Bool(true)), "encode event");
+    assert_eq!(must_err(e.event(&Event::Key("ab")), "reject invalid event").what, StreamWhat::TooMany);
+    must_ok(e.event(&Event::EndMap), "encode event");
+    assert_eq!(must_err(e.event(&Event::Null), "reject invalid event").what, StreamWhat::AfterEnd);
+    must_ok(e.finish(), "finish stream");
     assert_eq!(out.as_slice(), hex("a2 6162 f6 626161 f5", alloc).as_slice());
     let mut out = Vec::new_in(alloc);
     let mut e = Encoder::new_in(&mut out, alloc);
-    e.event(&Event::StartList { len: 0 }).unwrap_or_else(|error| panic!("{error}"));
+    must_ok(e.event(&Event::StartList { len: 0 }), "start empty list");
     let mut out2 = Vec::new_in(alloc);
     let mut e2 = Encoder::new_in(&mut out2, alloc);
-    e2.event(&Event::StartList { len: 1 }).unwrap();
-    assert_eq!(e2.finish().unwrap_err().what, StreamWhat::Unfinished);
-    e.event(&Event::EndList).unwrap();
-    e.finish().unwrap();
+    must_ok(e2.event(&Event::StartList { len: 1 }), "encode event");
+    assert_eq!(must_err(e2.finish(), "reject incomplete stream").what, StreamWhat::Unfinished);
+    must_ok(e.event(&Event::EndList), "encode event");
+    must_ok(e.finish(), "finish stream");
 }
 
 /// A value from the tape, `depth` levels at most; floats finite or the one NaN.
@@ -684,7 +694,7 @@ fn has_nan(v: &Value<Alloc<'_>>) -> bool {
 
 #[test]
 fn the_round_trip_holds() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     check(Config::cases(400), |tape| round_trip(tape, alloc, NoPlant));
@@ -692,7 +702,7 @@ fn the_round_trip_holds() {
 
 #[test]
 fn every_writer_plant_is_caught_by_its_invariant() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     controls(Config::cases(400), |tape, plant: CborPlant| round_trip(tape, alloc, plant));
@@ -800,7 +810,7 @@ fn caps(tape: &Tape, alloc: Alloc<'_>) -> Result<(), Broken<CapBroken>> {
 
 #[test]
 fn the_decoder_holds_each_drawn_cap_and_reaches_it() {
-    let frame = Frame::with_reserve(4usize << 30, Tag::Codegen).expect("reserve");
+    let frame = must_ok(Frame::with_reserve(4usize << 30, Tag::Codegen), "reserve frame");
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     check(Config::cases(400).must_reach_points(<CapPoint as Point>::IDS), |tape| caps(tape, alloc));

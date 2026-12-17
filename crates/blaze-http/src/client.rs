@@ -1755,7 +1755,7 @@ pub(crate) fn redirect_to<'a>(
         out.try_push_str("://").map_err(refused)?;
         out.try_push_str(at.host()).map_err(refused)?;
         if from.scheme().default_port() != Some(at.port()) {
-            blaze_own::format_into!(&mut out, ":{}", at.port());
+            blaze_own::text::format_into(&mut out, core::format_args!(":{}", at.port()));
         }
         out.try_push_str(location).map_err(refused)?;
         out
@@ -1810,7 +1810,7 @@ fn host_of<'a>(url: &Url, alloc: SharedAlloc<'a>) -> Result<String<SharedAlloc<'
     }
     // One colon and at most five decimal digits for a u16 port.
     let mut host = String::try_with_capacity_in(at.host().len().saturating_add(6), alloc)?;
-    blaze_own::format_into!(&mut host, "{at}");
+    blaze_own::text::format_into(&mut host, core::format_args!("{at}"));
     Ok(host)
 }
 

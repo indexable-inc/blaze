@@ -68,13 +68,6 @@ impl Put for (&mut cap::Vec<u8>, Alloc<'_>) {
     }
 
     #[inline]
-    fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len()).expect("at most u32::MAX bytes behind a u32 length");
-        self.put_u32(len);
-        self.put_bytes(bytes);
-    }
-
-    #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) {
         self.put_u64(usize_to_u64(bytes.len()));
         self.put_bytes(bytes);

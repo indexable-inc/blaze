@@ -491,12 +491,16 @@ impl<'b, 'a> Strings<'b, 'a> {
 mod tests {
     use blaze_own::testing;
 
-    use super::*;
+    use super::{
+        AllocFailure, DynamicRef, HuffmanError, MOST_FRAME, QpackError, Scratch, code, decode,
+        encode, get_int, put_int,
+    };
+    use crate::{must_err, must_ok, must_some};
 
     #[test]
     fn field_errors_distinguish_message_limits_and_wire_corruption() {
         let alloc = testing::heap().shared();
-        let failure = |bytes: &[u8]| decode(bytes, alloc).unwrap_err().code();
+        let failure = |bytes: &[u8]| must_err(decode(bytes, alloc), "invalid field section").code();
         assert_eq!(failure(&[0, 0, 0x21, b'A', 0]), code::H3_MESSAGE_ERROR);
         assert_eq!(failure(&[0, 0, 0x50, 0x81, 0]), code::QPACK_DECOMPRESSION_FAILED);
         assert_eq!(QpackError::SectionTooLarge.code(), code::H3_EXCESSIVE_LOAD);
@@ -510,13 +514,13 @@ mod tests {
         let block = [0, 0, 0xd9, 0x50, 0x81, 0x07];
         let counted = Counting::new(testing::heap().shared());
         let clean = Erased::new(FailAt::never(&counted));
-        let fields = decode(&block, clean.shared()).expect("valid Huffman section");
+        let fields = must_ok(decode(&block, clean.shared()), "valid Huffman section");
         assert_eq!(fields.get(":authority"), Some("0"));
         drop(fields);
         counted.assert_empty();
         for at in 0..clean.inner().seen() {
             let failing = Erased::new(FailAt::at(&counted, at));
-            let error = decode(&block, failing.shared()).expect_err("allocation refused");
+            let error = must_err(decode(&block, failing.shared()), "allocation refused");
             assert_eq!(error.code(), code::H3_INTERNAL_ERROR);
             assert!(matches!(
                 error,
@@ -535,10 +539,10 @@ mod tests {
         let mut at = 0;
         assert_eq!(get_int(block.as_slice(), &mut at, 6), Ok((0, u64::MAX)));
         assert_eq!(at, block.len());
-        *block.as_mut_slice().last_mut().expect("encoded integer") = 2;
+        *must_some(block.as_mut_slice().last_mut(), "encoded integer") = 2;
         at = 0;
         assert_eq!(get_int(block.as_slice(), &mut at, 6), Err(QpackError::IntegerPast64Bits));
-        assert_eq!(decode(&[0, 0x80], alloc).unwrap_err(), QpackError::NegativeBase);
+        assert_eq!(must_err(decode(&[0, 0x80], alloc), "invalid field section"), QpackError::NegativeBase);
     }
 
     #[test]
@@ -548,15 +552,15 @@ mod tests {
         // Huffman value "0" (39). At the limit the final symbol still fits.
         for extra in [0usize, 1] {
             let mut block = Scratch::from_slice_in(&[0, 0, 0xc2, 0x21, b'x'], alloc);
-            let len = usize::try_from(MOST_FRAME).expect("frame limit") - 108 + extra;
-            put_int(&mut block, 7, 0, u64::try_from(len).expect("field length"));
-            block.try_resize(block.len() + len, b'a').expect("allocate field");
+            let len = must_ok(usize::try_from(MOST_FRAME), "frame limit") - 108 + extra;
+            put_int(&mut block, 7, 0, must_ok(u64::try_from(len), "field length"));
+            must_ok(block.try_resize(block.len() + len, b'a'), "allocate field");
             block.extend_from_slice(&[0x55, 0x81, 0x07]);
             let result = decode(block.as_slice(), alloc);
             if extra == 0 {
-                assert_eq!(result.unwrap().get("cookie"), Some("0"));
+                assert_eq!(must_ok(result, "at field limit").get("cookie"), Some("0"));
             } else {
-                let error = result.unwrap_err();
+                let error = must_err(result, "over field limit");
                 assert_eq!(error, QpackError::Huffman(HuffmanError::OutputLimit));
                 assert_eq!(error.code(), code::H3_EXCESSIVE_LOAD);
             }
@@ -570,9 +574,9 @@ mod tests {
         let alloc = testing::heap().shared();
         let mut block = Scratch::new(alloc);
         encode(&[("authorization", "Bearer secret"), ("cookie", "id=secret")], &mut block);
-        let fields = decode(block.as_slice(), alloc).unwrap();
+        let fields = must_ok(decode(block.as_slice(), alloc), "decode field section");
         let mut debug = blaze_own::FixedString::<128>::new();
-        write!(&mut debug, "{fields:?}").unwrap();
+        must_ok(write!(&mut debug, "{fields:?}"), "render field diagnostics");
         assert!(!debug.as_str().contains("secret"));
         assert_eq!(fields.get("authorization"), Some("Bearer secret"));
     }
@@ -584,14 +588,15 @@ mod tests {
         for extra in [0usize, 1] {
             block.clear();
             block.extend_from_slice(&[0, 0, 0x21, b'x']);
-            let len = usize::try_from(MOST_FRAME).expect("the frame limit fits usize") - 33 + extra;
-            put_int(&mut block, 7, 0, u64::try_from(len).expect("frame length fits u64"));
-            block.try_resize(block.len() + len, b'a').expect("allocate the field section");
+            let len = must_ok(usize::try_from(MOST_FRAME), "the frame limit fits usize") - 33 + extra;
+            put_int(&mut block, 7, 0, must_ok(u64::try_from(len), "frame length fits u64"));
+            must_ok(block.try_resize(block.len() + len, b'a'), "allocate the field section");
             let result = decode(block.as_slice(), alloc);
             if extra == 0 {
-                assert_eq!(result.unwrap().get("x").unwrap().len(), len);
+                let fields = must_ok(result, "at field limit");
+                assert_eq!(must_some(fields.get("x"), "literal field").len(), len);
             } else {
-                assert_eq!(result.unwrap_err(), QpackError::SectionTooLarge);
+                assert_eq!(must_err(result, "over field limit"), QpackError::SectionTooLarge);
             }
         }
     }
@@ -610,7 +615,7 @@ mod tests {
         ];
         let mut block = Scratch::new(alloc);
         encode(&fields, &mut block);
-        let back = decode(block.as_slice(), alloc).unwrap();
+        let back = must_ok(decode(block.as_slice(), alloc), "decode field section");
         assert!(back.iter().eq(fields.iter().copied()), "{back:?}");
         assert_eq!(back.get(":path"), Some("/explore/v1"));
         assert_eq!(back.get("content-type"), None);
@@ -619,7 +624,7 @@ mod tests {
         assert_eq!(ok.as_slice(), [0, 0, 0xd9], "`:status 200` is static entry 25");
         let mut forbidden = Scratch::new(alloc);
         encode(&[(":status", "403")], &mut forbidden);
-        let back = decode(forbidden.as_slice(), alloc).unwrap();
+        let back = must_ok(decode(forbidden.as_slice(), alloc), "decode field section");
         assert!(back.iter().eq([(":status", "403")]), "{back:?}");
     }
 
@@ -634,7 +639,7 @@ mod tests {
         ]);
         // Indexed, static, index 95 (`user-agent`): 0xff then 95 - 63 = 32.
         block.extend_from_slice(&[0xff, 32]);
-        let fields = decode(block.as_slice(), alloc).unwrap();
+        let fields = must_ok(decode(block.as_slice(), alloc), "decode field section");
         assert!(
             fields.iter().eq([(":authority", "www.example.com"), ("user-agent", "")]),
             "{fields:?}"
@@ -652,19 +657,19 @@ mod tests {
             (&[0, 0, 0x00], DynamicRef::PostBase),
         ];
         for (block, what) in cases {
-            assert_eq!(decode(block, alloc).unwrap_err(), QpackError::Dynamic(what), "{block:?}");
+            assert_eq!(must_err(decode(block, alloc), "invalid field section"), QpackError::Dynamic(what), "{block:?}");
         }
         assert_eq!(
-            decode(&[0, 0, 0xc0 | 0x3f, 0x7f], alloc).unwrap_err(),
+            must_err(decode(&[0, 0, 0xc0 | 0x3f, 0x7f], alloc), "invalid field section"),
             QpackError::StaticIndex { index: 0x3f + 0x7f }
         );
         assert_eq!(
-            decode(&[0, 0, 0x27, 0x01], alloc).unwrap_err(),
+            must_err(decode(&[0, 0, 0x27, 0x01], alloc), "invalid field section"),
             // A 3-bit prefix full (7), then 1 more: 8 bytes, with none left.
             QpackError::StringPastSection { len: 8 }
         );
         assert_eq!(
-            decode(&[0, 0, 0x21, b'A', 0x00], alloc).unwrap_err(),
+            must_err(decode(&[0, 0, 0x21, b'A', 0x00], alloc), "invalid field section"),
             QpackError::UppercaseName { line: 0 }
         );
     }

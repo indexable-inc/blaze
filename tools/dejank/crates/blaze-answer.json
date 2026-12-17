@@ -89,6 +89,20 @@
         "crates/blaze-answer/src/commit.rs",
         "crates/blaze-answer/src/segment.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Make commit and segment test imports explicit and centralize answer test assertions",
+      "mechanism": "Replace two test globs and route 108 test calls through caller-tracked helpers, keeping missing values distinct from decoding errors. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-answer/src/answer.rs",
+        "crates/blaze-answer/src/commit.rs",
+        "crates/blaze-answer/src/lib.rs",
+        "crates/blaze-answer/src/segment.rs",
+        "crates/blaze-answer/src/sim.rs"
+      ]
     }
   ],
   "open": [],

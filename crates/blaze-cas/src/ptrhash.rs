@@ -340,16 +340,17 @@ fn read_target(entry: &[u8]) -> Option<usize> {
 fn retry_separates_an_overfull_bucket_and_persists_the_seed() {
     let alloc = crate::plain::test_root();
     const N: usize = MAX_BUCKET_MEMBERS + 1;
-    let buckets = sizes(u32::try_from(N).unwrap()).unwrap().0;
+    let count = crate::must_ok(u32::try_from(N), "key count");
+    let (buckets, _, _) = crate::must_some(sizes(count), "table dimensions");
     // Force seed zero past the bucket limit without assuming a hash collision.
     let mut candidates = (0..16_384u64).map(|i| {
         let mut key = [0; 32];
         key[..8].copy_from_slice(&i.to_le_bytes());
         key
     }).filter(|key| bucket(key_hash(key).0, 0, buckets) == 0);
-    let keys: [[u8; 32]; N] = core::array::from_fn(|_| candidates.next().unwrap());
-    let table = PtrHash::build(&keys, &alloc).expect("retry with redistributed buckets");
-    let view = PtrHashRef::from_bytes(table.as_bytes()).unwrap();
+    let keys: [[u8; 32]; N] = core::array::from_fn(|_| crate::must_some(candidates.next(), "bucket member"));
+    let table = crate::must_some(PtrHash::build(&keys, &alloc), "retry with redistributed buckets");
+    let view = crate::must_some(PtrHashRef::from_bytes(table.as_bytes()), "decode table");
     assert!(view.seed > 0);
     let mut indices = keys.map(|key| view.index(&key));
     indices.sort_unstable();

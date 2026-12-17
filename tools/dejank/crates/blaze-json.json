@@ -88,6 +88,15 @@
       "files": [
         "crates/blaze-json/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H522",
+      "severity": "P2",
+      "summary": "Replace 13 formatting macro calls in JSON tests.",
+      "mechanism": "Pass the allocator and core::format_args! directly to blaze_own::text::format. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-json/src/tests.rs"
+      ]
     }
   ],
   "open": [],

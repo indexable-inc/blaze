@@ -436,7 +436,13 @@ impl<'a> FlatSectionWriter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BadMagic, BadPadding, ColumnType, FlatIndexPair, FlatSectionDir, FlatSectionWriter,
+        LengthMismatch, LengthOverflow, OffsetOutOfBounds, SectionCount, TrailingBytes, Truncated,
+        UnalignedSection, UnsortedKeys, UnsupportedEndian, UnsupportedVersion, ZeroCopySlice,
+        ZeroCopyTable, align_of, align_up,
+    };
+    use crate::must_ok;
 
     #[global_allocator]
     static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
@@ -449,7 +455,7 @@ mod tests {
     ];
 
     fn image(buf: &mut [u8]) -> &[u8] {
-        Table::encode_flat_aligned(buf, MAGIC, &[4, 256], &PAIRS).unwrap()
+        must_ok(Table::encode_flat_aligned(buf, MAGIC, &[4, 256], &PAIRS), "encode_flat_aligned")
     }
 
     #[test]
@@ -465,7 +471,7 @@ mod tests {
             assert_eq!(bytes, &expected[..]);
             assert_eq!(&bytes[48..56], &[4, 0, 0, 0, 0, 1, 0, 0]);
             blaze_alloc_count::assert_at_most(0, "borrowed flat table", || {
-                let table = Table::from_bytes(bytes, MAGIC).unwrap();
+                let table = must_ok(Table::from_bytes(bytes, MAGIC), "from_bytes");
                 assert_eq!(table.keys.as_bytes().as_ptr(), bytes[48..].as_ptr());
                 assert_eq!(table.values.as_bytes().as_ptr(), bytes[64..].as_ptr());
                 assert_eq!(table.keys.is_aligned(), shift.is_multiple_of(align_of::<u32>()));
@@ -483,8 +489,8 @@ mod tests {
     #[test]
     fn single_key_and_slice_boundaries() {
         let mut buf = [0xff; 80];
-        let bytes = Table::encode_flat_aligned(&mut buf, MAGIC, &[7], &PAIRS[..1]).unwrap();
-        let table = Table::from_bytes(bytes, MAGIC).unwrap();
+        let bytes = must_ok(Table::encode_flat_aligned(&mut buf, MAGIC, &[7], &PAIRS[..1]), "encode_flat_aligned");
+        let table = must_ok(Table::from_bytes(bytes, MAGIC), "from_bytes");
         assert_eq!(table.binary_search(&6), Err(0));
         assert_eq!(table.binary_search(&7), Ok(0));
         assert_eq!(table.binary_search(&8), Err(1));
@@ -494,7 +500,7 @@ mod tests {
         assert_eq!(rows.len(), 0);
         assert_eq!(rows.next(), None);
         assert_eq!(table.keys.iter().next_back(), Some(7));
-        let empty = ZeroCopySlice::<u64>::from_bytes(bytes, bytes.len(), 0).unwrap();
+        let empty = must_ok(ZeroCopySlice::<u64>::from_bytes(bytes, bytes.len(), 0), "from_bytes");
         assert!(empty.is_empty());
         assert_eq!(empty.get(0), None);
         assert_eq!(ZeroCopySlice::<u64>::from_bytes(bytes, usize::MAX, 0).err(), Some(OffsetOutOfBounds));
@@ -555,15 +561,15 @@ mod tests {
         let mut bytes = [0; 48];
         assert_eq!(Table::encode_flat_aligned(&mut bytes, MAGIC, &[5], &PAIRS), Err(LengthMismatch));
         assert_eq!(Table::encode_flat_aligned(&mut bytes, MAGIC, &[5, 4], &PAIRS), Err(UnsortedKeys));
-        let mut w = FlatSectionWriter::new(&mut bytes, MAGIC, 2).unwrap();
+        let mut w = must_ok(FlatSectionWriter::new(&mut bytes, MAGIC, 2), "new");
         assert_eq!(w.push(&[1_u32]), Err(Truncated));
-        w.push::<u32>(&[]).unwrap();
+        must_ok(w.push::<u32>(&[]), "push empty section");
         assert_eq!(w.finish(), Err(SectionCount));
-        let mut w = FlatSectionWriter::new(&mut bytes, MAGIC, 2).unwrap();
-        w.push::<u32>(&[]).unwrap();
-        w.push::<FlatIndexPair>(&[]).unwrap();
+        let mut w = must_ok(FlatSectionWriter::new(&mut bytes, MAGIC, 2), "new");
+        must_ok(w.push::<u32>(&[]), "push empty section");
+        must_ok(w.push::<FlatIndexPair>(&[]), "push empty section");
         assert_eq!(w.push::<u8>(&[]), Err(SectionCount));
-        let table = Table::from_bytes(w.finish().unwrap(), MAGIC).unwrap();
+        let table = must_ok(Table::from_bytes(must_ok(w.finish(), "finish table"), MAGIC), "from_bytes");
         assert!(table.is_empty());
         assert_eq!(table.lookup(&0), None);
     }
