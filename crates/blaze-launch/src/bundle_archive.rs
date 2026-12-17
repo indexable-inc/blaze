@@ -110,6 +110,14 @@ pub enum NativeArtifactKind {
 }
 
 impl NativeArtifactKind {
+    const fn tag(self) -> u32 {
+        match self {
+            Self::Bnl2Dylib => 0,
+            Self::DynamicLib => 1,
+            Self::StaticArchive => 2,
+        }
+    }
+
     fn from_u32(raw: u32) -> Option<NativeArtifactKind> {
         match raw {
             0 => Some(NativeArtifactKind::Bnl2Dylib),
@@ -376,7 +384,7 @@ pub fn encode_into(
 
     let start = out.as_mut_slice().len();
     let end = start.checked_add(total_len).ok_or(BundleArchiveError::SizeBounds)?;
-    if end > isize::MAX as usize {
+    if isize::try_from(end).is_err() {
         return Err(BundleArchiveError::SizeBounds);
     }
     let res = (|| -> Result<(), BundleArchiveError> {
@@ -425,7 +433,7 @@ pub fn encode_into(
 
             out.extend_from_slice(&entry.record_id);
             out.extend_from_slice(&digest);
-            out.extend_from_slice(&(entry.kind as u32).to_le_bytes());
+            out.extend_from_slice(&entry.kind.tag().to_le_bytes());
             out.extend_from_slice(&flags.to_le_bytes());
             out.extend_from_slice(&name_off.to_le_bytes());
             out.extend_from_slice(&name_len.to_le_bytes());

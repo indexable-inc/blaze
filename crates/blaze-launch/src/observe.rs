@@ -43,7 +43,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 
 use crate::Slot;
@@ -167,10 +167,20 @@ impl Func {
 /// The per-function observe overlay of one process, its tables in `A`, the allocator its maker
 /// names; `P` its plant seam. See the module documentation.
 pub struct Observe<A: Allocator + Copy, P: Planted<ObservePlant> = NoPlant> {
-    funcs: Vec<Func, A>,
+    alloc: Erased<A>,
+    funcs: Vec<Func>,
     /// Flat storage of inlined callee slots per optimized caller.
-    inlined: Vec<Slot, A>,
+    inlined: Vec<Slot>,
     plant: P,
+}
+
+impl<A: Allocator + Copy, P: Planted<ObservePlant>> Drop for Observe<A, P> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() {
+            self.funcs.clear_and_free();
+            self.inlined.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> Observe<A, NoPlant> {
@@ -184,16 +194,21 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// [`Observe::new`] with its plant seam: [`NoPlant`] where it ships, an [`ObservePlant`]
     /// under the simulation's controls.
     pub fn planted(slots: u32, alloc: A, plant: P) -> Observe<A, P> {
-        let mut funcs = Vec::new_in(alloc);
-        funcs.resize(slots as usize, Func::EMPTY);
-        Observe { funcs, inlined: Vec::new_in(alloc), plant }
+        let mut overlay = Observe {
+            alloc: Erased::new(alloc),
+            funcs: Vec::new(),
+            inlined: Vec::new(),
+            plant,
+        };
+        overlay.ensure_slots(slots);
+        overlay
     }
 
     /// Ensures the table holds at least `slots` entries (new entries start lazy).
     pub fn ensure_slots(&mut self, slots: u32) {
-        let want = slots as usize;
+        let want = crate::index(slots);
         if self.funcs.len() < want {
-            self.funcs.resize(want, Func::EMPTY);
+            with alloc = self.alloc.handle() { self.funcs.resize(want, Func::EMPTY); }
         }
     }
 
@@ -209,7 +224,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
 
     // Undeclared slots have the same state as freshly declared ones.
     fn func(&self, slot: Slot) -> &Func {
-        self.funcs.get(slot.0 as usize).unwrap_or(&Func::EMPTY)
+        self.funcs.get(crate::index(slot.0)).unwrap_or(&Func::EMPTY)
     }
 
     /// What `slot`'s word names now.
@@ -249,7 +264,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     /// Emits the body-word and (if plain/lazy) slot-word stores to make `slot` execute `body`.
     fn switch_active<O: Items<ObserveWrite>>(&mut self, slot: Slot, body: Addr, out: &mut O) {
         let plant = self.plant;
-        let Some(func) = self.funcs.get_mut(slot.0 as usize) else { return };
+        let Some(func) = self.funcs.get_mut(crate::index(slot.0)) else { return };
         func.active = Some(body);
         if !plant.has(ObservePlant::PublishSkipsBody) {
             out.push(ObserveWrite::Body { slot, body });
@@ -274,7 +289,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         let Some(count) = slot.0.checked_add(1) else { return };
         self.ensure_slots(count);
         {
-            let Some(func) = self.funcs.get_mut(slot.0 as usize) else { return };
+            let Some(func) = self.funcs.get_mut(crate::index(slot.0)) else { return };
             func.fast = Some(body);
             func.optimized = None;
             func.inlined_start = 0;
@@ -319,14 +334,14 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             if added.contains(&callee) {
                 continue;
             }
-            self.inlined.push(callee);
+            with alloc = self.alloc.handle() { self.inlined.push(callee); }
             count += 1;
             if self.func(callee).is_observed() {
                 deopt_refs += 1;
             }
         }
         let activate = {
-            let Some(func) = self.funcs.get_mut(slot.0 as usize) else { return };
+            let Some(func) = self.funcs.get_mut(crate::index(slot.0)) else { return };
             func.optimized = Some(body);
             func.inlined_start = start;
             func.inlined_len = count;
@@ -349,10 +364,10 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
         if caller == callee {
             return None;
         }
-        let func = self.funcs.get_mut(caller.0 as usize)?;
+        let func = self.funcs.get_mut(crate::index(caller.0))?;
         func.optimized?;
         let start = func.inlined_start;
-        let end = start.checked_add(func.inlined_len as usize)?;
+        let end = start.checked_add(crate::index(func.inlined_len))?;
         self.inlined.get(start..end)?.contains(&callee).then_some(func)
     }
 
@@ -401,7 +416,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
             }
             // Publish the stub last so a new caller cannot still load an inlining body
             // after the callee starts being observed.
-            let Some(func) = self.funcs.get_mut(slot.0 as usize) else { continue };
+            let Some(func) = self.funcs.get_mut(crate::index(slot.0)) else { continue };
             func.word = stub;
             out.push(ObserveWrite::Slot { slot, to: stub });
         }
@@ -458,7 +473,7 @@ impl<A: Allocator + Copy, P: Planted<ObservePlant>> Observe<A, P> {
     pub fn plain<O: Items<ObserveWrite>>(&mut self, slots: &[Slot], out: &mut O) {
         for &slot in slots {
             let removed = {
-                let Some(func) = self.funcs.get_mut(slot.0 as usize) else { continue };
+                let Some(func) = self.funcs.get_mut(crate::index(slot.0)) else { continue };
                 if let (Slotword::Stub { .. }, Some(body)) = (func.word, func.active) {
                     func.word = Slotword::Body(body);
                     out.push(ObserveWrite::Slot { slot, to: Slotword::Body(body) });

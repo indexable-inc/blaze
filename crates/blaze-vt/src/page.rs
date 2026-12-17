@@ -16,7 +16,8 @@
 //! ([`crate::screen`]); this module stores and moves cells and never interprets those ids.
 
 use blaze_own::planted::Planted;
-use blaze_own::{Alloc, AllocFailure, Vec, VecDeque};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, VecDeque, replace_linear};
 
 use crate::plant::VtPlant;
 
@@ -31,6 +32,17 @@ pub enum Wide {
     /// The last cell of a soft-wrapped row whose wide character did not fit and went to the
     /// next row.
     SpacerHead = 3,
+}
+
+impl Wide {
+    const fn bits(self) -> u64 {
+        match self {
+            Self::Narrow => 0,
+            Self::Wide => 1,
+            Self::SpacerTail => 2,
+            Self::SpacerHead => 3,
+        }
+    }
 }
 
 /// What OSC 133 says a cell is (ghostty's `Cell.SemanticContent`).
@@ -74,22 +86,28 @@ fn page_count(rows: usize, page_rows: usize) -> usize {
     rows / page_rows + usize::from(rows % page_rows != 0)
 }
 
+const fn style_bits(style: u16) -> u64 {
+    let [a, b] = style.to_le_bytes();
+    u64::from_le_bytes([a, b, 0, 0, 0, 0, 0, 0]) << STYLE_SHIFT
+}
+
 impl Cell {
     /// The empty cell: no text, default style, narrow.
     pub const BLANK: Cell = Cell(0);
 
     /// A narrow or wide cell holding `cp` in style `style`.
     pub const fn new(cp: u32, style: u16, wide: Wide) -> Cell {
+        let [a, b, c, d] = cp.to_le_bytes();
         Cell(
-            (cp as u64 & ((1 << CP_BITS) - 1))
-                | (style as u64) << STYLE_SHIFT
-                | (wide as u64) << WIDE_SHIFT,
+            (u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) & ((1 << CP_BITS) - 1))
+                | style_bits(style)
+                | wide.bits() << WIDE_SHIFT,
         )
     }
 
     /// A background-only cell: no text, style `style` (one with only a background).
     pub const fn bg(style: u16) -> Cell {
-        Cell((style as u64) << STYLE_SHIFT | BG_BIT)
+        Cell(style_bits(style) | BG_BIT)
     }
 
     pub const fn bits(self) -> u64 {
@@ -125,7 +143,7 @@ impl Cell {
     }
 
     pub fn set_wide(&mut self, wide: Wide) {
-        self.0 = (self.0 & !(3 << WIDE_SHIFT)) | (wide as u64) << WIDE_SHIFT;
+        self.0 = (self.0 & !(3 << WIDE_SHIFT)) | wide.bits() << WIDE_SHIFT;
     }
 
     pub const fn protected(self) -> bool {
@@ -167,7 +185,12 @@ impl Cell {
     }
 
     pub fn set_semantic(&mut self, s: SemanticContent) {
-        self.0 = (self.0 & !(3 << SEMANTIC_SHIFT)) | (s as u64) << SEMANTIC_SHIFT;
+        let bits: u64 = match s {
+            SemanticContent::Output => 0,
+            SemanticContent::Input => 1,
+            SemanticContent::Prompt => 2,
+        };
+        self.0 = (self.0 & !(3 << SEMANTIC_SHIFT)) | bits << SEMANTIC_SHIFT;
     }
 
     /// The id of the cell's out-of-line entry, 0 for none.
@@ -263,8 +286,16 @@ impl Row {
 
 /// A page: `page_rows` rows of `cols` cells each.
 struct Page<'a> {
-    cells: Vec<Cell, Alloc<'a>>,
-    rows: Vec<Row, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    cells: Vec<Cell>,
+    rows: Vec<Row>,
+}
+
+impl Drop for Page<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.cells, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.rows, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Page<'a> {
@@ -278,13 +309,16 @@ impl<'a> Page<'a> {
         let count = page_rows.checked_mul(cols)
             .filter(|&n| n > 0 && u32::try_from(n).is_ok())
             .ok_or(overflow)?;
-        let mut cells = Vec::try_with_capacity_in(count, alloc)?;
-        cells.resize(count, Cell::BLANK);
-        let mut rows = Vec::try_with_capacity_in(page_rows, alloc)?;
-        for i in 0..page_rows {
-            rows.push(Row::at(u32::try_from(i * cols).map_err(|_| overflow)?));
-        }
-        Ok(Page { cells, rows })
+        let mut page = Page { alloc, cells: Vec::new(), rows: Vec::new() };
+        with alloc = alloc {
+            page.cells.try_reserve_exact(count)?;
+            page.cells.resize(count, Cell::BLANK);
+            page.rows.try_reserve_exact(page_rows)?;
+            for i in 0..page_rows {
+                page.rows.push(Row::at(u32::try_from(i * cols).map_err(|_| overflow)?));
+            }
+        };
+        Ok(page)
     }
 }
 

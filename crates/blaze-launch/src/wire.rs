@@ -798,7 +798,7 @@ pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
         return Err(WireError::Long { len: u64::from(len) });
     }
     let len = usize::try_from(len).map_err(|_| WireError::Long { len: u64::from(len) })?;
-    let end = len.checked_add(4).ok_or(WireError::Long { len: len as u64 })?;
+    let end = len.checked_add(4).ok_or(WireError::Long { len: crate::wide(len) })?;
     Ok(bytes.get(4..end).map(|item| (item, end)))
 }
 
@@ -832,7 +832,7 @@ fn finish_frame<O: Bytes>(out: &mut O, start: usize, limit: u32) -> Result<(), W
     let len = match u32::try_from(item.len()) {
         Ok(len) if len <= limit => len,
         Ok(_) | Err(_) => {
-            let len = item.len() as u64;
+            let len = crate::wide(item.len());
             out.truncate(start);
             return Err(WireError::Long { len });
         }

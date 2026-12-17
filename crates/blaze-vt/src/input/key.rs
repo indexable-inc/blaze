@@ -430,15 +430,15 @@ impl Mods {
     /// The legacy modifier parameter, `1 + (shift | alt << 1 | ctrl << 2 | super << 3)`, for a
     /// non-empty set of binding modifiers: 2 S, 3 A, 4 SA, 5 C, … 16 SACU (ghostty
     /// `function_keys.zig:53`, whose `modifiers` table is index + 2).
-    pub(crate) const fn legacy_param(self) -> Option<u8> {
+    pub(crate) fn legacy_param(self) -> Option<u8> {
         let b = self.binding();
         if b.is_empty() {
             return None;
         }
-        let bits = (b.shift() as u8)
-            | (b.alt() as u8) << 1
-            | (b.ctrl() as u8) << 2
-            | (b.super_key() as u8) << 3;
+        let bits = u8::from(b.shift())
+            | u8::from(b.alt()) << 1
+            | u8::from(b.ctrl()) << 2
+            | u8::from(b.super_key()) << 3;
         Some(bits + 1)
     }
 }
@@ -1103,8 +1103,8 @@ impl CsiUMods {
     }
 
     /// The bitmask plus one, as sent.
-    const fn seq_int(self) -> u8 {
-        1 + (self.shift as u8) + ((self.alt as u8) << 1) + ((self.ctrl as u8) << 2)
+    fn seq_int(self) -> u8 {
+        1 + u8::from(self.shift) + (u8::from(self.alt) << 1) + (u8::from(self.ctrl) << 2)
     }
 }
 
@@ -1146,20 +1146,20 @@ impl KittyMods {
         (self.alt && alt_prevents_text) || self.ctrl || self.super_key || self.hyper || self.meta
     }
 
-    const fn int(self) -> u8 {
-        (self.shift as u8)
-            | (self.alt as u8) << 1
-            | (self.ctrl as u8) << 2
-            | (self.super_key as u8) << 3
-            | (self.hyper as u8) << 4
-            | (self.meta as u8) << 5
-            | (self.caps_lock as u8) << 6
-            | (self.num_lock as u8) << 7
+    fn int(self) -> u8 {
+        u8::from(self.shift)
+            | u8::from(self.alt) << 1
+            | u8::from(self.ctrl) << 2
+            | u8::from(self.super_key) << 3
+            | u8::from(self.hyper) << 4
+            | u8::from(self.meta) << 5
+            | u8::from(self.caps_lock) << 6
+            | u8::from(self.num_lock) << 7
     }
 
     /// The bitmask plus one, as sent.
-    const fn seq_int(self) -> u32 {
-        self.int() as u32 + 1
+    fn seq_int(self) -> u32 {
+        u32::from(self.int()) + 1
     }
 }
 

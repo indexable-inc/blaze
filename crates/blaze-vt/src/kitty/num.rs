@@ -89,7 +89,13 @@ fn trunc(x: f64) -> f64 {
     if !x.is_finite() || x.abs() >= 4_503_599_627_370_496.0 {
         return x;
     }
-    (x as i64) as f64
+    if x.abs() < 1.0 {
+        return 0.0;
+    }
+    // For 1 <= |x| < 2^52 the unbiased exponent is 0..=51.
+    let bits = x.to_bits();
+    let fractional = 52 + 1023 - ((bits >> 52) & 0x7ff);
+    f64::from_bits(bits & !(u64::MAX >> (64 - fractional)))
 }
 
 /// `@intFromFloat(@round(x))` into `u32`, saturating where Zig's would be undefined.
@@ -98,8 +104,11 @@ pub(crate) fn round_u32(x: f64) -> u32 {
 }
 
 /// Clamp before truncating toward zero. NaN denotes no pixels.
-pub(super) fn trunc_u32(x: f64) -> u32 {
-    x.max(0.0).min(f64::from(u32::MAX)) as u32
+pub(crate) fn trunc_u32(x: f64) -> u32 {
+    let whole = trunc(x.max(0.0).min(f64::from(u32::MAX)));
+    // Adding 2^52 to a whole u32 is exact. Its bits occupy the low 32 mantissa bits.
+    let [a, b, c, d, ..] = (whole + 4_503_599_627_370_496.0).to_bits().to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 #[cfg(test)]

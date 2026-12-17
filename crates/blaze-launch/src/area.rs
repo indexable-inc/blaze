@@ -12,7 +12,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::{Erased, cap::Vec};
 
 use crate::{Error, Range};
 
@@ -26,7 +26,14 @@ pub struct Area<A: Allocator> {
     /// Where the next range goes. Everything below was handed out or skipped for alignment.
     end: u64,
     /// By page number, for each page below `end`: how many ranges not yet freed overlap it.
-    live: Vec<u32, A>,
+    live: Vec<u32>,
+    alloc: Erased<A>,
+}
+
+impl<A: Allocator> Drop for Area<A> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.handle() { self.live.clear_and_free(); }
+    }
 }
 
 impl<A: Allocator> Area<A> {
@@ -49,7 +56,7 @@ impl<A: Allocator> Area<A> {
         if !usize::try_from(pages).is_ok_and(|n| core::alloc::Layout::array::<u32>(n).is_ok()) {
             return Err(Error::Config { what: "the page counts exceed address space", value: pages });
         }
-        Ok(Area { limit, page, end: 0, live: Vec::new_in(alloc) })
+        Ok(Area { limit, page, end: 0, live: Vec::new(), alloc: Erased::new(alloc) })
     }
 
     /// Where the next range would begin.
@@ -86,7 +93,7 @@ impl<A: Allocator> Area<A> {
         let additional = count.checked_sub(self.live.len()).ok_or(Error::Config {
             what: "page count would shrink", value: pages,
         })?;
-        self.live.try_reserve(additional).map_err(|cause| Error::Config {
+        with alloc = self.alloc.handle() { self.live.try_reserve(additional) }.map_err(|cause| Error::Config {
             what: match cause {
                 blaze_own::AllocFailure::CapacityOverflow { .. } => "page count capacity overflow",
                 blaze_own::AllocFailure::Refused { .. } => "allocator refused the page counts",
@@ -103,8 +110,8 @@ impl<A: Allocator> Area<A> {
             return Err(Error::Full { need: len, room: self.room() });
         };
         let pages = self.reserve_counts(after)?;
-        while self.live.len() < pages {
-            self.live.push(0);
+        with alloc = self.alloc.handle() {
+            self.live.resize(pages, 0);
         }
         let first = usize::try_from(at / self.page).map_err(|_| Error::Config {
             what: "page index exceeds address space", value: at,

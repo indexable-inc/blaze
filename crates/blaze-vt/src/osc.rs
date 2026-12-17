@@ -524,9 +524,10 @@ impl<'a> ColorOperation<'a> {
             | Operation::ResetSpecial
             | Operation::ResetDynamic(_) => None,
         };
+        let separator: fn(&u8) -> bool = semi;
         Requests {
             op: self.op,
-            tokens: self.data.split(semi as fn(&u8) -> bool),
+            tokens: self.data.split(separator),
             emitted: false,
             done: false,
             dynamic: start,

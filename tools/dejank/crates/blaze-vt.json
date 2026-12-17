@@ -2,7 +2,7 @@
   "crate": "blaze-vt",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3966,
+  "last_pr": 4181,
   "fixed": [
     {
       "pr": 3920,
@@ -141,6 +141,32 @@
         "crates/blaze-vt/src/terminal/osc.rs",
         "crates/blaze-vt/src/terminal/print.rs"
       ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Migrate terminal and screen storage and replace silent casts.",
+      "mechanism": "Use cap::Vec for pages, tables, pins, protocol buffers, effects and terminal state. Guard temporary allocations and release nested hyperlinks and title buffers. Keep public reply and snapshot vector types. Encode enum values, coordinates, colors, packed fields and rounding explicitly.",
+      "files": [
+        "crates/blaze-vt/src/color.rs",
+        "crates/blaze-vt/src/dcs.rs",
+        "crates/blaze-vt/src/dcs/tmux.rs",
+        "crates/blaze-vt/src/input/key.rs",
+        "crates/blaze-vt/src/input/mouse.rs",
+        "crates/blaze-vt/src/kitty/mod.rs",
+        "crates/blaze-vt/src/kitty/num.rs",
+        "crates/blaze-vt/src/osc.rs",
+        "crates/blaze-vt/src/page.rs",
+        "crates/blaze-vt/src/reply.rs",
+        "crates/blaze-vt/src/screen.rs",
+        "crates/blaze-vt/src/snapshot.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/kitty.rs",
+        "crates/blaze-vt/src/terminal/mod.rs",
+        "crates/blaze-vt/src/terminal/modes.rs",
+        "crates/blaze-vt/src/terminal/ops.rs",
+        "crates/blaze-vt/src/terminal/osc.rs"
+      ]
     }
   ],
   "open": [],
@@ -157,6 +183,7 @@
     "H218 bounds active pages at 64 MiB, page storage at 128 MiB, grapheme and hyperlink payloads at 16 MiB each, and snapshot streams at 64 MiB per screen. Public signatures and crate attributes are unchanged. Verification was static only.",
     "H264 reviewed all 60 Rust files against origin/main. No signature mismatches found in blaze-own, blaze-unicode, blaze-deflate, blaze-base64, blaze-hash, blaze-hex or blaze-sim, including test-only APIs. Static verification only. No public API changes.",
     "H289 static audit. Checked primary and alternate snapshot streams, 64 MiB per stream, 4-bit row metadata, padding, modes and truncation. No shared launcher frame. Current mblaze supports repeat_n. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
-    "H320 reviewed all 42 production Rust files. Allocation caps, deterministic ordering, no_std, forbid(unsafe_code) and public signatures are preserved. No explicit panic sites, unchecked input indexing, partial_cmp unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No builds or tests ran."
+    "H320 reviewed all 42 production Rust files. Allocation caps, deterministic ordering, no_std, forbid(unsafe_code) and public signatures are preserved. No explicit panic sites, unchecked input indexing, partial_cmp unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate terminal and screen storage and replace silent casts. No compilation, lint execution or tests ran."
   ]
 }

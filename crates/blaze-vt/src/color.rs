@@ -89,7 +89,7 @@ fn from_intensity(value: &[u8]) -> Result<u8, InvalidFormat> {
         return Err(InvalidFormat);
     }
     // Truncate only the fractional part, as Zig's @intFromFloat does.
-    Ok((i * 255.0).clamp(0.0, f64::from(u8::MAX)) as u8)
+    u8::try_from(crate::kitty::num::trunc_u32(i * 255.0)).map_err(|_| InvalidFormat)
 }
 
 /// `std.mem.trim`: strip any of `set` from both ends.
@@ -368,7 +368,13 @@ impl Special {
 
     /// Its OSC 4 number: 256 + n.
     pub fn osc4(self) -> u16 {
-        256 + self as u16
+        match self {
+            Self::Bold => 256,
+            Self::Underline => 257,
+            Self::Blink => 258,
+            Self::Reverse => 259,
+            Self::Italic => 260,
+        }
     }
 }
 
@@ -403,7 +409,18 @@ impl Dynamic {
 
     /// Its OSC number, 10–19.
     pub fn code(self) -> u8 {
-        self as u8
+        match self {
+            Self::Foreground => 10,
+            Self::Background => 11,
+            Self::Cursor => 12,
+            Self::PointerForeground => 13,
+            Self::PointerBackground => 14,
+            Self::TektronixForeground => 15,
+            Self::TektronixBackground => 16,
+            Self::HighlightBackground => 17,
+            Self::TektronixCursor => 18,
+            Self::HighlightForeground => 19,
+        }
     }
 
     pub fn from_code(code: u8) -> Option<Dynamic> {

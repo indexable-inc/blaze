@@ -13,7 +13,8 @@ fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] value: T, alloc:
     fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
         value.drop_with(alloc);
     }
-    LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>)))
+    let cleanup: for<'b> fn((T, Alloc<'b>)) = release::<T>;
+    LinearGuard::new((value, alloc), cleanup)
 }
 
 /// An owned sequence. Only the slice is exposed, keeping storage paired with its grant.

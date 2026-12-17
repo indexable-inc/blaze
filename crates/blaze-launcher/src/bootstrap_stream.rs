@@ -15,7 +15,10 @@ use core::fmt;
 
 use blaze_cas::plain::{Namespace, PlaceName};
 use blaze_ids::ContentId;
-use blaze_own::{AllocFailure, FixedString, String as OwnString, Vec as OwnVec};
+use blaze_own::{
+    AllocFailure, DropWith, Erased, FixedString, LinearGuard, String as OwnString, Vec as OwnVec,
+    cap::Vec as CapVec,
+};
 use blaze_remote::name::PART_MOST;
 pub use blaze_remote::store_bundle::{
     BUNDLE_HEADER_LEN, BundleDirEntry, StoreBundleError, StoreBundleExpect, StoreBundleHeader,
@@ -25,7 +28,8 @@ use blaze_sha256::Sha256;
 
 /// Target page alignment (16 KiB) for unpacked `BLPS` store segments.
 pub const PAGE_SIZE: usize = 16 * 1024;
-const _: () = assert!(PAGE_SIZE as u64 == blaze_ids::extent::STORE_EXTENT_ALIGNMENT);
+const _: () = assert!(PAGE_SIZE.is_power_of_two());
+const _: () = assert!(1u64 << PAGE_SIZE.trailing_zeros() == blaze_ids::extent::STORE_EXTENT_ALIGNMENT);
 
 /// Maximum accepted byte length for `$BLAZE_HOME` or any validated relative path.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -51,30 +55,44 @@ Optional:\n\
   --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 8 GiB)\n\
   -h, --help                  Show this usage text\n";
 
-const _: () = assert!(PAGE_SIZE.is_power_of_two());
-
 /// Verified canonical `BLPS` format-4 segment held in 16 KiB page-aligned memory blocks.
 pub struct PageAlignedSegment<A: Allocator> {
-    storage: OwnVec<u8, A>,
+    storage: CapVec<u8>,
+    alloc: A,
     prefix: usize,
+}
+
+impl<A: Allocator> Drop for PageAlignedSegment<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.storage.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator> PageAlignedSegment<A> {
     /// Copies canonical `BLPS` bytes into 16 KiB page-aligned blocks inside `alloc`.
     pub fn from_bytes_in(bytes: &[u8], alloc: A) -> Result<Self, AllocFailure> {
         if bytes.is_empty() {
-            return Ok(Self { storage: OwnVec::new_in(alloc), prefix: 0 });
+            return Ok(Self { storage: CapVec::new(), alloc, prefix: 0 });
         }
         // Reserve the largest possible prefix up front so copying cannot move the
         // allocation after we compute the first page boundary.
         let capacity = bytes.len().checked_add(PAGE_SIZE - 1).ok_or(AllocFailure::CapacityOverflow {
             what: "page-aligned BLPS segment", len: bytes.len(), additional: PAGE_SIZE - 1,
         })?;
-        let mut storage = OwnVec::<u8, A>::try_with_capacity_in(capacity, alloc)?;
-        let prefix = (storage.as_ptr() as usize).wrapping_neg() & (PAGE_SIZE - 1);
-        storage.resize(prefix, 0);
-        storage.try_extend_from_slice(bytes)?;
-        Ok(Self { storage, prefix })
+        // Install the owner before any fallible work. The temporary handle borrows
+        // its allocator only while filling the buffer, never across a move.
+        let mut segment = Self { storage: CapVec::new(), alloc, prefix: 0 };
+        let erased = Erased::new(&segment.alloc);
+        with alloc = erased.handle() {
+            segment.storage.try_reserve_exact(capacity)?;
+            segment.prefix = segment.storage.as_ptr().addr().wrapping_neg() & (PAGE_SIZE - 1);
+            segment.storage.try_resize(segment.prefix, 0)?;
+            segment.storage.try_extend_from_slice(bytes)?;
+        }
+        Ok(segment)
     }
 
     /// Exact canonical `BLPS` segment byte length.
@@ -96,7 +114,7 @@ impl<A: Allocator> PageAlignedSegment<A> {
     }
 
     /// Iterates over 16 KiB page-aligned `(file_offset, bytes)` slices whose concatenation is the
-    /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `(bytes.as_ptr() as usize) % PAGE_SIZE == 0`).
+    /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `bytes.as_ptr().addr() % PAGE_SIZE == 0`).
     #[inline]
     pub fn chunks(&self) -> PageChunks<'_> {
         // The private constructor fills the entire prefix before appending bytes.
@@ -117,7 +135,8 @@ impl<'a> Iterator for PageChunks<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let page = self.pages.next()?;
         let offset = self.offset;
-        self.offset = offset.checked_add(page.len() as u64)?;
+        let Ok(len) = u64::try_from(page.len()) else { return None };
+        self.offset = offset.checked_add(len)?;
         Some((offset, page))
     }
 }
@@ -742,14 +761,25 @@ pub struct BootstrapUnpacker<A: Allocator + Copy> {
     failed: bool,
     header_digest: Option<ContentId>,
     directory_plan: Option<DirectoryPlan>,
-    cached_flags: OwnVec<bool, A>,
-    seen_segment_ids: OwnVec<(u64, ContentId), A>,
-    staged_segments: OwnVec<StagedSegmentRecord, A>,
+    cached_flags: CapVec<bool>,
+    seen_segment_ids: CapVec<(u64, ContentId)>,
+    staged_segments: CapVec<StagedSegmentRecord>,
     segments_written: u32,
     segments_reused: u32,
     bytes_written: u64,
     staging_touched: bool,
     pointer_touched: bool,
+}
+
+impl<A: Allocator + Copy> Drop for BootstrapUnpacker<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(self.alloc);
+        with alloc = erased.handle() {
+            self.cached_flags.clear_and_free();
+            self.seen_segment_ids.clear_and_free();
+            self.staged_segments.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy> BootstrapUnpacker<A> {
@@ -778,9 +808,9 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             failed: false,
             header_digest: None,
             directory_plan: None,
-            cached_flags: OwnVec::new_in(alloc),
-            seen_segment_ids: OwnVec::new_in(alloc),
-            staged_segments: OwnVec::new_in(alloc),
+            cached_flags: CapVec::new(),
+            seen_segment_ids: CapVec::new(),
+            staged_segments: CapVec::new(),
             segments_written: 0,
             segments_reused: 0,
             bytes_written: 0,
@@ -824,7 +854,10 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
 
         // Phase 1: feed up to the exact BZEX01 header boundary before allocating directory.
         if self.header_digest.is_none() {
-            let hdr_len_u64 = BUNDLE_HEADER_LEN as u64;
+            let hdr_len_u64 = u64::try_from(BUNDLE_HEADER_LEN).map_err(|_| StoreBundleError::Malformed {
+                what: "BZEX01 header length exceeds wire range",
+                at: 0,
+            })?;
             let need_u64 = hdr_len_u64.saturating_sub(self.decoder.bytes_fed());
             let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
             let take = need.min(remaining.len());
@@ -963,13 +996,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         }
         let alloc = self.alloc;
         let total_wire_bytes = self.decoder.bytes_fed();
-        let mut dir_entries: OwnVec<BundleDirEntry, A> = OwnVec::new_in(alloc);
-        if let Some(dir) = self.decoder.directory() {
-            dir_entries.try_reserve(dir.len())?;
-            for &entry in dir {
-                dir_entries.try_push(entry).map_err(|rej| rej.why)?;
-            }
-        }
+        let erased = Erased::new(alloc);
+        let dir_entries = with alloc = erased.handle() {
+            CapVec::try_from_slice(self.decoder.directory().unwrap_or_default())?
+        };
+        let dir_entries = LinearGuard::new(dir_entries, |entries| entries.drop_with(erased.handle()));
         // Replace decoder with a fresh sentinel before consuming it by value so `&mut self` can
         // remain callable for `abort_effects` if `finish()` rejects truncation or digest mismatch.
         let decoder = core::mem::replace(
@@ -1110,8 +1141,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         let alloc = self.alloc;
         self.cached_flags.clear();
         self.seen_segment_ids.clear();
-        self.cached_flags.try_reserve(dir.len())?;
-        self.seen_segment_ids.try_reserve(dir.len())?;
+        let erased = Erased::new(alloc);
+        with alloc = erased.handle() {
+            self.cached_flags.try_reserve(dir.len())?;
+            self.seen_segment_ids.try_reserve(dir.len())?;
+        }
 
         let mut cached_segments: u32 = 0;
         let mut missing_segments: u32 = 0;
@@ -1129,13 +1163,15 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
                     });
                 }
             }
-            self.seen_segment_ids
-                .try_push((seg_id, entry.digest))
-                .map_err(|rej| rej.why)?;
+            with alloc = erased.handle() {
+                self.seen_segment_ids.try_push((seg_id, entry.digest)).map_err(|rej| rej.why)?;
+            }
 
             let store_rel = store_segment_rel_path(seg_id, alloc)?;
             let is_cached = local_store.has_verified_segment(store_rel.as_str(), *entry);
-            self.cached_flags.try_push(is_cached).map_err(|rej| rej.why)?;
+            with alloc = erased.handle() {
+                self.cached_flags.try_push(is_cached).map_err(|rej| rej.why)?;
+            }
             if is_cached {
                 cached_segments = cached_segments.saturating_add(1);
                 cached_raw_bytes = cached_raw_bytes.saturating_add(entry.extent.len);
@@ -1163,7 +1199,7 @@ fn decode_and_stage_segment<A: Allocator + Copy>(
     staging_nonce: u64,
     meta: BundleDirEntry,
     wire: &[u8],
-    staged_segments: &mut OwnVec<StagedSegmentRecord, A>,
+    staged_segments: &mut CapVec<StagedSegmentRecord>,
     segments_written: &mut u32,
     bytes_written: &mut u64,
     staging_touched: &mut bool,
@@ -1174,9 +1210,12 @@ fn decode_and_stage_segment<A: Allocator + Copy>(
     let page_aligned = PageAlignedSegment::from_bytes_in(blps_buf.as_slice(), alloc)?;
     let segment_id = segment_id_of(meta.digest);
     let staged_path = staged_segment_rel_path(bundle_digest, staging_nonce, meta.digest, alloc)?;
-    staged_segments
-        .try_push(StagedSegmentRecord { digest: meta.digest, segment_id })
-        .map_err(|rej| rej.why)?;
+    let erased = Erased::new(alloc);
+    with alloc = erased.handle() {
+        staged_segments
+            .try_push(StagedSegmentRecord { digest: meta.digest, segment_id })
+            .map_err(|rej| rej.why)?;
+    }
     *segments_written = segments_written.saturating_add(1);
     *bytes_written = bytes_written.saturating_add(meta.extent.len);
     *staging_touched = true;

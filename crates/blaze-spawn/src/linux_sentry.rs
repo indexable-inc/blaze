@@ -5032,7 +5032,7 @@ impl<'a> LinuxSentry<'a> {
         // Linux copies whole 64-bit words on AArch64. Read every set before
         // writing any of them, as guest pointers may alias.
         const fn fd_set_bytes(count: usize) -> usize {
-            (count / 64 + (count % 64 != 0) as usize) * 8
+            (count / 64 + if count % 64 == 0 { 0 } else { 1 }) * 8
         }
         let bytes_len = fd_set_bytes(n);
         let mut sets = [

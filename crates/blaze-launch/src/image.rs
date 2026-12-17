@@ -43,12 +43,14 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec as CapVec};
+
 use crate::frame::FrameError;
 use crate::place::{self, Abs, Bound, PlaceError};
 use crate::record::{Place as Named, Record, To, What};
 use crate::sink::Bytes;
 use crate::wire::{Arch, Bind, List, Os, RecordId, StaticDef};
-use crate::{CodeId, Slot, Tier, frame};
+use crate::{CodeId, Slot, Tier, frame, wide};
 
 /// The version of an image's layout: after its magic. An image of another is refused.
 pub const VERSION: u32 = 1;
@@ -111,8 +113,8 @@ pub enum Base {
 impl Base {
     fn check_index(self, outside: usize, tls: usize) -> Result<(), ImageError<'static>> {
         let listed = match self {
-            Base::Outside(at) => (at as usize) < outside,
-            Base::Tls(at) => (at as usize) < tls,
+            Base::Outside(at) => crate::index(at) < outside,
+            Base::Tls(at) => crate::index(at) < tls,
             Base::Code | Base::Data | Base::TlsThunk => true,
         };
         if listed { Ok(()) } else { Err(ImageError::FixUnlisted { base: self }) }
@@ -317,7 +319,7 @@ impl ImageLimits {
     /// Check both sections before growing either buffer.
     fn end<'r>(self, end: u64, other: usize, of: &'r str) -> Result<usize, ImageError<'r>> {
         let end = usize::try_from(end).map_err(|_| ImageError::EndsPastAddressSpace { of })?;
-        if end > isize::MAX as usize {
+        if isize::try_from(end).is_err() {
             return Err(ImageError::EndsPastAddressSpace { of });
         }
         let bytes = end.checked_add(other).ok_or(ImageError::EndsPastAddressSpace { of })?;
@@ -695,24 +697,38 @@ enum Class {
 }
 
 /// What each place of a record is bound to, and what it is for a fix ([`Layer::bounds`]).
-type Places<A> = (blaze_own::Vec<Bound, A>, blaze_own::Vec<Class, A>);
+struct Places<'a> {
+    alloc: Alloc<'a>,
+    bounds: CapVec<Bound>,
+    classes: CapVec<Class>,
+    addresses: CapVec<u64>,
+}
 
-struct Layer<'a, 'b, A: Allocator + Copy> {
+impl Drop for Places<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc {
+            self.addresses.clear_and_free();
+            self.classes.clear_and_free();
+            self.bounds.clear_and_free();
+        }
+    }
+}
+
+struct Layer<'a, 'b, 'c> {
     limits: ImageLimits,
     input: Input<'a>,
     bases: Bases<'b>,
     image: Image,
-    /// What laying out uses on the way (each record's places, its data's addresses, its pool,
-    /// its fixes): the allocator `lay_in`'s caller named.
-    alloc: A,
+    /// The caller's allocator for records, placement tables and scratch bytes.
+    alloc: Alloc<'c>,
     /// One datum's, static's, body's or unwind entry's bytes on their way in.
-    scratch: blaze_own::Vec<u8, A>,
+    scratch: &'c mut CapVec<u8>,
 }
 
 /// Callers have already checked that the alignment is a power of two.
 fn aligned_offset(len: usize, align: u64) -> Option<u64> {
     let mask = align.checked_sub(1)?;
-    (len as u64).checked_add(mask).map(|n| n & !mask)
+    wide(len).checked_add(mask).map(|n| n & !mask)
 }
 
 /// Write a placed record into its reserved range, including zero-length records.
@@ -724,7 +740,7 @@ fn write_at<'r>(bytes: &mut [u8], at: u64, src: &[u8], of: &'r str) -> Result<()
     Ok(())
 }
 
-impl<A: Allocator + Copy> Layer<'_, '_, A> {
+impl<'c> Layer<'_, '_, 'c> {
     /// Hands out `size` bytes of the data aligned to `align`, zeroed: their offset.
     fn reserve<'r>(&mut self, size: u64, align: u64, of: &'r str) -> Result<u64, ImageError<'r>> {
         if !align.is_power_of_two() || align > self.input.page {
@@ -738,7 +754,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             return Err(ImageError::PastAddressSpace { of, size });
         };
         let end = self.limits.end(end, self.image.area.len(), of)?;
-        if self.bases.data.checked_add(end as u64).is_none() {
+        if self.bases.data.checked_add(wide(end)).is_none() {
             return Err(ImageError::PastAddressSpace { of, size });
         }
         self.image.data.resize(end, 0);
@@ -751,7 +767,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
         let at = found.unwrap_or(symbols.len());
         let index = u32::try_from(at).map_err(|_| ImageError::InvalidField {
             what: "an outside symbol index",
-            value: at as u64,
+            value: wide(at),
         })?;
         if found.is_none() {
             symbols.push((String::from(name), weak));
@@ -761,7 +777,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
 
     /// What each place of `record` is, the numbers of its function and static places taken
     /// from `refs` in order.
-    fn bounds<'r>(&mut self, record: &Record<'r>, refs: List<'_, u32>) -> Result<Places<A>, ImageError<'r>> {
+    fn bounds<'r>(&mut self, record: &Record<'r>, refs: List<'_, u32>) -> Result<Places<'c>, ImageError<'r>> {
         let names = record.numbered();
         let gives = refs.len();
         let mismatch = ImageError::Numbers { of: record.name, names, gives };
@@ -770,9 +786,17 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
         }
         let mut numbers = refs.iter();
         let places = record.places.len();
-        let too_many = ImageError::Count { what: "places", count: places as u64 };
-        let mut bounds = blaze_own::Vec::try_with_capacity_in(places, self.alloc).map_err(|_| too_many)?;
-        let mut classes = blaze_own::Vec::try_with_capacity_in(places, self.alloc).map_err(|_| too_many)?;
+        let too_many = ImageError::Count { what: "places", count: wide(places) };
+        let mut tables = Places {
+            alloc: self.alloc,
+            bounds: CapVec::new(),
+            classes: CapVec::new(),
+            addresses: CapVec::new(),
+        };
+        with alloc = self.alloc {
+            tables.bounds.try_reserve_exact(places).map_err(|_| too_many)?;
+            tables.classes.try_reserve_exact(places).map_err(|_| too_many)?;
+        }
         for named in record.places.iter() {
             let (bound, class) = match named {
                 Named::Function => {
@@ -791,10 +815,10 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 }
                 Named::Static => {
                     let number = numbers.next().ok_or(mismatch)?;
-                    match self.image.statics.get(number as usize).copied().flatten() {
+                    match self.image.statics.get(crate::index(number)).copied().flatten() {
                         Some(StaticAt::Data(at)) => (Bound::At(self.bases.data + at), Class::Data),
                         Some(StaticAt::Tls(var)) => {
-                            let arg = self.bases.tls.get(var as usize).copied().unwrap_or(0);
+                            let arg = self.bases.tls.get(crate::index(var)).copied().unwrap_or(0);
                             (Bound::Tls { thunk: self.bases.tls_thunk, arg }, Class::Tls(var))
                         }
                         None => return Err(ImageError::StaticUndefined { of: record.name, number }),
@@ -802,14 +826,17 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 }
                 Named::Extern(name) | Named::Weak(name) => {
                     let outside = self.outside(name, matches!(named, Named::Weak(_)))?;
-                    let at = self.bases.outside.get(outside as usize).copied().unwrap_or(0);
+                    let at = self.bases.outside.get(crate::index(outside)).copied().unwrap_or(0);
                     (Bound::At(at), Class::Outside(outside))
                 }
             };
-            bounds.push(bound);
-            classes.push(class);
+            with alloc = self.alloc {
+                tables.bounds.push(bound);
+                tables.classes.push(class);
+            }
         }
-        Ok((bounds, classes))
+        self.data_of(record, &mut tables)?;
+        Ok(tables)
     }
 
     /// What an absolute word against `to` is an address of.
@@ -817,7 +844,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
         match to {
             To::Own => Ok(Base::Code),
             To::Data(_) => Ok(Base::Data),
-            To::Place(place) => match classes.get(place as usize) {
+            To::Place(place) => match classes.get(crate::index(place)) {
                 Some(Class::Function) => Ok(Base::Code),
                 Some(Class::Data) => Ok(Base::Data),
                 Some(Class::Outside(outside)) => Ok(Base::Outside(*outside)),
@@ -842,35 +869,33 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
         Ok(())
     }
 
-    /// Places the data of `record` that are not placed yet, and gives every datum's address.
-    fn data_of<'r>(
-        &mut self,
-        record: &Record<'r>,
-        bounds: &[Bound],
-        classes: &[Class],
-    ) -> Result<blaze_own::Vec<u64, A>, ImageError<'r>> {
-        let mut addresses = blaze_own::Vec::try_with_capacity_in(record.data.len(), self.alloc)
-            .map_err(|_| ImageError::Count { what: "data", count: record.data.len() as u64 })?;
+    /// Place any missing data and record every datum's address.
+    fn data_of<'r>(&mut self, record: &Record<'r>, tables: &mut Places<'_>) -> Result<(), ImageError<'r>> {
+        let Places { bounds, classes, addresses, .. } = tables;
+        with alloc = self.alloc { addresses.try_reserve_exact(record.data.len()) }
+            .map_err(|_| ImageError::Count { what: "data", count: wide(record.data.len()) })?;
         for datum in record.data.iter() {
             if let Some((_, at)) = self.image.datums.iter().find(|it| it.0 == datum.id) {
-                addresses.push(self.bases.data + at);
+                with alloc = self.alloc { addresses.push(self.bases.data + at); }
                 continue;
             }
-            let at = self.reserve(datum.bytes.len() as u64, u64::from(datum.align), record.name)?;
-            place::place_datum(&datum, bounds, &addresses, &mut self.scratch)
+            let at = self.reserve(wide(datum.bytes.len()), u64::from(datum.align), record.name)?;
+            place::place_datum(&datum, bounds, addresses, &mut (&mut *self.scratch, self.alloc))
                 .map_err(|why| ImageError::Datum { of: record.name, why })?;
-            write_at(&mut self.image.data, at, &self.scratch, record.name)?;
+            write_at(&mut self.image.data, at, self.scratch, record.name)?;
             self.absolute(datum.fixups.iter(), at, classes, record.name)?;
             self.image.datums.push((datum.id, at));
-            addresses.push(self.bases.data + at);
+            with alloc = self.alloc { addresses.push(self.bases.data + at); }
         }
-        Ok(addresses)
+        Ok(())
     }
 
     fn statics<'r>(&mut self, records: &Records<'r>) -> Result<(), ImageError<'r>> {
         let defs = self.input.statics;
-        let mut statics = blaze_own::Vec::try_with_capacity_in(defs.len(), self.alloc)
-            .map_err(|_| ImageError::Count { what: "statics", count: defs.len() as u64 })?;
+        let statics = with alloc = self.alloc { CapVec::try_with_capacity(defs.len()) }
+            .map_err(|_| ImageError::Count { what: "statics", count: wide(defs.len()) })?;
+        let alloc = self.alloc;
+        let mut statics = LinearGuard::new(statics, |v| v.drop_with(alloc));
         // Every static's memory first, so that their values may name one another.
         for def in defs {
             let record = held(records, &def.record, self.input.arch)?;
@@ -878,9 +903,9 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 return Err(ImageError::StaticByFunction { number: def.number, of: record.name });
             };
             place::validate_static(&record).map_err(|why| ImageError::Static { of: record.name, why })?;
-            let number = def.number as usize;
+            let number = crate::index(def.number);
             // Even holes take a tag and an eight-byte value in the wire table.
-            if number >= crate::wire::LONGEST_FRAME as usize / 9 {
+            if number >= crate::index(crate::wire::LONGEST_FRAME) / 9 {
                 return Err(ImageError::Count { what: "statics", count: u64::from(def.number) + 1 });
             }
             if self.image.statics.get(number).is_some_and(Option::is_some) {
@@ -910,7 +935,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                         return Err(ImageError::PastAddressSpace { of: record.name, size: record.size });
                     }
                     let index = u32::try_from(self.image.tls.len()).map_err(|_| ImageError::Count {
-                        what: "thread-locals", count: self.image.tls.len() as u64,
+                        what: "thread-locals", count: wide(self.image.tls.len()),
                     })?;
                     self.image.tls.push(var);
                     StaticAt::Tls(index)
@@ -918,31 +943,31 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             };
             let slot = self.image.statics.get_mut(number).ok_or(ImageError::StaticNoPlace { number: def.number })?;
             *slot = Some(location);
-            statics.push(record);
+            with alloc = self.alloc { statics.push(record); }
         }
         // Place precisely the records whose lengths were reserved above.
         for (def, record) in defs.iter().zip(statics.iter().copied()) {
-            let (bounds, classes) = self.bounds(&record, def.refs)?;
-            let addresses = self.data_of(&record, &bounds, &classes)?;
+            let tables = self.bounds(&record, def.refs)?;
+            let Places { bounds, classes, addresses, .. } = &tables;
             if record.bytes.is_empty() {
                 // Zeroes are what the data holds already.
                 continue;
             }
-            let at = match self.image.statics.get(def.number as usize).copied().flatten() {
+            let at = match self.image.statics.get(crate::index(def.number)).copied().flatten() {
                 Some(StaticAt::Data(at)) => at,
                 // A thread-local's initial bytes, which each thread's copy is made of.
                 Some(StaticAt::Tls(var)) => {
                     let at = self.reserve(record.size, u64::from(record.align), record.name)?;
-                    let var = self.image.tls.get_mut(var as usize).ok_or(ImageError::TlsShape)?;
+                    let var = self.image.tls.get_mut(crate::index(var)).ok_or(ImageError::TlsShape)?;
                     (var.init, var.init_len) = (at, record.size);
                     at
                 }
                 None => return Err(ImageError::StaticNoPlace { number: def.number }),
             };
-            place::place_static(&record, &bounds, &addresses, &mut self.scratch)
+            place::place_static(&record, bounds, addresses, &mut (&mut *self.scratch, self.alloc))
                 .map_err(|why| ImageError::Static { of: record.name, why })?;
-            write_at(&mut self.image.data, at, &self.scratch, record.name)?;
-            self.absolute(record.fixups.iter(), at, &classes, record.name)?;
+            write_at(&mut self.image.data, at, self.scratch, record.name)?;
+            self.absolute(record.fixups.iter(), at, classes, record.name)?;
         }
         Ok(())
     }
@@ -976,23 +1001,24 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 return Err(ImageError::EndsPastAddressSpace { of: record.name });
             };
             let end = self.limits.end(end, self.image.data.len(), record.name)?;
-            if area.checked_add(end as u64).is_none() {
+            if area.checked_add(wide(end)).is_none() {
                 return Err(ImageError::EndsPastAddressSpace { of: record.name });
             }
             self.image.area.resize(end, 0);
             let address = area + at;
-            let (bounds, classes) = self.bounds(&record, bind.refs)?;
-            let addresses = self.data_of(&record, &bounds, &classes)?;
+            let tables = self.bounds(&record, bind.refs)?;
+            let Places { bounds, classes, addresses, .. } = &tables;
             // Which of its words are addresses, before it is placed: code that cannot be moved
             // is refused as that, not as a fixup past its reach against addresses of no process.
             let mut refused = None;
-            let mut fixes = blaze_own::Vec::new_in(self.alloc);
+            // Refusal discards the entire image, so fixes can be appended directly.
+            let fixes = &mut self.image.fixes;
             place::absolutes(&record, &pool, |offset, abs| {
                 let base = match abs {
                     Abs::Own => Ok(Base::Code),
-                    Abs::Of(to) => Self::base(to, &classes, record.name),
+                    Abs::Of(to) => Self::base(to, classes, record.name),
                     Abs::TlsThunk => Ok(Base::TlsThunk),
-                    Abs::TlsArg(To::Place(place)) => match classes.get(place as usize) {
+                    Abs::TlsArg(To::Place(place)) => match classes.get(crate::index(place)) {
                         Some(Class::Tls(var)) => Ok(Base::Tls(*var)),
                         Some(Class::Data | Class::Function | Class::Outside(_)) | None => {
                             Err(ImageError::TlsAccessNone { of: record.name, place })
@@ -1009,13 +1035,12 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             if let Some(why) = refused {
                 return Err(why);
             }
-            place::place(&record, &pool, address, &bounds, &addresses, &mut self.scratch)
+            place::place(&record, &pool, address, bounds, addresses, &mut (&mut *self.scratch, self.alloc))
                 .map_err(|why| ImageError::Place { of: record.name, why })?;
-            if self.scratch.len() as u64 != bind.len {
-                return Err(ImageError::BindLength { of: record.name, placed: self.scratch.len() as u64, said: bind.len });
+            if wide(self.scratch.len()) != bind.len {
+                return Err(ImageError::BindLength { of: record.name, placed: wide(self.scratch.len()), said: bind.len });
             }
-            write_at(&mut self.image.area, at, &self.scratch, record.name)?;
-            self.image.fixes.extend_from_slice(&fixes);
+            write_at(&mut self.image.area, at, self.scratch, record.name)?;
             let frame = match &record.unwind {
                 None => None,
                 Some(unwind) => {
@@ -1026,7 +1051,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     let personality = match unwind.personality {
                         None => None,
                         Some(index) => {
-                            let Some(Bound::Function { thunk, .. }) = bounds.get(index as usize) else {
+                            let Some(Bound::Function { thunk, .. }) = bounds.get(crate::index(index)) else {
                                 return Err(invalid("unwind personality does not name a function", index));
                             };
                             Some(*thunk)
@@ -1035,29 +1060,24 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     let lsda = match unwind.lsda {
                         None => None,
                         Some(index) => {
-                            let Some(address) = addresses.get(index as usize) else {
+                            let Some(address) = addresses.get(crate::index(index)) else {
                                 return Err(invalid("unwind data area does not name a datum", index));
                             };
                             Some(*address)
                         }
                     };
-                    let mut scratch = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
-                    let made = frame::write_entry(unwind, address, record.size, personality, lsda, &mut scratch)
-                        .map_err(|why| ImageError::Unwind { of: record.name, why });
-                    let entry = made.and_then(|made| {
-                        let entry = self.reserve(scratch.len() as u64, 8, record.name)?;
-                        write_at(&mut self.image.data, entry, &scratch, record.name)?;
-                        Ok((entry, made))
-                    });
-                    self.scratch = scratch;
-                    let (entry, made) = entry?;
+                    let made = frame::write_entry(
+                        unwind, address, record.size, personality, lsda, &mut (&mut *self.scratch, self.alloc),
+                    ).map_err(|why| ImageError::Unwind { of: record.name, why })?;
+                    let entry = self.reserve(wide(self.scratch.len()), 8, record.name)?;
+                    write_at(&mut self.image.data, entry, self.scratch, record.name)?;
                     let fixes = &mut self.image.fixes;
-                    fixes.push(Fix { data: true, at: entry + made.start as u64, base: Base::Code });
+                    fixes.push(Fix { data: true, at: entry + wide(made.start), base: Base::Code });
                     if let Some(at) = made.personality {
-                        fixes.push(Fix { data: true, at: entry + at as u64, base: Base::Code });
+                        fixes.push(Fix { data: true, at: entry + wide(at), base: Base::Code });
                     }
                     if let Some(at) = made.lsda {
-                        fixes.push(Fix { data: true, at: entry + at as u64, base: Base::Data });
+                        fixes.push(Fix { data: true, at: entry + wide(at), base: Base::Data });
                     }
                     let fde = u32::try_from(made.fde).map_err(|_| ImageError::Unwind {
                         of: record.name, why: FrameError::EntryTooLong,
@@ -1114,6 +1134,9 @@ pub fn lay_in<'r, A: Allocator + Copy>(
     }
     let geometry = Geometry::of(input.arch, input.page);
     bases.mappings(input.page, geometry.area, 0)?;
+    let erased = Erased::new(alloc);
+    let alloc = erased.handle();
+    let mut scratch = LinearGuard::new(CapVec::new(), |bytes| bytes.drop_with(alloc));
     let mut layer = Layer {
         limits,
         input: *input,
@@ -1136,7 +1159,7 @@ pub fn lay_in<'r, A: Allocator + Copy>(
             bodies: Vec::new(),
         },
         alloc,
-        scratch: blaze_own::Vec::new_in(alloc),
+        scratch: &mut scratch,
     };
     layer.statics(records)?;
     layer.bodies(records)?;
@@ -1148,7 +1171,7 @@ pub fn lay_in<'r, A: Allocator + Copy>(
         return Err(ImageError::EntryPastDeclared { entry: input.entry.0, declared: input.slots });
     }
     for number in input.inits {
-        if !matches!(layer.image.statics.get(*number as usize), Some(Some(StaticAt::Data(_)))) {
+        if !matches!(layer.image.statics.get(crate::index(*number)), Some(Some(StaticAt::Data(_)))) {
             return Err(ImageError::InitNoAddress { number: *number });
         }
     }
@@ -1180,7 +1203,7 @@ impl<O: Bytes> Out<'_, O> {
     }
 
     fn bytes(&mut self, bytes: &[u8]) {
-        self.u64(bytes.len() as u64);
+        self.u64(wide(bytes.len()));
         self.0.extend_from_slice(bytes);
     }
 }
@@ -1278,13 +1301,13 @@ impl Image {
         to.u64(self.geometry.area);
         to.u32(self.slots);
         to.u32(self.entry.0);
-        to.u64(self.inits.len() as u64);
+        to.u64(wide(self.inits.len()));
         for number in &self.inits {
             to.u32(*number);
         }
         to.bytes(&self.area);
         to.bytes(&self.data);
-        to.u64(self.fixes.len() as u64);
+        to.u64(wide(self.fixes.len()));
         for fix in &self.fixes {
             to.u8(u8::from(fix.data));
             let (kind, index) = match fix.base {
@@ -1298,19 +1321,19 @@ impl Image {
             to.u32(index);
             to.u64(fix.at);
         }
-        to.u64(self.outside.len() as u64);
+        to.u64(wide(self.outside.len()));
         for (name, weak) in &self.outside {
             to.u8(u8::from(*weak));
             to.bytes(name.as_bytes());
         }
-        to.u64(self.tls.len() as u64);
+        to.u64(wide(self.tls.len()));
         for var in &self.tls {
             to.u64(var.size);
             to.u64(var.align);
             to.u64(var.init);
             to.u64(var.init_len);
         }
-        to.u64(self.statics.len() as u64);
+        to.u64(wide(self.statics.len()));
         for of in &self.statics {
             match of {
                 None => {
@@ -1327,12 +1350,12 @@ impl Image {
                 }
             }
         }
-        to.u64(self.datums.len() as u64);
+        to.u64(wide(self.datums.len()));
         for (id, at) in &self.datums {
             to.0.extend_from_slice(id);
             to.u64(*at);
         }
-        to.u64(self.bodies.len() as u64);
+        to.u64(wide(self.bodies.len()));
         for body in &self.bodies {
             to.u32(body.slot.0);
             to.u64(body.at);
@@ -1400,7 +1423,7 @@ impl Image {
         let area = from.bytes("its code")?.to_vec();
         let data = from.bytes("its data")?.to_vec();
         let within = |data_space: bool, at: u64, len: u64, what: &'static str| {
-            let space = if data_space { data.len() } else { area.len() } as u64;
+            let space = wide(if data_space { data.len() } else { area.len() });
             match at.checked_add(len) {
                 Some(end) if end <= space => Ok(()),
                 Some(_) | None => Err(ImageError::OutOfRange { what, at, len, space, data: data_space }),
@@ -1458,7 +1481,7 @@ impl Image {
                     within(true, value, 1, "a static")?;
                     Some(StaticAt::Data(value))
                 }
-                2 if value < tls.len() as u64 => {
+                2 if value < wide(tls.len()) => {
                     let index = u32::try_from(value).map_err(|_| ImageError::StaticKind { kind, value })?;
                     Some(StaticAt::Tls(index))
                 }
@@ -1520,7 +1543,7 @@ impl Image {
             fix.base.check_index(outside.len(), tls.len())?;
         }
         for number in &inits {
-            if !matches!(statics.get(*number as usize), Some(Some(StaticAt::Data(_)))) {
+            if !matches!(statics.get(crate::index(*number)), Some(Some(StaticAt::Data(_)))) {
                 return Err(ImageError::ImageInitNoAddress { number: *number });
             }
         }
@@ -1531,14 +1554,14 @@ impl Image {
     /// `bases`: adds to each absolute word where what it is an address of is. For an image
     /// made against [`Bases::NONE`] ([`lay`]'s), once.
     pub fn rebase(&mut self, bases: &Bases<'_>) -> Result<(), ImageError<'static>> {
-        let code = self.geometry.area.checked_add(self.area.len() as u64).ok_or(ImageError::Geometry)?;
-        bases.mappings(self.page, code, self.data.len() as u64)?;
+        let code = self.geometry.area.checked_add(wide(self.area.len())).ok_or(ImageError::Geometry)?;
+        bases.mappings(self.page, code, wide(self.data.len()))?;
         bases.counts(self)?;
         // The tables are public. Check every index and destination before changing any word.
         for fix in &self.fixes {
             fix.base.check_index(bases.outside.len(), bases.tls.len())?;
             let len = if fix.data { self.data.len() } else { self.area.len() };
-            if fix.at.checked_add(8).map_or(true, |end| end > len as u64) {
+            if fix.at.checked_add(8).map_or(true, |end| end > wide(len)) {
                 return Err(ImageError::FixPastBytes { at: fix.at });
             }
         }
@@ -1546,10 +1569,10 @@ impl Image {
             let add = match fix.base {
                 Base::Code => bases.code,
                 Base::Data => bases.data.wrapping_sub(DATA),
-                Base::Outside(at) => bases.outside.get(at as usize).copied()
+                Base::Outside(at) => bases.outside.get(crate::index(at)).copied()
                     .ok_or(ImageError::FixUnlisted { base: fix.base })?,
                 Base::TlsThunk => bases.tls_thunk,
-                Base::Tls(at) => bases.tls.get(at as usize).copied()
+                Base::Tls(at) => bases.tls.get(crate::index(at)).copied()
                     .ok_or(ImageError::FixUnlisted { base: fix.base })?,
             };
             let bytes = if fix.data { &mut self.data } else { &mut self.area };

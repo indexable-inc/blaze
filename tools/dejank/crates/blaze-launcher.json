@@ -2,7 +2,7 @@
   "crate": "blaze-launcher",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3987,
+  "last_pr": 4181,
   "fixed": [
     {
       "pr": 3920,
@@ -79,6 +79,18 @@
         "crates/blaze-launcher/src/comptime.rs",
         "crates/blaze-launcher/src/unix.rs"
       ]
+    },
+    {
+      "lane": "H348",
+      "severity": "P1",
+      "summary": "Migrate private bootstrap and Unix argument buffers and make pointer conversions explicit.",
+      "mechanism": "Use cap::Vec with owner teardown for aligned segments and unpacker tables and LinearGuard for directory, argument and environment storage. Keep public effect queues, manifest payloads and standard-library or host buffers. Expose Unix callback addresses through typed code-pointer conversions.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap.rs",
+        "crates/blaze-launcher/src/bootstrap_stream.rs",
+        "crates/blaze-launcher/src/comptime.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
     }
   ],
   "open": [],
@@ -95,6 +107,7 @@
     "H218 statically reviewed descriptor ownership and close-on-exec, process handling and sandbox setup. The relaxed nonce counter publishes no payload. No build or test execution.",
     "H264 static audit. Reviewed all five source files against origin/main, including bootstrap decoding, Unix launch and bundle APIs, hosted execution, comptime transport, telemetry and inline tests. No workspace signature mismatches or listed Stage-0 constructs remain. No builds or tests ran.",
     "H289 static audit. Checked export BZBUNDL1 (32 bytes, LE u64 offset and length, 8-byte BLAKE3 prefix), BZBUNDL1-LAUNCHER-CAPABILITY-V03 byte 31 patched to !, BZEX01 and BZWC01 v1 (56-byte header). CLI mode=run and mode=jit-exec v2 agree on BZSTUB_SLOT_0001, UNPATCHED_CFG_01 to PATCHED_STUB_001, 16 KiB slot, LE u32 length at 32 and payload at 36. Verified fd 3, image and digest environment, four LE u32 test coordinates and completion socket. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
-    "H320 static audit of all six safe-by-default rules. Reviewed all five production files, including the unchanged bootstrap and main entry points. No builds or tests ran."
+    "H320 static audit of all six safe-by-default rules. Reviewed all five production files, including the unchanged bootstrap and main entry points. No builds or tests ran.",
+    "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate private bootstrap and Unix argument buffers and make pointer conversions explicit. No compilation, lint execution or tests ran."
   ]
 }

@@ -65,6 +65,26 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub(crate) const fn tag(self) -> u64 {
+        match self {
+            Self::Abs64 => 0,
+            Self::PcRel32 => 1,
+            Self::GotPcRel32 => 2,
+            Self::Call26 => 3,
+            Self::AdrpPage21 => 4,
+            Self::PageOffset12 => 5,
+            Self::GotPage21 => 6,
+            Self::GotPageOffset12 => 7,
+            Self::TlvRel32 => 8,
+            Self::TlvPage21 => 9,
+            Self::TlvPageOffset12 => 10,
+            Self::TlsDescPage21 => 11,
+            Self::TlsDescLd64Lo12 => 12,
+            Self::TlsDescAddLo12 => 13,
+            Self::TlsDescCall => 14,
+        }
+    }
+
     pub const ALL: [Kind; 15] = [
         Kind::Abs64,
         Kind::PcRel32,
@@ -269,7 +289,7 @@ impl Listed<'_> for Fixup {
     fn write<O: Bytes>(&self, to: &mut Writer<'_, O>) {
         to.array(5);
         to.uint(u64::from(self.at));
-        to.uint(self.kind as u64);
+        to.uint(self.kind.tag());
         let (tag, index) = match self.to {
             To::Place(place) => (0, place),
             To::Data(datum) => (1, datum),
@@ -438,7 +458,7 @@ impl<'a> Record<'a> {
         let at = from.at();
         let size = from.uint()?;
         let bytes_ = from.bytes()?;
-        if !(bytes_.len() as u64 == size || (bytes_.is_empty() && what != What::Code)) {
+        if !(crate::wide(bytes_.len()) == size || (bytes_.is_empty() && what != What::Code)) {
             return Err(WireError::Range { at, what: "a size that is not its bytes' length" });
         }
         let fixups_at = from.at();
@@ -473,13 +493,13 @@ impl<'a> Record<'a> {
         from.end()?;
 
         // Every index names something.
-        let (place_count, data_count) = (places.len() as u64, data.len() as u64);
+        let (place_count, data_count) = (crate::wide(places.len()), crate::wide(data.len()));
         let named = |to: To, before: u64| match to {
             To::Place(place) => u64::from(place) < place_count,
             To::Data(datum) => u64::from(datum) < before,
             To::Own => true,
         };
-        let inside = |it: Fixup| u64::from(it.at) + it.kind.width() <= bytes_.len() as u64;
+        let inside = |it: Fixup| u64::from(it.at) + it.kind.width() <= crate::wide(bytes_.len());
         if fixups.iter().any(|it| !named(it.to, data_count) || !inside(it)) {
             let what = "a fixup past the bytes, or against a place or a datum that is not there";
             return Err(WireError::Range { at: fixups_at, what });
@@ -488,8 +508,8 @@ impl<'a> Record<'a> {
             let inside = |it: Fixup| {
                 it.kind == Kind::Abs64
                     && it.to != To::Own
-                    && named(it.to, index as u64)
-                    && u64::from(it.at) + 8 <= datum.bytes.len() as u64
+                    && named(it.to, crate::wide(index))
+                    && u64::from(it.at) + 8 <= crate::wide(datum.bytes.len())
             };
             if !datum.align.is_power_of_two() || !datum.fixups.iter().all(inside) {
                 let what = "a datum whose alignment is no power of two, or with a fixup that \
@@ -498,7 +518,7 @@ impl<'a> Record<'a> {
             }
         }
         if let Some(unwind) = unwind {
-            let function = |place: u32| places.iter().nth(place as usize) == Some(Place::Function);
+            let function = |place: u32| places.iter().nth(crate::index(place)) == Some(Place::Function);
             if !unwind.personality.map_or(true, function)
                 || !unwind.lsda.map_or(true, |datum| u64::from(datum) < data_count)
                 || what != What::Code

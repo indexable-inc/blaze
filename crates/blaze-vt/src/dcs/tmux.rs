@@ -9,7 +9,8 @@
 //! unmatched line here (ghostty's `parseInt … catch unreachable` is undefined behaviour), and
 //! bytes are matched as bytes (oniguruma's `.` over invalid UTF-8 is unspecified).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 /// A tmux pane id (`%N`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -101,7 +102,8 @@ enum State {
 /// The control-mode line parser (control.zig:19 `Parser`).
 pub struct ControlParser<'a> {
     state: State,
-    buf: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    buf: Vec<u8>,
     max_bytes: usize,
 }
 
@@ -123,11 +125,17 @@ pub(crate) enum Parsed {
 #[derive(Clone, Copy)]
 pub(crate) struct Span(usize, usize);
 
+impl Drop for ControlParser<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> ControlParser<'a> {
     /// A parser in the idle state whose buffer may hold `max_bytes`, capped at 1 MiB.
     pub fn new_in(max_bytes: usize, alloc: Alloc<'a>) -> ControlParser<'a> {
         let max_bytes = max_bytes.min(super::DcsOpts::MAX_BYTES);
-        ControlParser { state: State::Idle, buf: Vec::new_in(alloc), max_bytes }
+        ControlParser { state: State::Idle, alloc, buf: Vec::new(), max_bytes }
     }
 
     /// Back to idle with an empty buffer, its capacity kept (a new `DCS 1000 p`).
@@ -185,7 +193,7 @@ impl<'a> ControlParser<'a> {
                 }
             }
         }
-        if self.buf.try_push(byte).is_err() {
+        if (with alloc = self.alloc { self.buf.try_push(byte) }).is_err() {
             // A refused '%' leaves no line for finish_notification. A later
             // refusal would splice the remaining bytes onto a partial record.
             self.broken();
@@ -196,8 +204,7 @@ impl<'a> ControlParser<'a> {
 
     fn broken(&mut self) {
         self.state = State::Broken;
-        let alloc = *self.buf.allocator();
-        self.buf = Vec::new_in(alloc);
+        replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
     }
 
     /// A `%` line is complete (control.zig:186 `parseNotification`).

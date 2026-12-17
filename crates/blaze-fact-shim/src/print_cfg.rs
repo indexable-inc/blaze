@@ -7,22 +7,23 @@ use std::path::Path;
 
 use blaze_build_script::{
     fact_shim::{self, PROBES_FILE, REFUSED_CODE, RUSTC_PROBE_PREFIX, Reply, SHIM_NAME},
-    guarded::GuardedString,
+    guarded::{GuardedString, GuardedVec},
     key::{OWN_TARGET_ANSWERS, RUSTC_ANSWERS},
 };
 use blaze_own::Alloc;
 
-use super::{format_rustc_subject, read_regular, reply_digest};
+use super::{MAX_FACT_FILE_BYTES, format_rustc_subject, read_file_capped, reply_digest};
 
 pub(super) fn answer<'a>(
     folder: &Path, args: &[&str], requested: Option<&str>, alloc: Alloc<'a>,
 ) -> Reply<'a> {
     let result = (|| {
         let path = folder.join(PROBES_FILE);
-        let bytes = read_regular(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = read_file_capped(&path, MAX_FACT_FILE_BYTES, alloc)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         // Rows are opaque try-compile hashes and verdicts. Only the host is
         // attested here. Neither TARGET nor the unit's cfg can be recovered.
-        let (host, rows) = (with alloc = alloc { fact_shim::decode_probes(&bytes) })
+        let (host, rows) = (with alloc = alloc { fact_shim::decode_probes(bytes.as_slice()) })
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let entries = rows.as_slice();
         for (left, right) in entries.iter().zip(entries.iter().skip(1)) {
@@ -30,7 +31,7 @@ pub(super) fn answer<'a>(
                 return Err(format!("{}: unsorted or conflicting probe answers", path.display()));
             }
         }
-        let mut env = Vec::new();
+        let mut env = GuardedVec::new_in(alloc);
         for (key, value) in std::env::vars_os() {
             if matches!(key.to_str(), Some("HOST" | "TARGET")) || key.as_encoded_bytes().starts_with(b"CARGO_CFG_") {
                 let key = key.into_string().map_err(|_| "non-UTF-8 cfg name".to_owned())?;

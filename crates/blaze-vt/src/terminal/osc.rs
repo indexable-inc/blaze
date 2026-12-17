@@ -95,6 +95,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         }
         let engine = blaze_base64::STANDARD;
         let caps = self.opts.caps;
+        let alloc = self.effects.alloc;
         let bytes = &mut self.effects.bytes;
         let mark = bytes.len();
         // Padding occupies wire bytes but consumes no effect storage.
@@ -104,11 +105,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
             self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             return;
         };
-        if bytes.try_reserve(most).is_err() {
+        if (with alloc = alloc { bytes.try_resize(end, 0) }).is_err() {
             self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             return;
         }
-        bytes.resize(end, 0);
         let Some(out) = bytes.get_mut(mark..) else {
             bytes.truncate(mark);
             return self.unsupported();
@@ -148,13 +148,13 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         };
         // Stage after the current path so a malformed escape cannot clear a valid cwd.
         let start = self.pwd.len();
-        if let Err(f) = self.pwd.try_reserve(path.len()) {
+        if let Err(f) = (with alloc = self.alloc { self.pwd.try_reserve(path.len()) }) {
             self.primary.note(crate::screen::Refused::Alloc(f));
             return;
         }
         if raw {
-            self.pwd.extend_from_slice(path);
-        } else if osc::url_percent_decode(path, &mut |b| self.pwd.push(b)).is_err() {
+            with alloc = self.alloc { self.pwd.extend_from_slice(path); };
+        } else if osc::url_percent_decode(path, &mut |b| with alloc = self.alloc { self.pwd.push(b) }).is_err() {
             self.pwd.truncate(start);
             return self.unsupported();
         }

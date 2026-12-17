@@ -366,7 +366,8 @@ fn pos_to_cell(pos: SurfacePos, size: Size) -> Cell {
     // Clamp finite coordinates to the last cell before discarding subpixel offsets.
     let col = (term_x / f64::from(size.cell.width)).clamp(0.0, f64::from(grid.x - 1));
     let row = (term_y / f64::from(size.cell.height)).clamp(0.0, f64::from(grid.y - 1));
-    Cell { x: col as u16, y: row as u16 }
+    let cell = |v| u16::try_from(crate::kitty::num::trunc_u32(v)).unwrap_or(u16::MAX);
+    Cell { x: cell(col), y: cell(row) }
 }
 
 /// Terminal-space pixels, rounded half away from zero, not clamped (ghostty
@@ -380,15 +381,11 @@ fn pos_to_pixels(pos: SurfacePos, size: Size) -> (i32, i32) {
 /// `@round` then `@intFromFloat`: half away from zero (core has no `f64::round`).
 fn round(v: f64) -> i32 {
     // ghostty traps past i32; this saturates (NaN is 0).
-    let v = v.clamp(f64::from(i32::MIN), f64::from(i32::MAX));
-    let t = v as i32;
-    let frac = v - f64::from(t);
-    if frac >= 0.5 {
-        t.saturating_add(1)
-    } else if frac <= -0.5 {
-        t.saturating_sub(1)
+    let magnitude = crate::kitty::num::round_u32(v.abs());
+    if v < 0.0 {
+        i32::try_from(-i64::from(magnitude)).unwrap_or(i32::MIN)
     } else {
-        t
+        i32::try_from(magnitude).unwrap_or(i32::MAX)
     }
 }
 

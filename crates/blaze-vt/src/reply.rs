@@ -249,7 +249,13 @@ pub fn mode_report(out: Out<'_, '_>, r: ModeReport) -> Result<(), AllocFailure> 
         w.bytes(if r.ansi { b"\x1b[" } else { b"\x1b[?" });
         w.dec(u64::from(r.mode & 0x7FFF));
         w.byte(b';');
-        w.dec(r.state as u64);
+        w.dec(match r.state {
+            ReportState::NotRecognized => 0,
+            ReportState::Set => 1,
+            ReportState::Reset => 2,
+            ReportState::PermanentlySet => 3,
+            ReportState::PermanentlyReset => 4,
+        });
         w.bytes(b"$y");
     })
 }

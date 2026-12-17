@@ -63,7 +63,7 @@ pub(super) fn read<'a>(from: &mut Reader<'a>) -> Result<(RecordId, u64, u64, &'a
     if part.is_empty() {
         return Err(WireError::Range { at: opened, what: "an empty part of a record's bytes" });
     }
-    if part.len() as u64 > BYTES_PART_MOST {
+    if crate::wide(part.len()) > BYTES_PART_MOST {
         return Err(WireError::Range { at: opened, what: "a part of a record's bytes longer than BYTES_PART_MOST (4 MiB)" });
     }
     from.key("total")?;
@@ -73,7 +73,7 @@ pub(super) fn read<'a>(from: &mut Reader<'a>) -> Result<(RecordId, u64, u64, &'a
         return Err(WireError::Range { at: counted, what: "a record's total longer than BYTES_RECORD_MOST (1 GiB)" });
     }
     // `at <= total` first, so `total - at` cannot wrap.
-    if at > total || part.len() as u64 > total - at {
+    if at > total || crate::wide(part.len()) > total - at {
         return Err(WireError::Range { at: opened, what: "a part of a record's bytes that ends past its total" });
     }
     from.key("record")?;

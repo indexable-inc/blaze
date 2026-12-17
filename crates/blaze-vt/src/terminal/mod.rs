@@ -18,7 +18,8 @@ mod osc;
 mod print;
 
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Vec as ReplyVec, replace_linear};
 
 use crate::color::Colors;
 use crate::dcs::tmux::Notification;
@@ -107,13 +108,21 @@ pub enum Effect {
 
 /// The effects taken ([`Terminal::take_effects`]): the list and the bytes its spans name.
 pub struct Effects<'a> {
-    list: Vec<Effect, Alloc<'a>>,
-    bytes: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    list: Vec<Effect>,
+    bytes: Vec<u8>,
+}
+
+impl Drop for Effects<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.list, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> Effects<'a> {
     fn new_in(alloc: Alloc<'a>) -> Effects<'a> {
-        Effects { list: Vec::new_in(alloc), bytes: Vec::new_in(alloc) }
+        Effects { alloc, list: Vec::new(), bytes: Vec::new() }
     }
 
     pub fn as_slice(&self) -> &[Effect] {
@@ -143,20 +152,15 @@ impl<'a> Effects<'a> {
     /// Copies `bytes` into the buffer, if they fit under `cap`.
     fn stash(&mut self, bytes: &[u8], cap: usize) -> Option<Span> {
         let span = Span::checked(self.bytes.len(), bytes.len(), cap)?;
-        if self.bytes.try_reserve(bytes.len()).is_err() {
+        if (with alloc = self.alloc { self.bytes.try_extend_from_slice(bytes) }).is_err() {
             return None;
         }
-        self.bytes.extend_from_slice(bytes);
         Some(span)
     }
 
     /// Queues `e`, if the list is under `cap`.
     fn push(&mut self, e: Effect, cap: usize) -> bool {
-        if self.list.len() >= cap || self.list.try_reserve(1).is_err() {
-            return false;
-        }
-        self.list.push(e);
-        true
+        self.list.len() < cap && (with alloc = self.alloc { self.list.try_push(e) }).is_ok()
     }
 
     /// Queues a tmux notification with its text copied in, whole or not at all.
@@ -351,15 +355,22 @@ impl Flags {
 
 /// An OSC being gathered, capped.
 struct StringBuf<'a> {
-    bytes: Vec<u8, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    bytes: Vec<u8>,
     cap: usize,
     /// Cut at the cap (or the allocator refused): not dispatched.
     overflow: bool,
 }
 
+impl Drop for StringBuf<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.bytes, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> StringBuf<'a> {
     fn new(cap: usize, alloc: Alloc<'a>) -> StringBuf<'a> {
-        StringBuf { bytes: Vec::new_in(alloc), cap, overflow: false }
+        StringBuf { alloc, bytes: Vec::new(), cap, overflow: false }
     }
 
     fn start(&mut self) {
@@ -372,12 +383,10 @@ impl<'a> StringBuf<'a> {
             return;
         }
         if data.len() > self.cap.saturating_sub(self.bytes.len())
-            || self.bytes.try_reserve(data.len()).is_err()
+            || (with alloc = self.alloc { self.bytes.try_extend_from_slice(data) }).is_err()
         {
             self.overflow = true;
-            return;
         }
-        self.bytes.extend_from_slice(data);
     }
 }
 
@@ -392,17 +401,17 @@ pub struct Terminal<'a, P: Planted<VtPlant> = NoPlant> {
     cols: usize,
     rows: usize,
     region: Region,
-    tabstops: Vec<bool, Alloc<'a>>,
+    tabstops: Vec<bool>,
     modes: ModeState,
     flags: Flags,
     previous_char: Option<u32>,
     status_display: StatusDisplay,
-    title: Vec<u8, Alloc<'a>>,
-    pwd: Vec<u8, Alloc<'a>>,
-    title_stack: Vec<Vec<u8, Alloc<'a>>, Alloc<'a>>,
+    title: Vec<u8>,
+    pwd: Vec<u8>,
+    title_stack: Vec<Vec<u8>>,
     color_scheme: Option<ColorScheme>,
     focused: bool,
-    replies: Vec<u8, Alloc<'a>>,
+    replies: ReplyVec<u8, Alloc<'a>>,
     effects: Effects<'a>,
     /// The dynamic colours and palette OSC 4/10–19/21 set (ghostty's `Terminal.colors`).
     colors: Colors,
@@ -412,6 +421,15 @@ pub struct Terminal<'a, P: Planted<VtPlant> = NoPlant> {
     apc: Apc<'a>,
     stats: Stats,
     plant: P,
+}
+
+impl<P: Planted<VtPlant>> Drop for Terminal<'_, P> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.tabstops, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.title, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.pwd, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.title_stack, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 /// Tab stops every this many columns.
@@ -461,17 +479,17 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             cols,
             rows,
             region: Region { top: 0, bottom: rows - 1, left: 0, right: cols - 1 },
-            tabstops: Vec::new_in(alloc),
+            tabstops: Vec::new(),
             modes: ModeState::new(opts.grapheme_cluster),
             flags: Flags::DEFAULT,
             previous_char: None,
             status_display: StatusDisplay::Main,
-            title: Vec::new_in(alloc),
-            pwd: Vec::new_in(alloc),
-            title_stack: Vec::new_in(alloc),
+            title: Vec::new(),
+            pwd: Vec::new(),
+            title_stack: Vec::new(),
             color_scheme: None,
             focused: true,
-            replies: Vec::new_in(alloc),
+            replies: ReplyVec::new_in(alloc),
             effects: Effects::new_in(alloc),
             colors: Colors::default(),
             mouse_shape: MouseShape::Text,
@@ -484,8 +502,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             stats: Stats::default(),
             plant,
         };
-        t.tabstops.try_reserve(cols)?;
-        t.tabstops.resize(cols, false);
+        with alloc = alloc { t.tabstops.try_resize(cols, false)?; };
         t.tab_reset();
         Ok(t)
     }
@@ -515,8 +532,8 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     }
 
     /// The reply bytes written since the last take, for the host to write to the PTY.
-    pub fn take_replies(&mut self) -> Vec<u8, Alloc<'a>> {
-        core::mem::replace(&mut self.replies, Vec::new_in(self.alloc))
+    pub fn take_replies(&mut self) -> ReplyVec<u8, Alloc<'a>> {
+        core::mem::replace(&mut self.replies, ReplyVec::new_in(self.alloc))
     }
 
     /// The effects asked for since the last take, in order, with the bytes they carry.
@@ -744,12 +761,12 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         }
         let Some(title) = title.get(..n) else { return self.unsupported() };
         let additional = n.saturating_sub(self.title.len());
-        if let Err(f) = self.title.try_reserve(additional) {
+        if let Err(f) = (with alloc = self.alloc { self.title.try_reserve(additional) }) {
             self.primary.note(crate::screen::Refused::Alloc(f));
             return;
         }
         self.title.clear();
-        self.title.extend_from_slice(title);
+        with alloc = self.alloc { self.title.extend_from_slice(title); };
         self.effect(Effect::TitleChanged);
     }
 
@@ -759,12 +776,12 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             return self.unsupported();
         }
         let additional = pwd.len().saturating_sub(self.pwd.len());
-        if let Err(f) = self.pwd.try_reserve(additional) {
+        if let Err(f) = (with alloc = self.alloc { self.pwd.try_reserve(additional) }) {
             self.primary.note(crate::screen::Refused::Alloc(f));
             return;
         }
         self.pwd.clear();
-        self.pwd.extend_from_slice(pwd);
+        with alloc = self.alloc { self.pwd.extend_from_slice(pwd); };
     }
 
     /// The host's color scheme, for CSI ? 996 n; `None`: no reply.
@@ -863,12 +880,12 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
             return;
         }
-        let mut enc: Vec<u8, Alloc<'a>> = Vec::new_in(self.alloc);
-        if enc.try_reserve(n).is_err() {
+        let alloc = self.alloc;
+        let mut enc = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        if (with alloc = alloc { enc.try_resize(n, 0) }).is_err() {
             self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
             return;
         }
-        enc.resize(n, 0);
         match engine.encode_into(contents, &mut enc) {
             Ok(w) => enc.truncate(w),
             Err(_) => {

@@ -18,7 +18,8 @@ pub mod tmux;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, replace_linear};
 
 use crate::parser::Dcs;
 use tmux::{ControlParser, Notification};
@@ -146,10 +147,17 @@ enum State {
 pub struct DcsHandler<'a> {
     opts: DcsOpts,
     state: State,
+    alloc: Alloc<'a>,
     /// The XTGETTCAP payload; kept after unhook while the command borrows it.
-    buf: Vec<u8, Alloc<'a>>,
+    buf: Vec<u8>,
     tmux: ControlParser<'a>,
     stats: DcsStats,
+}
+
+impl Drop for DcsHandler<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.buf, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> DcsHandler<'a> {
@@ -158,7 +166,8 @@ impl<'a> DcsHandler<'a> {
         DcsHandler {
             opts,
             state: State::Inactive,
-            buf: Vec::new_in(alloc),
+            alloc,
+            buf: Vec::new(),
             tmux: ControlParser::new_in(opts.max_bytes, alloc),
             stats: DcsStats::default(),
         }
@@ -205,7 +214,7 @@ impl<'a> DcsHandler<'a> {
             State::XtGetTcap => {
                 if self.buf.len() >= self.opts.max_bytes {
                     self.refused(Refusal::OverCap { max_bytes: self.opts.max_bytes });
-                } else if self.buf.try_push(byte).is_err() {
+                } else if (with alloc = self.alloc { self.buf.try_push(byte) }).is_err() {
                     self.refused(Refusal::Alloc);
                 }
                 None

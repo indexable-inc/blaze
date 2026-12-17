@@ -11,7 +11,7 @@
 use core::hash::{Hash, Hasher};
 
 use blaze_own::planted::Planted;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec, replace_linear};
 
 use crate::input::key::KittyFlags;
 use crate::page::{Cell, MAX_EXT, PageList, Row, RowPrompt, SemanticContent, Wide};
@@ -62,6 +62,11 @@ impl ScreenStats {
     }
 }
 
+// Screen IDs fit every supported pointer width. An unrepresentable ID misses the slice.
+fn screen_index(id: u32) -> usize {
+    usize::try_from(id).unwrap_or(usize::MAX)
+}
+
 /// FNV-1a over what `Hash` writes: the styles table's hash (no seed is needed: a style's bytes
 /// come from SGR parameters, at most 65535 live).
 fn style_hash(s: &Style) -> usize {
@@ -69,7 +74,7 @@ fn style_hash(s: &Style) -> usize {
     s.hash(&mut h);
     // Only low bits participate in probing (at most 2^17 slots for u16 IDs).
     let [a, b, c, d, ..] = h.finish().to_le_bytes();
-    u32::from_le_bytes([a, b, c, d]) as usize
+    screen_index(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[derive(Clone, Copy)]
@@ -81,17 +86,26 @@ struct StyleEntry {
 /// Interned styles: id 0 is the default style and is never counted; every other id is held by
 /// the cells (and cursors) that name it, and freed when the last lets go.
 pub struct StyleSet<'a> {
-    entries: Vec<StyleEntry, Alloc<'a>>,
-    free: Vec<u16, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    entries: Vec<StyleEntry>,
+    free: Vec<u16>,
     /// Open addressing, linear probing: 0 is an empty slot, else an id.
-    table: Vec<u16, Alloc<'a>>,
+    table: Vec<u16>,
     live: usize,
+}
+
+impl Drop for StyleSet<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.table, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 impl<'a> StyleSet<'a> {
     pub fn new(alloc: Alloc<'a>) -> StyleSet<'a> {
-        let entries = Vec::new_in(alloc);
-        StyleSet { entries, free: Vec::new_in(alloc), table: Vec::new_in(alloc), live: 0 }
+        let entries = Vec::new();
+        StyleSet { alloc, entries, free: Vec::new(), table: Vec::new(), live: 0 }
     }
 
     /// Distinct non-default styles live.
@@ -140,19 +154,17 @@ impl<'a> StyleSet<'a> {
     }
 
     fn rehash(&mut self, size: usize) -> Result<(), AllocFailure> {
-        let mut table = Vec::try_with_capacity_in(size, *self.table_alloc())?;
-        table.resize(size, 0u16);
+        let alloc = self.alloc;
+        let table = with alloc = alloc { Vec::try_with_capacity(size)? };
+        let mut table = LinearGuard::new(table, move |v| v.drop_with(alloc));
+        with alloc = alloc { table.try_resize(size, 0u16)?; };
         for (id, entry) in (1..=u16::MAX).zip(self.entries.iter().skip(1)) {
             if entry.refs > 0 {
                 Self::place(&mut table, id, &entry.style);
             }
         }
-        self.table = table;
+        replace_linear(&mut self.table, LinearGuard::dismiss(table)).drop_with(alloc);
         Ok(())
-    }
-
-    fn table_alloc(&self) -> &Alloc<'a> {
-        self.entries.allocator()
     }
 
     /// The id of `style` with `n` more references on it, interned if new.
@@ -161,8 +173,9 @@ impl<'a> StyleSet<'a> {
             return Ok(0);
         }
         if self.entries.is_empty() {
-            self.entries.try_reserve(1)?;
-            self.entries.push(StyleEntry { style: Style::default(), refs: 0 });
+            with alloc = self.alloc {
+                self.entries.try_push(StyleEntry { style: Style::default(), refs: 0 }).map_err(|r| r.why)?;
+            };
         }
         if let Some(id) = self.find(style) {
             let entry = self.entries.get_mut(usize::from(id)).ok_or(Refused::Styles)?;
@@ -180,9 +193,9 @@ impl<'a> StyleSet<'a> {
             }
             None => {
                 let id = u16::try_from(self.entries.len()).map_err(|_| Refused::Styles)?;
-                self.free.try_reserve(self.entries.len())?;
+                with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
                 let entry = StyleEntry { style: *style, refs: u64::from(n) };
-                self.entries.try_push(entry).map_err(|refused| refused.why)?;
+                with alloc = self.alloc { self.entries.try_push(entry).map_err(|refused| refused.why)?; };
                 id
             }
         };
@@ -244,7 +257,7 @@ impl<'a> StyleSet<'a> {
             }
         }
         self.live -= 1;
-        self.free.push(id);
+        with alloc = self.alloc { self.free.push(id); };
     }
 }
 
@@ -267,18 +280,27 @@ const MAX_LINK_BYTES: usize = 16 << 20;
 /// Cells' out-of-line entries: the codepoints of a grapheme after its first, and a hyperlink
 /// id. Each entry is owned by exactly one cell.
 pub struct ExtTable<'a> {
-    entries: Vec<Ext, Alloc<'a>>,
-    free: Vec<u32, Alloc<'a>>,
-    cps: Vec<u32, Alloc<'a>>,
+    alloc: Alloc<'a>,
+    entries: Vec<Ext>,
+    free: Vec<u32>,
+    cps: Vec<u32>,
     /// Slots of `cps` no entry uses any more.
     dead: usize,
     live: usize,
 }
 
+impl Drop for ExtTable<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.entries, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.cps, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> ExtTable<'a> {
     pub fn new(alloc: Alloc<'a>) -> ExtTable<'a> {
-        let entries = Vec::new_in(alloc);
-        ExtTable { entries, free: Vec::new_in(alloc), cps: Vec::new_in(alloc), dead: 0, live: 0 }
+        let entries = Vec::new();
+        ExtTable { alloc, entries, free: Vec::new(), cps: Vec::new(), dead: 0, live: 0 }
     }
 
     pub fn live(&self) -> usize {
@@ -287,8 +309,9 @@ impl<'a> ExtTable<'a> {
 
     fn take(&mut self, link: u32) -> Result<u32, Refused> {
         if self.entries.is_empty() {
-            self.entries.try_reserve(1)?;
-            self.entries.push(Ext::default());
+            with alloc = self.alloc {
+                self.entries.try_push(Ext::default()).map_err(|r| r.why)?;
+            };
         }
         let id = match self.free.pop() {
             Some(id) => id,
@@ -297,40 +320,41 @@ impl<'a> ExtTable<'a> {
                 if id > MAX_EXT {
                     return Err(Refused::Ext);
                 }
-                self.free.try_reserve(self.entries.len())?;
-                self.entries.try_reserve(1)?;
-                self.entries.push(Ext::default());
+                with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
+                with alloc = self.alloc {
+                    self.entries.try_push(Ext::default()).map_err(|r| r.why)?;
+                };
                 id
             }
         };
-        let slot = self.entries.get_mut(id as usize).ok_or(Refused::Ext)?;
+        let slot = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
         *slot = Ext { occupied: true, link, ..Ext::default() };
         self.live += 1;
         Ok(id)
     }
 
     fn give(&mut self, id: u32) {
-        let Some(e) = self.entries.get_mut(id as usize) else { return };
+        let Some(e) = self.entries.get_mut(screen_index(id)) else { return };
         if !e.occupied {
             return;
         }
         self.dead += usize::from(e.cap);
         *e = Ext::default();
-        self.free.push(id);
+        with alloc = self.alloc { self.free.push(id); };
         self.live -= 1;
     }
 
     pub fn graphemes(&self, id: u32) -> &[u32] {
-        let Some(e) = self.entries.get(id as usize) else { return &[] };
+        let Some(e) = self.entries.get(screen_index(id)) else { return &[] };
         self.cps.get(e.start..e.start.saturating_add(usize::from(e.len))).unwrap_or(&[])
     }
 
     pub fn link(&self, id: u32) -> u32 {
-        self.entries.get(id as usize).map_or(0, |e| e.link)
+        self.entries.get(screen_index(id)).map_or(0, |e| e.link)
     }
 
     fn push_cp(&mut self, id: u32, cp: u32) -> Result<(), Refused> {
-        let e = self.entries.get_mut(id as usize).ok_or(Refused::Ext)?;
+        let e = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
         if !e.occupied || e.len == u16::MAX {
             return Err(Refused::Ext);
         }
@@ -340,12 +364,11 @@ impl<'a> ExtTable<'a> {
             if start + usize::from(cap) > MAX_GRAPHEME_SLOTS {
                 return Err(Refused::Ext);
             }
-            self.cps.try_reserve(usize::from(cap))?;
             let end = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
             if end > start {
                 return Err(Refused::Ext);
             }
-            self.cps.resize(start + usize::from(cap), 0);
+            with alloc = self.alloc { self.cps.try_resize(start + usize::from(cap), 0)?; };
             self.cps.copy_within(e.start..end, start);
             self.dead += usize::from(e.cap);
             e.start = start;
@@ -358,7 +381,7 @@ impl<'a> ExtTable<'a> {
     }
 
     fn clear_graphemes(&mut self, id: u32) {
-        let Some(e) = self.entries.get_mut(id as usize) else { return };
+        let Some(e) = self.entries.get_mut(screen_index(id)) else { return };
         self.dead += usize::from(e.cap);
         e.start = 0;
         e.len = 0;
@@ -370,7 +393,9 @@ impl<'a> ExtTable<'a> {
         if self.dead < 4096 || self.dead * 2 < self.cps.len() {
             return Ok(());
         }
-        let mut cps = Vec::try_with_capacity_in(self.cps.len() - self.dead, *self.cps.allocator())?;
+        let alloc = self.alloc;
+        let cps = with alloc = alloc { Vec::try_with_capacity(self.cps.len() - self.dead)? };
+        let mut cps = LinearGuard::new(cps, move |v| v.drop_with(alloc));
         for e in self.entries.iter().filter(|e| e.cap != 0) {
             let len = usize::from(e.len);
             let span = self.cps.get(e.start..e.start.saturating_add(len))
@@ -379,7 +404,7 @@ impl<'a> ExtTable<'a> {
                     len: e.start,
                     additional: len,
                 })?;
-            cps.extend_from_slice(span);
+            with alloc = alloc { cps.try_extend_from_slice(span)?; };
         }
         // Publish offsets only after every source span has been copied.
         let mut start = 0;
@@ -388,7 +413,7 @@ impl<'a> ExtTable<'a> {
             e.cap = e.len;
             start += usize::from(e.len);
         }
-        self.cps = cps;
+        replace_linear(&mut self.cps, LinearGuard::dismiss(cps)).drop_with(alloc);
         self.dead = 0;
         Ok(())
     }
@@ -401,26 +426,39 @@ pub enum LinkId<'s> {
     Implicit(u32),
 }
 
-struct Link<'a> {
-    uri: Vec<u8, Alloc<'a>>,
-    explicit: Option<Vec<u8, Alloc<'a>>>,
+struct Link {
+    uri: Vec<u8>,
+    explicit: Option<Vec<u8>>,
     implicit: u32,
     refs: u32,
+}
+
+impl DropWith<Alloc<'_>> for Link {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        (self.uri, self.explicit).drop_with(alloc);
+    }
 }
 
 /// Hyperlinks, held by the cells in them and the cursor while one is open.
 pub struct LinkTable<'a> {
     alloc: Alloc<'a>,
-    links: Vec<Option<Link<'a>>, Alloc<'a>>,
-    free: Vec<u32, Alloc<'a>>,
+    links: Vec<Option<Link>>,
+    free: Vec<u32>,
     next_implicit: u32,
     payload_bytes: usize,
 }
 
+impl Drop for LinkTable<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.links, Vec::new()).drop_with_each(self.alloc, self.alloc);
+        replace_linear(&mut self.free, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 impl<'a> LinkTable<'a> {
     pub fn new(alloc: Alloc<'a>) -> LinkTable<'a> {
-        let links = Vec::new_in(alloc);
-        LinkTable { alloc, links, free: Vec::new_in(alloc), next_implicit: 0, payload_bytes: 0 }
+        let links = Vec::new();
+        LinkTable { alloc, links, free: Vec::new(), next_implicit: 0, payload_bytes: 0 }
     }
 
     /// Live hyperlinks.
@@ -430,7 +468,7 @@ impl<'a> LinkTable<'a> {
 
     /// The link `id`'s URI and id.
     pub fn get(&self, id: u32) -> Option<(&[u8], LinkId<'_>)> {
-        let l = self.links.get(id as usize)?.as_ref()?;
+        let l = self.links.get(screen_index(id))?.as_ref()?;
         let lid = match &l.explicit {
             Some(e) => LinkId::Explicit(e.as_slice()),
             None => LinkId::Implicit(l.implicit),
@@ -442,8 +480,10 @@ impl<'a> LinkTable<'a> {
     /// with the same explicit id and URI is shared.
     pub fn open(&mut self, uri: &[u8], id: Option<&[u8]>) -> Result<u32, Refused> {
         if self.links.is_empty() {
-            self.links.try_reserve(1)?;
-            self.links.push(None);
+            with alloc = self.alloc {
+                self.links.try_reserve(1)?;
+                self.links.push(None);
+            };
         }
         if let Some(want) = id {
             for (i, l) in self.links.iter_mut().enumerate() {
@@ -460,43 +500,49 @@ impl<'a> LinkTable<'a> {
         }
         let bytes = uri.len().saturating_add(id.map_or(0, |v| v.len()));
         if bytes > MAX_LINK_BYTES - self.payload_bytes
-            || (self.free.is_empty() && self.links.len() > MAX_EXT as usize + 1)
+            || (self.free.is_empty() && self.links.len() > screen_index(MAX_EXT).saturating_add(1))
         {
             return Err(Refused::Ext);
         }
-        let mut u = Vec::try_with_capacity_in(uri.len(), self.alloc)?;
-        u.extend_from_slice(uri);
-        let explicit = match id {
-            Some(v) => {
-                let mut e = Vec::try_with_capacity_in(v.len(), self.alloc)?;
-                e.extend_from_slice(v);
-                Some(e)
-            }
-            None => None,
+        let implicit = match id {
+            Some(_) => self.next_implicit,
+            None => self.next_implicit.checked_add(1).ok_or(Refused::Ext)?,
         };
-        if id.is_none() {
-            self.next_implicit = self.next_implicit.checked_add(1).ok_or(Refused::Ext)?;
+        let alloc = self.alloc;
+        let uri = with alloc = alloc { Vec::try_from_slice(uri)? };
+        let mut link = LinearGuard::new(
+            Link { uri, explicit: None, implicit, refs: 1 },
+            move |link| link.drop_with(alloc),
+        );
+        if let Some(v) = id {
+            link.explicit = Some(with alloc = alloc { Vec::try_from_slice(v)? });
         }
-        let link = Link { uri: u, explicit, implicit: self.next_implicit, refs: 1 };
         let index = match self.free.pop() {
             Some(i) => {
-                *self.links.get_mut(i as usize).ok_or(Refused::Ext)? = Some(link);
+                let slot = self.links.get_mut(screen_index(i)).ok_or(Refused::Ext)?;
+                if slot.is_some() {
+                    return Err(Refused::Ext);
+                }
+                *slot = Some(LinearGuard::dismiss(link));
                 i
             }
             None => {
                 let index = u32::try_from(self.links.len()).map_err(|_| Refused::Ext)?;
-                self.free.try_reserve(self.links.len())?;
-                self.links.try_reserve(1)?;
-                self.links.push(Some(link));
+                with alloc = alloc {
+                    self.free.try_reserve(self.links.len())?;
+                    self.links.try_reserve(1)?;
+                    self.links.push(Some(LinearGuard::dismiss(link)));
+                };
                 index
             }
         };
+        self.next_implicit = implicit;
         self.payload_bytes += bytes;
         Ok(index)
     }
 
     pub fn add(&mut self, id: u32) {
-        if let Some(Some(l)) = self.links.get_mut(id as usize) {
+        if let Some(Some(l)) = self.links.get_mut(screen_index(id)) {
             l.refs = l.refs.saturating_add(1);
         }
     }
@@ -505,13 +551,13 @@ impl<'a> LinkTable<'a> {
         if id == 0 {
             return;
         }
-        let Some(slot) = self.links.get_mut(id as usize) else { return };
+        let Some(slot) = self.links.get_mut(screen_index(id)) else { return };
         let Some(l) = slot.as_mut() else { return };
         l.refs -= 1;
         if l.refs == 0 {
             self.payload_bytes -= l.uri.len() + l.explicit.as_ref().map_or(0, |v| v.len());
-            *slot = None;
-            self.free.push(id);
+            slot.take().drop_with(self.alloc);
+            with alloc = self.alloc { self.free.push(id); };
         }
     }
 }
@@ -534,6 +580,17 @@ pub enum Slot {
     G1 = 1,
     G2 = 2,
     G3 = 3,
+}
+
+impl Slot {
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::G0 => 0,
+            Self::G1 => 1,
+            Self::G2 => 2,
+            Self::G3 => 3,
+        }
+    }
 }
 
 /// The designated charsets and what GL, GR and a single shift invoke (Screen.zig:199).
@@ -565,7 +622,9 @@ pub fn map_charset(set: Charset, cp: u32) -> u32 {
         Charset::Utf8 | Charset::Ascii => cp,
         Charset::British | Charset::DecSpecial if cp > 0xFF => u32::from(b' '),
         Charset::British if cp == 0x23 => 0xA3,
-        Charset::DecSpecial if (0x60..=0x7E).contains(&cp) => DEC_SPECIAL[(cp - 0x60) as usize],
+        Charset::DecSpecial if (0x60..=0x7E).contains(&cp) => {
+            DEC_SPECIAL.get(screen_index(cp - 0x60)).copied().unwrap_or(cp)
+        },
         Charset::British | Charset::DecSpecial => cp,
     }
 }
@@ -750,7 +809,7 @@ pub struct Screen<'a, P> {
     /// OSC 133 state (ghostty's `Screen.semantic_prompt`).
     pub semantic_prompt: SemanticPromptState,
     /// Pins others hold (kitty placements), moved with their cells.
-    pins: Vec<TrackedPin, Alloc<'a>>,
+    pins: TrackedPins<'a>,
     next_pin: u64,
     plant: P,
 }
@@ -791,6 +850,18 @@ struct TrackedPin {
     x: usize,
 }
 
+// Snapshot restoration swaps this whole owner, keeping the buffer with its allocator.
+struct TrackedPins<'a> {
+    alloc: Alloc<'a>,
+    items: Vec<TrackedPin>,
+}
+
+impl Drop for TrackedPins<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.items, Vec::new()).drop_with(self.alloc);
+    }
+}
+
 /// A tracked pin's row once its row is gone.
 const LOST: usize = usize::MAX - 1;
 
@@ -820,7 +891,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             all_dirty: true,
             stats: ScreenStats::default(),
             semantic_prompt: SemanticPromptState::default(),
-            pins: Vec::new_in(alloc),
+            pins: TrackedPins { alloc, items: Vec::new() },
             next_pin: 0,
             plant,
         })
@@ -833,7 +904,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
     pub(crate) fn inherit_lost_pins(&mut self, old: &mut Self) {
         core::mem::swap(&mut self.pins, &mut old.pins);
         self.next_pin = old.next_pin;
-        for pin in self.pins.iter_mut() {
+        for pin in self.pins.items.iter_mut() {
             pin.r = LOST;
         }
     }
@@ -844,44 +915,45 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         let id = self.next_pin;
         let overflow = AllocFailure::CapacityOverflow {
             what: "blaze_vt::screen::Screen::track_pin",
-            len: self.pins.len(),
+            len: self.pins.items.len(),
             additional: 1,
         };
-        if self.pins.len() >= MAX_EXT as usize {
+        if self.pins.items.len() >= screen_index(MAX_EXT) {
             return Err(overflow);
         }
         let next = id.checked_add(1).ok_or(overflow)?;
-        self.pins.try_reserve(1)?;
+        with alloc = self.pins.alloc {
+            self.pins.items.try_push(TrackedPin { id, r, x }).map_err(|r| r.why)?;
+        };
         self.next_pin = next;
-        self.pins.push(TrackedPin { id, r, x });
         Ok(id)
     }
 
     pub fn untrack_pin(&mut self, id: u64) {
-        if let Some(i) = self.pins.iter().position(|p| p.id == id) {
-            self.pins.remove_swap(i);
+        if let Some(i) = self.pins.items.iter().position(|p| p.id == id) {
+            self.pins.items.remove_swap(i);
         }
     }
 
     /// Where a tracked pin is: its page-list row and column, the top left once its row is gone.
     pub fn pin(&self, id: u64) -> Option<(usize, usize)> {
-        let p = self.pins.iter().find(|p| p.id == id)?;
+        let p = self.pins.items.iter().find(|p| p.id == id)?;
         Some(if p.r == LOST { (0, 0) } else { (p.r, p.x) })
     }
 
     /// Replay must distinguish an evicted row from one still at the origin.
     pub(crate) fn pin_lost(&self, id: u64) -> bool {
-        !self.pins.iter().any(|p| p.id == id && p.r != LOST)
+        !self.pins.items.iter().any(|p| p.id == id && p.r != LOST)
     }
 
     /// Pins tracked.
     pub fn pins_tracked(&self) -> usize {
-        self.pins.len()
+        self.pins.items.len()
     }
 
     /// `n` rows left the front of the page list.
     fn pins_shift(&mut self, n: usize) {
-        for p in self.pins.iter_mut() {
+        for p in self.pins.items.iter_mut() {
             if p.r != LOST {
                 p.r = p.r.checked_sub(n).unwrap_or(LOST);
             }
@@ -899,7 +971,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         count: usize,
         down: bool,
     ) {
-        for p in self.pins.iter_mut() {
+        for p in self.pins.items.iter_mut() {
             if p.r >= top && p.r <= bottom && p.x >= left && p.x <= right {
                 p.r = if down {
                     if count > bottom - p.r { LOST } else { p.r + count }
@@ -1138,7 +1210,8 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             return;
         }
         let key = self.charset.single_shift.take().unwrap_or(self.charset.gl);
-        let c = map_charset(self.charset.sets[key as usize], cp);
+        let Some(&set) = self.charset.sets.get(key.index()) else { return };
+        let c = map_charset(set, cp);
         let cols = self.cols();
         let (x, y) = (self.cursor.x, self.cursor.y);
         let r = self.r(y);
@@ -1270,9 +1343,9 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         }
         let mut to = self.pages.cell(r1, x1);
         let id = from.ext();
-        if !self.ext.entries.get(id as usize).is_some_and(|e| e.occupied)
+        if !self.ext.entries.get(screen_index(id)).is_some_and(|e| e.occupied)
             || (to.ext() != 0 && (to.ext() == id
-                || !self.ext.entries.get(to.ext() as usize).is_some_and(|e| e.occupied)))
+                || !self.ext.entries.get(screen_index(to.ext())).is_some_and(|e| e.occupied)))
         {
             return self.note(Refused::Ext);
         }
@@ -1292,12 +1365,12 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 self.ext.clear_graphemes(to.ext());
                 to.ext()
             };
-            let Some(source) = self.ext.entries.get_mut(id as usize) else {
+            let Some(source) = self.ext.entries.get_mut(screen_index(id)) else {
                 return self.note(Refused::Ext);
             };
             let span = *source;
             *source = Ext { occupied: true, link: span.link, ..Ext::default() };
-            let Some(target) = self.ext.entries.get_mut(dest as usize) else {
+            let Some(target) = self.ext.entries.get_mut(screen_index(dest)) else {
                 return self.note(Refused::Ext);
             };
             *target = Ext { link: target.link, ..span };
@@ -1315,7 +1388,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             // `to` holds a link entry: move the link into the grapheme entry.
             let link_id = self.ext.link(to.ext());
             self.ext.give(to.ext());
-            let Some(entry) = self.ext.entries.get_mut(id as usize) else {
+            let Some(entry) = self.ext.entries.get_mut(screen_index(id)) else {
                 return self.note(Refused::Ext);
             };
             entry.link = link_id;
@@ -1495,7 +1568,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         self.kitty = KittyFlagStack::default();
         self.protected_mode = ProtectedMode::Off;
         self.semantic_prompt = SemanticPromptState::default();
-        for p in self.pins.iter_mut() {
+        for p in self.pins.items.iter_mut() {
             p.r = LOST;
         }
         self.all_dirty = true;
@@ -1575,8 +1648,10 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             return;
         }
         // The cursor, the saved cursor, then the tracked pins.
-        let mut pins: Vec<Pin, Alloc<'a>> = Vec::new_in(self.alloc);
-        if let Err(f) = pins.try_reserve(2 + self.pins.len()) {
+        let alloc = self.alloc;
+        let mut pins = LinearGuard::new(Vec::<Pin>::new(), move |v| v.drop_with(alloc));
+        let reserve = with alloc = alloc { pins.try_reserve(2 + self.pins.items.len()) };
+        if let Err(f) = reserve {
             self.note(Refused::Alloc(f));
             return;
         }
@@ -1585,17 +1660,19 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
         {
             self.clear_prompt_for_redraw(opts.prompt_redraw);
         }
-        pins.push(Pin { r: self.cursor_r(), x: self.cursor.x, moved: false });
-        pins.push(match self.saved {
-            Some(sc) if sc.x < self.cols() && sc.y < self.rows() => {
-                Pin { r: self.r(sc.y), x: sc.x, moved: false }
+        with alloc = alloc {
+            pins.push(Pin { r: self.cursor_r(), x: self.cursor.x, moved: false });
+            pins.push(match self.saved {
+                Some(sc) if sc.x < self.cols() && sc.y < self.rows() => {
+                    Pin { r: self.r(sc.y), x: sc.x, moved: false }
+                }
+                Some(_) | None => Pin { r: usize::MAX, x: 0, moved: false },
+            });
+            for p in self.pins.items.iter() {
+                let r = if p.r == LOST { usize::MAX } else { p.r };
+                pins.push(Pin { r, x: p.x, moved: false });
             }
-            Some(_) | None => Pin { r: usize::MAX, x: 0, moved: false },
-        });
-        for p in self.pins.iter() {
-            let r = if p.r == LOST { usize::MAX } else { p.r };
-            pins.push(Pin { r, x: p.x, moved: false });
-        }
+        };
         let pins = pins.as_mut_slice();
         let cursor_y = self.cursor.y;
         if !opts.reflow || opts.cols == self.cols() {
@@ -1659,7 +1736,7 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
                 sc.pending_wrap = false;
             }
         }
-        for (t, p) in self.pins.iter_mut().zip(tracked.iter()) {
+        for (t, p) in self.pins.items.iter_mut().zip(tracked.iter()) {
             if p.r < total {
                 t.r = p.r;
                 t.x = p.x.min(cols - 1);
@@ -1814,13 +1891,13 @@ impl<'a, P: Planted<VtPlant>> Screen<'a, P> {
             len: original.len(),
             additional: 1,
         };
-        let mut pins = Vec::try_with_capacity_in(original.len(), self.alloc)?;
-        pins.extend_from_slice(original);
-        let mut dropped = Vec::new_in(self.alloc);
+        let alloc = self.alloc;
+        let pins = with alloc = alloc { Vec::try_from_slice(original)? };
+        let mut pins = LinearGuard::new(pins, move |v| v.drop_with(alloc));
+        let mut dropped = LinearGuard::new(Vec::<Cell>::new(), move |v| v.drop_with(alloc));
         let mut discard = |cell: Cell| -> Result<(), AllocFailure> {
             if cell.style_id() != 0 || cell.ext() != 0 {
-                dropped.try_reserve(1)?;
-                dropped.push(cell);
+                with alloc = alloc { dropped.try_push(cell).map_err(|r| r.why)?; };
             }
             Ok(())
         };
