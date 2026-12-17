@@ -95,6 +95,10 @@ impl<A: Allocator> core::ops::Deref for StageBStatics<A> {
 }
 
 /// Lower a checked ordinary function directly to verified LIR.
+///
+/// For bodies naming synthesized nominal types, pass [`crate::ComptimeAdts`]
+/// as `adts`. Both direct lowering and Stage B must see the same overlay so
+/// constructor indices, discriminants and layout agree.
 pub fn build_checked_stage_b<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,

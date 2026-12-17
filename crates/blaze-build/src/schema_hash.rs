@@ -996,6 +996,59 @@ mod tests {
     }
 
     #[test]
+    fn comptime_schema_tracks_the_call_and_nested_user_fields() {
+        use blaze_ids::ContentId;
+        use blaze_typeck::typed_body::comptime_type::{
+            ComptimeTypeDef, ComptimeTypeKey, SynthEnumDef, SynthRepr, SynthVariant,
+            SynthVariantFields,
+        };
+        use crate::comptime_type::{ComptimeSchemaFacts, ComptimeTypes};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let hash = |argument, noise, width| {
+            let mut base = PortableTys::new_in(alloc);
+            if noise {
+                base.intern(PNode::Bool).expect("unrelated type");
+            }
+            let word = base.intern(PNode::Uint(width)).expect("word");
+            let payload = base.intern(PNode::Adt(STRUCT_A, List::EMPTY)).expect("payload");
+            let mut inner = MockFacts::new(alloc);
+            inner.push_struct(STRUCT_A, &["app::A"], ReprAttrs::RUST, &[("x", Some(0), word)], alloc);
+
+            let key = ComptimeTypeKey {
+                def_id: ContentId([1; 32]),
+                comptime_args_digest: [argument; 32],
+            };
+            let def = ComptimeTypeDef::Enum(SynthEnumDef {
+                repr: SynthRepr::U8,
+                variants: &[SynthVariant {
+                    name: "Some",
+                    discriminant: 7,
+                    fields: SynthVariantFields::Tuple(&[ContentId([2; 32])]),
+                }],
+            });
+            let mut types = guard(
+                ComptimeTypes::new(base.view(), &|key| key == STRUCT_A),
+                alloc,
+            );
+            let reg = with alloc = alloc {
+                types.0.intern(key, def, |_| Some(payload)).expect("synthesized enum")
+            };
+            let mut ground = PortableTys::over(&base, alloc).expect("ground table");
+            let root = ground.intern(PNode::Adt(reg.item, List::EMPTY)).expect("root");
+            let facts = ComptimeSchemaFacts::new(&inner, &types.0);
+            let digest = hash_type_schema(&facts, ground.view(), root, alloc).expect("schema");
+            assert_eq!(inner.reads.borrow().0.as_slice(), &[STRUCT_A]);
+            digest
+        };
+
+        let first = hash(3, false, UintTy::U8);
+        assert_eq!(first, hash(3, true, UintTy::U8));
+        assert_ne!(first, hash(4, false, UintTy::U8));
+        assert_ne!(first, hash(3, false, UintTy::U32));
+    }
+
+    #[test]
     fn domain_is_distinct_type_schema_domain() {
         assert_eq!(SCHEMA_DOMAIN, "blaze-build type schema 1");
     }

@@ -18,6 +18,15 @@ use blaze_unit_graph::Implicit;
 
 use crate::{WorldError, join};
 
+/// After toolchain_edition parsed a proc-macro row, its implicit prelude
+/// is already Rust. Check the original package spelling on both sides.
+pub(super) fn validate_proc_macro_edition<'w>(written: &str, package: impl FnOnce() -> &'w str) -> Result<(), WorldError<'w>> {
+    if written.starts_with("blaze-") {
+        return Err(WorldError::BlazeEditionProcMacro { package: package() });
+    }
+    Ok(())
+}
+
 /// The profile's atoms beside the target's: `dev`.
 const PROFILE: &[(&str, Option<&str>)] = &[("debug_assertions", None)];
 
@@ -254,10 +263,8 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             let name = bump.alloc_str(krate.lib);
             let (edition, implicit) = toolchain_edition(krate.edition, row.kind)
                 .map_err(|_| WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
-            // Shelf rows bypass manifest layout. A proc macro's implicit prelude is
-            // always Rust, so check the validated package spelling before opening it.
-            if proc_macro && krate.edition.starts_with("blaze-") {
-                return Err(WorldError::BlazeEditionProcMacro { package: bump.alloc_str(krate.name) });
+            if proc_macro {
+                validate_proc_macro_edition(krate.edition, || &*bump.alloc_str(krate.name))?;
             }
             let pack_idx = if load_packs {
                 let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(WorldError::Toolchain)?;
