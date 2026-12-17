@@ -893,7 +893,7 @@ fn export_program<'f>(
         phases,
         watch,
         capture,
-        ExportOutputMode::Link { incremental_layout, link_mode },
+        ExportOutputMode::Link { incremental_layout, link_mode, profile: BuiltinProfile::Release },
     )? {
         ExportOutcome::Linked(summary) => Ok(Some(summary)),
         ExportOutcome::Replayed => Ok(None),
@@ -1138,7 +1138,7 @@ fn export_program_core<'f>(
         })();
         let prefetch = match prefetch_handle {
             Some(handle) => handle.join(cx),
-            None => Ok(prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame)),
+            None => Ok(prefetch_export_startup(cx, root, profile, fs, pgo_profile, heap, frame)),
         };
         let settled = match scope {
             Some(scope) => scope.join(cx),

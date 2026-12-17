@@ -3075,6 +3075,7 @@ fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
 struct BatchAbiNames<'b, F: FrontierView + ?Sized> {
     b_idx: usize,
     by_place: &'b CapMap<(usize, RefKind, u32), usize>,
+    tls: TlsAbi,
     lto_slice: &'b [BatchLtoBody],
     origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
@@ -3377,6 +3378,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
         }
         let names = BatchAbiNames {
             b_idx,
+            tls: TlsAbi::for_machine(machine),
             by_place: &by_place.0,
             lto_slice,
             origins: origins_slice,

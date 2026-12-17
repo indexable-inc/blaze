@@ -37,7 +37,7 @@ use blaze_expand::{
     Call, CallKind, CallSite, Delim, Eager, ExpandCx, ExpandError, Expanded, Failed, Inside, LexError, LitKind, NestedKind, ReadAnswer,
     ReadKind, StreamError, TokenKind, TokenStream, attr_literal, call_key, expand, lex, write_token, write_tokens,
 };
-use blaze_hash::HashSet;
+use blaze_hash::{HashMap, HashSet};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::blaze_int::idx;
 use blaze_own::cap::String;

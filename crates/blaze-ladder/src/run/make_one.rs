@@ -456,7 +456,8 @@ pub(crate) mod session {
                     EmitProfile::MidOpt => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::mid_opt() },
                     EmitProfile::Fast => Optimizer { call_mode: CallMode::DirectBl, ..Optimizer::fast() },
                 };
-                let routed = Routed { names: declarations.names, routines: *routines.places() }.indexed(scratch);
+                let routed = Routed { names: declarations.names, routines: *routines.places() }
+                    .indexed(scratch, crate::symbols::TlsAbi::for_machine(abi.machine));
                 let mut emitted = tier.emit(verified, &routed, abi.machine, scratch)
                     .map_err(tier_err_to_code_record)?;
                 let called = Self::x64_called(routines, emitted.targets.as_slice(), &mut declarations, scratch)?;

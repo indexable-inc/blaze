@@ -12,7 +12,7 @@ use blaze_sys::windows::{
     console::{StdStream, std_handle},
     foundation::{
         ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_NO_DATA,
-        duplicate, handle_inheritable, set_handle_inherit,
+        duplicate_handle, handle_inheritable, set_handle_inherit,
     },
     fs::write_file_sync,
     io::{create_pipe_pair, is_pipe, nonblocking_pipe_writer, peek_pipe_available},
@@ -105,8 +105,8 @@ impl Channel {
         if CLAIMED.swap(true, Ordering::Relaxed) {
             return Err(invalid());
         }
-        let reader = duplicate(read, false).map_err(flags)?;
-        let writer = duplicate(write, false).map_err(flags)?;
+        let reader = duplicate_handle(read, false).map_err(flags)?;
+        let writer = duplicate_handle(write, false).map_err(flags)?;
         // The read probe and write-mode change also verify pipe direction.
         peek_pipe_available(reader.handle()).map_err(flags)?;
         nonblocking_pipe_writer(writer.handle()).map_err(flags)?;

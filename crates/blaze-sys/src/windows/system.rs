@@ -244,8 +244,6 @@ pub fn get_system_info() -> SYSTEM_INFO {
 ///
 /// The caller must ensure that executing the resolved DLL and its dependencies is safe,
 /// including their initialization and teardown in this process.
-#[blaze::noalloc]
-#[blaze::nopanic]
 pub unsafe fn load_library_w(path_wide_nul: &[u16]) -> Result<HMODULE, WinError> {
     let Some((&0, path)) = path_wide_nul.split_last() else {
         return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));

@@ -176,20 +176,32 @@ pub(super) fn run_to_end(argv: &[String], cwd: &Path, env: &Env, timeout: f64) -
 
 /// Keep the leader unreaped while a descendant could still be holding a pipe.
 pub(crate) fn capture(mut command: Command, limit: Duration, mode: GroupMode) -> Result<Ended, Unran> {
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let began = Instant::now();
+    #[cfg(unix)]
     match mode {
         GroupMode::Inherited => {}
         GroupMode::Isolated => {
             command.process_group(0);
         }
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(Unran::Start)?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    let mut child = command.spawn().map_err(Unran::Start)?;
+    #[cfg(windows)]
+    let (mut child, job) = match mode {
+        GroupMode::Inherited => (command.spawn().map_err(Unran::Start)?, None),
+        GroupMode::Isolated => {
+            let (child, job) = crate::child::spawn_in_job(&mut command).map_err(Unran::Start)?;
+            (child, Some(job))
+        }
+    };
+    #[cfg(windows)]
+    let mode = job.as_ref();
     // Each pipe is read on a thread of its own and handed over in chunks, so the deadline is
     // kept while a program (or a child it left holding the pipe) writes or is silent.
     let failure = Arc::new(PipeFailure::default());

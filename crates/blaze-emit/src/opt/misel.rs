@@ -2607,7 +2607,9 @@ pub(crate) fn check_misel_subset(
                     require(kind == Some(RefKind::Tls), "non-tls tls_addr")?;
                     check_name(Outside::TlsDesc, None)?;
                     check_name(Outside::Tls(target.place), Some("C name for indexed TLS slot"))?;
-                    check_name(Outside::TlsGetter, None)?;
+                    if machine.os != Os::Windows {
+                        check_name(Outside::TlsGetter, None)?;
+                    }
                 } else {
                     require(kind == Some(RefKind::Func), "non-func func_addr")?;
                     check_name(Outside::Func(target.place), None)?;
@@ -7038,27 +7040,25 @@ pub(super) fn emit_tls_addr_raw(
     inst: usize,
     ref_place: u32,
     res_v: VReg,
-) -> Result<(), TierError> {
+) -> Result<bool, TierError> {
+    let desc_t = targets.intern_outside(Outside::TlsDesc, Space::Static, os != Os::Windows, names, inst)?;
+    let idx_t = targets.intern_outside(Outside::Tls(ref_place), Space::Tls, false, names, inst)?;
+    let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, desc_v, desc_t);
     let mrs_word = match os {
         Os::MacOs => enc::mrs_tpidrro_el0(enc::X16),
         Os::Linux => enc_tls::mrs_tpidr_el0(enc::X16),
         Os::Device => return Err(refuse(Some(inst), "indexed TLS requires a host thread pointer")),
-    };
-    let desc_t = targets.intern_outside(Outside::TlsDesc, Space::Static, true, names, inst)?;
-    let idx_t = targets.intern_outside(Outside::Tls(ref_place), Space::Tls, false, names, inst)?;
-    let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, true, names, inst)?;
-
-    let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
-    emit_got_load_addr_raw(mfunc, desc_v, desc_t);
-    if os == Os::Windows {
-        if targets.targets.get(to_idx(desc_t)).is_some_and(|t| t.symbol == blaze_code::tls::windows_hosted_descriptor()) {
-            emit_hosted_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
-            return Ok(true);
+        Os::Windows => {
+            if targets.targets.get(to_idx(desc_t)).is_some_and(|t| t.symbol == blaze_code::tls::windows_hosted_descriptor()) {
+                emit_hosted_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
+                return Ok(true);
+            }
+            emit_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
+            return Ok(false);
         }
-        emit_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
-        return Ok(false);
-    }
-    let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, false, names, inst)?;
+    };
+    let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, true, names, inst)?;
 
     let root_raw = tls_load_word(mfunc, AddrMode::BaseOff { base: MReg::V(desc_v), off: blaze_code::tls::DESC_ROOT });
     let root_off = tls_mask_word(mfunc, root_raw, !blaze_code::tls::ROOT_OWN);
@@ -14809,7 +14809,7 @@ mod tests {
 
     #[test]
     fn windows_arm64_uses_separate_fp_and_integer_registers_and_even_pairs() {
-        use super::{AbiLoc, AbiWalk, MemSize};
+        use super::{AbiLoc, AbiWalk};
         use blaze_lir::func::{ParamKind, ParamRec};
 
         let isa = crate::Isa { arch: Arch::Arm64, lse: false, os: crate::Os::Windows };
@@ -14828,8 +14828,8 @@ mod tests {
         for expected in 4..8 {
             assert_eq!(next(Ty::I64), AbiLoc::Gpr(expected));
         }
-        assert_eq!(next(Ty::I8), AbiLoc::Stack { off: 0, size: MemSize::X64 });
-        assert_eq!(next(Ty::I16), AbiLoc::Stack { off: 8, size: MemSize::X64 });
+        assert_eq!(next(Ty::I8), AbiLoc::Stack { off: 0, access: Ty::I64 });
+        assert_eq!(next(Ty::I16), AbiLoc::Stack { off: 8, access: Ty::I64 });
         assert_eq!(next(Ty::F32), AbiLoc::Fp(1));
     }
 

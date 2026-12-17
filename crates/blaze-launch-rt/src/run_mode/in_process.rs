@@ -70,6 +70,10 @@ pub enum InProcessHanded<F> {
     Unit,
     /// `extern "C-unwind" fn(argc, argv) -> i32` receiving explicit guest arguments.
     CMain,
+    /// One checked test entry. The parent must send the pinned SEH v1
+    /// personality before the first Need. Unit tests return no status.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    WindowsTest { personality: CodeSymbol, unit: bool },
     /// For bstd's hosted entry, `make` runs on the guest thread and must return
     /// a stable owner of the host (the CLI uses `Box<Hosting>`) and that host's
     /// `bstd::wire::HostTable`. Moving the pair must preserve the table's pointers.
@@ -509,7 +513,7 @@ where
             }
             Some((*personality, *unit))
         }
-        _ => None,
+        InProcessHanded::Unit | InProcessHanded::CMain | InProcessHanded::Hosted(_) => None,
     };
     let (argc, argv) = match &handed {
         InProcessHanded::CMain => build_guest_args(guest_args)?,
@@ -953,6 +957,23 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             }
             if matches!(act, Act::Promote { .. } | Act::HotPatch) {
                 mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
+            }
+        }
+
+        // A test cannot start until its private SEH catch frame is registered.
+        // The parent sends the personality declaration as startup data, before
+        // waiting for an entry Need. Reject a different or unversioned guest.
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if ready.ready.is_some() && let Some((expected, unit)) = test
+            && let Some(slot) = mode.personality
+        {
+            if !mode.rust_arm64_seh || mode.symbol(slot) != expected {
+                return ready.send(Err(RunModeError::NotBuilt { what: "Windows test personality does not match Rust ARM64 SEH v1" }));
+            }
+            let cookie = memory.thunk(slot);
+            match super::arm64_seh::test_entry(&mut memory, entry, cookie, unit, alloc) {
+                Ok(wrapper) => ready.send(Ok((wrapper, Arc::clone(&shared), None))),
+                Err(why) => return ready.send(Err(why)),
             }
         }
 

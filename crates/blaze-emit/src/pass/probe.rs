@@ -130,8 +130,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
             self.set(at, enc::add_imm(rd, SP, to >> 12, true))?;
             self.set(at.checked_add(4).ok_or(too_large)?, enc::add_imm(rd, rd, to & 0xfff, false))?;
         }
-        // Include the saved pair and up to most_align - 16 more bytes of rounding.
-        let drop = u64::from(frame).checked_add(most_align)
+        // Include all saved pairs and up to most_align - 16 more bytes of rounding.
+        let drop = u64::from(frame).checked_add(most_align - 16 + u64::from(self.entry_sp))
             .ok_or(EmitError::TooLarge { what: "the stack probe distance" })?;
         if drop <= u64::from(PROBE_STEP) {
             self.set(frame_at, enc::sub_imm(SP, SP, frame >> 12, true))?;

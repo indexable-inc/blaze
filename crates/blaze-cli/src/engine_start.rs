@@ -2798,8 +2798,11 @@ fn run_program_with(
     let workspace_id = workspace_anchor_id(list, alloc);
     let program_unit = list.key(at);
     let pgo_shape = overrides.pgo_shape.unwrap_or_else(|| crate::build::build_program_shape(picked, workspace_id, program_unit));
-    let home_root = standing.place.home_root();
-    let pgo_profile = launch.pgo_profile;
+    let (home_root, pgo_profile) = if windows_jit.is_some() {
+        (None, None)
+    } else {
+        (standing.place.home_root(), launch.pgo_profile)
+    };
     let launch_fs = launch.fs;
     // Capture active root manifest on the command thread BEFORE spawning worker tasks
     // (`ACTIVE_CLI_SCOPE` is thread-local, so widened-anchor / `--manifest-path` checkouts
@@ -3188,7 +3191,7 @@ fn run_program_with(
             }
         };
         drop(air);
-        program::run(cx, root, launch, picked, program_unit, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame)
+        program::run(cx, root, launch, picked, program_unit, units, native_send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame)
     })();
     drop(names);
     drop(ids);
@@ -3734,6 +3737,11 @@ pub(crate) fn run_tests_status(
         let mut specs = GuardedVec::with_capacity_in(inventory.suites.len(), frame.arena().alloc());
         for (_, unit) in inventory.suites.iter() {
             let builder = crate::run_parent::builder_for(unit.edition.name(), overflow, panic, producer, isa).map_err(parent)?;
+            let builder = if windows_tests {
+                builder.for_windows_hosted().ok_or_else(|| parent(crate::run_parent::ParentError::NoCodeTarget))?
+            } else {
+                builder
+            };
             if !crate::test_drive::suite_matches_plan(*unit, &config.plan)
                 .map_err(|error| CliError::Test(blaze_own::Box::new_in(error, heap.alloc())))?
             {

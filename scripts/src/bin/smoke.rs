@@ -1653,12 +1653,19 @@ fn named_tree(root: &Path) -> Result<(String, Option<String>), String> {
     let mut hasher = Sha256::new();
     hasher.update(&diff);
     for path in untracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
-        let full = root.join(OsStr::from_bytes(path));
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStrExt as _;
+            OsStr::from_bytes(path)
+        };
+        #[cfg(windows)]
+        let name = OsStr::new(std::str::from_utf8(path).map_err(|e| format!("invalid Git path: {e}"))?);
+        let full = root.join(name);
         let kind = full.symlink_metadata().map_err(|e| format!("{}: {e}", full.display()))?.file_type();
         hasher.update(path).update(&[0]);
         if kind.is_symlink() {
             let target = full.read_link().map_err(|e| format!("{}: {e}", full.display()))?;
-            hasher.update(target.as_os_str().as_bytes()).update(&[0]);
+            hasher.update(target.as_os_str().as_encoded_bytes()).update(&[0]);
         } else if kind.is_file() {
             hasher.update(&sha256_file(&full)?);
         } else {

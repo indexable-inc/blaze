@@ -312,6 +312,10 @@ pub struct Code {
     separate_data: Option<NonNull<core::ffi::c_void>>,
     /// Sorted disjoint half-open ranges. Record before changing either protection.
     retired: BTreeMap<usize, usize>,
+    /// One bit per MiB of the append-only Windows run area. Other maps
+    /// retain their normal commit policy, including mappings with data.
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    run_committed: Option<[u64; RUN_BITMAP]>,
     /// The code's bytes, a whole number of pages.
     len: usize,
     /// The data's bytes, from `exec + len`.
@@ -402,6 +406,8 @@ impl Code {
         len: usize,
     ) -> Result<WxWriteGuard<'_>, SysError> {
         self.within(call, at, len)?;
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        self.commit_run(at, len)?;
         // A decommit may have replaced pages between the base and this live window.
         let write_ptr = self.write.as_ptr().wrapping_add(at);
         let exec_ptr = self.exec_at(at)?;
@@ -443,6 +449,8 @@ impl Code {
         if at % 8 != 0 {
             return Err(SysError { call: "store", errno: Errno::Inval.raw().into(), at, len: 8 });
         }
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        self.commit_run(at, 8)?;
         let slot = self.write.as_ptr().wrapping_add(at);
         // SAFETY: `slot` is in the write view (`within`), aligned for a `u64` (the view is page
         // aligned and `at` a multiple of 8), writable, and lives as long as `self` (never

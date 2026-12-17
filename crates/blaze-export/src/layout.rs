@@ -1171,7 +1171,6 @@ fn lay_out_const_and_data<'r>(
         est_konst = image_end(est_konst, 0, 16)?;
     }
     // TLS_CAP bounds both table sizes.
-    let tls_rows_len = tls_targets.len() * TLS_ROW_BYTES;
     est_konst = image_end(est_konst, tls_count * 8 + usize_to_u64(tls_rows_len), 1)?;
     for (pos, &i) in order.iter().enumerate() {
         if to_idx(*layout_row(rep, pos, "representative")?) != pos {
@@ -1214,7 +1213,13 @@ fn lay_out_const_and_data<'r>(
             est_data = append(est_data, u64::from(datum.align), usize_to_u64(datum.bytes.len()))?;
         }
     }
-    if tls_plan.is_some() {
+    if static_tls {
+        // Reserve a real slot even if every thread-local has size zero.
+        template_len = template_len.max(1);
+        // The data RVA is still unknown. Allow padding after the descriptor
+        // and directory even when the template needs more than a page.
+        est_data = append(est_data, 16, 56 + u64::from(template_align - 1) + template_len)?;
+    } else if tls_plan.is_some() {
         est_data = append(est_data, 8, usize_to_u64(blaze_code::tls::DESC_BYTES))?;
     }
     for g in custom_groups.iter() {
@@ -1405,7 +1410,7 @@ fn lay_out_const_and_data<'r>(
     let mut windows_tls = None;
     let tls_desc = match tls_plan {
         Some(t) if static_tls => {
-            pad_to(&mut bytes, data_at, 16);
+            pad_to(&mut bytes, data_at, 16)?;
             let at = data_at + usize_to_u64(bytes.len());
             // The loader writes a DWORD at the descriptor. The pointer at +8 addresses
             // the offset table. IMAGE_TLS_DIRECTORY64 immediately follows both slots.
@@ -1415,7 +1420,7 @@ fn lay_out_const_and_data<'r>(
             extend_zeros(&mut bytes, 36);
             let characteristics = (template_align.trailing_zeros() + 1) << 20;
             bytes.extend_from_slice(&characteristics.to_le_bytes());
-            pad_to(&mut bytes, data_at, u64::from(template_align));
+            pad_to(&mut bytes, data_at, u64::from(template_align))?;
             let start = data_at + usize_to_u64(bytes.len());
             let template = bytes.len();
             extend_zeros(&mut bytes, usize::try_from(template_len)
@@ -2060,7 +2065,7 @@ pub(crate) fn pad_to(bytes: &mut CapVec<u8>, region_at: u64, align: u64) -> Resu
 }
 
 /// Checks every datum's form and returns their indices sorted by target.
-pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
+pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64, platform: Platform) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
     u32::try_from(data.len()).map_err(|cause| ExportError::Integer {
         cause, what: "datum count", len: usize_to_u64(data.len()),
     })?;

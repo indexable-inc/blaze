@@ -27,7 +27,7 @@
 
 use core::{fmt, time::Duration};
 #[cfg(unix)]
-use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+use std::os::unix::ffi::OsStrExt;
 
 use blaze_core::chan::{self, Receiver, Sender};
 use blaze_http::{
@@ -377,11 +377,27 @@ fn fetched<'a>(object: &str, want: Want, range: Option<(u64, u64)>, fetched: &Fe
     }
 }
 
-/// The value of `name` in `env`, as std's `OsStr` (what blaze-core's `Places` holds).
-#[cfg(unix)]
-fn var<'e>(env: EnvView<'e>, name: &str) -> Option<&'e std::ffi::OsStr> {
-    use std::os::unix::ffi::OsStrExt;
-    env.get(OsStr::from_text(name)).map(|it| std::ffi::OsStr::from_bytes(it.as_bytes()))
+/// Preserve Unix path bytes. A malformed Windows override must not select the default roots.
+fn var<'e>(env: EnvView<'e>, name: &str) -> Result<Option<&'e std::ffi::OsStr>, &'static str> {
+    let Some(value) = env.get(OsStr::from_text(name)) else { return Ok(None) };
+    #[cfg(unix)]
+    {
+        Ok(Some(std::ffi::OsStr::from_bytes(value.as_bytes())))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = value.to_str().map_err(|_| "the certificate path is not valid UTF-8")?;
+        Ok(Some(std::ffi::OsStr::new(text)))
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn malformed_certificate_override_is_not_absent() {
+    let vars = [(OsStr::from_text("SSL_CERT_FILE"), OsStr::from_bytes(&[0xff]))];
+    let env = EnvView { vars: &vars };
+    assert!(var(env, "SSL_CERT_FILE").is_err());
+    assert_eq!(var(env, "SSL_CERT_DIR"), Ok(None));
 }
 
 /// The bucket over HTTPS. Its answers are in the machines' allocator `'a`; it reads the

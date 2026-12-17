@@ -4502,7 +4502,7 @@ impl<'a> DirectFastIselSink<'a> {
         let mut mverify_runs: u32 = 0;
         let mra_opts = MRaOpts {
             // Dynamically aligned frames restore SP from X29 even in leaf functions.
-            allow_x29_leaf: !self.has_calls && !self.uses_fp && self.most_slot_align <= 16,
+            allow_x29_leaf: self.opts.machine.os != Os::Windows && !self.has_calls && !self.uses_fp && self.most_slot_align <= 16,
             scratch_gpr_order: self.opts.scratch_gpr_order,
             block_weights: &[],
             call_clobbers: mfunc_call_clobbers.as_slice(),

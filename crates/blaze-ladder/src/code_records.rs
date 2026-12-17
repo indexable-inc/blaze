@@ -79,7 +79,7 @@ use crate::front2::program::lazy::SharedBytes;
 use parser::{Edition, LexedStr};
 
 use crate::guarded::{Covariant, Guarded, dedup_sorted, guard, unique_prefix_by};
-use crate::symbols::{SymbolError, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees};
+use crate::symbols::{SymbolError, TlsAbi, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol, tls_symbol, vtable_trees};
 
 #[path = "code_reads.rs"]
 pub mod reads;
@@ -560,27 +560,6 @@ impl Names for InstanceNames<'_> {
     }
 }
 
-/// Select the descriptor from the target of the code, independently of the build host.
-/// Untargeted JIT names continue to describe the launcher's indexed runtime.
-struct TargetNames<'a> {
-    names: &'a InstanceNames<'a>,
-    tls: TlsAbi,
-}
-
-impl Names for TargetNames<'_> {
-    fn name(&self, of: Outside) -> Option<Named<'_>> {
-        match of {
-            Outside::TlsDesc => Some(Named::Symbol(self.tls.descriptor())),
-            Outside::TlsGetter => self.tls.getter().map(Named::Symbol),
-            _ => self.names.name(of),
-        }
-    }
-
-    fn routines(&self) -> blaze_tier::RoutinePlaces {
-        self.names.routines()
-    }
-}
-
 /// An instance's names with the routine table its `funcs` holds the routines at: what a tier
 /// behind the seam (`blaze_tier::Tier::emit`) is handed, so the routine table is the seam's input
 /// (D197 root 6, piece (a)). [`make_entry`] calls the Reference emitter directly today
@@ -605,11 +584,12 @@ impl Names for Routed<'_> {
 /// each item in scratch, leaving the caller's ordered tables untouched.
 pub(crate) struct IndexedNames<'a, 'n> {
     routed: Routed<'n>,
+    tls: TlsAbi,
     foreign: Guarded<'a, CapMap<ItemKey, usize>>,
 }
 
 impl<'n> Routed<'n> {
-    pub(crate) fn indexed<'a>(self, scratch: Alloc<'a>) -> IndexedNames<'a, 'n> {
+    pub(crate) fn indexed<'a>(self, scratch: Alloc<'a>, tls: TlsAbi) -> IndexedNames<'a, 'n> {
         let foreign = with alloc = scratch {
             let mut index = guard(CapMap::with_capacity(self.names.c_statics.len()), alloc);
             for (at, row) in self.names.c_statics.iter().enumerate() {
@@ -617,7 +597,7 @@ impl<'n> Routed<'n> {
             }
             index
         };
-        IndexedNames { routed: self, foreign }
+        IndexedNames { routed: self, tls, foreign }
     }
 }
 
@@ -759,7 +739,7 @@ struct EntryDeclares<'a, 'd> {
 }
 
 impl<'a, 'd> EntryDeclares<'a, 'd> {
-    fn new(declared: &[Declared<'d>], names: &InstanceNames<'_>, scratch: Alloc<'a>) -> Self {
+    fn new(declared: &[Declared<'d>], names: &InstanceNames<'_>, tls: TlsAbi, scratch: Alloc<'a>) -> Self {
         with alloc = scratch {
             let mut index = Self {
                 funcs: guard(CapMap::with_capacity(declared.len() + names.funcs.len()), alloc),
@@ -767,7 +747,7 @@ impl<'a, 'd> EntryDeclares<'a, 'd> {
                 vtables: guard(CapMap::with_capacity(names.vtables.len()), alloc),
                 tls: guard(CapMap::with_capacity(names.tls.len()), alloc),
                 tls_getter: tls_getter_symbol(),
-                tls_desc: tls_desc_symbol(),
+                tls_desc: tls.descriptor(),
             };
             // The first nonempty declaration wins over any entry-local callee.
             for d in declared {
@@ -842,7 +822,7 @@ fn entry_declarations_require_known_targets() {
     let declares = EntryDeclares::new(&[
         Declared { tabled: ItemKey(5), name: b"declared_fn" },
         Declared { tabled: ItemKey(4), name: b"declared_fn" },
-    ], &names, alloc);
+    ], &names, TlsAbi::Indexed, alloc);
     for (space, symbol, kind, item) in [
         (Space::Func, real_fn, DeclaredKind::Instance, 5),
         (Space::Func, tls_getter_symbol(), DeclaredKind::TlsGetter, 0),
@@ -1118,7 +1098,8 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     // The entry key records the target ISA and LSE setting. Use the same baseline
     // on every host that can build this entry.
     let opts = portable_selection(isa);
-    let indexed = Routed { names, routines: names.routines() }.indexed(alloc);
+    let tls = if windows_hosted_tls { TlsAbi::WindowsArm64Hosted } else { TlsAbi::for_machine(opts.machine) };
+    let indexed = Routed { names, routines: names.routines() }.indexed(alloc, tls);
     let (mut record, insts, called, attempt) = match body {
         CodeBody::PreparedAir(air) => {
             let selected = air.select(&indexed, opts, alloc).map_err(|error| match error {
@@ -1153,7 +1134,7 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     declared.sort_unstable_by(|a, b| (a.tabled, a.name).cmp(&(b.tabled, b.name)));
     dedup_sorted(declared);
     // Seal into canonical `bzcode10` (carries landing pads, unwind frame/rows, traps, positions).
-    declare(&mut record, &EntryDeclares::new(declared.as_slice(), names, alloc))
+    declare(&mut record, &EntryDeclares::new(declared.as_slice(), names, tls, alloc))
         .map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut out = EncodedRecord::new_in(alloc);
@@ -1288,7 +1269,8 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     abi_opts: blaze_emit::OptRecordAbiOpts<'_>,
     alloc: Alloc<'a>,
 ) -> Result<(EncodedRecord<'a>, Covariant<'a, CapVec<Declared<'d>>>, CallClobbers, Option<DirectIselAttempt>), CodeRecordError> {
-    let indexed = Routed { names, routines: names.routines() }.indexed(alloc);
+    let tls = TlsAbi::for_machine(abi_opts.machine);
+    let indexed = Routed { names, routines: names.routines() }.indexed(alloc, tls);
     let inst_call_clobbers = if profile == EmitProfile::Fast
         && abi_opts.machine.arch == Arch::Arm64
         && abi_opts.internal_fast_callees.is_empty()
@@ -1351,7 +1333,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     for r in called.iter() {
         with alloc = alloc { extra_declared.push(routines.declared(r)?) };
     }
-    declare(&mut record, &EntryDeclares::new(extra_declared.as_slice(), names, alloc))
+    declare(&mut record, &EntryDeclares::new(extra_declared.as_slice(), names, tls, alloc))
         .map_err(CodeRecordError::Seal)?;
     let sealed = seal(record).map_err(CodeRecordError::Seal)?;
     let mut code = EncodedRecord::new_in(alloc);
@@ -2105,7 +2087,7 @@ mod entry_tests {
             ForeignStatic { item: ItemKey(3), name: "late", weak: false },
         ];
         let names = InstanceNames { funcs: &[], statics: &statics, c_statics: &c_statics, vtables: &[], tls: &[] };
-        let indexed = Routed { names: &names, routines: names.routines() }.indexed(alloc);
+        let indexed = Routed { names: &names, routines: names.routines() }.indexed(alloc, super::TlsAbi::Indexed);
         assert_eq!(indexed.name(Outside::Static(0)), Some(Named::Symbol(static_symbol(ItemKey(4)))));
         assert_eq!(indexed.name(Outside::Static(1)), Some(Named::WeakC("first")));
         assert_eq!(indexed.name(Outside::Static(3)), Some(Named::C("strong")));

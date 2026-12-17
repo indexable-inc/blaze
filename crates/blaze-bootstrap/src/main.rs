@@ -401,6 +401,7 @@ fn drive<'a>(
     let build_root = Path::new(out_dir.unwrap_or("target/blaze-bootstrap"));
     let out_path = match args.out.as_ref() {
         Some(explicit) => PathBuf::from(explicit.as_str()),
+        None if target == TargetSpec::WindowsArm64 => build_root.join(format!("{bin_name}.exe")),
         None => build_root.join(bin_name),
     };
     let inputs = script_inputs(

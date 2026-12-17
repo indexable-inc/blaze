@@ -41,6 +41,62 @@ use crate::{Slot, Thread, Tier, Txn};
 /// SEH v1 dispatch ABI from an ordinary guest personality.
 pub const RUN_SCHEMA: u32 = 8;
 
+/// Terminal frame on the private Windows `v1:t*` test channel only. The
+/// launcher writes it after the guest thread, TLS destructors and control
+/// thread have finished. A process exit without a return emits no frame.
+/// The magic is disjoint from the CBOR map starting every normal Up frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowsTestOutcome {
+    Returned(i32),
+    Panicked,
+}
+
+impl WindowsTestOutcome {
+    pub fn status(self) -> i32 {
+        match self {
+            Self::Returned(code) => code,
+            Self::Panicked => 101,
+        }
+    }
+
+    /// Includes the length prefix, like the bytes handed to the served channel.
+    pub fn frame(self) -> [u8; 13] {
+        let mut bytes = *b"\0\0\0\x09BZT1\0\0\0\0\0";
+        bytes[8] = u8::from(matches!(self, Self::Panicked));
+        bytes[9..].copy_from_slice(&self.status().to_be_bytes());
+        bytes
+    }
+
+    /// Match exactly one complete frame, including its length prefix.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 13 || !bytes.starts_with(b"\0\0\0\x09BZT1") {
+            return None;
+        }
+        let status = i32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+        match bytes[8] {
+            0 => Some(Self::Returned(status)),
+            1 if status == 101 => Some(Self::Panicked),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn windows_test_outcome_requires_a_complete_distinct_frame() {
+    use WindowsTestOutcome::{Panicked, Returned};
+    for outcome in [Returned(0), Returned(-1), Returned(101), Panicked] {
+        let frame = outcome.frame();
+        assert_eq!(WindowsTestOutcome::decode(&frame), Some(outcome));
+        assert_eq!(WindowsTestOutcome::decode(&frame[..12]), None);
+        assert_eq!(super::split(&frame), Ok(Some((&frame[4..], frame.len()))));
+    }
+    let mut bad = Panicked.frame();
+    bad[12] = 0;
+    assert_eq!(WindowsTestOutcome::decode(&bad), None);
+    bad[8] = 2;
+    assert_eq!(WindowsTestOutcome::decode(&bad), None);
+}
+
 /// Prefix the harness's `BLAZE_LAUNCH_UNWOUND_FILE` path or `fd:N` with this to request
 /// one completion per test. The guest must use the single-argument `blaze_test_entry!`
 /// wrapper to signal a normal return. Unprefixed targets receive only the unwind marker.

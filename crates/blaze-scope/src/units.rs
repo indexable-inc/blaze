@@ -518,7 +518,7 @@ fn collect_units<'a>(
             continue;
         }
         let name = u.crate_name.as_str();
-        if installed.is_none() && macro_code(at) {
+        if installed.is_none() && macro_crates.is_macro_crate(u) {
             return Err(UnitsError::NoMacroToolchain { krate: name, target: blaze_toolchain::MACRO_TRIPLE });
         }
         let base = numbered("/package/", u.package.0, alloc);
@@ -580,7 +580,9 @@ fn collect_units<'a>(
     let mut refused = GuardedVec::new_in(alloc);
     let macro_from = crates.len();
     let mut built_for_macro = GuardedVec::new_in(alloc);
-    macro_side::add_macro_side(graph, &macro_crates, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
+    if let Some((toolchain, _)) = installed {
+        macro_side::add_macro_side(graph, &macro_crates, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
+    }
     built_for_macro.sort_unstable();
     built_for_macro.dedup();
     let bins = crate::crate_env::PackageBins::of(graph, alloc);

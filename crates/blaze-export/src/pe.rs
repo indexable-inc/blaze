@@ -1570,7 +1570,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
             .ok_or(PeEmitError::ImageTooLarge)?;
     }
 
-    let size_of_image = next_rva;
+    let size_of_image = checked_image_size(next_rva)?;
     image_base.checked_add(u64::from(size_of_image)).ok_or(PeEmitError::ImageTooLarge)?;
     let entry_rva = match spec.entry_offset {
         Some(off) => text_rva.checked_add(off).ok_or(PeEmitError::ImageTooLarge)?,
@@ -2291,6 +2291,9 @@ pub fn verify_pe32plus_with_imports(
     let size_of_image = read_u32(file, add_u32(opt_off, 56, "opt.size_of_image")?, "opt.size_of_image")?;
     if image_base.checked_add(u64::from(size_of_image)).is_none() {
         return Err(PeVerifyError::Field { what: "image_address_overflow", value: image_base });
+    }
+    if size_of_image > MAX_IMAGE_SIZE {
+        return Err(PeVerifyError::Field { what: "opt.size_of_image", value: u64::from(size_of_image) });
     }
     if (size_of_image & (SECTION_ALIGNMENT - 1)) != 0 || size_of_image == 0 {
         return Err(PeVerifyError::Align { what: "opt.size_of_image", at: size_of_image });
@@ -3020,6 +3023,18 @@ fn verify_exceptions(
         .ok_or(PeVerifyError::InvalidException { what: "pdata_bounds", at: exc_rva })?;
     let count = exc_size / stride;
     let mut prev_end = 0;
+    let mut actions = Arm64Actions::default();
+    let mut recipe: &[u8] = &[];
+    let mut xdata_limit = 0;
+    if arch == PeArch::Aarch64 {
+        if exc_rva % 4 != 0 || arm64_region(file, secs, exc_rva, IMAGE_SCN_MEM_READ)
+            .is_none_or(|data| data.len() < u32_to_usize(exc_size))
+        {
+            return Err(PeVerifyError::InvalidException { what: "arm64_pdata_bounds", at: exc_rva });
+        }
+        let end = exc_rva.checked_add(exc_size).ok_or(PeVerifyError::InvalidException { what: "arm64_pdata_bounds", at: exc_rva })?;
+        tables.pdata = (exc_rva, end);
+    }
 
     for i in 0..count {
         let off = exc_file + i * stride;
@@ -3041,18 +3056,48 @@ fn verify_exceptions(
             }
             PeArch::Aarch64 => {
                 let unwind_data = read_u32(file, off + 4, "pdata.unwind_data")?;
-                if begin & 3 != 0 || unwind_data & 3 == 3 {
-                    return Err(PeVerifyError::InvalidException { what: "arm64_invalid_pdata", at: begin });
-                }
-                let words = if (unwind_data & 0x3) == 0 {
-                    // Full .xdata RVA (4-byte aligned, >= 8 bytes)
-                    let header = rva_range_to_file_offset(secs, unwind_data, 8)
-                        .ok_or(PeVerifyError::InvalidException { what: "arm64_xdata_rva_bounds", at: unwind_data })?;
-                    read_u32(file, header, "arm64_xdata_header")? & 0x3_FFFF
-                } else {
-                    (unwind_data >> 2) & 0x7FF
+                let entry = match unwind_data & 3 {
+                    0 => {
+                        let data = arm64_region(file, secs, unwind_data, IMAGE_SCN_MEM_READ)
+                            .ok_or(PeVerifyError::InvalidException { what: "arm64_xdata_rva_bounds", at: unwind_data })?;
+                        let previous = if begin == prev_end { recipe } else { &[] };
+                        let entry = verify_arm64_xdata(data, previous)
+                            .ok_or(PeVerifyError::InvalidException { what: "arm64_xdata_encoding", at: unwind_data })?;
+                        // Track consecutive .xdata records across intervening packed
+                        // functions. Those have no .xdata and consume no bytes.
+                        let bounds = PeVerifyError::InvalidException { what: "arm64_xdata_size", at: unwind_data };
+                        let after = |len| u32::try_from(len).ok().and_then(|n| unwind_data.checked_add(n))
+                            .ok_or(bounds);
+                        let end = after(entry.size)?;
+                        if tables.xdata.0 == 0 {
+                            xdata_limit = after(data.len())?;
+                            tables.xdata.0 = unwind_data;
+                        } else if unwind_data != tables.xdata.1 {
+                            return Err(bounds);
+                        }
+                        if end > xdata_limit || tables.overlaps(unwind_data, end) {
+                            return Err(bounds);
+                        }
+                        tables.xdata.1 = end;
+                        entry
+                    }
+                    // Packed records have an 11-bit instruction count and no .xdata.
+                    1 | 2 => Arm64Xdata::plain((unwind_data >> 2) & 0x7ff, 0),
+                    _ => return Err(PeVerifyError::InvalidException { what: "arm64_pdata_flag", at: begin }),
                 };
-                words * 4
+                let len = entry.words * 4;
+                if begin % 4 != 0 || len == 0
+                    || arm64_region(file, secs, begin, IMAGE_SCN_MEM_EXECUTE)
+                        .is_none_or(|code| code.len() < u32_to_usize(len))
+                {
+                    return Err(PeVerifyError::InvalidException { what: "arm64_function_bounds", at: begin });
+                }
+                let end = begin.checked_add(len)
+                    .ok_or(PeVerifyError::InvalidException { what: "arm64_function_end", at: begin })?;
+                actions.observe(&entry, begin, end, prev_end)
+                    .ok_or(PeVerifyError::InvalidException { what: "arm64_actions", at: begin })?;
+                recipe = entry.recipe;
+                len
             }
         };
         let code = find_section_for_rva_range(secs, begin, len)
@@ -3067,7 +3112,7 @@ fn verify_exceptions(
     if tables.xdata.1 != xdata_limit {
         return Err(PeVerifyError::InvalidException { what: "arm64_xdata_tail", at: tables.xdata.1 });
     }
-    if !actions.complete(arm64_end) {
+    if !actions.complete(prev_end) {
         return Err(PeVerifyError::InvalidException { what: "arm64_landing_pad", at: actions.last_pad });
     }
     if actions.personality != 0 {
@@ -3725,9 +3770,6 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
                 Arm64Unwind::plan_frame(code, saves, begin_offset, handler, &mut unwind_entries, &mut arm64_scopes)
                     .map_err(ExportError::PeEmit)?;
                 continue;
-            }
-            if ((end_offset - begin_offset) >> 2) > 0x3_FFFF {
-                return Err(ExportError::PeEmit(PeEmitError::UnwindOutOfBounds));
             }
         }
         let range = PeUnwindEntry { begin_offset, end_offset, prolog_size: 0 };

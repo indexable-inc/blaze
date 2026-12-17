@@ -4,7 +4,7 @@
 use std::{
     os::windows::{io::AsRawHandle, process::{CommandExt, ProcThreadAttributeList}},
     path::Path,
-    process::Command,
+    process::{Child, Command},
     time::{Duration, Instant},
 };
 
@@ -16,7 +16,7 @@ use blaze_sys::windows::{
 
 use super::{Ended, Measured};
 
-pub(super) fn run(mut command: Command, program: &str, cwd: &Path, limit: Duration) -> Result<Ended, String> {
+pub(crate) fn spawn_in_job(command: &mut Command) -> std::io::Result<(Child, JobObject)> {
     let job = JobObject::create_with_limits(JobLimits {
         kill_on_close: true,
         die_on_unhandled_exception: true,
@@ -25,13 +25,33 @@ pub(super) fn run(mut command: Command, program: &str, cwd: &Path, limit: Durati
         process_memory_limit: None,
         job_time_limit_100ns: None,
         restrict_ui: false,
-    }).map_err(|error| format!("creating job for {program}: {error}"))?;
+    }).map_err(|error| std::io::Error::other(format!("creating process job: {error}")))?;
     let jobs = [job.handle()];
     let attributes = ProcThreadAttributeList::build()
         .attribute(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)
-        .finish().map_err(|error| format!("preparing job for {program}: {error}"))?;
+        .finish()?;
+    let child = command.spawn_with_attributes(&attributes)?;
+    Ok((child, job))
+}
+
+pub(crate) fn kill_and_reap(child: &mut Child, job: Option<&JobObject>) -> Result<(), String> {
+    match job {
+        Some(job) => job.terminate(1).map_err(|error| format!("stopping process job: {error}"))?,
+        None => child.kill().map_err(|error| format!("stopping child: {error}"))?,
+    }
+    child.wait().map(|_| ()).map_err(|error| format!("reaping child: {error}"))
+}
+
+pub(crate) fn wait_error(child: &mut Child, error: std::io::Error, job: Option<&JobObject>) -> std::io::Error {
+    match kill_and_reap(child, job) {
+        Ok(()) => error,
+        Err(cleanup) => std::io::Error::other(format!("{error}; {cleanup}")),
+    }
+}
+
+pub(super) fn run(mut command: Command, program: &str, cwd: &Path, limit: Duration) -> Result<Ended, String> {
     let began = Instant::now();
-    let mut child = command.spawn_with_attributes(&attributes)
+    let (mut child, job) = spawn_in_job(&mut command)
         .map_err(|error| format!("{program} did not start in {}: {error}", cwd.display()))?;
     let handle = Handle::from_raw(child.as_raw_handle());
     loop {
@@ -42,8 +62,7 @@ pub(super) fn run(mut command: Command, program: &str, cwd: &Path, limit: Durati
             Wait::Signaled => break,
             Wait::TimedOut if began.elapsed() < limit => continue,
             Wait::TimedOut => {
-                job.terminate(1).map_err(|error| format!("stopping {program}: {error}"))?;
-                child.wait().map_err(|error| format!("reaping {program}: {error}"))?;
+                kill_and_reap(&mut child, Some(&job))?;
                 return Ok(Ended::TimedOut { after: limit });
             }
             Wait::Abandoned => return Err(format!("abandoned wait for {program}")),

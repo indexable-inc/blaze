@@ -290,8 +290,26 @@ fn arm64_lse_matches_target_cfg() {
     let lse = CfgAtom::pair("target_feature", "lse", alloc);
     assert_eq!(TargetSpec::LinuxArm64.machine().features & Machine::LSE, 0);
     assert_ne!(TargetSpec::MacosArm64.machine().features & Machine::LSE, 0);
-    for target in [TargetSpec::LinuxArm64, TargetSpec::MacosArm64] {
+    for target in [TargetSpec::LinuxArm64, TargetSpec::MacosArm64, TargetSpec::WindowsArm64] {
         let desc = target.target_desc(alloc);
         assert_eq!(desc.cfg.as_slice().contains(&lse), target.machine().features & Machine::LSE != 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_arm64_selects_the_windows_abi_and_target_cfg() {
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let triple = "aarch64-pc-windows-msvc";
+    let target = TargetSpec::parse(triple, alloc).unwrap();
+    assert_eq!(target.triple(), triple);
+    assert_eq!(target.platform(), Platform::WindowsArm64);
+    assert_eq!(target.machine(), Machine { arch: Arch::Arm64, os: Os::Windows, features: 0 });
+    #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+    assert_eq!(TargetSpec::host_default(), target);
+    assert!(matches!(TargetSpec::parse("aarch64-pc-windows-gnu", alloc), Err(BootstrapError::Target(_))));
+    let desc = target.target_desc(alloc);
+    assert!(desc.cfg.iter().any(|a| a.name.as_str() == "windows" && a.value.is_none()));
+    assert!(!desc.cfg.iter().any(|a| a.name.as_str() == "unix"));
 }
