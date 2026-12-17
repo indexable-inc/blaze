@@ -2283,22 +2283,28 @@ meter        accounted of the process's totals: user 2400ms · most resident 256
     {
         let mut all_valid = true;
         let mut checked = 0_usize;
-        for stressor in Stressor::ALL {
-            let ws = generate_stressor(stressor, 16);
-            let has_cargo = ws.files.iter().any(|(p, _)| p == "Cargo.toml");
-            let has_anchor = ws.files.iter().any(|(p, body)| {
-                p == &ws.edit_spec.rel_path && body.contains(&ws.edit_spec.needle_prefix)
-            });
-            if ws.name.is_empty() || !has_cargo || !has_anchor {
-                all_valid = false;
+        for ws in Stressor::ALL
+            .into_iter()
+            .map(|stressor| generate_stressor(stressor, 16))
+            .chain(std::iter::once(generate_hello_world()))
+        {
+            let mut has_cargo = false;
+            for (path, body) in &ws.files {
+                has_cargo |= path == "Cargo.toml";
+                if Path::new(path).ends_with("Cargo.toml") {
+                    all_valid &= blaze_script::toml::parse(body).is_ok();
+                }
             }
+            let has_anchor = ws.files.iter().any(|(p, body)| {
+                p == &ws.edit_spec.rel_path
+                    && body.lines().any(|line| line.starts_with(&ws.edit_spec.needle_prefix))
+            });
+            all_valid &= !ws.name.is_empty()
+                && has_cargo
+                && !ws.edit_spec.needle_prefix.is_empty()
+                && has_anchor;
             checked += 1;
         }
-        let hello = generate_hello_world();
-        if hello.name.is_empty() || !hello.files.iter().any(|(p, _)| p == "Cargo.toml") {
-            all_valid = false;
-        }
-        checked += 1;
         cases.push(SelftestCase {
             name: "stressor_generators_valid",
             passed: all_valid,
@@ -2794,15 +2800,16 @@ mod tests {
                 ".perfladder-report.123-4.tab.new/sub/kpis.tab",
             ] {
                 let path = dir.join("reports").join(name);
+                let expected = path.display().to_string();
                 ladder.baseline = Some(path.clone());
                 assert!(
-                    matches!(super::validate_ladder_paths(&opts, &ladder, Some(&root)), Err(e) if e.contains("--baseline") && e.contains(name))
+                    matches!(super::validate_ladder_paths(&opts, &ladder, Some(&root)), Err(e) if e.contains("--baseline") && e.contains(expected.as_str()))
                 );
                 ladder.baseline = None;
                 opts.record_kpi = true;
                 opts.kpi_file = Some(path);
                 assert!(
-                    matches!(super::validate_ladder_paths(&opts, &ladder, Some(&root)), Err(e) if e.contains("--kpi-file") && e.contains(name))
+                    matches!(super::validate_ladder_paths(&opts, &ladder, Some(&root)), Err(e) if e.contains("--kpi-file") && e.contains(expected.as_str()))
                 );
                 opts.record_kpi = false;
             }
@@ -2859,8 +2866,15 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             assert!(super::canonical_or_nearest_ancestor(&dangling.join("file")).is_err());
         }
+        // Joining onto a Windows verbatim root normalizes parent components immediately.
+        #[cfg(not(windows))]
         assert!(
             super::canonical_or_nearest_ancestor(&root.join("missing/../../external")).is_err()
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            super::canonical_or_nearest_ancestor(&root.join("missing/../../external"))?,
+            root.with_file_name("external")
         );
         let external = temp.path().join("external/missing");
         assert!(!super::canonical_or_nearest_ancestor(&external)?.starts_with(&root));

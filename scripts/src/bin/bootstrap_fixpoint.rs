@@ -2600,7 +2600,7 @@ mod perf {
         pub(super) fn flags(&self) -> Vec<String> {
             let mut flags = Vec::new();
             let mut flag = |label: &str, wall_ms: f64, denom: f64| {
-                if 3.0 * wall_ms >= denom {
+                if 3.0 * wall_ms > denom {
                     let fraction = (wall_ms / denom).clamp(0.0, 0.99);
                     let speedup = 1.0 / (1.0 - fraction);
                     flags.push(format!("{label} {:.1}% ({speedup:.2}x)", fraction * 100.0));
@@ -2916,8 +2916,8 @@ mod perf {
             }
         }
         let exact = analyze("build phases graph=1ms", 3.0, 1.0, 1.0, None, None, 4.0)?;
-        if !exact.summary().contains("🚨 >50% speedup: build:graph 33.3% (1.50x)") {
-            return Err(format!("missed exact 1.50x speedup: {}", exact.summary()));
+        if !exact.flags().is_empty() || exact.summary().contains(">50% speedup") {
+            return Err(format!("flagged exact 1.50x speedup: {}", exact.summary()));
         }
         let fast = analyze("phases graph 42\nroot avg_cores=3\nmost resident unavailable", 1.0, 1.0, 1.0, None, None, 8.0)?;
         let summary = analyze("run phases pre_front_ms=0\npool avg_cores=2\nmost resident 3 MiB", 1.0, 1.0, 1.0, None, None, 8.0)?;

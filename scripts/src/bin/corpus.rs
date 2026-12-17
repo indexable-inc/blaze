@@ -96,7 +96,7 @@ use std::{
 };
 
 use blaze_script::{
-    Map, Put, TempDir, Value,
+    Put, TempDir, Value,
     child::{self, Ended},
     exit, expect, fail,
     input::{self, Fields, Input, InputError},
@@ -4942,7 +4942,6 @@ fn run_one_crate(
             &project_dir,
             &env,
             &log_stem,
-            args.harness.budgets.timeout_ms,
             args.harness.stall_secs,
         );
         let mut metrics = driver::RunMetrics { diagnostics, ..driver::RunMetrics::default() };
@@ -4975,11 +4974,6 @@ fn run_one_crate(
                 let error = format!("stalled for {stall_ms} ms in {last_phase}");
                 metrics.profile.slowest_phase = Some(last_phase.clone());
                 metrics.failure = Some(ledger::FailKind::StallHang { stall_ms, wall_ms, last_phase });
-                (Status::Timeout, -124, wall_ms, rss_bytes, error)
-            }
-            Ok(WatchedEnded::CeilingTimedOut { wall_ms, rss_bytes, last_phase }) => {
-                let error = format!("watchdog ceiling after {wall_ms} ms in {last_phase}");
-                metrics.profile.slowest_phase = Some(last_phase);
                 (Status::Timeout, -124, wall_ms, rss_bytes, error)
             }
             Err(error) => {
@@ -6760,16 +6754,14 @@ fn run_suite_selftest_cases() {
             && original != profile(FlagshipRepo { env: Vec::new(), ..repo.clone() }),
         "flagship passes depend on the pin, command arguments and environment",
     );
-    let on_disk = Path::new(DEFAULT_FLAGSHIP_MANIFEST);
-    if on_disk.is_file() {
-        check(
-            load_flagship_manifest(on_disk).is_ok_and(|repos| {
-                repos.iter().map(|repo| repo.name.as_str()).eq(names)
-                    && repos.get(4).is_some_and(|repo| repo.check_args.is_empty())
-            }),
-            "checked-in flagship pins match the expected repositories and Tokio uses default flags",
-        );
-    }
+    let on_disk = blaze_script::repo_root().join(DEFAULT_FLAGSHIP_MANIFEST);
+    check(
+        load_flagship_manifest(&on_disk).is_ok_and(|repos| {
+            repos.iter().map(|repo| repo.name.as_str()).eq(names)
+                && repos.get(4).is_some_and(|repo| repo.check_args.is_empty())
+        }),
+        "checked-in flagship pins match the expected repositories and Tokio uses default flags",
+    );
 
     let payload = json::parse(
         r#"{

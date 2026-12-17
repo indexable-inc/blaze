@@ -51,7 +51,8 @@ After the projects, standalone hello.rs and the enabled JIT probe report to stde
 <work>/jit-regress.txt. A probe fails on a stall, nonzero exit or missing exact line.
 
 The four `run` steps are a chain: after one fails, the rest of the chain is skipped (each is an
-edit from the state the one before leaves). Losing monitoring skips every later step in that
+edit from the state the one before leaves). Skipping the body edit also skips the test,
+which expects the edited value. Losing monitoring skips every later step in that
 project, including `check` and `test`, and any probe that would reuse its home. Exit 0 only
 for `verdict ok`.
 
@@ -87,7 +88,7 @@ use blaze_script::{
     read_text_lossy, run_within,
 };
 use blaze_sha256::Sha256;
-use blaze_toolchain::{ToolchainId, ToolchainView};
+use blaze_toolchain::{Shelf, ToolchainId, ToolchainView, shelf};
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
@@ -158,6 +159,11 @@ impl Step {
     /// Whether the step is one of the chain of `blaze run`s, each an edit from the last.
     fn in_chain(self) -> bool {
         matches!(self, Step::Cold | Step::NoOp | Step::BodyEdit | Step::Comment)
+    }
+
+    fn blocked_by(self, failed: Step) -> bool {
+        // Even a failed body-edit run has already written the source that the test needs.
+        self.in_chain() || (self == Step::Test && matches!(failed, Step::Cold | Step::NoOp))
     }
 
     /// The source's state for this step of the chain: the body's number and whether the
@@ -1042,7 +1048,7 @@ mod watch {
     #[cfg(test)]
     mod tests {
         use super::{BTreeMap, MAX_SAMPLE_FAILURES, Monitor, Sample, WorkerStart, Workers, parse_with, ticks_and_start};
-        use crate::PROBE_STALL;
+        use super::super::PROBE_STALL;
         use std::time::Duration;
 
         fn parse(text: &str, leader: u32, workers: Workers<'_>) -> Result<Sample, String> {
@@ -1065,9 +1071,11 @@ mod watch {
             let day_one = WorkerStart { ps_lstart: "day one".into(), proc_start: None };
             assert_eq!(moved.workers, BTreeMap::from([(3, day_one.clone())]));
             assert!(parse(table, 9, Workers::Live(&BTreeMap::new()))?.record_live(9, &mut BTreeMap::new()).is_err());
-            let live = parse("2 1 2 S 0:00.00 day one\n4 1 4 S 0:00.02 day one", 2, Workers::Live(&sample.workers))?;
-            assert_eq!(live.workers, BTreeMap::from([(4, day_one.clone())]));
-            let mut tracked = live.workers.clone();
+            let mut live_workers = sample.workers.clone();
+            let mut live = parse("2 1 2 S 0:00.00 day one\n4 1 4 S 0:00.02 day one", 2, Workers::Live(&live_workers))?;
+            live.record_live(2, &mut live_workers)?;
+            assert_eq!(live_workers, BTreeMap::from([(4, day_one.clone())]));
+            let mut tracked = live_workers.clone();
             let mut missing = parse("5 1 2 S 0:00.02 day one", 2, Workers::Live(&tracked))?;
             assert!(missing.record_live(2, &mut tracked).is_err());
             assert_eq!(tracked.keys().copied().collect::<Vec<_>>(), [4, 5]);
@@ -1076,13 +1084,16 @@ mod watch {
             let unseen = parse("6 2 6 S 0:00.01 day one", 2, Workers::AfterExit(&BTreeMap::new()))?;
             assert!(unseen.workers.contains_key(&6));
             let replaced = "2 1 2 S 0:00.00 day one\n4 1 4 S 0:00.00 day two";
-            assert!(parse(replaced, 2, Workers::Live(&live.workers))?.workers.is_empty());
+            assert!(parse(replaced, 2, Workers::Live(&live_workers))?.workers.is_empty());
             let replacement_group = "2 1 2 S 0:00.00 day two\n3 2 2 S 0:00.00 day two";
-            assert!(parse(replacement_group, 2, Workers::AfterExit(&live.workers))?.cpu.is_empty());
+            assert!(parse(replacement_group, 2, Workers::AfterExit(&live_workers))?.cpu.is_empty());
             assert!(parse("2 1 2 S 0:00.00", 2, Workers::Live(&BTreeMap::new())).is_err());
-            // PID 5 disappeared and was reused outside the group.
+            // PID 5 disappeared and was reused outside the group within the same ps second.
             let reused = "2 1 2 S 0:00.00 day one\n4 1 4 S 0:00.03 day one\n5 1 5 S 0:00.00 day one";
-            let next = parse(reused, 2, Workers::Live(&live.workers))?;
+            assert!(parse(reused, 2, Workers::Live(&sample.workers))?.workers.contains_key(&5));
+            let new_start = reused.replace("5 1 5 S 0:00.00 day one", "5 1 5 S 0:00.00 day two");
+            assert!(!parse(&new_start, 2, Workers::Live(&sample.workers))?.workers.contains_key(&5));
+            let next = parse(reused, 2, Workers::Live(&live_workers))?;
             assert_eq!(next.cpu.into_keys().map(|key| key.0).collect::<Vec<_>>(), [2, 4]);
             let after = "3 1 2 S 0:00.00 day one\n4 1 4 S 0:00.00 day one\n5 1 5 S 0:00.00 day one";
             let remaining = parse(after, 2, Workers::AfterExit(&next.workers))?;
@@ -1254,9 +1265,35 @@ struct Smoke {
     path: OsString,
 }
 
-/// Seeds `dst_toolchain` with ONLY the checkout's `PINNED` toolchain manifest and its verified
-/// referenced packs from `src_toolchain` (hardlinking on the same filesystem, falling back to
-/// copying across devices so `openat2(RESOLVE_NO_SYMLINKS)` in `HomeShelf` works cleanly).
+struct AmbientShelf<'a>(&'a Path);
+
+impl Shelf for AmbientShelf<'_> {
+    type Error = std::io::Error;
+    type Bytes = Vec<u8>;
+
+    fn at(&self) -> shelf::ShelfAt {
+        shelf::ShelfAt::Elsewhere
+    }
+
+    fn size(&mut self, name: &str) -> std::io::Result<Option<u64>> {
+        match self.0.join(name).symlink_metadata() {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(_) => Err(std::io::Error::other("expected a regular shelf file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read(&mut self, name: &str, size: u64) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        File::open(self.0.join(name))?.take(size).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Seeds `dst_toolchain` with private copies of the verified `PINNED` manifest and its packs.
+/// Keep the verified bytes until every claim passes so a missing pack leaves no partial shelf.
 /// Returns `Ok(true)` when the full pinned shelf was seeded, `Ok(false)` when `PINNED` or any
 /// referenced pack is absent in `src_toolchain` (leaving `blaze` to cut/fetch as usual).
 fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain: &Path) -> Result<bool, String> {
@@ -1273,53 +1310,51 @@ fn seed_pinned_toolchain_shelf(root: &Path, src_toolchain: &Path, dst_toolchain:
     }
     let expected_id = ToolchainId(expected_bytes);
     let src_manifest = src_toolchain.join(pin_hex);
-    match src_manifest.symlink_metadata() {
-        Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err(format!("{}: expected a regular manifest", src_manifest.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
-    }
-    let manifest_bytes = match std::fs::read(&src_manifest) {
+    let mut source = AmbientShelf(src_toolchain);
+    let manifest_bytes = match shelf::open_manifest(&mut source, expected_id) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", src_manifest.display())),
+        Err(e) if e.why == shelf::Why::Absent => return Ok(false),
+        Err(e) => return Err(format!("{}: invalid pinned toolchain manifest: {e}", src_manifest.display())),
     };
     let view = ToolchainView::open(&manifest_bytes, expected_id)
         .map_err(|e| format!("{}: invalid pinned toolchain manifest: {e:?}", src_manifest.display()))?;
-    let mut pack_names = std::collections::BTreeSet::new();
+    let mut packs = std::collections::BTreeMap::new();
     for krate in view.crates() {
-        pack_names.insert(blaze_hex::Hex(&krate.pack).to_string());
-    }
-    for name in &pack_names {
-        let pack = src_toolchain.join(name);
-        match pack.symlink_metadata() {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => return Err(format!("{}: expected a regular pack", pack.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("{}: {e}", pack.display())),
+        // Multiple crates can share a source pack, but must agree on its kind and size.
+        let name = blaze_hex::Hex(&krate.pack).to_string();
+        let claim = (krate.pack_kind, krate.pack_len);
+        if let Some((prior, _)) = packs.get(&name) {
+            if *prior != claim {
+                return Err(format!("{}: conflicting claims for pack {name}", src_manifest.display()));
+            }
+        } else {
+            let bytes = match shelf::open_pack(&mut source, expected_id, &krate) {
+                Ok(bytes) => bytes,
+                Err(e) if e.why == shelf::Why::Absent => return Ok(false),
+                Err(e) => return Err(format!("{}: invalid pinned toolchain pack: {e}", src_toolchain.display())),
+            };
+            packs.insert(name, (claim, bytes));
         }
     }
     std::fs::create_dir_all(dst_toolchain).map_err(|e| format!("{}: {e}", dst_toolchain.display()))?;
-    let link_or_copy = |name: &str| -> Result<(), String> {
-        let src = src_toolchain.join(name);
+    let publish = |name: &str, bytes: &[u8]| {
+        use std::io::Write;
         let dst = dst_toolchain.join(name);
-        match std::fs::hard_link(&src, &dst) {
-            Ok(()) => Ok(()),
-            Err(link) => {
-                let copy = || -> std::io::Result<u64> {
-                    let mut source = File::open(&src)?;
-                    let mut target = std::fs::OpenOptions::new().create_new(true).write(true).open(&dst)?;
-                    std::io::copy(&mut source, &mut target)
-                };
-                copy().map(|_| ()).map_err(|e| format!("linking {} to {}: {link}; copying: {e}", src.display(), dst.display()))
+        atomic::publish_with(&dst, false, |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             }
-        }
+            file.write_all(bytes)
+        })
+        .map_err(|e| format!("publishing {}: {e}", dst.display()))
     };
-    for pack in &pack_names {
-        link_or_copy(pack)?;
+    for (name, (_, bytes)) in packs {
+        publish(&name, &bytes)?;
     }
     // Install the manifest last, matching `ensure.rs`'s atomic ordering invariant.
-    link_or_copy(pin_hex)?;
+    publish(pin_hex, &manifest_bytes)?;
     Ok(true)
 }
 
@@ -1516,9 +1551,9 @@ impl Smoke {
                     eprintln!("{SCRIPT}: {project} {} skipped: {} may still be running", step.word(), by.word());
                     (Outcome::Skipped, None)
                 }
-                (None, Some(by)) if step.in_chain() => {
+                (None, Some(by)) if step.blocked_by(by) => {
                     eprintln!(
-                        "{SCRIPT}: {project} {} skipped: {} did not pass, and this step is an edit from the state it leaves",
+                        "{SCRIPT}: {project} {} skipped: {} did not pass, so the required source state is unavailable",
                         step.word(),
                         by.word()
                     );
@@ -1923,8 +1958,8 @@ mod tests {
         }
         let both = quote.to_string();
         assert_eq!(parse_quote(&both), Ok(quote));
-        let extra = both.replace("verdict ok", "hello cold ok 1.0s\nverdict ok");
-        assert!(parse_quote(&extra).is_err());
+        let duplicate = both.replace("six ", "hello ");
+        assert_eq!(parse_quote(&duplicate), Err("the quote lists project hello twice".to_owned()));
     }
 
     #[test]
@@ -1958,6 +1993,11 @@ mod tests {
 
     #[test]
     fn the_test_step_requires_an_executed_passing_test() {
+        assert!(Step::Test.blocked_by(Step::Cold));
+        assert!(Step::Test.blocked_by(Step::NoOp));
+        assert!(!Step::Test.blocked_by(Step::BodyEdit));
+        assert!(!Step::Test.blocked_by(Step::Comment));
+        assert!(!Step::Check.blocked_by(Step::Cold));
         let summary = "test result: ok. ran 1: 1 passed, 0 failed; 0 reused from kept results; 0 ignored";
         assert!(one_test_passed(summary));
         assert!(!one_test_passed(&summary.replace("ran 1: 1 passed", "ran 0: 0 passed")));
@@ -2007,6 +2047,36 @@ mod tests {
         assert!(!logs.join("hello-check.start.txt").exists());
     }
 
+    // One raw file in the BLZFPK05 layout from blaze-pack/src/pack.rs.
+    fn toolchain_tree_pack(path: &str, source: &[u8]) -> Vec<u8> {
+        let path_len = must_ok(u16::try_from(path.len()), "fixture path length");
+        let len = must_ok(u64::try_from(source.len()), "fixture source length");
+        let file = blaze_blake3::hash(source);
+        let listing = format!("blaze tree 3\nfile {} {len} {path}\n", blaze_hex::Hex(&file));
+        let tree = blaze_blake3::hash(listing.as_bytes());
+
+        let mut pack = b"BLZFPK05".to_vec();
+        pack.extend_from_slice(&[3, 0, 0, 0]); // Tree and reserved bytes
+        pack.extend_from_slice(&1u32.to_le_bytes());
+        pack.extend_from_slice(&u64::from(path_len).to_le_bytes());
+        pack.extend_from_slice(&len.to_le_bytes());
+        pack.extend_from_slice(&tree); // A toolchain tree is its own source.
+        pack.extend_from_slice(&tree);
+        pack.extend_from_slice(source);
+        pack.extend_from_slice(path.as_bytes());
+
+        pack.extend_from_slice(&0u32.to_le_bytes()); // Path offset
+        pack.extend_from_slice(&path_len.to_le_bytes());
+        pack.extend_from_slice(&[0, 0]); // File, raw
+        pack.extend_from_slice(&0u64.to_le_bytes()); // Data offset
+        pack.extend_from_slice(&len.to_le_bytes()); // Stored length
+        pack.extend_from_slice(&len.to_le_bytes()); // Raw length
+        pack.extend_from_slice(&file);
+        let footer = blaze_blake3::hash(&pack);
+        pack.extend_from_slice(&footer);
+        pack
+    }
+
     #[test]
     fn seed_pinned_toolchain_shelf_copies_only_manifest_and_referenced_packs() {
         let tmp = must_ok(blaze_script::TempDir::new("smoke-seed-tc-"), "temp dir");
@@ -2016,21 +2086,23 @@ mod tests {
         must_ok(std::fs::create_dir_all(root.join("crates/blaze-toolchain")), "pinned dir");
         must_ok(std::fs::create_dir_all(&src_tc), "src tc dir");
 
-        let pack_digest = [0x42u8; 32];
+        let alloc = blaze_own::testing::heap().alloc();
+        let root_file = "src/lib.rs";
+        let pack = toolchain_tree_pack(root_file, b"pub fn f() {}");
+        let pack_digest = must_ok(blaze_toolchain::shelf::pack_digest(&pack).ok_or("invalid footer"), "pack digest");
         let pack_hex = blaze_hex::Hex(&pack_digest).to_string();
         let entry = blaze_toolchain::record::CrateIn {
             name: "core",
             version: "0.0.0",
             edition: "2024",
             lib: "core",
-            root: "src/lib.rs",
+            root: root_file,
             dir: "",
             role: blaze_toolchain::Role::Core,
             pack_kind: 3,
-            pack_len: 4,
+            pack_len: must_ok(u64::try_from(pack.len()), "pack length"),
             pack: pack_digest,
         };
-        let alloc = blaze_own::testing::heap().alloc();
         let manifest = must_ok(blaze_toolchain::record::write(&[entry], &[], alloc), "write manifest");
         let manifest = LinearGuard::new(manifest, move |bytes| bytes.drop_with(alloc));
         let id = ToolchainView::id_of_bytes(&manifest);
@@ -2044,14 +2116,36 @@ mod tests {
         assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(false));
         assert!(!dst_tc.exists());
 
+        // Same size and name as the expected pack, with a damaged footer.
+        let mut corrupt = pack.as_slice().to_vec();
+        *must_ok(corrupt.last_mut().ok_or("empty pack"), "pack footer") ^= 1;
+        must_ok(std::fs::write(src_tc.join(&pack_hex), &corrupt), "write corrupt pack");
+        let corrupt_dst = tmp.path().join("corrupt-pack");
+        assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &corrupt_dst)
+            .is_err_and(|why| why.contains("invalid pinned toolchain pack") && why.contains(&pack_hex)));
+        assert!(!corrupt_dst.exists());
+
         // Present referenced pack -> seeds ONLY manifest + referenced pack, never unrelated files.
-        must_ok(std::fs::write(src_tc.join(&pack_hex), b"pack"), "write pack");
+        must_ok(std::fs::write(src_tc.join(&pack_hex), pack.as_slice()), "write pack");
         assert_eq!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc), Ok(true));
+        assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc).is_err());
+        #[cfg(unix)]
+        for name in [&id_hex, &pack_hex] {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = must_ok(std::fs::metadata(dst_tc.join(name)), "private shelf metadata");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // In-place changes to either ambient file must not affect the private shelf.
+        must_ok(std::fs::write(src_tc.join(&pack_hex), &corrupt), "damage fixture pack");
+        must_ok(std::fs::write(src_tc.join(&id_hex), b"bad"), "damage fixture manifest");
         assert_eq!(must_ok(std::fs::read(dst_tc.join(&id_hex)), "read dst manifest"), &manifest[..]);
-        assert_eq!(must_ok(std::fs::read(dst_tc.join(&pack_hex)), "read dst pack"), b"pack");
+        assert_eq!(must_ok(std::fs::read(dst_tc.join(&pack_hex)), "read dst pack"), pack.as_slice());
         assert!(!dst_tc.join("unrelated-stale-pack").exists());
 
-        must_ok(std::fs::write(src_tc.join(&id_hex), b"bad"), "damage fixture manifest");
-        assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &dst_tc).is_err());
+        let bad_manifest_dst = tmp.path().join("corrupt-manifest");
+        assert!(seed_pinned_toolchain_shelf(&root, &src_tc, &bad_manifest_dst)
+            .is_err_and(|why| why.contains("invalid pinned toolchain manifest")));
+        assert!(!bad_manifest_dst.exists());
     }
 }

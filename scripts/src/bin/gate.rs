@@ -2822,7 +2822,7 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-pub fn main() {
+fn main() {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();

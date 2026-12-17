@@ -152,6 +152,9 @@ impl Input for Args {
         if !(0..=100).contains(&args.threshold_pct) {
             return Err(InputError(format!("{} must be in 0..=100", f.at("threshold_pct"))));
         }
+        if !args.stage1_exe.is_empty() && !Path::new(&args.stage1_exe).is_absolute() {
+            return Err(InputError(format!("{} must be an absolute path", f.at("stage1_exe"))));
+        }
         Ok(args)
     }
 }
@@ -162,6 +165,7 @@ impl Input for Args {
 struct Package {
     name: String,
     dir: String,
+    has_lib: bool,
     needs: BTreeSet<String>,
     dev_needs: BTreeSet<String>,
 }
@@ -308,7 +312,10 @@ fn read_workspace(root: &Path, convergence: bool) -> Result<(Vec<Package>, BTree
             }
         }
         let dev_needs = dev.difference(&needs).cloned().collect();
-        out.push(Package { name: name.clone(), dir: directory.clone(), needs, dev_needs });
+        let autolib = toml.get("package").and_then(|p| p.get("autolib")).and_then(Toml::as_bool);
+        let has_lib = toml.get("lib").is_some() || (autolib != Some(false)
+            && ["src/lib.rs", "src/lib.bl"].iter().any(|path| root.join(directory).join(path).is_file()));
+        out.push(Package { name: name.clone(), dir: directory.clone(), has_lib, needs, dev_needs });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((out, canonical.into_keys().collect()))
@@ -447,15 +454,9 @@ fn affected_with_whole(packages: &[Package], files: &[&str], dependents: bool, w
     })
 }
 
-/// Every file that differs between the merge base of `base` and HEAD (with `direct`, `base`
-/// itself) and the working tree, the untracked ones too.
-fn changed_files(root: &Path, base: &str, direct: bool) -> Result<Vec<String>, String> {
-    let fork = if direct {
-        base.to_owned()
-    } else {
-        git(root, &["merge-base", base, "HEAD"])?
-    };
-    let differing = git(root, &["diff", "--no-ext-diff", "--relative", "--no-renames", "--name-only", "-z", fork.trim(), "--"])?;
+/// Compare the working tree against the same pinned commit used by Stage-1.
+fn changed_files(root: &Path, base: &str) -> Result<Vec<String>, String> {
+    let differing = git(root, &["diff", "--no-ext-diff", "--relative", "--no-renames", "--name-only", "-z", base, "--"])?;
     let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     let all: BTreeSet<&str> = differing.split('\0').chain(untracked.split('\0')).filter(|it| !it.is_empty()).collect();
     Ok(all.into_iter().map(str::to_owned).collect())
@@ -483,7 +484,7 @@ fn input_files(root: &Path, args: &Args) -> Result<Vec<String>, String> {
             text.lines().map(|line| line.trim().to_owned()).collect()
         }
     } else {
-        changed_files(root, &args.base, args.direct)?
+        changed_files(root, &args.base)?
     };
     let files = normalized_files(files);
     for file in &files {
@@ -678,18 +679,23 @@ fn route(packages: &[Package], files: &[&str], args: &Args) -> Result<RoutePlan,
     // Whole-workspace inputs mark every member changed. Bound only that fan-out.
     // `scripts` is binary-only (no `src/lib.rs`) and runs its own `selftest` step instead.
     let limit = if found.all { 4 } else { found.changed.len() };
+    let libraries: BTreeSet<_> = packages.iter().filter(|p| p.has_lib).map(|p| p.name.as_str()).collect();
     for name in found
         .order
         .iter()
         .filter(|name| name.as_str() != "scripts" && found.changed.binary_search(name).is_ok())
         .take(limit)
     {
+        let mut argv = Vec::from(["blaze", "test", "-p", name.as_str()].map(str::to_owned));
+        if libraries.contains(name.as_str()) {
+            argv.push("--lib".to_owned());
+        }
         steps.push(OracleStep {
             id: format!("unit-test:{name}"),
             kind: "unit-test",
             parallel_group: 2,
-            argv: ["blaze", "test", "-p", name.as_str(), "--lib"].map(str::to_owned).into(),
-            why: "Run library tests for the changed package.",
+            argv,
+            why: "Run unit tests for the changed package.",
             est_secs: 25,
         });
     }
@@ -798,7 +804,11 @@ fn main_with(mut args: Args) {
     let compare = args.force_full.is_empty() && !args.files_stdin;
     let (root, base) = checkout::resolve(SCRIPT, &args.root, compare.then_some(args.base.as_str()));
     if let Some(base) = base {
-        args.base = base;
+        args.base = if args.direct {
+            base
+        } else {
+            git(&root, &["merge-base", &base, "HEAD"]).unwrap_or_else(|e| fail(SCRIPT, &e)).trim().to_owned()
+        };
     }
     let args = &args;
     let packages = workspace(&root).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -927,6 +937,7 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
     for (relative, text) in [
         ("Cargo.toml", "[package]\nname = \"root\"\n[workspace]\nmembers = [\"m\"]\n"),
         ("m/Cargo.toml", "[package]\nname = \"member\"\n"),
+        ("m/src/main.rs", "fn main() {}"),
         ("src/lib.rs", "const TEXT: &str = include_str!(\"../embedded.md\");\n"),
     ] {
         let path = root.join(relative);
@@ -936,8 +947,9 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
             .map_err(|e| os_error(&e, &path.display().to_string()))?;
     }
     let packages = workspace(root)?;
-    expect(packages.len() == 2 && owner(&packages, "m/src/lib.rs") == Some("member"), "deepest member wins over root");
+    expect(packages.len() == 2 && owner(&packages, "m/src/main.rs") == Some("member"), "deepest member wins over root");
     expect(owner(&packages, "src/lib.rs") == Some("root"), "root owns files outside members");
+    expect(packages.iter().all(|p| p.has_lib == (p.name == "root")), "only the root has an implicit library");
     args.force_full.clear();
     args.threshold_pct = 50;
     let docs = ci_output(root, &packages, &["README.md", "docs/README.md", ".github/CODEOWNERS"], &args)?;
@@ -961,6 +973,7 @@ fn selftest_route() -> Result<(), String> {
         ("blaze-emit", "arm64.rs", true),
         ("blaze-borrow", "lib.rs", true),
         ("blaze-cli", "main.rs", false),
+        ("blaze-launcher", "launch.rs", false),
         ("blaze-ladder", "lib.rs", true),
         ("blaze-bootstrap", "codegen.rs", false),
         ("support", "lib.rs", true),
@@ -968,6 +981,7 @@ fn selftest_route() -> Result<(), String> {
     let packages: Vec<_> = cases.iter().map(|&(name, _, _)| name).chain(["scripts"]).map(|name| Package {
         name: name.to_owned(),
         dir: if name == "scripts" { name.to_owned() } else { format!("crates/{name}") },
+        has_lib: !matches!(name, "scripts" | "blaze-cli" | "blaze-launcher"),
         needs: match name {
             "blaze-lir" => BTreeSet::from(["support".to_owned()]),
             "blaze-emit" => BTreeSet::from(["blaze-lir".to_owned()]),
@@ -975,7 +989,9 @@ fn selftest_route() -> Result<(), String> {
         },
         dev_needs: BTreeSet::new(),
     }).collect();
-    let mut args: Args = input::read(r#"{"command":"route","base":"origin/main","stage1_exe":"/pin/stage1"}"#)
+    let stage1 = if cfg!(windows) { "C:/pin/stage1.exe" } else { "/pin/stage1" };
+    let fixture = format!(r#"{{"command":"route","base":"origin/main","stage1_exe":"{stage1}"}}"#);
+    let mut args: Args = input::read(&fixture)
         .and_then(|it| input::of(&it, "")).map_err(|e| e.0)?;
     expect(args.command == "route" && !args.run, "route defaults to planning only");
     for (name, source, canary) in cases {
@@ -989,12 +1005,16 @@ fn selftest_route() -> Result<(), String> {
         expect(
             item.argv == [
                 "make", "-C", "tools/mblaze", "stage1-check-changes", "BASE=origin/main",
-                &format!("ITEM_CONTEXT={context}"), &format!("PATH_FILTER=crates/{name}"), "STAGE1_EXE=/pin/stage1",
+                &format!("ITEM_CONTEXT={context}"), &format!("PATH_FILTER=crates/{name}"), &format!("STAGE1_EXE={stage1}"),
             ],
             &format!("scoped item check for {name}"),
         );
         expect(ready.argv == ["blaze", "check", "--driver=ready", "-p", name], "ready on direct owner");
-        expect(unit.id == format!("unit-test:{name}") && unit.argv == ["blaze", "test", "-p", name, "--lib"],
+        let mut expected = vec!["blaze", "test", "-p", name];
+        if !matches!(name, "blaze-cli" | "blaze-launcher") {
+            expected.push("--lib");
+        }
+        expect(unit.id == format!("unit-test:{name}") && unit.argv == expected,
             "test only the directly touched package");
         if canary {
             let [ladder] = extra else {
@@ -1007,7 +1027,10 @@ fn selftest_route() -> Result<(), String> {
         }
         expect(plan.shown(&args.base).contains("\"est_parallel_secs\": 60"), "sum of group maxima");
     }
-    args.stage1_exe = "stage1;echo".to_owned();
+    let relative = input::read(r#"{"command":"route","stage1_exe":"bin/stage1"}"#)
+        .and_then(|it| input::of::<Args>(&it, ""));
+    expect(relative.is_err_and(|e| e.0.contains("stage1_exe must be an absolute path")), "reject relative Stage-1 paths");
+    args.stage1_exe = format!("{stage1};echo");
     expect(route(&packages, &["crates/blaze-lir/src/lib.rs"], &args).is_err(),
         "shell metacharacters cannot enter the Stage-1 recipe");
     args.base.clear();
@@ -1143,6 +1166,7 @@ fn selftest() {
     let package = |name: &str, need: &str| Package {
         name: name.to_owned(),
         dir: name.to_owned(),
+        has_lib: true,
         needs: BTreeSet::from([need.to_owned()]),
         dev_needs: BTreeSet::new(),
     };
@@ -2147,6 +2171,10 @@ pub(crate) mod converge {
         })
     }
 
+    pub(crate) fn execute_all_green(options: &Options) -> Result<Report, String> {
+        execute_with(options, |_, pending| Ok(pending.iter().map(|_| None).collect()))
+    }
+
     fn execute_with(
         options: &Options,
         mut check: impl FnMut(&Path, &[&Member]) -> Result<Vec<Option<Failure>>, String>,
@@ -2299,7 +2327,7 @@ alias = { package = "a", path = "crates/a" }
             let flags = ["converge", "--root", path, "--checkpoint", composed, "--queue", "out/../d\u{0307}.json"]
                 .map(str::to_owned);
             let unicode = Options::cli(&flags, false).map_err(|e| e.0)?;
-            let outcome = execute_with(&unicode, |_, pending| Ok(pending.iter().map(|_| None).collect()));
+            let outcome = execute_all_green(&unicode);
             let saved = Checkpoint::load(&root.join(composed)).map_err(|e| e.0)?
                 .ok_or("missing Unicode checkpoint")?;
             if saved.completed_layers.len() != 3 || saved.green_crates.len() != 8 {
