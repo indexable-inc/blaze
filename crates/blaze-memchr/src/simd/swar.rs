@@ -26,7 +26,7 @@ impl ByteChunk {
     /// Load the first eight bytes, or return `None` if fewer are available.
     #[inline]
     pub fn load_unaligned(bytes: &[u8]) -> Option<Self> {
-        bytes.first_chunk::<8>().map(|word| Self(u64::from_le_bytes(*word)))
+        super::load_prefix::<8>(bytes).map(|word| Self(u64::from_le_bytes(*word)))
     }
 
     /// Set all bits in equal lanes and clear all others.

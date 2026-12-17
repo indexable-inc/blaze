@@ -1,7 +1,7 @@
 {
   "crate": "blaze-toml",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -43,6 +43,16 @@
         "crates/blaze-toml/src/parse.rs",
         "crates/blaze-toml/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Replace Stage-0-incompatible integer casts.",
+      "mechanism": "Use native-endian i64/u64 bit conversions and share integer decoding between document access and lowering.",
+      "files": [
+        "crates/blaze-toml/src/doc.rs",
+        "crates/blaze-toml/src/lower.rs",
+        "crates/blaze-toml/src/parse.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +65,7 @@
     "Zero BrandedAlloc::new or with_brand occurrences remain in crates/blaze-toml/src/** (#3947, H92).",
     "Node limits, linear duplicate-key lookup, implicit-table conflicts, deterministic NaNs, and UTF-8 splice boundary edits are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-tab over shared blaze-data::Value representation found zero interface mismatches (#3947, H92).",
-    "Wave-3 H188 audit removed recursive lowering and quadratic edit scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit removed recursive lowering and quadratic edit scans and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "Wave 4 H234 static audit. Scalar validation, signed zero, nonfinite floats, i64::MIN and insertion order are preserved. Workspace signatures match."
   ]
 }

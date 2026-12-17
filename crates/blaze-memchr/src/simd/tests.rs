@@ -1,5 +1,6 @@
 use alloc::{format, vec, vec::Vec};
 
+use blaze_int::Int;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{ByteMask, StructuralMask, scalar_oracle as oracle, swar};
@@ -176,7 +177,7 @@ macro_rules! chunk_parity {
 
 #[test]
 fn chunk_and_mask_operations_preserve_lane_order() {
-    let bytes = core::array::from_fn::<_, 287, _>(|offset| (offset % 256) as u8);
+    let bytes = core::array::from_fn::<_, 287, _>(|offset| offset.truncate_to::<u8>());
     for start in 0..256 {
         let rest = &bytes[start..];
         chunk_parity!(native::ByteChunk, rest);
@@ -202,7 +203,7 @@ fn drawn_bytes(tape: &Tape, label: &'static str) -> Vec<u8> {
         if let Some(fragment) = fragments.get(index) {
             bytes.extend_from_slice(fragment);
         } else {
-            bytes.push(tape.index(256, "arbitrary byte") as u8);
+            bytes.push(tape.index(256, "arbitrary byte").truncate_to::<u8>());
         }
     }
     bytes
@@ -214,7 +215,7 @@ fn scanner_differential() {
         let bytes = drawn_bytes(tape, "haystack fragments");
         let other = drawn_bytes(tape, "comparison fragments");
         let start = tape.index(bytes.len() + 1, "start offset");
-        let needles = core::array::from_fn(|_| tape.index(256, "needle") as u8);
+        let needles = core::array::from_fn(|_| tape.index(256, "needle").truncate_to::<u8>());
         let limit = tape.index(bytes.len() + 1, "leading run limit");
         scan_parity(&bytes[start..], &other, needles, limit)
     });

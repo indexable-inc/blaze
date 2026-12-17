@@ -176,6 +176,8 @@ fn conversions_are_const() {
     assert_eq!(len32(5), Ok(5));
     let negative = (-3i64).narrow::<u16>().expect_err("-3 is not a u16");
     assert_eq!(std::format!("{negative}"), "the i64 -3 does not fit in u16");
+    let min = i64::MIN.narrow::<u64>().expect_err("i64::MIN is negative");
+    assert_eq!(std::format!("{min}"), "the i64 -9223372036854775808 does not fit in u64");
 }
 
 /// What `as` does in one step across a sign and a width is two named steps: sign-extend then
@@ -183,8 +185,8 @@ fn conversions_are_const() {
 #[test]
 fn a_cast_across_sign_and_width_is_two_steps() {
     for v in [i32::MIN, -1, 0, 1, i32::MAX] {
-        assert_eq!(v.widen_to::<i64>().cast_unsigned(), v as u64);
-        assert_eq!(v.cast_unsigned().widen_to::<u64>(), u64::from(v as u32));
+        assert_eq!(u64::from_ne_bytes(v.widen_to::<i64>().to_ne_bytes()), v as u64);
+        assert_eq!(u32::from_ne_bytes(v.to_ne_bytes()).widen_to::<u64>(), u64::from(v as u32));
     }
 }
 
@@ -213,6 +215,8 @@ fn nanos_and_deadlines_saturate_at_their_edges() {
     assert!(Deadline::PASSED.passed(now));
     assert!(Deadline::PASSED.passed(Nanos::ZERO));
     assert!(!Deadline::NEVER.passed(now));
+    assert!(!Deadline::NEVER.passed(Nanos::MAX));
+    assert!(Deadline::at(Nanos(u64::MAX - 1)).passed(Nanos::MAX));
     assert_eq!(Deadline::NEVER.finite(), None);
     assert_eq!(Deadline::after(Nanos::MAX, Nanos(1)), Deadline::NEVER);
     let d = Deadline::after(now, Nanos(50));

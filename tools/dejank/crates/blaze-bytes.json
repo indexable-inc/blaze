@@ -1,9 +1,21 @@
 {
   "crate": "blaze-bytes",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
-  "fixed": [],
+  "fixed": [
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Replace unsupported chunk and split methods in byte readers.",
+      "mechanism": "Checked offsets before little-endian reads and skipped only complete 64-byte ASCII chunks before UTF-8 validation.",
+      "files": [
+        "crates/blaze-bytes/src/le.rs",
+        "crates/blaze-bytes/src/lib.rs",
+        "crates/blaze-bytes/src/tests.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -12,6 +24,10 @@
   },
   "conclusions": [
     "Deep H49 audit (#3909) found zero P0/P1 soundness, UTF-8, slice-bound, or endianness defects in crates/blaze-bytes/src/{le.rs,lib.rs,tests.rs}; ledger synced in H75 (#3935).",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static review found no workspace signature mismatch. Added overlong UTF-8 coverage alongside surrogate rejection."
+    }
   ]
 }

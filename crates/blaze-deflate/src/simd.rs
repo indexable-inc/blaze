@@ -65,9 +65,9 @@ const WEIGHTS: Simd<u16, STEP> = {
 /// (5552) bytes so neither overflows, and reduces after. Outside those bounds sums wrap mod 2^32.
 #[inline]
 pub fn adler_run(mut a: u32, mut b: u32, run: &[u8]) -> (u32, u32) {
-    let (steps, rest) = run.as_chunks::<STEP>();
-    for step in steps {
-        let x: Simd<u16, STEP> = Simd::from_array(*step).cast();
+    let mut steps = run.chunks_exact(STEP);
+    for step in &mut steps {
+        let x: Simd<u16, STEP> = Simd::<u8, STEP>::from_slice(step).cast();
         // Each sum fits: 32 bytes of at most 255 (8160), and weights at most 32 (8160 * 32 / 2
         // < 2^18): reduced in u32.
         let sum = x.cast::<u32>().reduce_sum();
@@ -75,7 +75,7 @@ pub fn adler_run(mut a: u32, mut b: u32, run: &[u8]) -> (u32, u32) {
         b = b.wrapping_add(a.wrapping_mul(STEP as u32)).wrapping_add(weighted);
         a = a.wrapping_add(sum);
     }
-    adler_run_scalar(a, b, rest)
+    adler_run_scalar(a, b, steps.remainder())
 }
 
 /// [`adler_run`]'s scalar twin.

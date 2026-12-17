@@ -505,7 +505,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         }
         for (index, group) in select.group_by.iter().enumerate() {
             self.put(if index == 0 { " group by " } else { ", " });
-            self.expr(group)?;
+            self.group_or_order_term(group)?;
         }
         if let Some(having) = &select.having {
             self.spaced(keyword::HAVING);
@@ -517,7 +517,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             self.put(if index == 0 { " order by " } else { ", " });
             match aliases.as_ref().and_then(|index| index.order_alias(&term.expr)) {
                 Some(alias) => self.identifier(alias.text)?,
-                None => self.expr(&term.expr)?,
+                None => self.group_or_order_term(&term.expr)?,
             }
             if term.descending {
                 self.put(" ");
@@ -545,6 +545,24 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
             (None, None) => {}
         }
         Ok(())
+    }
+
+    fn group_or_order_term<X: Allocator>(&mut self, term: &Expr<'s, X>) -> Result<(), RenderError> {
+        if self.backend == Backend::Sqlite {
+            // SQLite looks through unary signs and parentheses for column positions.
+            // Keep signed integers as expressions, even for -(-1) and i64::MIN.
+            let mut inner = term;
+            while let ExprKind::Unary { op: UnaryOp::Neg, operand } = &inner.kind {
+                inner = operand;
+            }
+            if matches!(inner.kind, ExprKind::Integer(_)) {
+                self.put("(");
+                self.expr(term)?;
+                self.put(" + 0)");
+                return Ok(());
+            }
+        }
+        self.expr(term)
     }
 
     fn table_ref(&mut self, table_ref: &TableRef<'s>) -> Result<(), RenderError> {
@@ -1098,4 +1116,23 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sqlite_signed_integer_terms_are_values() {
+    use blaze_own::testing::TestHeap;
+
+    let schema = crate::schema::Schema { tables: &[] };
+    let checked = crate::check(
+        &schema,
+        "select count(*) as n group by -1 order by -(-1), -9223372036854775808, -0.0",
+        TestHeap,
+    )
+    .unwrap();
+    let out = render(&checked, Backend::Sqlite, &[], TestHeap).unwrap();
+    assert_eq!(
+        out.text.as_slice(),
+        br#"select count(*) as "n" group by (-1 + 0) order by (-(-1) + 0), (-9223372036854775808 + 0), -0.0"#
+    );
 }

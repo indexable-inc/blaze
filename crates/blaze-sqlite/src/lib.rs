@@ -583,7 +583,7 @@ const LIST_STRICT: u32 = 3;
 /// A table's columns in order, hidden and generated ones included: the table's name bound to
 /// [`XINFO_TABLE`], its schema to [`XINFO_SCHEMA`].
 const TABLE_XINFO: &str =
-    "select name, type, \"notnull\", pk, hidden from pragma_table_xinfo(?1, ?2)";
+    "select name, type, \"notnull\", pk, hidden from pragma_table_xinfo(?1, ?2) order by cid";
 /// [`TABLE_XINFO`]'s placeholder of the table's name.
 const XINFO_TABLE: c_int = 1;
 /// [`TABLE_XINFO`]'s placeholder of the schema the table is in.

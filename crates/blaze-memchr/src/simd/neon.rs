@@ -46,7 +46,7 @@ impl ByteChunk {
     /// Load the first full chunk, with no alignment requirement.
     #[inline]
     pub fn load_unaligned(bytes: &[u8]) -> Option<Self> {
-        let chunk = bytes.first_chunk::<16>()?;
+        let chunk = crate::simd::load_prefix::<16>(bytes)?;
         // SAFETY: The array contains 16 readable bytes and `vld1q_u8` accepts unaligned addresses;
         // NEON availability is guaranteed by this module's `cfg(target_feature = "neon")`.
         let lanes = unsafe { vld1q_u8(chunk.as_ptr()) };

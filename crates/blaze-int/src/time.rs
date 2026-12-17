@@ -135,7 +135,7 @@ impl Deadline {
     /// Whether it has passed at `now`.
     #[blaze::pure]
     pub const fn passed(self, now: Nanos) -> bool {
-        now.0 >= (self.0).0
+        self.finite().is_some() && now.0 >= (self.0).0
     }
 
     /// `None` for [`Deadline::NEVER`]: the form a wait takes (`None` waits with no limit).

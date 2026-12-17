@@ -287,7 +287,7 @@ const fn port_of(digits: &[u8]) -> Result<u16, HostPortWhy> {
 }
 
 /// Check the parts once for both literal and runtime parsing.
-#[blaze::pure(trusted = "slice::split_at_checked returns sub-slices without mutating state")]
+#[blaze::pure(trusted = "slice::split_at returns sub-slices without mutating state")]
 #[blaze::noalloc]
 #[blaze::nonblocking]
 const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
@@ -295,7 +295,10 @@ const fn checked_parts(raw: &str) -> Result<(&str, u16), HostPortWhy> {
         Ok(colon) => colon,
         Err(why) => return Err(why),
     };
-    let Some((host, [b':', digits @ ..])) = raw.as_bytes().split_at_checked(colon) else {
+    if colon >= raw.len() {
+        return Err(HostPortWhy::NoPort);
+    }
+    let (host, [b':', digits @ ..]) = raw.as_bytes().split_at(colon) else {
         return Err(HostPortWhy::NoPort);
     };
     let host = match core::str::from_utf8(host) {

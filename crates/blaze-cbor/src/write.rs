@@ -154,7 +154,7 @@ pub(crate) fn to_half(x: f64) -> Option<u16> {
         // Zero, or a double's subnormal, far below a half's least.
         return (mantissa == 0).then_some(sign);
     }
-    let e = exp.cast_signed() - 1023;
+    let e = i64::from_ne_bytes(exp.to_ne_bytes()) - 1023;
     if (-14..=15).contains(&e) {
         if mantissa & ((1 << 42) - 1) != 0 {
             return None;

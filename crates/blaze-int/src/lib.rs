@@ -10,21 +10,21 @@
 //! | [`narrow_or_stop`](Int::narrow_or_stop) | the same value, or a panic naming it and both types, at the caller (`#[track_caller]`) | the pairs of `narrow`, where a value that does not fit is a bug: say the invariant in a comment beside it |
 //! | [`truncate_to`](Int::truncate_to) | the low bits, kept on purpose (hash mixing, codecs) | pairs whose target has no more bits than the source on every supported target |
 //! | [`saturate`](Int::saturate) | the value, clamped to the target's range | the pairs of `narrow` |
-//! | `core`'s `cast_signed`, `cast_unsigned` (stable, `const`) | the same bits read with the other sign | pairs of equal width |
+//! | `T::from_ne_bytes(x.to_ne_bytes())` | the same bits read with the other sign | pairs of equal width |
 //!
 //! `use blaze_int::Int` brings the methods; `x.widen_to::<u64>()` names the target where
 //! inference does not. A conversion that `as` does in one step and that is two things, such as
 //! `i32 as u64` (sign-extend, then reinterpret), is written as its two steps here:
-//! `x.widen_to::<i64>().cast_unsigned()`, or `x.cast_unsigned().widen_to::<u64>()` to
-//! zero-extend.
+//! `u64::from_ne_bytes(x.widen_to::<i64>().to_ne_bytes())`, or
+//! `u32::from_ne_bytes(x.to_ne_bytes()).widen_to::<u64>()` to zero-extend.
 //!
 //! Why `widen_to` and `truncate_to`, not `widen` and `truncate`: the pinned nightly's `core` has
 //! unstable inherent `widen` and `truncate` (`integer_widen_truncate`, rust-lang/rust#154330)
 //! for same-sign pairs only and with `usize` taken as possibly 16 bits (no `u32 -> usize`, no
 //! `usize -> u64`, the two the tree needs most). A trait method of the same name draws
 //! `unstable_name_collisions` at every call today, and once they are stable the inherent method
-//! wins and every pair it lacks stops compiling. `core`'s `cast_signed`/`cast_unsigned` are
-//! stable and are this crate's reinterpretations: one home, so none is written here.
+//! wins and every pair it lacks stops compiling. Equal-width reinterpretations use
+//! `core`'s const native-endian byte conversions, which also work during bootstrap.
 //!
 //! Every conversion is also a `const fn` of [`Cast`], the one home of the code:
 //! `Cast::<u64, u32>::narrow(x)`, `Cast::<u32, usize>::widen(x)`; the traits call it. Trait

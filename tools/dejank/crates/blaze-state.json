@@ -1,7 +1,7 @@
 {
   "crate": "blaze-state",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -55,6 +55,13 @@
         "crates/blaze-state/src/schema.rs",
         "crates/blaze-state/src/vfs_tx.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Copy the fixed-size rollback buffer directly to avoid Stage-0 first_chunk.",
+      "files": [
+        "crates/blaze-state/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -66,6 +73,7 @@
   "conclusions": [
     "All ReloadEvent::MigrationDone callers live strictly inside crates/blaze-state; MigrationDone now carries txn_id: u64 and rejects stale/mismatched completions (both Ok and Err) before consuming migration state, assuming drivers do not reuse IDs while earlier attempts remain outstanding (#3935).",
     "Schema-hash construction, field identity, reflection metadata, digest and provenance validation, migration narrowing, unknown-field preservation, strict nested restore decoding, and patch ownership/epoch checks verified across (blaze-state, blaze-data) (#3909, #3935).",
-    "Wave-3 H188 audit bounded schema/migration depth, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit bounded schema/migration depth, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit found no dependency signature mismatches. Canonical CBOR snapshots validate UTF-8, order keys deterministically, normalize NaNs and preserve infinities, signed zero and i64::MIN."
   ]
 }

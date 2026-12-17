@@ -1,7 +1,7 @@
 {
   "crate": "blaze-bitflags",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -24,6 +24,10 @@
   },
   "conclusions": [
     "Bitflags macro expansions including non-Copy BitAndAssign verified in H49 (#3909); zero P0/P1 defects remain (#3935).",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static Stage-0 review found no issues. Flag names print in declaration order before residual bits, and test calls match blaze-sim on origin/main."
+    }
   ]
 }

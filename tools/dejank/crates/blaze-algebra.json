@@ -1,7 +1,7 @@
 {
   "crate": "blaze-algebra",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -54,6 +54,19 @@
         "crates/blaze-algebra/src/solve.rs",
         "crates/blaze-algebra/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Preserve signed minima in rational conversion and subtraction.",
+      "mechanism": "Guarded const slice splits, used equal-width byte conversions, admitted exact i64::MIN and subtracted matching coefficients directly.",
+      "files": [
+        "crates/blaze-algebra/src/comptime.rs",
+        "crates/blaze-algebra/src/diff.rs",
+        "crates/blaze-algebra/src/lib.rs",
+        "crates/blaze-algebra/src/poly.rs",
+        "crates/blaze-algebra/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -64,6 +77,10 @@
   },
   "conclusions": [
     "NaN canonicalization, signed-zero preservation, interval branch pruning, crossing-zero power/reciprocal enclosures, e-graph extraction, and polynomial root validation verified across (blaze-algebra, blaze-math) (#3909, #3935).",
-    "Wave-3 H188 audit bounded symbolic expansion/rewrite budgets, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit bounded symbolic expansion/rewrite budgets, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static review found no workspace signature mismatch. Added regression cases for signed limits and polynomial cancellation."
+    }
   ]
 }

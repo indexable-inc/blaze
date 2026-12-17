@@ -1,7 +1,7 @@
 {
   "crate": "blaze-url",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -38,6 +38,15 @@
         "crates/blaze-url/src/tests.rs",
         "crates/blaze-url/src/url.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Replace checked splits in host and URL parsing.",
+      "mechanism": "Guard the byte offset and the string boundary before splitting, preserving existing errors.",
+      "files": [
+        "crates/blaze-url/src/host.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +58,7 @@
   "conclusions": [
     "Strict IPv6/embedded-IPv4 parsing, authority/percent-escape/fragment rules, and credential redaction in diagnostics are hardened by construction (#3925, #3947).",
     "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92).",
-    "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "Wave 4 H234 static audit. Authority splits respect UTF-8 boundaries. Percent escapes are validated and preserved as written. Workspace signatures match."
   ]
 }

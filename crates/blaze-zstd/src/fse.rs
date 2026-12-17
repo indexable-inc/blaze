@@ -398,11 +398,11 @@ fn write_fse_header_inner<A: Allocator>(
         let small_bits = nb_bits.wrapping_sub(1);
 
         if count < max {
-            bw.write(count.cast_unsigned(), small_bits)?;
+            bw.write(u32::from_ne_bytes(count.to_ne_bytes()), small_bits)?;
         } else if count < threshold {
-            bw.write(count.cast_unsigned(), nb_bits)?;
+            bw.write(u32::from_ne_bytes(count.to_ne_bytes()), nb_bits)?;
         } else {
-            bw.write((count + max).cast_unsigned(), nb_bits)?;
+            bw.write(u32::from_ne_bytes((count + max).to_ne_bytes()), nb_bits)?;
         }
 
         if prob == -1 {
@@ -733,7 +733,7 @@ impl FseDecTable {
                 symbol_next.set_masked(sym_idx, 1);
                 total = total.wrapping_add(1);
             } else if prob > 0 {
-                let count_u16 = prob.cast_unsigned();
+                let count_u16 = u16::from_ne_bytes(prob.to_ne_bytes());
                 symbol_next.set_masked(sym_idx, count_u16);
                 total = total.wrapping_add(usize::from(count_u16));
             } else if prob < -1 {
@@ -756,7 +756,7 @@ impl FseDecTable {
             if prob <= 0 {
                 continue;
             }
-            let count = usize::from(prob.cast_unsigned());
+            let count = usize::from(u16::from_ne_bytes(prob.to_ne_bytes()));
             let sym_u8 = sym_idx.truncate_to::<u8>();
             let entry = FseDecEntry { symbol: sym_u8, num_bits: 0, baseline: 0 };
             for _ in 0..count {
@@ -866,14 +866,14 @@ impl FseDecTable {
             }
             let max: i32 = (2 * threshold - 1) - remaining;
             let small_bits = nb_bits - 1;
-            let small = reader.peek(small_bits).cast_signed();
+            let small = i32::from_ne_bytes(reader.peek(small_bits).to_ne_bytes());
             let count: i32 = if small < max {
                 if !reader.consume(small_bits) {
                     return None;
                 }
                 small
             } else {
-                let full = reader.peek(nb_bits).cast_signed();
+                let full = i32::from_ne_bytes(reader.peek(nb_bits).to_ne_bytes());
                 if !reader.consume(nb_bits) {
                     return None;
                 }
@@ -1284,7 +1284,7 @@ impl FseEncTable {
             if prob <= 0 {
                 continue;
             }
-            let count = usize::from(prob.cast_unsigned());
+            let count = usize::from(u16::from_ne_bytes(prob.to_ne_bytes()));
             let sym_u8 = sym.truncate_to::<u8>();
             for _ in 0..count {
                 table_sym.set_masked(pos, sym_u8);

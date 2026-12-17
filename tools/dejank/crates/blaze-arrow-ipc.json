@@ -1,7 +1,7 @@
 {
   "crate": "blaze-arrow-ipc",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -28,6 +28,15 @@
         "crates/blaze-arrow-ipc/src/read.rs",
         "crates/blaze-arrow-ipc/src/write.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P1",
+      "summary": "Guard Arrow IPC field node and buffer splits for Stage-0.",
+      "mechanism": "Check for 16 bytes before splitting each descriptor, preserving field-specific truncation errors.",
+      "files": [
+        "crates/blaze-arrow-ipc/src/read.rs"
+      ]
     }
   ],
   "open": [],
@@ -40,6 +49,7 @@
     "FlatBuffers table/vtable/vector bounds, depth cap (8), null physical dictionary indices, footer block uniqueness, and writer rollback are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-parquet over shared blaze-columns types found zero interface mismatches (#3947, H92).",
     "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected nonempty zero-column batches, and preflighted dictionary delta text-byte overflow before mutating stream dictionaries in read.rs.",
-    "Wave-3 H188 audit linearized block overlap checks, bounded schema/dictionary allocations, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit linearized block overlap checks, bounded schema/dictionary allocations, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static audit found matching workspace signatures, strict UTF-8 and offset checks, bit-preserving f64 and i64 encoding, and deterministic field, dictionary and metadata order."
   ]
 }

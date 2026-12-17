@@ -1,7 +1,7 @@
 {
   "crate": "blaze-math",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -29,6 +29,16 @@
         "crates/blaze-math/src/interval.rs",
         "crates/blaze-math/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P2",
+      "summary": "Avoid spurious overflow and underflow in vector lengths and normalization.",
+      "mechanism": "Shared the scaled Vec3 length calculation across extreme Vec2 and Vec3 lengths and Vec3 normalization.",
+      "files": [
+        "crates/blaze-math/src/geom.rs",
+        "crates/blaze-math/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -40,6 +50,10 @@
   "conclusions": [
     "Outward widening, reversed/NaN interval rejection, unbounded arithmetic, four-corner division, either denominator zero sign, odd/even power enclosure, subnormal midpoint rounding, extreme finite radius calculation, and scalar/SIMD NaN bit-pattern parity verified across (blaze-algebra, blaze-math) (#3909, #3935).",
     "Bitwise sign operations intentionally preserve NaN payloads (#3935).",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static review found no workspace signature mismatch. Added vector cases covering subnormals, signed zero, infinities and NaN."
+    }
   ]
 }

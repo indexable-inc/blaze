@@ -1,7 +1,7 @@
 {
   "crate": "blaze-pg",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -42,6 +42,18 @@
         "crates/blaze-pg/src/conn.rs",
         "crates/blaze-pg/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P1",
+      "summary": "Reject malformed UTF-8 across PostgreSQL wire strings and remove unsupported Stage-0 methods.",
+      "mechanism": "Validate NUL-terminated strings in Reader, reuse bounded reads for headers and preserve all 32 OID bits. Cover overlong and surrogate encodings in values and ParameterStatus.",
+      "files": [
+        "crates/blaze-pg/src/codec.rs",
+        "crates/blaze-pg/src/conn.rs",
+        "crates/blaze-pg/src/proto.rs",
+        "crates/blaze-pg/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -53,6 +65,7 @@
   "conclusions": [
     "Scalar and array OIDs, big-endian widths, -1 NULL framing, array flags, parameter count and type validation, failed-bind rollback, statement generations, and failed-query deadlines verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
     "Binary text decoding rejects embedded NUL bytes with their exact offset for both scalar text and array elements (#3935).",
-    "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit hardened wire pre-allocation, bounded event buffering, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static review found matching workspace signatures, bit-preserving binary float and i64 codecs, and ordered parameter and column traversal."
   ]
 }

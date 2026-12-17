@@ -1,7 +1,7 @@
 {
   "crate": "blaze-sqlite",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -36,6 +36,11 @@
       "files": [
         "crates/blaze-sqlite/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Order pragma_table_xinfo by cid so positional schema verification follows declared column order.",
+      "files": ["crates/blaze-sqlite/src/lib.rs"]
     }
   ],
   "open": [],
@@ -47,6 +52,7 @@
   "conclusions": [
     "Numbered placeholders, list expansion, missing and out-of-range bindings, failed-rebind invalidation, reset clearing, nullable storage checks, and explicit-length binding verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
     "Double-quoted string literal fallback (DQS_DML/DQS_DDL) is disabled on open so quoted identifier resolution cannot silently fall back to string literals (#3935).",
-    "Wave-3 H188 audit verified all unsafe FFI invariants, bounded allocations/formatting, and eliminated quadratic schema lookup (#4066)."
+    "Wave-3 H188 audit verified all unsafe FFI invariants, bounded allocations/formatting, and eliminated quadratic schema lookup (#4066).",
+    "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. Text reads validate UTF-8, NaN binds fail explicitly, and SQLite receives infinities, signed zero and i64::MIN directly."
   ]
 }

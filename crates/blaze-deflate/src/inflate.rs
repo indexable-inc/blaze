@@ -682,7 +682,11 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         return Err(Why::NoEndOfBlock);
                     }
                     let lens = t.lens.get(..usize::from(total)).ok_or(Why::RepeatPastEnd)?;
-                    let (lit, dist) = lens.split_at_checked(usize::from(self.hlit)).ok_or(Why::RepeatPastEnd)?;
+                    let hlit = usize::from(self.hlit);
+                    if hlit > lens.len() {
+                        return Err(Why::RepeatPastEnd);
+                    }
+                    let (lit, dist) = lens.split_at(hlit);
                     t.lit.build(lit, Tree::Literals)?;
                     t.dist.build(dist, Tree::Distances)?;
                     if self.path == Path::Fast {
@@ -783,12 +787,12 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         let base = self.taken - pos as u64;
         let (most_out, ratio) = (self.limits.most_out, self.limits.most_ratio);
         while out.len().saturating_sub(w) >= MAX_MATCH {
-            let Some(word) = input.get(pos..).and_then(|tail| tail.first_chunk::<8>()) else {
+            let Some(&[a, b, c, d, e, f, g, h, ..]) = input.get(pos..) else {
                 break;
             };
             let n = (64 - nbits as usize) >> 3;
             if nbits < 64 {
-                bits |= u64::from_le_bytes(*word) << nbits;
+                bits |= u64::from_le_bytes([a, b, c, d, e, f, g, h]) << nbits;
             }
             pos += n;
             nbits += 8 * n as u32;

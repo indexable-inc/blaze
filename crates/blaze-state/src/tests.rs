@@ -1768,7 +1768,7 @@ fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
     let mut rb_hooks = TrackingHooks::new(0x33);
     rb_hooks.fail_on_init_idx = Some(1);
     let mut rb_dst = AlignedBuf([0xEEu8; 64]);
-    let old_snapshot = *old_aligned.0.as_slice().first_chunk::<64>().expect("64");
+    let old_snapshot = old_aligned.0;
     let err = migrate_raw_layout(
         old_buf,
         &mut rb_dst.0[..two_inits.size],

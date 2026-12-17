@@ -1,7 +1,7 @@
 {
   "crate": "blaze-fixed",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [],
   "open": [],
@@ -12,6 +12,10 @@
   },
   "conclusions": [
     "Deep H49 audit (#3909) found zero P0/P1 defects inside crates/blaze-fixed/src/**; out-of-scope note recorded that crates/blaze-own/src/arena_ptr.rs trusts copyable Brand (tracked in blaze-own). Ledger synced in H75 (#3935).",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    {
+      "lane": "H234",
+      "summary": "Static Stage-0 review found no issues in FixedVec slot tracking, cleanup or iteration. This core-only crate contains no fixed-point arithmetic."
+    }
   ]
 }

@@ -114,7 +114,7 @@ fn recode<A: Allocator + Copy>(
         let header_start = out.len();
         meta::write_page_header(out, &header, None);
         // The compressed size varint can change width, and page statistics are omitted.
-        uncompressed = uncompressed.checked_add((out.len() - header_start).widen_to::<u64>().cast_signed())
+        uncompressed = uncompressed.checked_add(i64::from_ne_bytes((out.len() - header_start).widen_to::<u64>().to_ne_bytes()))
             .and_then(|n| n.checked_add(i64::from(header.uncompressed_page_size)))
             .ok_or_else(|| corrupt("uncompressed chunk size overflow"))?;
         out.extend_from_slice(body);

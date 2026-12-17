@@ -1,7 +1,7 @@
 {
   "crate": "blaze-deflate",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -19,6 +19,15 @@
         "crates/blaze-deflate/src/tests.rs",
         "crates/blaze-deflate/src/zlib.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "summary": "Replace unsupported slice methods in inflate and Adler-32.",
+      "mechanism": "Guard the code-length split, read complete lookahead words and process exact SIMD chunks with their remainder.",
+      "files": [
+        "crates/blaze-deflate/src/inflate.rs",
+        "crates/blaze-deflate/src/simd.rs"
+      ]
     }
   ],
   "open": [],
@@ -31,6 +40,7 @@
     "Huffman validation, terminal failure states, zlib window enforcement, gzip trailer checks, match-copy bounds, and SIMD guards are hardened by construction (#3925, H43).",
     "Cross-crate seam audit confirmed no direct blaze-parquet dependency and zero remaining P0/P1 issues (#3947, H92).",
     "Miri-grade unsafe/SIMD audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), portable core::simd match_len/adler_run tail/alignment/bounds guards, scalar equivalence, and overlapping LZ77 match-copy paths with zero findings.",
-    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
+    "Wave 4 H234 static audit. Checked input boundaries and Adler-32 tail processing are preserved. Workspace signatures match."
   ]
 }

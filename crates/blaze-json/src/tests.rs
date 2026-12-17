@@ -89,6 +89,8 @@ fn values_read_as_written() {
 fn big_numbers_are_exact_or_refused() {
     assert_eq!(read("18446744073709551615").as_u64(), Some(u64::MAX));
     assert_eq!(read("-9223372036854775808").as_i64(), Some(i64::MIN));
+    assert_eq!(compact(&V::Int(Int::from_i64(i64::MIN))), "-9223372036854775808");
+    assert_eq!(refused(i128::MIN.to_string().as_bytes()).what, What::IntegerOutOfRange);
     assert_eq!(refused(b"18446744073709551616"), Error { at: 0, what: What::IntegerOutOfRange });
     assert_eq!(refused(b"[-9223372036854775809]"), Error { at: 1, what: What::IntegerOutOfRange });
     assert_eq!(refused(b"1e400"), Error { at: 0, what: What::FloatOutOfRange });
@@ -125,6 +127,7 @@ fn escapes_and_surrogate_pairs() {
     assert_eq!(refused(br#""\ud800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\ud800A""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\udc00""#), Error { at: 1, what: What::LoneSurrogate });
+    assert_eq!(refused(br#""\udc00\ud800""#), Error { at: 1, what: What::LoneSurrogate });
     assert_eq!(refused(br#""\x""#), Error { at: 2, what: What::BadEscape { found: 'x' } });
     assert_eq!(refused(br#""\u12g4""#), Error { at: 3, what: What::Unexpected { found: '1', expected: Expected::Hex } });
     assert_eq!(refused(b"\"a\nb\""), Error { at: 2, what: What::Control { byte: b'\n' } });
@@ -144,6 +147,7 @@ fn invalid_utf8_is_refused_where_it_starts() {
     assert_eq!(refused(b"\"ab\xff\""), Error { at: 3, what: What::Utf8 });
     assert_eq!(refused(b"[\"\xc3\"]"), Error { at: 2, what: What::Utf8 }, "a cut sequence");
     assert_eq!(refused(b"\"\xed\xa0\x80\""), Error { at: 1, what: What::Utf8 }, "an encoded surrogate");
+    assert_eq!(refused(b"\"\xc0\xaf\""), Error { at: 1, what: What::Utf8 }, "an overlong slash");
 }
 
 #[test]
@@ -284,7 +288,7 @@ fn pretty_indent_tracks_each_level_past_shipped_depth() {
 fn custom_base64_symbols_cannot_break_json_strings() {
     use blaze_base64::{Alphabet, Engine, Padding};
     const SPECIAL: Alphabet = Alphabet::new(b"\"\\\nDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
-    const INVALID: Alphabet = Alphabet::new(b"\xffBCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    const NUL: Alphabet = Alphabet::new(b"\0BCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
     let mut bytes = blaze_own::Vec::new_in(heap());
     // Symbols 0, 1, 2, 0 followed by a full chunk boundary and a padded tail.
     bytes.extend_from_slice(&[0, 16, 128]);
@@ -297,7 +301,9 @@ fn custom_base64_symbols_cannot_break_json_strings() {
     let text = to_string_in(&value, options(&SPECIAL), heap()).unwrap();
     let decoded = format!("\"\\\n{}==", "\"".repeat(63));
     assert_eq!(read(text.as_str()), V::Text(String::from_str_in(&decoded, heap())));
-    assert_eq!(to_string_in(&value, options(&INVALID), heap()).unwrap_err().what, Unwritable::Bytes);
+    let text = to_string_in(&value, options(&NUL), heap()).unwrap();
+    let decoded = format!("\0BC{}==", "\0".repeat(63));
+    assert_eq!(read(text.as_str()), V::Text(String::from_str_in(&decoded, heap())));
 }
 
 #[test]
@@ -313,6 +319,10 @@ fn what_json_cannot_say_is_refused_by_path() {
     let nan = value!(in heap(); {"x y": f64::NAN});
     let error = to_string_in(&nan, WriteOptions::COMPACT, heap()).unwrap_err();
     assert_eq!(error.to_string(), r#""x y": NaN has no JSON form"#);
+    for x in [f64::INFINITY, f64::NEG_INFINITY] {
+        let error = to_string_in(&V::Float(x), WriteOptions::COMPACT, heap()).unwrap_err();
+        assert_eq!(error.what, Unwritable::NonFinite(x));
+    }
 }
 
 #[test]

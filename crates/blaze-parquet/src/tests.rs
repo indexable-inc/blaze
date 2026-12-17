@@ -823,8 +823,17 @@ fn delta_round_trips_across_blocks_and_extremes() {
         seed ^= seed << 17;
         seed
     };
-    let wide: alloc::vec::Vec<i64> =
-        (0..1000).map(|i| if i % 97 == 0 { i64::MIN } else if i % 89 == 0 { i64::MAX } else { next().cast_signed() >> (i % 60) }).collect();
+    let wide: alloc::vec::Vec<i64> = (0..1000)
+        .map(|i| {
+            if i % 97 == 0 {
+                i64::MIN
+            } else if i % 89 == 0 {
+                i64::MAX
+            } else {
+                i64::from_ne_bytes(next().to_ne_bytes()) >> (i % 60)
+            }
+        })
+        .collect();
     assert_eq!(delta_values(&delta_bytes(&wide, false), wide.len()), wide);
     let rising: alloc::vec::Vec<i64> = (0..777).map(|i| 1_700_000_000_000_000_000 + i * 1_000 + (i % 13)).collect();
     let got = delta_bytes(&rising, false);

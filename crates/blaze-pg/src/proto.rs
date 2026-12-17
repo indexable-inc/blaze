@@ -119,14 +119,13 @@ impl<'b> Reader<'b> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn take(&mut self, n: usize, field: &'static str) -> Result<&'b [u8], What> {
-        match self.bytes.split_at_checked(n) {
-            Some((head, rest)) => {
-                self.bytes = rest;
-                self.at += n;
-                Ok(head)
-            }
-            None => Err(What::Truncated { field }),
+        if n > self.bytes.len() {
+            return Err(What::Truncated { field });
         }
+        let (head, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        self.at += n;
+        Ok(head)
     }
 
     #[blaze::pure]
@@ -168,7 +167,7 @@ impl<'b> Reader<'b> {
         Ok(out)
     }
 
-    /// A NUL-terminated string, without its NUL.
+    /// A NUL-terminated UTF-8 string, without its NUL.
     #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
@@ -178,6 +177,7 @@ impl<'b> Reader<'b> {
         };
         let text = self.take(end, field)?;
         self.take(1, field)?;
+        core::str::from_utf8(text).map_err(|_| What::NotUtf8 { field })?;
         Ok(text)
     }
 
@@ -233,9 +233,9 @@ pub(crate) fn finish<A: Allocator>(out: &mut Vec<u8, A>, at: usize) -> Result<()
     };
     let slot = out
         .get_mut(at..)
-        .and_then(|tail| tail.first_chunk_mut::<INT32_BYTES>())
+        .and_then(|tail| tail.get_mut(..INT32_BYTES))
         .ok_or(len)?;
-    *slot = field.to_be_bytes();
+    slot.copy_from_slice(&field.to_be_bytes());
     Ok(())
 }
 

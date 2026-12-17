@@ -57,7 +57,7 @@ impl<'a, A: Allocator> Struct<'a, A> {
     fn header(&mut self, id: i16, ty: u8) {
         let delta = i32::from(id) - i32::from(self.last);
         if (1..=15).contains(&delta) {
-            self.out.push(delta.cast_unsigned().truncate_to::<u8>() << 4 | ty);
+            self.out.push(u32::from_ne_bytes(delta.to_ne_bytes()).truncate_to::<u8>() << 4 | ty);
         } else {
             self.out.push(ty);
             varint(self.out, zigzag(i64::from(id)));
@@ -71,7 +71,7 @@ impl<'a, A: Allocator> Struct<'a, A> {
 
     pub(crate) fn i8(&mut self, id: i16, value: i8) {
         self.header(id, BYTE);
-        self.out.push(value.cast_unsigned());
+        self.out.push(u8::from_ne_bytes(value.to_ne_bytes()));
     }
 
     pub(crate) fn i16(&mut self, id: i16, value: i16) {
@@ -221,7 +221,7 @@ impl<'a> In<'a> {
     }
 
     pub(crate) fn i8(&mut self) -> Result<i8, ParquetError> {
-        Ok(self.byte()?.cast_signed())
+        Ok(i8::from_ne_bytes(self.byte()?.to_ne_bytes()))
     }
 
     // Compact sizes are nonnegative i32s encoded without zigzag.

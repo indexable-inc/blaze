@@ -377,7 +377,7 @@ fn draw_payload<A: Allocator + Copy>(
                 *slot = tape.int_in(b'a'..=b'z', "c");
             }
             for i in 0..len {
-                let b = if i.is_multiple_of(29) {
+                let b = if i % 29 == 0 {
                     tape.int_in(b'0'..=b'9', "mut")
                 } else {
                     base.get(i % chunk_len).copied().unwrap_or(b'x')

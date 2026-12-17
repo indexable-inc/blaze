@@ -1,7 +1,7 @@
 {
   "crate": "blaze-base64",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4066,
   "fixed": [
     {
@@ -25,6 +25,16 @@
         "crates/blaze-base64/src/lib.rs",
         "crates/blaze-base64/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H234",
+      "severity": "P1",
+      "summary": "Use Stage-0 chunk iterators and count only symbols in forgiving length errors",
+      "mechanism": "Encode exact triples and handle their remainder separately. Added a padded invalid-length regression with whitespace.",
+      "files": [
+        "crates/blaze-base64/src/lib.rs",
+        "crates/blaze-base64/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
   },
   "conclusions": [
     "Alphabet validation, padding checks, canonical trailing-bit validation, and buffer sizing verified in H49 (#3909); zero P0/P1 defects remain (#3935).",
-    "Wave-3 H188 audit prevented allocation on malformed Base64 input and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
+    "Wave-3 H188 audit prevented allocation on malformed Base64 input and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",
+    "H234 static review found canonical padding, trailing-bit checks and workspace calls consistent with their contracts."
   ]
 }

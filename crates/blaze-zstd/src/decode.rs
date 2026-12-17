@@ -62,9 +62,10 @@ impl<'a> Cursor<'a> {
 
     #[inline]
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ZstdError> {
-        let Some((slice, rest)) = self.bytes.split_at_checked(len) else {
+        if len > self.bytes.len() {
             return Err(ZstdError::Truncated);
-        };
+        }
+        let (slice, rest) = self.bytes.split_at(len);
         self.bytes = rest;
         Ok(slice)
     }
@@ -78,27 +79,21 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn read_u16_le(&mut self) -> Result<u16, ZstdError> {
         let bytes = self.read_slice(2)?;
-        let Some(&arr) = bytes.first_chunk::<2>() else {
-            return Err(ZstdError::Truncated);
-        };
+        let arr = bytes.try_into().map_err(|_| ZstdError::Truncated)?;
         Ok(u16::from_le_bytes(arr))
     }
 
     #[inline]
     fn read_u32_le(&mut self) -> Result<u32, ZstdError> {
         let bytes = self.read_slice(4)?;
-        let Some(&arr) = bytes.first_chunk::<4>() else {
-            return Err(ZstdError::Truncated);
-        };
+        let arr = bytes.try_into().map_err(|_| ZstdError::Truncated)?;
         Ok(u32::from_le_bytes(arr))
     }
 
     #[inline]
     fn read_u64_le(&mut self) -> Result<u64, ZstdError> {
         let bytes = self.read_slice(8)?;
-        let Some(&arr) = bytes.first_chunk::<8>() else {
-            return Err(ZstdError::Truncated);
-        };
+        let arr = bytes.try_into().map_err(|_| ZstdError::Truncated)?;
         Ok(u64::from_le_bytes(arr))
     }
 }
@@ -392,7 +387,7 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
             let mut writer = out.byte_cursor();
             loop {
                 let bh = cur.read_slice(3)?;
-                let &[b0, b1, b2] = bh.first_chunk::<3>().ok_or(ZstdError::Truncated)?;
+                let [b0, b1, b2]: [u8; 3] = bh.try_into().map_err(|_| ZstdError::Truncated)?;
                 let hdr_u32 = u32::from_le_bytes([b0, b1, b2, 0]);
                 let last_block = (hdr_u32 & 1) != 0;
                 let block_type = (hdr_u32 >> 1) & 0x03;

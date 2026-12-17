@@ -436,20 +436,20 @@ impl<A: Allocator + Copy> Chunk<A> {
             Values::U16(it) => self.int(it[at].into(), stats),
             Values::U32(it) => {
                 // DELTA_BINARY_PACKED uses signed INT32 even for a UINT_32 annotation.
-                self.ints.push(i64::from(it[at].cast_signed()));
+                self.ints.push(i64::from(i32::from_ne_bytes(it[at].to_ne_bytes())));
                 if stats {
                     self.stats.int(it[at].into());
                 }
             }
             Values::I64(it) => self.int(it[at].into(), stats),
             Values::U64(it) => {
-                self.ints.push(it[at].cast_signed());
+                self.ints.push(i64::from_ne_bytes(it[at].to_ne_bytes()));
                 if stats {
                     self.stats.int(it[at].into());
                 }
             }
             Values::F64(it) => {
-                self.ints.push(it[at].to_bits().cast_signed());
+                self.ints.push(i64::from_ne_bytes(it[at].to_bits().to_ne_bytes()));
                 if stats {
                     self.stats.float(it[at]);
                 }
@@ -477,7 +477,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         let end = self.text.len().checked_add(text.len()).ok_or_else(|| too_large("text offset overflow"))?;
         let end = i32::try_from(end).map_err(|_| too_large("page text past 2 GiB"))?;
         self.text.extend_from_slice(text.as_bytes());
-        self.ends.push(end.cast_unsigned());
+        self.ends.push(u32::from_ne_bytes(end.to_ne_bytes()));
         if stats {
             self.stats.text(text.as_bytes(), alloc);
         }
@@ -974,9 +974,9 @@ impl<A: Allocator + Copy> Writer<A> {
             let data_offset = self.out.len();
             self.out.extend_from_slice(&chunk.pages);
             chunk.pages.clear();
-            let size = (self.out.len() - offset).widen_to::<u64>().cast_signed();
+            let size = i64::from_ne_bytes((self.out.len() - offset).widen_to::<u64>().to_ne_bytes());
             let uncompressed = i64::try_from(chunk.uncompressed).map_err(|_| too_large("chunk size overflow"))?
-                .checked_add(dictionary.widen_to::<u64>().cast_signed()).ok_or_else(|| too_large("chunk size overflow"))?;
+                .checked_add(i64::from_ne_bytes(dictionary.widen_to::<u64>().to_ne_bytes())).ok_or_else(|| too_large("chunk size overflow"))?;
             group_uncompressed = group_uncompressed.checked_add(uncompressed).ok_or_else(|| too_large("group size overflow"))?;
             let leaf = chunk.leaf;
             let statistics = chunk.stats.finish(leaf, self.alloc);
@@ -998,7 +998,7 @@ impl<A: Allocator + Copy> Writer<A> {
             }
             columns.push(ColumnChunk {
                 file_path: None,
-                file_offset: offset.widen_to::<u64>().cast_signed(),
+                file_offset: i64::from_ne_bytes(offset.widen_to::<u64>().to_ne_bytes()),
                 meta: Some(ColumnMeta {
                     ty: leaf.physical(),
                     encodings,
@@ -1007,15 +1007,15 @@ impl<A: Allocator + Copy> Writer<A> {
                     num_values: chunk.chunk_values,
                     total_uncompressed_size: uncompressed,
                     total_compressed_size: size,
-                    data_page_offset: data_offset.widen_to::<u64>().cast_signed(),
+                    data_page_offset: i64::from_ne_bytes(data_offset.widen_to::<u64>().to_ne_bytes()),
                     index_page_offset: None,
-                    dictionary_page_offset: chunk.dict_used.then(|| offset.widen_to::<u64>().cast_signed()),
+                    dictionary_page_offset: chunk.dict_used.then(|| i64::from_ne_bytes(offset.widen_to::<u64>().to_ne_bytes())),
                     statistics: (!leaf.list).then_some(statistics),
                 }),
             });
             chunk.reset();
         }
-        let size = (self.out.len() - group_start).widen_to::<u64>().cast_signed();
+        let size = i64::from_ne_bytes((self.out.len() - group_start).widen_to::<u64>().to_ne_bytes());
         // The optional ordinal is omitted for groups beyond the signed i16 range.
         let ordinal = (self.groups.len() <= 32767).then(|| self.groups.len().truncate_to::<i16>());
         let rows = i64::try_from(self.group_rows).map_err(|_| too_large("row count overflow"))?;
@@ -1024,7 +1024,7 @@ impl<A: Allocator + Copy> Writer<A> {
             columns,
             total_byte_size: group_uncompressed,
             num_rows: rows,
-            file_offset: Some(group_start.widen_to::<u64>().cast_signed()),
+            file_offset: Some(i64::from_ne_bytes(group_start.widen_to::<u64>().to_ne_bytes())),
             total_compressed_size: Some(size),
             ordinal,
         });

@@ -291,11 +291,11 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
             match leaf.physical {
                 physical::INT32 => {
                     let raw = i32::from_le_bytes(raw.try_into().ok()?);
-                    Some(if unsigned { raw.cast_unsigned().into() } else { raw.into() })
+                    Some(if unsigned { u32::from_ne_bytes(raw.to_ne_bytes()).into() } else { raw.into() })
                 }
                 physical::INT64 => {
                     let raw = i64::from_le_bytes(raw.try_into().ok()?);
-                    Some(if unsigned { raw.cast_unsigned().into() } else { raw.into() })
+                    Some(if unsigned { u64::from_ne_bytes(raw.to_ne_bytes()).into() } else { raw.into() })
                 }
                 _ => None,
             }
@@ -479,8 +479,10 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
         } else {
             0
         };
-        let (level_bytes, values) = stored.split_at_checked(levels)
-            .ok_or_else(|| corrupt(name, "a page's levels past its bytes"))?;
+        if levels > stored.len() {
+            return Err(corrupt(name, "a page's levels past its bytes"));
+        }
+        let (level_bytes, values) = stored.split_at(levels);
         let value_size = size.checked_sub(levels).ok_or_else(|| corrupt(name, "a page's levels past its bytes"))?;
         inflated.clear();
         if codec == codec::UNCOMPRESSED || (v2.is_some() && levels == size && levels == stored.len()
@@ -510,9 +512,10 @@ pub(crate) fn footer<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<(Fil
         return Err(no_magic);
     }
     let rest = bytes.strip_suffix(&MAGIC).ok_or(no_magic)?;
-    let (data, len) = rest.split_last_chunk::<4>()
-        .ok_or(ParquetError::NotParquet { why: "fewer than 12 bytes" })?;
-    let len = u32::from_le_bytes(*len).widen_to::<usize>();
+    let short = || ParquetError::NotParquet { why: "fewer than 12 bytes" };
+    let at = rest.len().checked_sub(4).ok_or_else(short)?;
+    let (data, len) = rest.split_at(at);
+    let len = u32::from_le_bytes(len.try_into().map_err(|_| short())?).widen_to::<usize>();
     let start = data.len().checked_sub(len).filter(|&at| at >= MAGIC.len())
         .ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
     let metadata = data.get(start..).ok_or(ParquetError::NotParquet { why: "a footer longer than the file" })?;
@@ -649,9 +652,9 @@ fn int32<A: Allocator>(sink: &mut Sink<A>, raw: i32, leaf: Leaf, name: &str) -> 
     match sink {
         Sink::I32(it) => it.push(raw),
         Sink::U16(it) => {
-            it.push(u16::try_from(raw.cast_unsigned()).map_err(|_| corrupt(name, "a 16-bit value past 16 bits"))?);
+            it.push(u16::try_from(u32::from_ne_bytes(raw.to_ne_bytes())).map_err(|_| corrupt(name, "a 16-bit value past 16 bits"))?);
         }
-        Sink::U32(it) => it.push(raw.cast_unsigned()),
+        Sink::U32(it) => it.push(u32::from_ne_bytes(raw.to_ne_bytes())),
         Sink::F64(it) => it.push(decimal(raw.into(), leaf.scale.unwrap_or(0))),
         Sink::Bool(_) | Sink::I64(_) | Sink::U64(_) | Sink::Text(_, _) => return Err(corrupt(name, "an INT32 read as another type")),
     }
@@ -662,7 +665,7 @@ fn int32<A: Allocator>(sink: &mut Sink<A>, raw: i32, leaf: Leaf, name: &str) -> 
 fn int64<A: Allocator>(sink: &mut Sink<A>, raw: i64, leaf: Leaf, name: &str) -> Result<(), ParquetError> {
     match sink {
         Sink::I64(it) => it.push(raw),
-        Sink::U64(it) => it.push(raw.cast_unsigned()),
+        Sink::U64(it) => it.push(u64::from_ne_bytes(raw.to_ne_bytes())),
         Sink::F64(it) => it.push(decimal(raw, leaf.scale.unwrap_or(0))),
         Sink::Bool(_) | Sink::I32(_) | Sink::U16(_) | Sink::U32(_) | Sink::Text(_, _) => return Err(corrupt(name, "an INT64 read as another type")),
     }
@@ -711,8 +714,10 @@ fn decode<A: Allocator + Copy>(
         | (encoding::DELTA_LENGTH_BYTE_ARRAY | encoding::DELTA_BYTE_ARRAY, physical::BYTE_ARRAY)
             if present == 0 && values.is_empty() => {}
         (encoding::RLE, physical::BOOLEAN) => {
-            let (len, bytes) = values.split_first_chunk::<4>().ok_or_else(|| corrupt(name, "a page ends inside its booleans' length"))?;
-            let len = u32::from_le_bytes(*len).widen_to::<usize>();
+            let short = || corrupt(name, "a page ends inside its booleans' length");
+            let raw = values.get(..4).ok_or_else(short)?.try_into().map_err(|_| short())?;
+            let len = u32::from_le_bytes(raw).widen_to::<usize>();
+            let bytes = &values[4..];
             if bytes.len() != len {
                 return Err(corrupt(name, "a boolean length inconsistent with the page"));
             }
@@ -764,8 +769,10 @@ fn decode<A: Allocator + Copy>(
             }
             for &raw in lengths.iter() {
                 let len = length(raw, name)?;
-                let (value, rest) = remaining.split_at_checked(len)
-                    .ok_or_else(|| corrupt(name, "a delta-encoded length past its page"))?;
+                if len > remaining.len() {
+                    return Err(corrupt(name, "a delta-encoded length past its page"));
+                }
+                let (value, rest) = remaining.split_at(len);
                 text(sink, value, name)?;
                 remaining = rest;
             }
@@ -810,8 +817,10 @@ fn decode<A: Allocator + Copy>(
                     return Err(corrupt(name, "a delta-encoded length past its page"));
                 }
                 let len = length(suffix, name)?;
-                let (bytes, rest) = payload.split_at_checked(len)
-                    .ok_or_else(|| corrupt(name, "a delta-encoded length past its page"))?;
+                if len > payload.len() {
+                    return Err(corrupt(name, "a delta-encoded length past its page"));
+                }
+                let (bytes, rest) = payload.split_at(len);
                 last.truncate(prefix);
                 last.extend_from_slice(bytes);
                 payload = rest;
@@ -847,10 +856,10 @@ impl<'b> Plain<'b> {
 
     fn take<const N: usize>(&mut self, name: &str) -> Result<[u8; N], ParquetError> {
         let end = self.at.checked_add(N).ok_or_else(|| corrupt(name, "a value past memory"))?;
-        let raw = self.bytes.get(self.at..).and_then(|rest| rest.first_chunk::<N>())
-            .ok_or_else(|| corrupt(name, "a page ends inside a value"))?;
+        let short = || corrupt(name, "a page ends inside a value");
+        let raw = self.bytes.get(self.at..end).ok_or_else(short)?.try_into().map_err(|_| short())?;
         self.at = end;
-        Ok(*raw)
+        Ok(raw)
     }
 
     /// The next value, read into `sink` as the leaf says.
@@ -964,10 +973,11 @@ impl<'n, A: Allocator + Copy> State<'n, A> {
             let len = match len {
                 Some(it) => it,
                 None => {
-                    let raw = body.get(at..).and_then(|rest| rest.first_chunk::<4>())
-                        .ok_or_else(|| corrupt(name, "a page ends inside its levels' length"))?;
-                    at = at.checked_add(4).ok_or_else(|| corrupt(name, "levels past memory"))?;
-                    u32::from_le_bytes(*raw).widen_to::<usize>()
+                    let short = || corrupt(name, "a page ends inside its levels' length");
+                    let end = at.checked_add(4).ok_or_else(|| corrupt(name, "levels past memory"))?;
+                    let raw = body.get(at..end).ok_or_else(short)?.try_into().map_err(|_| short())?;
+                    at = end;
+                    u32::from_le_bytes(raw).widen_to::<usize>()
                 }
             };
             let end = at.checked_add(len).ok_or_else(|| corrupt(name, "levels past memory"))?;

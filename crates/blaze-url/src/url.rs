@@ -223,7 +223,10 @@ impl Url {
         }
         let (authority, tail) = if let Some(after) = rest.strip_prefix("//") {
             let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-            let (authority, tail) = after.split_at_checked(end).ok_or_else(|| refuse(UrlWhy::BadAuthority))?;
+            if end > after.len() || !after.is_char_boundary(end) {
+                return Err(refuse(UrlWhy::BadAuthority));
+            }
+            let (authority, tail) = after.split_at(end);
             (Some(authority), tail)
         } else {
             (None, rest)
