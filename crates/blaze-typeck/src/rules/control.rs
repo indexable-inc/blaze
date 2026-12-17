@@ -23,7 +23,7 @@ use blaze_own::blaze_int::idx;
 use crate::body::{CoroutineKind, Pat};
 use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, LangItem, List, Mutbl, PatId};
 use crate::machine::{BreakCtx, Expectation, Flow, Frame, Lower, Machine, MatchNarrow, Source, Then};
 use crate::selected::TypeStack;
@@ -338,7 +338,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         self.select()?;
         let ev_res = self.ty.shallow_resolve(ev);
         let final_err_ty = if self.is_ty_var(ev_res) {
-            let mut members: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+            let mut members = crate::scratch_vec::<Ty>(self.alloc);
             for &(_, src_ty) in coercions.iter() {
                 self.collect_inferred_err_members(src_ty, &mut members)?;
             }
@@ -385,9 +385,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    fn collect_inferred_err_members(&mut self, root: Ty, out: &mut blaze_own::Vec<Ty, Alloc<'a>>) -> Result<(), Stop> {
-        let mut stack: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-        stack.push(root);
+    fn collect_inferred_err_members(&mut self, root: Ty, out: &mut blaze_own::cap::Vec<Ty>) -> Result<(), Stop> {
+        let mut stack = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { stack.try_push(root) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0u32;
         while let Some(cur) = stack.pop() {
             steps += 1;
@@ -411,7 +411,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
                     for i in (0..n).rev() {
-                        stack.push(self.ty.list_get(list, i));
+                        with alloc = self.alloc { stack.try_push(self.ty.list_get(list, i)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..) | TyView::Str
@@ -429,7 +429,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     if !dup {
-                        out.push(resolved);
+                        with alloc = self.alloc { out.try_push(resolved) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
             }
@@ -439,9 +439,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn lower_body_list(&mut self, types: crate::portable::PTys<'_>, l: List) -> Result<crate::ty::TyList, Stop> {
         let src = types.list(l)?;
-        let mut v: blaze_own::Vec<Ty, Alloc<'a>> = blaze_own::Vec::with_capacity_in(src.len().min(MAX_INITIAL_CAPACITY), self.alloc);
+        let mut v = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { v.try_reserve(src.len().min(MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for &t in src {
-            v.push(self.lower(types, t, Lower::Assumed, Cause::Body)?);
+            with alloc = self.alloc { v.try_push(self.lower(types, t, Lower::Assumed, Cause::Body)?) }.map_err(|r| table_alloc(r.why))?;
         }
         self.mk_list(&v)
     }
@@ -860,7 +861,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_break(&mut self, mut f: Frame, e: ExprId, value: Option<ExprId>, target: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
             let i = self.find_break(target)?;
-            f.a = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?;
+            f.a = crate::table_index(i)?;
             let Some(site) = self.breaks.get(i).and_then(|ctx| ctx.coerce) else {
                 return Err(CheckError::Malformed(Malformed::BreakTarget(target)).into());
             };

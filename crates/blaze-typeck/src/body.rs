@@ -8,6 +8,7 @@
 
 #![deny(blaze::std_use)]
 
+use blaze_own::blaze_int::idx;
 use blaze_own::{Alloc, Vec};
 
 use crate::error::{CheckError, Malformed};
@@ -580,7 +581,7 @@ fn edition_in<I: Ord + Copy>(runs: &[(I, Edition)], id: I, body: Edition) -> Edi
 
 pub(crate) fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Result<&'b [T], CheckError> {
     l.start.checked_add(l.len)
-        .and_then(|end| all.get(l.start as usize..end as usize))
+        .and_then(|end| all.get(idx(l.start)..idx(end)))
         .ok_or(CheckError::Malformed(Malformed::List { column, start: l.start, len: l.len }))
 }
 
@@ -647,7 +648,7 @@ impl<'b> BodyView<'b> {
     /// The `len` bytes of `asm_text` at `first`.
     pub(crate) fn asm_text_at(&self, first: u32, len: u32) -> Result<&'b str, CheckError> {
         let end = first.checked_add(len);
-        end.and_then(|end| self.asm_text.get(first as usize..end as usize)).ok_or(CheckError::Malformed(Malformed::List {
+        end.and_then(|end| self.asm_text.get(idx(first)..idx(end))).ok_or(CheckError::Malformed(Malformed::List {
             column: "asm_text",
             start: first,
             len,
@@ -709,12 +710,12 @@ impl<'b> BodyView<'b> {
 
     /// Where `type_lists[i]` is written, when known (not empty).
     pub(crate) fn type_arg_range(&self, i: u32) -> Option<Range> {
-        self.type_list_ranges.get(i as usize).copied().filter(|r| r.end > r.start)
+        self.type_list_ranges.get(idx(i)).copied().filter(|r| r.end > r.start)
     }
 
     /// Where `segments[i]` is written, when known (not empty).
     pub(crate) fn segment_range(&self, i: u32) -> Option<Range> {
-        self.segment_ranges.get(i as usize).copied().filter(|r| r.end > r.start)
+        self.segment_ranges.get(idx(i)).copied().filter(|r| r.end > r.start)
     }
 
     /// Where the method call `e`'s name is written, when known (not empty).

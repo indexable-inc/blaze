@@ -31,7 +31,7 @@
 
 use crate::body::{Expr, Lit, UnOp};
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, IntTy, ItemKey};
 use crate::machine::{Lower, Machine};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
@@ -80,9 +80,9 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         if !self.defs.iter().any(|(at, def)| matches!(at, At::Expr(y) if *y == callee) && *def == Def::Fn(k)) {
             return Ok(None);
         }
-        let count = u32::try_from(listed.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+        let count = crate::table_index(listed.len())?;
         let total = sig.explicit_input_count().checked_add(listed.len()).ok_or(CheckError::Limit(Limit::Table))?;
-        if count > sig.own_count || listed.len() > n || listed.iter().any(|&i| i as usize >= n || i as usize >= total) {
+        if count > sig.own_count || listed.len() > n || listed.iter().any(|&i| crate::u32_to_usize(i) >= n.min(total)) {
             return Ok(None);
         }
         // Const parameters follow argument order, independent of attribute order.
@@ -118,12 +118,13 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
     /// otherwise `inputs` as they are.
     pub(crate) fn legacy_const_inputs(&mut self, callee: ExprId, k: ItemKey, inputs: TyList, n: usize) -> Result<TyList, Stop> {
         let Some((sig, positions)) = self.legacy_sig(callee, k, n)? else { return Ok(inputs) };
-        let count = u32::try_from(positions.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+        let count = crate::table_index(positions.len())?;
         let total = self.ty.list_len(inputs).checked_add(count).ok_or(CheckError::Limit(Limit::Table))?;
-        let mut all: Vec<Ty, _> = Vec::with_capacity_in((total as usize).min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut all = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { all.try_reserve(crate::u32_to_usize(total).min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         let mut r = 0u32;
         for i in 0..total {
-            let t = if positions.get(r as usize) == Some(&i) {
+            let t = if positions.get(crate::u32_to_usize(r)) == Some(&i) {
                 let ty = self.legacy_param_ty(k, &sig, r, Cause::Expr(callee))?;
                 r += 1;
                 ty
@@ -134,7 +135,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
                 }
                 self.ty.list_get(inputs, index)
             };
-            all.push(t);
+            with alloc = self.alloc { all.try_push(t) }.map_err(|r| table_alloc(r.why))?;
         }
         self.mk_list(&all)
     }
@@ -149,7 +150,7 @@ impl<'w, 'a, W: World, C: TypeCtx> Machine<'_, 'w, '_, 'a, W, C> {
         };
         let Some((sig, positions)) = self.legacy_sig(callee, k, args.len())? else { return Ok(()) };
         for (r, &i) in (0..sig.own_count).zip(positions.iter()) {
-            let &arg = args.get(i as usize).ok_or(CheckError::Malformed(Malformed::List {
+            let &arg = args.get(crate::u32_to_usize(i)).ok_or(CheckError::Malformed(Malformed::List {
                 column: "legacy arguments", start: i, len: 1,
             }))?;
             let index = sig.parent_count.checked_add(r).ok_or(CheckError::Limit(Limit::Table))?;

@@ -21,8 +21,7 @@
 //! which is the step that refused `Pin<Box<{async block}>>` to
 //! `Pin<Box<dyn Future<Output = u8> + Send>>` (tempo's `BoxFuture` bodies).
 
-use blaze_own::{Alloc, Vec};
-
+use crate::error::{Stop, table_alloc};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyList, TyView, TypeCtx};
 use crate::world::World;
@@ -36,42 +35,42 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Whether the target's arguments `lb` reach a `dyn` or a slice through ADT arguments,
     /// `&`/`&mut` and raw pointers: `Box<dyn Tr>` (one level), `Pin<Box<dyn Tr>>`,
     /// `Pin<&mut dyn Tr>`, a user `Wrap<Rc<[u8]>>`. A work list, no recursion.
-    pub(crate) fn target_reaches_unsized(&mut self, lb: TyList) -> bool {
+    pub(crate) fn target_reaches_unsized(&mut self, lb: TyList) -> Result<bool, Stop> {
         // Charge before enqueueing. A wide argument list must not allocate and
         // copy its entire contents before the walk gets to inspect its budget.
         let mut remaining = MAX_WALK;
-        let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut work = crate::scratch_vec::<Ty>(self.alloc);
         let n = self.ty.list_len(lb);
         if n > remaining {
-            return true;
+            return Ok(true);
         }
         remaining -= n;
         for i in 0..n {
-            work.push(self.ty.list_get(lb, i));
+            with alloc = self.alloc { work.try_push(self.ty.list_get(lb, i)) }.map_err(|r| table_alloc(r.why))?;
         }
         while let Some(t) = work.pop() {
             let view = self.view(t);
             if matches!(view, TyView::Dynamic(_) | TyView::Slice(_)) {
-                return true;
+                return Ok(true);
             }
             if let TyView::Adt(_, args) = view {
                 let n = self.ty.list_len(args);
                 if n > remaining {
-                    return true;
+                    return Ok(true);
                 }
                 remaining -= n;
                 for i in 0..n {
-                    work.push(self.ty.list_get(args, i));
+                    with alloc = self.alloc { work.try_push(self.ty.list_get(args, i)) }.map_err(|r| table_alloc(r.why))?;
                 }
             } else if let TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) = view {
                 if remaining == 0 {
-                    return true;
+                    return Ok(true);
                 }
                 remaining -= 1;
-                work.push(pointee);
+                with alloc = self.alloc { work.try_push(pointee) }.map_err(|r| table_alloc(r.why))?;
             }
         }
-        false
+        Ok(false)
     }
 }
 
@@ -90,12 +89,12 @@ fn unsizing_filter_defers_to_the_solver_past_its_budget() {
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
     let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
-    let wide = [m.common.u8_; MAX_WALK as usize + 1];
+    let wide = [m.common.u8_; crate::u32_to_usize(MAX_WALK) + 1];
     let exact = m.mk_list(&wide[1..]).unwrap();
-    assert!(!m.target_reaches_unsized(exact));
+    assert_eq!(m.target_reaches_unsized(exact), Ok(false));
     let over = m.mk_list(&wide).unwrap();
-    assert!(m.target_reaches_unsized(over));
+    assert_eq!(m.target_reaches_unsized(over), Ok(true));
     let nested = m.mk(TyView::Adt(ItemKey(43), exact)).unwrap();
     let outer = m.mk_list(&[nested]).unwrap();
-    assert!(m.target_reaches_unsized(outer));
+    assert_eq!(m.target_reaches_unsized(outer), Ok(true));
 }

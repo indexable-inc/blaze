@@ -17,7 +17,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{Arm, Expr, Lit, Pat};
 use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, Name, PatId};
 use crate::machine::{Lower, Machine};
 #[cfg(feature = "regex")]
@@ -178,7 +178,7 @@ fn match_variants<'w>(adt: Adt<'w>) -> Result<&'w [Variant], CheckError> {
             if adt.variants.len() != 1 {
                 return Err(CheckError::Malformed(crate::Malformed::List {
                     column: "struct variants", start: 0,
-                    len: u32::try_from(adt.variants.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+                    len: crate::table_index(adt.variants.len())?,
                 }));
             }
             Ok(adt.variants)
@@ -297,7 +297,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut indexed = 0;
         let mut pending: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (ix, scrutinee, arms_list) in matches {
-            let match_expr = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let match_expr = ExprId(crate::table_index(ix)?);
             // Skip if an error was already reported on this match expression or its scrutinee
             // (avoids cascading E0004 on type-broken code).
             for diag in self.diags.get(indexed..).ok_or(CheckError::Limit(Limit::Table))? {
@@ -387,8 +387,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if norm.len() < variants {
             return Ok(false);
         }
-        let mut covered = Vec::with_capacity_in(variants, self.alloc);
-        covered.resize(variants, false);
+        let mut covered = crate::scratch_vec::<bool>(self.alloc);
+        with alloc = self.alloc { covered.try_resize(variants, false) }.map_err(table_alloc)?;
         'arm: for row in norm {
             let pat = match row.first() {
                 Some(&Cell::Pat(pat)) => pat,
@@ -430,10 +430,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     #[cfg(feature = "regex")]
     fn arms_contain_regex(&self, arms: &[Arm]) -> Result<bool, Stop> {
         let limit = self.body.pats.len().saturating_add(1);
-        let mut stack: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
+        let mut stack = crate::scratch_vec::<PatId>(self.alloc);
+        with alloc = self.alloc { stack.try_reserve(16) }.map_err(table_alloc)?;
         for arm in arms {
             stack.clear();
-            stack.push(arm.pat);
+            with alloc = self.alloc { stack.try_push(arm.pat) }.map_err(|r| table_alloc(r.why))?;
             let mut steps = 0usize;
             while let Some(pid) = stack.pop() {
                 steps += 1;
@@ -442,13 +443,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 match self.body.pat(pid)? {
                     Pat::Regex { .. } => return Ok(true),
-                    Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => stack.push(s),
+                    Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => {
+                        with alloc = self.alloc { stack.try_push(s) }.map_err(|r| table_alloc(r.why))?;
+                    }
                     Pat::Or { alts } => {
                         let list = self.body.pat_list(alts)?;
                         if list.len().saturating_add(stack.len()) > MAX_STEPS - steps {
                             return Err(CheckError::Limit(Limit::Steps).into());
                         }
-                        stack.extend_from_slice(list);
+                        with alloc = self.alloc { stack.try_extend_from_slice(list) }.map_err(table_alloc)?;
                     }
                     Pat::Missing
                     | Pat::Wild
@@ -481,11 +484,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         scratch: &MatrixScratch<'a>,
     ) -> Result<(), Stop> {
         let limit = self.body.pats.len().saturating_add(1);
-        let mut regex_arms: Vec<RegexArm<'_>, Alloc<'a>> =
-            Vec::with_capacity_in(arms.len(), self.alloc);
-        let mut regex_pats: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(arms.len(), self.alloc);
+        let mut regex_arms = crate::scratch_vec::<RegexArm<'_>>(self.alloc);
+        with alloc = self.alloc { regex_arms.try_reserve(arms.len()) }.map_err(table_alloc)?;
+        let mut regex_pats = crate::scratch_vec::<PatId>(self.alloc);
+        with alloc = self.alloc { regex_pats.try_reserve(arms.len()) }.map_err(table_alloc)?;
         let mut has_wildcard = false;
-        let mut work: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
+        let mut work = crate::scratch_vec::<PatId>(self.alloc);
+        with alloc = self.alloc { work.try_reserve(16) }.map_err(table_alloc)?;
 
         for arm in arms {
             if has_wildcard {
@@ -496,7 +501,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             work.clear();
-            work.push(arm.pat);
+            with alloc = self.alloc { work.try_push(arm.pat) }.map_err(|r| table_alloc(r.why))?;
             let mut steps = 0usize;
             while let Some(pid) = work.pop() {
                 steps += 1;
@@ -508,7 +513,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         has_wildcard |= scratch.is_catch_all(pid, pat);
                     }
                     Pat::Bind { sub: Some(inner), .. } | Pat::Ref { inner, .. } => {
-                        work.push(inner);
+                        with alloc = self.alloc { work.try_push(inner) }.map_err(|r| table_alloc(r.why))?;
                     }
                     Pat::Or { alts } => {
                         let list = self.body.pat_list(alts)?;
@@ -516,7 +521,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             return Err(CheckError::Limit(Limit::Steps).into());
                         }
                         for &alt in list.iter().rev() {
-                            work.push(alt);
+                            with alloc = self.alloc { work.try_push(alt) }.map_err(|r| table_alloc(r.why))?;
                         }
                     }
                     Pat::Regex { first, len } => {
@@ -524,8 +529,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             return Err(CheckError::Limit(Limit::Steps).into());
                         }
                         let pattern = self.body.regex_text_at(first, len)?;
-                        regex_arms.push(RegexArm { pattern });
-                        regex_pats.push(pid);
+                        with alloc = self.alloc { regex_arms.try_push(RegexArm { pattern }) }.map_err(|r| table_alloc(r.why))?;
+                        with alloc = self.alloc { regex_pats.try_push(pid) }.map_err(|r| table_alloc(r.why))?;
                     }
                     Pat::Missing
                     | Pat::Tuple { .. }
@@ -593,10 +598,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     | RegexDfaErrorKind::TooManyArms { .. } => {
                         return Err(CheckError::Limit(Limit::Steps).into());
                     }
-                    RegexDfaErrorKind::Alloc(_) => (
-                        At::Expr(match_expr),
-                        "`re\"...\"` compile-time DFA analysis ran out of memory",
-                    ),
+                    RegexDfaErrorKind::Alloc(cause) => return Err(table_alloc(cause).into()),
                 };
                 self.diag(
                     DiagCode::InvalidRegexPattern,
@@ -615,7 +617,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Err(err) => match err.kind {
                 // pat_rule already diagnoses invalid regexes at their pattern sites.
                 RegexDfaErrorKind::Parse { .. } | RegexDfaErrorKind::UnsupportedAnchor { .. } => Ok(false),
-                RegexDfaErrorKind::Alloc(_) => Err(CheckError::Limit(Limit::Table).into()),
+                RegexDfaErrorKind::Alloc(cause) => Err(table_alloc(cause).into()),
                 RegexDfaErrorKind::NfaStateBudgetExceeded { .. }
                 | RegexDfaErrorKind::DfaStateBudgetExceeded { .. }
                 | RegexDfaErrorKind::TooManyMinterms { .. }
@@ -1409,7 +1411,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     if n > 0 && self.is_uninhabited(elem_ty, &mut scratch.inhabitation)? {
                         return Ok(());
                     }
-                    let len = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                    let len = usize::try_from(n).map_err(|_: core::num::TryFromIntError| CheckError::Limit(Limit::Steps))?;
                     (len, len)
                 } else if self.is_uninhabited(elem_ty, &mut scratch.inhabitation)? {
                     (0, 0)
@@ -1757,7 +1759,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         })?;
         let (defaults, branches) = groups.split_last().ok_or(CheckError::Limit(Limit::Table))?;
         'variant: for (vi, case) in cases.iter().enumerate().rev() {
-            let variant = u32::try_from(vi).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let variant = crate::table_index(vi)?;
             let declared = adt.checked_fields(case)?;
             let mut next_tys = scratch.types(declared.len().saturating_add(rest_tys.len()), self.alloc)?;
             for f in declared {

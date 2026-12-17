@@ -35,6 +35,8 @@ use crate::ids::{ExprId, PatId};
 pub enum UnionTryError {
     /// Underlying structural union error (`NotSubset`, `RefCannotWiden`, `UnknownMember`, ...).
     Union(UnionError),
+    Allocation(crate::AllocationCause),
+    TagOverflow(blaze_own::blaze_int::Narrowed),
     /// Enclosing return error type is not a structural union.
     TargetNotUnion { target: Ty },
 }
@@ -151,15 +153,15 @@ pub fn check_union_match_narrowing<'a>(
     let scratch = cx.tys.allocator();
 
     let initial = arms.len().min(super::MAX_INITIAL_CAPACITY);
-    let mut raw_arms: Vec<MatchArm, Alloc<'_>> = Vec::with_capacity_in(initial, scratch);
-    for input in arms {
-        raw_arms.push(input.arm);
-    }
+    let mut raw_arms = crate::scratch_vec::<MatchArm>(scratch);
+    with alloc = scratch { raw_arms.try_extend_from_iter(arms.iter().map(|input| input.arm)) }
+        .map_err(|cause| UnionTryError::Allocation(cause.into()))?;
     let exhaustiveness = check_match_exhaustiveness(cx, scrutinee, &raw_arms, alloc)?;
 
     let member_count = scrutinee.len();
-    let mut keep: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(member_count.min(super::MAX_INITIAL_CAPACITY), scratch);
-    keep.resize(member_count, true);
+    let mut keep = crate::scratch_vec::<bool>(scratch);
+    with alloc = scratch { keep.try_resize(member_count, true) }
+        .map_err(|cause| UnionTryError::Allocation(cause.into()))?;
     let mut remaining_count = member_count;
 
     let mut arm_decisions: Vec<UnionMatchArmDecision<'a>, Alloc<'a>> =
@@ -216,7 +218,8 @@ pub fn check_union_match_narrowing<'a>(
                     }
                     let (union_pat, bound_ty) = match sole {
                         Some((sole_idx, sole_ty)) => {
-                            let tag = u16::try_from(sole_idx).map_err(|_| UnionError::TooManyMembers { count: member_count })?;
+                            let tag = blaze_own::blaze_int::Cast::<usize, u16>::narrow(sole_idx)
+                                .map_err(UnionTryError::TagOverflow)?;
                             (Some(UnionPat::Variant(u32::from(tag))), NarrowResult::Single(sole_ty))
                         }
                         None => (None, NarrowResult::Empty),

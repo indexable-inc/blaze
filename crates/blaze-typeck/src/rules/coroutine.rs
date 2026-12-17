@@ -52,9 +52,9 @@ impl crate::columns::Checked<'_> {
         });
         let types = self.types.view();
         let ty = if ordinal < crate::coroutine_id::CLOSURE_BASE {
-            *self.expr_ty.get(e.0 as usize).ok_or(refused)?
+            *self.expr_ty.get(e.ix()).ok_or(refused)?
         } else {
-            let row = (ordinal - crate::coroutine_id::CLOSURE_BASE) as usize;
+            let row = crate::u32_to_usize(ordinal - crate::coroutine_id::CLOSURE_BASE);
             let sig = *self.closures.column::<2>().get(row).ok_or(refused)?;
             let PNode::FnPtr(io, _) = types.node(sig)? else { return Err(refused) };
             *types.list(io)?.last().ok_or(refused)?

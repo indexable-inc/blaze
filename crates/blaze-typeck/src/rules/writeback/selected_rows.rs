@@ -9,7 +9,7 @@ use blaze_own::{Alloc, Vec};
 
 use super::super::MAX_INITIAL_CAPACITY;
 use super::{Export, writeback_row};
-use blaze_own::blaze_int::{idx, len32};
+use blaze_own::blaze_int::idx;
 use crate::body::Expr;
 use crate::columns::{AdjustKind, Adjusts, Closures};
 use crate::diag::At;
@@ -249,7 +249,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             fargs.clear();
             fargs.extend_from_slice(ex.out.view().list(fargs_list)?);
-            let fargs_len = u32::try_from(fargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let fargs_len = crate::table_index(fargs.len())?;
             let wc = match self.reads.predicates(k) {
                 Ok(wc) => wc,
                 // A `Need` is the run's hole, already recorded (world.rs `record_with`): the
@@ -520,7 +520,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let remaining = idx(MOST_NODES - asteps).saturating_sub(astack.len());
                     bounded_portable_children(h.types, node, &mut astack, remaining, Limit::Solver)?;
                 }
-                let iargs_u32 = u32::try_from(iargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let iargs_u32 = crate::table_index(iargs.len())?;
                 for (nt, nn, na) in aliases {
                     let formal_list = h.types.list(na)?;
                     if !params_in_bounds(h.types, formal_list, iargs_u32, alloc)? {
@@ -569,7 +569,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Err(Stop::Need(_)) => return Ok(()),
                 Err(Stop::Error(err)) => return Err(err),
             };
-            let iargs_len = u32::try_from(iargs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let iargs_len = crate::table_index(iargs.len())?;
             for &clause in wc.clauses {
                 let (trait_, cname, formal, proj_term) = match clause {
                     PClause::Trait { trait_, args: formal } => (trait_, None, formal, None),
@@ -1511,7 +1511,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut tr: Option<u32> = None;
         let mut tr_n = 0u32;
         for (i, c) in own.clauses.iter().enumerate() {
-            let nth = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Solver))?;
+            let nth = crate::table_index(i)?;
             match *c {
                 PClause::Projection { trait_: t, args, name: n, .. } if t == trait_ && Some(n) == name && on_p(args)? => {
                     proj = Some(nth);
@@ -1994,7 +1994,7 @@ fn copy_into(src: PTys<'_>, root: PTy, params: Params<'_>, out: &mut PortableTys
         if let Params::Substitute(args) = params {
             if let PNode::Param(index) | PNode::ConstParam(index) = node {
                 let site = ParamSite::PortableSubstitution { root, node: at };
-                let arity = len32(args.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let arity = crate::table_index(args.len())?;
                 let &arg = args.get(idx(index)).ok_or(CheckError::Malformed(Malformed::Param { index, args: arity, site }))?;
                 mapped.insert(at, arg);
                 continue;
@@ -2091,7 +2091,7 @@ fn scan_proj_clauses<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Option<PTy>, CheckError> {
     let sub_len = match subst {
-        Some(s) => u32::try_from(s.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+        Some(s) => crate::table_index(s.len())?,
         None => 0,
     };
     for &clause in clauses {

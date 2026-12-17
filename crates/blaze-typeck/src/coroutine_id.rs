@@ -23,7 +23,7 @@ use crate::ids::{ExprId, ItemKey};
 /// `ExprId` order. `None` when `e` is past the body or is not an async block (a caller holding
 /// such an id has a malformed type, and refuses it by name).
 pub fn async_ordinal(body: &BodyView<'_>, e: ExprId) -> Option<u32> {
-    let at = e.0 as usize;
+    let at = e.ix();
     if !matches!(body.exprs.get(at)?, Expr::AsyncBlock { .. }) {
         return None;
     }
@@ -44,7 +44,7 @@ pub const CLOSURE_BASE: u32 = 1 << 31;
 /// `None` when `e` is past the body, is neither form, or its ordinal would reach the other
 /// form's range (a caller refuses it by name, as for `async_ordinal`).
 pub fn coroutine_ordinal(body: &BodyView<'_>, e: ExprId) -> Option<u32> {
-    let at = e.0 as usize;
+    let at = e.ix();
     let expression = body.exprs.get(at)?;
     if matches!(expression, Expr::AsyncBlock { .. }) {
         return async_ordinal(body, e).filter(|&o| o < CLOSURE_BASE);

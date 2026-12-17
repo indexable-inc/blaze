@@ -301,7 +301,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let target = self.view(pointee_b);
         let target_is_unsizable = if let TyView::Adt(_, lb) = target {
-            self.target_reaches_unsized(lb)
+            self.target_reaches_unsized(lb)?
         } else {
             matches!(target, TyView::Slice(_) | TyView::Dynamic(_))
         };
@@ -383,7 +383,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
     /// question `a: CoerceUnsized<b>`, asked, registered, and one `Unsize` adjustment. The
     /// nested pointer's own `CoerceUnsized` is the impl's where-clause, the solver's goal.
     fn coerce_unsized_adt(&mut self, mut a: Ty, b: Ty, lb: TyList, cause: Cause) -> Result<Option<Unsizing>, Stop> {
-        if !self.target_reaches_unsized(lb) {
+        if !self.target_reaches_unsized(lb)? {
             return Ok(None);
         }
         if !self.ty.ty_flags(a).is_empty() {
@@ -932,7 +932,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         }
         let projected = self.commit_if(|m| -> Result<Option<()>, Stop> {
             for di in 0..dst_len {
-                let index = usize::try_from(di).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let index = crate::u32_to_usize(di);
                 let Some(&name) = m.record_names(dst_schema).and_then(|names| names.get(index)) else {
                     return Ok(None);
                 };
@@ -999,8 +999,8 @@ fn dyn_walks_bound_wide_lists_before_enqueue_and_reject_partial_inference() {
     let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
     let bytes = [m.common.u8_; MAX_DYN_WALK + 1];
     let mut distinct = bytes;
-    for (i, ty) in distinct.iter_mut().enumerate() {
-        *ty = m.mk(TyView::Param(i as u32)).unwrap();
+    for (i, ty) in (0u32..).zip(distinct.iter_mut()) {
+        *ty = m.mk(TyView::Param(i)).unwrap();
     }
     let lhs = m.mk_list(&bytes).unwrap();
     let rhs = m.mk_list(&distinct).unwrap();

@@ -29,11 +29,11 @@
 //! error: it is kept apart from the diagnostics ([`crate::Checked::findings`]), the body still
 //! lowers and builds, and its level is the configuration's, decided when printed (rule 81).
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec;
 
 use crate::body::{Expr, Pat};
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, PatId, Range};
 use crate::machine::Machine;
 use crate::ty::{Ty, TyView, TypeCtx};
@@ -181,9 +181,14 @@ impl TypedFinding {
     /// expression or pattern is one unsafe operation, so no two of that lint share a place.
     pub const fn order(&self) -> (u32, u32, u8, u8) {
         match *self {
-            TypedFinding::ArgsInline { misuse, at, .. } => (at.start, at.end, 0, misuse as u8),
+            TypedFinding::ArgsInline { misuse, at, .. } => (at.start, at.end, 0, match misuse {
+                ArgsMisuse::Literal => 0,
+                ArgsMisuse::Bound => 1,
+                ArgsMisuse::Forwarded => 2,
+                ArgsMisuse::Result => 3,
+            }),
             TypedFinding::UnsafeOpInUnsafeFn { at, .. } => (at.start, at.end, 1, 0),
-            TypedFinding::Cost { violation, at, .. } => (at.start, at.end, 2, violation as u8),
+            TypedFinding::Cost { violation, at, .. } => (at.start, at.end, 2, violation.order()),
             TypedFinding::CapabilityInSansIo { borrowed, at, .. } => (at.start, at.end, 3, if borrowed { 1 } else { 0 }),
             TypedFinding::LocalBorrowAcrossDo { at, .. } => (at.start, at.end, 4, 0),
             TypedFinding::SuspendInSansIo { at, .. } => (at.start, at.end, 5, 0),
@@ -191,7 +196,10 @@ impl TypedFinding {
                 let sub = blaze_own::blaze_int::Cast::<u32, u8>::saturate(param_index);
                 (at.start, at.end, 6, sub)
             }
-            TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, kind as u8),
+            TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, match kind {
+                PodAttrKind::Pod => 0,
+                PodAttrKind::Zeroable => 1,
+            }),
             TypedFinding::WildcardEnumMatch { at, .. } => (at.start, at.end, 8, 0),
         }
     }
@@ -205,30 +213,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let alloc = self.alloc;
         // Which expressions are directly an argument of a call or method call, and which
         // patterns are parameters (the fn's, and each closure's).
-        let mut is_arg: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
-        is_arg.resize(body.exprs.len(), false);
-        let mut is_param: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
-        is_param.resize(body.pats.len(), false);
+        let mut is_arg = crate::scratch_vec::<bool>(alloc);
+        with alloc = alloc { is_arg.try_resize(body.exprs.len(), false) }.map_err(table_alloc)?;
+        let mut is_param = crate::scratch_vec::<bool>(alloc);
+        with alloc = alloc { is_param.try_resize(body.pats.len(), false) }.map_err(table_alloc)?;
         for &p in body.params {
             *is_param.get_mut(p.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Pat(p)))? = true;
         }
         use crate::expr_buckets::ExprArchetype;
-        let mut args: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let mut call_ids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let _ = self.expr_buckets.try_for_each_pair_sorted(
+        let mut args = crate::scratch_vec::<ExprId>(alloc);
+        let mut candidates = crate::scratch_vec::<ExprId>(alloc);
+        self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Call,
             ExprArchetype::MethodCall,
-            |e| -> Result<(), core::convert::Infallible> {
-                call_ids.push(e);
+            |e| -> Result<(), Stop> {
+                with alloc = alloc { candidates.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                 Ok(())
             },
-        );
-        for &e in call_ids.iter() {
+        )?;
+        for &e in candidates.iter() {
             if let Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } = body.expr(e)? {
                 for &a in body.expr_list(list)? {
                     let a = self.unparen(a)?;
                     *is_arg.get_mut(a.ix()).ok_or(CheckError::Malformed(crate::error::Malformed::Expr(a)))? = true;
-                    args.push(a);
+                    with alloc = alloc { args.try_push(a) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }
@@ -240,17 +248,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
         // Each ADT's mark, asked once; sweep only `Struct` and `Record` archetypes in ascending `ExprId` order.
-        let mut marks: Vec<(ItemKey, bool), Alloc<'a>> = Vec::new_in(alloc);
-        let mut struct_ids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let _ = self.expr_buckets.try_for_each_pair_sorted(
+        let mut marks = crate::scratch_vec::<(ItemKey, bool)>(alloc);
+        candidates.clear();
+        self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Struct,
             ExprArchetype::Record,
-            |e| -> Result<(), core::convert::Infallible> {
-                struct_ids.push(e);
+            |e| -> Result<(), Stop> {
+                with alloc = alloc { candidates.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                 Ok(())
             },
-        );
-        for &e in struct_ids.iter() {
+        )?;
+        for &e in candidates.iter() {
             if is_arg.get(e.ix()).copied().unwrap_or(false) {
                 continue;
             }
@@ -274,7 +282,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if !matches!(pat, Pat::Bind { .. }) || is_param.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            let p = PatId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let p = PatId(crate::table_index(i)?);
             let t = self.checked_local_ty(p)?;
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Bound, adt, At::Pat(p));
@@ -300,13 +308,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// The ADT `t` is when it is an options struct (`#[blaze::args]`): its mark read once per
     /// ADT through the world's recorded `attrs`.
-    fn args_adt(&mut self, t: Ty, marks: &mut Vec<(ItemKey, bool), Alloc<'a>>) -> Result<Option<ItemKey>, Stop> {
+    fn args_adt(&mut self, t: Ty, marks: &mut Vec<(ItemKey, bool)>) -> Result<Option<ItemKey>, Stop> {
         let TyView::Adt(k, _) = self.view(t) else { return Ok(None) };
         if let Some(&(_, marked)) = marks.iter().find(|(m, _)| *m == k) {
             return Ok(marked.then_some(k));
         }
         let marked = self.reads.attrs(k)?.0 & TypeAttrs::ARGS != 0;
-        marks.push((k, marked));
+        with alloc = self.alloc { marks.try_push((k, marked)) }.map_err(|r| table_alloc(r.why))?;
         Ok(marked.then_some(k))
     }
 

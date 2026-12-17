@@ -49,7 +49,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
             return self
                 .reads
                 .peek_unrecorded_adt(k)
-                .map_err(|_| Stop::Need(crate::world::Question::Adt(k)));
+                .map_err(|crate::world::Missing| Stop::Need(crate::world::Question::Adt(k)));
         }
         self.reads.adt(k)
     }
@@ -106,7 +106,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                         let fields = adt.checked_fields(v)?;
                         match self.find_adt_field(k, 0, fields, want) {
                             Some(at) => {
-                                let &field = fields.get(at as usize).ok_or(CheckError::Malformed(Malformed::List {
+                                let &field = fields.get(crate::u32_to_usize(at)).ok_or(CheckError::Malformed(Malformed::List {
                                     column: "ADT fields", start: at, len: 1,
                                 }))?;
                                 // Skip inaccessible fields of wrapper structs (e.g.
@@ -227,7 +227,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                     }
                     Some(adt) => {
                         let var_idx = variant.unwrap_or(0);
-                        let v = adt.variants.get(var_idx as usize).ok_or(CheckError::Malformed(Malformed::List {
+                        let v = adt.variants.get(crate::u32_to_usize(var_idx)).ok_or(CheckError::Malformed(Malformed::List {
                             column: "ADT variants", start: var_idx, len: 1,
                         }))?;
                         let fs = adt.checked_fields(v)?;
@@ -240,7 +240,7 @@ impl<'b, 'w, 'c, W: World, C: TypeCtx> Machine<'b, 'w, 'c, '_, W, C> {
                             }
                             Some(i) => {
                                 variant = None;
-                                let field = fs.get(i as usize).ok_or(CheckError::Malformed(Malformed::List {
+                                let field = fs.get(crate::u32_to_usize(i)).ok_or(CheckError::Malformed(Malformed::List {
                                     column: "ADT fields", start: i, len: 1,
                                 }))?;
                                 Some(self.lower(adt.types, field.ty, Lower::Args(args), Cause::Expr(e))?)

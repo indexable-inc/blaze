@@ -22,7 +22,7 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::diag::{About, At, DiagCode, PendingDiag, PendingGoal};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ItemKey, Name};
 use crate::machine::{Lower, Machine};
 use crate::portable::{PNode, PTy, PTys};
@@ -175,8 +175,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             //    generic parameter indices, and `impl_ident` mapping `owner`'s own indices to
             //    themselves (for `Lower::NormalizedArgs`).
             let header_trait_args = header.types.list(header.trait_args.list())?;
-            let header_arg_count = u32::try_from(header_trait_args.len())
-                .map_err(|_| CheckError::Limit(Limit::Table))?;
+            let header_arg_count = crate::table_index(header_trait_args.len())?;
             if trait_sig.parent_count.checked_sub(1) != Some(header_arg_count) {
                 return Err(CheckError::Malformed(crate::error::Malformed::List {
                     column: "trait method parent arguments",
@@ -184,11 +183,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     len: header_arg_count,
                 }).into());
             }
-            let trait_cap = trait_total as usize;
-            let mut trait_args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(trait_cap, m.alloc);
-            trait_args.push(m.lower(header.types, header.self_ty, Lower::Assumed, Cause::Body)?);
+            let trait_cap = crate::u32_to_usize(trait_total);
+            let mut trait_args = crate::scratch_vec::<Ty>(m.alloc);
+            with alloc = m.alloc { trait_args.try_reserve(trait_cap) }.map_err(table_alloc)?;
+            let value = m.lower(header.types, header.self_ty, Lower::Assumed, Cause::Body)?;
+            with alloc = m.alloc { trait_args.try_push(value) }.map_err(|r| table_alloc(r.why))?;
             for &t in header_trait_args {
-                trait_args.push(m.lower(header.types, t, Lower::Assumed, Cause::Body)?);
+                let value = m.lower(header.types, t, Lower::Assumed, Cause::Body)?;
+                with alloc = m.alloc { trait_args.try_push(value) }.map_err(|r| table_alloc(r.why))?;
             }
             for j in 0..trait_sig.own_count {
                 let idx = impl_sig.parent_count + j;
@@ -197,19 +199,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 } else {
                     TyView::Param(idx)
                 };
-                trait_args.push(m.mk(view)?);
+                with alloc = m.alloc { trait_args.try_push(m.mk(view)?) }.map_err(|r| table_alloc(r.why))?;
             }
             let trait_subst = m.mk_list(&trait_args)?;
 
-            let impl_cap = impl_total as usize;
-            let mut impl_ident_vec: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(impl_cap, m.alloc);
+            let impl_cap = crate::u32_to_usize(impl_total);
+            let mut impl_ident_vec = crate::scratch_vec::<Ty>(m.alloc);
+            with alloc = m.alloc { impl_ident_vec.try_reserve(impl_cap) }.map_err(table_alloc)?;
             for idx in 0..impl_total {
                 let view = if impl_consts.type_of(idx).is_some() {
                     TyView::ConstParam(idx)
                 } else {
                     TyView::Param(idx)
                 };
-                impl_ident_vec.push(m.mk(view)?);
+                with alloc = m.alloc { impl_ident_vec.try_push(m.mk(view)?) }.map_err(|r| table_alloc(r.why))?;
             }
             let impl_ident = m.mk_list(&impl_ident_vec)?;
 
@@ -387,7 +390,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(false);
         }
         let list = types.list(args)?;
-        if list.len() != parent_count as usize {
+        if list.len() != crate::u32_to_usize(parent_count) {
             return Ok(false);
         }
         for (i, &pty) in (0..parent_count).zip(list.iter()) {
@@ -434,9 +437,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     ) -> Result<Option<Goal>, Stop> {
         let lower_list = |m: &mut Self, l: crate::ids::List| -> Result<TyList, Stop> {
             let src = types.list(l)?;
-            let mut out: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(src.len().min(super::MAX_INITIAL_CAPACITY), m.alloc);
+            let mut out = crate::scratch_vec::<Ty>(m.alloc);
+            with alloc = m.alloc { out.try_reserve(src.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
             for &t in src {
-                out.push(m.lower_fully_normalized(types, t, subst)?);
+                with alloc = m.alloc { out.try_push(m.lower_fully_normalized(types, t, subst)?) }.map_err(|r| table_alloc(r.why))?;
             }
             m.mk_list(&out)
         };
@@ -460,9 +464,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     fn lower_list_with(&mut self, types: PTys<'_>, l: crate::ids::List, mode: Lower) -> Result<TyList, Stop> {
         let src = types.list(l)?;
-        let mut out: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(src.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut out = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { out.try_reserve(src.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for &t in src {
-            out.push(self.lower(types, t, mode, Cause::Body)?);
+            with alloc = self.alloc { out.try_push(self.lower(types, t, mode, Cause::Body)?) }.map_err(|r| table_alloc(r.why))?;
         }
         self.mk_list(&out)
     }
@@ -494,10 +499,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(root);
         }
         let mut done: blaze_hash::HashMap<Ty, Ty, Alloc<'a>> = blaze_hash::HashMap::new_in(self.alloc);
-        let mut stack: Vec<(Ty, bool), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut stack = crate::scratch_vec::<(Ty, bool)>(self.alloc);
         let mut kids: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut items: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        stack.push((root, false));
+        let mut items = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { stack.try_push((root, false)) }.map_err(|r| table_alloc(r.why))?;
         let mut steps = 0usize;
         while let Some((t, expanded)) = stack.pop() {
             let t = self.ty.shallow_resolve(t);
@@ -510,14 +515,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let view = self.ty.view(t);
             if !expanded {
-                stack.push((t, true));
+                with alloc = self.alloc { stack.try_push((t, true)) }.map_err(|r| table_alloc(r.why))?;
                 kids.clear();
                 let available = (MOST_OUTPUT_NODES - steps).checked_sub(stack.len())
                     .ok_or(CheckError::Limit(Limit::Steps))?;
                 self.bounded_ty_children(view, &mut kids, available)?;
                 for &c in kids.iter().rev() {
                     if self.ty.ty_flags(c).has(TyFlags::HAS_ALIAS) && !done.contains_key(&c) {
-                        stack.push((c, false));
+                        with alloc = self.alloc { stack.try_push((c, false)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 continue;
@@ -529,7 +534,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let norm_list = |m: &mut Self,
                              l: TyList,
                              done: &blaze_hash::HashMap<Ty, Ty, Alloc<'a>>,
-                             items: &mut Vec<Ty, Alloc<'a>>|
+                             items: &mut blaze_own::cap::Vec<Ty>|
              -> Result<TyList, Stop> {
                 if !m.ty.list_flags(l).has(TyFlags::HAS_ALIAS) {
                     return Ok(l);
@@ -541,7 +546,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let old = m.ty.list_get(l, i);
                     let new = norm_child(m, old, done);
                     changed |= new != old;
-                    items.push(new);
+                    with alloc = m.alloc { items.try_push(new) }.map_err(|r| table_alloc(r.why))?;
                 }
                 if changed { m.mk_list(items) } else { Ok(l) }
             };

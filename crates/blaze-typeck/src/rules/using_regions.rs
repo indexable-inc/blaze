@@ -12,6 +12,7 @@
 //!   lowered directly to trailing ABI arguments in MIR/LIR/flow) and records local region
 //!   ownership into `Machine::local_region_owners` (read by `front2/drop_with.rs`).
 
+use blaze_own::blaze_int::idx;
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
 use blaze_zir::FnMode;
@@ -640,17 +641,7 @@ struct CallTarget {
 
 /// Only a completed analysis can rule out an escape.
 fn checked_escape(result: Result<bool, RegionAnalysisError>) -> Result<bool, Stop> {
-    match result {
-        Ok(escapes) => Ok(escapes),
-        Err(
-            RegionAnalysisError::DepthLimit(_)
-            | RegionAnalysisError::StepLimit(_)
-            | RegionAnalysisError::UnknownRegion(_)
-            | RegionAnalysisError::DuplicateRegion(_)
-            | RegionAnalysisError::InvalidType(_)
-            | RegionAnalysisError::ScopeCycle { .. },
-        ) => Err(CheckError::Limit(Limit::Steps).into()),
-    }
+    result.map_err(|error| CheckError::Limit(Limit::RegionAnalysis(error)).into())
 }
 
 /// Scope depth of a lexical region: `0` for caller/function-root scope (outermost),
@@ -752,7 +743,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         lattice.register_actor(current_actor, Some(current_module));
         lattice.register_actor(spawned_actor, Some(current_module));
         lattice.register_self_owner(0, 0, ParentRegion::Actor(current_actor))
-            .map_err(|_| CheckError::Limit(Limit::Steps))?;
+            .map_err(|error| CheckError::Limit(Limit::RegionLattice(error)))?;
         let mut required_return_tier: Option<RegionTier> = None;
 
         let scalar_rty = region_env.analysis.scalar(0);
@@ -822,7 +813,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let rid = LexicalRegionId::new(next_region_id);
                 next_region_id = next_region_id.saturating_add(1);
                 region_env.analysis.push_scope(RegionScope::new(rid, None, None))
-                    .map_err(|_| CheckError::Limit(Limit::Steps))?;
+                    .map_err(|error| CheckError::Limit(Limit::RegionAnalysis(error)))?;
                 active_regions.push(ActiveRegion { name, id: rid, pat: p, is_caller: true });
             }
         }
@@ -832,7 +823,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             region_capacity(sig.using_params.len())?;
             region_capacity(sig.param_regions.len())?;
             for u in sig.using_params {
-                if let Some(&pat) = self.body.params.get(u.param_index as usize) {
+                if let Some(&pat) = self.body.params.get(idx(u.param_index)) {
                     let local_ty = self.checked_local_ty(pat)?;
                     let ty = self.ty.shallow_resolve(local_ty);
                     ctx_bindings.push(ActiveCap {
@@ -864,7 +855,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
             }
             for &(p_idx, r_name) in sig.param_regions {
-                if let Some(&pat) = self.body.params.get(p_idx as usize) {
+                if let Some(&pat) = self.body.params.get(idx(p_idx)) {
                     if let Some(r) = active_regions.named(r_name) {
                         let rty = region_env.analysis.region_ref(r.id, scalar_rty, None);
                         *pat_region_ty.get_mut(pat.ix()).ok_or(CheckError::Malformed(Malformed::Pat(pat)))? = rty;
@@ -935,7 +926,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             closure_rcaps.push(RcapSet::EMPTY);
                             closure_tiers.push(TierProvenance::Unconstrained);
                             let cur_closure_depth =
-                                u16::try_from(closure_captures.len()).map_err(|_| CheckError::Limit(Limit::Frames))?;
+                                crate::table_index16(closure_captures.len())?;
                             let cur_local_reg = local_region_stack.last().copied();
                             for &p in self.body.pat_list(params)? {
                                 self.record_pat_decl_info(
@@ -1006,7 +997,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let Stmt::Let { pat, init, .. } = self.body.stmt(s)? else { continue };
                     let cur_local_reg = local_region_stack.last().copied();
                     let cur_closure_depth =
-                        u16::try_from(closure_captures.len()).map_err(|_| CheckError::Limit(Limit::Frames))?;
+                        crate::table_index16(closure_captures.len())?;
                     self.record_pat_decl_info(
                         pat,
                         cur_local_reg,
@@ -1037,9 +1028,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 .copied()
                                 .map_or(ParentRegion::Actor(current_actor), ParentRegion::Lexical);
                             lattice.register_lexical(rid, lattice_parent)
-                                .map_err(|_| CheckError::Limit(Limit::Steps))?;
+                                .map_err(|error| CheckError::Limit(Limit::RegionLattice(error)))?;
                             region_env.push_region(rid, None)
-                                .map_err(|_| CheckError::Limit(Limit::Steps))?;
+                                .map_err(|error| CheckError::Limit(Limit::RegionEscape(error)))?;
                             local_region_stack.push(rid);
                             active_regions.push(ActiveRegion {
                                 name,
@@ -1101,7 +1092,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     let rid = LexicalRegionId::new(next_region_id);
                                     next_region_id = next_region_id.saturating_add(1);
                                     region_env.analysis.push_scope(RegionScope::new(rid, None, None))
-                                        .map_err(|_| CheckError::Limit(Limit::Steps))?;
+                                        .map_err(|error| CheckError::Limit(Limit::RegionAnalysis(error)))?;
                                     active_regions.push(ActiveRegion {
                                         name,
                                         id: rid,
@@ -1175,7 +1166,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Action::BindPat { pat, from_expr } => {
                     let cur_local_reg = local_region_stack.last().copied();
                     let cur_closure_depth =
-                        u16::try_from(closure_captures.len()).map_err(|_| CheckError::Limit(Limit::Frames))?;
+                        crate::table_index16(closure_captures.len())?;
                     self.record_pat_decl_info(
                         pat,
                         cur_local_reg,
@@ -1286,7 +1277,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // Pop local regions declared in this block in LIFO order.
                     while local_region_stack.len() > local_regions_start {
                         if let Some(rid) = local_region_stack.pop() {
-                            region_env.pop_region(rid).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                            region_env.pop_region(rid).map_err(|error| CheckError::Limit(Limit::RegionEscape(error)))?;
                         }
                     }
                     active_regions.truncate(reg_mark);
@@ -1305,11 +1296,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         // `RegionEscape`.
                         let caps = closure_captures.pop().ok_or(CheckError::Limit(Limit::Frames))?;
                         if !caps.is_empty() {
-                            let mut kids: Vec<RegionTyId, Alloc<'a>> =
-                                Vec::with_capacity_in(caps.len(), alloc);
+                            let mut kids = crate::scratch_vec::<RegionTyId>(alloc);
+                            with alloc = alloc { kids.try_reserve_exact(caps.len()) }.map_err(crate::error::table_alloc)?;
                             let mut first_owner: Option<PatId> = None;
                             for &(crty, cown) in caps.iter() {
-                                kids.push(crty);
+                                with alloc = alloc { kids.push(crty) };
                                 if first_owner.is_none() {
                                     first_owner = cown;
                                 }
@@ -1360,13 +1351,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     }
                                     for rc_frame in closure_rcaps.iter_mut().skip(p_depth) {
                                         rc_frame.insert(ReachCap::direct(CapClassId::LocalRegion))
-                                            .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                            .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                     }
                                 }
                                 if !loc_rcap.is_empty() {
                                     for rc_frame in closure_rcaps.iter_mut().skip(p_depth) {
                                         *rc_frame = rc_frame.union(&loc_rcap)
-                                            .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                            .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                     }
                                 }
                                 if loc_tier != TierProvenance::Unconstrained {
@@ -1429,23 +1420,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Tuple { elems } | Expr::Array { elems } => {
                             let list = self.body.expr_list(elems)?;
-                            let mut kids: Vec<RegionTyId, Alloc<'a>> =
-                                Vec::with_capacity_in(list.len(), alloc);
+                            let mut kids = crate::scratch_vec::<RegionTyId>(alloc);
+                            with alloc = alloc { kids.try_reserve_exact(list.len()) }.map_err(crate::error::table_alloc)?;
                             let mut first_owner = None;
                             let mut combined_rcaps = RcapSet::EMPTY;
                             let mut combined_tier = TierProvenance::Unconstrained;
                             for &k in list {
-                                kids.push(*region_expr(&expr_region_ty, k)?);
+                                with alloc = alloc { kids.push(*region_expr(&expr_region_ty, k)?) };
                                 if first_owner.is_none() {
                                     first_owner = *region_expr(&expr_owner_region, k)?;
                                 }
                                 combined_rcaps = combined_rcaps.union(region_expr(&expr_rcaps, k)?)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                 combined_tier = combined_tier.merge(&lattice, *region_expr(&expr_region_tier, k)?);
                             }
                             let lifted =
                                 check_container_rcaps(&combined_rcaps, e.0, &CapClassifier::ALL)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                             (
                                 region_env.analysis.tuple(kids.as_slice()),
                                 first_owner,
@@ -1459,7 +1450,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 e.0,
                                 &CapClassifier::ALL,
                             )
-                            .map_err(|_| CheckError::Limit(Limit::Table))?;
+                            .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                             (
                                 region_env.analysis.array(*region_expr(&expr_region_ty, elem)?, 1),
                                 *region_expr(&expr_owner_region, elem)?,
@@ -1469,34 +1460,34 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                             let finits = self.body.field_init_list(fields)?;
-                            let mut kids: Vec<RegionTyId, Alloc<'a>> =
-                                Vec::with_capacity_in(finits.len() + 1, alloc);
+                            let mut kids = crate::scratch_vec::<RegionTyId>(alloc);
+                            with alloc = alloc { kids.try_reserve_exact(finits.len() + 1) }.map_err(crate::error::table_alloc)?;
                             let mut first_owner = None;
                             let mut combined_rcaps = RcapSet::EMPTY;
                             let mut combined_tier = TierProvenance::Unconstrained;
                             for fi in finits {
-                                kids.push(*region_expr(&expr_region_ty, fi.expr)?);
+                                with alloc = alloc { kids.push(*region_expr(&expr_region_ty, fi.expr)?) };
                                 if first_owner.is_none() {
                                     first_owner = *region_expr(&expr_owner_region, fi.expr)?;
                                 }
                                 combined_rcaps = combined_rcaps.union(region_expr(&expr_rcaps, fi.expr)?)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                 combined_tier =
                                     combined_tier.merge(&lattice, *region_expr(&expr_region_tier, fi.expr)?);
                             }
                             if let StructBase::Expr(b) = base {
-                                kids.push(*region_expr(&expr_region_ty, b)?);
+                                with alloc = alloc { kids.push(*region_expr(&expr_region_ty, b)?) };
                                 if first_owner.is_none() {
                                     first_owner = *region_expr(&expr_owner_region, b)?;
                                 }
                                 combined_rcaps = combined_rcaps.union(region_expr(&expr_rcaps, b)?)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                 combined_tier =
                                     combined_tier.merge(&lattice, *region_expr(&expr_region_tier, b)?);
                             }
                             let lifted =
                                 check_container_rcaps(&combined_rcaps, e.0, &CapClassifier::ALL)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                             (
                                 region_env.analysis.struct_ty(None, kids.as_slice()),
                                 first_owner,
@@ -1513,7 +1504,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 let e_rty = *region_expr(&expr_region_ty, el)?;
                                 let combined = region_env.analysis.enum_ty(None, &[t_rty, e_rty]);
                                 let merged_rc = t_rc.union(region_expr(&expr_rcaps, el)?)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                 let merged_tier = t_tier.merge(&lattice, *region_expr(&expr_region_tier, el)?);
                                 (combined, t_own.or(*region_expr(&expr_owner_region, el)?), merged_rc, merged_tier)
                             } else {
@@ -1522,18 +1513,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         Expr::Match { arms, .. } => {
                             let arm_list = self.body.arm_list(arms)?;
-                            let mut kids: Vec<RegionTyId, Alloc<'a>> =
-                                Vec::with_capacity_in(arm_list.len(), alloc);
+                            let mut kids = crate::scratch_vec::<RegionTyId>(alloc);
+                            with alloc = alloc { kids.try_reserve_exact(arm_list.len()) }.map_err(crate::error::table_alloc)?;
                             let mut first_owner = None;
                             let mut combined_rcaps = RcapSet::EMPTY;
                             let mut combined_tier = TierProvenance::Unconstrained;
                             for arm in arm_list {
-                                kids.push(*region_expr(&expr_region_ty, arm.body)?);
+                                with alloc = alloc { kids.push(*region_expr(&expr_region_ty, arm.body)?) };
                                 if first_owner.is_none() {
                                     first_owner = *region_expr(&expr_owner_region, arm.body)?;
                                 }
                                 combined_rcaps = combined_rcaps.union(region_expr(&expr_rcaps, arm.body)?)
-                                    .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                    .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                 combined_tier =
                                     combined_tier.merge(&lattice, *region_expr(&expr_region_tier, arm.body)?);
                             }
@@ -1579,24 +1570,24 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 )?;
                             }
                             if constructors.contains(&self.unparen(callee)?) {
-                                let mut kids: Vec<RegionTyId, Alloc<'a>> =
-                                    Vec::with_capacity_in(arg_list.len(), alloc);
+                                let mut kids = crate::scratch_vec::<RegionTyId>(alloc);
+                                with alloc = alloc { kids.try_reserve_exact(arg_list.len()) }.map_err(crate::error::table_alloc)?;
                                 let mut first_owner = None;
                                 let mut combined_rcaps = RcapSet::EMPTY;
                                 let mut combined_tier = TierProvenance::Unconstrained;
                                 for &a in arg_list {
-                                    kids.push(*region_expr(&expr_region_ty, a)?);
+                                    with alloc = alloc { kids.push(*region_expr(&expr_region_ty, a)?) };
                                     if first_owner.is_none() {
                                         first_owner = *region_expr(&expr_owner_region, a)?;
                                     }
                                     combined_rcaps = combined_rcaps.union(region_expr(&expr_rcaps, a)?)
-                                        .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                        .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                     combined_tier =
                                         combined_tier.merge(&lattice, *region_expr(&expr_region_tier, a)?);
                                 }
                                 let lifted =
                                     check_container_rcaps(&combined_rcaps, e.0, &CapClassifier::ALL)
-                                        .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                        .map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                                 (
                                     region_env.analysis.struct_ty(None, kids.as_slice()),
                                     first_owner,
@@ -2514,7 +2505,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // `O: OrdStrategy<T>` — including `impl Trait` anonymous type parameters).
         // Inspect the callee's uninstantiated signature so we classify accurately even if an
         // earlier `select()` already unified a sole-impl type variable.
-        let Some(&sig_input) = sig.inputs.get(param_index as usize) else {
+        let Some(&sig_input) = sig.inputs.get(idx(param_index)) else {
             return Ok(ScopedParamKind::Concrete);
         };
         let sig_inner = if let PNode::Ref(_, inner) = sig.types.node(sig_input)? { inner } else { sig_input };
@@ -2544,10 +2535,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let full = self.lower_list(preds.types, args, fargs, Cause::Expr(call))?;
             let full_len = self.ty.list_len(full);
-            let mut tail: Vec<Ty, Alloc<'a>> =
-                Vec::with_capacity_in(region_capacity(full_len.saturating_sub(1) as usize)?, alloc);
+            let mut tail = crate::scratch_vec::<Ty>(alloc);
+            let capacity = region_capacity(idx(full_len.saturating_sub(1)))?;
+            with alloc = alloc { tail.try_reserve_exact(capacity) }.map_err(crate::error::table_alloc)?;
             for i in 1..full_len {
-                tail.push(self.ty.shallow_resolve(self.ty.list_get(full, i)));
+                with alloc = alloc { tail.push(self.ty.shallow_resolve(self.ty.list_get(full, i))) };
             }
             let tail_list = self.mk_list(tail.as_slice())?;
             bounds.push((trait_, tail_list));
@@ -2571,11 +2563,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let cand_self = self.ty.shallow_resolve(cand_self);
         for &(tr, tail) in bounds {
             let tail_len = self.ty.list_len(tail);
-            let mut full: Vec<Ty, Alloc<'a>> =
-                Vec::with_capacity_in(1 + region_capacity(tail_len as usize)?, alloc);
-            full.push(cand_self);
+            let mut full = crate::scratch_vec::<Ty>(alloc);
+            let capacity = 1 + region_capacity(idx(tail_len))?;
+            with alloc = alloc { full.try_reserve_exact(capacity) }.map_err(crate::error::table_alloc)?;
+            with alloc = alloc { full.push(cand_self) };
             for i in 0..tail_len {
-                full.push(self.ty.shallow_resolve(self.ty.list_get(tail, i)));
+                with alloc = alloc { full.push(self.ty.shallow_resolve(self.ty.list_get(tail, i))) };
             }
             let args = self.mk_list(full.as_slice())?;
             if !self.goal_holds_certain(Goal::Trait { trait_: tr, args })? {
@@ -2634,11 +2627,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(None);
         };
         let tail_len = self.ty.list_len(primary_tail);
-        let mut lower_buf: Vec<Ty, Alloc<'a>> =
-            Vec::with_capacity_in(1 + region_capacity(tail_len as usize)?, alloc);
-        lower_buf.push(self.common.unit);
+        let mut lower_buf = crate::scratch_vec::<Ty>(alloc);
+        let capacity = 1 + region_capacity(idx(tail_len))?;
+        with alloc = alloc { lower_buf.try_reserve_exact(capacity) }.map_err(crate::error::table_alloc)?;
+        with alloc = alloc { lower_buf.push(self.common.unit) };
         for i in 0..tail_len {
-            lower_buf.push(self.ty.shallow_resolve(self.ty.list_get(primary_tail, i)));
+            with alloc = alloc { lower_buf.push(self.ty.shallow_resolve(self.ty.list_get(primary_tail, i))) };
         }
         let lower_args = self.mk_list(lower_buf.as_slice())?;
 
@@ -3072,14 +3066,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 let class = m.classify_using_cap_class(cap.ty, local.is_some())?;
                 for frame in closure_rcaps.iter_mut().skip(depth) {
-                    frame.insert(ReachCap::direct(class)).map_err(|_| CheckError::Limit(Limit::Table))?;
+                    frame.insert(ReachCap::direct(class)).map_err(|error| CheckError::Limit(Limit::Capability(error)))?;
                 }
             }
             Ok(true)
         };
 
         for (ordinal, u) in sig.using_params.iter().enumerate() {
-            let ord_u32 = u32::try_from(ordinal).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let ord_u32 = crate::table_index(ordinal)?;
             if ord_u32 >= self.ty.list_len(using_tys) {
                 return Err(CheckError::Malformed(Malformed::List {
                     column: "using_tys", start: ord_u32, len: 1,
@@ -3267,7 +3261,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Keep all dependencies and record the shortest-lived owner.
         let returned = |name: Name| name == ret_r || sig.return_regions.contains(&name);
         let mut matched = false;
-        let mut sources: Vec<RegionTyId, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut sources = crate::scratch_vec::<RegionTyId>(self.alloc);
         let mut owner: Option<ActiveRegion> = None;
         let mut record_owner = |region: ActiveRegion| {
             // Local ids increase in lexical nesting order. Caller regions
@@ -3279,7 +3273,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         for (ord, u) in sig.using_params.iter().enumerate() {
             if returned(u.name) {
                 matched = true;
-                let ord_u32 = u32::try_from(ord).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let ord_u32 = crate::table_index(ord)?;
                 if let Some(&(_, _, binding_pat, _, _)) = self
                     .call_using_args
                     .iter()
@@ -3287,7 +3281,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     .find(|&&(c, o, _, _, _)| c == call && o == ord_u32)
                 {
                     if let Some(ar) = active_regions.by_pat(binding_pat) {
-                        sources.push(region_env.analysis.region_ref(ar.id, scalar_rty, None));
+                        with alloc = self.alloc { sources.try_push(region_env.analysis.region_ref(ar.id, scalar_rty, None)) }
+                            .map_err(|r| crate::error::table_alloc(r.why))?;
                         record_owner(ar);
                     }
                 }
@@ -3297,24 +3292,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // A method can also declare `-> T in self` without annotating the receiver.
         let receiver_index = (sig.self_param && returned(Name::of("self"))).then_some(0u32);
         let inputs = sig.param_regions.iter().filter_map(|&(idx, name)| returned(name).then_some(idx));
-        for idx in inputs.chain(receiver_index) {
+        for input in inputs.chain(receiver_index) {
             matched = true;
             let arg = match receiver {
-                Some(recv) if sig.self_param && idx == 0 => Some(recv),
-                Some(_) if sig.self_param => arg_list.get((idx - 1) as usize).copied(),
-                Some(_) | None => arg_list.get(idx as usize).copied(),
+                Some(recv) if sig.self_param && input == 0 => Some(recv),
+                Some(_) if sig.self_param => arg_list.get(idx(input - 1)).copied(),
+                Some(_) | None => arg_list.get(idx(input)).copied(),
             };
             // Arity errors are diagnosed during call checking.
             let Some(arg) = arg else { continue };
             let rty = *region_expr(expr_region_ty, arg)?;
             if rty != scalar_rty {
-                sources.push(rty);
+                with alloc = self.alloc { sources.try_push(rty) }
+                    .map_err(|r| crate::error::table_alloc(r.why))?;
             }
             let explicit = (*region_expr(expr_owner_region, arg)?).and_then(|p| active_regions.by_pat(p));
             let direct = self.peel_local_expr(arg)?.and_then(|p| active_regions.by_pat(p));
             for region in [explicit, direct].into_iter().flatten() {
                 if rty == scalar_rty || explicit.map_or(true, |r| r.id != region.id) {
-                    sources.push(region_env.analysis.region_ref(region.id, scalar_rty, None));
+                    with alloc = self.alloc { sources.try_push(region_env.analysis.region_ref(region.id, scalar_rty, None)) }
+                        .map_err(|r| crate::error::table_alloc(r.why))?;
                 }
                 record_owner(region);
             }
@@ -4182,7 +4179,7 @@ mod tests {
         let mut cx = InferCtx::new_in(alloc);
         assert!(matches!(
             check(&bb.view(owner, root), &fx, &mut cx, &Needs::new_in(alloc), alloc),
-            Err(CheckError::Limit(Limit::Steps))
+            Err(CheckError::Limit(Limit::RegionAnalysis(blaze_ty::region_ty::RegionAnalysisError::DepthLimit(_))))
         ));
     }
 

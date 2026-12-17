@@ -382,7 +382,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         state: u8,
         count_checked: bool,
     ) -> Result<Flow, Stop> {
-        let got = u32::try_from(args.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+        let got = crate::table_index(args.len())?;
         if count_checked && self.ty.list_len(inputs) != got {
             let count = crate::diag::About::Count { expected: self.ty.list_len(inputs), got, found: None };
             self.diag(crate::diag::DiagCode::ArgCount, crate::diag::At::Expr(e), count);

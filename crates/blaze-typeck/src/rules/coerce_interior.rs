@@ -37,7 +37,7 @@ use blaze_own::{Alloc, Vec};
 
 use super::async_fn::Witness;
 use crate::diag::{At, Because, DiagCode, PendingDiag, PendingGoal, UnmetGoal};
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ItemKey, LangItem};
 use crate::infer::InferCtx;
 use crate::instance::{ClosureSource, import, import_list};
@@ -174,7 +174,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn holds_fixed_interior(&mut self, t: Ty) -> Result<bool, Stop> {
         let mut work: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
         work.push(t);
-        let mut remaining = usize::try_from(MOST_NODES).map_err(|_| CheckError::Limit(Limit::Steps))?;
+        let mut remaining = crate::u32_to_usize(MOST_NODES);
         while let Some(x) = work.pop() {
             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             let x = self.ty.shallow_resolve(x);
@@ -204,9 +204,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// the object); `None` when no object there names an auto trait. A post-order rebuild on
     /// an explicit stack, no recursion.
     fn without_auto_traits(&mut self, t: Ty) -> Result<Option<Ty>, Stop> {
-        let mut work: Vec<Step, Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut done: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
-        work.push(Step::Enter(t));
+        let mut work = crate::scratch_vec::<Step>(self.alloc);
+        let mut done = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { work.try_push(Step::Enter(t)) }.map_err(|r| table_alloc(r.why))?;
         let mut dropped = false;
         // Reserve each entry before pushing it, including exits and object predicates.
         let mut remaining = MOST_NODES - 1;
@@ -218,37 +218,38 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         TyView::Dynamic(preds) => {
                             let n = self.ty.list_len(preds);
                             remaining = remaining.checked_sub(n).ok_or(CheckError::Limit(Limit::Steps))?;
-                            let mut kept: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+                            let mut kept = crate::scratch_vec::<Ty>(self.alloc);
                             for i in 0..n {
                                 let row = self.ty.list_get(preds, i);
                                 if !matches!(self.view(row), TyView::ExAuto(_)) {
-                                    kept.push(row);
+                                    with alloc = self.alloc { kept.try_push(row) }.map_err(|r| table_alloc(r.why))?;
                                 }
                             }
-                            if u32::try_from(kept.len()) == Ok(n) {
-                                done.push(x);
+                            if kept.len() == crate::u32_to_usize(n) {
+                                with alloc = self.alloc { done.try_push(x) }.map_err(|r| table_alloc(r.why))?;
                             } else {
                                 dropped = true;
                                 let l = self.mk_list(&kept)?;
                                 let y = self.ty.rebuild_view(x, TyView::Dynamic(l))?;
-                                done.push(y);
+                                with alloc = self.alloc { done.try_push(y) }.map_err(|r| table_alloc(r.why))?;
                             }
                         }
                         TyView::Adt(_, args) => {
                             let n = self.ty.list_len(args);
                             remaining = remaining.checked_sub(1).and_then(|r| r.checked_sub(n))
                                 .ok_or(CheckError::Limit(Limit::Steps))?;
-                            work.push(Step::Exit(x));
+                            with alloc = self.alloc { work.try_push(Step::Exit(x)) }.map_err(|r| table_alloc(r.why))?;
                             // Reversed, so the first argument is rebuilt first and the results
                             // stack holds them in order.
                             for i in (0..n).rev() {
-                                work.push(Step::Enter(self.ty.list_get(args, i)));
+                                let value = Step::Enter(self.ty.list_get(args, i));
+                                with alloc = self.alloc { work.try_push(value) }.map_err(|r| table_alloc(r.why))?;
                             }
                         }
                         TyView::Ref(_, pointee) | TyView::Ptr(_, pointee) => {
                             remaining = remaining.checked_sub(2).ok_or(CheckError::Limit(Limit::Steps))?;
-                            work.push(Step::Exit(x));
-                            work.push(Step::Enter(pointee));
+                            with alloc = self.alloc { work.try_push(Step::Exit(x)) }.map_err(|r| table_alloc(r.why))?;
+                            with alloc = self.alloc { work.try_push(Step::Enter(pointee)) }.map_err(|r| table_alloc(r.why))?;
                         }
                         TyView::Bool | TyView::Char | TyView::Int(..) | TyView::Uint(..) | TyView::Float(..)
                         | TyView::Str | TyView::Never | TyView::Tuple(..) | TyView::Record(..) | TyView::Union(..)
@@ -257,14 +258,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         | TyView::CoroutineOf { .. } | TyView::Future(..) | TyView::Param(..)
                         | TyView::Alias { .. } | TyView::Opaque(..) | TyView::Infer(..) | TyView::Error
                         | TyView::ConstValue { .. } | TyView::ConstParam(..) | TyView::ConstInfer(..)
-                        | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => done.push(x),
+                        | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..) | TyView::Foreign(..) => {
+                            with alloc = self.alloc { done.try_push(x) }.map_err(|r| table_alloc(r.why))?;
+                        }
                     }
                 }
                 Step::Exit(x) => {
                     let y = match self.view(x) {
                         TyView::Adt(k, args) => {
                             let n = self.ty.list_len(args);
-                            let count = usize::try_from(n).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                            let count = crate::u32_to_usize(n);
                             let Some(start) = done.len().checked_sub(count) else {
                                 return Err(CheckError::Limit(Limit::Steps).into());
                             };
@@ -300,7 +303,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         | TyView::Dynamic(..) | TyView::ExTrait(..) | TyView::ExProj { .. } | TyView::ExAuto(..)
                         | TyView::Foreign(..) => return Err(CheckError::Limit(Limit::Steps).into()),
                     };
-                    done.push(y);
+                    with alloc = self.alloc { done.try_push(y) }.map_err(|r| table_alloc(r.why))?;
                 }
             }
         }

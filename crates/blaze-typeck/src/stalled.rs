@@ -23,7 +23,10 @@
 //! The decision is the solver's own (the same `register` and `select_all` a check makes), in the
 //! owner's where-clauses as the check assumes them (rules/control.rs `start_body`).
 
+use blaze_own::blaze_int::idx;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
+use blaze_ty::GuardedVec;
 use core::mem::DropGuard;
 
 use crate::body::{BodyView, Expr};
@@ -207,7 +210,7 @@ impl Checked<'_> {
         world: &W, scratch: Alloc<'s>, out_alloc: Alloc<'a>, mut failed_field: impl FnMut(Diag, ExprId, PTy),
     ) -> Result<(Vec<Diag, Alloc<'a>>, ReadList<'a>), StalledError> {
         let mut reads = Reads::new_in(world, scratch);
-        let mut fields = Vec::new_in(scratch);
+        let mut fields = crate::scratch_vec::<(Diag, ExprId, PTy)>(scratch);
         let result = decide(body, self, types, exact, &mut reads, scratch, out_alloc, &mut fields, chains);
         // Reads supplies stand-ins while a round runs. Its first missing answer
         // takes precedence over *every* decision made from those stand-ins.
@@ -215,7 +218,7 @@ impl Checked<'_> {
             return Err(StalledError::Need(question));
         }
         let found = result?;
-        for (diag, block, field) in fields {
+        for &(diag, block, field) in fields.iter() {
             failed_field(diag, block, field);
         }
         Ok((found, reads.finish(out_alloc).0))
@@ -231,7 +234,7 @@ struct Chains<'c, 't, 'a> {
 
 fn decide<'a, 's, W: World>(
     body: &BodyView<'_>, checked: &Checked<'_>, types: PTys<'_>, exact: &[(ExprId, PTy)],
-    reads: &mut Reads<'_, '_, W>, alloc: Alloc<'s>, out_alloc: Alloc<'a>, fields: &mut Vec<(Diag, ExprId, PTy), Alloc<'s>>,
+    reads: &mut Reads<'_, '_, W>, alloc: Alloc<'s>, out_alloc: Alloc<'a>, fields: &mut CapVec<(Diag, ExprId, PTy)>,
     mut chains: Option<Chains<'_, '_, 'a>>,
 ) -> Result<Vec<Diag, Alloc<'a>>, StalledError> {
     let mut out: Vec<Diag, Alloc<'a>> = Vec::new_in(out_alloc);
@@ -258,7 +261,7 @@ fn decide<'a, 's, W: World>(
                     }
                 };
                 let original = record.list(args)?;
-                if types.list(args).map_err(|_| mismatch)? != original {
+                if types.list_slice(args) != Some(original) {
                     return Err(mismatch);
                 }
                 if original.len() > remaining.saturating_sub(pending.len()) {
@@ -272,7 +275,7 @@ fn decide<'a, 's, W: World>(
             if !verified.insert(t) {
                 continue;
             }
-            if t.0 as usize >= record.len() {
+            if idx(t.0) >= record.len() {
                 return Err(mismatch);
             }
             let node = record.node(t)?;
@@ -292,8 +295,12 @@ fn decide<'a, 's, W: World>(
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             children.clear();
-            types.children_of(node, &mut children).map_err(|_| mismatch)?;
-            if pending.get(start..) != Some(children.as_slice()) || children.iter().any(|c| c.0 >= t.0) {
+            // The same node and child count already passed the record walk.
+            // A missing list in the supplied table breaks the prefix contract.
+            if types.children_of(node, &mut children).is_err()
+                || pending.get(start..) != Some(children.as_slice())
+                || children.iter().any(|c| c.0 >= t.0)
+            {
                 return Err(mismatch);
             }
         }
@@ -311,7 +318,7 @@ fn decide<'a, 's, W: World>(
                 superset_open: false,
                 in_foreign: false,
                 first_superset: None,
-                open_interiors: Vec::new_in(alloc),
+                open_interiors: GuardedVec::with_capacity_in(0, alloc),
                 remaining: MAX_TYPE_STEPS,
             };
             let g = import_row(row, &mut cx, &mut src, record, body.owner)?;
@@ -337,7 +344,8 @@ fn decide<'a, 's, W: World>(
             if let (Goal::Projection { trait_, args, name, .. },
                 Some(Because::Unmet { goal: UnmetGoal::Projection { term: expected_term, .. }, leaf: None }),
             ) = (goal, row.diag.because) {
-                if let Some(found_ty) = projection_found(&mut cx, reads, trait_, args, name, alloc)? {
+                let found = with alloc = alloc { projection_found(&mut cx, reads, trait_, args, name) }?;
+                if let Some(found_ty) = found {
                     let mut diag = row.diag;
                     diag.code = DiagCode::ProjectionMismatch;
                     diag.expected = Some(expected_term);
@@ -398,7 +406,7 @@ fn decide<'a, 's, W: World>(
                         // capture or saved value. The root failure alone cannot identify one.
                         return Err(StalledError::Ambiguous { trait_: row.trait_, site: row.diag.at, storage: None, undecided: None });
                     }
-                    unsize_storage(row, active_goal, body, types, exact, active_cx, reads, alloc)?
+                    with alloc = alloc { unsize_storage(row, active_goal, body, types, exact, active_cx, reads) }?
                 }
             };
             // The row's own goal walked by the solver on the exact interiors: root, the
@@ -408,7 +416,7 @@ fn decide<'a, 's, W: World>(
                 None => row.diag,
             };
             if let Some((block, field)) = stored {
-                fields.push((diag, block, field));
+                with alloc = alloc { fields.push((diag, block, field)); }
             }
             out.push(diag);
         }
@@ -522,7 +530,7 @@ fn verify_without_superset<'a, W: World>(
         superset_open: true,
         in_foreign: false,
         first_superset: None,
-        open_interiors: Vec::new_in(alloc),
+        open_interiors: GuardedVec::with_capacity_in(0, alloc),
         remaining: MAX_TYPE_STEPS,
     };
     let goal2 = import_row(row, &mut cx2, &mut src, record, body.owner)?;
@@ -558,7 +566,7 @@ fn verify_without_superset<'a, W: World>(
 /// `Machine::drop_projections_of_unmet_traits`.
 fn drop_implied_projections(
     out: &mut Vec<Diag, Alloc<'_>>,
-    fields: &mut Vec<(Diag, ExprId, PTy), Alloc<'_>>,
+    fields: &mut CapVec<(Diag, ExprId, PTy)>,
     record: PTys<'_>,
 ) -> Result<(), StalledError> {
     let len = out.len();
@@ -572,7 +580,7 @@ fn drop_implied_projections(
             alloc,
             capacity: None,
         });
-    let mut trait_entries: Vec<(crate::ids::List, usize), Alloc<'_>> = Vec::new_in(alloc);
+    let mut trait_entries = crate::scratch_vec::<(crate::ids::List, usize)>(alloc);
     for o in out.iter() {
         if let (
             DiagCode::Unsatisfied,
@@ -581,7 +589,7 @@ fn drop_implied_projections(
         {
             let idx = trait_entries.len();
             let prev = trait_head.insert((o.at, trait_), idx).unwrap_or(usize::MAX);
-            trait_entries.push((args, prev));
+            with alloc = alloc { trait_entries.push((args, prev)); }
         }
     }
     if trait_entries.is_empty() {
@@ -648,7 +656,7 @@ impl Stalled {
         let TyView::Tuple(fields) = cx.view(stored) else { return Ok(None) };
         let stored_types = types.list(list)?;
         let field_count = cx.list_len(fields);
-        if stored_types.len() != field_count as usize {
+        if stored_types.len() != idx(field_count) {
             return Err(StalledError::TableNotExtended { ty: interior });
         }
         for (i, &field) in (0..field_count).zip(stored_types.iter()) {
@@ -717,8 +725,8 @@ impl Stalled {
 /// a local future is the reason (the `Output` disagrees, or a foreign future's record is).
 fn unsize_storage<W: World>(
     row: &Stalled, goal: Goal, body: &BodyView<'_>, types: PTys<'_>, exact: LocalWitnesses<'_, '_>,
-    cx: &mut InferCtx<'_>, reads: &mut Reads<'_, '_, W>, alloc: Alloc<'_>,
-) -> Result<Option<(ExprId, PTy)>, StalledError> {
+    cx: &mut InferCtx<'_>, reads: &mut Reads<'_, '_, W>,
+) -> Result<Option<(ExprId, PTy)>, StalledError> using alloc: Alloc<'_> {
     let Goal::Trait { trait_, args } = goal else { return Ok(None) };
     let unsize = reads.lang_item(crate::LangItem::Unsize)?;
     let coerce = reads.lang_item(crate::LangItem::CoerceUnsized)?;
@@ -727,8 +735,8 @@ fn unsize_storage<W: World>(
     }
     // The auto traits of the target's objects, through ADT arguments and pointers (the paths
     // rules/coerce_nested.rs walks to the object).
-    let mut autos: Vec<ItemKey, Alloc<'_>> = Vec::new_in(alloc);
-    let mut work: Vec<Ty, Alloc<'_>> = Vec::new_in(alloc);
+    let mut autos = crate::scratch_vec::<ItemKey>(alloc);
+    let mut work = crate::scratch_vec::<Ty>(alloc);
     work.push(cx.list_get(args, 1));
     let mut steps = 0u32;
     while let Some(t) = work.pop() {
@@ -787,7 +795,7 @@ fn unsize_storage<W: World>(
                             superset_open: true,
                             in_foreign: false,
                             first_superset: None,
-                            open_interiors: Vec::new_in(alloc),
+                            open_interiors: GuardedVec::with_capacity_in(0, alloc),
                             remaining: MAX_TYPE_STEPS,
                         };
                         import(cx, &mut src, types, field, &[], 0)?
@@ -840,8 +848,7 @@ fn projection_found<W: World>(
     trait_: ItemKey,
     args: TyList,
     name: Name,
-    alloc: Alloc<'_>,
-) -> Result<Option<Ty>, Stop> {
+) -> Result<Option<Ty>, Stop> using alloc: Alloc<'_> {
     let snapshot = cx.snapshot();
     let mut probe = DropGuard::new((cx, snapshot), |(cx, snap)| cx.rollback_to(snap));
     let mark = probe.0.var_mark();
@@ -857,7 +864,7 @@ fn projection_found<W: World>(
         // Verify every nested projection inside `value` (e.g. `Result<<F as Ext>::Output, ()>`)
         // also normalizes cleanly; otherwise the failure is an unmet nested trait bound (E0277),
         // not a type mismatch (E0271).
-        let mut work: Vec<Ty, Alloc<'_>> = Vec::new_in(alloc);
+        let mut work = crate::scratch_vec::<Ty>(alloc);
         let mut seen = blaze_hash::HashSet::new_in(alloc);
         work.push(value);
         let mut steps = 0u32;
@@ -1021,7 +1028,7 @@ impl LocalWitnesses<'_, '_> {
         let Some(&self_ty) = goal_types.list(args)?.first() else { return Err(unheld()) };
         let PNode::Tuple(list) = goal_types.node(flow)? else { return Err(unheld()) };
         match goal_types.list(list)?.iter().position(|&t| t == self_ty) {
-            Some(i) => u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Steps).into()),
+            Some(i) => u32::try_from(i).map_err(|_: core::num::TryFromIntError| CheckError::Limit(Limit::Steps).into()),
             None => Err(unheld()),
         }
     }
@@ -1044,7 +1051,7 @@ struct Exact<'s, 'r, 'w, 'a, 'b, 'c, 'p, 'o, W: World> {
     first_superset: Option<(ItemKey, u32)>,
     /// Memoized open interior variables per `(owner, ordinal, args)` when `superset_open` is true,
     /// so repeated occurrences of the same foreign `Superset` coroutine unify identically.
-    open_interiors: Vec<((ItemKey, u32, TyList), Ty), Alloc<'o>>,
+    open_interiors: GuardedVec<'o, ((ItemKey, u32, TyList), Ty)>,
     /// Shared across nested imports, which each have a fresh local worklist.
     remaining: usize,
 }
@@ -1058,10 +1065,9 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
             let Some((facts, env)) = self.asked.reads.closure(owner, ordinal)? else {
                 return Err(CheckError::Malformed(Malformed::BodyTypeInRecord(Question::Closure(owner, ordinal))).into());
             };
-            let n = cx.list_len(args);
-            let mut subst: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
-            for i in 0..n {
-                subst.push(cx.list_get(args, i));
+            let mut subst = crate::scratch_vec::<Ty>(cx.alloc());
+            with alloc = cx.alloc() {
+                subst.extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i)));
             }
             let prev_foreign = self.in_foreign;
             self.in_foreign = true;
@@ -1082,7 +1088,7 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         for (i, x) in self.body.exprs.iter().enumerate() {
             if matches!(x, Expr::Closure { .. }) {
                 if seen == ordinal {
-                    at = Some(ExprId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?));
+                    at = Some(ExprId(crate::table_index(i)?));
                     break;
                 }
                 seen += 1;
@@ -1096,10 +1102,9 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         let kind = *checked.closures.column::<1>().get(row).ok_or(refused)?;
         let sig = *checked.closures.column::<2>().get(row).ok_or(refused)?;
         let env = *checked.closures.column::<3>().get(row).ok_or(refused)?;
-        let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
-        for i in 0..n {
-            subst.push(cx.list_get(args, i));
+        let mut subst = crate::scratch_vec::<Ty>(cx.alloc());
+        with alloc = cx.alloc() {
+            subst.extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i)));
         }
         // An async closure's result is itself a future of this body.
         let record = checked.types.view();
@@ -1136,10 +1141,9 @@ impl<W: World> ClosureSource for Exact<'_, '_, '_, '_, '_, '_, '_, '_, W> {
         if facts.is == crate::InteriorIs::Superset && self.first_superset.is_none() {
             self.first_superset = Some((owner, ordinal));
         }
-        let n = cx.list_len(args);
-        let mut subst: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc());
-        for i in 0..n {
-            subst.push(cx.list_get(args, i));
+        let mut subst = crate::scratch_vec::<Ty>(cx.alloc());
+        with alloc = cx.alloc() {
+            subst.extend_from_iter((0..cx.list_len(args)).map(|i| cx.list_get(args, i)));
         }
         let nested = |e: StalledError| -> StalledError {
             match e {

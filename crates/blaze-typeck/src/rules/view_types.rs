@@ -474,7 +474,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if bindings.is_empty() {
             for (ix, &node) in self.body.exprs.iter().enumerate() {
                 if !matches!(node, Expr::MethodCall { .. } | Expr::Call { .. }) { continue; }
-                let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+                let e = ExprId(crate::table_index(ix)?);
                 let Some(k) = machine_callee(self, e, &mut defs) else { continue };
                 if self.reads.fn_sig(k)?.is_some_and(|sig| !sig.param_views.is_empty()) {
                     any_view_callee = true;
@@ -591,7 +591,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Some(&(view, adt_key, struct_ty)) = bindings.get(&pat) else {
                     continue;
                 };
-                let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+                let e = ExprId(crate::table_index(ix)?);
                 let Some(&field_idx) = field_indices.get(&e) else { continue };
                 mark_chain(&self.body, base, &mut consumed_local_use);
                 let Ok(f16) = u16::try_from(field_idx) else {
@@ -639,7 +639,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Pass 2: check every call / method call passing a view-bound local OR calling a
         // view-typed callee, verifying BOTH narrowing AND pairwise non-conflict on shared bases!
         for (ix, &node) in self.body.exprs.iter().enumerate() {
-            let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let e = ExprId(crate::table_index(ix)?);
             let (recv_opt, args_list) = if let Expr::MethodCall { receiver, args, .. } = node {
                 (Some(receiver), args)
             } else if let Expr::Call { args, .. } = node {
@@ -678,7 +678,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let offset: u16 = if recv_opt.is_some() { 1 } else { 0 };
             for (j, &a) in arg_exprs.iter().enumerate() {
-                let idx = u16::try_from(j).map_err(|_| CheckError::Limit(Limit::Table))?;
+                let idx = crate::table_index16(j)?;
                 let param = offset.checked_add(idx).ok_or(CheckError::Limit(Limit::Table))?;
                 pairs.push((param, a));
             }
@@ -800,7 +800,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let Expr::Local(pat) = node else { continue };
                 let Some(&(view, _, struct_ty)) = bindings.get(&pat) else { continue };
                 if !view.is_whole() {
-                    let e = ExprId(u32::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?);
+                    let e = ExprId(crate::table_index(ix)?);
                     self.diag(DiagCode::ViewInvalidNarrowing, At::Expr(e), About::found(struct_ty));
                 }
             }

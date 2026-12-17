@@ -19,7 +19,7 @@ use blaze_ty::pod_ty::{
 };
 
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Stop};
 use crate::ids::{ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Range, UintTy};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -53,6 +53,8 @@ pub enum PodCheckError {
     MissingWorldData { adt: Option<ItemKey> },
     /// Caller's allocator refused memory while building layout maps.
     AllocFailed,
+    Allocation(crate::AllocationCause),
+    InvalidRangeList(List),
 }
 
 blaze_own::enum_from!(PodCheckError {
@@ -74,6 +76,8 @@ impl fmt::Display for PodCheckError {
             PodCheckError::MissingWorldData { adt } => {
                 write!(f, "POD layout check missing world definition for {adt:?}")
             }
+            PodCheckError::InvalidRangeList(list) => write!(f, "invalid POD pattern range list {list:?}"),
+            PodCheckError::Allocation(cause) => write!(f, "POD layout allocation failed: {cause}"),
             PodCheckError::AllocFailed => {
                 write!(f, "allocator refused memory during POD layout verification")
             }
@@ -358,8 +362,8 @@ fn build_layout_iter<'a, 'w, W: World>(
             let mut finished_frame = false;
             match stack.last_mut() {
                 Some(BuildFrame::Struct { built, .. } | BuildFrame::Tuple { built, .. }) => {
-                    if built.try_push(child_map).is_err() {
-                        return Ok(Err(PodCheckError::AllocFailed));
+                    if let Err(r) = built.try_push(child_map) {
+                        return Ok(Err(PodCheckError::Allocation(r.why.into())));
                     }
                 }
                 Some(BuildFrame::Array { .. } | BuildFrame::Pat { .. }) => {
@@ -464,11 +468,11 @@ fn build_layout_iter<'a, 'w, W: World>(
                 let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
                     match Vec::try_with_capacity_in(built.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                         Ok(v) => v,
-                        Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
+                        Err(cause) => return Ok(Err(PodCheckError::Allocation(cause.into()))),
                     };
                 for m in built.iter() {
-                    if refs.try_push(m).is_err() {
-                        return Ok(Err(PodCheckError::AllocFailed));
+                    if let Err(r) = refs.try_push(m) {
+                        return Ok(Err(PodCheckError::Allocation(r.why.into())));
                     }
                 }
                 let mut map = match LayoutByteMap::from_fields_with_repr(
@@ -498,11 +502,11 @@ fn build_layout_iter<'a, 'w, W: World>(
                 let mut refs: Vec<&LayoutByteMap<'a>, Alloc<'a>> =
                     match Vec::try_with_capacity_in(built.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                         Ok(v) => v,
-                        Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
+                        Err(cause) => return Ok(Err(PodCheckError::Allocation(cause.into()))),
                     };
                 for m in built.iter() {
-                    if refs.try_push(m).is_err() {
-                        return Ok(Err(PodCheckError::AllocFailed));
+                    if let Err(r) = refs.try_push(m) {
+                        return Ok(Err(PodCheckError::Allocation(r.why.into())));
                     }
                 }
                 match LayoutByteMap::from_fields(refs.as_slice(), false, false, alloc) {
@@ -640,13 +644,12 @@ fn dispatch_pty<'a, 'w, W: World>(
                 }
                 let built = match Vec::try_with_capacity_in(elems.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                     Ok(v) => v,
-                    Err(_) => return Ok(Err(PodCheckError::AllocFailed)),
+                    Err(cause) => return Ok(Err(PodCheckError::Allocation(cause.into()))),
                 };
-                if stack
+                if let Err(r) = stack
                     .try_push(BuildFrame::Tuple { types, elems, next_elem: 0, built, subst })
-                    .is_err()
                 {
-                    return Ok(Err(PodCheckError::AllocFailed));
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 return Ok(Ok(None));
             }
@@ -660,8 +663,8 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                if stack.try_push(BuildFrame::Array { count }).is_err() {
-                    return Ok(Err(PodCheckError::AllocFailed));
+                if let Err(r) = stack.try_push(BuildFrame::Array { count }) {
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 // Continue iteratively to dispatch `elem_ty` as the child of `BuildFrame::Array`.
                 ty = elem_ty;
@@ -673,8 +676,8 @@ fn dispatch_pty<'a, 'w, W: World>(
                 if stack.len() >= MAX_WALK_DEPTH {
                     return Ok(Err(PodCheckError::DepthLimitExceeded { adt: None }));
                 }
-                if stack.try_push(BuildFrame::Pat { types, ranges, base_node }).is_err() {
-                    return Ok(Err(PodCheckError::AllocFailed));
+                if let Err(r) = stack.try_push(BuildFrame::Pat { types, ranges, base_node }) {
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 ty = base_ty;
             }
@@ -788,17 +791,16 @@ fn open_adt_node<'a, 'w, W: World>(
                 }
                 return Ok(Ok(Some(z)));
             }
-            if active_adts.try_push(adt).is_err() {
-                return Ok(Err(PodCheckError::AllocFailed));
+            if let Err(r) = active_adts.try_push(adt) {
+                return Ok(Err(PodCheckError::Allocation(r.why.into())));
             }
             let (child_subst, pushed_subst) = if !args.is_empty() {
                 let idx = substs.len();
-                if substs
+                if let Err(r) = substs
                     .try_push(SubstNode { caller_types, args, parent: parent_subst })
-                    .is_err()
                 {
                     let _ = active_adts.pop();
-                    return Ok(Err(PodCheckError::AllocFailed));
+                    return Ok(Err(PodCheckError::Allocation(r.why.into())));
                 }
                 (Some(idx), true)
             } else {
@@ -806,15 +808,15 @@ fn open_adt_node<'a, 'w, W: World>(
             };
             let built = match Vec::try_with_capacity_in(fields.len().min(super::MAX_INITIAL_CAPACITY), alloc) {
                 Ok(v) => v,
-                Err(_) => {
+                Err(cause) => {
                     let _ = active_adts.pop();
                     if pushed_subst {
                         let _ = substs.pop();
                     }
-                    return Ok(Err(PodCheckError::AllocFailed));
+                    return Ok(Err(PodCheckError::Allocation(cause.into())));
                 }
             };
-            if stack
+            if let Err(r) = stack
                 .try_push(BuildFrame::Struct {
                     types: def.types,
                     fields,
@@ -830,13 +832,12 @@ fn open_adt_node<'a, 'w, W: World>(
                     subst: child_subst,
                     pushed_subst,
                 })
-                .is_err()
             {
                 let _ = active_adts.pop();
                 if pushed_subst {
                     let _ = substs.pop();
                 }
-                return Ok(Err(PodCheckError::AllocFailed));
+                return Ok(Err(PodCheckError::Allocation(r.why.into())));
             }
             Ok(Ok(None))
         }
@@ -963,7 +964,7 @@ fn apply_pat_ranges<'a>(
     if base_map.flags() != Default::default() || base_map.first_padding_hole().is_some() {
         return Err(invalid());
     }
-    let items = types.list(ranges_list).map_err(|_| invalid())?;
+    let items = types.list_slice(ranges_list).ok_or(PodCheckError::InvalidRangeList(ranges_list))?;
     if items.is_empty() {
         return Err(invalid());
     }
@@ -988,7 +989,7 @@ fn apply_pat_ranges<'a>(
     }
     // Range pattern pairs `(lo, hi)` over unsigned/signed scalar types.
     if matches!(base_node, PNode::Uint(UintTy::U8)) {
-        let mut parsed: Vec<ByteRange, Alloc<'a>> = Vec::new_in(alloc);
+        let mut parsed = crate::scratch_vec::<ByteRange>(alloc);
         let mut idx = 0usize;
         while let (Some(&lo_item), Some(&hi_item)) = (items.get(idx), items.get(idx + 1)) {
             let (Ok(PNode::ConstValue { bits: lo, .. }), Ok(PNode::ConstValue { bits: hi, .. })) =
@@ -1002,11 +1003,12 @@ fn apply_pat_ranges<'a>(
             // canonical_ranges joins runs touching opposite ends of the domain.
             // Dropping the wrapping run would understate the source's possible bytes.
             if let Some(br) = ByteRange::new(lo8, hi8) {
-                parsed.try_push(br).map_err(|_| PodCheckError::AllocFailed)?;
+                with alloc = alloc { parsed.try_push(br) }.map_err(|r| r.why)
             } else {
-                parsed.try_push(ByteRange { lo: lo8, hi: u8::MAX }).map_err(|_| PodCheckError::AllocFailed)?;
-                parsed.try_push(ByteRange { lo: 0, hi: hi8 }).map_err(|_| PodCheckError::AllocFailed)?;
-            }
+                with alloc = alloc {
+                    parsed.try_extend_from_slice(&[ByteRange { lo: lo8, hi: u8::MAX }, ByteRange { lo: 0, hi: hi8 }])
+                }
+            }.map_err(|cause| PodCheckError::Allocation(cause.into()))?;
             idx += 2;
         }
         if let Some(vr) = ValidByteRanges::from_ranges(parsed.as_slice()) {
@@ -1092,7 +1094,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         // 2. Check ADTs appearing as expression types (struct literals, tuple ctors, locals, returns).
         for i in 0..self.body.exprs.len() {
-            let e = ExprId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let e = ExprId(crate::table_index(i)?);
             let t = self.checked_expr_ty(e)?;
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
@@ -1122,6 +1124,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let question = crate::world::Question::Adt(missing.unwrap_or(adt));
                 return Err(CheckError::Malformed(crate::error::Malformed::NoRecord(question)).into());
             }
+            Err(PodCheckError::InvalidRangeList(list)) => {
+                return Err(CheckError::Malformed(crate::error::Malformed::List {
+                    column: "types.lists", start: list.start, len: list.len,
+                }).into());
+            }
+            Err(PodCheckError::Allocation(cause)) => return Err(crate::error::table_alloc(cause.into()).into()),
             Err(PodCheckError::AllocFailed) => return Err(CheckError::Limit(crate::error::Limit::Table).into()),
             Err(PodCheckError::Transmute(_)) => {
                 return Err(CheckError::Unported("ADT layout returned a transmute violation").into());

@@ -15,12 +15,11 @@
 //! (rules/expect_inputs.rs), for a fn item, a fn pointer and a closure; an overloaded call and
 //! a method call do not ask it yet.
 
-use blaze_own::{Alloc, Vec};
 use blaze_zir::FnMode;
 
 use crate::columns::AdjustKind;
 use crate::diag::{About, At, DiagCode};
-use crate::error::{CheckError, Limit, Malformed, Stop};
+use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, LangItem, List, Name};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx};
@@ -131,9 +130,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn fn_def_sig(&mut self, k: ItemKey, args: TyList, cause: Cause) -> Result<Option<(TyList, Ty)>, Stop> {
         let Some(sig) = self.reads.fn_sig(k)? else { return Ok(None) };
         let first_row = self.projected.len();
-        let mut inputs: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(sig.inputs.len().min(super::MAX_INITIAL_CAPACITY), self.alloc);
+        let mut inputs = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { inputs.try_reserve(sig.inputs.len().min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
         for &t in sig.inputs {
-            inputs.push(self.lower(sig.types, t, Lower::Args(args), cause)?);
+            let value = self.lower(sig.types, t, Lower::Args(args), cause)?;
+            with alloc = self.alloc { inputs.try_push(value) }.map_err(|r| table_alloc(r.why))?;
         }
         if k == self.body.owner && self.inferred_output_ty.is_some() {
             self.diag(DiagCode::InferredErrorSetCycle, At::of(cause), About::found(self.common.err));
@@ -246,8 +247,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// `Fn` while the closure's own kind inference variable is still unconstrained.
     fn overloaded_call_min_kind(&mut self, root: Ty) -> Result<Option<crate::ty::ClosureKind>, Stop> {
         const MAX_EDGES: u32 = 65_536;
-        let mut stack: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-        stack.push(root);
+        let mut stack = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { stack.try_push(root) }.map_err(|r| table_alloc(r.why))?;
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         let mut min_kind: Option<crate::ty::ClosureKind> = None;
         let mut remaining = MAX_EDGES;
@@ -267,13 +268,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
                     remaining = remaining.checked_sub(1).ok_or(crate::CheckError::Limit(crate::Limit::Steps))?;
-                    stack.push(inner);
+                    with alloc = self.alloc { stack.try_push(inner) }.map_err(|r| table_alloc(r.why))?;
                 }
                 TyView::Adt(_, args) | TyView::Tuple(args) => {
                     let n = self.ty.list_len(args);
                     remaining = remaining.checked_sub(n).ok_or(crate::CheckError::Limit(crate::Limit::Steps))?;
                     for i in 0..n {
-                        stack.push(self.ty.list_get(args, i));
+                        with alloc = self.alloc { stack.try_push(self.ty.list_get(args, i)) }.map_err(|r| table_alloc(r.why))?;
                     }
                 }
                 TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
@@ -339,8 +340,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(Some((self.err_list(n)?, self.common.err)));
             };
             // The count is checked here, as E0057 (the caller passes no count check on).
-            if self.ty.list_len(inputs) as usize != n {
-                self.diag(DiagCode::FnTraitArgCount, At::Expr(e), About::Count { expected: self.ty.list_len(inputs), got: u32::try_from(n).map_err(|_| CheckError::Limit(Limit::Table))?, found: Some(t) });
+            if crate::u32_to_usize(self.ty.list_len(inputs)) != n {
+                self.diag(DiagCode::FnTraitArgCount, At::Expr(e), About::Count {
+                    expected: self.ty.list_len(inputs), got: crate::table_index(n)?, found: Some(t),
+                });
                 return Ok(Some((self.err_list(n)?, self.common.err)));
             }
             return Ok(Some((inputs, output)));
@@ -426,7 +429,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 // "Call expressions": a closure operand's call is
                                 // `Fn::call(&f, (args..))`, its arguments one `Args` tuple), so a
                                 // wrong count is the Fn-trait call's E0057, not a fn item's E0061.
-                                if self.ty.list_len(inputs) as usize != arg_ids.len() {
+                                if crate::u32_to_usize(self.ty.list_len(inputs)) != arg_ids.len() {
                                     self.adjust_autoderef(callee, &steps, i);
                                     let count = About::Count { expected: self.ty.list_len(inputs), got: args.len, found: Some(callee_ty) };
                                     self.diag(DiagCode::FnTraitArgCount, At::Expr(e), count);

@@ -245,7 +245,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                     }
                     TyView::Tuple(fields) => {
-                        if m.ty.list_len(fields) as usize > MOST_TYPE_NODES.saturating_sub(work.len()) {
+                        if crate::u32_to_usize(m.ty.list_len(fields)) > MOST_TYPE_NODES.saturating_sub(work.len()) {
                             return Err(CheckError::Limit(Limit::Steps).into());
                         }
                         for i in (0..m.ty.list_len(fields)).rev() {
@@ -312,7 +312,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     return Err(CheckError::Malformed(crate::error::Malformed::Expr(f.expr)).into());
                 };
                 let n = self.ty.list_len(env);
-                if n as usize > MOST_TYPE_NODES.saturating_sub(held.len()) {
+                if crate::u32_to_usize(n) > MOST_TYPE_NODES.saturating_sub(held.len()) {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
                 for k in 0..n {

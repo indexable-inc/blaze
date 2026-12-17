@@ -14,7 +14,7 @@ use blaze_formal::octagon::{
     BoundsCheckElidedProof, BoundsProofError, OctAssign, OctConstraint, Octagon, VarId,
 };
 use blaze_formal::{FormalError, ProofDigest};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, cap::Vec};
 
 use crate::body::{BinOp, BodyView, Expr, Pat, Stmt, UnOp};
 use crate::ids::{ExprId, PatId, StmtId};
@@ -45,6 +45,8 @@ pub enum ContractViolation {
     UnsupportedTail { expr: ExprId },
     BodyStmtLimitExceeded { count: usize, max: usize },
     MalformedBody,
+    /// An invalid body column, retaining its item-relative index or list range.
+    BodyRead(crate::CheckError),
     /// `requires(...)` clauses are mutually contradictory (`Octagon::is_bottom()`).
     UnsatisfiableRequires { expr: ExprId },
     /// A `requires(...)` precondition at a call site is provably violated or not entailed.
@@ -177,7 +179,7 @@ fn collect_pat_bindings(
             top += 1;
             Ok(())
         };
-        match body.pat(cur).map_err(|_| ContractViolation::MalformedBody)? {
+        match body.pat(cur).map_err(ContractViolation::BodyRead)? {
             Pat::Bind { sub, .. } => {
                 if vars.lookup(cur).is_some() {
                     return Err(ContractViolation::MalformedBody);
@@ -189,7 +191,7 @@ fn collect_pat_bindings(
             }
             Pat::Ref { inner, .. } => push(inner)?,
             Pat::Tuple { elems, .. } => {
-                let list = body.pat_list(elems).map_err(|_| ContractViolation::MalformedBody)?;
+                let list = body.pat_list(elems).map_err(ContractViolation::BodyRead)?;
                 for &child in list.iter().rev() {
                     push(child)?;
                 }
@@ -462,16 +464,23 @@ fn encode_eq(lhs: LinTerm, rhs: LinTerm) -> Option<OctConstraint> {
     }
 }
 
+fn constraint_growth<T>(failure: Refused<T>) -> FormalError {
+    match failure.why {
+        AllocFailure::CapacityOverflow { .. } => FormalError::SizeOverflow,
+        AllocFailure::Refused { .. } => FormalError::AllocFailure,
+    }
+}
+
 /// Extracts atomic [`OctConstraint`]s from a boolean contract expression (`&&`, `<`, `<=`, `>`,
 /// `>=`, `==`).
-fn extract_constraints<'a>(
+fn extract_constraints(
     body: &BodyView<'_>,
     expr: ExprId,
     vars: &VarMap,
     int_lit: &impl Fn(ExprId) -> Option<i64>,
-    out: &mut Vec<(ExprId, OctConstraint), Alloc<'a>>,
+    out: &mut Vec<(ExprId, OctConstraint)>,
     start_depth: usize,
-) -> Result<(), ContractViolation> {
+) -> Result<(), ContractViolation> using alloc: Alloc<'_> {
     let mut stack = [(expr, start_depth); MAX_WORKLIST_ITEMS];
     let mut top: usize = 1;
     let mut budget = MAX_WORKLIST_ITEMS;
@@ -489,7 +498,7 @@ fn extract_constraints<'a>(
             Ok(())
         };
         let unsupported = ContractViolation::UnsupportedClause { expr: cur };
-        let node = body.expr(cur).map_err(|_| ContractViolation::MalformedBody)?;
+        let node = body.expr(cur).map_err(ContractViolation::BodyRead)?;
         match pure_expr(node).ok_or(unsupported)? {
             PureExpr::Paren(inner) => push(inner)?,
             PureExpr::Binary(BinOp::And, lhs, rhs) => {
@@ -512,7 +521,7 @@ fn extract_constraints<'a>(
                 if out.len() >= usize::from(u16::MAX) {
                     return Err(FormalError::SizeOverflow.into());
                 }
-                out.push((cur, constraint.ok_or(unsupported)?));
+                out.try_push((cur, constraint.ok_or(unsupported)?)).map_err(constraint_growth)?;
             }
             PureExpr::Integer | PureExpr::Local(_) | PureExpr::Neg(_) => return Err(unsupported),
         }
@@ -589,9 +598,10 @@ pub fn verify_contract_clauses<'a>(
         });
     }
 
-    let requires_count = u16::try_from(requires.len()).map_err(|_| FormalError::SizeOverflow)?;
-    let ensures_count = u16::try_from(ensures.len()).map_err(|_| FormalError::SizeOverflow)?;
-    let elided_bounds_checks = u16::try_from(wire_checks.len()).map_err(|_| FormalError::SizeOverflow)?;
+    let count = |len: usize| u16::try_from(len).map_err(|_: core::num::TryFromIntError| FormalError::SizeOverflow);
+    let requires_count = count(requires.len())?;
+    let ensures_count = count(ensures.len())?;
+    let elided_bounds_checks = count(wire_checks.len())?;
     BrandedAlloc::scope(alloc, |ba| {
         let mut oct = LinearGuard::new(Octagon::top(var_count, ba)?, |o: Octagon<'_>| o.drop_with(ba));
 
@@ -692,10 +702,10 @@ pub fn verify_body_contracts<'a>(
         collect_pat_bindings(body, p, &mut vars, 0)?;
     }
 
-    let root = body.expr(body.root).map_err(|_| ContractViolation::MalformedBody)?;
+    let root = body.expr(body.root).map_err(ContractViolation::BodyRead)?;
     let (root_stmts, root_tail): (&[StmtId], Option<ExprId>) =
         if let Expr::Block { stmts, tail, .. } = root {
-            (body.stmt_list(stmts).map_err(|_| ContractViolation::MalformedBody)?, tail)
+            (body.stmt_list(stmts).map_err(ContractViolation::BodyRead)?, tail)
         } else {
             (&[], Some(body.root))
         };
@@ -707,15 +717,15 @@ pub fn verify_body_contracts<'a>(
     }
 
     // 2. Lower `requires(...)` clauses into octagonal constraints.
-    let mut req_constraints: Vec<(ExprId, OctConstraint), Alloc<'a>> = Vec::new_in(alloc);
+    let mut req_constraints = crate::scratch_vec::<(ExprId, OctConstraint)>(alloc);
     for &req_expr in body.requires {
-        extract_constraints(body, req_expr, &vars, &int_lit, &mut req_constraints, 0)?;
+        with alloc = alloc { extract_constraints(body, req_expr, &vars, &int_lit, &mut req_constraints, 0) }?;
     }
 
     // Reserve the return slot after requires, preserving the variable order used by wire checks.
     let ret_var = match body.ensures_ret {
         Some(pat) => {
-            let pattern = body.pat(pat).map_err(|_| ContractViolation::MalformedBody)?;
+            let pattern = body.pat(pat).map_err(ContractViolation::BodyRead)?;
             let Pat::Bind { sub: None, ann, .. } = pattern else {
                 return Err(ContractViolation::MalformedBody);
             };
@@ -728,20 +738,20 @@ pub fn verify_body_contracts<'a>(
     };
 
     // Postconditions see parameters and the result, never body-local bindings.
-    let mut ens_constraints: Vec<(ExprId, OctConstraint), Alloc<'a>> = Vec::new_in(alloc);
+    let mut ens_constraints = crate::scratch_vec::<(ExprId, OctConstraint)>(alloc);
     for &ens_expr in body.ensures {
-        extract_constraints(body, ens_expr, &vars, &int_lit, &mut ens_constraints, 0)?;
+        with alloc = alloc { extract_constraints(body, ens_expr, &vars, &int_lit, &mut ens_constraints, 0) }?;
     }
 
     // 3. Lower straight-line `let x = expr;` assignments + return value binding.
-    let mut assigns: Vec<OctAssign, Alloc<'a>> = Vec::new_in(alloc);
+    let mut assigns = crate::scratch_vec::<OctAssign>(alloc);
     for &sid in root_stmts {
         let unsupported = ContractViolation::UnsupportedBodyStmt { stmt: sid };
-        let stmt = body.stmt(sid).map_err(|_| ContractViolation::MalformedBody)?;
+        let stmt = body.stmt(sid).map_err(ContractViolation::BodyRead)?;
         let Stmt::Let { pat, init: Some(init), else_: None, .. } = stmt else {
             return Err(unsupported);
         };
-        let pattern = body.pat(pat).map_err(|_| ContractViolation::MalformedBody)?;
+        let pattern = body.pat(pat).map_err(ContractViolation::BodyRead)?;
         let Pat::Bind { sub: None, ann, .. } = pattern else {
             return Err(unsupported);
         };
@@ -749,14 +759,14 @@ pub fn verify_body_contracts<'a>(
             return Err(unsupported);
         }
         let term = extract_lin_term(body, init, &vars, &int_lit, 0, ret_var).ok_or(unsupported)?;
-        assigns.push(lin_term_to_assign(vars.intern(pat)?, term));
+        with alloc = alloc { assigns.try_push(lin_term_to_assign(vars.intern(pat)?, term)) }.map_err(constraint_growth)?;
     }
     // Even an unbound return value can mutate a variable mentioned by an ensures clause.
     if let Some(expr) = root_tail {
         let term = extract_lin_term(body, expr, &vars, &int_lit, 0, ret_var)
             .ok_or(ContractViolation::UnsupportedTail { expr })?;
         if let Some(dst) = ret_var {
-            assigns.push(lin_term_to_assign(dst, term));
+            with alloc = alloc { assigns.try_push(lin_term_to_assign(dst, term)) }.map_err(constraint_growth)?;
         }
     }
 
@@ -1002,12 +1012,16 @@ mod tests {
         body.stmt_lists = &[];
         assert_eq!(
             verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
-            Err(ContractViolation::MalformedBody),
+            Err(ContractViolation::BodyRead(crate::CheckError::Malformed(
+                crate::Malformed::List { column: "stmt_lists", start: 0, len: 1 },
+            ))),
         );
         body.root = ExprId(u32::MAX);
         assert_eq!(
             verify_body_contracts(&body, |_| Some(0), &[], h.alloc()),
-            Err(ContractViolation::MalformedBody),
+            Err(ContractViolation::BodyRead(crate::CheckError::Malformed(
+                crate::Malformed::Expr(body.root),
+            ))),
         );
     }
 

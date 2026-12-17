@@ -239,7 +239,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 Step::Combine { expr, count, check_ty } => {
-                    let count = usize::try_from(count).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                    let count = crate::u32_to_usize(count);
                     if count == 0 {
                         val_marks.push(val_pool.len());
                         continue;
@@ -698,7 +698,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                 let list = self.body.expr_list(elems)?;
-                let count = u32::try_from(list.len()).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                let count = elems.len;
                 steps.push(Step::Combine { expr: e, count, check_ty: true });
                 for &x in list.iter().rev() {
                     steps.push(Step::Eval { expr: x, as_place_write: false });
@@ -711,7 +711,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                 let inits = self.body.field_init_list(fields)?;
                 let base_expr = base.expr();
-                let count = u32::try_from(inits.len()).map_err(|_| CheckError::Limit(Limit::Steps))?
+                let count = fields.len
                     .checked_add(u32::from(base_expr.is_some())).ok_or(CheckError::Limit(Limit::Steps))?;
                 steps.push(Step::Combine { expr: e, count, check_ty: true });
                 if let Some(b) = base_expr {

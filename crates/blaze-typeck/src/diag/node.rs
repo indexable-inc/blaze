@@ -249,7 +249,7 @@ impl Sketch<'_, '_, '_, '_> {
             if i > 0 {
                 self.out.write_str("::")?;
             }
-            if i == SKETCH_NODES as usize {
+            if i == crate::u32_to_usize(SKETCH_NODES) {
                 return self.out.write_str("..");
             }
             self.name(seg.name)?;

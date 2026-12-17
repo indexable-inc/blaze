@@ -1,6 +1,7 @@
 //! Rebuild sparse rows from their runtime owners. A placeholder has a type, but none
 //! of the operations, adjustments or place information of the erased block.
 
+use blaze_own::blaze_int::idx;
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Soa, Vec};
 
@@ -70,7 +71,7 @@ impl Types<'_, '_> {
                     if let PNode::Record(schema, _) = node {
                         if let Some(names) = self.src.record_names(schema) {
                             self.dst.register_record_schema(schema, names)
-                                .map_err(|_| CheckError::Limit(Limit::Table))?;
+                                .map_err(|crate::portable::Full| CheckError::Limit(Limit::Table))?;
                         }
                     }
                     if let PNode::Future(ref mut block, ..) = node {
@@ -79,17 +80,17 @@ impl Types<'_, '_> {
                     }
                     if let PNode::Closure { owner, ref mut ordinal, .. } = node {
                         if owner == self.owner {
-                            *ordinal = self.closures.get(*ordinal as usize).copied().flatten()
+                            *ordinal = self.closures.get(idx(*ordinal)).copied().flatten()
                                 .ok_or(CheckError::Malformed(Malformed::UnseenBodyType { node: at.0 }))?;
                         }
                     }
                     if let PNode::Coroutine { owner, ref mut ordinal, .. } = node {
                         if owner == self.owner {
                             let new = if *ordinal >= CLOSURE_BASE {
-                                self.closures.get((*ordinal - CLOSURE_BASE) as usize).copied().flatten()
+                                self.closures.get(idx(*ordinal - CLOSURE_BASE)).copied().flatten()
                                     .and_then(|n: u32| CLOSURE_BASE.checked_add(n))
                             } else {
-                                self.blocks.get(*ordinal as usize).copied().flatten()
+                                self.blocks.get(idx(*ordinal)).copied().flatten()
                             };
                             *ordinal = new.ok_or(CheckError::Malformed(Malformed::UnseenBodyType { node: at.0 }))?;
                         }
@@ -203,7 +204,7 @@ pub(super) fn compact<'a>(
     };
     for (i, expr) in map.exprs.iter().enumerate() {
         if expr.is_some() {
-            let old = ExprId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let old = ExprId(crate::table_index(i)?);
             let ty = if map.units.binary_search(&old).is_ok() {
                 types.dst.intern(PNode::Tuple(List::EMPTY))?
             } else {
@@ -214,7 +215,7 @@ pub(super) fn compact<'a>(
     }
     for (i, pat) in map.pats.iter().enumerate() {
         if pat.is_some() {
-            let old = PatId(u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let old = PatId(crate::table_index(i)?);
             out.pat_ty.push(types.ty(*checked.pat_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?);
             out.local_ty.push(types.ty(*checked.local_ty.get(i).ok_or(CheckError::Malformed(Malformed::Pat(old)))?)?);
         }
@@ -266,12 +267,12 @@ pub(super) fn compact<'a>(
     }
     for (&old, &binding, &start, &len, &kind, &ty) in checked.capture_places.iter() {
         if let (Some(e), Some(p)) = (map.operation(old)?, map.pat(binding)?) {
-            let new_start = u32::try_from(out.capture_projs.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let new_start = crate::table_index(out.capture_projs.len())?;
             new_start.checked_add(len).ok_or(CheckError::Limit(Limit::Table))?;
             let bad = CheckError::Malformed(Malformed::List { column: "capture_projs", start, len });
             let end = start.checked_add(len).ok_or(bad)?;
             for i in start..end {
-                let (&proj, &variant, &field, &after) = checked.capture_projs.get(i as usize).ok_or(bad)?;
+                let (&proj, &variant, &field, &after) = checked.capture_projs.get(idx(i)).ok_or(bad)?;
                 out.capture_projs.push((proj, variant, field, types.ty(after)?));
             }
             out.capture_places.push((e, p, new_start, len, kind, types.ty(ty)?));

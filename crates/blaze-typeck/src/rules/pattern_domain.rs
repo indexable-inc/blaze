@@ -70,6 +70,10 @@ pub enum DomainSyntaxError {
     InvalidSemver,
     InvalidIpv4Cidr,
     TooManyBranches { max: usize },
+    NumberOutOfRange { negative: bool },
+    SemverPartOverflow,
+    InvalidIpv4Address,
+    InvalidIpv4Prefix,
 }
 
 /// Typed failure returned by [`PatternDomainCheck`].
@@ -85,6 +89,7 @@ pub enum DomainCheckError {
     DuplicateProof { law_name: TextHead<64> },
     /// The explicit allocator could not grow the coverage or report tables.
     AllocFailed,
+    Allocation(crate::AllocationCause),
 }
 
 impl From<DomainSyntaxError> for DomainCheckError {
@@ -318,16 +323,16 @@ impl PatternDomainCheck {
             return Err(DomainCheckError::RequiresBlazeEdition);
         }
         let universe = D::parse(universe_src)?;
-        let mut arms: Vec<D::Pat, Alloc<'a>> = Vec::new_in(alloc);
+        let mut arms = crate::scratch_vec::<D::Pat>(alloc);
         let mut dead_arms: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
         for (i, &src) in arm_patterns.iter().enumerate() {
             let arm = D::parse(src)?;
             // The generic interface has no intersection operation. Both complete
             // coverage of the arm and exhaustion of the universe prove shadowing.
             if D::missing_witness(&arm, &arms).is_none() || D::missing_witness(&universe, &arms).is_none() {
-                dead_arms.try_push(i).map_err(|_| DomainCheckError::AllocFailed)?;
+                dead_arms.try_push(i).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
             }
-            arms.try_push(arm).map_err(|_| DomainCheckError::AllocFailed)?;
+            with alloc = alloc { arms.try_push(arm) }.map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
         }
         let missing_witness = D::missing_witness(&universe, &arms);
         let exhaustive = missing_witness.is_none();
@@ -377,9 +382,9 @@ impl PatternDomainCheck {
                         ZirProofKind::Expr(_) => LawDischargeKind::Expr,
                     };
                     discharged.try_push(DischargedLaw { law_name: TextHead::of(law.name), kind })
-                        .map_err(|_| DomainCheckError::AllocFailed)?;
+                        .map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
                 } else {
-                    missing_laws.try_push(TextHead::of(law.name)).map_err(|_| DomainCheckError::AllocFailed)?;
+                    missing_laws.try_push(TextHead::of(law.name)).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
                 }
             }
         }
@@ -482,9 +487,9 @@ where
             lo <= hi && gap(Interval { lo, hi }, &covered).is_some()
         }));
         if !live {
-            dead.try_push(i).map_err(|_| DomainCheckError::AllocFailed)?;
+            dead.try_push(i).map_err(|r| DomainCheckError::Allocation(r.why.into()))?;
         } else {
-            covered.try_extend_from_slice(arm).map_err(|_| DomainCheckError::AllocFailed)?;
+            covered.try_extend_from_slice(arm).map_err(|cause| DomainCheckError::Allocation(cause.into()))?;
             covered.as_mut_slice().sort_unstable();
             covered.dedup_by(|next, prev| {
                 if next.lo <= prev.hi {
@@ -504,7 +509,14 @@ fn parse_i64(s: &str) -> Result<i64, DomainSyntaxError> {
     if t.is_empty() {
         return Err(DomainSyntaxError::InvalidNumber);
     }
-    t.parse::<i64>().map_err(|_| DomainSyntaxError::InvalidNumber)
+    t.parse::<i64>().map_err(|error| {
+        use core::num::IntErrorKind;
+        if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
+            DomainSyntaxError::NumberOutOfRange { negative: t.starts_with('-') }
+        } else {
+            DomainSyntaxError::InvalidNumber
+        }
+    })
 }
 
 fn parse_int_pat(src: &str) -> Result<Parsed<i64>, DomainSyntaxError> {
@@ -572,7 +584,8 @@ fn parse_u32_part(s: &str) -> Result<u32, DomainSyntaxError> {
     if b.is_empty() || (b.len() > 1 && b.first() == Some(&b'0')) || !b.iter().all(|c| c.is_ascii_digit()) {
         return Err(DomainSyntaxError::InvalidSemver);
     }
-    s.parse::<u32>().map_err(|_| DomainSyntaxError::InvalidSemver)
+    // Nonempty ASCII digits were proved above, so only overflow remains.
+    s.parse::<u32>().map_err(|_: core::num::ParseIntError| DomainSyntaxError::SemverPartOverflow)
 }
 
 fn parse_sem_parts(raw: &str) -> Result<(u32, Option<u32>, Option<u32>), DomainSyntaxError> {
@@ -706,14 +719,14 @@ fn parse_cidr_one(raw: &str) -> Result<Interval<u32>, DomainSyntaxError> {
     let Some((ip_str, pref_str)) = s.split_once('/') else {
         return Err(DomainSyntaxError::InvalidIpv4Cidr);
     };
-    let ip: Ipv4Addr = ip_str.parse().map_err(|_| DomainSyntaxError::InvalidIpv4Cidr)?;
+    let ip: Ipv4Addr = ip_str.parse().map_err(|_: core::net::AddrParseError| DomainSyntaxError::InvalidIpv4Address)?;
     let pb = pref_str.as_bytes();
     if pb.is_empty() || (pb.len() > 1 && pb.first() == Some(&b'0')) || !pb.iter().all(|b| b.is_ascii_digit()) {
-        return Err(DomainSyntaxError::InvalidIpv4Cidr);
+        return Err(DomainSyntaxError::InvalidIpv4Prefix);
     }
-    let prefix: u8 = pref_str.parse().map_err(|_| DomainSyntaxError::InvalidIpv4Cidr)?;
+    let prefix: u8 = pref_str.parse().map_err(|_: core::num::ParseIntError| DomainSyntaxError::InvalidIpv4Prefix)?;
     if prefix > 32 {
-        return Err(DomainSyntaxError::InvalidIpv4Cidr);
+        return Err(DomainSyntaxError::InvalidIpv4Prefix);
     }
     let raw_addr = u32::from_be_bytes(ip.octets());
     let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
@@ -741,6 +754,15 @@ mod tests {
 
     fn blaze_ext() -> Extensions {
         BlazeEdition::Blaze2026_11.default_extensions()
+    }
+
+    #[test]
+    fn domain_parse_errors_identify_the_failed_component() {
+        assert_eq!(parse_i64("bad"), Err(DomainSyntaxError::InvalidNumber));
+        assert_eq!(parse_i64("-9223372036854775809"), Err(DomainSyntaxError::NumberOutOfRange { negative: true }));
+        assert_eq!(parse_u32_part("4294967296"), Err(DomainSyntaxError::SemverPartOverflow));
+        assert!(matches!(parse_cidr_one("256.0.0.1/8"), Err(DomainSyntaxError::InvalidIpv4Address)));
+        assert!(matches!(parse_cidr_one("127.0.0.1/33"), Err(DomainSyntaxError::InvalidIpv4Prefix)));
     }
 
     #[test]
@@ -955,23 +977,18 @@ mod tests {
             {
                 let view = file.view();
 
-                let trait_idx = (0..view.item_kind.len())
-                    .find(|&i| view.item_kind[i] == ItemKind::Trait as u8)
-                    .unwrap();
-                let mut impls = [0usize; 2];
-                let mut impl_n = 0usize;
-                for i in 0..view.item_kind.len() {
-                    if view.item_kind[i] == ItemKind::Impl as u8 {
-                        impls[impl_n] = i;
-                        impl_n += 1;
-                    }
-                }
-                assert_eq!(impl_n, 2);
+                let item = |i| ItemIdx(u32::try_from(i).expect("fixture item index"));
+                let trait_idx = item(view.item_kind.iter().position(|&kind| kind == ItemKind::Trait.byte()).expect("trait"));
+                let mut impls = view.item_kind.iter().enumerate()
+                    .filter_map(|(i, &kind)| (kind == ItemKind::Impl.byte()).then(|| item(i)));
+                let semver = impls.next().expect("SemverDomain impl");
+                let unproven = impls.next().expect("UnprovenDomain impl");
+                assert_eq!(impls.next(), None);
 
                 let ok = PatternDomainCheck::check_trait_impl_laws(
                     view,
-                    ItemIdx(trait_idx as u32),
-                    ItemIdx(impls[0] as u32),
+                    trait_idx,
+                    semver,
                     alloc,
                 )
                 .expect("check SemverDomain laws");
@@ -981,8 +998,8 @@ mod tests {
 
                 let incomplete = PatternDomainCheck::check_trait_impl_laws(
                     view,
-                    ItemIdx(trait_idx as u32),
-                    ItemIdx(impls[1] as u32),
+                    trait_idx,
+                    unproven,
                     alloc,
                 )
                 .expect("check UnprovenDomain laws");

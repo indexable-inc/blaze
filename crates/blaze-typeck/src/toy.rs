@@ -95,6 +95,7 @@ impl ToyWorld {
         let sig_output = field_pty(&mut sig, output)?;
         let mut adts = Vec::new_in(TestHeap);
         for (i, s) in structs.iter().enumerate() {
+            let i = crate::table_index(i)?;
             let mut t = PortableTys::new_in(blaze_own::testing::heap().alloc());
             let mut fields = Vec::new_in(TestHeap);
             for &(name, f) in s.fields.iter() {
@@ -102,13 +103,13 @@ impl ToyWorld {
             }
             let mut variants = Vec::new_in(TestHeap);
             variants.push(Variant {
-                key: struct_key(i as u32),
-                name: Name(i as u64),
+                key: struct_key(i),
+                name: Name(u64::from(i)),
                 ctor: CtorKind::Braces,
                 is_cold: false,
-                fields: List { start: 0, len: fields.len() as u32 },
+                fields: List { start: 0, len: crate::table_index(fields.len())? },
             });
-            adts.push((struct_key(i as u32), AdtAnswer { variants, fields, types: to_owned(t) }));
+            adts.push((struct_key(i), AdtAnswer { variants, fields, types: to_owned(t) }));
         }
         Ok(ToyWorld {
             owner: ItemKey(1),
@@ -224,8 +225,8 @@ impl World for ToyWorld {
             [n] => self
                 .adts
                 .iter()
-                .position(|(_, a)| a.variants[0].name == *n)
-                .map(|i| PathRes { def: Def::Adt(struct_key(i as u32)), consumed: 1 })
+                .find(|(_, a)| a.variants.first().is_some_and(|v| v.name == *n))
+                .map(|(key, _)| PathRes { def: Def::Adt(*key), consumed: 1 })
                 .ok_or(crate::path_miss::PathMiss::FIRST),
             _ => Err(crate::path_miss::PathMiss::Whole),
         })

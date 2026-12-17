@@ -116,11 +116,11 @@ impl TermCx<'_> {
         self.arena.rollback_to(s.ty);
         self.probes.truncate(s.probes);
         for &(_, v) in self.re_log.iter().skip(s.re_log).rev() {
-            let Some(class) = self.re_binds.get_mut(v as usize) else { continue };
+            let Some(class) = self.re_binds.get_mut(crate::u32_to_usize(v)) else { continue };
             let Some(link) = class.link.take() else { continue };
             let size = class.size;
             if let RegionKind::Var(root) = self.arena.tys.region_kind(link) {
-                if let Some(parent) = self.re_binds.get_mut(root as usize) {
+                if let Some(parent) = self.re_binds.get_mut(crate::u32_to_usize(root)) {
                     parent.size = parent.size.saturating_sub(size);
                 }
             }
@@ -432,7 +432,7 @@ impl<'a> Terms<'a> {
             }
             if let K::Infer(v) = kind {
                 let Some(id) = var_of_index(v.index) else { return Err(sort(t.0, Met::Nothing)) };
-                if id.index as usize >= self.cx.vars.var_count(id.kind) {
+                if crate::u32_to_usize(id.index) >= self.cx.vars.var_count(id.kind) {
                     return Err(sort(t.0, Met::Nothing));
                 }
             }
@@ -453,9 +453,9 @@ impl<'a> Terms<'a> {
             return Ok(root);
         }
         let alloc = self.cx.tys.allocator();
-        let mut work = Vec::new_in(alloc);
+        let mut work = crate::scratch_vec(alloc);
         let mut seen = blaze_hash::HashSet::new_in(alloc);
-        work.push(t);
+        with alloc = alloc { work.push(t); }
         while let Some(term) = work.pop() {
             if !seen.insert(term.0) {
                 continue;
@@ -467,23 +467,23 @@ impl<'a> Terms<'a> {
             // Solver constants omit the arena's value type.
             if let Some(c) = n.as_const() {
                 if let ConstKind::Value(ty, _) = self.cx.tys.const_kind(c) {
-                    work.push(STy(ty.node().bits()));
+                    with alloc = alloc { work.push(STy(ty.node().bits())); }
                 }
             }
             let children = s::children(self.kind(term));
             match children {
                 Children::None => {}
-                Children::One(x) => work.push(x),
+                Children::One(x) => with alloc = alloc { work.push(x); },
                 Children::Two(x, y) => {
-                    work.push(x);
-                    work.push(y);
+                    with alloc = alloc { work.push(x); }
+                    with alloc = alloc { work.push(y); }
                 }
                 Children::List(l) | Children::ListThen(l, _) => {
                     for i in 0..l.len {
-                        work.push(self.list_get(l, i));
+                        with alloc = alloc { work.push(self.list_get(l, i)); }
                     }
                     if let Children::ListThen(_, x) = children {
-                        work.push(x);
+                        with alloc = alloc { work.push(x); }
                     }
                 }
             }
@@ -581,14 +581,14 @@ impl<'a> Terms<'a> {
         if self.cx.tys.node_flags(io.node()).outer_binder() != 0 {
             let alloc = self.cx.tys.allocator();
             let mut seen = blaze_hash::HashSet::new_in(alloc);
-            let mut work = Vec::new_in(alloc);
+            let mut work = crate::scratch_vec(alloc);
             let sig = self.slist(io);
             // Count scheduled edges as well as distinct nodes. Nested binders
             // can reach the same DAG node at many different depths.
             let limit = || SolveError::Limit(blaze_solve::error::Limit::Walk);
-            let mut fuel = blaze_solve::fold::MAX_WALK.checked_sub(sig.len as usize).ok_or_else(limit)?;
+            let mut fuel = blaze_solve::fold::MAX_WALK.checked_sub(crate::u32_to_usize(sig.len)).ok_or_else(limit)?;
             for i in 0..sig.len {
-                work.push((self.list_get(sig, i), 0u32));
+                with alloc = alloc { work.push((self.list_get(sig, i), 0u32)); }
             }
             while let Some((t, depth)) = work.pop() {
                 if !self.cx.tys.node_flags(self.node(t)?).escapes(depth) || !seen.insert((t.0, depth)) {
@@ -602,7 +602,7 @@ impl<'a> Terms<'a> {
                             return Err(SolveError::Limit(blaze_solve::error::Limit::Arena));
                         }
                         count = count.max(u16::try_from(index + 1)
-                            .map_err(|_| SolveError::Limit(blaze_solve::error::Limit::Arena))?);
+                            .map_err(|_: core::num::TryFromIntError| SolveError::Limit(blaze_solve::error::Limit::Arena))?);
                     }
                 }
                 let next = depth.checked_add(u32::from(matches!(k, K::FnPtr(..) | K::ExTrait(..) | K::ExProj(..))))
@@ -612,21 +612,21 @@ impl<'a> Terms<'a> {
                     Children::None => {}
                     Children::One(x) => {
                         fuel = fuel.checked_sub(1).ok_or_else(limit)?;
-                        work.push((x, next));
+                        with alloc = alloc { work.push((x, next)); }
                     }
                     Children::Two(x, y) => {
                         fuel = fuel.checked_sub(2).ok_or_else(limit)?;
-                        work.push((x, next));
-                        work.push((y, next));
+                        with alloc = alloc { work.push((x, next)); }
+                        with alloc = alloc { work.push((y, next)); }
                     }
                     Children::List(l) | Children::ListThen(l, _) => {
-                        fuel = fuel.checked_sub(l.len as usize).ok_or_else(limit)?;
+                        fuel = fuel.checked_sub(crate::u32_to_usize(l.len)).ok_or_else(limit)?;
                         for i in 0..l.len {
-                            work.push((self.list_get(l, i), next));
+                            with alloc = alloc { work.push((self.list_get(l, i), next)); }
                         }
                         if let Children::ListThen(_, x) = children {
                             fuel = fuel.checked_sub(1).ok_or_else(limit)?;
-                            work.push((x, next));
+                            with alloc = alloc { work.push((x, next)); }
                         }
                     }
                 }
@@ -654,7 +654,7 @@ impl<'a> Terms<'a> {
     /// Keep placeholder universes visible to subsequent fresh variables.
     /// Apply the same bound as canonical decode before walking intervening levels.
     fn enter_universe(&mut self, u: u32) -> Result<Universe, SolveError> {
-        if u as usize > blaze_solve::fold::MAX_WALK {
+        if crate::u32_to_usize(u) > blaze_solve::fold::MAX_WALK {
             return Err(SolveError::Limit(blaze_solve::error::Limit::Walk));
         }
         while self.cx.vars.universe().0 < u {
@@ -773,7 +773,7 @@ impl<'a> Terms<'a> {
         // Links always join distinct roots. No path compression across snapshots.
         for _ in 0..self.cx.re_binds.len() {
             let RegionKind::Var(v) = self.cx.tys.region_kind(r) else { break };
-            let Some(next) = self.cx.re_binds.get(v as usize).and_then(|class| class.link) else { break };
+            let Some(next) = self.cx.re_binds.get(crate::u32_to_usize(v)).and_then(|class| class.link) else { break };
             r = next;
         }
         r
@@ -786,7 +786,7 @@ impl<'a> Terms<'a> {
         let b = self.resolve_region(b);
         for r in [a, b] {
             if let Var(v) = self.cx.tys.region_kind(r) {
-                if v as usize >= self.cx.vars.var_count(VarKind::Region) {
+                if crate::u32_to_usize(v) >= self.cx.vars.var_count(VarKind::Region) {
                     return false;
                 }
             }
@@ -804,7 +804,7 @@ impl<'a> Terms<'a> {
                 // smaller tree to the larger one without snapshot-unsafe compression.
                 let ux = self.cx.vars.region_universe(x);
                 let uy = self.cx.vars.region_universe(y);
-                let size = |v: u32| self.cx.re_binds.get(v as usize).map_or(1, |c| c.size);
+                let size = |v: u32| self.cx.re_binds.get(crate::u32_to_usize(v)).map_or(1, |c| c.size);
                 if ux < uy || (ux == uy && size(x) > size(y)) {
                     (y, a)
                 } else {
@@ -826,8 +826,8 @@ impl<'a> Terms<'a> {
             (Var(v), Static | EarlyParam(_) | LateParam(..)) => (v, b),
             (Static | EarlyParam(_) | LateParam(..), Var(v)) => (v, a),
         };
-        let i = v as usize;
-        let root = if let Var(r) = self.cx.tys.region_kind(value) { Some(r as usize) } else { None };
+        let i = crate::u32_to_usize(v);
+        let root = if let Var(r) = self.cx.tys.region_kind(value) { Some(crate::u32_to_usize(r)) } else { None };
         let last = i.max(root.unwrap_or(i));
         if self.cx.re_binds.len() <= last {
             let Some(len) = last.checked_add(1) else { return false };
@@ -1268,7 +1268,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             SVarKind::Region => VarKind::Region,
             SVarKind::Const => VarKind::Const,
         };
-        if self.cx.vars.var_count(table) > (u32::MAX / 8) as usize {
+        if self.cx.vars.var_count(table) > crate::u32_to_usize(u32::MAX / 8) {
             return Err(SolveError::Limit(blaze_solve::error::Limit::Arena));
         }
         let n = match kind {
@@ -1322,7 +1322,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 return var_index(VarId { kind: VarKind::Region, index });
             }
         }
-        (i as usize).checked_sub(regions)
+        crate::u32_to_usize(i).checked_sub(regions)
             .and_then(|at| self.cx.vars.bindings().get(at))
             .copied()
             .map_or(u32::MAX, var_index)
@@ -1415,9 +1415,9 @@ fn wake_cursor_sees_interleaved_region_and_type_bindings() -> Result<(), SolveEr
     assert!(terms.unify(t, bool_ty, Relate::Structural, &mut deferred)?);
     assert!(terms.unify(s, static_r, Relate::Structural, &mut deferred)?);
     assert_eq!(terms.bindings_len(), 3);
-    for (i, term) in [r, t, s].into_iter().enumerate() {
+    for (i, term) in (0u32..).zip([r, t, s]) {
         let K::Infer(v) = terms.kind(term) else { panic!("expected an unresolved kind") };
-        assert_eq!(terms.binding(i as u32), v.index);
+        assert_eq!(terms.binding(i), v.index);
     }
     terms.cx.rollback_to(probe);
     assert_eq!(terms.bindings_len(), 1);

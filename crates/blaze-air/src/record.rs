@@ -9,6 +9,7 @@ use blaze_lir::func::{
     Head, InlinedRec, IntrinsicRec, LirTablesView, MemAttrsRec, ParamFactsRec, ParamRec,
     RangeRec, RefRec, SigRec, SlotRec, VarRec,
 };
+use blaze_own::blaze_int::{Int, idx};
 use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
 
 use super::{BZAIR_MAGIC, BZAIR_VERSION, air_lir_columns, record_flags, valid_lir};
@@ -87,7 +88,7 @@ impl<'a> Layout<'a> {
         if field.is_empty() {
             return (field.offset == 0).then_some(());
         }
-        let at = Verified::at(field).checked_sub(field.offset.unsigned_abs() as usize)?;
+        let at = Verified::at(field).checked_sub(idx(field.offset.unsigned_abs()))?;
         (field.offset < 0 && self.place::<T>(field.count())? == at).then_some(())
     }
 
@@ -128,7 +129,7 @@ macro_rules! lir_meta_record {
                 let mut fields = FieldOffsets::new(size_of::<Head>());
                 out.push(&Self {
                     head: tables.head,
-                    $($name: $name.slice(at + fields.next::<Slice<$ty>>() as u64),)*
+                    $($name: $name.slice(at + fields.next::<Slice<$ty>>().widen_to::<u64>()),)*
                 })
             }
 
@@ -240,6 +241,7 @@ enum Ty {
     MutNewtypeRef(u32),
 }
 
+// Keep the enum declaration and the byte decoder in wire order together.
 macro_rules! opcodes {
     ($($op:ident,)*) => {
         /// Operands live in `extra`, addressed by the corresponding `data` entry.
@@ -252,8 +254,8 @@ macro_rules! opcodes {
 
         impl Op {
             fn from_byte(byte: u8) -> Option<Self> {
-                $(if byte == Self::$op as u8 { return Some(Self::$op); })*
-                None
+                const OPS: &[Op] = &[$(Op::$op,)*];
+                OPS.get(usize::from(byte)).copied()
             }
         }
     };
@@ -508,7 +510,7 @@ pub(super) fn open_stage_b_record(bytes: &[u8]) -> Result<OpenAirRecord<'_>, Air
         places: field!(root, AirRecord, places).items().as_slice(),
     };
     // LIR uses zero for no source location and one-based span indices otherwise.
-    if columns.locs.iter().any(|&loc| loc as usize > tables.spans.len()) {
+    if columns.locs.iter().any(|&loc| idx(loc) > tables.spans.len()) {
         return Err(AirRecordError::Invalid("location"));
     }
     columns.check_wire(root.return_ty)?;
@@ -538,14 +540,14 @@ impl OpenAirRecord<'_> {
         }
         // Establish the search order before resolving even the first branch.
         if self.block_starts.iter().zip(self.block_starts.iter().skip(1)).any(|(a, b)| a >= b)
-            || !matches!(self.block_starts.last(), Some(&last) if (last as usize) < count)
+            || !matches!(self.block_starts.last(), Some(&last) if idx(last) < count)
         {
             return Err(AirRecordError::Invalid("block extent"));
         }
         let mut offset = 0usize;
         for (block, &start) in self.block_starts.iter().enumerate() {
-            let start = start as usize;
-            let end = self.block_starts.get(block + 1).map_or(count, |&i| i as usize);
+            let start = idx(start);
+            let end = self.block_starts.get(block + 1).copied().map_or(count, idx);
             for inst in start..end {
                 let &byte = self.ops.get(inst).ok_or(AirRecordError::Invalid("column lengths"))?;
                 let op = Op::from_byte(byte).filter(|_| byte < 0x80)
@@ -553,7 +555,7 @@ impl OpenAirRecord<'_> {
                 if op.terminator() != (inst + 1 == end) {
                     return Err(AirRecordError::Invalid("block terminator"));
                 }
-                if self.data.get(inst).copied().map(|v| v as usize) != Some(offset)
+                if self.data.get(inst).copied().map(idx) != Some(offset)
                     || self.attrs.get(inst) != Some(&0)
                     || self.flags.get(inst) != Some(&0)
                 {
@@ -569,7 +571,7 @@ impl OpenAirRecord<'_> {
                     return Err(AirRecordError::Invalid("instruction type"));
                 }
                 for (&kind, &arg) in schema.iter().zip(args) {
-                    let index = arg as usize;
+                    let index = idx(arg);
                     let valid = match kind {
                         Arg::Immediate => true,
                         Arg::Place => index < self.places.len(),

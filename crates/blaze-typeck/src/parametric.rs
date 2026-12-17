@@ -13,33 +13,41 @@ const fn bit(index: usize) -> u64 {
     if index < 64 { 1u64 << index } else { 0 }
 }
 
-macro_rules! mask {
-    ($name:ident, $doc:literal) => {
-        #[doc = $doc]
-        #[must_use]
-        #[repr(transparent)]
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-        pub struct $name(u64);
+/// One bit per proved type parameter. Unrepresented slots are nominal.
+#[must_use]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ParametricBitMask(u64);
 
-        impl $name {
-            pub const fn from_raw(bits: u64) -> Self {
-                Self(bits)
-            }
-
-            pub const fn to_raw(self) -> u64 {
-                self.0
-            }
-
-            pub const fn contains(self, index: usize) -> bool {
-                self.0 & bit(index) != 0
-            }
-        }
-    };
+impl ParametricBitMask {
+    pub const fn from_raw(bits: u64) -> Self { Self(bits) }
+    pub const fn to_raw(self) -> u64 { self.0 }
+    pub const fn contains(self, index: usize) -> bool { self.0 & bit(index) != 0 }
 }
 
-mask!(ParametricBitMask, "One bit per proved type parameter. Unrepresented slots are nominal.");
-mask!(LayoutDependenceMask, "Parameters whose ABI layout can affect the result, including via calls.");
-mask!(NominalOptOutMask, "Parameters explicitly bounded by Nominal. These always retain identity.");
+/// Parameters whose ABI layout can affect the result, including via calls.
+#[must_use]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct LayoutDependenceMask(u64);
+
+impl LayoutDependenceMask {
+    pub const fn from_raw(bits: u64) -> Self { Self(bits) }
+    pub const fn to_raw(self) -> u64 { self.0 }
+    pub const fn contains(self, index: usize) -> bool { self.0 & bit(index) != 0 }
+}
+
+/// Parameters explicitly bounded by Nominal. These always retain identity.
+#[must_use]
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct NominalOptOutMask(u64);
+
+impl NominalOptOutMask {
+    pub const fn from_raw(bits: u64) -> Self { Self(bits) }
+    pub const fn to_raw(self) -> u64 { self.0 }
+    pub const fn contains(self, index: usize) -> bool { self.0 & bit(index) != 0 }
+}
 
 impl ParametricBitMask {
     /// Wire representation of the checked head column, in declaration order.
@@ -234,7 +242,7 @@ pub fn check_parametric_body(
     let invalid = (decl.required.0 | decl.nominal.0) & !valid;
     if invalid != 0 {
         return Err(ParametricViolation::ParamIndexOutOfRange {
-            param_index: invalid.trailing_zeros() as usize,
+            param_index: blaze_own::blaze_int::idx(invalid.trailing_zeros()),
         });
     }
     let ParametricBodyEvidence::Complete(uses) = evidence else {

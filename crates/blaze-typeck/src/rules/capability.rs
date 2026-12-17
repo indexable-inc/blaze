@@ -26,7 +26,7 @@ use blaze_ty::syscall_ty::{
 
 use crate::body::Pat;
 use crate::diag::At;
-use crate::error::{CheckError, Limit, Stop};
+use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::ids::{ExprId, ItemKey, Name};
 use crate::machine::Machine;
 use crate::portable::{PNode, PTy, PTys};
@@ -654,7 +654,7 @@ pub(crate) fn check_item_query_params_in<'a, W: World>(
     let mut path_buf: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
 
     for (idx, &param_ty) in sig.inputs.iter().enumerate() {
-        let param_index = u32::try_from(idx).map_err(|_| CheckError::Limit(Limit::Table))?;
+        let param_index = crate::table_index(idx)?;
         visited.clear();
         path_buf.clear();
         let mut hit: Option<Hit> = None;
@@ -788,11 +788,11 @@ fn walk_pty<'a, 't, W: World>(
                     PNode::Param(ix) => {
                         if let Some(s_idx) = subst {
                             let s = substs.get(s_idx).ok_or(CheckError::Limit(Limit::Frames))?;
-                            let arg_ix = usize::try_from(ix).map_err(|_| CheckError::Limit(Limit::Table))?;
+                            let arg_ix = crate::u32_to_usize(ix);
                             let Some(&arg_ty) = s.args.get(arg_ix) else {
                                 return Err(CheckError::Malformed(crate::Malformed::Param {
                                     index: ix,
-                                    args: u32::try_from(s.args.len()).map_err(|_| CheckError::Limit(Limit::Table))?,
+                                    args: crate::table_index(s.args.len())?,
                                     site: crate::ParamSite::PortableSubstitution { root: root_ty, node: ty },
                                 }).into());
                             };
@@ -975,15 +975,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
         let alloc = self.alloc;
-        let mut targets: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        let _ = self.expr_buckets.try_for_each_pair_sorted(
+        let mut targets = crate::scratch_vec::<ExprId>(alloc);
+        self.expr_buckets.try_for_each_pair_sorted(
             ExprArchetype::Struct,
             ExprArchetype::Record,
-            |e| -> Result<(), core::convert::Infallible> {
-                targets.push(e);
+            |e| -> Result<(), Stop> {
+                with alloc = alloc { targets.try_push(e) }.map_err(|r| table_alloc(r.why))?;
                 Ok(())
             },
-        );
+        )?;
         let mut checked = blaze_hash::HashSet::new_in(alloc);
         for &e in targets.iter() {
             let &t = self.expr_ty.get(e.ix()).ok_or(CheckError::Malformed(crate::Malformed::Expr(e)))?;
@@ -1043,7 +1043,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let alloc = self.alloc;
         let findings = check_item_query_params_in(&mut self.reads, owner, alloc)?;
         for f in findings {
-            let index = usize::try_from(f.param_index).map_err(|_| CheckError::Limit(Limit::Table))?;
+            let index = crate::u32_to_usize(f.param_index);
             let param_pat = self.body.params.get(index).copied();
             let (param, at) = match param_pat {
                 Some(pat_id) => {

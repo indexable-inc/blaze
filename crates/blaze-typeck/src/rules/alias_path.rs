@@ -51,8 +51,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return self.fresh_generic_args(k, 0, n);
         }
         let written = self.body.type_list(seg.generic_args)?.len();
-        let w = u32::try_from(written).map_err(|_| CheckError::Limit(Limit::Table))?;
-        let defaulted = w < n && (w..n).all(|i| def.defaults.get(i as usize).is_some_and(|d| d.is_some()));
+        let w = crate::table_index(written)?;
+        let defaulted = w < n && (w..n).all(|i| def.defaults.get(crate::u32_to_usize(i)).is_some_and(|d| d.is_some()));
         if !defaulted {
             // Exactly as many as the alias declares, or a wrong count (E0107 there).
             return self.explicit_args(at, Some(seg), k, 0, n);
@@ -60,7 +60,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let given = self.explicit_args(at, Some(seg), k, 0, w)?;
         let mut v: Vec<Ty, Alloc<'a>> = self.list(given);
         for i in w..n {
-            let Some(&Some(d)) = def.defaults.get(i as usize) else {
+            let Some(&Some(d)) = def.defaults.get(crate::u32_to_usize(i)) else {
                 return self.explicit_args(at, Some(seg), k, 0, n);
             };
             let before = self.mk_list(&v)?;

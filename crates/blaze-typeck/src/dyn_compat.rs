@@ -4,6 +4,7 @@
 //! the principal and its supertraits sets the solver's `DYN_COMPATIBLE`, and a `dyn` written in
 //! a body reports [`DynRule`] once per trait per body.
 
+use blaze_own::blaze_int::idx;
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Vec};
 
@@ -462,7 +463,7 @@ pub fn item_dyn_findings<W: World>(world: &W, item: ItemKey, out: &mut Vec<crate
     // Children are pushed reversed so the walk meets types in written order.
     roots.reverse();
     while let Some(p) = roots.pop() {
-        if (p.0 as usize) >= len_now {
+        if idx(p.0) >= len_now {
             return Err(CheckError::Malformed(Malformed::TypeOrder { node: p.0, child: p.0 }).into());
         }
         if !seen_nodes.insert(p) {
@@ -506,7 +507,7 @@ pub(crate) fn names_self(t: PTys<'_>, l: &[PTy], alloc: Alloc<'_>) -> Result<boo
     let mut roots = l.iter().rev().copied();
     let mut kids: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
     while let Some(p) = todo.pop().or_else(|| roots.next()) {
-        if (p.0 as usize) >= t_len {
+        if idx(p.0) >= t_len {
             return Err(CheckError::Malformed(Malformed::TypeOrder { node: p.0, child: p.0 }).into());
         }
         if !seen.insert(p) {

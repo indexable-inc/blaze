@@ -35,6 +35,7 @@
 //! `opaque_ambiguity_gap`; blaze-ladder's front2 (opaque_auto.rs) then has the opaque's defining
 //! body checked and checks the caller again with the hidden type given.
 
+use blaze_own::blaze_int::idx;
 use crate::error::{CheckError, Limit, Stop};
 use crate::ids::{ExprId, ItemKey};
 use crate::machine::{Lower, Machine};
@@ -161,13 +162,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             return Ok(auto.then_some(crate::error::CheckError::OpaqueHiddenUnknown { opaque, trait_ }));
         }
-        let mut work: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
+        let mut work = crate::scratch_vec::<Ty>(self.alloc);
         let mut kids: blaze_own::Vec<Ty, blaze_own::Alloc<'a>> = blaze_own::Vec::new_in(self.alloc);
-        if n as usize > MOST_GOAL_NODES {
+        if idx(n) > MOST_GOAL_NODES {
             return Err(CheckError::Limit(Limit::Steps).into());
         }
         for i in (0..n).rev() {
-            work.push(self.ty.list_get(args, i));
+            with alloc = self.alloc { work.try_push(self.ty.list_get(args, i)) }.map_err(|r| crate::error::table_alloc(r.why))?;
         }
         let mut met = 0usize;
         while let Some(t) = work.pop() {
@@ -185,7 +186,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let available = (MOST_GOAL_NODES - met).saturating_sub(work.len());
             self.bounded_ty_children(v, &mut kids, available)?;
             while let Some(k) = kids.pop() {
-                work.push(k);
+                with alloc = self.alloc { work.try_push(k) }.map_err(|r| crate::error::table_alloc(r.why))?;
             }
             if let Some((_, Some(env))) = self.closure_witness(v) {
                 // The undecided requirement may belong to a captured opaque.
@@ -193,7 +194,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if work.len() >= MOST_GOAL_NODES - met {
                     return Err(CheckError::Limit(Limit::Steps).into());
                 }
-                work.push(env);
+                with alloc = self.alloc { work.try_push(env) }.map_err(|r| crate::error::table_alloc(r.why))?;
             }
         }
         Ok(None)

@@ -19,6 +19,7 @@
 
 #![forbid(unsafe_code)]
 
+use blaze_own::blaze_int::idx;
 use core::fmt;
 
 use blaze_own::{Alloc, Vec};
@@ -357,7 +358,7 @@ fn validate_block(
     blocks: &[OutFlowBlock<'_>],
     block: OutBlockId,
 ) -> Result<usize, OutInitDiagnostic> {
-    let idx = usize::try_from(block.0).map_err(|_| OutInitDiagnostic::InvalidBlock { block })?;
+    let idx = idx(block.0);
     if idx < blocks.len() {
         Ok(idx)
     } else {
@@ -431,9 +432,10 @@ pub fn check_out_ref_flow<'a>(
     alloc: Alloc<'a>,
 ) -> Result<InitProof<'a>, OutInitDiagnostic> {
     let param_count = body.params.len();
-    if param_count > MAX_OUT_PARAMS {
-        return Err(ParamCountLimit { count: param_count, max_params: MAX_OUT_PARAMS }.into());
-    }
+    let checked_params = match u32::try_from(param_count) {
+        Ok(n) if param_count <= MAX_OUT_PARAMS => n,
+        Ok(_) | Err(_) => return Err(ParamCountLimit { count: param_count, max_params: MAX_OUT_PARAMS }.into()),
+    };
     for (i, p) in body.params.iter().enumerate() {
         for q in body.params.iter().skip(i + 1) {
             if p.id == q.id {
@@ -729,7 +731,7 @@ pub fn check_out_ref_flow<'a>(
                     OutFlowOp::Break { expr, depth } => {
                         let target_idx = scope_stack
                             .len()
-                            .checked_sub(1usize.saturating_add(depth as usize));
+                            .checked_sub(1usize.saturating_add(idx(depth)));
                         if let Some(sf) = target_idx.and_then(|idx| scope_stack.get_mut(idx)) {
                             if let Some(bs) = sf.break_states_start {
                                 for ix in 0..param_count {
@@ -763,7 +765,7 @@ pub fn check_out_ref_flow<'a>(
                     OutFlowOp::Continue { expr, depth } => {
                         let target_idx = scope_stack
                             .len()
-                            .checked_sub(1usize.saturating_add(depth as usize));
+                            .checked_sub(1usize.saturating_add(idx(depth)));
                         if let Some(sf) = target_idx.and_then(|idx| scope_stack.get(idx)).filter(|sf| sf.is_loop) {
                             for ix in 0..param_count {
                                 let (Some(&entry_s), Some(&cur_s), Some(param_info)) = (
@@ -966,8 +968,6 @@ pub fn check_out_ref_flow<'a>(
         placements.push((param.id, proof));
     }
 
-    let checked_params = u32::try_from(param_count)
-        .map_err(|_| ParamCountLimit { count: param_count, max_params: MAX_OUT_PARAMS })?;
     Ok(InitProof {
         checked_params,
         normal_exits_verified,
@@ -1158,7 +1158,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 );
                 return Ok(());
             }
-            let id = OutParamId(u32::try_from(params.len()).map_err(|_| CheckError::Limit(Limit::Table))?);
+            let id = OutParamId(crate::table_index(params.len())?);
             params.push(OutParam { id, name, ty: out_ty });
             pat_map.entry(pat).or_insert(id);
             param_field_counts.push(field_count);
@@ -1218,7 +1218,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
                 LowerTask::Op { block, op } => {
-                    let ops = block_ops.get_mut(block.0 as usize).ok_or(CheckError::Malformed(
+                    let ops = block_ops.get_mut(idx(block.0)).ok_or(CheckError::Malformed(
                         Malformed::List { column: "out blocks", start: block.0, len: 1 },
                     ))?;
                     ops.push(op);
@@ -1232,7 +1232,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         if block_ops.len() >= MAX_FLOW_STEPS {
                             return Err(CheckError::Limit(Limit::Steps));
                         }
-                        let id = u32::try_from(block_ops.len()).map_err(|_| CheckError::Limit(Limit::Table))?;
+                        let id = crate::table_index(block_ops.len())?;
                         block_ops.push(Vec::new_in(self.alloc));
                         Ok(OutBlockId(id))
                     };
@@ -1545,7 +1545,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             if let Expr::MethodCall { name, .. } = node {
                                 if let Some(param) = direct_out_param(&self.body, &pat_map, head) {
                                     let is_slice_len = name == Name::of("len") && arg_ids.is_empty()
-                                        && matches!(params.get(param.0 as usize).map(|p| p.ty), Some(OutRefTy::Slice(_)));
+                                        && matches!(params.get(idx(param.0)).map(|p| p.ty), Some(OutRefTy::Slice(_)));
                                     if !is_slice_len {
                                         tasks.push(LowerTask::Op { block, op: OutFlowOp::Read { expr, param } });
                                     }
@@ -1610,7 +1610,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 .and_then(|&level| active_scopes.len().checked_sub(level))
                                 .and_then(|n| n.checked_sub(1))
                                 .ok_or(CheckError::Malformed(Malformed::Expr(target)))?;
-                            let depth = u32::try_from(depth).map_err(|_| CheckError::Limit(Limit::Table))?;
+                            let depth = crate::table_index(depth)?;
                             // LIFO order: push `Break` first, then `value`, so `value` (e.g.
                             // `break *dst`) is checked BEFORE control exits the loop!
                             tasks.push(LowerTask::Op { block, op: OutFlowOp::Break { expr, depth } });
@@ -1623,7 +1623,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 .and_then(|&level| active_scopes.len().checked_sub(level))
                                 .and_then(|n| n.checked_sub(1))
                                 .ok_or(CheckError::Malformed(Malformed::Expr(target)))?;
-                            let depth = u32::try_from(depth).map_err(|_| CheckError::Limit(Limit::Table))?;
+                            let depth = crate::table_index(depth)?;
                             tasks.push(LowerTask::Op { block, op: OutFlowOp::Continue { expr, depth } });
                         }
                         // Deferred effects cannot establish initialization at the registration site.

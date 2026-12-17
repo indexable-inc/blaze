@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use blaze_flow::flow::Origin;
-use blaze_own::Vec;
+use blaze_own::cap::BrandedVec;
+use blaze_own::{BrandedAlloc, LinearGuard, Vec};
 use core::alloc::Allocator;
 
 use crate::region_facts::{
@@ -950,17 +951,18 @@ fn unread<E>(part: u32) -> impl FnOnce(E) -> ShapeRefusal {
 /// trait object (their slots of the head's column, counted by the one counter through
 /// `arity`), with every head parameter they name pushed to `joins`. `steps` is the walk's
 /// shared budget ([`MOST_REGION_STEPS`]).
-fn under<A: Allocator + Copy>(
+fn under<'id, A: Allocator + Copy>(
+    cx: &BrandedAlloc<'id, A>,
     tys: PTys<'_>,
     args: List,
     arity: &dyn Arity,
     joins: &mut Vec<u32, A>,
-    stack: &mut Vec<PTy, A>,
+    stack: &mut BrandedVec<'id, PTy>,
     steps: &mut u32,
     part: u32,
 ) -> Result<u32, ShapeRefusal> {
     stack.clear();
-    queue_args(tys, args, stack, *steps, part)?;
+    queue_args(cx, tys, args, stack, *steps, part)?;
     let mut n = 0u32;
     while let Some(x) = stack.pop() {
         *steps += 1;
@@ -980,17 +982,17 @@ fn under<A: Allocator + Copy>(
             | PNode::Opaque(_, l)
             | PNode::Alias { args: l, .. }
             | PNode::Dynamic(l)
-            | PNode::ExTrait(_, l) => queue_args(tys, l, stack, *steps, part)?,
+            | PNode::ExTrait(_, l) => queue_args(cx, tys, l, stack, *steps, part)?,
             PNode::ExProj { args: l, term, .. } => {
-                stack.push(term);
-                queue_args(tys, l, stack, *steps, part)?;
+                stack.push(cx, term);
+                queue_args(cx, tys, l, stack, *steps, part)?;
             }
             PNode::Ref(_, c)
             | PNode::OutRef(c)
             | PNode::Ptr(_, c)
             | PNode::Slice(c)
             | PNode::Array(c, _)
-            | PNode::Pat(c, _) => stack.push(c),
+            | PNode::Pat(c, _) => stack.push(cx, c),
             PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Infer | PNode::Error => {
                 return Err(ShapeRefusal::Unnameable { part });
             }
@@ -1004,19 +1006,20 @@ fn under<A: Allocator + Copy>(
 
 // Count pending visits before copying a list. Shared wide subtrees can otherwise
 // enqueue quadratic work before even the first exhausted step is popped.
-fn queue_args<A: Allocator>(
+fn queue_args<'id, A: Allocator>(
+    cx: &BrandedAlloc<'id, A>,
     tys: PTys<'_>,
     args: List,
-    stack: &mut Vec<PTy, A>,
+    stack: &mut BrandedVec<'id, PTy>,
     steps: u32,
     part: u32,
 ) -> Result<(), ShapeRefusal> {
     let args = tys.list(args).map_err(unread(part))?;
-    if args.len() > ((MOST_REGION_STEPS - steps) as usize).saturating_sub(stack.len()) {
+    if args.len() > crate::u32_to_usize(MOST_REGION_STEPS - steps).saturating_sub(stack.len()) {
         return Err(ShapeRefusal::Bound { part });
     }
     for &arg in args.iter().rev() {
-        stack.push(arg);
+        stack.push(cx, arg);
     }
     Ok(())
 }
@@ -1029,12 +1032,16 @@ fn own_slots(t: PTy, node: PNode, arity: &dyn Arity, part: u32) -> Result<u32, S
     })
 }
 
+fn shape_index(n: usize, part: u32) -> Result<u32, ShapeRefusal> {
+    u32::try_from(n).map_err(|_: core::num::TryFromIntError| ShapeRefusal::Bound { part })
+}
+
 /// Sorts and dedups `joins[lo..]`; its new end.
 fn dedup_from<A: Allocator>(joins: &mut Vec<u32, A>, lo: u32, part: u32) -> Result<u32, ShapeRefusal> {
-    let lo = lo as usize;
+    let lo = crate::u32_to_usize(lo);
     joins.get_mut(lo..).ok_or(ShapeRefusal::Unknown { part })?.sort_unstable();
     joins.dedup_range_by(lo.., |a, b| *a == *b);
-    u32::try_from(joins.len()).map_err(|_| ShapeRefusal::Bound { part })
+    shape_index(joins.len(), part)
 }
 
 /// Reads the generic shape of a head whose erased inputs and output are `inputs` and `output`
@@ -1051,25 +1058,36 @@ pub fn read_shape<A: Allocator + Copy>(
     out: &mut ShapeBuf<A>,
     alloc: A,
 ) -> Result<(), ShapeRefusal> {
+    BrandedAlloc::scope(alloc, |cx| read_shape_in(cx, tys, inputs, output, arity, out))
+}
+
+fn read_shape_in<A: Allocator + Copy>(
+    cx: &BrandedAlloc<'_, A>,
+    tys: PTys<'_>,
+    inputs: &[PTy],
+    output: PTy,
+    arity: &dyn Arity,
+    out: &mut ShapeBuf<A>,
+) -> Result<(), ShapeRefusal> {
     out.marks.clear();
     out.ends.clear();
     out.joins.clear();
     out.skel.clear();
     let mut projections = false;
     // The work list of [`under`], whose order does not matter (a count and a set).
-    let mut scratch: Vec<PTy, A> = Vec::new_in(alloc);
+    let mut scratch = LinearGuard::new(BrandedVec::<PTy>::new(), |v| v.free(cx));
     // A work list in the lowering's order: popped last first, so children go in reversed.
-    let mut stack: Vec<PTy, A> = Vec::new_in(alloc);
+    let mut stack = LinearGuard::new(BrandedVec::<PTy>::new(), |v| v.free(cx));
     // RegionCol::lay charges the signature root and all its children together.
     let mut steps = 1u32;
     // A projection or object can encode many slots in a single mark. Charge
     // those slots too, independently of the budget for visiting type nodes.
     let mut remaining_slots = MOST_REGION_STEPS;
     for (j, &top) in inputs.iter().chain(core::iter::once(&output)).enumerate() {
-        let part = u32::try_from(j).map_err(|_| ShapeRefusal::Bound { part: u32::MAX })?;
+        let part = shape_index(j, u32::MAX)?;
         let output_part = j == inputs.len();
         stack.clear();
-        stack.push(top);
+        stack.push(cx, top);
         while let Some(t) = stack.pop() {
             steps += 1;
             if steps > MOST_REGION_STEPS {
@@ -1083,21 +1101,17 @@ pub fn read_shape<A: Allocator + Copy>(
                         Skel::Under
                     }
                     PNode::Tuple(l) => Skel::Tuple(
-                        u32::try_from(tys.list(l).map_err(unread(part))?.len())
-                            .map_err(|_| ShapeRefusal::Bound { part })?,
+                        shape_index(tys.list(l).map_err(unread(part))?.len(), part)?,
                     ),
                     PNode::Record(s, l) => Skel::Record(
                         s,
-                        u32::try_from(tys.list(l).map_err(unread(part))?.len())
-                            .map_err(|_| ShapeRefusal::Bound { part })?,
+                        shape_index(tys.list(l).map_err(unread(part))?.len(), part)?,
                     ),
                     PNode::Union(l) => Skel::Union(
-                        u32::try_from(tys.list(l).map_err(unread(part))?.len())
-                            .map_err(|_| ShapeRefusal::Bound { part })?,
+                        shape_index(tys.list(l).map_err(unread(part))?.len(), part)?,
                     ),
                     PNode::FnPtr(l, _) => {
-                        Skel::FnPtr(u32::try_from(tys.list(l).map_err(unread(part))?.len())
-                            .map_err(|_| ShapeRefusal::Bound { part })?)
+                        Skel::FnPtr(shape_index(tys.list(l).map_err(unread(part))?.len(), part)?)
                     }
                     PNode::Adt(k, _) => Skel::Adt(k),
                     PNode::Alias { .. } | PNode::Opaque(..) => Skel::Proj,
@@ -1113,15 +1127,15 @@ pub fn read_shape<A: Allocator + Copy>(
                 PNode::Ref(_, i) | PNode::OutRef(i) => {
                     remaining_slots = remaining_slots.checked_sub(1).ok_or(ShapeRefusal::Bound { part })?;
                     out.marks.push(Mark::Own);
-                    stack.push(i);
+                    stack.push(cx, i);
                 }
                 PNode::Ptr(_, i) | PNode::Slice(i) | PNode::Pat(i, _) | PNode::Array(i, _) => {
-                    stack.push(i)
+                    stack.push(cx, i)
                 }
                 // A fn pointer's positions are its inputs' then its output's (lib.rs `npos`), each
                 // the next region of the lifetime part (sig.rs reads a bound one as `Bound`).
                 PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::FnPtr(l, _) => {
-                    queue_args(tys, l, &mut stack, steps, part)?;
+                    queue_args(cx, tys, l, &mut stack, steps, part)?;
                 }
                 PNode::Adt(_, l) => {
                     let slots = own_slots(t, node, arity, part)?;
@@ -1129,14 +1143,14 @@ pub fn read_shape<A: Allocator + Copy>(
                     for _ in 0..slots {
                         out.marks.push(Mark::Own);
                     }
-                    queue_args(tys, l, &mut stack, steps, part)?;
+                    queue_args(cx, tys, l, &mut stack, steps, part)?;
                 }
                 // The object bound, then what its bounds' arguments write (the column's slots
                 // of the node's children: `region_arity` counts `dyn` one, its children theirs).
                 PNode::Dynamic(l) => {
-                    let lo = u32::try_from(out.joins.len()).map_err(|_| ShapeRefusal::Bound { part })?;
+                    let lo = shape_index(out.joins.len(), part)?;
                     let written =
-                        under(tys, l, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
+                        under(cx, tys, l, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
                     let hi = dedup_from(&mut out.joins, lo, part)?;
                     let regions = written.checked_add(1).ok_or(ShapeRefusal::Bound { part })?;
                     remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part })?;
@@ -1146,9 +1160,9 @@ pub fn read_shape<A: Allocator + Copy>(
                 PNode::Alias { args, .. } | PNode::Opaque(_, args) => {
                     projections |= output_part;
                     let own = own_slots(t, node, arity, part)?;
-                    let lo = u32::try_from(out.joins.len()).map_err(|_| ShapeRefusal::Bound { part })?;
+                    let lo = shape_index(out.joins.len(), part)?;
                     let written =
-                        under(tys, args, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
+                        under(cx, tys, args, arity, &mut out.joins, &mut scratch, &mut steps, part)?;
                     let hi = dedup_from(&mut out.joins, lo, part)?;
                     let regions = own.checked_add(written).ok_or(ShapeRefusal::Bound { part })?;
                     remaining_slots = remaining_slots.checked_sub(regions).ok_or(ShapeRefusal::Bound { part })?;
@@ -1168,7 +1182,7 @@ pub fn read_shape<A: Allocator + Copy>(
             }
         }
         if j < inputs.len() {
-            out.ends.push(u32::try_from(out.marks.len()).map_err(|_| ShapeRefusal::Bound { part })?);
+            out.ends.push(shape_index(out.marks.len(), part)?);
         }
     }
     if !projections {
@@ -1294,7 +1308,7 @@ pub struct TyStack<A: Allocator> {
 
 impl<A: Allocator> TyStack<A> {
     fn fits(&self, steps: u32, count: usize) -> bool {
-        count <= ((MOST_REGION_STEPS - steps) as usize).saturating_sub(self.len + self.spill.len())
+        count <= crate::u32_to_usize(MOST_REGION_STEPS - steps).saturating_sub(self.len + self.spill.len())
     }
 
     #[inline]
@@ -1348,7 +1362,7 @@ pub fn index_rows<T: Copy, A: Allocator>(
     ix: impl Fn(T) -> usize,
     alloc: A,
 ) -> Vec<u32, A> {
-    if col.is_empty() || len > crate::machine::MAX_BODY_NODES || col.len() > u32::MAX as usize {
+    if col.is_empty() || len > crate::machine::MAX_BODY_NODES || col.len() > crate::u32_to_usize(u32::MAX) {
         return Vec::new_in(alloc);
     }
     let mut table = Vec::from_elem_in(u32::MAX, len, alloc);
@@ -1689,7 +1703,7 @@ pub fn pty_needs_drop_noting<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     on_err: impl Fn(DropWalkError) -> E,
     unread: impl Fn(ItemKey, DropFact),
 ) -> Result<bool, E> {
-    let root_ix = root.0 as usize;
+    let root_ix = crate::u32_to_usize(root.0);
     if let Some(cell) = walk.drop_memo.get(root_ix) {
         let v = cell.get();
         if v != 0 {
@@ -1746,7 +1760,7 @@ pub fn pty_needs_drop_noting<'a, 'c, F: Facts, A: Allocator + Copy, E>(
         if steps > MOST_REGION_STEPS {
             return Err(on_err(DropWalkError::Bound));
         }
-        let t_ix = t.0 as usize;
+        let t_ix = crate::u32_to_usize(t.0);
         if let Some(cell) = walk.drop_memo.get(t_ix) {
             let v = cell.get();
             if v == 2 {
@@ -1832,7 +1846,7 @@ pub fn pty_needs_drop_noting<'a, 'c, F: Facts, A: Allocator + Copy, E>(
                         }
                         return Ok(true);
                     }
-                    let Some(&c) = ck.closures.column::<0>().get(ordinal as usize) else {
+                    let Some(&c) = ck.closures.column::<0>().get(crate::u32_to_usize(ordinal)) else {
                         return Err(on_err(DropWalkError::Malformed));
                     };
                     // Its by-value environment fields (blaze-typeck env_fields.rs): a whole

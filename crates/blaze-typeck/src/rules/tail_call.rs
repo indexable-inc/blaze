@@ -297,10 +297,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// regions: typeck erases them), each variable resolved as it is met.
     fn same_erased(&mut self, a: Ty, b: Ty) -> Result<bool, Stop> {
         let alloc: Alloc<'a> = self.alloc;
-        let mut work: Vec<(Ty, Ty), Alloc<'a>> = Vec::new_in(alloc);
+        let mut work = crate::scratch_vec::<(Ty, Ty)>(alloc);
         let mut xs: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
         let mut ys: Vec<Ty, Alloc<'a>> = Vec::new_in(alloc);
-        work.push((a, b));
+        with alloc = alloc { work.try_push((a, b)) }.map_err(|r| crate::error::table_alloc(r.why))?;
         let mut steps = 0u32;
         while let Some((x, y)) = work.pop() {
             steps += 1;
@@ -319,7 +319,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if xs.len() != ys.len() {
                 return Ok(false);
             }
-            work.extend(xs.iter().copied().zip(ys.iter().copied()));
+            with alloc = alloc { work.try_extend_from_iter(xs.iter().copied().zip(ys.iter().copied())) }
+                .map_err(crate::error::table_alloc)?;
         }
         Ok(true)
     }

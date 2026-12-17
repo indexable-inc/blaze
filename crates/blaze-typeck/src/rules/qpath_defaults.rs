@@ -20,7 +20,7 @@
 //! lowered from text are blaze-ladder front2/types.rs `with_defaults`, the same rule over the
 //! same `TraitHead::defaults` the world hands as `TraitDef::defaults`.
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::blaze_int::idx;
 
 use crate::error::{CheckError, Malformed, Stop};
 use crate::ids::ItemKey;
@@ -48,13 +48,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             TraitDefaults::Known(d) => d,
             TraitDefaults::NotKnown => return Err(CheckError::TraitDefaultsNotKnown { trait_: tr }.into()),
         };
-        if defaults.len() != after_self as usize {
-            let len = u32::try_from(defaults.len()).unwrap_or(u32::MAX);
+        if defaults.len() != idx(after_self) {
+            let len = crate::table_index(defaults.len())?;
             return Err(CheckError::Malformed(Malformed::List { column: "trait defaults", start: 0, len }).into());
         }
         let consts = self.reads.const_params(tr)?;
-        let mut args: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(def.generics as usize, self.alloc);
-        args.push(self_ty);
+        let mut args = crate::scratch_vec::<Ty>(self.alloc);
+        with alloc = self.alloc { args.try_reserve_exact(idx(def.generics)) }.map_err(crate::error::table_alloc)?;
+        with alloc = self.alloc { args.push(self_ty) };
         for (i, default) in (1..def.generics).zip(defaults.iter()) {
             let t = match *default {
                 Some(d) => {
@@ -66,7 +67,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     None => self.fresh()?,
                 },
             };
-            args.push(t);
+            with alloc = self.alloc { args.push(t) };
         }
         self.mk_list(&args)
     }

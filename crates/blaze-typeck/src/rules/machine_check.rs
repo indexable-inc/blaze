@@ -229,12 +229,17 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
         count: spec.states.len(),
         max: MAX_GRAPH_STATES,
     };
+    let state_number = |n: usize| u16::try_from(n).map_err(|_: core::num::TryFromIntError| too_many_states());
+    let state_capacity = |full: blaze_machine::Full<StateId>| MachineCheckError::TooManyStates {
+        count: spec.states.len(),
+        max: full.cap,
+    };
     // Sort name/index pairs so duplicate errors still follow source order,
     // and every transition and fairness edge reuses the same lookup table.
     let mut order = [(spec.name, StateId(0)); MAX_GRAPH_STATES];
     let order = order.get_mut(..spec.states.len()).ok_or_else(too_many_states)?;
     for (idx, (slot, state)) in order.iter_mut().zip(spec.states).enumerate() {
-        *slot = (state.name, StateId(u16::try_from(idx).map_err(|_| too_many_states())?));
+        *slot = (state.name, StateId(state_number(idx)?));
     }
     order.sort_unstable();
     let first_duplicate = order.windows(2)
@@ -257,7 +262,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
         if first_duplicate == Some(idx) {
             return Err(MachineCheckError::DuplicateState(st.name));
         }
-        let sid = StateId(u16::try_from(idx).map_err(|_| too_many_states())?);
+        let sid = StateId(state_number(idx)?);
         if st.is_entry {
             if let Some((_, first)) = entry_state {
                 return Err(MachineCheckError::MultipleEntryStates { first, second: st.name });
@@ -265,23 +270,23 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
             entry_state = Some((sid, st.name));
         }
         if st.is_terminal {
-            terminal_states.push(sid).map_err(|_| too_many_states())?;
+            terminal_states.push(sid).map_err(state_capacity)?;
             if !st.transitions.is_empty() {
                 return Err(MachineCheckError::TransitionLeavingTerminalState { state: st.name });
             }
         }
         if st.is_accepting || st.is_loop {
-            accepting_states.push(sid).map_err(|_| too_many_states())?;
+            accepting_states.push(sid).map_err(state_capacity)?;
         }
         if !st.is_terminal && !st.is_accepting && !st.is_loop {
-            request_states.push(sid).map_err(|_| too_many_states())?;
+            request_states.push(sid).map_err(state_capacity)?;
         }
         nodes.push(StateNode {
             id: sid,
             name: "State",
             loop_state: st.is_loop,
             initial_handles: st.initial_handles,
-        }).map_err(|_| too_many_states())?;
+        }).map_err(|full| MachineCheckError::TooManyStates { count: spec.states.len(), max: full.cap })?;
     }
 
     let entry_id = match entry_state {
@@ -374,7 +379,7 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
                 FairnessRule::WeakState { state: sid }
             }
         };
-        fairness_rules.push(converted).map_err(|_| MachineCheckError::Buchi(BuchiError::SpecCountOverflow {
+        fairness_rules.push(converted).map_err(|blaze_machine::Full { .. }| MachineCheckError::Buchi(BuchiError::SpecCountOverflow {
             accepting: accepting_states.len(),
             fairness: spec.fairness.len(),
         }))?;
@@ -452,8 +457,8 @@ pub fn check_machine_spec(spec: &MachineSpec<'_>) -> Result<VerifiedMachine, Mac
     h.u32(u32::from(minimized.proof.original_states()));
     h.u32(u32::from(minimized.proof.minimized_states()));
     h.u32(u32::from(liveness.states_explored()));
-    let state_count = u16::try_from(spec.states.len()).map_err(|_| too_many_states())?;
-    let terminal_count = u16::try_from(terminal_states.len()).map_err(|_| too_many_states())?;
+    let state_count = state_number(spec.states.len())?;
+    let terminal_count = state_number(terminal_states.len())?;
     h.u32(u32::from(terminal_count));
     // Counts alone cannot distinguish different machines with equal proof sizes.
     h.u32(u32::from(entry_id.0));
