@@ -1095,8 +1095,8 @@ impl<'a> Responses<'a> {
 
     pub(crate) fn single_value_words(words: &[u32]) -> Option<&[u32]> {
         let [1, len, tail @ ..] = words else { return None };
-        let (value, [0]) = tail.split_at_checked(*len as usize)? else { return None };
-        Some(value)
+        let (&0, value) = tail.split_last()? else { return None };
+        (value.len() == *len as usize).then_some(value)
     }
 
     pub fn certainty(&self, r: RespId) -> Certainty {

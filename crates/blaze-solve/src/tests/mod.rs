@@ -15,6 +15,7 @@ mod head_shape;
 mod hidden_cause;
 mod member_not_filed;
 mod overflow_cache;
+mod projection;
 mod share;
 mod specialized_equal;
 mod why_maybe;

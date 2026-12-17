@@ -86,7 +86,8 @@ impl Columns<'_> {
 /// The column stride for `len` impls. Zero denotes an empty or unrepresentable
 /// buffer. For nonempty buckets this fails layout validation at the facts boundary.
 pub fn stride_for(len: u32) -> u32 {
-    let Some(stride) = len.checked_next_multiple_of(32) else { return 0 };
+    let Some(padded) = len.checked_add(31) else { return 0 };
+    let stride = padded & !31;
     if stride as usize > isize::MAX as usize / WIDTH { 0 } else { stride }
 }
 
@@ -597,7 +598,10 @@ mod head_byte_tests {
 
     #[test]
     fn padded_stride_cannot_wrap() {
+        assert_eq!(super::stride_for(0), 0);
+        assert_eq!(super::stride_for(32), 32);
         assert_eq!(super::stride_for(33), 64);
+        assert_eq!(super::stride_for(u32::MAX - 30), 0);
         assert_eq!(super::stride_for(u32::MAX), 0);
     }
 

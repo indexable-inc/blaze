@@ -371,6 +371,11 @@ pub(crate) fn dyn_compatible<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, d: Def
     Ok(flags.has(TraitFlags::DYN_COMPATIBLE))
 }
 
+fn non_type(k: TyKind) -> bool {
+    crate::term::is_region(k) || crate::term::is_const(k)
+        || matches!(k, TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_))
+}
+
 // Assembly.
 
 /// `assemble_builtin_impl_candidates` (solve/assembly/mod.rs): the goal's builtin candidates by
@@ -395,9 +400,7 @@ pub fn assemble<T: Tys, F: Facts>(
     )) && g.args.len != 1 {
         return Err(malformed());
     }
-    if crate::term::is_region(k) || crate::term::is_const(k)
-        || matches!(k, TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_))
-    {
+    if non_type(k) {
         return Err(malformed());
     }
     let positive = g.polarity == Polarity::Positive;
@@ -614,6 +617,7 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
                 return Ok(Callable::No);
             }
             let io = cx.import_list(sig.portable, sig.inputs_output, args)?;
+            let io = open_assumption(cx, io, None)?;
             split_sig(cx, io)
         }
         // `FnSig::is_fn_trait_compatible`: "!self.c_variadic() && self.safety().is_safe() &&
@@ -622,6 +626,8 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
         TyKind::FnPtr(_, h) if h.c_variadic => Ok(Callable::No),
         TyKind::FnPtr(io, h) => {
             if h.safety == Safety::Safe && h.abi == crate::term::Abi::Rust {
+                let width = u32::from(cx.tys.fn_binder(cx.resolve(self_ty)).bound_vars);
+                let io = open_assumption(cx, io, Some(width))?;
                 split_sig(cx, io)
             } else {
                 Ok(Callable::No)
@@ -654,6 +660,8 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
             {
                 return Ok(Callable::No);
             }
+            let width = u32::from(cx.tys.fn_binder(cx.resolve(sig)).bound_vars);
+            let io = open_assumption(cx, io, Some(width))?;
             let inputs = cx.arg(io, 0);
             if is_ty_var(cx.kind(inputs)) {
                 return Ok(Callable::Ambiguous);
@@ -675,6 +683,38 @@ pub(crate) fn callable<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty,
         | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..) | TyKind::ConstValue(..)
         | TyKind::ConstParam(_) | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_) => Ok(Callable::No),
     }
+}
+
+/// Function items and existential predicates have no explicit slot count.
+/// Count uses across all operands before opening their shared binder.
+pub(crate) fn operand_width<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>, args: List, term: Option<Ty>,
+) -> Result<u32, Stop> {
+    let mut width = match term {
+        Some(t) => fold::bound_width(cx.tys, cx.scratch, t)?,
+        None => 0,
+    };
+    for i in 0..args.len {
+        let t = cx.arg(args, i);
+        width = width.max(fold::bound_width(cx.tys, cx.scratch, t)?);
+    }
+    Ok(width)
+}
+
+/// Instantiate an assumption once, sharing each late-bound slot across all operands.
+pub(crate) fn open_assumption<T: Tys, F: Facts>(
+    cx: &mut Cx<'_, '_, T, F>, io: List, declared: Option<u32>,
+) -> Result<List, Stop> {
+    // Even a zero-width signature must not expose undeclared or escaping slots.
+    let width = operand_width(cx, io, None)?;
+    if declared.is_some_and(|count| width > count) {
+        return Err(malformed());
+    }
+    if width == 0 {
+        return Ok(io);
+    }
+    let with = cx.fresh_args(width)?;
+    cx.map_list(io, &mut |cx, t| cx.instantiate_bound(t, with))
 }
 
 /// A signature's inputs (tupled) and output.
@@ -848,6 +888,7 @@ pub fn assemble_object<T: Tys, F: Facts>(
         }
     }
     if let Some((pd, pl)) = p {
+        let pl = open_assumption(cx, pl, None)?;
         let args = with_self(cx, self_ty, pl)?;
         let mut supers: Vec<(Def, List), Alloc<'_>> = Vec::new_in(cx.alloc);
         elaborate_supertraits(cx, pd, args, &mut supers)?;
@@ -1645,11 +1686,11 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
     Ok(Step::Done(Certainty::Yes))
 }
 
-type ProjectionIndex<'a> = Map<Def, Vec<(List, Ty), Alloc<'a>>, FixedState, Alloc<'a>>;
+pub(crate) type ProjectionIndex<'a> = Map<Def, Vec<(List, Ty), Alloc<'a>>, FixedState, Alloc<'a>>;
 
 /// Group existential projections by associated item without losing duplicate witnesses
 /// or changing probe order. The arguments exclude Self.
-fn projection_index<'a, T: Tys, F: Facts>(cx: &Cx<'_, 'a, T, F>, bounds: List) -> ProjectionIndex<'a> {
+pub(crate) fn projection_index<'a, T: Tys, F: Facts>(cx: &Cx<'_, 'a, T, F>, bounds: List) -> ProjectionIndex<'a> {
     let mut index: ProjectionIndex<'a> =
         Map::new(MapOpts { hasher: FixedState, alloc: cx.alloc, capacity: None });
     for i in 0..bounds.len {
@@ -1663,7 +1704,7 @@ fn projection_index<'a, T: Tys, F: Facts>(cx: &Cx<'_, 'a, T, F>, bounds: List) -
 /// `ReplaceProjectionWith::try_fold_ty` over `t`: every `<self_ty as Trait<..>>::A` for which
 /// exactly one of `projs` may match is replaced by its term (and noted in `found` with the
 /// projection's arguments); two that may match set `ambiguous`.
-fn replace_projections<T: Tys, F: Facts>(
+pub(crate) fn replace_projections<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     t: Ty,
     self_ty: Ty,
@@ -1675,7 +1716,8 @@ fn replace_projections<T: Tys, F: Facts>(
         return Ok(t);
     }
     let alloc = cx.alloc;
-    Ok(fold::fold(cx.tys, cx.scratch, t, |tys, x| {
+    let mut probes = fold::WalkFuel(fold::MAX_WALK);
+    Ok(fold::fold_at_depth(cx.tys, cx.scratch, t, |tys, scratch, x, depth| {
         if !tys.flags(x).has(Flags::HAS_ALIAS) {
             return Ok(Some(x));
         }
@@ -1684,13 +1726,26 @@ fn replace_projections<T: Tys, F: Facts>(
             return Ok(None);
         }
         let first = tys.list_get(al, 0);
-        if tys.shallow_resolve(first) != self_ty {
+        let Some(bucket) = projs.get(&d) else { return Ok(None) };
+        if tys.shallow_resolve(first) != fold::land(tys, scratch, self_ty, depth)? {
             return Ok(None);
         }
-        let Some(bucket) = projs.get(&d) else { return Ok(None) };
         let mut hit = None;
         for &(pl, term) in bucket.iter() {
+            probes.charge(1)?;
+            probes.charge(pl.len as usize)?;
             let Some(start) = object_args_start(tys, al, pl, 0) else { continue };
+            // Probe and replay in the occurrence's scope. Shift before taking
+            // the snapshot so an overflow cannot leave a probe open.
+            let pl = if depth != 0 && (start..pl.len).any(|i| tys.flags(tys.list_get(pl, i)).has(Flags::HAS_BOUND)) {
+                let mut args = crate::assembly::SmallTys::from_list(tys, pl, alloc);
+                for arg in args.iter_mut().skip(start as usize) {
+                    *arg = fold::land(tys, scratch, *arg, depth)?;
+                }
+                tys.mk_list(&args)?
+            } else {
+                pl
+            };
             // `projection_may_match`, in a probe rolled back after.
             let snap = tys.snapshot();
             let mut deferred: Vec<(Ty, Ty), Alloc<'_>> = Vec::new_in(alloc);
@@ -1721,8 +1776,12 @@ fn replace_projections<T: Tys, F: Facts>(
         let Some((args, term)) = hit else {
             return Err(SolveError::Malformed(crate::error::bad_pred()));
         };
+        if non_type(tys.kind(tys.shallow_resolve(term))) {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        let shifted = fold::land(tys, scratch, term, depth)?;
         found.push((x, args));
-        Ok(Some(term))
+        Ok(Some(shifted))
     })?)
 }
 
@@ -1733,14 +1792,18 @@ fn step_unsize_to_dyn<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     let a = cand.a;
     let TyKind::Dynamic(preds, region) = cx.kind(cand.c) else { return Err(malformed()) };
     for i in 0..preds.len {
-        let p = match cx.tys.kind(cx.arg(preds, i)) {
-            TyKind::ExTrait(d, l) => Pred::Trait { trait_: d, args: with_self(cx, a, l)?, polarity: Polarity::Positive },
+        let (p, bound) = match cx.tys.kind(cx.arg(preds, i)) {
+            TyKind::ExTrait(d, l) => {
+                let bound = operand_width(cx, l, None)?;
+                (Pred::Trait { trait_: d, args: with_self(cx, a, l)?, polarity: Polarity::Positive }, bound)
+            }
             TyKind::ExProj(d, l, term) => {
+                let bound = operand_width(cx, l, Some(term))?;
                 let args = with_self(cx, a, l)?;
                 let alias = cx.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, d, args))?;
-                Pred::Projection { alias, term }
+                (Pred::Projection { alias, term }, bound)
             }
-            TyKind::ExAuto(d) => trait_pred(cx, d, &[a])?,
+            TyKind::ExAuto(d) => (trait_pred(cx, d, &[a])?, 0),
             TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
             | TyKind::Str | TyKind::Never | TyKind::Tuple(_) | TyKind::Record(..) | TyKind::Union(_)
             | TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::RawPtr(..) | TyKind::Array(..)
@@ -1751,7 +1814,7 @@ fn step_unsize_to_dyn<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
             | TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
             | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) => return Err(malformed()),
         };
-        cx.add(GoalSource::ImplWhereBound, p);
+        cx.add_bound(GoalSource::ImplWhereBound, p, bound);
     }
     let sized = require_lang(cx, Lang::Sized)?;
     let p = trait_pred(cx, sized, &[a])?;

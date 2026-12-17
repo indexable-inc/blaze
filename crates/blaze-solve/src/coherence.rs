@@ -203,14 +203,23 @@ pub fn is_coherent_or_intrinsic<F: Facts, L: Log + ?Sized>(
 /// The term is a type variable, placeholder or bound type somewhere inside
 /// (`has_type_flags(HAS_TY_PLACEHOLDER | HAS_TY_BOUND | HAS_TY_INFER)` in coherence.rs
 /// `OrphanChecker::visit_ty`'s alias arm). Region and const variables do not count.
-fn has_ty_var<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'_>>, t: Ty) -> Result<bool, SolveError> {
+fn has_ty_var<T: Tys>(
+    tys: &T,
+    work: &mut Vec<(Ty, u32), Alloc<'_>>,
+    t: Ty,
+    fuel: &mut fold::WalkFuel,
+) -> Result<bool, SolveError> {
     let mut found = false;
-    fold::visit(tys, work, t, |_, k| {
+    fold::visit_with_fuel(tys, work, t, fuel, |_, k, depth| {
         if found {
             return false;
         }
-        found = matches!(k, TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float, .. })
-            | TyKind::Placeholder(..) | TyKind::Bound(..));
+        // A slot owned by an inner binder cannot make the alias normalize
+        // to a caller's type variable. Const slots share the same IR kinds.
+        found = !crate::term::is_const(k)
+            && (matches!(k, TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float, .. })
+                | TyKind::Placeholder(..))
+                || matches!(k, TyKind::Bound(d, _) if d >= depth));
         !found
     })?;
     Ok(found)
@@ -246,17 +255,16 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
     args: List,
     in_crate: InCrate,
 ) -> Result<Walk, Stop> {
+    // Charge before expanding each batch. A wide fundamental ADT can leave
+    // siblings pending at every level, even when the input is a small DAG.
+    let mut fuel = fold::WalkFuel(fold::MAX_WALK);
+    fuel.charge(args.len.max(1) as usize)?;
     for i in (1..args.len).rev() {
         stack.push(tys.list_get(args, i));
     }
     stack.push(self_ty);
-    let mut visited = 0usize;
     while stack.len() > base {
         let Some(t) = stack.pop() else { break };
-        visited += 1;
-        if visited > fold::MAX_WALK {
-            return Err(Stop::Error(SolveError::Limit(Limit::Walk)));
-        }
         let t = tys.shallow_resolve(t);
         let k = tys.kind(t);
         let local = |reads: &mut L, d: Def| -> Result<bool, Stop> {
@@ -302,17 +310,21 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
                 let at = core::panic::Location::caller();
                 return Err(Stop::Error(SolveError::Malformed(Malformed::Param { index, args: 0, head: None, at, goal: None })));
             }
+            TyKind::Placeholder(..) | TyKind::Bound(..) if crate::term::is_const(k) => {}
             TyKind::Placeholder(..) | TyKind::Bound(..) | TyKind::Infer(_) => return Ok(var_exit),
             // A rigid alias (and, here, a non-rigid one: see the module doc) may normalize to
             // anything: with a type variable inside, to that variable.
             TyKind::Alias(..) => {
-                if has_ty_var(tys, work, t)? {
+                if has_ty_var(tys, work, t, &mut fuel)? {
                     return Ok(var_exit);
                 }
                 // Otherwise non-local, opaque types included (they hide their hidden type).
             }
             // Fundamental types: look inside.
-            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) => stack.push(pointee),
+            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) => {
+                fuel.charge(1)?;
+                stack.push(pointee);
+            }
             TyKind::Adt(d, l) => {
                 if local(reads, d)? {
                     return Ok(Walk::LocalTy);
@@ -322,9 +334,11 @@ fn orphan_walk_inner<T: Tys, F: Facts, L: Log + ?Sized>(
                     if flags.has(AdtFlags::BOX) {
                         // `Box<T, A>`: only `T` (the `OwnedBox` lang item's special case).
                         if l.len > 0 {
+                            fuel.charge(1)?;
                             stack.push(tys.list_get(l, 0));
                         }
                     } else {
+                        fuel.charge(l.len as usize)?;
                         for i in (0..l.len).rev() {
                             stack.push(tys.list_get(l, i));
                         }
@@ -877,6 +891,22 @@ mod tests {
     use crate::testing::run::{PRELUDE, Report, run_text};
 
     #[test]
+    fn orphan_walk_reserves_arguments_before_reading_them() {
+        use super::*;
+        let alloc = blaze_own::testing::heap().alloc();
+        let tys = crate::testing::tys::TestTys::new();
+        let world = crate::testing::world::World::build(&[]).expect("empty world");
+        let mut reads: Vec<Read, Alloc<'_>> = Vec::new_in(alloc);
+        let mut stack = Vec::new_in(alloc);
+        stack.push(Ty::NONE);
+        let mut work = Vec::new_in(alloc);
+        let args = List { start: 0, len: u32::MAX };
+        let result = orphan_walk(&tys, &Ask::new(&world), &mut reads, &mut stack, &mut work, Ty::NONE, args, InCrate::Local);
+        assert_eq!(result, Err(Stop::Error(SolveError::Limit(Limit::Walk))));
+        assert_eq!(stack.as_slice(), &[Ty::NONE]);
+    }
+
+    #[test]
     fn impl_regions_are_fresh_shared_and_separate_from_const_slots() -> Result<(), crate::error::SolveError> {
         use super::*;
         let alloc = blaze_own::testing::heap().alloc();
@@ -1008,5 +1038,26 @@ goal u8: !Sub => maybe
 goal u8: Other => maybe";
         run_text("coherence", &prelude, text, &|_| true, &mut report).expect("negative case");
         assert_eq!(report.passed, 3, "{:?}", report.failures);
+    }
+
+    #[test]
+    fn orphan_alias_only_counts_free_type_slots() -> Result<(), crate::error::SolveError> {
+        use super::*;
+        use crate::term::{CONST_SLOT, FnPtrHeader};
+        use crate::tys::FnBinder;
+        let mut tys = crate::testing::tys::TestTys::new();
+        let mut work = Vec::new_in(blaze_own::testing::heap().alloc());
+        let mut fuel = fold::WalkFuel(fold::MAX_WALK);
+        for (depth, expected) in [(0, false), (1, true)] {
+            let slot = tys.mk(TyKind::Bound(depth, 0))?;
+            let io = tys.mk_list(&[slot])?;
+            let ptr = tys.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None })?;
+            assert_eq!(has_ty_var(&tys, &mut work, ptr, &mut fuel)?, expected);
+        }
+        for k in [TyKind::Placeholder(0, CONST_SLOT), TyKind::Bound(0, CONST_SLOT)] {
+            let slot = tys.mk(k)?;
+            assert!(!has_ty_var(&tys, &mut work, slot, &mut fuel)?);
+        }
+        Ok(())
     }
 }

@@ -452,6 +452,7 @@ fn step_wf_in<T: Tys, F: Facts>(
     preds: &mut Vec<Pred, Alloc<'_>>,
     kids: &mut Vec<Ty, Alloc<'_>>,
 ) -> Result<Step, Stop> {
+    let mut signature_width = 0;
     match k {
         TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
         | TyKind::Str | TyKind::Never | TyKind::Foreign(_) | TyKind::Param(_) | TyKind::Placeholder(..)
@@ -520,7 +521,14 @@ fn step_wf_in<T: Tys, F: Facts>(
         // where-clauses are not in `FnSigDef` (module doc); its arguments are checked.
         TyKind::FnDef(_, args) => kids.extend_from_slice(&cx.list_small(args)),
         // wf.rs: "ty::FnPtr(..) => {}", then its inputs and output are visited.
-        TyKind::FnPtr(l, _) => kids.extend_from_slice(&cx.list_small(l)),
+        TyKind::FnPtr(l, _) => {
+            // Validate every operand before leaf filtering can hide a region slot.
+            signature_width = crate::builtin::operand_width(cx, l, None)?;
+            if signature_width > u32::from(cx.tys.fn_binder(t).bound_vars) {
+                return Err(malformed());
+            }
+            kids.extend_from_slice(&cx.list_small(l));
+        }
         // wf.rs: "ty::Closure(did, args) => { .. Only check the upvar types for WF, not the
         // rest of the types (#93611) .. }".
         TyKind::Closure(_, args) => {
@@ -598,10 +606,48 @@ fn step_wf_in<T: Tys, F: Facts>(
     for &c in kids.iter() {
         let ck = cx.kind(c);
         if !is_wf_leaf(ck) {
-            cx.add(GoalSource::Misc, Pred::WellFormed(c));
+            // Signature children and existential predicate operands have just
+            // crossed one binder. Open it in the nested goal's fresh universe.
+            // The object's own lifetime is outside those binders and is not
+            // among the children queued above.
+            let bound = if matches!(k, TyKind::Dynamic(..)) {
+                crate::fold::bound_width(cx.tys, cx.scratch, c)?
+            } else {
+                signature_width
+            };
+            cx.add_bound(GoalSource::Misc, Pred::WellFormed(c), bound);
         }
     }
     Ok(Step::Done(Certainty::Yes))
+}
+
+#[cfg(test)]
+#[test]
+fn wf_opens_signature_and_existential_binders() -> Result<(), Stop> {
+    use crate::assembly::Goal;
+    use crate::eval::{Answer, Solver};
+    use crate::term::{FnPtrHeader, List};
+    use crate::testing::{tys::TestTys, world::World};
+    use crate::tys::FnBinder;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut solver = Solver::new_in(alloc);
+    let mut tys = TestTys::new();
+    let world = World::build(&[]).expect("empty world");
+    let mut reads = Vec::new_in(alloc);
+    let env = solver.env(&mut tys, &world, &[], &mut reads)?;
+    let slot = tys.mk(TyKind::Bound(0, 0))?;
+    let io = tys.mk_list(&[slot])?;
+    let ptr = tys.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None })?;
+    let projection = tys.mk(TyKind::ExProj(Def(1), List::EMPTY, slot))?;
+    let predicates = tys.mk_list(&[projection])?;
+    let region = tys.mk(TyKind::ReStatic)?;
+    let object = tys.mk(TyKind::Dynamic(predicates, region))?;
+    for ty in [ptr, object] {
+        let goal = Goal { env, pred: Pred::WellFormed(ty), bound: 0 };
+        assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads)?, Answer::Yes);
+    }
+    Ok(())
 }
 
 /// Whether the clause `p` of the projection `alias`'s item-bounds range (imported with the

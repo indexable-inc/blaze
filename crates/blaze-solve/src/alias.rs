@@ -745,15 +745,21 @@ fn normalize_opaque_type<T: Tys, F: Facts>(
         TypingMode::Coherence => {
             let op = cx.opaque(def)?;
             // `add_item_bounds_for_hidden_type`.
-            let argv = cx.list_small(args);
             for &b in op.bounds {
                 let p = cx.import_pred(op.portable, b, args)?;
                 let p = cx.map_pred(p, |cx, t| {
-                    Ok(fold::fold(cx.tys, cx.scratch, t, |tys, x| {
+                    Ok(fold::fold_at_depth(cx.tys, cx.scratch, t, |tys, scratch, x, depth| {
                         let TyKind::Alias(_, AliasKind::Opaque, d, l) = tys.kind(x) else { return Ok(None) };
-                        let same = d == def && l.len as usize == argv.len()
-                            && (0..l.len).all(|i| tys.list_get(l, i) == argv[i as usize]);
-                        Ok(same.then_some(term))
+                        if d != def || l.len != args.len {
+                            return Ok(None);
+                        }
+                        for i in 0..l.len {
+                            let arg = tys.list_get(args, i);
+                            if tys.list_get(l, i) != fold::land(tys, scratch, arg, depth)? {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(Some(fold::land(tys, scratch, term, depth)?))
                     })?)
                 })?;
                 cx.add(GoalSource::Misc, p);
@@ -1105,6 +1111,15 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: 
     }
     let TyKind::ExProj(_, eargs, et) = cx.kind(cx.arg(l, i)) else { return Ok(Step::No) };
     let Some((_, _, _, gargs)) = alias_parts(cx, alias) else { return Err(malformed()) };
+    // The projection arguments and value share one existential binder.
+    let width = crate::builtin::operand_width(cx, eargs, Some(et))?;
+    let (eargs, et) = if width == 0 {
+        (eargs, et)
+    } else {
+        let with = cx.fresh_args(width)?;
+        let args = cx.map_list(eargs, &mut |cx, t| cx.instantiate_bound(t, with))?;
+        (args, cx.instantiate_bound(et, with)?)
+    };
     let Some(start) = crate::builtin::object_args_start(&*cx.tys, gargs, eargs, 0) else {
         return Ok(Step::No);
     };
@@ -1112,6 +1127,7 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: 
     // instantiation. A binding for another lifetime cannot supply its value.
     if let TyKind::ExTrait(d, principal) = cx.kind(cx.arg(l, 0)) {
         if d == cand.d {
+            let principal = crate::builtin::open_assumption(cx, principal, None)?;
             let mut inherited = 0;
             for j in 0..principal.len {
                 let slot = cx.arg(principal, j);

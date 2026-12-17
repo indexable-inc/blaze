@@ -15,10 +15,10 @@ pub const MAX_WALK: usize = 1 << 22;
 
 /// Reserve the complete batch before reading children. Pending siblings and
 /// already processed nodes both count toward the same walk budget.
-struct WalkFuel(usize);
+pub(crate) struct WalkFuel(pub(crate) usize);
 
 impl WalkFuel {
-    fn charge(&mut self, count: usize) -> Result<(), SolveError> {
+    pub(crate) fn charge(&mut self, count: usize) -> Result<(), SolveError> {
         self.0 = self.0.checked_sub(count).ok_or(SolveError::Limit(Limit::Walk))?;
         Ok(())
     }
@@ -290,8 +290,12 @@ fn arity(c: Children) -> u32 {
 
 /// A signature and each existential predicate introduce a binder. The region on a
 /// `Dynamic` node is outside those binders (blaze-ty's kind descriptors).
-pub(crate) fn child_depth(k: TyKind, depth: u32) -> u32 {
-    depth + u32::from(matches!(k, TyKind::FnPtr(..) | TyKind::ExTrait(..) | TyKind::ExProj(..)))
+pub(crate) fn binder_count(k: TyKind) -> u32 {
+    u32::from(matches!(k, TyKind::FnPtr(..) | TyKind::ExTrait(..) | TyKind::ExProj(..)))
+}
+
+fn child_depth(k: TyKind, depth: u32) -> Result<u32, SolveError> {
+    depth.checked_add(binder_count(k)).ok_or(SolveError::Limit(Limit::Walk))
 }
 
 /// The `i`th child of `c`, reading lists with `get`.
@@ -429,9 +433,10 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             }
             let last = s.work.len() - 1;
             s.work[last] = (t, depth, s.out.len() as u32);
+            let next_depth = child_depth(k, depth)?;
             for i in (0..n).rev() {
                 let ch = child(c, i, |l, j| tys.list_get(l, j));
-                s.work.push((ch, child_depth(k, depth), u32::MAX));
+                s.work.push((ch, next_depth, u32::MAX));
             }
         } else {
             s.work.pop();
@@ -710,7 +715,7 @@ fn import_walk<T: Tys>(
         let k = p.nodes[t.0 as usize];
         let c = children(k);
         let n = arity(c);
-        let next_depth = child_depth(k, depth);
+        let next_depth = child_depth(k, depth)?;
         if exit == 0 {
             if let Children::List(l) | Children::ListThen(l, _) = c {
                 if (l.start as usize).checked_add(l.len as usize).is_none_or(|end| end > p.lists.len()) {
@@ -770,7 +775,7 @@ fn import_walk<T: Tys>(
 }
 
 /// An argument entering a binder must retain references to its own surrounding binders.
-fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result<Ty, SolveError> {
+pub(crate) fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result<Ty, SolveError> {
     if depth == 0 || !tys.flags(arg).has(crate::term::Flags::HAS_BOUND) {
         return Ok(arg);
     }
@@ -813,6 +818,31 @@ fn land_slot<T: Tys>(
         }
     }
     Err(SolveError::Malformed(Malformed::Sort { term: arg.0, met, at, goal: None }))
+}
+
+/// Minimum width of an implicit binder enclosing this root. Inner binders own
+/// their own slots. A farther-out reference would escape a standalone goal.
+pub(crate) fn bound_width<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty) -> Result<u32, SolveError> {
+    let mut width = 0;
+    if tys.flags(root).has(crate::term::Flags::HAS_BOUND) {
+        fold_at_depth(tys, s, root, |tys, _, t, depth| {
+            if !tys.flags(t).has(crate::term::Flags::HAS_BOUND) {
+                return Ok(Some(t));
+            }
+            let k = tys.kind(t);
+            if let TyKind::Bound(d, slot) | TyKind::ReBound(d, slot) = k {
+                if d > depth {
+                    return Err(SolveError::Malformed(crate::error::bad_pred()));
+                }
+                if d == depth {
+                    let i = if is_region(k) { slot } else { tys.slot_index(t, slot) };
+                    width = width.max(i.checked_add(1).ok_or(SolveError::Limit(Limit::Arena))?);
+                }
+            }
+            Ok(None)
+        })?;
+    }
+    Ok(width)
 }
 
 /// Instantiates the binder enclosing an arena term, including its uses under other binders.
@@ -875,39 +905,39 @@ pub fn visit<T: Tys>(
     tys: &T,
     work: &mut Vec<(Ty, u32), Alloc<'_>>,
     root: Ty,
-    f: impl FnMut(Ty, TyKind) -> bool,
+    mut f: impl FnMut(Ty, TyKind) -> bool,
 ) -> Result<(), SolveError> {
-    visit_with_fuel(tys, work, root, MAX_WALK, f)
+    visit_with_fuel(tys, work, root, &mut WalkFuel(MAX_WALK), |t, k, _| f(t, k))
 }
 
-fn visit_with_fuel<T: Tys>(
+pub(crate) fn visit_with_fuel<T: Tys>(
     tys: &T,
     work: &mut Vec<(Ty, u32), Alloc<'_>>,
     root: Ty,
-    fuel: usize,
-    mut f: impl FnMut(Ty, TyKind) -> bool,
+    remaining: &mut WalkFuel,
+    mut f: impl FnMut(Ty, TyKind, u32) -> bool,
 ) -> Result<(), SolveError> {
     // Charge at scheduling time, including siblings still on the stack.
     // No child is read until the entire batch fits.
-    let mut remaining = WalkFuel(fuel);
     remaining.charge(1)?;
     let base = work.len();
     work.push((root, 0));
     while work.len() > base {
-        let (t, _) = work.pop().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+        let (t, depth) = work.pop().ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         let t = tys.shallow_resolve(t);
         let k = tys.kind(t);
-        if !f(t, k) {
+        if !f(t, k, depth) {
             continue;
         }
         let c = children(k);
         let width = arity(c);
-        if let Err(e) = remaining.charge(width as usize) {
-            work.truncate(base);
-            return Err(e);
-        }
+        let next = remaining.charge(width as usize).and_then(|()| child_depth(k, depth))
+            .map_err(|e| {
+                work.truncate(base);
+                e
+            })?;
         for i in (0..width).rev() {
-            work.push((child(c, i, |l, j| tys.list_get(l, j)), 0));
+            work.push((child(c, i, |l, j| tys.list_get(l, j)), next));
         }
     }
     Ok(())
@@ -926,7 +956,7 @@ fn visit_charges_pending_siblings_and_preserves_occurrences() -> Result<(), Solv
     let mut work = Vec::new_in(blaze_own::testing::heap().alloc());
     work.push((leaf, 17));
     let mut visits = 0;
-    let failed = visit_with_fuel(&tys, &mut work, root, 4, |_, _| {
+    let failed = visit_with_fuel(&tys, &mut work, root, &mut WalkFuel(4), |_, _, _| {
         visits += 1;
         true
     });
@@ -934,7 +964,7 @@ fn visit_charges_pending_siblings_and_preserves_occurrences() -> Result<(), Solv
     assert_eq!(visits, 2);
     assert_eq!(work.as_slice(), &[(leaf, 17)]);
     let mut order = Vec::new_in(blaze_own::testing::heap().alloc());
-    visit_with_fuel(&tys, &mut work, root, 5, |t, _| {
+    visit_with_fuel(&tys, &mut work, root, &mut WalkFuel(5), |t, _, _| {
         order.push(t);
         true
     })?;
