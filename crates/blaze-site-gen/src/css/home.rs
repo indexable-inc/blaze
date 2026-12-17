@@ -172,17 +172,13 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".dz-moss", &[("fill", "var(--moss)")]);
     s.rule(".dz-page", &[("fill", "var(--page)")]);
     s.rule(".dz-night", &[("fill", "var(--night)")]);
-    // Align the navigation with the letterforms below the flame tips.
+    // The wordmark has two transparent columns before the first letter.
     s.rule(".bar", &[("height", "var(--bar-h)"), ("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "24px"), ("font-size", "13px"), ("color", "var(--ink)")]);
-    s.rule(".bar-left,.bar-by,.bar-links,.bar .lnk", &[("display", "flex"), ("align-items", "center")]);
-    s.rule(".bar-left", &[("gap", "24px")]);
-    s.rule(".logo", &[("display", "inline-flex"), ("align-items", "center"), ("min-height", "44px")]);
+    s.rule(".bar-left,.bar-links,.bar .lnk", &[("display", "flex"), ("align-items", "center")]);
+    s.rule(".bar-left", &[("flex-direction", "column"), ("align-items", "flex-start")]);
     super::write_wordmark(&mut s);
-    s.rule(".bar-by", &[("gap", "18px"), ("white-space", "nowrap"), ("color", "var(--ink-soft)")]);
-    s.rule(".bar-by::before", &[("content", "\"\""), ("width", "1px"), ("height", "24px"), ("background", "currentColor"), ("opacity", ".38")]);
-    s.rule(".bar-by .lnk", &[("gap", "9px"), ("font", "400 12px/1 var(--pixel)")]);
-    s.rule(".bar .lnk", &[("min-height", "44px")]);
-    s.rule(".bar-links .lnk", &[("min-width", "44px"), ("justify-content", "center")]);
+    s.rule(".bar .bar-by", &[("gap", "6px"), ("min-height", "26px"), ("padding-inline-start", "4px"), ("white-space", "nowrap"), ("color", "var(--ink-soft)"), ("font", "500 11px/1.2 var(--sans)")]);
+    s.rule(".bar-links .lnk", &[("min-height", "44px"), ("min-width", "44px"), ("justify-content", "center")]);
     s.rule(".bar-links", &[("gap", "clamp(20px,2.4vw,38px)")]);
     s.rule(".bar .hud-chip", &[("gap", "8px"), ("font", "400 14px/1 var(--pixel)"), ("text-decoration", "none")]);
     s.rule(".bar .lnk:is(:hover,:focus-visible),.bar .lnk-here", &[("color", "var(--nav-accent,var(--fire-ink))")]);
@@ -214,13 +210,13 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".hero,.ending", &[("--art", "1.6px"), ("--k", "3"), ("--text-face", "'Jersey 10'"), ("--text-size", "calc(var(--art) * 56 / 3)"), ("--text-o", "var(--art)"), ("--cmd-size", "calc(var(--art) * 11)")]);
     });
     s.rule(".ending", &[("--scene-warm", "0.7"), ("--col", "max(548px,calc(var(--cmd-size) * 32 + 76px))"), ("position", "relative"), ("isolation", "isolate"), ("display", "grid"), ("min-height", "min(100svh,940px)"), ("margin-top", "clamp(72px,8vw,120px)"), ("background", "var(--night)"), ("color", "var(--hud-ink)")]);
-    s.rule(".hero", &[("--bar-h", "96px"), ("--col", "max(548px,calc(var(--title-px) * 124),calc(var(--cmd-size) * 32 + 76px))"), ("--foot", "clamp(36px,6.5vh,64px)"), ("position", "relative"), ("isolation", "isolate"), ("display", "grid"), ("grid-template-rows", "auto minmax(0,1fr)"), ("min-height", "max(31vw,min(100svh,65vw,900px))"), ("background", "var(--night)"), ("color", "var(--hud-ink)")]);
+    s.rule(".hero", &[("--bar-h", "120px"), ("--col", "max(548px,calc(var(--title-px) * 124),calc(var(--cmd-size) * 32 + 76px))"), ("--foot", "clamp(36px,6.5vh,64px)"), ("position", "relative"), ("isolation", "isolate"), ("display", "grid"), ("grid-template-rows", "auto minmax(0,1fr)"), ("min-height", "max(31vw,min(100svh,65vw,900px))"), ("background", "var(--night)"), ("color", "var(--hud-ink)")]);
     s.rule(".hero .bar", &[("--nav-accent", "var(--amber)"), ("position", "relative"), ("z-index", "3"), ("box-sizing", "border-box"), ("padding", "0 var(--gutter)"), ("color", "var(--cream)"), ("text-shadow", "1px 2px 0 var(--forest-ink)")]);
     s.rule(".hero .bar::before", &[("content", "\"\""), ("position", "absolute"), ("inset", "0 0 -50px"), ("z-index", "-1"), ("background", "linear-gradient(#0c0e13ad,#0c0e1366 55%,transparent)"), ("pointer-events", "none")]);
     s.rule(".hero .logo-mark img", &[("width", "129px")]);
     s.rule(".hero .logo-mark,.footer-night .logo-mark", &[("filter", "drop-shadow(2px 3px 0 #1c130e)")]);
-    s.rule(".hero .bar-by,.hero .bar-links", &[("translate", "0 12px")]);
-    s.rule(".hero .bar-by", &[("color", "var(--cream)")]);
+    s.rule(".hero .bar-by", &[("padding-inline-start", "6px"), ("color", "color-mix(in srgb,var(--cream) 85%,transparent)")]);
+    s.rule(".hero .paper-link", &[("color", "var(--amber)")]);
     s.rule(".hero :focus-visible,.install :focus-visible", &[("outline-color", "var(--flame)")]);
     s.rule(".print", &[("position", "absolute"), ("inset", "0"), ("z-index", "0"), ("margin", "0"), ("overflow", "hidden")]);
     s.rule(".print-still,.print-still img,.print-live,.ending-still,.ending-still img", &[("position", "absolute"), ("inset", "0"), ("display", "block"), ("width", "100%"), ("height", "100%")]);
@@ -356,16 +352,14 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".path:is(:hover,:focus-visible) .path-cur", &[("animation", "nudge 0.7s steps(1) infinite")]);
     });
     s.media("(max-width: 1100px)", |m| {
-        m.rule(".bar-left,.bar-links,.bar-by", &[("gap", "14px")]);
+        m.rule(".bar-links", &[("gap", "14px")]);
         m.rule(".bar .hud-chip", &[("font-size", "14px")]);
         m.rule(".hero,.ending", &[("--col", "49vw"), ("--title-px", "0.35vw"), ("--text-size", "clamp(22px,2.45vw,27px)"), ("--cmd-size", "14px")]);
     });
     s.media("(max-width: 900px)", |m| {
         m.rule(".bar,.hero .bar,.page-doc .bar", &[("height", "auto"), ("flex-direction", "column"), ("gap", "8px"), ("padding-block", "12px 14px")]);
-        m.rule(".bar-left,.bar-links", &[("width", "100%"), ("justify-content", "center")]);
-        m.rule(".bar .logo-mark img", &[("width", "86px")]);
-        m.rule(".bar .bar-by", &[("font-size", "12px"), ("translate", "0 7px")]);
-        m.rule(".hero .bar-links,.page-doc .bar-links", &[("gap", "clamp(14px,5vw,30px)"), ("translate", "none")]);
+        m.rule(".bar-links", &[("width", "100%"), ("justify-content", "center")]);
+        m.rule(".hero .bar-links,.page-doc .bar-links", &[("gap", "clamp(6px,calc(10vw - 26px),30px)"), ("flex-wrap", "wrap")]);
         m.rule(".bar .hud-chip:last-child", &[("padding-inline", "12px"), ("min-height", "32px")]);
     });
     s.media("(max-width: 820px)", |m| {
@@ -401,8 +395,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     });
     s.media("(max-width: 480px)", |m| {
         m.rule(".cmd-label", &[("display", "none")]);
-        m.rule(".bar .bar-by .lnk", &[("font-size", "clamp(11px,3vw,12px)")]);
-        m.rule(".bar-left,.bar .bar-by", &[("gap", "12px")]);
         m.rule(".bar .hud-chip", &[("font-size", "clamp(12px,3.5vw,14px)"), ("gap", "4px")]);
         m.rule(".hero,.ending", &[("--cmd-size", "clamp(12px,3vw,14px)"), ("--cmd-pad", "8px")]);
         m.rule(".os-tab", &[("font-size", "clamp(10px,3vw,13px)"), ("padding-inline", "clamp(6px,2.4vw,12px)")]);
@@ -415,7 +407,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".cmd", &[("gap", "6px"), ("padding-right", "8px")]);
     });
 
-    super::one_edit::write(&mut s);
+    super::throughput::write(&mut s);
     super::guide::write_guide(&mut s);
     s.finish()
 }

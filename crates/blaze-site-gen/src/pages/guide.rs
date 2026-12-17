@@ -78,10 +78,10 @@ pub(super) fn write_guide<'a>(out: &mut OwnString<Alloc<'a>>, served: Served) {
       <p>Blaze reads <code>Cargo.toml</code> to map dependencies, checks types and borrows, and runs your tests. Its own optimizer and native code generator turn Rust into machine code without LLVM.</p>
       <p>Local builds use just-in-time compilation by default. Blaze compiles functions as they’re called and saves the results for later runs.</p>
       <p>Run <code>blaze gc --dry-run</code> to see how much disk space cleanup could reclaim. This command deletes nothing.</p>
-      <a class="guide-link" href=""#);
-    write_href(out, served, "/paper.pdf");
-    out.push_str(r#"">Read the paper (PDF)</a>
     </details>
+    <a class="guide-link" href=""#);
+    write_href(out, served, "/paper.pdf");
+    out.push_str(r#"">Our philosophy (one-page PDF)</a>
   </div>
   <figure class="store-map">
     <figcaption>What the branches share <span>Schematic</span></figcaption>

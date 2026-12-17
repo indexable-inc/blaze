@@ -3,7 +3,7 @@
 //! Replaces `site/gen/home.ts` and `site/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
 //! and typed HTML builders.
 
-mod one_edit;
+mod throughput;
 
 use core::fmt::Write as _;
 
@@ -220,10 +220,10 @@ fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, is_charter: boo
     write_href(out, served, "/");
     out.push_str("\">");
     write_wordmark(out, served, is_charter);
-    out.push_str("</a><span class=\"bar-by\"><a class=\"lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"");
+    out.push_str("</a><a class=\"bar-by lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"");
     write_href(out, served, "/brand/yc.svg");
-    out.push_str("\" width=\"18\" height=\"18\" alt=\"\" />Backed by Y Combinator</a></span></div><nav class=\"bar-links\" aria-label=\"Primary\">");
-    out.push_str("<a class=\"lnk hud-chip\" href=\"");
+    out.push_str("\" width=\"14\" height=\"14\" alt=\"\" />Backed by Y Combinator</a></div><nav class=\"bar-links\" aria-label=\"Primary\">");
+    out.push_str("<a class=\"lnk hud-chip paper-link\" title=\"What Blaze is for (one-page PDF)\" href=\"");
     write_href(out, served, "/paper.pdf");
     out.push_str("\">Paper</a><a class=\"lnk hud-chip");
     if is_charter {
@@ -421,7 +421,7 @@ pub(crate) fn render_home<'a>(
 
     doc.raw("<div class=\"page\">\n");
 
-    one_edit::write(&mut doc.buf);
+    throughput::write(&mut doc.buf);
 
     // Scoreboard
     doc.raw("<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><h2 class=\"view-title score-claim\" id=\"proof-heading\">How fast is a <span>one-function</span> edit?</h2><p class=\"score-example\">We added an unused local variable to one function in each of six projects. With warm caches, Blaze’s median speedup over Cargo was <strong>");
@@ -462,9 +462,7 @@ pub(crate) fn render_home<'a>(
     doc.raw("</div><div class=\"board-run\" hidden><button type=\"button\" class=\"run-btn\" data-run aria-describedby=\"replay-hint\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "run-ico");
     doc.raw("<span data-run-label>Replay</span></button><span id=\"replay-hint\">Pick a project to replay its measured times.</span></div></div>");
-    doc.raw("<p class=\"score-method\" id=\"note-1\">We compared Blaze v1 and Cargo on Linux ARM64 with 16 cores and the same linker in October 2026. We report medians of five edits per project, except for Bun, measured separately with three. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks.md#L36-L57\">Benchmark record</a> · <a href=\"");
-    write_href(&mut doc.buf, served, "/paper.pdf");
-    doc.raw("\">Read the paper (PDF)</a></p>");
+    doc.raw("<p class=\"score-method\" id=\"note-1\">We compared Blaze v1 and Cargo on Linux ARM64 with 16 cores and the same linker in October 2026. We report medians of five edits per project, except for Bun, measured separately with three. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks.md#L36-L57\">Benchmark record</a></p>");
     doc.raw("<details class=\"score-details\"><summary>What changed and how much the timings varied</summary><p>We added <code>let _bench_edit = 1u32;</code> inside each function. The edit left program behavior unchanged. Bevy used the Breakout example. Bun used the Rust executable with its C and C++ dependencies already built.</p><p>In Helix 25.07.1, we edited <code>main</code> in <code>helix-term/src/main.rs</code>. Blaze’s first rebuild needed a full link and took 57.535 s. The next four took 82, 82, 82 and 81 ms. Cargo took 6.798 to 6.845 s. <a href=\"https://github.com/indexable-inc/blaze/blob/fed1eb428d8848429721ba69e6be6044a98afc0b/docs/benchmarks/linux-aarch64.json#L7491-L7546\">Helix samples</a></p></details></section>\n");
 
     super::guide::write_guide(&mut doc.buf, served);
