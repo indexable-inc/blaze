@@ -601,9 +601,7 @@ pub(crate) fn pack_coroutine_frame_colored_for<'a>(
         });
     }
     let base_align = prefix_align.max(1);
-    let blocks = view.blocks();
-    let len = view.len();
-    if blocks == 0 || len == 0 || saved_insts.is_empty() {
+    if saved_insts.is_empty() {
         let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
             return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine frame size overflows u32" });
         };
@@ -648,26 +646,11 @@ pub fn pack_coroutine_frame_colored<'a>(
             what: "coroutine prefix alignment is not a power of two",
         });
     }
-    let base_align = prefix_align.max(1);
+    // CFG construction skips out-of-range edges and the use walk assumes valid SSA.
+    // Only the internal lowering entry point already verified its input.
+    let view = crate::verify_in(view, wave_alloc).map_err(CoroutineError::Verify)?.view();
     let blocks = view.blocks();
     let len = view.len();
-    if blocks == 0 || len == 0 {
-        let Ok(total) = u32::try_from(align_up(u64::from(prefix_bytes), base_align)) else {
-            return Err(CoroutineError::FramePacking { inst: 0, what: "coroutine frame size overflows u32" });
-        };
-        return Ok(CoroFramePlan {
-            slots: crate::guard_vec(cap::Vec::new(), wave_alloc),
-            total_bytes: total,
-            total_align: base_align,
-            stats: CoroFrameStats {
-                saved_values: 0,
-                naive_bytes: total,
-                colored_bytes: total,
-                can_sync_complete: false,
-            },
-        });
-    }
-
     let (dom, block_of) = frame_cfg(&view, wave_alloc)?;
 
     // 1. Check `can_sync_complete`: path from entry block 0 to `Op::Return` visiting zero `Op::Suspend`.
@@ -750,6 +733,42 @@ mod tests {
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn frame_rejects_missing_blocks_bad_suspend_edges_and_bad_uses() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, resume, cancel] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let zero = b.iconst(Ty::I64, 0);
+        b.suspend(0, resume, cancel, &[zero]);
+        b.begin(resume);
+        b.ret(&[zero]);
+        b.begin(cancel);
+        b.cancelled();
+        let mut body = b.finish_checked().unwrap();
+        let alloc = blaze_own::testing::heap().alloc();
+        assert!(pack_coroutine_frame_colored(body.view(), 0, 1, alloc).is_ok());
+        let missing = View { block_starts: &[], block_kinds: &[], ..body.view() };
+        assert!(matches!(
+            pack_coroutine_frame_colored(missing, 0, 1, alloc),
+            Err(CoroutineError::Verify(_))
+        ));
+
+        // Suspend's second word names its resume block. The final word is the return value.
+        *body.extra.get_mut(1).unwrap() = u32::MAX;
+        assert!(matches!(
+            pack_coroutine_frame_colored(body.view(), 0, 1, alloc),
+            Err(CoroutineError::Verify(_))
+        ));
+        *body.extra.get_mut(1).unwrap() = resume.0;
+        *body.extra.last_mut().unwrap() = u32::MAX;
+        assert!(matches!(
+            pack_coroutine_frame_colored(body.view(), 0, 1, alloc),
+            Err(CoroutineError::Verify(_))
+        ));
+    }
 
     #[test]
     fn frame_graph_coloring_shrinks_sequential_await_locals() {

@@ -2612,6 +2612,61 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_indirect_targets_still_count_toward_site_totals() {
+        let counting = Counting::new(TestHeap);
+        BrandedAlloc::scope(&counting, |alloc| {
+            let caller = body_key(1, 11);
+            let known = body_key(2, 22);
+            let unknown = body_key(3, 33);
+            let row = |site_ordinal, target, count| IndirectObservation {
+                key: PortableIndirectKey { caller, site_ordinal, target },
+                source: PgoSourceBucket::LocalRun(0),
+                count,
+            };
+            let pgo = LinearGuard::new(
+                must_ok(
+                    PortablePgo::from_observations(
+                        &[],
+                        &[],
+                        &[row(7, known, 10), row(7, unknown, 90), row(8, unknown, 20)],
+                        &[],
+                        alloc,
+                    ),
+                    "site-only profile",
+                ),
+                |p| p.free(alloc),
+            );
+            let proj = LinearGuard::new(
+                must_ok(project_weights(&pgo, SourceBucketWeights::EQUAL, alloc), "project"),
+                |w| w.free(alloc),
+            );
+            let caller_id = BodyId([4; 32]);
+            let known_id = BodyId([5; 32]);
+            let targets = [
+                (caller_id, StaleBodyQuery::new(caller, None)),
+                (known_id, StaleBodyQuery::new(known, None)),
+            ];
+            let resolve = |key| targets.iter().find(|row| row.1.key == key).map(|row| row.0);
+            let direct = proj.to_pgo_site_table(resolve, 1, TestHeap).expect("direct projection");
+            let (stale, stats) = proj
+                .to_pgo_site_table_with_stale(&targets, |_| None, StaleMatchPolicy::DEFAULT, 1, TestHeap)
+                .expect("stale projection");
+            assert_eq!(stats.exact_hits, 1);
+            assert_eq!(stats.misses, 1);
+            for table in [&direct, &stale] {
+                let site = table.indirect_site(caller_id, 7).expect("known target");
+                assert_eq!(site.total_count, 100);
+                assert_eq!(site.hit_percent(0), 10);
+                let [first, second] = site.top_targets;
+                assert_eq!(first.target, known_id);
+                assert_eq!(second.count, 0);
+                assert!(table.indirect_site(caller_id, 8).is_none());
+            }
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
     fn portable_pgo_two_tier_stale_matching_and_exact_precedence() {
         let counting = Counting::new(TestHeap);
         BrandedAlloc::scope(&counting, |alloc| {

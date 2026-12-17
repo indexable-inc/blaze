@@ -531,6 +531,78 @@ fn count_op(view: View<'_>, target: Op) -> usize {
 }
 
 #[test]
+fn integer_folds_preserve_division_traps_and_masked_shifts() {
+    let alloc = heap().alloc();
+    let mut mem = EvalMem::new();
+    let min = i64_payload(i64::MIN);
+    let all = i64_payload(-1);
+    let returned = |value| EvalOutcome::Returned([value, 0], 1);
+    for (op, lhs, rhs, expected) in [
+        (Op::Sdiv, min, all, EvalOutcome::ArithTrap),
+        (Op::Srem, min, all, returned(0)),
+        (Op::Udiv, min, all, returned(0)),
+        (Op::Neg, min, 0, returned(min)),
+        (Op::Shl, 1, 64, returned(1)),
+        (Op::Shl, 1, all, returned(min)),
+        (Op::Ashr, min, all, returned(all)),
+        (Op::Lshr, min, all, returned(1)),
+    ] {
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let a = b.iconst(Ty::I64, lhs);
+        let c = b.iconst(Ty::I64, rhs);
+        let value = if op == Op::Neg {
+            b.unary(op, Flags::NONE, a)
+        } else {
+            b.binary(op, Flags::NONE, a, c)
+        };
+        b.ret(&[value]);
+        let original = b.finish_verified().expect("integer boundary fixture").into_func();
+        let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+            .expect("fold integer boundary");
+        for view in [original.view(), optimized.func.view()] {
+            assert_eq!(eval(view, &[], &mut mem, &NoCallees, alloc).outcome, expected);
+        }
+    }
+    mem.drop_with(alloc);
+}
+
+#[test]
+fn ordered_self_comparison_and_positive_zero_obey_ieee_rules() {
+    let alloc = heap().alloc();
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::F64)], &[Param::of(Ty::F64)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::F64);
+    let zero = b.fconst(Ty::F64, 0);
+    let one = b.fconst(Ty::F64, u128::from(1.0f64.to_bits()));
+    let ordered = b.fcmp(crate::FloatCond::Oeq, x, x);
+    let sum = b.binary(Op::Fadd, Flags::NONE, x, zero);
+    let value = b.select(Flags::NONE, ordered, sum, one);
+    b.ret(&[value]);
+    let original = b.finish_verified().expect("IEEE boundary fixture").into_func();
+    let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+        .expect("simplify float selection");
+    let mut mem = EvalMem::new();
+    for (input, expected) in [
+        (f64::NAN, 1.0), (-0.0, 0.0), (0.0, 0.0),
+        (f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY),
+    ] {
+        check_idiom_scalar(
+            "IEEE selection", original.view(), optimized.func.view(),
+            &[SimVal::Scalar(u128::from(input.to_bits()))],
+            u128::from(expected.to_bits()), &mut mem, alloc,
+        ).expect("unordered values and signed zeros");
+    }
+    mem.drop_with(alloc);
+}
+
+#[test]
 fn powi_uses_bounded_products_and_a_final_reciprocal() {
     let alloc = heap().alloc();
     let mut mem = EvalMem::new();
@@ -686,7 +758,7 @@ fn build_dst_enum_tag_phi<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     b.finish_verified().expect("valid enum tag phi fixture").into_func()
 }
 
-fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>, stride: u128, flags: Flags) -> Func<Alloc<'a>> {
     let mut b = Builder::new_in(64, alloc);
     let sig = b.sig(
         Conv::C,
@@ -703,7 +775,7 @@ fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let count = b.param(Ty::I64);
     let zero = b.iconst(Ty::I64, 0);
     let one = b.iconst(Ty::I64, 1);
-    let stride = b.iconst(Ty::I64, 8);
+    let stride = b.iconst(Ty::I64, stride);
     b.jump((loop_block, &[base, count, zero]));
 
     b.begin(loop_block);
@@ -711,7 +783,7 @@ fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let left = b.param(Ty::I64);
     let acc = b.param(Ty::I64);
     let next = b.ptr_add(Flags::NONE, ptr, stride);
-    let item = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(0));
+    let item = b.load(Ty::I64, flags, ptr, 0, MemAttrs::aligned(0));
     let sum = b.binary(Op::Add, Flags::NONE, acc, item);
     let remaining = b.binary(Op::Sub, Flags::NONE, left, one);
     let again = b.icmp(IntCond::Ne, remaining, zero);
@@ -721,6 +793,24 @@ fn build_dst_pointer_bump<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let result = b.param(Ty::I64);
     b.ret(&[result]);
     b.finish_verified().expect("valid pointer bump fixture").into_func()
+}
+
+#[test]
+fn rebased_volatile_load_can_return_from_outside_the_allocation() {
+    let alloc = heap().alloc();
+    let original = build_dst_pointer_bump(alloc, 16, Flags::INBOUNDS | Flags::VOLATILE);
+    let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+        .expect("rebase the loop load");
+    assert_eq!(optimized.stats.bump_rewrites, 1);
+    let mut mem = EvalMem::new();
+    let buf = mem.alloc_bytes(&37u64.to_le_bytes(), true, 0, alloc).0;
+    let args = [SimVal::Ptr { alloc: buf, offset: 0 }, SimVal::Scalar(1)];
+    let before = eval(original.view(), &args, &mut mem, &NoCallees, alloc);
+    let after = eval(optimized.func.view(), &args, &mut mem, &NoCallees, alloc);
+    assert_eq!(before.outcome, EvalOutcome::Returned([37, 0], 1));
+    assert_eq!(after.outcome, before.outcome);
+    assert_eq!(after.memory_digest, before.memory_digest);
+    mem.drop_with(alloc);
 }
 
 fn build_dst_slicecmp<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
@@ -931,7 +1021,7 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
         let input = tape.int_in(1u32..=1000, "nonzero enum input");
 
         let tagphi = build_dst_enum_tag_phi(alloc);
-        let bump = build_dst_pointer_bump(alloc);
+        let bump = build_dst_pointer_bump(alloc, 8, Flags::NONE);
         let compare = build_dst_slicecmp(alloc);
         let switch_int = build_dst_switch_lut(&ints[..=arm_count], LutShape::Int(Ty::I32), 0, alloc);
         let switch_str = build_dst_switch_lut(&[], LutShape::Str, 0, alloc);

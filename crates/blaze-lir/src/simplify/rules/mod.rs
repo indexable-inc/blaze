@@ -4735,7 +4735,9 @@ fn rewrite_with_facts<'a, P: RulePlantPolicy>(
                 }
                 RewritePlan::RebasedMem { base, offset } => {
                     let ptr = map_value(base)?;
-                    let flags = view.flags(inst);
+                    // The effective address is unchanged, but a wrapping bump may
+                    // leave the allocation before the new offset brings it back.
+                    let flags = view.flags(inst).without(Flags::INBOUNDS);
                     let attrs = *view.attrs.get(inst).ok_or(RULE_BOUNDS)?;
                     let v = if view.op(inst) == Op::Load {
                         writer.load(ty, flags, ptr, offset, attrs, loc)

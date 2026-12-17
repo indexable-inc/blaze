@@ -1721,8 +1721,16 @@ pub(super) fn unstable_values(view: &View<'_>) -> bool {
     // cannot carry GVN keys or predicate facts across this boundary.
     // Unfrozen bits can differ at every use, so they cannot participate in
     // congruence, branch facts or memory forwarding as a single SSA value.
-    let unstable = view.ops.contains(&Op::Uninit.to_byte()) && (0..view.len()).any(|inst| {
+    // A load used only by Freeze may read unspecified bytes. Merging it
+    // with an ordinary read on a conditional path, or pruning its last
+    // Freeze, would require initialized bytes even on the other path.
+    let has_uninit = view.ops.contains(&Op::Uninit.to_byte());
+    let has_freeze = view.ops.contains(&Op::Freeze.to_byte());
+    let unstable = (has_uninit || has_freeze) && (0..view.len()).any(|inst| {
         if view.op(inst) == Op::Freeze {
+            return super::dce::frozen_load(view, inst).is_some();
+        }
+        if !has_uninit {
             return false;
         }
         let mut found = false;
@@ -4178,7 +4186,7 @@ fn elaborate<'a>(
             // If this instruction is a folded `Br`/`Switch`, emit `Op::Jump` directly.
             if let Some((target_blk, arg_start, arg_len)) = jump_choice.get(inst).ok_or(BAD_POOL)?.target(view.extra) {
                 let extra_at = output_index(func.extra.len(), 1)?;
-                let mapped_blk = block_map.get(u32_ix(target_blk)).copied().unwrap_or(0);
+                let mapped_blk = mapped_index(&block_map, target_blk).ok_or(BAD_BLOCK)?;
                 push_extra(&mut func, mapped_blk)?;
                 push_extra(&mut func, usize_u32(arg_len))?;
                 if let Some(args) = view.extra.get(arg_start..arg_start + arg_len) {
@@ -4192,7 +4200,7 @@ fn elaborate<'a>(
                             &mut fixups,
                             true,
                             val_pos,
-                        );
+                        )?;
                         push_extra(&mut func, val_word)?;
                     }
                 }
@@ -4256,13 +4264,8 @@ fn elaborate<'a>(
                 what: "aegraph forward value fixup unresolved",
             });
         }
-        if fx.in_extra {
-            if let Some(slot) = func.extra.get_mut(fx.pos) {
-                *slot = mapped;
-            }
-        } else if let Some(slot) = func.data.get_mut(fx.pos) {
-            *slot = mapped;
-        }
+        let column = if fx.in_extra { &mut func.extra } else { &mut func.data };
+        *column.get_mut(fx.pos).ok_or(BAD_POOL)? = mapped;
     }
 
     stats.insts_after = usize_u32(func.ops.len());
@@ -4284,8 +4287,17 @@ fn output_index(len: usize, count: usize) -> Result<u32, SimplifyError> {
 }
 
 #[inline]
+fn reserve_extra(func: &mut Func<Alloc<'_>>, count: usize) -> Result<u32, SimplifyError> {
+    let at = output_index(func.extra.len(), count)?;
+    func.extra.try_reserve(count).map_err(|_| SimplifyError::Refused {
+        inst: func.ops.len(), what: "aegraph operand allocation",
+    })?;
+    Ok(at)
+}
+
+#[inline]
 fn push_extra(func: &mut Func<Alloc<'_>>, word: u32) -> Result<(), SimplifyError> {
-    output_index(func.extra.len(), 1)?;
+    reserve_extra(func, 1)?;
     func.extra.push(word);
     Ok(())
 }
@@ -4301,6 +4313,16 @@ fn push_raw_inst(
     loc: u32,
 ) -> Result<u32, SimplifyError> {
     let id = output_index(func.ops.len(), 1)?;
+    // Reserve every column before publishing any part of the instruction.
+    let refused = SimplifyError::Refused {
+        inst: func.ops.len(), what: "aegraph instruction column allocation",
+    };
+    func.ops.try_reserve(1).map_err(|_| refused)?;
+    func.flags.try_reserve(1).map_err(|_| refused)?;
+    func.tys.try_reserve(1).map_err(|_| refused)?;
+    func.data.try_reserve(1).map_err(|_| refused)?;
+    func.attrs.try_reserve(1).map_err(|_| refused)?;
+    func.locs.try_reserve(1).map_err(|_| refused)?;
     func.ops.push(op.to_byte());
     func.flags.push(flags.0);
     func.tys.push(ty.0);
@@ -4311,22 +4333,29 @@ fn push_raw_inst(
 }
 
 pub(super) fn try_emit_int_const(func: &mut Func<Alloc<'_>>, ty: Ty, val: u128, loc: u32) -> Result<u32, SimplifyError> {
-    let bits = ty.bits(func.head.ptr_bits);
-    let masked = val & arith::mask(bits);
+    let (bits, mask) = scalar_int_bits(ty, func.head.ptr_bits).ok_or(SimplifyError::Refused {
+        inst: func.ops.len(), what: "aegraph constant needs a scalar integer",
+    })?;
+    let masked = val & mask;
     if bits <= 32 {
         return push_raw_inst(func, Op::Iconst, Flags::NONE, ty, low_u32(masked), 0, loc);
     }
     let signed = arith::sext(masked, bits);
     let Ok(small) = i32::try_from(signed) else {
-        output_index(func.ops.len(), 1)?;
         let nw = ty.const_words();
-        let at = output_index(func.extra.len(), u32_ix(nw))?;
+        let at = reserve_extra(func, u32_ix(nw))?;
+        let id = push_raw_inst(func, Op::IconstWide, Flags::NONE, ty, at, 0, loc)?;
         for i in 0..nw {
             func.extra.push(low_u32(masked >> (i * 32)));
         }
-        return push_raw_inst(func, Op::IconstWide, Flags::NONE, ty, at, 0, loc);
+        return Ok(id);
     };
     push_raw_inst(func, Op::Iconst, Flags::NONE, ty, u32::from_le_bytes(small.to_le_bytes()), 0, loc)
+}
+
+#[inline]
+fn mapped_index(map: &[u32], raw: u32) -> Option<u32> {
+    map.get(u32_ix(raw)).copied().filter(|&value| value != NONE)
 }
 
 #[inline]
@@ -4338,18 +4367,18 @@ fn resolve_emitted_operand(
     fixups: &mut GuardedVec<'_, ClassFixup>,
     in_extra: bool,
     pos: usize,
-) -> u32 {
-    let cid = inst_class.get(u32_ix(raw_inst)).copied().unwrap_or(NONE);
-    if cid == NONE {
-        return 0;
-    }
+) -> Result<u32, SimplifyError> {
+    // Zero names a real SSA value. Only a recorded forward reference can
+    // temporarily use it before fixup.
+    let cid = mapped_index(inst_class, raw_inst).ok_or(BAD_POOL)?;
     let root = eg.find_const(EClassId(cid));
-    let mapped = class_emitted.get(root.idx()).copied().unwrap_or(NONE);
+    let mapped = *class_emitted.get(root.idx()).ok_or(BAD_POOL)?;
     if mapped != NONE {
-        mapped
+        Ok(mapped)
     } else {
-        with alloc = fixups.1 { fixups.push(ClassFixup { in_extra, pos, target_class: root }) };
-        0
+        fixups.try_push(ClassFixup { in_extra, pos, target_class: root })
+            .map_err(|_| SimplifyError::Refused { inst: u32_ix(raw_inst), what: "aegraph forward fixup allocation" })?;
+        Ok(0)
     }
 }
 
@@ -4365,7 +4394,7 @@ fn resolve_class_operand(
     func: &mut Func<Alloc<'_>>,
 ) -> Result<u32, SimplifyError> {
     let root = eg.find_const(c);
-    let mapped = class_emitted.get(root.idx()).copied().unwrap_or(NONE);
+    let mapped = *class_emitted.get(root.idx()).ok_or(BAD_POOL)?;
     if mapped != NONE {
         return Ok(mapped);
     }
@@ -4375,7 +4404,8 @@ fn resolve_class_operand(
             return try_emit_int_const(func, Ty(ty), eg.constant_bits(val).ok_or(BAD_POOL)?, loc);
         }
     }
-    with alloc = fixups.1 { fixups.push(ClassFixup { in_extra, pos, target_class: root }) };
+    fixups.try_push(ClassFixup { in_extra, pos, target_class: root })
+        .map_err(|_| SimplifyError::Refused { inst: func.ops.len(), what: "aegraph forward fixup allocation" })?;
     Ok(0)
 }
 
@@ -4591,12 +4621,12 @@ fn emit_orig_inst(
     let data = match op.info().layout {
         Layout::None => 0,
         Layout::Data(Field::Value) => {
-            let raw = view.data.get(inst).copied().unwrap_or(0);
-            resolve_emitted_operand(raw, eg, inst_class, class_emitted, fixups, false, func.ops.len())
+            let raw = *view.data.get(inst).ok_or(BAD_POOL)?;
+            resolve_emitted_operand(raw, eg, inst_class, class_emitted, fixups, false, func.ops.len())?
         }
         Layout::Data(Field::Block) => {
-            let raw = view.data.get(inst).copied().unwrap_or(0);
-            block_map.get(u32_ix(raw)).copied().unwrap_or(0)
+            let raw = *view.data.get(inst).ok_or(BAD_BLOCK)?;
+            mapped_index(block_map, raw).ok_or(BAD_BLOCK)?
         }
         Layout::Data(
             Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
@@ -4605,21 +4635,21 @@ fn emit_orig_inst(
         ) => view.data.get(inst).copied().unwrap_or(0),
         Layout::Extra(fields) => {
             let start = output_index(func.extra.len(), 1)?;
-            let mut at = u32_ix(view.data.get(inst).copied().unwrap_or(0));
+            let mut at = u32_ix(*view.data.get(inst).ok_or(BAD_POOL)?);
             let mut scrutinee: Option<u32> = None;
             let words = view.extra;
 
             let emit_target = |at: &mut usize,
                                func: &mut Func<Alloc<'_>>,
                                fixups: &mut GuardedVec<'_, ClassFixup>| -> Result<(), SimplifyError> {
-                let raw_blk = words.get(*at).copied().unwrap_or(0);
-                let n = u32_ix(words.get(*at + 1).copied().unwrap_or(0));
-                push_extra(func, block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0))?;
+                let raw_blk = *words.get(*at).ok_or(BAD_BLOCK)?;
+                let n = u32_ix(*words.get(*at + 1).ok_or(BAD_POOL)?);
+                push_extra(func, mapped_index(block_map, raw_blk).ok_or(BAD_BLOCK)?)?;
                 push_extra(func, usize_u32(n))?;
                 for k in 0..n {
-                    let raw_v = words.get(*at + 2 + k).copied().unwrap_or(0);
+                    let raw_v = *words.get(*at + 2 + k).ok_or(BAD_POOL)?;
                     let pos = func.extra.len();
-                    let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos);
+                    let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos)?;
                     push_extra(func, w)?;
                 }
                 *at += 2 + n;
@@ -4629,16 +4659,16 @@ fn emit_orig_inst(
             for &field in fields {
                 match field {
                     Field::Value => {
-                        let raw_v = words.get(at).copied().unwrap_or(0);
+                        let raw_v = *words.get(at).ok_or(BAD_POOL)?;
                         scrutinee = Some(raw_v);
                         let pos = func.extra.len();
-                        let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos);
+                        let w = resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos)?;
                         push_extra(func, w)?;
                         at += 1;
                     }
                     Field::Block => {
-                        let raw_blk = words.get(at).copied().unwrap_or(0);
-                        push_extra(func, block_map.get(u32_ix(raw_blk)).copied().unwrap_or(0))?;
+                        let raw_blk = *words.get(at).ok_or(BAD_BLOCK)?;
+                        push_extra(func, mapped_index(block_map, raw_blk).ok_or(BAD_BLOCK)?)?;
                         at += 1;
                     }
                     Field::Imm
@@ -4659,10 +4689,10 @@ fn emit_orig_inst(
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
                         push_extra(func, usize_u32(n))?;
                         for k in 0..n {
-                            let raw_v = words.get(at + 1 + k).copied().unwrap_or(0);
+                            let raw_v = *words.get(at + 1 + k).ok_or(BAD_POOL)?;
                             let pos = func.extra.len();
                             let w =
-                                resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos);
+                                resolve_emitted_operand(raw_v, eg, inst_class, class_emitted, fixups, true, pos)?;
                             push_extra(func, w)?;
                         }
                         at += 1 + n;
@@ -4671,8 +4701,8 @@ fn emit_orig_inst(
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
                         push_extra(func, usize_u32(n))?;
                         for k in 0..n {
-                            let raw_b = words.get(at + 1 + k).copied().unwrap_or(0);
-                            push_extra(func, block_map.get(u32_ix(raw_b)).copied().unwrap_or(0))?;
+                            let raw_b = *words.get(at + 1 + k).ok_or(BAD_BLOCK)?;
+                            push_extra(func, mapped_index(block_map, raw_b).ok_or(BAD_BLOCK)?)?;
                         }
                         at += 1 + n;
                     }
@@ -4680,7 +4710,7 @@ fn emit_orig_inst(
                         let n = u32_ix(words.get(at).copied().unwrap_or(0));
                         push_extra(func, usize_u32(n))?;
                         if let Some(slice) = words.get(at + 1..at + 1 + n).filter(|s| !s.is_empty()) {
-                            output_index(func.extra.len(), slice.len())?;
+                            reserve_extra(func, slice.len())?;
                             func.extra.extend_from_slice(slice);
                         }
                         at += 1 + n;
@@ -4688,7 +4718,7 @@ fn emit_orig_inst(
                     Field::Const => {
                         let nw = u32_ix(ty.const_words());
                         if let Some(slice) = words.get(at..at + nw) {
-                            output_index(func.extra.len(), slice.len())?;
+                            reserve_extra(func, slice.len())?;
                             func.extra.extend_from_slice(slice);
                         }
                         at += nw;
@@ -4702,7 +4732,7 @@ fn emit_orig_inst(
                         at += 1;
                         for _ in 0..n {
                             if let Some(slice) = words.get(at..at + width) {
-                                output_index(func.extra.len(), slice.len())?;
+                                reserve_extra(func, slice.len())?;
                                 func.extra.extend_from_slice(slice);
                             }
                             at += width;
@@ -5026,6 +5056,47 @@ mod tests {
         gvn.rollback(0);
         assert_eq!(gvn.lookup(a), None);
         assert_eq!(gvn.lookup(b), None);
+    }
+
+    #[test]
+    fn wide_constant_allocation_failure_keeps_all_columns_empty() {
+        use blaze_own::testing::{FailAt, TestHeap};
+        use crate::func::{Func, Head};
+
+        let head = Head { ptr_bits: 64, sig: 0, attrs: 0 };
+        let mut invalid = Func::new_in(head, blaze_own::testing::heap().alloc());
+        let vector = Ty::vector(crate::Scalar::I64, 4).expect("four 64-bit lanes");
+        assert!(super::try_emit_int_const(&mut invalid, vector, 1u128 << 100, 0).is_err());
+        assert!(invalid.ops.is_empty() && invalid.extra.is_empty());
+
+        // One operand allocation followed by six instruction columns.
+        for index in 0..7 {
+            let fail = FailAt::at(TestHeap, index);
+            let provider = blaze_own::Erased::new(&fail);
+            let mut func = Func::new_in(head, provider.handle());
+            assert!(super::try_emit_int_const(&mut func, Ty::I128, 1u128 << 100, 0).is_err());
+            assert!(func.extra.is_empty() && func.ops.is_empty() && func.flags.is_empty());
+            assert!(func.tys.is_empty() && func.data.is_empty());
+            assert!(func.attrs.is_empty() && func.locs.is_empty());
+            assert_eq!(super::try_emit_int_const(&mut func, Ty::I128, 1u128 << 100, 0), Ok(0));
+            assert_eq!(func.extra.as_slice(), &[0, 0, 0, 16]);
+        }
+    }
+
+    #[test]
+    fn absent_operand_maps_do_not_silently_select_zero() {
+        use super::{AeGraph, NONE, mapped_index, resolve_emitted_operand, scratch_vec};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let eg = AeGraph::new(1, alloc);
+        let mut fixups = scratch_vec(0, alloc);
+        assert_eq!(mapped_index(&[0, NONE], 0), Some(0));
+        for raw in [1, 2] {
+            assert_eq!(mapped_index(&[0, NONE], raw), None);
+            assert!(resolve_emitted_operand(raw, &eg, &[0, NONE], &[0], &mut fixups, true, 0).is_err());
+        }
+        assert!(fixups.is_empty());
     }
 
     #[test]

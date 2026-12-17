@@ -3,7 +3,7 @@
   "status": "dirty",
   "edition_2026_11_ready": false,
   "wave": 4,
-  "last_pr": 4268,
+  "last_pr": 4301,
   "fixed": [],
   "open": [
     {
@@ -75,6 +75,8 @@
     "H435 ProjectedPortableWeights::to_pgo_site_table and to_pgo_site_table_with_stale now return Result with AllocFailure. Both populate the final cap::Vec columns directly and release partial tables and scratch on error.",
     "H435 The BPG1 decode path in #4268 reported column and candidate allocation failures as LimitExceeded. PgoRecordError::Allocation retains the AllocFailure cause. Added refusal and cleanup coverage for decoding and stale projection.",
     "H435 replaced the test plants! and vec! invocations, consumed Hasher::update results and made the scratch cleanup lifetime explicit. No numeric as casts, macro_rules definitions, production unwrap/expect, explicit panics or unchecked indexing found. The listed external constructors, resolution and merge APIs still use infallible allocation. Static review only, no build or test run.",
-    "The manifest declares blaze-2026.11. Readiness is false until the public allocator-storing vector and infallible allocation APIs are migrated."
+    "The manifest declares blaze-2026.11. Readiness is false until the public allocator-storing vector and infallible allocation APIs are migrated.",
+    "H471 reviewed #4301 projection callers. BPG1 rejects duplicate and descending keys in all four columns. Resolution preserves exact cold and indirect-only observations, prevents ambiguous stale matches from multiplying sites, and counts unresolved targets in indirect totals without inventing identities. Added regression tests for decoding and projection.",
+    "H471 found unsigned integer weights in BLZPGO01 and BPG1. The separate blaze-bpg2 decoder checks record length and digest before allocating tables and was reviewed read-only. Static review only. No builds, compiler checks or tests ran."
   ]
 }

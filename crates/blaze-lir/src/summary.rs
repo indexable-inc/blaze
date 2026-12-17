@@ -71,6 +71,25 @@ pub(crate) fn carried(view: View<'_>, reference: RefId) -> bool {
             .is_some_and(|data| data.relocs_len == 0 && data.positions_len == 0)
 }
 
+/// Operations that cannot move into a different call frame.
+pub(crate) fn forbids_splice(op: Op) -> bool {
+    matches!(
+        op,
+        Op::TailCall
+            | Op::TailCallIndirect
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::Asm
+            | Op::AsmBr
+            | Op::StackPointer
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore
+    )
+}
+
 /// Error returned by [`FnSummary::try_compute`] on a malformed (unverified) view.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MalformedView {
@@ -317,21 +336,7 @@ fn compute_impl<A: Allocator>(
         for at in range {
             let op = view.checked_op(at).ok_or(MalformedView { inst: at, what: "invalid opcode or tag" })?;
             has_return |= op == Op::Return;
-            has_forbidden_ops |= matches!(
-                op,
-                Op::TailCall
-                | Op::TailCallIndirect
-                | Op::Suspend
-                | Op::Cancelled
-                | Op::Asm
-                | Op::AsmBr
-                | Op::StackPointer
-                | Op::FrameAddress
-                | Op::ReturnAddress
-                | Op::DynAlloca
-                | Op::StackSave
-                | Op::StackRestore
-            );
+            has_forbidden_ops |= forbids_splice(op);
 
             // Inspect operands (refs, successor blocks, and value dependencies).
             let mut dep_union = 0u64;

@@ -20,7 +20,6 @@
 
 use core::alloc::Allocator;
 
-
 use super::{SimplifyError, to_idx, to_u32, trunc_u32, trunc_u64};
 use crate::{
     Block, Flags, Func, Op, Ty, View,
@@ -221,17 +220,36 @@ pub(crate) fn incoming<'a>(
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<Incoming<'a>, SimplifyError> {
     let blocks = view.blocks();
+    if reached.len() != blocks || jump.len() != view.len() {
+        return Err(SimplifyError::Refused { inst: 0, what: "incomplete incoming edge inputs" });
+    }
     let offsets = blocks.checked_add(1).ok_or(SimplifyError::Refused {
         inst: 0, what: "incoming edge offset count exceeds address space",
     })?;
     if core::alloc::Layout::array::<u32>(offsets).is_err() {
         return Err(SimplifyError::Refused { inst: 0, what: "incoming edge offsets exceed allocation range" });
     }
-    let mut starts = super::scratch_filled(offsets, 0u32, alloc);
+    let mut starts = crate::guard_vec(
+        (with alloc = alloc { blaze_own::cap::Vec::try_from_elem(0u32, offsets) })
+            .map_err(|_| SimplifyError::Refused { inst: 0, what: "allocating incoming edge offsets" })?,
+        alloc,
+    );
     let mut args = super::scratch_vec(0, alloc);
-    let mut targets_only = super::scratch_filled(blocks, true, alloc);
+    let mut targets_only = crate::guard_vec(
+        (with alloc = alloc { blaze_own::cap::Vec::try_from_elem(true, blocks) })
+            .map_err(|_| SimplifyError::Refused { inst: 0, what: "allocating incoming edge kinds" })?,
+        alloc,
+    );
     super::set_at(&mut targets_only, 0, false);
-    let complete = crate::cfg::build_csr::<u32, _>(&mut starts, &mut args, |v, n| v.resize(n, 0u32), |emit| {
+    let mut allocation = Ok(());
+    let mut invalid = None;
+    let complete = crate::cfg::build_csr::<u32, _>(&mut starts, &mut args, |v, n| {
+        // build_csr requests a final resize to zero on failure. Preserve
+        // the original refusal when it observes the missing storage.
+        if allocation.is_ok() {
+            allocation = with alloc = alloc { v.try_resize(n, 0u32) };
+        }
+    }, |emit| {
         for b in 0..blocks {
             if reached.get(b) != Some(&true) {
                 continue;
@@ -244,6 +262,10 @@ pub(crate) fn incoming<'a>(
                         return;
                     }
                     let to = to_idx(edge.block);
+                    if to >= blocks {
+                        invalid = Some(term);
+                        return;
+                    }
                     match edge.args {
                         Some((at, _)) => emit(to, to_u32(at)),
                         None => super::set_at(&mut targets_only, to, false),
@@ -252,6 +274,10 @@ pub(crate) fn incoming<'a>(
             });
         }
     });
+    allocation.map_err(|_| SimplifyError::Refused { inst: 0, what: "allocating incoming edge arguments" })?;
+    if let Some(inst) = invalid {
+        return Err(SimplifyError::Refused { inst, what: "incoming edge outside the block table" });
+    }
     if !complete {
         return Err(SimplifyError::Refused { inst: 0, what: "incoming edge count exceeds CSR bounds" });
     }
@@ -741,6 +767,18 @@ impl<A: Allocator + Copy> Out<'_, '_, '_, '_, A> {
     }
 }
 
+/// A freeze can consume unspecified bytes directly from a load. Replacing
+/// that use with an ordinary use can introduce an initialization requirement.
+pub(super) fn frozen_load(view: &View<'_>, inst: usize) -> Option<usize> {
+    if view.checked_op(inst)? != Op::Freeze {
+        return None;
+    }
+    let source = to_idx(*view.data.get(inst)?);
+    (view.checked_op(source)? == Op::Load
+        && !view.mem_attrs(source).is_some_and(|a| a.bits & crate::func::MemAttrsRec::NOUNDEF != 0))
+        .then_some(source)
+}
+
 /// Whether an instruction of `op` whose value nothing uses may go: it writes nothing, calls
 /// nothing, traps never, and its only undefined behaviour is a promise (`nsw`, `in_range`, a
 /// lane past the end) whose removal makes the program more defined. Division and remainder
@@ -1041,7 +1079,17 @@ pub(super) fn trivial(view: &View<'_>, inst: usize) -> u32 {
 /// The function `view` without its dead code and trivial branches, in `alloc`, verified:
 /// the module's [`dead`] pass.
 pub fn dead<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
-    dead_inner(view, false, alloc)
+    dead_inner(view, false, |_| None, alloc)
+}
+
+/// Fold proven branch conditions during the normal reachability walk.
+/// The input retains its original operand spans until the verified rebuild.
+pub(super) fn dead_with_branches<A: Allocator + Copy>(
+    view: View<'_>,
+    choose: impl Fn(usize) -> Option<bool>,
+    alloc: A,
+) -> Result<Func<A>, SimplifyError> {
+    dead_inner(view, false, choose, alloc)
 }
 
 /// Like [`dead`], but also treats `Op::Assume` as removable so pure proof computations that
@@ -1049,7 +1097,7 @@ pub fn dead<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, Si
 /// precondition checks) are eliminated right before machine code generation after all LIR
 /// analyses have already consumed them.
 pub fn dead_strip_assumes<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Func<A>, SimplifyError> {
-    dead_inner(view, true, alloc)
+    dead_inner(view, true, |_| None, alloc)
 }
 
 // A jump takes a snapshot. Substituting Uninit at each use could pick
@@ -1068,6 +1116,7 @@ fn merge_target(view: &View<'_>, term: usize, poll_params: usize) -> Option<u32>
 fn dead_inner<A: Allocator + Copy>(
     view: View<'_>,
     strip_assumes: bool,
+    choose: impl Fn(usize) -> Option<bool>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
     verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
@@ -1078,7 +1127,12 @@ fn dead_inner<A: Allocator + Copy>(
     let mut any_jump = false;
     for b in 0..view.blocks() {
         let end = view.terminator(Block(to_u32(b)));
-        let chosen = trivial(&view, end);
+        let proven = if view.op(end) == Op::Br { choose(end) } else { None };
+        let chosen = match proven {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => trivial(&view, end),
+        };
         if chosen != NONE {
             *jump.get_mut(end).ok_or(SimplifyError::Refused { inst: end, what: "missing terminator" })? = chosen;
             any_jump = true;
@@ -1107,6 +1161,10 @@ fn dead_inner<A: Allocator + Copy>(
                 into.targets_only.get(b) != Some(&true)
             } else if op == Op::Assume && strip_assumes {
                 false
+            } else if op == Op::Freeze && frozen_load(&view, inst).is_some() {
+                // A load used exclusively by freezes may read unspecified
+                // bytes. A retained load with no users requires initialization.
+                true
             } else {
                 !removable(op)
                     && !is_trap_free_div_rem(&view, inst)
@@ -1618,6 +1676,18 @@ impl ValFixup {
         }
     }
 
+    /// Final fixup batches must validate both ends before the first write.
+    fn ready<A: Allocator>(self, func: &Func<A>, val_map: &[u32]) -> bool {
+        let value = match EmitVal::resolve(val_map, self.old_val()) {
+            EmitVal::New(value) => value,
+            EmitVal::Pending(_) => return false,
+        };
+        to_idx(value) < func.ops.len() && match self {
+            Self::Data { inst, .. } => inst < func.data.len(),
+            Self::Extra { pos, .. } => pos < func.extra.len(),
+        }
+    }
+
     /// Returns false only when the definition still needs to be emitted.
     fn try_apply<A: Allocator>(self, func: &mut Func<A>, val_map: &[u32]) -> bool {
         let EmitVal::New(mapped) = EmitVal::resolve(val_map, self.old_val()) else {
@@ -1635,9 +1705,12 @@ pub(super) fn apply_fixups_with<A: Allocator>(
     mut unmapped: impl FnMut(ValFixup) -> SimplifyError,
 ) -> Result<(), SimplifyError> {
     for &fix in fixups {
-        if !fix.try_apply(func, val_map) {
+        if !fix.ready(func, val_map) {
             return Err(unmapped(fix));
         }
+    }
+    for &fix in fixups {
+        fix.try_apply(func, val_map);
     }
     Ok(())
 }
@@ -1681,9 +1754,12 @@ pub(super) fn apply_source_fixups<A: Allocator>(
     what: &'static str,
 ) -> Result<(), SimplifyError> {
     for &(fix, inst) in fixups {
-        if !fix.try_apply(func, val_map) {
+        if !fix.ready(func, val_map) {
             return Err(SimplifyError::Refused { inst, what });
         }
+    }
+    for &(fix, _) in fixups {
+        fix.try_apply(func, val_map);
     }
     Ok(())
 }
@@ -1828,11 +1904,15 @@ pub(super) fn copy_remapped_impl<A: Allocator, E>(
         ) => inst_data,
         Layout::Extra(fields) => {
             let src = super::to_idx(inst_data);
-            let dst = to_u32(func.extra.len());
+            let start = func.extra.len();
+            let dst = to_u32(start);
             let error: core::marker::PhantomData<E> = core::marker::PhantomData;
             let mut sink = RemapSink { extra: &mut func.extra, map_val, map_blk, edges, ordinal: 0, error };
             let Some(words) = view.extra.get(src..) else { return Ok(NONE) };
-            rewrite_fields(words, fields, Ty(ty), view.tys, &mut sink)?;
+            if let Err(error) = rewrite_fields(words, fields, Ty(ty), view.tys, &mut sink) {
+                sink.extra.truncate(start);
+                return Err(error);
+            }
             dst
         }
     };
@@ -2013,6 +2093,79 @@ mod tests {
         eval::{self, Outcome, Trap, Val},
         func::{BlockKind, Conv},
     };
+
+    #[test]
+    fn dead_keeps_the_freeze_of_a_retained_load() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let byte = b.load(Ty::I8, Flags::VOLATILE, ptr, 0, crate::builder::MemAttrs::default());
+        let _discarded = b.unary(Op::Freeze, Flags::NONE, byte);
+        b.ret(&[]);
+        let input = b.finish_checked().expect("valid frozen volatile load");
+        let out = dead(input.view(), TestHeap).expect("dead code elimination");
+        assert_eq!(out.view(), input.view());
+    }
+
+    #[test]
+    fn incoming_refuses_each_failed_column_and_bad_targets() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b.jump((exit, &[]));
+        b.begin(exit);
+        b.ret(&[]);
+        let input = b.finish_checked().expect("valid edge");
+        let view = input.view();
+        for index in 0..3 {
+            let fail = blaze_own::testing::FailAt::at(TestHeap, index);
+            let provider = blaze_own::Erased::new(&fail);
+            assert!(incoming(&view, &[true; 2], &[NONE; 2], provider.handle()).is_err());
+        }
+        let provider = blaze_own::Erased::new(TestHeap);
+        assert!(incoming(&view, &[true], &[NONE; 2], provider.handle()).is_err());
+        let mut bad = view;
+        bad.extra = &[2, 0, 0];
+        assert!(incoming(&bad, &[true; 2], &[NONE; 2], provider.handle()).is_err());
+    }
+
+    #[test]
+    fn failed_operand_remap_leaves_output_intact() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64); 2], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        b.ret(&[x]);
+        let input = b.finish_checked().expect("valid return");
+        let view = input.view();
+        let mut out = view.to_func_in(TestHeap);
+        assert!(copy_remapped_checked(&view, view.terminator(entry), &[], None, &mut out).is_err());
+        assert_eq!(out.view(), view);
+        let first = ValFixup::Extra { pos: 1, old_val: 0 };
+        let map = [y.0, NONE, to_u32(view.len())];
+        for second in [
+            ValFixup::Extra { pos: 1, old_val: 1 },
+            ValFixup::Extra { pos: 1, old_val: 2 },
+            ValFixup::Extra { pos: view.extra.len(), old_val: 0 },
+            ValFixup::Data { inst: view.len(), old_val: 0 },
+        ] {
+            assert!(apply_val_fixups(&mut out, &map, &[first, second], "bad fixup").is_err());
+            assert_eq!(out.view(), view);
+            assert!(apply_source_fixups(&mut out, &map, &[(first, 0), (second, 1)], "bad fixup").is_err());
+            assert_eq!(out.view(), view);
+        }
+        apply_val_fixups(&mut out, &map, &[first], "valid fixup").expect("valid prefix commits");
+        assert_eq!(out.view().extra, &[1, y.0]);
+    }
 
     #[test]
     fn block_fixups_point_to_output_words_after_edge_arguments() {

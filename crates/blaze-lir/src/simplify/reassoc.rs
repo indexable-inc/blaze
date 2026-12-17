@@ -99,8 +99,14 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
         let mut has_tree = false;
         for i in range.clone() {
             if eligible(view, i) {
+                // Dominance is relaxed in unreachable blocks. A local forward
+                // or self edge there can lead the tree walk back to its root.
+                let args = pair(view, i)?;
+                if args.iter().any(|&v| (i..range.end).contains(&to_idx(v))) {
+                    continue;
+                }
                 nodes.get_mut(i)?.role = Role::Root;
-                for v in pair(view, i)? {
+                for v in args {
                     let j = to_idx(v);
                     if j >= range.start && j < i && nodes.get(j)?.uses == 1
                         && nodes.get(j)?.role == Role::Root && view.op(j) == view.op(i)
@@ -266,7 +272,8 @@ fn plan(view: &View<'_>, nodes: &mut [Node], leaves: &mut Vec<u32>) -> Option<()
 pub(super) fn try_reassociate<A: Allocator + Copy>(
     view: View<'_>, alloc: A,
 ) -> Result<Option<(Func<A>, u32)>, SimplifyError> {
-    // Reject the common no-tree case before allocating any per-value state.
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
+    // Reject the common no-tree case before allocating the tree planner's columns.
     if !(0..view.len()).any(|i| {
         eligible(&view, i) && pair(&view, i).into_iter().flatten().any(|v| view.op(to_idx(v)) == view.op(i))
     }) {

@@ -38,7 +38,7 @@ use super::{
     decode::{BoolMode, IntMode::Unflagged, disjoint_or_const},
     SimplifyError,
     dce::{
-        Item, NONE, ValFixup, br_arm_target, coalesce_cfg, copy_with_exit_args, dead, each, emit_folded_br, for_each_use,
+        Item, NONE, ValFixup, coalesce_cfg, copy_with_exit_args, dead, dead_with_branches, each, emit_folded_br, for_each_use,
         push_bin_at, push_br_at, push_icmp_at, push_iconst_at, push_inst_at, push_mapped_extra,
     },
     value_info::{ValueInfo, scalar_int_width},
@@ -1580,6 +1580,7 @@ fn find_version_plan<'a, A: Allocator + Copy>(
     }
     BrandedAlloc::scope(alloc, |balloc| {
     let value_info = LinearGuard::new(ValueInfo::analyze(*view, balloc), |v| v.free(balloc));
+    let mut defined = None;
 
     // Order candidate loops outermost-first (descending block count, deterministic tie-break on header).
     let mut order = scratch_vec::<usize>(counted.len(), wave_alloc);
@@ -1791,6 +1792,28 @@ fn find_version_plan<'a, A: Allocator + Copy>(
 
         if checks.is_empty() {
             continue;
+        }
+
+        // Dispatch runs even if the loop (or an inner loop) never executes.
+        // Dominance alone does not make a forwarded length or stride safe
+        // to read here. Static elimination introduces no such observation.
+        if !unique_guards.is_empty() {
+            let facts = defined.get_or_insert_with(|| {
+                super::stream_fusion::known_defined(view, |b| !cfg.graph.preds(to_u32(b)).is_empty(), wave_alloc)
+            });
+            let safe = |term| match term {
+                TermVal::Const(_) => true,
+                TermVal::Inv(v) => at(facts, to_idx(v)),
+            };
+            if !unique_guards.iter().all(|&guard| match guard {
+                GuardCond::Bound1D { start, bound, len, .. } => safe(start) && safe(bound) && safe(len),
+                GuardCond::Bound2D { bound_outer, bound_inner, stride, len, .. } => {
+                    safe(bound_outer) && safe(bound_inner) && safe(stride) && safe(len)
+                }
+                GuardCond::BoundMax { len, .. } => safe(len),
+            }) {
+                continue;
+            }
         }
 
         // Identify which outside blocks are reached ONLY via hoisted-out panic edges (`slow_only_sinks`).
@@ -2497,6 +2520,7 @@ pub fn hoist_loop_bounds_checks<A: Allocator + Copy>(
     opts: BceHoistOpts,
     alloc: A,
 ) -> Result<BceHoistOutput<A>, SimplifyError> {
+    verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
     let mut cur = view.to_func_in(alloc);
@@ -2508,18 +2532,13 @@ pub fn hoist_loop_bounds_checks<A: Allocator + Copy>(
         };
         let hoisted_now = to_u32(plan.checks.len());
         if plan.unique_guards.is_empty() {
-            // Both Br arms already have Jump layout [block, argc, args...].
-            // Reuse the chosen slice without cloning the loop or changing SSA
-            // numbers. DCE compacts extra and drops unreachable panic blocks.
-            for check in plan.checks.iter() {
-                let i = check.br_inst;
-                let (_, args, _) = br_arm_target(&cur.view(), i, check.ok_is_then, to_idx);
-                set_at(&mut cur.ops, i, Op::Jump.to_byte());
-                set_at(&mut cur.data, i, to_u32(args - 2));
-                set_at(&mut cur.flags, i, Flags::NONE.0);
-                set_at(&mut cur.attrs, i, 0);
-            }
-            let cleaned = dead(cur.view(), alloc)?;
+            // Retargeting Br.data into one arm would leave gaps in extra.
+            // Let DCE choose the proven arm while rebuilding packed operands.
+            // Checks follow the sorted loop block list, hence instruction order.
+            let cleaned = dead_with_branches(cur.view(), |inst| {
+                let pos = plan.checks.partition_point(|check| check.br_inst < inst);
+                plan.checks.get(pos).filter(|check| check.br_inst == inst).map(|check| check.ok_is_then)
+            }, alloc)?;
             cur = coalesce_cfg(cleaned.view(), alloc)?;
         } else {
             cur = version_loop_without_bounds_checks(&cur.view(), &plan, alloc)?;
@@ -2547,6 +2566,7 @@ mod tests {
         eval::{self, Outcome, Trap, Val},
         func::{Conv, IntrinsicId, SlotKind},
         simplify::{
+            defined_param,
             gemm::{GemmOpts, SME2_GEMM_F32_INTRINSIC, SME2_GEMM_I8_I32_INTRINSIC, optimize_gemm_loops},
             vectorize::auto_vectorize_loops,
         },
@@ -2636,7 +2656,7 @@ mod tests {
             let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
             let sig = b.sig(
                 Conv::C, Variadic::No,
-                &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)], &[],
+                &[defined_param(Ty::I64), defined_param(Ty::I64), defined_param(Ty::I64)], &[],
             );
             b.set_signature(sig);
             let [entry, header, first, second, latch, trap, exit] = [(); 7].map(|_| b.create_block(BlockKind::Normal));
@@ -2685,9 +2705,100 @@ mod tests {
     }
 
     #[test]
+    fn static_elimination_packs_the_chosen_edge_arguments() {
+        for pred in [IntCond::Ult, IntCond::Uge] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let [entry, header, body, latch, trap, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let zero = b.iconst(Ty::I32, 0);
+            let one = b.iconst(Ty::I32, 1);
+            let n = b.iconst(Ty::I32, 4);
+            b.jump((header, &[zero, zero]));
+            b.begin(header);
+            let iv = b.param(Ty::I32);
+            let total = b.param(Ty::I32);
+            let stay = b.icmp(IntCond::Ult, iv, n);
+            b.br(Flags::NONE, stay, (body, &[]), (exit, &[]));
+            b.begin(body);
+            let cond = b.icmp(pred, iv, n);
+            if pred == IntCond::Ult {
+                b.br(Flags::NONE, cond, (latch, &[iv]), (trap, &[]));
+            } else {
+                b.br(Flags::NONE, cond, (trap, &[]), (latch, &[iv]));
+            }
+            b.begin(latch);
+            let arg = b.param(Ty::I32);
+            let sum = b.binary(Op::Add, Flags::NONE, total, arg);
+            let next = b.binary(Op::Add, Flags::NONE, iv, one);
+            b.jump((header, &[next, sum]));
+            b.begin(trap);
+            b.trap(42);
+            b.begin(exit);
+            b.ret(&[total]);
+            let original = b.finish_checked().unwrap();
+            let out = hoist_loop_bounds_checks(original.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
+            assert_eq!(out.stats.checks_hoisted, 1);
+            for view in [original.view(), out.func.view()] {
+                let result = eval::run_in(view, &[], 128, TestHeap).unwrap();
+                assert!(matches!(result, Outcome::Returned(vals) if vals.as_slice() == [Val::Int(6)]));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_trip_loop_does_not_observe_an_uninitialized_length() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I32), Param::of(Ty::I32)], &[]);
+        b.set_signature(sig);
+        let [entry, header, body, latch, trap, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let n = b.param(Ty::I32);
+        let len = b.param(Ty::I32);
+        let zero = b.iconst(Ty::I32, 0);
+        let one = b.iconst(Ty::I32, 1);
+        b.jump((header, &[zero]));
+        b.begin(header);
+        let iv = b.param(Ty::I32);
+        let stay = b.icmp(IntCond::Ult, iv, n);
+        b.br(Flags::NONE, stay, (body, &[]), (exit, &[]));
+        b.begin(body);
+        let ok = b.icmp(IntCond::Ult, iv, len);
+        b.br(Flags::NONE, ok, (latch, &[]), (trap, &[]));
+        b.begin(latch);
+        let next = b.binary(Op::Add, Flags::NONE, iv, one);
+        b.jump((header, &[next]));
+        b.begin(trap);
+        b.trap(42);
+        b.begin(exit);
+        b.ret(&[]);
+        let original = b.finish_checked().unwrap();
+        let out = hoist_loop_bounds_checks(original.view(), BceHoistOpts::default_opt(), TestHeap).unwrap();
+        assert_eq!(out.stats.checks_hoisted, 0);
+        for view in [original.view(), out.func.view()] {
+            let result = eval::run_in(view, &[Val::Int(0), Val::Uninit], 64, TestHeap).unwrap();
+            assert!(matches!(result, Outcome::Returned(_)));
+        }
+    }
+
+    #[test]
+    fn hoisting_rejects_an_invalid_branch_condition() {
+        let mut func = build_safe_saxpy_f32();
+        let v = func.view();
+        let branch = (0..v.len()).find(|&i| v.op(i) == Op::Br).unwrap();
+        let pos = to_idx(at(v.data, branch));
+        *func.extra.get_mut(pos).unwrap() = u32::MAX;
+        assert!(matches!(
+            hoist_loop_bounds_checks(func.view(), BceHoistOpts::default_opt(), TestHeap),
+            Err(SimplifyError::Verify(_))
+        ));
+    }
+
+    #[test]
     fn bounded_i32_index_in_i64_loop_keeps_guard_operands_same_width() {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64), Param::of(Ty::I32)], &[]);
+        let sig = b.sig(Conv::C, Variadic::No, &[defined_param(Ty::I64), defined_param(Ty::I32)], &[]);
         b.set_signature(sig);
         let [entry, header, body, latch, oob, exit] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
         b.begin(entry);
@@ -2749,9 +2860,9 @@ mod tests {
             Conv::C,
             Variadic::No,
             &[
-                Param::of(Ty::I64), // n
-                Param::of(Ty::I64), // len_x
-                Param::of(Ty::I64), // len_y
+                defined_param(Ty::I64), // n
+                defined_param(Ty::I64), // len_x
+                defined_param(Ty::I64), // len_y
                 Param::of(Ty::F32), // a
                 Param::of(Ty::I64), // probe_idx
             ],
@@ -2836,10 +2947,10 @@ mod tests {
                 Param::of(Ty::PTR), // c
                 Param::of(Ty::PTR), // a
                 Param::of(Ty::PTR), // b
-                Param::of(Ty::I64), // n
-                Param::of(Ty::I64), // len_a
-                Param::of(Ty::I64), // len_b
-                Param::of(Ty::I64), // len_c
+                defined_param(Ty::I64), // n
+                defined_param(Ty::I64), // len_a
+                defined_param(Ty::I64), // len_b
+                defined_param(Ty::I64), // len_c
             ],
             &[],
         );
@@ -3068,7 +3179,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64), defined_param(Ty::I64), defined_param(Ty::I64)],
             &[Param::of(Ty::I32)],
         );
         b.set_signature(sig);
@@ -3184,10 +3295,10 @@ mod tests {
                 Param::of(Ty::PTR), // c
                 Param::of(Ty::PTR), // a
                 Param::of(Ty::PTR), // b
-                Param::of(Ty::I64), // n
-                Param::of(Ty::I64), // len_a
-                Param::of(Ty::I64), // len_b
-                Param::of(Ty::I64), // len_c
+                defined_param(Ty::I64), // n
+                defined_param(Ty::I64), // len_a
+                defined_param(Ty::I64), // len_b
+                defined_param(Ty::I64), // len_c
             ],
             &[],
         );
@@ -3421,7 +3532,7 @@ mod tests {
         let rsig = r.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::PTR), defined_param(Ty::I64), defined_param(Ty::I64)],
             &[Param::of(Ty::I64)],
         );
         r.set_signature(rsig);
@@ -3527,10 +3638,10 @@ mod tests {
                 Param::of(Ty::PTR), // c
                 Param::of(Ty::PTR), // a
                 Param::of(Ty::PTR), // b
-                Param::of(Ty::I64), // n
-                Param::of(Ty::I64), // a_len
-                Param::of(Ty::I64), // b_len
-                Param::of(Ty::I64), // c_len
+                defined_param(Ty::I64), // n
+                defined_param(Ty::I64), // a_len
+                defined_param(Ty::I64), // b_len
+                defined_param(Ty::I64), // c_len
             ],
             &[],
         );
@@ -3781,7 +3892,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[defined_param(Ty::I64), defined_param(Ty::I64), defined_param(Ty::I64), defined_param(Ty::I64)],
             &[Param::of(Ty::I32)],
         );
         b.set_signature(sig);

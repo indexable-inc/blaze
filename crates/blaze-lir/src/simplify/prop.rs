@@ -17,7 +17,7 @@
 //! What is not folded, by rule: an operation that traps on its operands (division by zero,
 //! `sdiv` of `MIN` by -1) stays, so its trap stays; an instruction with any flags stays (a
 //! promise such as `nsw` or `exact` could make the folded value undefined, and the evaluator
-//! models no flag); floats, vectors and pointers are not folded.
+//! models no flag). Scalar floats use the evaluator's bit-level folding rules.
 //!
 //! The output ([`super::dce::rebuild`]): every use reads the value its value stands for; an
 //! instruction with a known integer, not a parameter, is that `iconst` (or `iconst_wide`) in
@@ -103,9 +103,9 @@ fn propagate_inner<A: Allocator + Copy>(
 ) -> Result<Func<A>, SimplifyError> {
     let wave_allocator = blaze_own::Erased::new(alloc);
     let wave_alloc = wave_allocator.handle();
-    if view.blocks() == 0 {
-        return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
-    }
+    // The meet reads one argument per parameter. Prove edge arities and
+    // operand dominance before a fold can erase evidence of malformed IR.
+    crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
     let len = view.len();
     let invalid = || SimplifyError::Refused { inst: len, what: "invalid propagation table index or edge count" };
     let Ok(_) = u32::try_from(len) else { return Err(invalid()) };
@@ -251,7 +251,6 @@ fn propagate_inner<A: Allocator + Copy>(
     }
 
     if !any_stands && !any_folded && !any_devirt && !any_jump {
-        crate::verify::verify_in(view, alloc).map_err(SimplifyError::Verify)?;
         return Ok(view.to_func_in(alloc));
     }
 

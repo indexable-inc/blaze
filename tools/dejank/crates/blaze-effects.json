@@ -3,7 +3,7 @@
   "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
-  "last_pr": 4268,
+  "last_pr": 4301,
   "fixed": [
     {
       "pr": 3879,
@@ -129,6 +129,7 @@
     "H377 replaced 14 map_err closures with explicit limit returns, including 12 in scan.rs and two in Solver::node. Solver::node guards via while copying hops fallibly so allocation failure releases both via and the source summary. Static review only.",
     "H435 reviewed #4268 against blaze-own/src/cap.rs. No new method, type or guard mismatch found. Subsequent scan and solve growth could still panic after fallible initialization. Scan now propagates TooManySubs, solver propagates TooManyInstances, and failed graph updates preserve the retry cursor or roll back partial indexes and summaries.",
     "H435 removed uncalled Summary::copy_in and moved recorded summaries into the settled table once. Added a recorded-summary fixture for duplicate parameters, strongest mode and witness ordering. External scan and solve signatures remain intact.",
-    "H435 static audit of all seven source files against SAFETY_MASK and DEFAULT_DENY_MASK found no remaining edition blockers, casts, legacy vectors, user macros or production panic expressions. The deferred collection growth in diagnostic APIs is outside those lint masks. No build, lint or test execution."
+    "H435 static audit of all seven source files against SAFETY_MASK and DEFAULT_DENY_MASK found no remaining edition blockers, casts, legacy vectors, user macros or production panic expressions. The deferred collection growth in diagnostic APIs is outside those lint masks. No build, lint or test execution.",
+    "H471 reviewed #4301, recursive propagation and capability boundaries. The solver now checks complete, nonoverlapping substitution coverage and retains call dependencies on malformed input. Function items called through locals keep callback bounds. Signed MIN divided by or reduced modulo -1 cannot prune effects during constant folding. Added regression tests for all three cases. Static review only. No builds, compiler checks or tests ran."
   ]
 }

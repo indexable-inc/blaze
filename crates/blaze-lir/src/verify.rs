@@ -2,15 +2,15 @@
 //!
 //! [`structure`] checks what every reader relies on to index without going out of bounds:
 //! each column's length, each tag, each table row's ranges, each operand's words, each index
-//! into a table, and that `extra` holds the operands in instruction order and nothing else, so
-//! one function has one encoding. A record read from bytes ([`crate::persist::read`]) is
-//! checked this far.
+//! into a table, and that `extra` holds the operands in instruction order and nothing else.
+//! Blocks have leading parameters and one final terminator, the entry has no predecessors,
+//! value operands name results and edge arguments match block parameters. A record read
+//! from bytes ([`crate::persist::read`]) is checked this far.
 //!
 //! [`verify`] checks that, then what makes the function mean something: each instruction's
 //! flags against its class, its operands' and result's types against [`Op::info`] and the
-//! operation's rule, each block's parameters at its head and one terminator at its end, each
-//! edge's arguments against its block's parameters, landing blocks reached by unwind edges
-//! alone, and every use dominated by its value. The builder runs it in debug builds, and in
+//! operation's rule, unique predecessors for normal return edges, and every use dominated
+//! by its value. The builder runs it in debug builds, and in
 //! release builds behind a check mode ([`crate::Builder::finish_checked`]).
 //!
 //! A coroutine body's `suspend` is, here, a two-way edge like any other: both of its blocks
@@ -232,7 +232,15 @@ pub fn structure(view: View<'_>) -> Result {
         let ty = Ty(raw_ty);
         check_ty(&view, ty).map_err(|rule| inst(&view, at, rule))?;
         let info = op.info();
-        let mut visit = |word: Word| index(&view, word, n, view.blocks());
+        let mut visit = |word: Word| {
+            index(&view, word, n, view.blocks())?;
+            if let Word::Value(v) = word {
+                if view.ty(Value(v)).is_none() {
+                    return Err("a use of an instruction that makes no value");
+                }
+            }
+            Ok(())
+        };
         match info.layout {
             Layout::None => {
                 if data != 0 {
@@ -265,7 +273,9 @@ pub fn structure(view: View<'_>) -> Result {
     if next_extra != view.extra.len() {
         return Err(func("words in `extra` no instruction takes"));
     }
-    Ok(())
+    // Only use infallible opcode and signature accessors after checking tags
+    // and table bounds. Readers build the CFG from each block's last op.
+    block_shapes(&view)
 }
 
 fn inline_word(field: Field, data: u32) -> Word {
@@ -759,8 +769,7 @@ fn block_of<'a>(view: &View<'_>, scratch: Alloc<'a>) -> Result<GuardedVec<'a, u3
     Ok(of)
 }
 
-/// Checks what `view`, whose [`structure`] holds, means.
-fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
+fn block_shapes(view: &View<'_>) -> Result {
     let own = view.sig(SigId(view.head.sig));
     // Blocks: parameters at the head, one terminator at the end; landing blocks' one
     // parameter.
@@ -794,28 +803,6 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             }
         }
     }
-    let cfg = CfgAnalysis::build(view, alloc);
-    if !cfg.dom_settled {
-        return Err(func("incomplete dominator analysis"));
-    }
-    let arena = Erased::new(alloc);
-    let scratch = arena.handle();
-    let mut pred_counts = guard_vec(with alloc = scratch { Vec::from_elem(0u32, view.blocks()) }, scratch);
-    for b in 0..view.blocks() {
-        let b_u32 = block_id(b)?;
-        let mut valid = true;
-        edges(view, view.terminator(Block(b_u32)), |edge| {
-            if let Some(count) = pred_counts.get_mut(edge.to.index()) {
-                *count = count.saturating_add(1);
-            } else {
-                valid = false;
-            }
-        });
-        if !valid {
-            return Err(block(b, "edge past the last block"));
-        }
-    }
-    let of = block_of(view, scratch)?;
     // Edges.
     for b in 0..view.blocks() {
         let at = view.terminator(Block(block_id(b)?));
@@ -824,12 +811,12 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             if bad.is_some() {
                 return;
             }
-            let kind = view.block_kind(edge.to);
-            let params = view.params(edge.to);
             if edge.to.0 == 0 {
                 bad = Some("an edge to the entry block, which has no predecessors");
                 return;
             }
+            let kind = view.block_kind(edge.to);
+            let params = view.params(edge.to);
             bad = match edge.kind {
                 EdgeKind::Plain(args) => {
                     if kind.is_landing() {
@@ -842,15 +829,8 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
                         None
                     }
                 }
-                EdgeKind::Normal => {
-                    if kind.is_landing() || !params.is_empty() {
-                        Some("a return edge to a block with parameters or a landing block")
-                    } else if pred_counts.get(edge.to.index()) != Some(&1) {
-                        Some("a return edge to a block with another predecessor")
-                    } else {
-                        None
-                    }
-                }
+                EdgeKind::Normal => (kind.is_landing() || !params.is_empty())
+                    .then_some("a return edge to a block with parameters or a landing block"),
                 EdgeKind::Unwind => (!kind.is_landing()).then_some("an unwind edge to a block that is not a landing block"),
                 EdgeKind::Label => (kind.is_landing() || !params.is_empty())
                     .then_some("a label to a block with parameters or a landing block"),
@@ -862,6 +842,55 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             return Err(inst(view, at, rule));
         }
     }
+    Ok(())
+}
+
+/// Checks what `view`, whose [`structure`] holds, means.
+fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
+    let own = view.sig(SigId(view.head.sig));
+    let cfg = CfgAnalysis::build(view, alloc);
+    if !cfg.dom_settled {
+        return Err(func("incomplete dominator analysis"));
+    }
+    let arena = Erased::new(alloc);
+    let scratch = arena.handle();
+    // A return edge defines a value at its destination. Include parallel edges
+    // and unreachable predecessors too, unlike the deduplicated CFG.
+    #[derive(Clone, Copy)]
+    enum Incoming {
+        Empty,
+        Ordinary,
+        Return,
+    }
+    let mut incoming = guard_vec(with alloc = scratch { Vec::from_elem(Incoming::Empty, view.blocks()) }, scratch);
+    for b in 0..view.blocks() {
+        let b_u32 = block_id(b)?;
+        let mut bad = None;
+        edges(view, view.terminator(Block(b_u32)), |edge| {
+            if bad.is_some() {
+                return;
+            }
+            let target = edge.to.index();
+            let state = match incoming.get_mut(target) {
+                Some(state) => state,
+                None => {
+                    bad = Some(block(b, "edge past the last block"));
+                    return;
+                }
+            };
+            match (*state, matches!(edge.kind, EdgeKind::Normal)) {
+                (Incoming::Empty, true) => *state = Incoming::Return,
+                (Incoming::Empty | Incoming::Ordinary, false) => *state = Incoming::Ordinary,
+                (Incoming::Return, true | false) | (Incoming::Ordinary, true) => {
+                    bad = Some(block(target, "a return edge to a block with another predecessor"));
+                }
+            }
+        });
+        if let Some(error) = bad {
+            return Err(error);
+        }
+    }
+    let of = block_of(view, scratch)?;
     // Instructions.
     for (at, (&raw_ty, &data)) in view.tys.iter().zip(view.data).enumerate() {
         let op = view.op(at);
@@ -876,8 +905,7 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
             memory_fact(view.op(i), view.operands(i), view.head.ptr_bits)
         })
         .map_err(|rule| inst(view, at, rule))?;
-        // Even unreachable operands must name values (including variadic
-        // arguments and asm inputs, which have no declared parameter type).
+        // Structure has already checked value references, even unreachable ones.
         let mut visit = |word: Word| {
             if let Word::Value(value) = word {
                 if let Some(rule) = dominance(view, &cfg, &of, value, at) {
@@ -1224,9 +1252,6 @@ fn verify_gpu_convergence<A: Allocator>(
 /// Why the use of `value` at instruction `at` is not dominated by its definition, if it is
 /// not.
 fn dominance<A: Allocator>(view: &View<'_>, cfg: &CfgAnalysis<A>, of: &[u32], value: u32, at: usize) -> Option<&'static str> {
-    if view.ty(Value(value)).is_none() {
-        return Some("a use of an instruction that makes no value");
-    }
     let value = crate::index(value);
     let (Some(&use_block), Some(&defining_block)) = (of.get(at), of.get(value)) else {
         return Some("a value outside the block map");
@@ -2017,6 +2042,26 @@ mod tests {
         b.convert(Op::Bitmask, Flags::NONE, Ty::I32, mask);
         b.ret(&[]);
         rejected_at(b, Op::Bitmask);
+    }
+
+    #[test]
+    fn asm_return_edge_cannot_share_its_target_with_a_parallel_label() {
+        let mut b = begin_void(Conv::C);
+        let target = b.create_block(BlockKind::Normal);
+        let label = AsmOperand {
+            kind: AsmOperandKind::Label,
+            reg: "",
+            reg_kind: RegKind::Reg,
+            aux: 0,
+        };
+        let asm = b.asm_block(&[], &[label], 0, "");
+        b.asm_br(asm, Ty::NONE, target, &[target], &[]);
+        b.begin(target);
+        b.ret(&[]);
+        let f = b.finish_unverified().unwrap();
+        let error = verify_in(f.view(), TestHeap).unwrap_err();
+        assert_eq!(error.at, At::Block(target.0));
+        assert_eq!(error.rule, "a return edge to a block with another predecessor");
     }
 
     #[test]

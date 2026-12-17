@@ -32,7 +32,7 @@ use crate::{
     },
     op::{Field, Layout, Op, Word, walk},
     simplify::dce::{EmptyReturn, empty_return},
-    summary::{FnSummary, carried},
+    summary::{FnSummary, carried, forbids_splice},
     ty::Ty,
     VerifyError, verify,
 };
@@ -489,10 +489,19 @@ fn summary_of_with_base<A: Allocator + Copy>(
     summaries: &mut Map<BodyId, FnSummary, FixedState, A>,
     alloc: &A,
 ) -> Result<FnSummary, InlineError> {
-    if let Some(summary) = summaries.get(&id).copied().or_else(|| base.and_then(|map| map.get_summary(id))) {
+    if let Some(mut summary) = summaries.get(&id).copied().or_else(|| base.and_then(|map| map.get_summary(id))) {
         // A precomputed summary does not certify the provider's current columns.
         // On a miss try_compute checks the view before summarizing it.
         verify::verify_in(view, alloc).map_err(InlineError::Verify)?;
+        // BodyId names a function across optimization rounds. An earlier
+        // summary can price this site but cannot authorize the splice.
+        summary.inline_attr = crate::func::FnAttrs(view.head.attrs).inline();
+        summary.has_return = view.ops.contains(&Op::Return.to_byte());
+        summary.has_forbidden_ops = view.head.attrs & crate::func::FnAttrs::NAKED != 0
+            || (0..view.len()).any(|at| forbids_splice(view.op(at)));
+        // With references, closed_with must inspect the current operands
+        // after pruning children, even if the previous body was closed.
+        summary.is_closed = view.refs.is_empty();
         return Ok(summary);
     }
     let summary = FnSummary::try_compute(view, alloc)
@@ -772,6 +781,34 @@ fn features_fit(required: &[u8], available: &[u8]) -> bool {
         || required.split(|&b| b == b',').all(|req| positive(req) && have.clone().any(|f| f == req)))
 }
 
+/// Cloning a local allocation changes its address relative to residual
+/// calls. Only direct ordinary loads hide the address. A relocation to
+/// another local allocation can expose that allocation even through a load.
+pub(crate) fn local_data_stays_private(view: View<'_>) -> bool {
+    if view.datas.is_empty() || !view.ops.contains(&Op::DataAddr.to_byte()) {
+        return true;
+    }
+    let local = |r| view.try_reference(RefId(r)).is_none_or(|rec| rec.kind == RefKind::Data.to_word());
+    if view.data_relocs.iter().any(|reloc| local(reloc.target)) {
+        return false;
+    }
+    for at in 0..view.len() {
+        if view.op(at) == Op::Load && !view.flags(at).contains(crate::Flags::VOLATILE) {
+            continue;
+        }
+        let mut exposed = false;
+        let complete = view.try_each_value(at, |v| {
+            let source = index(v);
+            exposed |= view.op(source) == Op::DataAddr
+                && view.data.get(source).is_none_or(|&r| local(r));
+        });
+        if exposed || complete.is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Checks ABI/structural legality shared by `inline_trivial` and `inline_guided`:
 /// pointer width, ancestor cycle check, features, signature, and param/return types
 /// (including multi-return compound calls projected solely via `Op::Project`).
@@ -825,7 +862,7 @@ fn check_legal(
         }
         up = up_node.parent;
     }
-    if !features_fit(callee.features, root.features) {
+    if !features_fit(callee.features, root.features) || !local_data_stays_private(callee) {
         return Ok(false);
     }
     let sig = callee.sig(SigId(callee.head.sig));
@@ -1918,7 +1955,8 @@ struct Emit<'a, 'p, 'v, 'b, A: Allocator + Copy> {
     fact_rows: Map<ParamFactsRec, u32, FixedState, A>,
     sig_rows: Map<u64, u32, FixedState, A>,
     intrinsic_rows: Map<u64, u32, FixedState, A>,
-    plain_data_ref_rows: Map<u64, u32, FixedState, A>,
+    /// Evaluator allocation identity is the source body and its data row.
+    data_ref_rows: Map<(BodyId, u32), u32, FixedState, A>,
     /// Deduplication for imported external refs by resolved `(ref_kind, Target)`.
     target_ref_rows: Map<(u32, Target), u32, FixedState, A>,
     /// Fallback deduplication for opaque external refs by `(source_body, source_ref)`.
@@ -1982,16 +2020,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
                 let next = rec.place.saturating_add(1);
                 let slot = self.next_place.get_mut(k_idx).ok_or(missing(0, "unknown reference kind"))?;
                 *slot = (*slot).max(next);
-                if kind == RefKind::Data {
-                    if let Some(data) = out.datas.get(index(rec.place))
-                        .filter(|data| data.relocs_len == 0 && data.positions_len == 0)
-                    {
-                        let bytes =
-                            segment(&out.data_bytes, data.bytes_first, index(data.bytes_len)).ok_or(missing(0, "invalid data_bytes range"))?;
-                        let h = hash_val((data.align, bytes));
-                        let _row = self.plain_data_ref_rows.entry(h).or_insert(row(i, "refs")?);
-                    }
-                } else if self.allow_external_refs {
+                if kind != RefKind::Data && self.allow_external_refs {
                     if let Some(target) =
                         resolve_semantic_target(self.bodies, root_id, RefId(row(i, "refs")?), kind)
                     {
@@ -2209,55 +2238,20 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
 
         if kind == RefKind::Data {
             let place = rec.place;
-            let data = *view.datas.get(index(place)).ok_or(missing(0, "missing data row"))?;
-            let bytes = view.data_bytes_of(DataId(place));
-            if data.relocs_len == 0 && data.positions_len == 0 {
-                let rows = row(self.out.refs.len(), "refs")?;
-                let hash = hash_val((data.align, bytes));
-                let out = &mut self.out;
-                let at = match intern(&mut self.plain_data_ref_rows, hash, rows, |r| {
-                    let Some(it) = out.refs.get(index(r)) else { return false };
-                    it.kind == RefKind::Data.to_word()
-                        && out.datas.get(index(it.place)).is_some_and(|have| {
-                            have.relocs_len == 0
-                                && have.positions_len == 0
-                                && have.align == data.align
-                                && segment(&out.data_bytes, have.bytes_first, index(have.bytes_len)) == Some(bytes)
-                        })
-                }) {
-                    Ok(at) => at,
-                    Err(at) => {
-                        append_offset(out.refs.len(), 1, "refs")?;
-                        let new_place = append_offset(out.datas.len(), 1, "datas")?;
-                        let bytes_first = append_offset(out.data_bytes.len(), bytes.len(), "data_bytes")?;
-                        let relocs_first = row(out.data_relocs.len(), "data_relocs")?;
-                        let positions_first = row(out.data_positions.len(), "data_positions")?;
-                        out.datas.push(DataRec {
-                            bytes_first,
-                            bytes_len: data.bytes_len,
-                            relocs_first,
-                            relocs_len: 0,
-                            align: data.align,
-                            positions_first,
-                            positions_len: 0,
-                        });
-                        out.data_bytes.extend_from_slice(bytes);
-                        out.refs.push(RefRec { place: new_place, kind: RefKind::Data.to_word() });
-                        at
-                    }
-                };
+            // Copy each source row once even across repeated splices.
+            if let Some(&at) = self.data_ref_rows.get(&(node.id, place)) {
                 *self.frames.get_mut(index(frame))
                     .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
                 return Ok(at);
             }
-
-            // Data with relocations and/or source positions: requires `allow_external_refs`.
-            if !self.allow_external_refs {
+            let data = *view.datas.get(index(place)).ok_or(missing(0, "missing data row"))?;
+            if !self.allow_external_refs && (data.relocs_len != 0 || data.positions_len != 0) {
                 return Err(InlineError::Refused {
                     inst,
                     what: "a spliced body's reference to relocated or positioned data",
                 });
             }
+            let bytes = view.data_bytes_of(DataId(place));
             let relocs = view.data_relocs_of(DataId(place));
             let positions = view.data_positions_of(DataId(place));
             let new_place = append_offset(self.out.datas.len(), 1, "datas")?;
@@ -2286,6 +2280,7 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, '_, A> {
             self.out.data_positions.extend_from_slice(positions);
             let at = append_offset(self.out.refs.len(), 1, "refs")?;
             self.out.refs.push(RefRec { place: new_place, kind: RefKind::Data.to_word() });
+            let _previous = self.data_ref_rows.insert((node.id, place), at);
             *self.frames.get_mut(index(frame))
                 .and_then(|f| f.refs.get_mut(index(reference))).ok_or(missing(0, "invalid frame refs row"))? = at;
             return Ok(at);
@@ -3021,7 +3016,7 @@ fn emit<A: Allocator + Copy>(
         fact_rows: new_map(alloc),
         sig_rows: new_map(alloc),
         intrinsic_rows: new_map(alloc),
-        plain_data_ref_rows: new_map(alloc),
+        data_ref_rows: new_map(alloc),
         target_ref_rows: new_map(alloc),
         source_ref_rows: new_map(alloc),
         next_place: [0; 5],
@@ -4304,6 +4299,150 @@ mod tests {
         }
         b.ret(&[value]);
         b.finish_checked().expect("unary body builds")
+    }
+
+    #[test]
+    fn stale_summary_cannot_move_stack_operations_into_caller() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let caller = unary_body(alloc, Inline::None, 0, &[1]);
+        let earlier = unary_body(alloc, Inline::Always, 1, &[]);
+        let mut summaries = new_map(&alloc);
+        let _previous = summaries.insert(body_id(2), FnSummary::compute(earlier.view(), &alloc));
+
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        b.set_attrs(FnAttrs::default().with_inline(Inline::Always));
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let _saved = b.stack_save();
+        b.ret(&[x]);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
+        bodies.push((body_id(2), b.finish_checked().expect("stack save builds")));
+        let mut links = guard_vec(cap::Vec::new(), alloc);
+        links.push((body_id(1), RefId(0), body_id(2)));
+        let bank = LocalBank { bodies, links };
+        let guided = inline_guided_with_cache(
+            caller.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), &mut summaries, alloc,
+        ).expect("stale summary must leave the call intact");
+        assert!(guided.read.is_empty());
+        assert!(guided.func.ops.contains(&Op::Call.to_byte()));
+        assert!(!guided.func.ops.contains(&Op::StackSave.to_byte()));
+    }
+
+    #[test]
+    fn stale_closed_summary_cannot_import_a_residual_call() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let caller = unary_body(alloc, Inline::None, 0, &[1]);
+        let earlier = unary_body(alloc, Inline::Always, 1, &[]);
+        let mut summaries = new_map(&alloc);
+        let _previous = summaries.insert(body_id(2), FnSummary::compute(earlier.view(), &alloc));
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
+        bodies.push((body_id(2), unary_body(alloc, Inline::Always, 0, &[1])));
+        let mut links = guard_vec(cap::Vec::new(), alloc);
+        links.push((body_id(1), RefId(0), body_id(2)));
+        let bank = LocalBank { bodies, links };
+        let policy = InlinePolicy { allow_external_refs: false, ..InlinePolicy::default() };
+        let guided = inline_guided_with_cache(
+            caller.view(), body_id(1), &bank, &NoWeights, policy, &mut summaries, alloc,
+        ).expect("prune the open callee before emitting the splice");
+        assert!(guided.read.is_empty());
+        assert!(guided.func.ops.contains(&Op::Call.to_byte()));
+    }
+
+    #[test]
+    fn escaping_data_addresses_stay_shared_with_residual_calls() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for (relocated, repeated) in [(false, false), (false, true), (true, true)] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+            b.set_signature(sig);
+            b.set_attrs(FnAttrs::default().with_inline(if repeated { Inline::None } else { Inline::Always }));
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let plain = b.data(b"same", 0, &[]);
+            let data = if relocated {
+                let reloc = crate::builder::DataReloc { offset: 0, target: plain, addend: 0 };
+                b.data(&[0; 8], 3, &[reloc])
+            } else {
+                plain
+            };
+            let ptr = b.data_addr(data);
+            let result = if relocated {
+                b.load(Ty::PTR, Flags::NONE, ptr, 0, MemAttrs::aligned(3))
+            } else {
+                ptr
+            };
+            b.ret(&[result]);
+            let callee = b.finish_checked().expect("data provider builds");
+
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I1)]);
+            b.set_signature(sig);
+            let call_sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+            let target = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let left = b.call(Flags::NONE, target, call_sig, &[]);
+            let right = if repeated {
+                b.call(Flags::NONE, target, call_sig, &[])
+            } else {
+                let own = b.data(b"same", 0, &[]);
+                b.data_addr(own)
+            };
+            let equal = b.icmp(IntCond::Eq, left, right);
+            b.ret(&[equal]);
+            let caller = b.finish_checked().expect("comparison builds");
+            let mut bodies = guard_vec(cap::Vec::new(), alloc);
+            bodies.push((body_id(2), callee));
+            let mut links = guard_vec(cap::Vec::new(), alloc);
+            links.push((body_id(1), target, body_id(2)));
+            let bank = LocalBank { bodies, links };
+            let before = run_calls_in(caller.view(), body_id(1), &[], TEST_FUEL, &bank, alloc)
+                .expect("original comparison runs");
+            // Budget for one copy only. Splicing just the first call would
+            // make it compare unequal to the out-of-line second result.
+            let policy = InlinePolicy { max_growth: 3, ..InlinePolicy::default() };
+            let guided = inline_guided(
+                caller.view(), body_id(1), &bank, &NoWeights, policy, alloc,
+            ).expect("plan data provider");
+            assert!(guided.read.is_empty());
+            let after = run_calls_in(guided.func.view(), body_id(1), &[], TEST_FUEL, &bank, alloc)
+                .expect("comparison runs");
+            assert_eq!(after, before);
+            assert!(matches!(after, Outcome::Returned(values) if values[..] == [Val::Int(u128::from(repeated))]));
+        }
+    }
+
+    #[test]
+    fn private_data_loads_still_inline_and_share_one_copy() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let caller = unary_body(alloc, Inline::None, 0, &[2]);
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _x = b.param(Ty::I64);
+        let data = b.data(&42u64.to_le_bytes(), 3, &[]);
+        let ptr = b.data_addr(data);
+        let value = b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+        b.ret(&[value]);
+        let mut bodies = guard_vec(cap::Vec::new(), alloc);
+        bodies.push((body_id(2), b.finish_checked().expect("data load builds")));
+        let mut links = guard_vec(cap::Vec::new(), alloc);
+        links.push((body_id(1), RefId(0), body_id(2)));
+        let bank = LocalBank { bodies, links };
+        let result = inline_trivial(caller.view(), body_id(1), &bank, TRIVIAL, alloc)
+            .expect("inline data loads");
+        assert!(!result.func().ops.contains(&Op::Call.to_byte()));
+        assert_eq!(result.func().datas.len(), 1);
+        let after = run_in(result.func().view(), &[Val::Int(0)], TEST_FUEL, alloc).expect("loads run");
+        assert!(matches!(after, Outcome::Returned(values) if values[..] == [Val::Int(42)]));
     }
 
     #[test]
