@@ -123,7 +123,7 @@ pub fn clusters_planted<'a>(
     let tris = view.triangles();
     let n = view.vertex_count();
     let mut adj = adjacency(tris, n, s)?;
-    let mut ends = crate::vecs::scratch_copy(tail(&adj.start, 1)?, s)?;
+    let mut ends = crate::vecs::scratch_copy(tail(adj.start.as_slice(), 1)?, s)?;
     let mut centroid: V<'_, D3> = V::try_with_capacity_in(tris.len(), s)?;
     for [a, b, c] in view.iter_corners() {
         push(&mut centroid, scale(add(add(wide(a), wide(b)), wide(c)), 1.0 / 3.0))?;
@@ -138,7 +138,7 @@ pub fn clusters_planted<'a>(
         sources: Vec::new(),
     }, opts.alloc);
     for cursor in 0..tris.len() {
-        if item(&placed, cursor)? {
+        if item(placed.as_slice(), cursor)? {
             continue;
         }
         let vertex_offset = len32(out.vertices.len());
@@ -146,10 +146,10 @@ pub fn clusters_planted<'a>(
         let mut sum = [0.0f64; 3];
         let mut next = Some(len32(cursor));
         while let Some(t) = next {
-            *slot(&mut placed, at(t))? = true;
+            *slot(placed.as_mut_slice(), at(t))? = true;
             let mut l = [0u8; 3];
             for (corner, v) in l.iter_mut().zip(item(tris, at(t))?) {
-                let index = slot(&mut local, at(v))?;
+                let index = slot(local.as_mut_slice(), at(v))?;
                 if *index == NONE {
                     *index = len32(out.vertices.len()) - vertex_offset;
                     crate::vecs::append(opts.alloc, &mut out.vertices, v)?;
@@ -163,7 +163,7 @@ pub fn clusters_planted<'a>(
             }
             crate::vecs::append(opts.alloc, &mut out.triangles, l)?;
             crate::vecs::append(opts.alloc, &mut out.sources, TriId(t))?;
-            sum = add(sum, item(&centroid, at(t))?);
+            sum = add(sum, item(centroid.as_slice(), at(t))?);
             let count = len32(out.triangles.len()) - triangle_offset;
             let used = len32(out.vertices.len()) - vertex_offset;
             if count >= caps.most_triangles {
@@ -172,29 +172,29 @@ pub fn clusters_planted<'a>(
             let mean = scale(sum, 1.0 / f64::from(count));
             let mut best: Option<(u32, f64, u32)> = None;
             for &v in tail(&out.vertices, at(vertex_offset))? {
-                let start = item(&adj.start, at(v))?;
+                let start = item(adj.start.as_slice(), at(v))?;
                 let mut i = start;
-                let end = slot(&mut ends, at(v))?;
+                let end = slot(ends.as_mut_slice(), at(v))?;
                 while i < *end && i - start < 64 {
-                    let cand = item(&adj.tris, at(i))?;
-                    if item(&placed, at(cand))? {
+                    let cand = item(adj.tris.as_slice(), at(i))?;
+                    if item(placed.as_slice(), at(cand))? {
                         *end -= 1;
-                        let last = item(&adj.tris, at(*end))?;
-                        *slot(&mut adj.tris, at(i))? = last;
+                        let last = item(adj.tris.as_slice(), at(*end))?;
+                        *slot(adj.tris.as_mut_slice(), at(i))? = last;
                         continue;
                     }
                     i += 1;
                     let corners = item(tris, at(cand))?;
                     let mut new = 0u32;
                     for (k, &w) in corners.iter().enumerate() {
-                        if item(&local, at(w))? == NONE && !corners.iter().take(k).any(|&prior| prior == w) {
+                        if item(local.as_slice(), at(w))? == NONE && !corners.iter().take(k).any(|&prior| prior == w) {
                             new += 1;
                         }
                     }
                     if used + new > most_vertices {
                         continue;
                     }
-                    let d = sub(item(&centroid, at(cand))?, mean);
+                    let d = sub(item(centroid.as_slice(), at(cand))?, mean);
                     let near = dot(d, d);
                     let better = match best {
                         None => true,
@@ -211,7 +211,7 @@ pub fn clusters_planted<'a>(
         }
         let vertices = tail(&out.vertices, at(vertex_offset))?;
         for &v in vertices {
-            *slot(&mut local, at(v))? = NONE;
+            *slot(local.as_mut_slice(), at(v))? = NONE;
         }
         let (centre, radius) = sphere(view, vertices)?;
         if !radius.is_finite() {

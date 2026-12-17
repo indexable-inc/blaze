@@ -99,19 +99,19 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
         plus_zeros(point.copied().unwrap_or_default())
     };
     let mut order = counting(len32(corners), scratch)?;
-    order.sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
+    order.as_mut_slice().sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
     let mut vertex_of = filled(corners, 0u32, scratch)?;
     let mut positions: V<'_, P3> = V::new_in(scratch);
-    for &c in order.iter() {
+    for &c in order.as_slice().iter() {
         let p = corner_at(c);
-        if positions.last().map_or(true, |&q| point_order(p, q).is_ne()) {
+        if positions.as_slice().last().map_or(true, |&q| point_order(p, q).is_ne()) {
             push(&mut positions, p)?;
         }
-        *slot(&mut vertex_of, at(c))? = len32(positions.len()).saturating_sub(1);
+        *slot(vertex_of.as_mut_slice(), at(c))? = len32(positions.len()).saturating_sub(1);
     }
     let mut degenerate = 0u32;
     let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = V::try_with_capacity_in(t, scratch)?;
-    for ((vertices, &part), &role) in vertex_of.chunks_exact(3).zip(soup.parts).zip(soup.roles) {
+    for ((vertices, &part), &role) in vertex_of.as_slice().chunks_exact(3).zip(soup.parts).zip(soup.roles) {
         let &[a, b, c] = vertices else {
             return Err(WeldError::Length { column: Column::Triangles, len: vertices.len(), want: 3 });
         };
@@ -121,7 +121,7 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
         }
         push(&mut keyed, (least_first([a, b, c]), part, role))?;
     }
-    keyed.sort_unstable();
+    keyed.as_mut_slice().sort_unstable();
     let before = keyed.len();
     keyed.dedup_by_key(|x| x.0);
     let duplicates = len32(before - keyed.len());
@@ -129,33 +129,33 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     let mut twins = 0u32;
     if opts.twins == Twins::Remove {
         let mut sets: V<'_, ([u32; 3], u32)> = V::try_with_capacity_in(keyed.len(), scratch)?;
-        for (i, k) in keyed.iter().enumerate() {
+        for (i, k) in keyed.as_slice().iter().enumerate() {
             let mut s = k.0;
             s.sort_unstable();
             push(&mut sets, (s, len32(i)))?;
         }
-        sets.sort_unstable();
+        sets.as_mut_slice().sort_unstable();
         // Duplicates are gone, so a set holds at most its two orientations.
-        for pair in sets.windows(2) {
+        for pair in sets.as_slice().windows(2) {
             if let [left, right] = pair {
                 if left.0 == right.0 {
-                    *slot(&mut keep, at(left.1))? = false;
-                    *slot(&mut keep, at(right.1))? = false;
+                    *slot(keep.as_mut_slice(), at(left.1))? = false;
+                    *slot(keep.as_mut_slice(), at(right.1))? = false;
                     twins += 1;
                 }
             }
         }
     }
     let mut used = filled(positions.len(), u32::MAX, scratch)?;
-    for (k, &retain) in keyed.iter().zip(keep.iter()) {
+    for (k, &retain) in keyed.as_slice().iter().zip(keep.as_slice().iter()) {
         if retain {
             for &v in &k.0 {
-                *slot(&mut used, at(v))? = 0;
+                *slot(used.as_mut_slice(), at(v))? = 0;
             }
         }
     }
     let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
-    for (&position, slot) in positions.iter().zip(used.iter_mut()) {
+    for (&position, slot) in positions.as_slice().iter().zip(used.as_mut_slice().iter_mut()) {
         if *slot == 0 {
             if out.data.positions.len() >= at(opts.limits.most_vertices) {
                 return Err(WeldError::TooManyVertices {
@@ -168,9 +168,9 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
             crate::vecs::append(out.alloc, &mut out.data.normals, [0.0; 3])?;
         }
     }
-    for (k, &retain) in keyed.iter().zip(keep.iter()) {
+    for (k, &retain) in keyed.as_slice().iter().zip(keep.as_slice().iter()) {
         if retain {
-            crate::vecs::append(out.alloc, &mut out.data.triangles, rows3(&used, k.0)?)?;
+            crate::vecs::append(out.alloc, &mut out.data.triangles, rows3(used.as_slice(), k.0)?)?;
             crate::vecs::append(out.alloc, &mut out.data.parts, k.1)?;
             crate::vecs::append(out.alloc, &mut out.data.roles, k.2)?;
         }

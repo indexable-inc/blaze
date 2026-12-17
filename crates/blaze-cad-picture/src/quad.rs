@@ -159,7 +159,7 @@ fn apply_ink_overlay(
         let row_base = usize::try_from(py)? * w_us;
         for px in 0..w {
             let idx = row_base + usize::try_from(px)?;
-            let d = pic.depth.get(idx).copied().unwrap_or(f64::INFINITY);
+            let d = pic.depth().get(idx).copied().unwrap_or(f64::INFINITY);
             let n = if d.is_finite() {
                 let (origin, dir) = cam.ray(px, py);
                 let hit_p = origin + dir * d;
@@ -180,7 +180,7 @@ fn apply_ink_overlay(
         let row_base = usize::try_from(py)? * w_us;
         for px in 0..w {
             let idx = row_base + usize::try_from(px)?;
-            let d = pic.depth.get(idx).copied().unwrap_or(f64::INFINITY);
+            let d = pic.depth().get(idx).copied().unwrap_or(f64::INFINITY);
             if !d.is_finite() {
                 continue;
             }
@@ -199,7 +199,7 @@ fn apply_ink_overlay(
                 let Some(nb_idx) = nb_opt else {
                     continue;
                 };
-                let nd = pic.depth.get(nb_idx).copied().unwrap_or(f64::INFINITY);
+                let nd = pic.depth().get(nb_idx).copied().unwrap_or(f64::INFINITY);
                 if !nd.is_finite() {
                     // Outer silhouette boundary against background.
                     edge_strength = 1.0;

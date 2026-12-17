@@ -386,11 +386,11 @@ pub fn project_ipc_barriers(
             push(&mut adj_pairs, if u < v { (u, v) } else { (v, u) })?;
         }
     }
-    adj_pairs.sort_unstable();
+    adj_pairs.as_mut_slice().sort_unstable();
     adj_pairs.dedup();
     let is_adj = |u: u32, v: u32| -> bool {
         let key = if u < v { (u, v) } else { (v, u) };
-        adj_pairs.binary_search(&key).is_ok()
+        adj_pairs.as_slice().binary_search(&key).is_ok()
     };
 
     // --------------------------------------------------------------------------------------------
@@ -419,7 +419,7 @@ pub fn project_ipc_barriers(
             }
         }
     }
-    vert_cells.sort_unstable();
+    vert_cells.as_mut_slice().sort_unstable();
     vert_cells.dedup();
 
     let mut vt_candidates = Scratch::<(u32, u32)>::new(scratch);
@@ -457,8 +457,8 @@ pub fn project_ipc_barriers(
             for cy in y0..=y1 {
                 for cz in z0..=z1 {
                     let key = pack_cell(cx, cy, cz);
-                    let start = vert_cells.partition_point(|&(k, _)| k < key);
-                    let cells = vert_cells.get(start..).ok_or(Mesh2DError::InvalidTopology)?;
+                    let start = vert_cells.as_slice().partition_point(|&(k, _)| k < key);
+                    let cells = vert_cells.as_slice().get(start..).ok_or(Mesh2DError::InvalidTopology)?;
                     for &(cell, v) in cells {
                         if cell != key {
                             break;
@@ -478,10 +478,10 @@ pub fn project_ipc_barriers(
             }
         }
     }
-    vt_candidates.sort_unstable();
+    vt_candidates.as_mut_slice().sort_unstable();
     vt_candidates.dedup();
 
-    for &(ti, v_u32) in vt_candidates.iter() {
+    for &(ti, v_u32) in vt_candidates.as_slice().iter() {
         let v = idx(v_u32);
         let [ia, ib, ic] = at(&mesh.triangles, idx(ti))?;
         let ra = idx(at(&mesh.weld_rep, idx(ia))?);
@@ -636,11 +636,11 @@ pub fn project_ipc_barriers(
             push(&mut raw_edges, WeldedEdge { a, b, raw_a, raw_b, panel })?;
         }
     }
-    raw_edges.sort_unstable_by_key(|e| (e.a, e.b, e.panel, e.raw_a, e.raw_b));
+    raw_edges.as_mut_slice().sort_unstable_by_key(|e| (e.a, e.b, e.panel, e.raw_a, e.raw_b));
     // Deduplicate to one canonical entry per welded edge (a, b).
     let mut edges = Scratch::<WeldedEdge>::new(scratch);
-    for e in raw_edges.iter().copied() {
-        let dup = edges.last().is_some_and(|prev| prev.a == e.a && prev.b == e.b);
+    for e in raw_edges.as_slice().iter().copied() {
+        let dup = edges.as_slice().last().is_some_and(|prev| prev.a == e.a && prev.b == e.b);
         if !dup {
             push(&mut edges, e)?;
         }
@@ -649,7 +649,7 @@ pub fn project_ipc_barriers(
     let inv_cell = grid_inverse(mesh, prev_pos, d_hat)?;
     let half_pad = 0.5 * d_hat;
     let mut edge_cells = Scratch::<(i64, u32)>::new(scratch);
-    for (ei, e) in edges.iter().enumerate() {
+    for (ei, e) in edges.as_slice().iter().enumerate() {
         let edge = u32::try_from(ei)?;
         let a = idx(e.a);
         let b = idx(e.b);
@@ -681,7 +681,7 @@ pub fn project_ipc_barriers(
             }
         }
     }
-    edge_cells.sort_unstable();
+    edge_cells.as_mut_slice().sort_unstable();
     edge_cells.dedup();
 
     let mut ee_candidates = Scratch::<(u32, u32)>::new(scratch);
@@ -696,9 +696,9 @@ pub fn project_ipc_barriers(
             .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair budget" })?;
         let mut cells = group.iter();
         while let Some(&(_, e0)) = cells.next() {
-            let ed0 = at(&edges, idx(e0))?;
+            let ed0 = at(edges.as_slice(), idx(e0))?;
             for &(_, e1) in cells.clone() {
-                let ed1 = at(&edges, idx(e1))?;
+                let ed1 = at(edges.as_slice(), idx(e1))?;
                 if ed0.a == ed1.a || ed0.a == ed1.b || ed0.b == ed1.a || ed0.b == ed1.b
                     || is_adj(ed0.a, ed1.a) || is_adj(ed0.a, ed1.b)
                     || is_adj(ed0.b, ed1.a) || is_adj(ed0.b, ed1.b)
@@ -713,12 +713,12 @@ pub fn project_ipc_barriers(
             }
         }
     }
-    ee_candidates.sort_unstable();
+    ee_candidates.as_mut_slice().sort_unstable();
     ee_candidates.dedup();
 
-    for &(ei0, ei1) in ee_candidates.iter() {
-        let ed0 = at(&edges, idx(ei0))?;
-        let ed1 = at(&edges, idx(ei1))?;
+    for &(ei0, ei1) in ee_candidates.as_slice().iter() {
+        let ed0 = at(edges.as_slice(), idx(ei0))?;
+        let ed1 = at(edges.as_slice(), idx(ei1))?;
         let a0 = idx(ed0.a);
         let b0 = idx(ed0.b);
         let a1 = idx(ed1.a);

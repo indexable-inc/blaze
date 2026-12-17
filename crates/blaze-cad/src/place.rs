@@ -99,43 +99,43 @@ fn min_heap_push(h: &mut VecGuard<'_, MinEntry>, entry: MinEntry) -> Result<(), 
         }.into());
     }
     h.try_push(entry).map_err(crate::push_failure("branch-and-bound heap"))?;
-    let mut i = h.len().saturating_sub(1);
+    let mut i = h.as_slice().len().saturating_sub(1);
     while i > 0 {
         let p = (i - 1) / 2;
-        let pk = h.get(p).map_or(f64::NEG_INFINITY, |e| e.key);
-        let ik = h.get(i).map_or(f64::INFINITY, |e| e.key);
+        let pk = h.as_slice().get(p).map_or(f64::NEG_INFINITY, |e| e.key);
+        let ik = h.as_slice().get(i).map_or(f64::INFINITY, |e| e.key);
         if pk <= ik {
             break;
         }
-        h.swap(p, i);
+        h.as_mut_slice().swap(p, i);
         i = p;
     }
     Ok(())
 }
 
 fn min_heap_pop(h: &mut VecGuard<'_, MinEntry>) -> Option<MinEntry> {
-    let n = h.len();
+    let n = h.as_slice().len();
     if n == 0 {
         return None;
     }
-    h.swap(0, n - 1);
+    h.as_mut_slice().swap(0, n - 1);
     let top = h.pop();
-    let n = h.len();
+    let n = h.as_slice().len();
     let mut i = 0usize;
     loop {
         let l = 2 * i + 1;
         let r = 2 * i + 2;
         let mut m = i;
-        let mut mk = h.get(m).map_or(f64::INFINITY, |e| e.key);
+        let mut mk = h.as_slice().get(m).map_or(f64::INFINITY, |e| e.key);
         if l < n {
-            let lk = h.get(l).map_or(f64::INFINITY, |e| e.key);
+            let lk = h.as_slice().get(l).map_or(f64::INFINITY, |e| e.key);
             if lk < mk {
                 m = l;
                 mk = lk;
             }
         }
         if r < n {
-            let rk = h.get(r).map_or(f64::INFINITY, |e| e.key);
+            let rk = h.as_slice().get(r).map_or(f64::INFINITY, |e| e.key);
             if rk < mk {
                 m = r;
             }
@@ -143,7 +143,7 @@ fn min_heap_pop(h: &mut VecGuard<'_, MinEntry>) -> Option<MinEntry> {
         if m == i {
             break;
         }
-        h.swap(i, m);
+        h.as_mut_slice().swap(i, m);
         i = m;
     }
     top
@@ -684,8 +684,8 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
     }
 
     let mut sc = Scratch::new(scratch);
-    for (i, (pi, ti)) in parts.iter().zip(tapes.iter()).enumerate() {
-        for (j, (pj, tj)) in parts.iter().zip(tapes.iter()).enumerate().skip(i + 1) {
+    for (i, (pi, ti)) in parts.iter().zip(tapes.as_slice().iter()).enumerate() {
+        for (j, (pj, tj)) in parts.iter().zip(tapes.as_slice().iter()).enumerate().skip(i + 1) {
             let pair = [crate::part_number(i)?, crate::part_number(j)?];
             let entry = contact_pair(pi, pj, ti, tj, pair, o, &mut sc)?;
             out.try_push(entry).map_err(crate::push_failure("contact_graph pairs"))?;
@@ -938,10 +938,10 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         values.try_push(0.0).map_err(crate::push_failure("section sample grid"))?;
     }
 
-    for (iy, row) in (0..ny).zip(values.chunks_exact_mut(nx_us)) {
+    for (iy, row) in (0..ny).zip(values.as_mut_slice().chunks_exact_mut(nx_us)) {
         let y = origin_y + f64::from(iy) * step_m;
-        ys.fill(y);
-        eval_points(eval_tape, Points { x: &xs, y: &ys, z: &zs }, row, Lanes::Eight, &mut sc)?;
+        ys.as_mut_slice().fill(y);
+        eval_points(eval_tape, Points { x: xs.as_slice(), y: ys.as_slice(), z: zs.as_slice() }, row, Lanes::Eight, &mut sc)?;
         if row.iter().any(|v| !v.is_finite()) {
             return Err(ModelError::Argument {
                 function: "section_metrics", arg: "solid", accepted: "finite section samples",
@@ -972,10 +972,10 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         let y0 = origin_y + f64::from(iy) * step_m;
         for (ix_us, ix) in (0..nx - 1).enumerate() {
             let invalid = ModelError::Argument { function: "section_metrics", arg: "grid", accepted: "four samples per cell" };
-            let v00 = *values.get(row0 + ix_us).ok_or(invalid)?;
-            let v10 = *values.get(row0 + ix_us + 1).ok_or(invalid)?;
-            let v11 = *values.get(row1 + ix_us + 1).ok_or(invalid)?;
-            let v01 = *values.get(row1 + ix_us).ok_or(invalid)?;
+            let v00 = *values.as_slice().get(row0 + ix_us).ok_or(invalid)?;
+            let v10 = *values.as_slice().get(row0 + ix_us + 1).ok_or(invalid)?;
+            let v11 = *values.as_slice().get(row1 + ix_us + 1).ok_or(invalid)?;
+            let v01 = *values.as_slice().get(row1 + ix_us).ok_or(invalid)?;
 
             let m0: u8 = if v00 <= 0.0 { 1 } else { 0 };
             let m1: u8 = if v10 <= 0.0 { 2 } else { 0 };
@@ -1035,7 +1035,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
 
                 let id_a = edge_id(ea, row0 + ix_us, nx_us, total_samples);
                 let id_b = edge_id(eb, row0 + ix_us, nx_us, total_samples);
-                uf_union(&mut parent, &mut rank, id_a, id_b)?;
+                uf_union(parent.as_mut_slice(), rank.as_mut_slice(), id_a, id_b)?;
             }
         }
     }
@@ -1045,7 +1045,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     }
 
     let mut loop_count = 0u32;
-    for (k, (&active, &root)) in rank.iter().zip(parent.iter()).enumerate() {
+    for (k, (&active, &root)) in rank.as_slice().iter().zip(parent.as_slice().iter()).enumerate() {
         if active != 0 && root == k {
             loop_count += 1;
         }

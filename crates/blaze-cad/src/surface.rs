@@ -923,14 +923,14 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D, ModelE
         },
     )?;
 
-    for seg in segments.iter_mut() {
+    for seg in segments.as_mut_slice().iter_mut() {
         let idx = usize::from(seg.subpath);
         if (*closed_subpaths.get(idx / 64).ok_or(invalid_subpath)? & (1u64 << (idx % 64))) != 0 {
             seg.closed = true;
         }
     }
 
-    if segments.is_empty() {
+    if segments.as_slice().is_empty() {
         min_x = 0.0;
         min_y = 0.0;
         max_x = 0.0;
@@ -1718,7 +1718,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         }
         global.try_push(ri).map_err(crate::push_failure("global material regions"))?;
     }
-    let tree = crate::check::spatial_index(local.iter().map(|entry| entry.1), scratch)?;
+    let tree = crate::check::spatial_index(local.as_slice().iter().map(|entry| entry.1), scratch)?;
     let c = mesh.columns();
     let n_tris = c.triangles.len();
     let most = u64::try_from(n_tris).unwrap_or(u64::MAX)
@@ -1753,8 +1753,8 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         let mut assigned = base_role;
         let mut winner: Option<usize> = None;
         let mut radius = 0.0;
-        crate::check::visit_parts(&tree, &Aabb3::new(centroid, centroid), &mut radius, &mut |index, _| {
-            let ri = local.get(index).ok_or(invalid_region)?.0;
+        crate::check::visit_parts(tree.as_slice(), &Aabb3::new(centroid, centroid), &mut radius, &mut |index, _| {
+            let ri = local.as_slice().get(index).ok_or(invalid_region)?.0;
             let reg = regions.get(ri).ok_or(invalid_region)?;
             if let MaterialRule::Region(fr) = reg.rule {
                 if winner.map_or(true, |previous| ri > previous) {
@@ -1769,7 +1769,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         })?;
         // Later rules override earlier ones. Stop at the first matching global rule
         // or when all remaining rules precede the winning local region.
-        for &ri in global.iter().rev() {
+        for &ri in global.as_slice().iter().rev() {
             if winner.is_some_and(|previous| previous > ri) {
                 break;
             }
@@ -1777,7 +1777,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             let reg = regions.get(ri).ok_or(invalid_region)?;
             let matched = match reg.rule {
                 MaterialRule::Region(fr) => fr.contains(centroid),
-                MaterialRule::SolidMask { margin, .. } => match rule_tapes.get(ri).ok_or(invalid_region)? {
+                MaterialRule::SolidMask { margin, .. } => match rule_tapes.as_slice().get(ri).ok_or(invalid_region)? {
                     Some(t) => eval_point(t, centroid, &mut sc)? <= margin.as_m(),
                     None => false,
                 },
@@ -1789,7 +1789,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
                         false
                     }
                 }
-                MaterialRule::RecessDepth { min_depth, .. } => match rule_tapes.get(ri).ok_or(invalid_region)? {
+                MaterialRule::RecessDepth { min_depth, .. } => match rule_tapes.as_slice().get(ri).ok_or(invalid_region)? {
                     Some(t) => eval_point(t, centroid, &mut sc)? <= -min_depth.as_m(),
                     None => false,
                 },
@@ -2268,10 +2268,10 @@ fn dilate_gutter(
     const DIRS_8: [(isize, isize); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
 
     for _ in 0..passes {
-        next_cov.copy_from_slice(covered);
-        next_base.copy_from_slice(base_rgba);
-        next_mr.copy_from_slice(mr_rgba);
-        next_norm.copy_from_slice(norm_rgba);
+        next_cov.as_mut_slice().copy_from_slice(covered);
+        next_base.as_mut_slice().copy_from_slice(base_rgba);
+        next_mr.as_mut_slice().copy_from_slice(mr_rgba);
+        next_norm.as_mut_slice().copy_from_slice(norm_rgba);
 
         let mut changed = false;
         for y in 0..s {
@@ -2313,9 +2313,9 @@ fn dilate_gutter(
 
                 if count > 0 {
                     changed = true;
-                    *next_cov.get_mut(idx).ok_or(invalid)? = 1;
+                    *next_cov.as_mut_slice().get_mut(idx).ok_or(invalid)? = 1;
                     let half = count / 2;
-                    for (dst, sums) in [(rgba_mut(&mut next_base, idx)?, sum_b), (rgba_mut(&mut next_mr, idx)?, sum_m)] {
+                    for (dst, sums) in [(rgba_mut(next_base.as_mut_slice(), idx)?, sum_b), (rgba_mut(next_mr.as_mut_slice(), idx)?, sum_m)] {
                         for (channel, sum) in dst.iter_mut().zip(sums) {
                             *channel = u8::try_from((sum + half) / count).map_err(crate::out_of_range(invalid))?;
                         }
@@ -2323,15 +2323,15 @@ fn dilate_gutter(
                     let nv = Vec3::new(sum_n.x, sum_n.y, sum_n.z.max(0.05))
                         .normalized()
                         .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-                    *rgba_mut(&mut next_norm, idx)? = encode_normal(nv);
+                    *rgba_mut(next_norm.as_mut_slice(), idx)? = encode_normal(nv);
                 }
             }
         }
 
-        covered.copy_from_slice(&next_cov);
-        base_rgba.copy_from_slice(&next_base);
-        mr_rgba.copy_from_slice(&next_mr);
-        norm_rgba.copy_from_slice(&next_norm);
+        covered.copy_from_slice(next_cov.as_slice());
+        base_rgba.copy_from_slice(next_base.as_slice());
+        mr_rgba.copy_from_slice(next_mr.as_slice());
+        norm_rgba.copy_from_slice(next_norm.as_slice());
         if !changed {
             break;
         }
@@ -2424,7 +2424,7 @@ pub fn bake_surface_maps<'a>(
     }
 
     let decal_aabbs = crate::check::spatial_index(
-        decals.iter().zip(parsed_svgs.iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_deref())),
+        decals.iter().zip(parsed_svgs.as_slice().iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_deref())),
         s,
     )?;
     let mut finish_order = VecGuard::new(s);
@@ -2432,7 +2432,7 @@ pub fn bake_surface_maps<'a>(
         finish_order.try_push((finish.role.0, index))
             .map_err(crate::push_failure("baked finish index"))?;
     }
-    finish_order.sort_unstable();
+    finish_order.as_mut_slice().sort_unstable();
 
     let mut base_rgba = filled_rgba(total_px, [128, 128, 128, 255], o.alloc, "baked base colour")?;
     let mut mr_rgba = filled_rgba(total_px, [255, 128, 0, 255], o.alloc, "baked metallic-roughness")?;
@@ -2493,8 +2493,8 @@ pub fn bake_surface_maps<'a>(
         })?;
 
         // Last matching FinishAssignment for this role wins (painter's order).
-        let end = finish_order.partition_point(|&(key, _)| key <= role.0);
-        let finish_opt = end.checked_sub(1).and_then(|i| finish_order.get(i))
+        let end = finish_order.as_slice().partition_point(|&(key, _)| key <= role.0);
+        let finish_opt = end.checked_sub(1).and_then(|i| finish_order.as_slice().get(i))
             .filter(|entry| entry.0 == role.0)
             .and_then(|entry| finishes.get(entry.1));
         let mesh_tri_curv = if finish_opt.is_some_and(|fa| fa.wear.is_some()) && hi_res_tape.is_none() {
@@ -2508,10 +2508,10 @@ pub fn bake_surface_maps<'a>(
         if !decals.is_empty() {
             let tri_aabb = Aabb3::new(p0.min(p1).min(p2), p0.max(p1).max(p2));
             let mut radius = 0.0;
-            crate::check::visit_parts(&decal_aabbs, &tri_aabb, &mut radius, &mut |di, _| {
+            crate::check::visit_parts(decal_aabbs.as_slice(), &tri_aabb, &mut radius, &mut |di, _| {
                 active_decals.try_push(di).map_err(crate::push_failure("baked active decals"))
             })?;
-            active_decals.sort_unstable();
+            active_decals.as_mut_slice().sort_unstable();
         }
 
         let min_xf = x0.min(x1).min(x2);
@@ -2602,7 +2602,7 @@ pub fn bake_surface_maps<'a>(
                 // 3. Anti-aliased surface decals + optional emboss/deboss relief normals.
                 let idx = usize::try_from(py).map_err(crate::out_of_range(INVALID_TEXEL))? * size_us
                     + usize::try_from(px).map_err(crate::out_of_range(INVALID_TEXEL))?;
-                for &di in active_decals.iter() {
+                for &di in active_decals.as_slice().iter() {
                     let dec = decals.get(di).ok_or(invalid_decal)?;
                     if let Some(ds) = evaluate_decal_inner(
                         dec,
@@ -2610,7 +2610,7 @@ pub fn bake_surface_maps<'a>(
                         n_shade,
                         role,
                         texel_world_m,
-                        parsed_svgs.get(di).ok_or(invalid_decal)?.as_deref(),
+                        parsed_svgs.as_slice().get(di).ok_or(invalid_decal)?.as_deref(),
                         hi_res_tape,
                         Some(&mut sc),
                     )? {
@@ -2625,7 +2625,7 @@ pub fn bake_surface_maps<'a>(
                             }
                             rough = lerp(rough, dec.material.roughness, weight);
                             metal = lerp(metal, dec.material.metallic, weight);
-                            *decal_mask.get_mut(idx).ok_or(INVALID_TEXEL)? = 1;
+                            *decal_mask.as_mut_slice().get_mut(idx).ok_or(INVALID_TEXEL)? = 1;
                         }
                         if let Some(relief) = dec.material.relief {
                             let h_m = relief.as_m();
@@ -2661,10 +2661,10 @@ pub fn bake_surface_maps<'a>(
                 let tn = Vec3::new(tx, ty, tz).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
                 let [r, g, b] = col.map(|v| quantize_u8(linear_to_srgb(v)));
-                *rgba_mut(&mut base_rgba, idx)? = [r, g, b, quantize_u8(alpha)];
-                *rgba_mut(&mut mr_rgba, idx)? = [255, quantize_u8(rough), quantize_u8(metal), 255];
-                *rgba_mut(&mut norm_rgba, idx)? = encode_normal(tn);
-                *covered.get_mut(idx).ok_or(INVALID_TEXEL)? = 1;
+                *rgba_mut(base_rgba.as_mut_slice(), idx)? = [r, g, b, quantize_u8(alpha)];
+                *rgba_mut(mr_rgba.as_mut_slice(), idx)? = [255, quantize_u8(rough), quantize_u8(metal), 255];
+                *rgba_mut(norm_rgba.as_mut_slice(), idx)? = encode_normal(tn);
+                *covered.as_mut_slice().get_mut(idx).ok_or(INVALID_TEXEL)? = 1;
             }
         }
     }
@@ -2672,7 +2672,7 @@ pub fn bake_surface_maps<'a>(
     // Count initial rasterized coverage before gutter dilation.
     let mut covered_texels = 0u64;
     let mut decal_texels = 0u64;
-    for (&hit, &decal) in covered.iter().zip(decal_mask.iter()) {
+    for (&hit, &decal) in covered.as_slice().iter().zip(decal_mask.as_slice().iter()) {
         if hit != 0 {
             covered_texels += 1;
         }
@@ -2682,12 +2682,12 @@ pub fn bake_surface_maps<'a>(
     }
 
     // Iterative gutter dilation prevents dark UV seam halos under bilinear/mipmap sampling.
-    dilate_gutter(o.size, o.gutter_px, &mut base_rgba, &mut mr_rgba, &mut norm_rgba, &mut covered, s)?;
+    dilate_gutter(o.size, o.gutter_px, base_rgba.as_mut_slice(), mr_rgba.as_mut_slice(), norm_rgba.as_mut_slice(), covered.as_mut_slice(), s)?;
 
     // Encode all three textures to deterministic PNG bytes.
     let png_opts = PngOpts { level: Level::Fast, limits: o.limits, alloc: o.alloc, scratch: s };
     let encode = |rgba: VecGuard<'a, u8>| -> Result<BakedTexture<'a>, ModelError> {
-        let image = Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: &rgba };
+        let image = Image { width: o.size, height: o.size, kind: PngKind::Rgba8, pixels: rgba.as_slice() };
         let png = png_planted(image, png_opts, NoPlant).map_err(ModelError::Png)?;
         let data = BakedTextureData { width: o.size, height: o.size, rgba: rgba.into_vec(), png };
         Ok(crate::Owned::new(data, o.alloc))

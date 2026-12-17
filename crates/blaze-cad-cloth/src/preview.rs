@@ -9,14 +9,14 @@
 
 use blaze_cad_mesh::geom::P3;
 use blaze_cad_mesh::{Columns, MaterialRole, MeshView, PartId, ShapeError};
-use blaze_cad_out::{Image, Limits, Material, PngError, PngKind, PngOpts, Transform, png};
+use blaze_cad_out::{Limits, Material, PngError, PngOpts, Transform};
 use blaze_cad_picture::{
     MeshNormalSource, MeshPictureOpts, MeshScenePart, PictureError, Projection, RenderMode, Shading, StudioOpts, View, Wireframe,
     render_mesh_scene,
 };
 use blaze_deflate::Level;
 use blaze_math::Vec3;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, cap};
 use blaze_units::{Angle, Length};
 
 use crate::detail::GarmentMesh;
@@ -66,7 +66,7 @@ pub fn render_studio_preview_png<'a>(
     height: u32,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<Vec<u8, Alloc<'a>>, PreviewError> {
+) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'a>>, PreviewError> {
     // The renderer allocates before the PNG writer can enforce its own limits.
     const MAX_PIXELS: u32 = 1 << 24; // 64 MiB of RGBA8 pixels
     if !width.checked_mul(height).is_some_and(|pixels| (1..=MAX_PIXELS).contains(&pixels)) {
@@ -149,9 +149,9 @@ pub fn render_studio_preview_png<'a>(
 
     let mut scene_parts = Scratch::new(scratch);
     for (positions, normals, triangles, parts, roles) in [
-        (&b_p, &b_n, b_t.as_slice(), &b_parts, &b_roles),
-        (&bt_p, &bt_n, bt_t.as_slice(), &bt_parts, &bt_roles),
-        (&g_p, &g_n, garment.triangles.as_slice(), &g_parts, &g_roles),
+        (b_p.as_slice(), b_n.as_slice(), b_t.as_slice(), b_parts.as_slice(), b_roles.as_slice()),
+        (bt_p.as_slice(), bt_n.as_slice(), bt_t.as_slice(), bt_parts.as_slice(), bt_roles.as_slice()),
+        (g_p.as_slice(), g_n.as_slice(), garment.triangles.as_slice(), g_parts.as_slice(), g_roles.as_slice()),
     ] {
         if triangles.is_empty() {
             continue;
@@ -171,7 +171,7 @@ pub fn render_studio_preview_png<'a>(
         push(&mut scene_parts, MeshScenePart { mesh: mv, parent: None, transform: Transform::IDENTITY, tint_override: None })?;
     }
 
-    if scene_parts.is_empty() {
+    if scene_parts.as_slice().is_empty() {
         return Err(PreviewError::Invalid("empty preview scene"));
     }
     let (eye, target, fov_deg) = match angle {
@@ -205,8 +205,8 @@ pub fn render_studio_preview_png<'a>(
         ..
     };
     let pic = render_mesh_scene(
-        &scene_parts,
-        &materials,
+        scene_parts.as_slice(),
+        materials.as_slice(),
         view,
         MeshPictureOpts {
             alloc: scratch,
@@ -222,13 +222,8 @@ pub fn render_studio_preview_png<'a>(
     )
     .map_err(PreviewError::Picture)?;
 
-    let img = Image { width: pic.width, height: pic.height, kind: PngKind::Rgba8, pixels: &pic.pixels };
-    let png_bytes = png(
-        img,
-        PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc, scratch },
-    )
-    .map_err(PreviewError::Png)?;
-    Ok(png_bytes)
+    pic.png(PngOpts { level: Level::Default, limits: Limits::SHIPPED, alloc, scratch })
+        .map_err(PreviewError::Png)
 }
 
 fn preview_point(p: Vec3) -> Result<P3, PreviewError> {
@@ -272,7 +267,7 @@ fn to_mesh_columns<'a>(
         let pc = *pos.get(ic).ok_or(bad_vertex)?;
         let fnrm = (pb - pa).cross(pc - pa);
         for i in [ia, ib, ic] {
-            let normal = n_acc.get_mut(i).ok_or(bad_vertex)?;
+            let normal = n_acc.as_mut_slice().get_mut(i).ok_or(bad_vertex)?;
             *normal = *normal + fnrm;
         }
         push(&mut t_out, [a, b, c])?;
@@ -280,7 +275,7 @@ fn to_mesh_columns<'a>(
         push(&mut roles, role)?;
     }
     let mut n_out = Scratch::new(alloc);
-    for n in n_acc.iter() {
+    for n in n_acc.as_slice().iter() {
         let l = n.length();
         if !l.is_finite() {
             return Err(PreviewError::Invalid("non-finite body or boot normal"));

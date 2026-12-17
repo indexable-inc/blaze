@@ -14,7 +14,7 @@
 
 use blaze_int::idx;
 use blaze_math::{Vec2, Vec3, cos, round, sin};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, LinearGuard, Vec, cap};
 use blaze_text::Writes;
 use blaze_units::Length;
 
@@ -449,7 +449,7 @@ impl<'a> PanelSpec<'a> {
             .ok_or(AllocFailure::CapacityOverflow { what: "panel side", len: idx(count), additional: 1 })?;
         points.try_reserve_exact(idx(vertices))?;
         for edge in self.side_edges(side) {
-            let first = if points.is_empty() { 0 } else { 1 };
+            let first = if points.as_slice().is_empty() { 0 } else { 1 };
             for k in first..=edge.segments {
                 let fraction = f64::from(k) / f64::from(edge.segments.max(1));
                 crate::push(&mut points, edge.curve.eval_arc_fraction(fraction))?;
@@ -623,14 +623,14 @@ impl<'a> PatternIndex<'a> {
                 }
             }
         }
-        index.panels.sort_unstable_by_key(|p| p.0);
-        index.edges.sort_unstable_by_key(|e| e.0);
-        for (a, b) in index.panels.iter().zip(index.panels.iter().skip(1)) {
+        index.panels.as_mut_slice().sort_unstable_by_key(|p| p.0);
+        index.edges.as_mut_slice().sort_unstable_by_key(|e| e.0);
+        for (a, b) in index.panels.as_slice().iter().zip(index.panels.as_slice().iter().skip(1)) {
             if a.0 == b.0 {
                 return Err(SeamEaseFinding::DuplicatePanel { panel: a.0 });
             }
         }
-        for (a, b) in index.edges.iter().zip(index.edges.iter().skip(1)) {
+        for (a, b) in index.edges.as_slice().iter().zip(index.edges.as_slice().iter().skip(1)) {
             if a.0 == b.0 {
                 let (i, edge) = a.0;
                 let panel = patterns.panels.get(i).map_or("<invalid panel index>", |p| p.name);
@@ -641,15 +641,15 @@ impl<'a> PatternIndex<'a> {
     }
 
     pub(crate) fn panel(&self, name: &str) -> Option<usize> {
-        match self.panels.binary_search_by(|p| p.0.cmp(name)) {
-            Ok(i) => self.panels.get(i).map(|p| p.1),
+        match self.panels.as_slice().binary_search_by(|p| p.0.cmp(name)) {
+            Ok(i) => self.panels.as_slice().get(i).map(|p| p.1),
             Err(_) => None,
         }
     }
 
     pub(crate) fn edge(&self, panel: usize, name: &str) -> Option<(Side, u32, &'a SubEdge)> {
-        let Ok(i) = self.edges.binary_search_by(|e| e.0.cmp(&(panel, name))) else { return None };
-        let &(_, side, offset, edge) = self.edges.get(i)?;
+        let Ok(i) = self.edges.as_slice().binary_search_by(|e| e.0.cmp(&(panel, name))) else { return None };
+        let &(_, side, offset, edge) = self.edges.as_slice().get(i)?;
         Some((side, offset, edge))
     }
 }
@@ -701,7 +701,7 @@ pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding>
     Ok(())
 }
 
-impl BytePut<Vec<u8, Alloc<'_>>> {
+impl BytePut<'_> {
     fn push_f64(&mut self, v: f64) {
         if self.failed.is_some() {
             return;
@@ -712,7 +712,10 @@ impl BytePut<Vec<u8, Alloc<'_>>> {
 
 /// Export a deterministic 2D tailor's SVG blueprint of all flat panels (1 mm = 1 SVG unit) with
 /// grainlines, outlines, and panel names so patterns can be visually audited in 2D before draping.
-pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
+pub fn export_pattern_svg<'a>(
+    patterns: &PatternSet<'_>,
+    alloc: Alloc<'a>,
+) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + use<'a>>, AllocFailure> {
     let mut out = BytePut::new(alloc);
     let cols = 4u32;
     let cell_w = 620.0f64; // mm
@@ -769,7 +772,7 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         // Leave room for centring, pixel scaling and rounding to hundredths.
         let limit = f64::MAX / (scale * 400.0);
         let mut valid = false;
-        for p in bottom.iter().chain(right.iter()).chain(top.iter()).chain(left.iter()) {
+        for p in bottom.as_slice().iter().chain(right.as_slice().iter()).chain(top.as_slice().iter()).chain(left.as_slice().iter()) {
             valid = p.x.abs() <= limit && p.y.abs() <= limit;
             if !valid {
                 break;
@@ -791,7 +794,7 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
 
         out.push_str("<path d=\"");
         let mut first = true;
-        let emit_pt = |p: Vec2, is_first: &mut bool, o: &mut BytePut<Vec<u8, Alloc<'a>>>| {
+        let emit_pt = |p: Vec2, is_first: &mut bool, o: &mut BytePut<'a>| {
             let x = ox + (p.x - cu) * scale;
             let y = oy - (p.y - cv) * scale;
             o.push_str(if *is_first { "M " } else { "L " });
@@ -801,8 +804,8 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
             o.push_f64(y);
             o.push_str(" ");
         };
-        for &p in bottom.iter().chain(right.iter().skip(1))
-            .chain(top.iter().rev().skip(1)).chain(left.iter().rev().skip(1))
+        for &p in bottom.as_slice().iter().chain(right.as_slice().iter().skip(1))
+            .chain(top.as_slice().iter().rev().skip(1)).chain(left.as_slice().iter().rev().skip(1))
         {
             emit_pt(p, &mut first, &mut out);
         }
@@ -851,5 +854,5 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     if let Some(err) = out.failed {
         return Err(err);
     }
-    Ok(out.buf)
+    Ok(out.buf.into_guarded())
 }

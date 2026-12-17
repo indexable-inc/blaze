@@ -381,8 +381,8 @@ impl<'a> GarmentMesh<'a> {
         for spec in patterns.panels.iter() {
             push(&mut grains, (spec.name, spec.grain))?;
         }
-        grains.sort_unstable_by_key(|&(name, _)| name);
-        for pair in grains.windows(2) {
+        grains.as_mut_slice().sort_unstable_by_key(|&(name, _)| name);
+        for pair in grains.as_slice().windows(2) {
             let &[left, right] = pair else { return Err(Mesh2DError::InvalidTopology) };
             if left.0 == right.0 {
                 return Err(Mesh2DError::DuplicatePanel { panel: left.0 });
@@ -392,17 +392,17 @@ impl<'a> GarmentMesh<'a> {
         for (idx, panel) in cloth.panels.iter().enumerate() {
             push(&mut hosts, (panel.name, idx))?;
         }
-        hosts.sort_unstable();
-        for pair in hosts.windows(2) {
+        hosts.as_mut_slice().sort_unstable();
+        for pair in hosts.as_slice().windows(2) {
             let &[left, right] = pair else { return Err(Mesh2DError::InvalidTopology) };
             if left.0 == right.0 {
                 return Err(Mesh2DError::DuplicatePanel { panel: left.0 });
             }
         }
         let host = |name: &'static str| -> Result<Option<usize>, Mesh2DError> {
-            match hosts.binary_search_by(|&(key, _)| key.cmp(name)) {
-                Ok(idx) => Ok(Some(column(&hosts, idx)?.1)),
-                Err(_) if grains.binary_search_by(|&(key, _)| key.cmp(name)).is_ok() => Ok(None),
+            match hosts.as_slice().binary_search_by(|&(key, _)| key.cmp(name)) {
+                Ok(idx) => Ok(Some(column(hosts.as_slice(), idx)?.1)),
+                Err(_) if grains.as_slice().binary_search_by(|&(key, _)| key.cmp(name)).is_ok() => Ok(None),
                 Err(_) => Err(Mesh2DError::MissingPanel { name }),
             }
         };
@@ -420,10 +420,10 @@ impl<'a> GarmentMesh<'a> {
                 None,
             )?;
             push(&mut panel_id_map, pid)?;
-            let Ok(idx) = grains.binary_search_by(|&(name, _)| name.cmp(pslice.name)) else {
+            let Ok(idx) = grains.as_slice().binary_search_by(|&(name, _)| name.cmp(pslice.name)) else {
                 return Err(Mesh2DError::MissingPanel { name: pslice.name });
             };
-            let grain = column(&grains, idx)?.1;
+            let grain = column(grains.as_slice(), idx)?.1;
             if !grain.grain_angle_rad.is_finite() || !grain.uv_rotation_rad.is_finite()
                 || !grain.uv_scale.iter().chain(grain.uv_offset.iter()).all(|x| x.is_finite())
             {
@@ -438,13 +438,13 @@ impl<'a> GarmentMesh<'a> {
         let mut seam_depth = Scratch::new(scratch);
         seam_depth.try_extend_from_slice(&cloth.seam_depth_m)?;
         for (&root, &depth) in cloth.weld_rep.iter().zip(cloth.seam_depth_m.iter()) {
-            let slot = seam_depth.get_mut(idx(root)).ok_or(Mesh2DError::InvalidTopology)?;
+            let slot = seam_depth.as_mut_slice().get_mut(idx(root)).ok_or(Mesh2DError::InvalidTopology)?;
             *slot = (*slot).max(depth);
         }
         for (i, &root) in cloth.weld_rep.iter().enumerate() {
             let r = idx(root);
             let nrm = column(&cloth.normals, r)?;
-            let trench = column(&seam_depth, r)?;
+            let trench = column(seam_depth.as_slice(), r)?;
             let uv_m_pt = column(&cloth.rest_uv_m, i)?;
             let uv_m_rep = column(&cloth.rest_uv_m, r)?;
             // Evaluate pucker strictly from canonical root `uv_m_rep` so both sides of a sewn seam
@@ -461,7 +461,7 @@ impl<'a> GarmentMesh<'a> {
             let p = column(&cloth.pos, r)? - nrm * (trench - pucker);
             let fab = column(&patterns.fabrics, usize::from(column(&cloth.vert_fabric, i)?))?;
             let uv_m = fab.uv_meters.as_m().max(1e-4);
-            let grain = column(&panel_grains, usize::from(column(&cloth.vert_panel, i)?))?;
+            let grain = column(panel_grains.as_slice(), usize::from(column(&cloth.vert_panel, i)?))?;
             let uv = grain.to_texture_uv(uv_m_pt, uv_m);
             let rest_grain = grain.to_grain_rest(uv_m_pt);
 
@@ -482,7 +482,7 @@ impl<'a> GarmentMesh<'a> {
         for (ti, &[a, b, c]) in cloth.triangles.iter().enumerate() {
             let local_p = usize::from(column(&cloth.tri_panel, ti)?);
             let layer = column(&cloth.panels, local_p)?.layer;
-            let pid = column(&panel_id_map, local_p)?;
+            let pid = column(panel_id_map.as_slice(), local_p)?;
             self.append_triangle([base_v + a, base_v + b, base_v + c], column(&cloth.tri_fabric, ti)?, layer, Some(pid))?;
         }
 
@@ -491,7 +491,7 @@ impl<'a> GarmentMesh<'a> {
         //    open edges show crisp physical thickness and contrasting inner lining with ZERO inner
         //    poke-through across the body!
         if solidify_rim_rings > 0 {
-            self.append_rim_solidify(cloth, patterns, &panel_grains, solidify_rim_rings, scratch)?;
+            self.append_rim_solidify(cloth, patterns, panel_grains.as_slice(), solidify_rim_rings, scratch)?;
         }
 
         // 3. Build 3D pockets, flaps, storm plackets cleanly from the single-sided outer surface.
@@ -551,7 +551,7 @@ impl<'a> GarmentMesh<'a> {
         for tri in cloth.triangles.iter() {
             for &v in tri {
                 let slot = next.len();
-                let head = first.get_mut(idx(v)).ok_or(Mesh2DError::InvalidTopology)?;
+                let head = first.as_mut_slice().get_mut(idx(v)).ok_or(Mesh2DError::InvalidTopology)?;
                 push(&mut next, *head)?;
                 *head = slot;
             }
@@ -560,24 +560,24 @@ impl<'a> GarmentMesh<'a> {
             if cursor == queue.len() {
                 break;
             }
-            let v = column(&queue, cursor)?;
-            let d = column(&border_dist, v)?;
+            let v = column(queue.as_slice(), cursor)?;
+            let d = column(border_dist.as_slice(), v)?;
             if d >= rim_rings {
                 break;
             }
-            let mut slot = column(&first, v)?;
+            let mut slot = column(first.as_slice(), v)?;
             for _ in 0..next.len() {
                 if slot == usize::MAX {
                     break;
                 }
                 for u in column(&cloth.triangles, slot / 3)? {
-                    let distance = border_dist.get_mut(idx(u)).ok_or(Mesh2DError::InvalidTopology)?;
+                    let distance = border_dist.as_mut_slice().get_mut(idx(u)).ok_or(Mesh2DError::InvalidTopology)?;
                     if *distance == u32::MAX {
                         *distance = d + 1;
                         push(&mut queue, idx(u))?;
                     }
                 }
-                slot = column(&next, slot)?;
+                slot = column(next.as_slice(), slot)?;
             }
         }
 
@@ -591,7 +591,7 @@ impl<'a> GarmentMesh<'a> {
             push(&mut outer_map, u32::MAX)?;
         }
 
-        for (i, &distance) in border_dist.iter().enumerate() {
+        for (i, &distance) in border_dist.as_slice().iter().enumerate() {
             if distance != u32::MAX && distance <= rim_rings {
                 let r = idx(column(&cloth.weld_rep, i)?);
                 let nrm = column(&cloth.normals, r)?;
@@ -609,11 +609,11 @@ impl<'a> GarmentMesh<'a> {
 
                 let oi = self.next_vertex()?;
                 self.append_vertex(p_out, nrm, (uv, rest_grain), [110, 235, 160, 180], None, oi)?;
-                *outer_map.get_mut(i).ok_or(Mesh2DError::InvalidTopology)? = oi;
+                *outer_map.as_mut_slice().get_mut(i).ok_or(Mesh2DError::InvalidTopology)? = oi;
 
                 let ii = self.next_vertex()?;
                 self.append_vertex(p_in, -nrm, (uv, rest_grain), [30, 125, 0, 160], None, ii)?;
-                *inner_map.get_mut(i).ok_or(Mesh2DError::InvalidTopology)? = ii;
+                *inner_map.as_mut_slice().get_mut(i).ok_or(Mesh2DError::InvalidTopology)? = ii;
             }
         }
 
@@ -625,14 +625,14 @@ impl<'a> GarmentMesh<'a> {
 
         // Emit reversed inner-facing triangles within `rim_rings` of open borders.
         for (ti, &[a, b, c]) in cloth.triangles.iter().enumerate() {
-            let ia = column(&inner_map, idx(a))?;
-            let ib = column(&inner_map, idx(b))?;
-            let ic = column(&inner_map, idx(c))?;
+            let ia = column(inner_map.as_slice(), idx(a))?;
+            let ib = column(inner_map.as_slice(), idx(b))?;
+            let ic = column(inner_map.as_slice(), idx(c))?;
             if ia != u32::MAX && ib != u32::MAX && ic != u32::MAX {
                 let p_idx = usize::from(column(&cloth.tri_panel, ti)?);
                 let panel = column(&cloth.panels, p_idx)?;
                 let inner_fab = fabric_id(panel.lining_fabric_idx.unwrap_or(panel.fabric_idx))?;
-                let rim_slot = rim_panel_ids.get_mut(p_idx).ok_or(Mesh2DError::InvalidTopology)?;
+                let rim_slot = rim_panel_ids.as_mut_slice().get_mut(p_idx).ok_or(Mesh2DError::InvalidTopology)?;
                 let rim_pid = if let Some(id) = *rim_slot {
                     id
                 } else {
@@ -660,14 +660,14 @@ impl<'a> GarmentMesh<'a> {
                 if !column(&cloth.is_open_border, idx(u))? || !column(&cloth.is_open_border, idx(v))? {
                     return Ok(());
                 }
-                let ou = column(&outer_map, idx(u))?;
-                let ov = column(&outer_map, idx(v))?;
-                let iu = column(&inner_map, idx(u))?;
-                let iv = column(&inner_map, idx(v))?;
+                let ou = column(outer_map.as_slice(), idx(u))?;
+                let ov = column(outer_map.as_slice(), idx(v))?;
+                let iu = column(inner_map.as_slice(), idx(u))?;
+                let iv = column(inner_map.as_slice(), idx(v))?;
                 if ou == u32::MAX || ov == u32::MAX || iu == u32::MAX || iv == u32::MAX {
                     return Ok(());
                 }
-                let rim_slot = rim_panel_ids.get_mut(p_idx).ok_or(Mesh2DError::InvalidTopology)?;
+                let rim_slot = rim_panel_ids.as_mut_slice().get_mut(p_idx).ok_or(Mesh2DError::InvalidTopology)?;
                 let rim_pid = if let Some(id) = *rim_slot {
                     id
                 } else {
@@ -1184,21 +1184,21 @@ impl<'a> GarmentMesh<'a> {
             let pb = at(&self.positions, rb)?;
             let pc = at(&self.positions, rc)?;
             for (root, first, second) in [(ra, pb, pc), (rb, pa, pc), (rc, pa, pb)] {
-                let sum = at_mut(&mut nbr_sum, root)?;
+                let sum = at_mut(nbr_sum.as_mut_slice(), root)?;
                 *sum = *sum + first + second;
                 // At most six contributions per triangle, bounded by MAX_ELEMENTS.
-                *at_mut(&mut nbr_cnt, root)? += 2;
+                *at_mut(nbr_cnt.as_mut_slice(), root)? += 2;
             }
         }
         let mut colors = Scratch::new(scratch);
         colors.try_extend_from_slice(&self.colors)?;
-        for (i, color) in colors.iter_mut().enumerate() {
+        for (i, color) in colors.as_mut_slice().iter_mut().enumerate() {
             let r = self.weld_rep.get(i).copied().map(idx).unwrap_or(i);
-            let count = at(&nbr_cnt, r)?;
+            let count = at(nbr_cnt.as_slice(), r)?;
             if count == 0 || at(&self.rigid_anchor, i)?.is_some() {
                 continue;
             }
-            let avg = at(&nbr_sum, r)? * (1.0 / f64::from(count));
+            let avg = at(nbr_sum.as_slice(), r)? * (1.0 / f64::from(count));
             let lap = at(&self.positions, r)? - avg;
             // Positive = convex fold ridge; Negative = concave fold trough!
             let signed_h = lap.dot(at(&self.normals, r)?);
@@ -1221,7 +1221,7 @@ impl<'a> GarmentMesh<'a> {
                 mobility,
             ];
         }
-        for (dst, src) in self.columns_mut().colors.iter_mut().zip(colors.iter()) {
+        for (dst, src) in self.columns_mut().colors.iter_mut().zip(colors.as_slice().iter()) {
             *dst = *src;
         }
         Ok(())

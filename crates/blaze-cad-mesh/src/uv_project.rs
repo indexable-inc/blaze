@@ -349,7 +349,7 @@ pub fn project_uvs_planted<'a>(
         }
         let scale = lo;
 
-        for (&chart, &[raw_u, raw_v]) in corner_chart.iter().zip(raw_atlas_uv.iter()) {
+        for (&chart, &[raw_u, raw_v]) in corner_chart.as_slice().iter().zip(raw_atlas_uv.as_slice().iter()) {
             let ci = usize::from(chart);
             let &[min_u, min_v] = chart_min.get(ci).ok_or(bad_chart)?;
             let du = raw_u - min_u;
@@ -372,29 +372,29 @@ pub fn project_uvs_planted<'a>(
     for (ti, tri) in tris.iter().enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             let c = len32(ti * 3 + k);
-            push(&mut keys, (v, item(&corner_chart, at(c))?, c))?;
+            push(&mut keys, (v, item(corner_chart.as_slice(), at(c))?, c))?;
         }
     }
-    keys.sort_unstable();
+    keys.as_mut_slice().sort_unstable();
 
     let mut new_index = filled(corner_count, 0u32, s)?;
     let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<(u32, u8)> = None;
-    for &(v, chart, corner) in keys.iter() {
+    for &(v, chart, corner) in keys.as_slice().iter() {
         if last != Some((v, chart)) {
             last = Some((v, chart));
             let vi = at(v);
             crate::vecs::append(out.alloc, &mut out.data.positions, item(positions, vi)?)?;
             crate::vecs::append(out.alloc, &mut out.data.normals, item(view.normals(), vi)?)?;
-            crate::vecs::append(out.alloc, &mut out.data.uvs, item(&corner_uv, at(corner))?)?;
+            crate::vecs::append(out.alloc, &mut out.data.uvs, item(corner_uv.as_slice(), at(corner))?)?;
             if let Some(col) = view.colours() {
                 crate::vecs::append(out.alloc, &mut out.data.colours, item(col, vi)?)?;
             }
         }
-        *slot(&mut new_index, at(corner))? = len32(out.data.positions.len()) - 1;
+        *slot(new_index.as_mut_slice(), at(corner))? = len32(out.data.positions.len()) - 1;
     }
 
-    crate::uv::remap_uv_faces(view, &new_index, &mut out)?;
+    crate::uv::remap_uv_faces(view, new_index.as_slice(), &mut out)?;
 
     // A tangent is relative to the UV parameterization. Reprojecting an
     // already-tangented mesh invalidates its old frame even away from seams.

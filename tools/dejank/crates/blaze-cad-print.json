@@ -1,5 +1,7 @@
 {
   "crate": "blaze-cad-print",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 7,
   "last_pr": 4083,
@@ -86,6 +88,17 @@
         "crates/blaze-cad-print/src/heatmap.rs",
         "crates/blaze-cad-print/src/tests.rs"
       ]
+    },
+    {
+      "pr": 0,
+      "lane": "H431",
+      "severity": "P2",
+      "summary": "Remove the test-only std dependency from print fixtures.",
+      "mechanism": "Guard the five mesh columns and variable-length bridge cells with LinearGuard over cap::Vec. Use the test heap for growth and teardown and fixed arrays for the two constant voxel lists.",
+      "files": [
+        "crates/blaze-cad-print/src/lib.rs",
+        "crates/blaze-cad-print/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -118,6 +131,7 @@
     "H326 Replaced indexing in profile tables, orientation, DFM topology and heatmaps. Checked geometry and pixel access and bounded measurements before unit conversion. Six-rule static audit only. No builds or tests ran.",
     "H345 Static verification found no production casts flagged by blaze_edition_as_cast. No compilation or tests ran.",
     "H364 Static review only, no builds or tests. No macro_rules!, allow attributes, ignored results, wildcard error mappings or production as casts remain.",
-    "H399 No external caller blockers. crates/blaze-std/src/cad.rs re-exports the module and prelude names only. Pack 1–4 FiniteF64 for profile and camera validation awaits dependency wiring. blaze-std already depends on this crate via cad-print, so shared primitives need a cycle-free dependency path. Static review only. No builds, compiler checks or tests ran."
+    "H399 No external caller blockers. crates/blaze-std/src/cad.rs re-exports the module and prelude names only. Pack 1–4 FiniteF64 for profile and camera validation awaits dependency wiring. blaze-std already depends on this crate via cad-print, so shared primitives need a cycle-free dependency path. Static review only. No builds, compiler checks or tests ran.",
+    "H431 Static review found no remaining package blockers or #4262 callsite mismatches. The manifest has no direct bstd dependency or example targets. The three opaque Deref returns in dfm.rs pass the edition rule because blaze-lint's implemented_trait requires a following for token. No builds, compiler checks or tests ran."
   ]
 }

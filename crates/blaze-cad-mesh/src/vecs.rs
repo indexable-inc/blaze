@@ -33,21 +33,19 @@ impl<T> Drop for V<'_, T> {
     }
 }
 
-impl<T> core::ops::Deref for V<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.data.as_slice()
+impl<'a, T> V<'a, T> {
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
     }
-}
 
-impl<T> core::ops::DerefMut for V<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         self.data.as_mut_slice()
     }
-}
 
-impl<'a, T> V<'a, T> {
     pub(crate) fn into_vec(mut self) -> cap::Vec<T> {
         replace_linear(&mut self.data, cap::Vec::new())
     }
@@ -194,14 +192,14 @@ pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots, A
         });
     };
     let mut order = counting(n, scratch)?;
-    order.sort_unstable_by(|&a, &b| {
+    order.as_mut_slice().sort_unstable_by(|&a, &b| {
         let point = |i| plus_zeros(positions.get(at(i)).copied().unwrap_or_default());
         point_order(point(a), point(b)).then(a.cmp(&b))
     });
     let mut of_vertex = filled(at(n), 0u32, scratch)?;
     let mut first = V::new_in(scratch);
     let mut last: Option<P3> = None;
-    for &v in order.iter() {
+    for &v in order.as_slice().iter() {
         let p = plus_zeros(item(positions, at(v))?);
         let same = match last {
             Some(q) => point_order(p, q).is_eq(),
@@ -211,7 +209,7 @@ pub(crate) fn spots<'s>(positions: &[P3], scratch: Alloc<'s>) -> Result<Spots, A
             push(&mut first, v)?;
             last = Some(p);
         }
-        *slot(&mut of_vertex, at(v))? = len32(first.len()).saturating_sub(1);
+        *slot(of_vertex.as_mut_slice(), at(v))? = len32(first.len()).saturating_sub(1);
     }
     Ok(Spots { of_vertex: of_vertex.into_vec(), first: first.into_vec() })
 }
@@ -243,7 +241,7 @@ pub(crate) fn halves<'s>(triangles: &[[u32; 3]], spot: &[u32], scratch: Alloc<'s
             push(&mut out, Half { lo, hi, tri: len32(t), slot, forward })?;
         }
     }
-    out.sort_unstable();
+    out.as_mut_slice().sort_unstable();
     Ok(out)
 }
 
@@ -277,12 +275,12 @@ impl<'s> Dsu<'s> {
     pub(crate) fn find(&mut self, mut x: u32) -> u32 {
         // Every non-root parent is strictly smaller, so even without halving at most x hops remain.
         for _ in 0..x {
-            let Some(&parent) = self.parent.get(at(x)) else { break };
+            let Some(&parent) = self.parent.as_slice().get(at(x)) else { break };
             if parent == x {
                 break;
             }
-            let Some(&up) = self.parent.get(at(parent)) else { break };
-            let Some(entry) = self.parent.get_mut(at(x)) else { break };
+            let Some(&up) = self.parent.as_slice().get(at(parent)) else { break };
+            let Some(entry) = self.parent.as_mut_slice().get_mut(at(x)) else { break };
             *entry = up;
             x = up;
         }
@@ -291,7 +289,7 @@ impl<'s> Dsu<'s> {
 
     pub(crate) fn union(&mut self, a: u32, b: u32) {
         let (ra, rb) = (self.find(a), self.find(b));
-        if let Some(entry) = self.parent.get_mut(at(ra.max(rb))) {
+        if let Some(entry) = self.parent.as_mut_slice().get_mut(at(ra.max(rb))) {
             *entry = ra.min(rb);
         }
     }
@@ -307,8 +305,8 @@ pub(crate) struct Adjacency<'s> {
 impl Adjacency<'_> {
     #[inline]
     pub(crate) fn of(&self, v: u32) -> &[u32] {
-        let Some([lo, hi, ..]) = self.start.get(at(v)..) else { return &[] };
-        self.tris.get(at(*lo)..at(*hi)).unwrap_or_default()
+        let Some([lo, hi, ..]) = self.start.as_slice().get(at(v)..) else { return &[] };
+        self.tris.as_slice().get(at(*lo)..at(*hi)).unwrap_or_default()
     }
 }
 
@@ -321,19 +319,19 @@ pub(crate) fn adjacency<'s>(triangles: &[[u32; 3]], vertices: u32, scratch: Allo
     }
     let mut start = filled(rows, 0u32, scratch)?;
     for &v in triangles.iter().flatten() {
-        *slot(&mut start, at(v).saturating_add(1))? += 1;
+        *slot(start.as_mut_slice(), at(v).saturating_add(1))? += 1;
     }
     let mut total = 0u32;
-    for entry in start.iter_mut() {
+    for entry in start.as_mut_slice().iter_mut() {
         total += *entry;
         *entry = total;
     }
-    let mut fill = scratch_copy(&start, scratch)?;
+    let mut fill = scratch_copy(start.as_slice(), scratch)?;
     let mut tris = filled(at(total), 0u32, scratch)?;
     for (t, tri) in triangles.iter().enumerate() {
         for &v in tri {
-            let next = slot(&mut fill, at(v))?;
-            *slot(&mut tris, at(*next))? = len32(t);
+            let next = slot(fill.as_mut_slice(), at(v))?;
+            *slot(tris.as_mut_slice(), at(*next))? = len32(t);
             *next += 1;
         }
     }

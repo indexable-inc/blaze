@@ -184,16 +184,16 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
             }
         }
     }
-    tagged.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
+    tagged.as_mut_slice().sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
     // Offsets count hits, not rays. Every partial sum is bounded by tagged.len().
     let mut start = crate::vecs::filled(at(total) + 1, 0usize, s)?;
     let mut hits = V::try_with_capacity_in(tagged.len(), s)?;
-    for &(r, z, sign) in tagged.iter() {
-        *start.get_mut(at(r) + 1).ok_or(DecomposeError::BadRays { rays: side })? += 1;
+    for &(r, z, sign) in tagged.as_slice().iter() {
+        *start.as_mut_slice().get_mut(at(r) + 1).ok_or(DecomposeError::BadRays { rays: side })? += 1;
         push(&mut hits, (z, sign))?;
     }
     let mut prefix = 0;
-    for count in start.iter_mut() {
+    for count in start.as_mut_slice().iter_mut() {
         prefix += *count;
         *count = prefix;
     }
@@ -222,8 +222,8 @@ impl Rays<'_> {
                     continue;
                 }
                 let r = at(i * self.side + j);
-                let range = *self.start.get(r)?..*self.start.get(r + 1)?;
-                for &(z, sign) in self.hits.get(range)? {
+                let range = *self.start.as_slice().get(r)?..*self.start.as_slice().get(r + 1)?;
+                for &(z, sign) in self.hits.as_slice().get(range)? {
                     total += sign * (z.clamp(z0, z1) - z0);
                 }
             }
@@ -255,7 +255,7 @@ impl<'s> SpatialIndex<'s> {
         let mut ids = counting(count, s)?;
         let mut nodes = V::new_in(s);
         if !ids.is_empty() {
-            Self::build(&mut nodes, &mut ids, 0, whole, &bounds, 0)?;
+            Self::build(&mut nodes, ids.as_mut_slice(), 0, whole, &bounds, 0)?;
         }
         Ok(Self { ids, nodes })
     }
@@ -303,13 +303,13 @@ impl<'s> SpatialIndex<'s> {
             Self::build(nodes, right, first + mid, whole, bounds, depth + 1)?;
         }
         let after = nodes.len();
-        nodes.get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.after = after;
+        nodes.as_mut_slice().get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.after = after;
         Ok(())
     }
 
     fn overlapping(&self, query: Aabb) -> impl Iterator<Item = u32> + '_ {
-        let ids: &[u32] = &self.ids;
-        let nodes: &[BoxNode] = &self.nodes;
+        let ids: &[u32] = self.ids.as_slice();
+        let nodes: &[BoxNode] = self.nodes.as_slice();
         let mut cursor = 0usize;
         let mut leaf = 0usize..0;
         core::iter::from_fn(move || {
@@ -461,7 +461,7 @@ impl Ctx<'_, '_, '_> {
     /// A cell's piece in `alloc`, or `None` for a flat or empty one.
     fn piece<'a>(&self, cell: Aabb, alloc: Alloc<'a>) -> Result<Option<ConvexPiece>, DecomposeError> {
         let points = cell_points(self, &cell, self.scratch)?;
-        match convex_hull(&points, HullOpts { limits: self.limits, alloc, scratch: self.scratch }) {
+        match convex_hull(points.as_slice(), HullOpts { limits: self.limits, alloc, scratch: self.scratch }) {
             Ok(hull) => {
                 let hull = crate::vecs::guard(hull, alloc);
                 let volume = hull.checked_volume().ok_or(DecomposeError::InvalidHull { cell })?;

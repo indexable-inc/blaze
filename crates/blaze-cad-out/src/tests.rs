@@ -29,11 +29,15 @@
 //!   `WrongSaddle` (`WrongLoopCount`), `WrongInterp` (`GeometryError`), `DropZClose`
 //!   (`UnclosedSilhouette`), `NoYFlip` (`WrongYSign`), `OmitEvenOdd` (`MissingEvenOdd`).
 
-use core::fmt;
-use std::string::{String, ToString};
-use std::{format, vec, vec::Vec as StdVec};
+// The simulation harness exchanges owned strings and vectors with the independent oracles.
+extern crate alloc;
 
-use blaze_cad_mesh::geom::{P3, narrow};
+use self::alloc::fmt::format;
+use self::alloc::string::{String, ToString};
+use self::alloc::vec::Vec as StdVec;
+use core::fmt;
+
+use blaze_cad_mesh::geom::{P3, narrow, sqrt};
 use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, TriId, check};
 use blaze_data::Value;
 use blaze_deflate::{Crc32, Level, MAX_RATIO, unzlib};
@@ -54,7 +58,7 @@ pub(super) fn discard<T: DropWith<Alloc<'static>>, E>(result: Result<T, E>) -> R
 }
 
 fn harness(e: impl fmt::Debug) -> Broken<OutBroken> {
-    Broken::Harness(format!("{e:?}"))
+    Broken::Harness(format(format_args!("{e:?}")))
 }
 
 /// A `u64` from the file as an index (a test on a 64-bit host: never cut).
@@ -131,49 +135,180 @@ impl fmt::Display for OutBroken {
     }
 }
 
-blaze_sim::plants! {
-    impl GlbPlant breaks OutBroken {
-        None,
-        MisalignView => OutBroken::Invalid { why: Invalid::MisalignedView { .. } },
-        AccessorPastView => OutBroken::Invalid { why: Invalid::AccessorPastView { .. } },
-        WrongMinMax => OutBroken::Invalid { why: Invalid::MinMax { .. } },
+impl blaze_sim::Plant<OutBroken> for GlbPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::MisalignView, Self::AccessorPastView, Self::WrongMinMax];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::MisalignView => "MisalignView",
+            Self::AccessorPastView => "AccessorPastView",
+            Self::WrongMinMax => "WrongMinMax",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<OutBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::MisalignView => blaze_sim::Expect::new(
+                stringify!(OutBroken::Invalid { why: Invalid::MisalignedView { .. } }),
+                |broken| matches!(broken, OutBroken::Invalid { why: Invalid::MisalignedView { .. } }),
+            ),
+            Self::AccessorPastView => blaze_sim::Expect::new(
+                stringify!(OutBroken::Invalid { why: Invalid::AccessorPastView { .. } }),
+                |broken| matches!(broken, OutBroken::Invalid { why: Invalid::AccessorPastView { .. } }),
+            ),
+            Self::WrongMinMax => blaze_sim::Expect::new(
+                stringify!(OutBroken::Invalid { why: Invalid::MinMax { .. } }),
+                |broken| matches!(broken, OutBroken::Invalid { why: Invalid::MinMax { .. } }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl PngPlant breaks OutBroken {
-        None,
-        CrcWithoutType => OutBroken::CrcMismatch { .. },
-        PaethTie => OutBroken::PixelsDiffer { .. },
+impl blaze_sim::Plant<OutBroken> for PngPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::CrcWithoutType, Self::PaethTie];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::CrcWithoutType => "CrcWithoutType",
+            Self::PaethTie => "PaethTie",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<OutBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::CrcWithoutType => blaze_sim::Expect::new(
+                stringify!(OutBroken::CrcMismatch { .. }),
+                |broken| matches!(broken, OutBroken::CrcMismatch { .. }),
+            ),
+            Self::PaethTie => blaze_sim::Expect::new(
+                stringify!(OutBroken::PixelsDiffer { .. }),
+                |broken| matches!(broken, OutBroken::PixelsDiffer { .. }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl SummaryPlant breaks OutBroken {
-        None,
-        SkipGroups => OutBroken::SummaryWrong { .. },
+impl blaze_sim::Plant<OutBroken> for SummaryPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::SkipGroups];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SkipGroups => "SkipGroups",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<OutBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::SkipGroups => blaze_sim::Expect::new(
+                stringify!(OutBroken::SummaryWrong { .. }),
+                |broken| matches!(broken, OutBroken::SummaryWrong { .. }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl StlPlant breaks OutBroken {
-        None,
-        SolidHeader => OutBroken::StlInvalid { why: StlInvalid::AsciiHeader },
-        WrongTriCount => OutBroken::StlInvalid { why: StlInvalid::LengthMismatch { .. } },
-        FlipNormal => OutBroken::StlInvalid { why: StlInvalid::NormalDisagrees { .. } },
-        FlipWinding => OutBroken::StlInvalid { why: StlInvalid::WindingMismatch { .. } },
-        NegativeZero => OutBroken::StlInvalid { why: StlInvalid::NegativeZero { .. } },
+impl blaze_sim::Plant<OutBroken> for StlPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[
+        Self::SolidHeader,
+        Self::WrongTriCount,
+        Self::FlipNormal,
+        Self::FlipWinding,
+        Self::NegativeZero,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SolidHeader => "SolidHeader",
+            Self::WrongTriCount => "WrongTriCount",
+            Self::FlipNormal => "FlipNormal",
+            Self::FlipWinding => "FlipWinding",
+            Self::NegativeZero => "NegativeZero",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<OutBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::SolidHeader => blaze_sim::Expect::new(
+                stringify!(OutBroken::StlInvalid { why: StlInvalid::AsciiHeader }),
+                |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::AsciiHeader }),
+            ),
+            Self::WrongTriCount => blaze_sim::Expect::new(
+                stringify!(OutBroken::StlInvalid { why: StlInvalid::LengthMismatch { .. } }),
+                |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::LengthMismatch { .. } }),
+            ),
+            Self::FlipNormal => blaze_sim::Expect::new(
+                stringify!(OutBroken::StlInvalid { why: StlInvalid::NormalDisagrees { .. } }),
+                |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::NormalDisagrees { .. } }),
+            ),
+            Self::FlipWinding => blaze_sim::Expect::new(
+                stringify!(OutBroken::StlInvalid { why: StlInvalid::WindingMismatch { .. } }),
+                |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::WindingMismatch { .. } }),
+            ),
+            Self::NegativeZero => blaze_sim::Expect::new(
+                stringify!(OutBroken::StlInvalid { why: StlInvalid::NegativeZero { .. } }),
+                |broken| matches!(broken, OutBroken::StlInvalid { why: StlInvalid::NegativeZero { .. } }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl SvgPlant breaks OutBroken {
-        None,
-        WrongSaddle => OutBroken::SvgInvalid { why: SvgInvalid::WrongLoopCount { .. } },
-        WrongInterp => OutBroken::SvgInvalid { why: SvgInvalid::GeometryError { .. } },
-        DropZClose => OutBroken::SvgInvalid { why: SvgInvalid::UnclosedSilhouette },
-        NoYFlip => OutBroken::SvgInvalid { why: SvgInvalid::WrongYSign { .. } },
-        OmitEvenOdd => OutBroken::SvgInvalid { why: SvgInvalid::MissingEvenOdd },
+impl blaze_sim::Plant<OutBroken> for SvgPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[
+        Self::WrongSaddle,
+        Self::WrongInterp,
+        Self::DropZClose,
+        Self::NoYFlip,
+        Self::OmitEvenOdd,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::WrongSaddle => "WrongSaddle",
+            Self::WrongInterp => "WrongInterp",
+            Self::DropZClose => "DropZClose",
+            Self::NoYFlip => "NoYFlip",
+            Self::OmitEvenOdd => "OmitEvenOdd",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<OutBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::WrongSaddle => blaze_sim::Expect::new(
+                stringify!(OutBroken::SvgInvalid { why: SvgInvalid::WrongLoopCount { .. } }),
+                |broken| matches!(broken, OutBroken::SvgInvalid { why: SvgInvalid::WrongLoopCount { .. } }),
+            ),
+            Self::WrongInterp => blaze_sim::Expect::new(
+                stringify!(OutBroken::SvgInvalid { why: SvgInvalid::GeometryError { .. } }),
+                |broken| matches!(broken, OutBroken::SvgInvalid { why: SvgInvalid::GeometryError { .. } }),
+            ),
+            Self::DropZClose => blaze_sim::Expect::new(
+                stringify!(OutBroken::SvgInvalid { why: SvgInvalid::UnclosedSilhouette }),
+                |broken| matches!(broken, OutBroken::SvgInvalid { why: SvgInvalid::UnclosedSilhouette }),
+            ),
+            Self::NoYFlip => blaze_sim::Expect::new(
+                stringify!(OutBroken::SvgInvalid { why: SvgInvalid::WrongYSign { .. } }),
+                |broken| matches!(broken, OutBroken::SvgInvalid { why: SvgInvalid::WrongYSign { .. } }),
+            ),
+            Self::OmitEvenOdd => blaze_sim::Expect::new(
+                stringify!(OutBroken::SvgInvalid { why: SvgInvalid::MissingEvenOdd }),
+                |broken| matches!(broken, OutBroken::SvgInvalid { why: SvgInvalid::MissingEvenOdd }),
+            ),
+        }
     }
 }
 
@@ -260,19 +395,19 @@ fn list<'v>(v: &'v J, key: &str) -> &'v [J] {
 fn whole(v: &J, key: &str, at: &str) -> Result<u64, Invalid> {
     v.get(key)
         .and_then(|x| x.as_u64())
-        .ok_or_else(|| Invalid::Field { at: format!("{at}.{key}"), why: "missing or not a whole number" })
+        .ok_or_else(|| Invalid::Field { at: format(format_args!("{at}.{key}")), why: "missing or not a whole number" })
 }
 
 fn whole_or(v: &J, key: &str, default: u64, at: &str) -> Result<u64, Invalid> {
     match v.get(key) {
         None => Ok(default),
-        Some(x) => x.as_u64().ok_or_else(|| Invalid::Field { at: format!("{at}.{key}"), why: "not a whole number" }),
+        Some(x) => x.as_u64().ok_or_else(|| Invalid::Field { at: format(format_args!("{at}.{key}")), why: "not a whole number" }),
     }
 }
 
 fn numbers(v: &J, key: &str, at: &str) -> Result<Option<StdVec<f64>>, Invalid> {
     let Some(x) = v.get(key) else { return Ok(None) };
-    let bad = || Invalid::Field { at: format!("{at}.{key}"), why: "not a list of numbers" };
+    let bad = || Invalid::Field { at: format(format_args!("{at}.{key}")), why: "not a list of numbers" };
     let items = x.as_list().ok_or_else(bad)?;
     items.iter().map(|n| n.as_f64().ok_or_else(bad)).collect::<Result<StdVec<f64>, Invalid>>().map(Some)
 }
@@ -377,7 +512,7 @@ fn container(bytes: &[u8]) -> Result<Parsed, Invalid> {
         bin = bytes[json_end + 8..].to_vec();
     }
     let json = blaze_json::read_in(&bytes[20..json_end], blaze_json::Limits::SHIPPED, heap())
-        .map_err(|e| Invalid::Json { why: format!("{e:?}") })?;
+        .map_err(|e| Invalid::Json { why: format(format_args!("{e:?}")) })?;
     if json.as_map().is_none() {
         return Err(c("the JSON is not an object"));
     }
@@ -411,8 +546,8 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     // Views: inside the buffer, 4-byte aligned, a stride of 4 to 252 in steps of 4.
     let mut views = StdVec::new();
     for (v, view) in g.list("bufferViews").iter().enumerate() {
-        let here = format!("bufferViews[{v}]");
-        reference(whole(view, "buffer", &here)?, buffers.len(), format!("{here}.buffer"))?;
+        let here = format(format_args!("bufferViews[{v}]"));
+        reference(whole(view, "buffer", &here)?, buffers.len(), format(format_args!("{here}.buffer")))?;
         let offset = whole_or(view, "byteOffset", 0, &here)?;
         let length = whole(view, "byteLength", &here)?;
         if offset % 4 != 0 {
@@ -436,7 +571,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
             Some(_) => {
                 let t = whole(view, "target", &here)?;
                 if t != ARRAY_BUFFER && t != ELEMENT_ARRAY_BUFFER {
-                    return Err(Invalid::Field { at: format!("{here}.target"), why: "not a buffer target" });
+                    return Err(Invalid::Field { at: format(format_args!("{here}.target")), why: "not a buffer target" });
                 }
                 Some(t)
             }
@@ -449,21 +584,21 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     // written, equal to the data's.
     let mut accs = StdVec::new();
     for (a, acc) in g.list("accessors").iter().enumerate() {
-        let here = format!("accessors[{a}]");
+        let here = format(format_args!("accessors[{a}]"));
         if acc.get("sparse").is_some() {
             return Err(Invalid::Field { at: here, why: "sparse accessors are not written" });
         }
-        let view = reference(whole(acc, "bufferView", &here)?, g.views.len(), format!("{here}.bufferView"))?;
+        let view = reference(whole(acc, "bufferView", &here)?, g.views.len(), format(format_args!("{here}.bufferView")))?;
         let component = whole(acc, "componentType", &here)?;
-        let size = component_size(component).ok_or(Invalid::Field { at: format!("{here}.componentType"), why: "unknown" })?;
+        let size = component_size(component).ok_or(Invalid::Field { at: format(format_args!("{here}.componentType")), why: "unknown" })?;
         let comps = acc
             .get("type")
             .and_then(|t| t.as_str())
             .and_then(type_comps)
-            .ok_or(Invalid::Field { at: format!("{here}.type"), why: "unknown" })?;
+            .ok_or(Invalid::Field { at: format(format_args!("{here}.type")), why: "unknown" })?;
         let count = whole(acc, "count", &here)?;
         if count == 0 {
-            return Err(Invalid::Field { at: format!("{here}.count"), why: "zero" });
+            return Err(Invalid::Field { at: format(format_args!("{here}.count")), why: "zero" });
         }
         let offset = whole_or(acc, "byteOffset", 0, &here)?;
         let normalized = acc.get("normalized").map_or(Some(false), |n| n.as_bool()).unwrap_or(false);
@@ -484,7 +619,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     }
     g.accs = accs;
     for (a, acc) in g.list("accessors").iter().enumerate() {
-        let here = format!("accessors[{a}]");
+        let here = format(format_args!("accessors[{a}]"));
         let (min, max) = (numbers(acc, "min", &here)?, numbers(acc, "max", &here)?);
         let (min, max) = match (min, max) {
             (None, None) => continue,
@@ -497,8 +632,9 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
         if min.len().widen_to::<u64>() != comps || max.len().widen_to::<u64>() != comps {
             return Err(Invalid::Field { at: here, why: "min or max of the wrong length" });
         }
-        let mut lo = vec![f64::INFINITY; at(comps)];
-        let mut hi = vec![f64::NEG_INFINITY; at(comps)];
+        // type_comps accepts SCALAR through VEC4.
+        let mut lo = [f64::INFINITY; 4];
+        let mut hi = [f64::NEG_INFINITY; 4];
         for i in 0..g.accs[a].count {
             for (k, x) in g.element(a, i).into_iter().enumerate() {
                 lo[k] = lo[k].min(x);
@@ -519,25 +655,25 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     for (m, mesh) in g.list("meshes").iter().enumerate() {
         let prims = list(mesh, "primitives");
         if prims.is_empty() {
-            return Err(Invalid::Field { at: format!("meshes[{m}].primitives"), why: "empty" });
+            return Err(Invalid::Field { at: format(format_args!("meshes[{m}].primitives")), why: "empty" });
         }
         for (p, prim) in prims.iter().enumerate() {
-            let here = format!("meshes[{m}].primitives[{p}]");
+            let here = format(format_args!("meshes[{m}].primitives[{p}]"));
             let attrs = prim
                 .get("attributes")
                 .and_then(|x| x.as_map())
                 .ok_or(Invalid::Field { at: here.clone(), why: "no attributes" })?;
             let position = attrs.get("POSITION").ok_or(Invalid::Field { at: here.clone(), why: "no POSITION" })?;
-            let position = reference(position.as_u64().unwrap_or(u64::MAX), g.accs.len(), format!("{here}.POSITION"))?;
+            let position = reference(position.as_u64().unwrap_or(u64::MAX), g.accs.len(), format(format_args!("{here}.POSITION")))?;
             let vertices = g.accs[position].count;
             for (name, value) in attrs.iter() {
-                let a = reference(value.as_u64().unwrap_or(u64::MAX), g.accs.len(), format!("{here}.{name}"))?;
+                let a = reference(value.as_u64().unwrap_or(u64::MAX), g.accs.len(), format(format_args!("{here}.{name}")))?;
                 let acc = &g.accs[a];
                 if acc.count != vertices {
-                    return Err(Invalid::Field { at: format!("{here}.{name}"), why: "a count unlike POSITION's" });
+                    return Err(Invalid::Field { at: format(format_args!("{here}.{name}")), why: "a count unlike POSITION's" });
                 }
                 if g.views[acc.view].target.is_some_and(|t| t != ARRAY_BUFFER) {
-                    return Err(Invalid::Field { at: format!("{here}.{name}"), why: "a vertex view not ARRAY_BUFFER" });
+                    return Err(Invalid::Field { at: format(format_args!("{here}.{name}")), why: "a vertex view not ARRAY_BUFFER" });
                 }
                 if (name == "POSITION" || name == "NORMAL") && acc.component != FLOAT {
                     quantized = true;
@@ -545,21 +681,21 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                 match name {
                     "POSITION" => {
                         if acc.comps != 3 || (acc.component != FLOAT && acc.normalized) {
-                            return Err(Invalid::Field { at: format!("{here}.POSITION"), why: "not VEC3 of float or integers" });
+                            return Err(Invalid::Field { at: format(format_args!("{here}.POSITION")), why: "not VEC3 of float or integers" });
                         }
                         if g.json.get("accessors").and_then(|x| x.as_list()).is_some_and(|l| l[a].get("min").is_none()) {
-                            return Err(Invalid::Field { at: format!("{here}.POSITION"), why: "no min and max" });
+                            return Err(Invalid::Field { at: format(format_args!("{here}.POSITION")), why: "no min and max" });
                         }
                     }
                     "NORMAL" => {
                         let normal_type = acc.component == FLOAT || (acc.normalized && (acc.component == 5120 || acc.component == 5122));
                         if acc.comps != 3 || !normal_type {
-                            return Err(Invalid::Field { at: format!("{here}.NORMAL"), why: "not VEC3 of float or normalized signed" });
+                            return Err(Invalid::Field { at: format(format_args!("{here}.NORMAL")), why: "not VEC3 of float or normalized signed" });
                         }
                         let tolerance = if acc.component == FLOAT { 1e-5 } else { 0.01 };
                         for i in 0..acc.count {
                             let n = g.vector(a, i);
-                            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                            let length = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
                             if (length - 1.0).abs() > tolerance {
                                 return Err(Invalid::NotUnit { accessor: a, element: at(i), length });
                             }
@@ -567,43 +703,43 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                     }
                     "TEXCOORD_0" => {
                         if acc.comps != 2 || acc.component != FLOAT || acc.normalized {
-                            return Err(Invalid::Field { at: format!("{here}.TEXCOORD_0"), why: "not VEC2 of float" });
+                            return Err(Invalid::Field { at: format(format_args!("{here}.TEXCOORD_0")), why: "not VEC2 of float" });
                         }
                     }
                     "TANGENT" => {
                         if acc.comps != 4 || acc.component != FLOAT || acc.normalized {
-                            return Err(Invalid::Field { at: format!("{here}.TANGENT"), why: "not VEC4 of float" });
+                            return Err(Invalid::Field { at: format(format_args!("{here}.TANGENT")), why: "not VEC4 of float" });
                         }
                         for i in 0..acc.count {
                             let t = g.vector(a, i);
-                            let length = (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]).sqrt();
+                            let length = sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
                             if (length - 1.0).abs() > 1e-5 {
                                 return Err(Invalid::NotUnit { accessor: a, element: at(i), length });
                             }
                             if t[3] != 1.0 && t[3] != -1.0 {
-                                return Err(Invalid::Field { at: format!("{here}.TANGENT"), why: "handedness w not +-1" });
+                                return Err(Invalid::Field { at: format(format_args!("{here}.TANGENT")), why: "handedness w not +-1" });
                             }
                         }
                     }
                     "COLOR_0" => {
                         if acc.comps != 4 || acc.component != 5121 || !acc.normalized {
-                            return Err(Invalid::Field { at: format!("{here}.COLOR_0"), why: "not normalized RGBA8 VEC4" });
+                            return Err(Invalid::Field { at: format(format_args!("{here}.COLOR_0")), why: "not normalized RGBA8 VEC4" });
                         }
                     }
-                    _ => return Err(Invalid::Field { at: format!("{here}.{name}"), why: "an attribute this writer never writes" }),
+                    _ => return Err(Invalid::Field { at: format(format_args!("{here}.{name}")), why: "an attribute this writer never writes" }),
                 }
             }
-            let indices = reference(whole(prim, "indices", &here)?, g.accs.len(), format!("{here}.indices"))?;
+            let indices = reference(whole(prim, "indices", &here)?, g.accs.len(), format(format_args!("{here}.indices")))?;
             let acc = &g.accs[indices];
             if acc.comps != 1 || acc.normalized || !(acc.component == 5121 || acc.component == UNSIGNED_SHORT || acc.component == UNSIGNED_INT)
             {
-                return Err(Invalid::Field { at: format!("{here}.indices"), why: "not unsigned SCALAR" });
+                return Err(Invalid::Field { at: format(format_args!("{here}.indices")), why: "not unsigned SCALAR" });
             }
             if acc.count % 3 != 0 {
-                return Err(Invalid::Field { at: format!("{here}.indices"), why: "not whole triangles" });
+                return Err(Invalid::Field { at: format(format_args!("{here}.indices")), why: "not whole triangles" });
             }
             if g.views[acc.view].target.is_some_and(|t| t != ELEMENT_ARRAY_BUFFER) {
-                return Err(Invalid::Field { at: format!("{here}.indices"), why: "an index view not ELEMENT_ARRAY_BUFFER" });
+                return Err(Invalid::Field { at: format(format_args!("{here}.indices")), why: "an index view not ELEMENT_ARRAY_BUFFER" });
             }
             for i in 0..acc.count {
                 let index = u64::from(g.index(indices, i));
@@ -612,7 +748,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                 }
             }
             if let Some(material) = prim.get("material") {
-                reference(material.as_u64().unwrap_or(u64::MAX), materials, format!("{here}.material"))?;
+                reference(material.as_u64().unwrap_or(u64::MAX), materials, format(format_args!("{here}.material")))?;
             }
         }
     }
@@ -621,24 +757,25 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     let nodes = g.list("nodes");
     let n = nodes.len();
     let meshes = g.list("meshes").len();
-    let mut parent: StdVec<Option<usize>> = vec![None; n];
+    let mut parent = crate::work_vec::<Option<usize>>(n, heap()).expect("node parents");
+    with alloc = heap() { parent.try_resize(n, None) }.expect("initialize parents");
     for (i, node) in nodes.iter().enumerate() {
-        let here = format!("nodes[{i}]");
+        let here = format(format_args!("nodes[{i}]"));
         for child in list(node, "children") {
-            let c = reference(child.as_u64().unwrap_or(u64::MAX), n, format!("{here}.children"))?;
+            let c = reference(child.as_u64().unwrap_or(u64::MAX), n, format(format_args!("{here}.children")))?;
             if c == i || parent[c].is_some() {
                 return Err(Invalid::Forest { node: c, why: "its own child, or a child twice" });
             }
             parent[c] = Some(i);
         }
         if let Some(mesh) = node.get("mesh") {
-            reference(mesh.as_u64().unwrap_or(u64::MAX), meshes, format!("{here}.mesh"))?;
+            reference(mesh.as_u64().unwrap_or(u64::MAX), meshes, format(format_args!("{here}.mesh")))?;
         }
         if numbers(node, "translation", &here)?.is_some_and(|t| t.len() != 3) {
             return Err(Invalid::Field { at: here, why: "translation not of 3" });
         }
         if let Some(r) = numbers(node, "rotation", &here)? {
-            let length = r.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let length = sqrt(r.iter().map(|x| x * x).sum::<f64>());
             if r.len() != 4 || (length - 1.0).abs() > 1e-6 {
                 return Err(Invalid::Field { at: here, why: "rotation not a unit quaternion" });
             }
@@ -693,27 +830,27 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
     // Images, samplers, and textures.
     let images_len = g.list("images").len();
     for (im, image) in g.list("images").iter().enumerate() {
-        let here = format!("images[{im}]");
-        let bv = reference(whole(image, "bufferView", &here)?, g.views.len(), format!("{here}.bufferView"))?;
+        let here = format(format_args!("images[{im}]"));
+        let bv = reference(whole(image, "bufferView", &here)?, g.views.len(), format(format_args!("{here}.bufferView")))?;
         if g.views[bv].target.is_some() {
-            return Err(Invalid::Field { at: format!("{here}.bufferView"), why: "image bufferView must omit target" });
+            return Err(Invalid::Field { at: format(format_args!("{here}.bufferView")), why: "image bufferView must omit target" });
         }
         if image.get("mimeType").and_then(|v| v.as_str()) != Some("image/png") {
-            return Err(Invalid::Field { at: format!("{here}.mimeType"), why: "not image/png" });
+            return Err(Invalid::Field { at: format(format_args!("{here}.mimeType")), why: "not image/png" });
         }
     }
     let samplers_len = g.list("samplers").len();
     let textures_len = g.list("textures").len();
     for (ti, tex) in g.list("textures").iter().enumerate() {
-        let here = format!("textures[{ti}]");
-        reference(whole(tex, "source", &here)?, images_len, format!("{here}.source"))?;
+        let here = format(format_args!("textures[{ti}]"));
+        reference(whole(tex, "source", &here)?, images_len, format(format_args!("{here}.source")))?;
         if let Some(s) = tex.get("sampler") {
-            reference(s.as_u64().unwrap_or(u64::MAX), samplers_len, format!("{here}.sampler"))?;
+            reference(s.as_u64().unwrap_or(u64::MAX), samplers_len, format(format_args!("{here}.sampler")))?;
         }
     }
 
     for (m, material) in g.list("materials").iter().enumerate() {
-        let here = format!("materials[{m}]");
+        let here = format(format_args!("materials[{m}]"));
         let bad = |why| Invalid::Field { at: here.clone(), why };
         if let Some(pbr) = material.get("pbrMetallicRoughness") {
             if !numbers(pbr, "baseColorFactor", &here)?.map_or(true, |c| c.len() == 4 && in_unit(&c)) {
@@ -726,14 +863,14 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
             }
             for key in ["baseColorTexture", "metallicRoughnessTexture"] {
                 if let Some(info) = pbr.get(key) {
-                    let ti = whole(info, "index", &format!("{here}.{key}"))?;
-                    reference(ti, textures_len, format!("{here}.{key}.index"))?;
+                    let ti = whole(info, "index", &format(format_args!("{here}.{key}")))?;
+                    reference(ti, textures_len, format(format_args!("{here}.{key}.index")))?;
                 }
             }
         }
         if let Some(nt) = material.get("normalTexture") {
-            let ti = whole(nt, "index", &format!("{here}.normalTexture"))?;
-            reference(ti, textures_len, format!("{here}.normalTexture.index"))?;
+            let ti = whole(nt, "index", &format(format_args!("{here}.normalTexture")))?;
+            reference(ti, textures_len, format(format_args!("{here}.normalTexture.index")))?;
             if nt.get("scale").is_some_and(|sc| !sc.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0)) {
                 return Err(bad("normalTexture.scale"));
             }
@@ -797,7 +934,7 @@ impl Soup {
         let nv = positions.len();
         let triangles = tape.vec(1..=8, "triangle", |t| [0, 1, 2].map(|_| u32::try_from(t.index(nv, "corner")).unwrap_or(0)));
         let roles = triangles.iter().map(|_| MaterialRole(u32::try_from(tape.below(roles, "role")).unwrap_or(0))).collect();
-        let parts = vec![PartId(0); triangles.len()];
+        let parts = core::iter::repeat(PartId(0)).take(triangles.len()).collect();
         Soup { positions, normals, triangles, parts, roles }
     }
 
@@ -883,7 +1020,7 @@ impl Drawn {
         let mut parts = StdVec::new();
         let count = tape.int_in(1..=6usize, "parts");
         for i in 0..count {
-            let name = if tape.one_in(4, "awkward name") { format!("p\t{i}\"") } else { format!("p{i}") };
+            let name = if tape.one_in(4, "awkward name") { format(format_args!("p\t{i}\"")) } else { format(format_args!("p{i}")) };
             let parent =
                 if i > 0 && tape.coin("has a parent") { Some(u32::try_from(tape.index(i, "parent")).unwrap_or(0)) } else { None };
             let translation = [0, 1, 2].map(|_| sixteenth(tape, "translation"));
@@ -941,13 +1078,13 @@ impl Drawn {
         let lods: StdVec<StdVec<Lod<'_>>> = self
             .parts
             .iter()
-            .map(|p| p.lod.map(|s| vec![Lod { mesh: views[s], error: blaze_units::Length::mm(125.0), switch_distance: blaze_units::Length::m(20.0) }]).unwrap_or_default())
+            .map(|p| p.lod.map(|s| StdVec::from([Lod { mesh: views[s], error: blaze_units::Length::mm(125.0), switch_distance: blaze_units::Length::m(20.0) }])).unwrap_or_default())
             .collect();
         let hulls: StdVec<StdVec<MeshView<'_>>> = self
             .parts
             .iter()
             .map(|p| match p.collider {
-                Some(ColliderPick::Hulls(s)) => vec![views[s]],
+                Some(ColliderPick::Hulls(s)) => StdVec::from([views[s]]),
                 None | Some(ColliderPick::Cuboid | ColliderPick::Ball | ColliderPick::OwnMesh) => StdVec::new(),
             })
             .collect();
@@ -1112,13 +1249,13 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
             }
         }
         let Some(view) = part.mesh else {
-            if node.get("mesh").is_some() || node_named(nodes, &format!("{}.mesh", part.name)).is_some() {
+            if node.get("mesh").is_some() || node_named(nodes, &format(format_args!("{}.mesh", part.name))).is_some() {
                 return Err(wrong(i, "a mesh for a group"));
             }
             continue;
         };
         let (mesh, dequant) = if quantized {
-            let Some(c) = node_named(nodes, &format!("{}.mesh", part.name)) else { return Err(wrong(i, "no .mesh node")) };
+            let Some(c) = node_named(nodes, &format(format_args!("{}.mesh", part.name))) else { return Err(wrong(i, "no .mesh node")) };
             if !node_indices(node, "children").contains(&c) {
                 return Err(wrong(i, ".mesh node not the part's child"));
             }
@@ -1301,7 +1438,7 @@ fn mesh_part<'a>(name: &'a str, view: MeshView<'a>) -> Part<'a> {
 
 fn golden_case(plant: GlbPlant) -> Result<(), Broken<OutBroken>> {
     if GOLDEN_JSON.len() != 862 {
-        return Err(Broken::Harness(format!("the golden text is {} bytes, not 862", GOLDEN_JSON.len())));
+        return Err(Broken::Harness(format(format_args!("the golden text is {} bytes, not 862", GOLDEN_JSON.len()))));
     }
     let view = MeshView::new(TRIANGLE).map_err(harness)?;
     let parts = [mesh_part("tri", view)];
@@ -1351,11 +1488,18 @@ const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 /// constant of the format every PNG ends in.
 const IEND: [u8; 12] = [0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
+#[blaze::linear]
 struct Decoded {
     width: u32,
     height: u32,
     colour: u8,
-    pixels: StdVec<u8>,
+    pixels: cap::Vec<u8>,
+}
+
+impl DropWith<Alloc<'_>> for Decoded {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.pixels.drop_with(alloc);
+    }
 }
 
 fn be32(b: &[u8], i: usize) -> u32 {
@@ -1383,7 +1527,7 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     }
     let mut i = 8;
     let mut header = None;
-    let mut idat = StdVec::new();
+    let mut idat = crate::work_vec(0, heap()).expect("IDAT buffer");
     let mut ended = false;
     while i < file.len() {
         if ended {
@@ -1415,7 +1559,7 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
                 if header.is_none() {
                     return Err(bad("IDAT before IHDR"));
                 }
-                idat.extend_from_slice(data);
+                with alloc = heap() { idat.try_extend_from_slice(data) }.expect("append IDAT");
             }
             b"IEND" => {
                 if len != 0 {
@@ -1448,7 +1592,8 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
     if raw.len() != raw_len {
         return Err(bad("IDAT inflates to the wrong length"));
     }
-    let mut pixels = vec![0u8; stride * rows];
+    let mut pixels = crate::work_vec(stride * rows, heap()).expect("PNG oracle pixels");
+    with alloc = heap() { pixels.try_resize(stride * rows, 0u8) }.expect("initialize pixels");
     for y in 0..rows {
         let kind = raw[y * (stride + 1)];
         for x in 0..stride {
@@ -1466,7 +1611,7 @@ fn decode_png_oracle(file: &[u8]) -> Result<Decoded, OutBroken> {
             pixels[y * stride + x] = raw[y * (stride + 1) + 1 + x].wrapping_add(predicted);
         }
     }
-    Ok(Decoded { width, height, colour, pixels })
+    Ok(Decoded { width, height, colour, pixels: LinearGuard::dismiss(pixels) })
 }
 
 /// A 2×2 grey image whose second row the encoder filters with Paeth only when Paeth's tie is
@@ -1497,7 +1642,7 @@ fn png_case(tape: &Tape, plant: PngPlant) -> Result<(), Broken<OutBroken>> {
     if file[..] != again[..] {
         return Err(Broken::Oracle(OutBroken::NotDeterministic { what: "two encodings of one image" }));
     }
-    let decoded = decode_png_oracle(&file).map_err(Broken::Oracle)?;
+    let decoded = crate::guard(decode_png_oracle(&file).map_err(Broken::Oracle)?, heap());
     if !file.ends_with(&IEND) {
         return Err(Broken::Oracle(OutBroken::CrcMismatch { chunk: *b"IEND" }));
     }
@@ -1529,29 +1674,29 @@ fn expected_summary(scene: &Scene<'_>) -> StdVec<String> {
         .parts
         .iter()
         .map(|p| {
-            let parent = p.parent.map_or_else(|| "-".to_string(), |q| format!("{:?}", scene.parts[blaze_int::idx(q)].name));
+            let parent = p.parent.map_or_else(|| "-".to_string(), |q| format(format_args!("{:?}", scene.parts[blaze_int::idx(q)].name)));
             let (triangles, vertices) = p.mesh.map_or((0, 0), |m| (m.triangle_count(), m.vertex_count()));
             let mut roles: StdVec<u32> = p.mesh.map(|m| m.roles().iter().map(|r| r.0).collect()).unwrap_or_default();
             roles.sort_unstable();
             roles.dedup();
             let roles: StdVec<String> = roles.iter().map(|&r| {
                 let Some(material) = scene.materials.get(blaze_int::idx(r)) else {
-                    return format!("#{r}");
+                    return format(format_args!("#{r}"));
                 };
                 let name = material.name;
                 if name.is_empty() || name.starts_with('#') || name.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\')) {
-                    format!("{name:?}")
+                    format(format_args!("{name:?}"))
                 } else {
                     name.to_string()
                 }
             }).collect();
-            let mass = p.mass.map_or_else(|| "-".to_string(), |m| format!("{}", m.mass));
-            format!(
+            let mass = p.mass.map_or_else(|| "-".to_string(), |m| format(format_args!("{}", m.mass)));
+            format(format_args!(
                 "{:?}\tparent={parent}\ttriangles={triangles}\tvertices={vertices}\troles={}\tmass={mass}\tlods={}\n",
                 p.name,
                 roles.join(","),
                 p.lods.len()
-            )
+            ))
         })
         .collect()
 }
@@ -1645,12 +1790,12 @@ fn parse_stl(bytes: &[u8]) -> Result<ParsedStl, StlInvalid> {
         let cx = e1[1] * e2[2] - e1[2] * e2[1];
         let cy = e1[2] * e2[0] - e1[0] * e2[2];
         let cz = e1[0] * e2[1] - e1[1] * e2[0];
-        let clen = (cx * cx + cy * cy + cz * cz).sqrt();
+        let clen = sqrt(cx * cx + cy * cy + cz * cz);
         if clen > 0.0 {
             let nx = f64::from(normal[0]);
             let ny = f64::from(normal[1]);
             let nz = f64::from(normal[2]);
-            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+            let nlen = sqrt(nx * nx + ny * ny + nz * nz);
             let dot = (nx * cx + ny * cy + nz * cz) / clen;
             if (nlen - 1.0).abs() > 1e-4 || dot < 0.9999 {
                 return Err(StlInvalid::NormalDisagrees { facet: f, dot });
@@ -1663,14 +1808,14 @@ fn parse_stl(bytes: &[u8]) -> Result<ParsedStl, StlInvalid> {
 
 impl Soup {
     fn from_verts_tris(positions: StdVec<P3>, triangles: StdVec<[u32; 3]>) -> Soup {
-        let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
-        let parts = vec![PartId(0); triangles.len()];
-        let roles = vec![MaterialRole(0); triangles.len()];
+        let normals = core::iter::repeat([0.0, 0.0, 1.0]).take(positions.len()).collect();
+        let parts = core::iter::repeat(PartId(0)).take(triangles.len()).collect();
+        let roles = core::iter::repeat(MaterialRole(0)).take(triangles.len()).collect();
         Soup { positions, normals, triangles, parts, roles }
     }
 
     fn box_solid(lo: P3, hi: P3) -> Soup {
-        let positions = vec![
+        let positions = StdVec::from([
             [lo[0], lo[1], lo[2]], // 0
             [hi[0], lo[1], lo[2]], // 1
             [hi[0], hi[1], lo[2]], // 2
@@ -1679,44 +1824,44 @@ impl Soup {
             [hi[0], lo[1], hi[2]], // 5
             [hi[0], hi[1], hi[2]], // 6
             [lo[0], hi[1], hi[2]], // 7
-        ];
-        let triangles = vec![
+        ]);
+        let triangles = StdVec::from([
             [0, 2, 1], [0, 3, 2], // -Z
             [4, 5, 6], [4, 6, 7], // +Z
             [0, 1, 5], [0, 5, 4], // -Y
             [2, 3, 7], [2, 7, 6], // +Y
             [0, 4, 7], [0, 7, 3], // -X
             [1, 2, 6], [1, 6, 5], // +X
-        ];
+        ]);
         Self::from_verts_tris(positions, triangles)
     }
 
     fn tet_solid(origin: P3, scale: P3) -> Soup {
-        let positions = vec![
+        let positions = StdVec::from([
             [origin[0], origin[1], origin[2]],
             [origin[0] + scale[0], origin[1], origin[2]],
             [origin[0], origin[1] + scale[1], origin[2]],
             [origin[0], origin[1], origin[2] + scale[2]],
-        ];
-        let triangles = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+        ]);
+        let triangles = StdVec::from([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]);
         Self::from_verts_tris(positions, triangles)
     }
 
     fn octahedron_solid(centre: P3, radii: P3) -> Soup {
         let [cx, cy, cz] = centre;
         let [rx, ry, rz] = radii;
-        let positions = vec![
+        let positions = StdVec::from([
             [cx + rx, cy, cz], // 0: +X
             [cx - rx, cy, cz], // 1: -X
             [cx, cy + ry, cz], // 2: +Y
             [cx, cy - ry, cz], // 3: -Y
             [cx, cy, cz + rz], // 4: +Z
             [cx, cy, cz - rz], // 5: -Z
-        ];
-        let triangles = vec![
+        ]);
+        let triangles = StdVec::from([
             [0, 2, 4], [2, 1, 4], [1, 3, 4], [3, 0, 4],
             [2, 0, 5], [1, 2, 5], [3, 1, 5], [0, 3, 5],
-        ];
+        ]);
         Self::from_verts_tris(positions, triangles)
     }
 }
@@ -1847,12 +1992,12 @@ fn obj_default_role_does_not_inherit_previous_part_material() {
 fn manufacturing_exports_close_shading_seams_and_step_separates_shells() {
     // Two disjoint tetrahedra. The first has a split vertex on its bottom face.
     let mut soup = Soup::from_verts_tris(
-        vec![
+        StdVec::from([
             [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
             [2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0], [2.0, 0.0, 1.0],
             [-0.0, 0.0, 0.0],
-        ],
-        vec![[8, 2, 1], [4, 6, 5], [0, 1, 3], [4, 5, 7], [0, 3, 2], [4, 7, 6], [1, 2, 3], [5, 6, 7]],
+        ]),
+        StdVec::from([[8, 2, 1], [4, 6, 5], [0, 1, 3], [4, 5, 7], [0, 3, 2], [4, 7, 6], [1, 2, 3], [5, 6, 7]]),
     );
     soup.normals[8] = [0.0, 0.0, -1.0];
     let mesh = check(soup.view().unwrap(), CheckOpts { limits: MeshLimits::SHIPPED, scratch: heap() }).unwrap();
@@ -1911,7 +2056,7 @@ fn golden_stl_tetrahedron_and_errors() {
         }
         buf.extend_from_slice(&0u16.to_le_bytes());
     };
-    let [inv_sqrt3, ..] = narrow([1.0 / 3.0f64.sqrt(); 3]);
+    let [inv_sqrt3, ..] = narrow([1.0 / sqrt(3.0); 3]);
     push_facet(&mut want, [0.0, 0.0, -1.0], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]);
     push_facet(&mut want, [0.0, -1.0, 0.0], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
     push_facet(&mut want, [-1.0, 0.0, 0.0], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]);
@@ -1964,7 +2109,7 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
     }
     let bytes = doc.as_bytes();
     let mut i = 0usize;
-    let mut stack: StdVec<String> = StdVec::new();
+    let mut stack = crate::work_vec::<&str>(0, heap()).expect("XML stack");
     let mut seen_root = false;
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -1984,7 +2129,7 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
         }
         if let Some(rest) = tag.strip_prefix('/') {
             let name = rest.trim();
-            if stack.pop().as_deref() != Some(name) {
+            if stack.pop() != Some(name) {
                 return Err(bad("mismatched closing tag"));
             }
         } else {
@@ -2005,7 +2150,7 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
                 seen_root = true;
             }
             if !self_closing {
-                stack.push(name.to_string());
+                with alloc = heap() { stack.try_push(name) }.map_err(|r| r.why).expect("push XML tag");
             }
         }
     }
@@ -2016,7 +2161,7 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
 }
 
 fn attr_of<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!(" {key}=\"");
+    let needle = format(format_args!(" {key}=\""));
     let start = tag.find(&needle)? + needle.len();
     let end = tag[start..].find('"')?;
     Some(&tag[start..start + end])
@@ -2039,7 +2184,7 @@ fn parse_path_d(d: &str) -> Result<StdVec<Subpath>, SvgInvalid> {
                 }
                 let x: f64 = tokens[i + 1].parse().map_err(|source| SvgInvalid::Number { field: "M x", source })?;
                 let y: f64 = tokens[i + 2].parse().map_err(|source| SvgInvalid::Number { field: "M y", source })?;
-                cur = Some(Subpath { pts: vec![[x, y]], closed: false });
+                cur = Some(Subpath { pts: StdVec::from([[x, y]]), closed: false });
                 i += 3;
             }
             "L" => {
@@ -2135,7 +2280,7 @@ fn loop_metrics_math_mm(sp: &Subpath) -> (f64, f64, [f64; 2]) {
         let b = [sp.pts[(i + 1) % n][0], -sp.pts[(i + 1) % n][1]];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
-        perim += (dx * dx + dy * dy).sqrt();
+        perim += sqrt(dx * dx + dy * dy);
         area2 += a[0] * b[1] - b[0] * a[1];
         sx += a[0];
         sy += a[1];
@@ -2144,16 +2289,16 @@ fn loop_metrics_math_mm(sp: &Subpath) -> (f64, f64, [f64; 2]) {
     (perim, 0.5 * area2, [sx / count, sy / count])
 }
 
-fn sample_grid(nx: u32, ny: u32, origin: [f64; 2], step: f64, f: impl Fn(f64, f64) -> f64) -> StdVec<f64> {
-    let mut values = StdVec::with_capacity(blaze_int::idx(nx) * blaze_int::idx(ny));
+fn sample_grid(nx: u32, ny: u32, origin: [f64; 2], step: f64, f: impl Fn(f64, f64) -> f64) -> cap::Vec<f64> {
+    let mut values = crate::work_vec(blaze_int::idx(nx) * blaze_int::idx(ny), heap()).expect("SVG grid");
     for iy in 0..ny {
         let y = origin[1] + f64::from(iy) * step;
         for ix in 0..nx {
             let x = origin[0] + f64::from(ix) * step;
-            values.push(f(x, y));
+            with alloc = heap() { values.try_push(f(x, y)) }.map_err(|r| r.why).expect("sample grid");
         }
     }
-    values
+    LinearGuard::dismiss(values)
 }
 
 enum SvgScenario {
@@ -2183,7 +2328,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
             let nx = grid_width(half, step, 28);
             let ny = nx;
             let origin = [cx - half, cy - half];
-            let values = sample_grid(nx, ny, origin, step, |x, y| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r);
+            let values = sample_grid(nx, ny, origin, step, |x, y| blaze_cad_mesh::geom::length([x - cx, y - cy, 0.0]) - r);
             (nx, ny, origin, step, values, SvgScenario::Circle { cx, cy, r, step })
         }
         1 => {
@@ -2198,7 +2343,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
             let ny = nx;
             let origin = [cx - half, cy - half];
             let values = sample_grid(nx, ny, origin, step, |x, y| {
-                let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                let d = blaze_cad_mesh::geom::length([x - cx, y - cy, 0.0]);
                 (r_in - d).max(d - r_out)
             });
             (nx, ny, origin, step, values, SvgScenario::Annulus { cx, cy, r_in, r_out, step })
@@ -2212,7 +2357,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
             let ny = 4u32;
             let step = 0.005;
             let origin = [0.0, 0.02]; // strictly positive Y (20..35 mm)
-            let mut values = vec![5.0f64; 16];
+            let mut values = [5.0f64; 16];
             let set = |vals: &mut [f64], x: usize, y: usize, v: f64| vals[y * 4 + x] = v;
             if case10 {
                 // BR (2,1) & TL (1,2) inside; BL (1,1) & TR (2,2) outside.
@@ -2228,10 +2373,12 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
                 set(&mut values, 1, 2, out_val);
             }
             let cy_m = origin[1] + 1.5 * step;
+            let values = with alloc = heap() { cap::Vec::try_from_slice(&values) }.expect("saddle grid");
             (nx, ny, origin, step, values, SvgScenario::Saddle { connected, cy_m })
         }
     };
 
+    let values = crate::guard(values, heap());
     let grid = SectionGrid { nx, ny, origin, step, values: &values };
     let opts = SvgOpts {
         title: "Section <A&B>",
@@ -2287,7 +2434,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
             let step_mm = step * 1000.0;
             // Every contour vertex must sit tightly on the zero level set (midpoint staircase fails badly).
             for &[x, y_svg] in &sp.pts {
-                let d = ((x - cx_mm).powi(2) + (-y_svg - want_cy).powi(2)).sqrt();
+                let d = blaze_cad_mesh::geom::length([x - cx_mm, -y_svg - want_cy, 0.0]);
                 if (d - r_mm).abs() > 0.2 * step_mm {
                     return Err(Broken::Oracle(OutBroken::SvgInvalid {
                         why: SvgInvalid::GeometryError { why: "vertex off circle zero-crossing", got: d, want: r_mm },
@@ -2335,7 +2482,7 @@ fn svg_case(tape: &Tape, plant: SvgPlant) -> Result<(), Broken<OutBroken>> {
                     r_in_mm
                 };
                 for &[x, y_svg] in &sp.pts {
-                    let d = ((x - cx_mm).powi(2) + (-y_svg - want_cy).powi(2)).sqrt();
+                    let d = blaze_cad_mesh::geom::length([x - cx_mm, -y_svg - want_cy, 0.0]);
                     if (d - target_r).abs() > 0.25 * step_mm {
                         return Err(Broken::Oracle(OutBroken::SvgInvalid {
                             why: SvgInvalid::GeometryError { why: "annulus vertex off level set", got: d, want: target_r },
@@ -2402,7 +2549,7 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
     };
 
     // 1. Open contour: half-plane x <= 0.005 slicing through the grid boundary.
-    let vals_open = sample_grid(10, 10, [0.0, 0.0], 0.002, |x, _y| x - 0.005);
+    let vals_open = crate::guard(sample_grid(10, 10, [0.0, 0.0], 0.002, |x, _y| x - 0.005), heap());
     let open_svg = crate::guard(svg(&SectionGrid { nx: 10, ny: 10, origin: [0.0, 0.0], step: 0.002, values: &vals_open }, base_opts(Limits::SHIPPED))
         .expect("open svg"), heap());
     let parsed_open = parse_svg(&open_svg).expect("parse open svg");
@@ -2413,7 +2560,7 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
     assert!(open_str.contains("<title>Cut &lt;1&gt; &amp; &quot;2&quot;</title>"), "XML title escaping");
 
     // 2. Empty contour (all positive samples) still produces valid standalone SVG with viewBox.
-    let vals_empty = vec![1.0f64; 16];
+    let vals_empty = [1.0f64; 16];
     let empty_svg = crate::guard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &vals_empty }, base_opts(Limits::SHIPPED))
         .expect("empty svg"), heap());
     let parsed_empty = parse_svg(&empty_svg).expect("parse empty svg");
@@ -2424,7 +2571,7 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
     // 3. Exact zeros on grid vertices: power-of-two step (1/128 m = 7.8125 mm) so every boundary
     //    sample evaluates to bit-exact 0.0 without FP drift.
     let h = 1.0 / 128.0;
-    let vals_zero = sample_grid(9, 9, [-4.0 * h, -4.0 * h], h, |x, y| x.abs().max(y.abs()) - 2.0 * h);
+    let vals_zero = crate::guard(sample_grid(9, 9, [-4.0 * h, -4.0 * h], h, |x, y| x.abs().max(y.abs()) - 2.0 * h), heap());
     assert!(vals_zero.contains(&0.0), "grid must hit bit-exact 0.0 on boundary nodes");
     let zero_svg = crate::guard(svg(&SectionGrid { nx: 9, ny: 9, origin: [-4.0 * h, -4.0 * h], step: h, values: &vals_zero }, base_opts(Limits::SHIPPED))
         .expect("exact zero svg"), heap());
@@ -2455,7 +2602,7 @@ fn svg_edge_cases_open_empty_zero_and_errors() {
         discard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.0, values: &vals_empty }, base_opts(Limits::SHIPPED))),
         Err(SvgError::BadGrid),
     );
-    let mut nan_vals = vec![1.0f64; 16];
+    let mut nan_vals = [1.0f64; 16];
     nan_vals[7] = f64::NAN;
     assert_eq!(
         discard(svg(&SectionGrid { nx: 4, ny: 4, origin: [0.0, 0.0], step: 0.01, values: &nan_vals }, base_opts(Limits::SHIPPED))),
@@ -2486,10 +2633,10 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
     assert_eq!(row_filters.len(), rows);
     assert_eq!(pixels.len(), stride * rows);
 
-    let mut raw = StdVec::with_capacity((stride + 1) * rows);
+    let mut raw = crate::work_vec((stride + 1) * rows, heap()).expect("PNG test pixels");
     for y in 0..rows {
         let f = row_filters[y];
-        raw.push(f);
+        with alloc = heap() { raw.try_push(f) }.map_err(|r| r.why).expect("append PNG byte");
         for x in 0..stride {
             let cur = pixels[y * stride + x];
             let a = if x >= bpp { pixels[y * stride + x - bpp] } else { 0 };
@@ -2503,7 +2650,7 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
                 4 => paeth(a, b, c),
                 _ => panic!("bad test filter"),
             };
-            raw.push(cur.wrapping_sub(pred));
+            with alloc = heap() { raw.try_push(cur.wrapping_sub(pred)) }.map_err(|r| r.why).expect("append PNG byte");
         }
     }
     let mut zdata = blaze_own::Vec::new_in(heap());
@@ -2535,16 +2682,16 @@ fn craft_png_with_filters(width: u32, height: u32, colour_type: u8, row_filters:
 fn png_round_trips_rgba8_and_grey8_all_filters() {
     // 1. Round-trip RGBA8 and Grey8 images encoded by `png()` across multiple patterns.
     let (w, h) = (13u32, 10u32);
-    let mut rgba = StdVec::with_capacity(blaze_int::idx(w * h * 4));
-    let mut grey = StdVec::with_capacity(blaze_int::idx(w * h));
+    let mut rgba = crate::work_vec(blaze_int::idx(w * h * 4), heap()).expect("PNG test pixels");
+    let mut grey = crate::work_vec(blaze_int::idx(w * h), heap()).expect("PNG test pixels");
     for y in 0..h {
         for x in 0..w {
             let r = (x * 19 + y * 37).to_le_bytes()[0];
             let g = (x * 53 ^ y * 17).to_le_bytes()[0];
             let b = (x.wrapping_mul(x) + y * 11).to_le_bytes()[0];
             let a = if (x + y) % 3 == 0 { 255 } else { (x * 23 + y * 7).to_le_bytes()[0] };
-            rgba.extend_from_slice(&[r, g, b, a]);
-            grey.push(r.wrapping_add(g));
+            with alloc = heap() { rgba.try_extend_from_slice(&[r, g, b, a]) }.expect("append pixel");
+            with alloc = heap() { grey.try_push(r.wrapping_add(g)) }.map_err(|r| r.why).expect("append PNG byte");
         }
     }
 
@@ -2575,11 +2722,11 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
     assert_eq!(dec_rgba.kind, PngKind::Rgba8);
     assert_eq!(&dec_rgba.pixels[..], &rgba[..]);
 
-    let mut rgb = StdVec::with_capacity(blaze_int::idx(w * h * 3));
-    let mut rgb_as_rgba = StdVec::with_capacity(blaze_int::idx(w * h * 4));
+    let mut rgb = crate::work_vec(blaze_int::idx(w * h * 3), heap()).expect("PNG test pixels");
+    let mut rgb_as_rgba = crate::work_vec(blaze_int::idx(w * h * 4), heap()).expect("PNG test pixels");
     for chunk in rgba.chunks_exact(4) {
-        rgb.extend_from_slice(&chunk[0..3]);
-        rgb_as_rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+        with alloc = heap() { rgb.try_extend_from_slice(&chunk[0..3]) }.expect("append pixel");
+        with alloc = heap() { rgb_as_rgba.try_extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]) }.expect("append pixel");
     }
     let rgb_all = craft_png_with_filters(w, h, 2, &filters, &rgb);
     let dec_rgb = crate::guard(crate::decode_png(&rgb_all, Limits::SHIPPED, heap(), heap()).expect("decode rgb8 all filters"), heap());
@@ -2621,8 +2768,8 @@ fn png_round_trips_rgba8_and_grey8_all_filters() {
 fn glb_textured_writes_uvs_tangents_embedded_pngs_and_round_trips_through_read_glb() {
     // Three deterministic RGBA8 textures for base colour, metallic roughness and normals.
     let base_pixels: StdVec<u8> = (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(13)).collect();
-    let mr_pixels: StdVec<u8> = vec![0, 128, 64, 255, 0, 200, 32, 255, 0, 96, 192, 255, 0, 160, 240, 255];
-    let norm_pixels: StdVec<u8> = vec![128, 128, 255, 255, 140, 118, 250, 255, 118, 140, 250, 255, 128, 128, 255, 255];
+    let mr_pixels: StdVec<u8> = StdVec::from([0, 128, 64, 255, 0, 200, 32, 255, 0, 96, 192, 255, 0, 160, 240, 255]);
+    let norm_pixels: StdVec<u8> = StdVec::from([128, 128, 255, 255, 140, 118, 250, 255, 118, 140, 250, 255, 128, 128, 255, 255]);
 
     let texture = |size, pixels: &[u8]| {
         png(

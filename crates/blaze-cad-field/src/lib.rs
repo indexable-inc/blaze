@@ -22,9 +22,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use core::simd::{Simd, num::{SimdFloat, SimdInt, SimdUint}};
 

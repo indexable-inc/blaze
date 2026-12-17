@@ -216,29 +216,29 @@ pub fn unwrap_uvs_planted<'a>(
         let (a, b) = (item(spot, edge.lo().index())?, item(spot, edge.hi().index())?);
         push(&mut marked_creases, if a <= b { (a, b) } else { (b, a) })?;
     }
-    marked_creases.sort_unstable();
+    marked_creases.as_mut_slice().sort_unstable();
     let half_edges = halves(tris, spot, s)?;
 
     let mut nbrs = filled(tris.len(), [NONE; 3], s)?;
     let mut nbr_len = filled(tris.len(), 0u8, s)?;
     let roles = view.roles();
     let parts = view.parts();
-    for (start, end) in edge_runs(&half_edges) {
+    for (start, end) in edge_runs(half_edges.as_slice()) {
         if end - start != 2 {
             continue;
         }
-        let (h1, h2) = (item(&half_edges, start)?, item(&half_edges, start + 1)?);
+        let (h1, h2) = (item(half_edges.as_slice(), start)?, item(half_edges.as_slice(), start + 1)?);
         let (t1, t2) = (h1.tri, h2.tri);
         if t1 != t2
             && item(roles, at(t1))? == item(roles, at(t2))?
             && item(parts, at(t1))? == item(parts, at(t2))?
-            && marked_creases.binary_search(&(h1.lo, h1.hi)).is_err()
+            && marked_creases.as_slice().binary_search(&(h1.lo, h1.hi)).is_err()
         {
-            add_nbr(slot(&mut nbrs, at(t1))?, slot(&mut nbr_len, at(t1))?, t2);
-            add_nbr(slot(&mut nbrs, at(t2))?, slot(&mut nbr_len, at(t2))?, t1);
+            add_nbr(slot(nbrs.as_mut_slice(), at(t1))?, slot(nbr_len.as_mut_slice(), at(t1))?, t2);
+            add_nbr(slot(nbrs.as_mut_slice(), at(t2))?, slot(nbr_len.as_mut_slice(), at(t2))?, t1);
         }
     }
-    for row in nbrs.iter_mut() {
+    for row in nbrs.as_mut_slice().iter_mut() {
         // NONE sorts after every triangle identifier.
         row.sort_unstable();
     }
@@ -247,8 +247,8 @@ pub fn unwrap_uvs_planted<'a>(
     // projection per chart. Seeding large faces first prevents small bevel/corner slivers from
     // fragmenting smooth curved shells into thousands of tiny charts.
     let mut seed_order = counting(tri_count, s)?;
-    seed_order.sort_unstable_by(|&a, &b| {
-        let area = |id| tri_area.get(at(id)).copied().unwrap_or(0.0);
+    seed_order.as_mut_slice().sort_unstable_by(|&a, &b| {
+        let area = |id| tri_area.as_slice().get(at(id)).copied().unwrap_or(0.0);
         area(b).total_cmp(&area(a)).then_with(|| a.cmp(&b))
     });
 
@@ -258,17 +258,17 @@ pub fn unwrap_uvs_planted<'a>(
     let mut raw_ranges: V<'_, (usize, usize)> = V::new_in(s);
     let mut raw_size: V<'_, u32> = V::new_in(s);
 
-    for &seed in seed_order.iter() {
-        if item(&chart_of, at(seed))? != NONE {
+    for &seed in seed_order.as_slice().iter() {
+        if item(chart_of.as_slice(), at(seed))? != NONE {
             continue;
         }
         let chart_id = len32(raw_proj_n.len());
         let tri_start = queue.len();
-        *slot(&mut chart_of, at(seed))? = chart_id;
+        *slot(chart_of.as_mut_slice(), at(seed))? = chart_id;
         push(&mut queue, seed)?;
 
-        let seed_n = item(&tri_unit_n, at(seed))?;
-        let mut chart_n_sum = scale(seed_n, item(&tri_area, at(seed))?.max(1e-18));
+        let seed_n = item(tri_unit_n.as_slice(), at(seed))?;
+        let mut chart_n_sum = scale(seed_n, item(tri_area.as_slice(), at(seed))?.max(1e-18));
         let mut chart_n_unit = seed_n;
 
         // Each triangle is marked before enqueueing, so it can enter the queue only once.
@@ -276,19 +276,19 @@ pub fn unwrap_uvs_planted<'a>(
             if head == queue.len() {
                 break;
             }
-            let t1 = item(&queue, head)?;
-            let n1 = item(&tri_unit_n, at(t1))?;
-            let count = usize::from(item(&nbr_len, at(t1))?);
-            for t2 in item(&nbrs, at(t1))?.into_iter().take(count) {
-                if item(&chart_of, at(t2))? != NONE {
+            let t1 = item(queue.as_slice(), head)?;
+            let n1 = item(tri_unit_n.as_slice(), at(t1))?;
+            let count = usize::from(item(nbr_len.as_slice(), at(t1))?);
+            for t2 in item(nbrs.as_slice(), at(t1))?.into_iter().take(count) {
+                if item(chart_of.as_slice(), at(t2))? != NONE {
                     continue;
                 }
-                let n2 = item(&tri_unit_n, at(t2))?;
+                let n2 = item(tri_unit_n.as_slice(), at(t2))?;
                 if dot(n2, seed_n) >= cos_max && dot(n2, n1) >= cos_max && dot(n2, chart_n_unit) > MIN_CHART_DOT {
-                    let next_sum = add(chart_n_sum, scale(n2, item(&tri_area, at(t2))?));
+                    let next_sum = add(chart_n_sum, scale(n2, item(tri_area.as_slice(), at(t2))?));
                     if let Some(next_unit) = unit(next_sum) {
                         if dot(seed_n, next_unit) > MIN_CHART_DOT && dot(n2, next_unit) > MIN_CHART_DOT {
-                            *slot(&mut chart_of, at(t2))? = chart_id;
+                            *slot(chart_of.as_mut_slice(), at(t2))? = chart_id;
                             chart_n_sum = next_sum;
                             chart_n_unit = next_unit;
                             push(&mut queue, t2)?;
@@ -302,8 +302,8 @@ pub fn unwrap_uvs_planted<'a>(
         // otherwise project along `seed_n` (which every chart triangle already satisfies `>= cos_max`).
         let tri_end = queue.len();
         let mut proj_n = chart_n_unit;
-        for &t in queue.iter().skip(tri_start) {
-            if dot(item(&tri_unit_n, at(t))?, proj_n) <= MIN_CHART_DOT {
+        for &t in queue.as_slice().iter().skip(tri_start) {
+            if dot(item(tri_unit_n.as_slice(), at(t))?, proj_n) <= MIN_CHART_DOT {
                 proj_n = seed_n;
                 break;
             }
@@ -324,14 +324,14 @@ pub fn unwrap_uvs_planted<'a>(
     for _pass in 0..2 {
         let mut merged_any = false;
         for cid in 0..raw_count {
-            if item(&chart_parent, cid)? != len32(cid) {
+            if item(chart_parent.as_slice(), cid)? != len32(cid) {
                 continue;
             }
-            let sz = item(&raw_size, cid)?;
+            let sz = item(raw_size.as_slice(), cid)?;
             if sz == 0 || sz > MAX_ABSORB_TRIS {
                 continue;
             }
-            let (s_idx, e_idx) = item(&raw_ranges, cid)?;
+            let (s_idx, e_idx) = item(raw_ranges.as_slice(), cid)?;
             // A destination's original range excludes its absorbed triangles. Keep
             // that projection fixed so every member retains its facing guarantee.
             // Thus a destination can never be absorbed and parents are always roots.
@@ -341,29 +341,29 @@ pub fn unwrap_uvs_planted<'a>(
             let mut best_dst = NONE;
             let mut best_sz = sz;
             let mut best_dot = -2.0f64;
-            let members = queue.get(s_idx..e_idx).ok_or(UvError::Shape(ShapeError::Length {
+            let members = queue.as_slice().get(s_idx..e_idx).ok_or(UvError::Shape(ShapeError::Length {
                 column: crate::Column::Triangles, len: queue.len(), want: e_idx,
             }))?;
             for &t in members {
-                let nt = item(&tri_unit_n, at(t))?;
-                let cnt = usize::from(item(&nbr_len, at(t))?);
-                for t2 in item(&nbrs, at(t))?.into_iter().take(cnt) {
-                    let raw_dst = item(&chart_of, at(t2))?;
+                let nt = item(tri_unit_n.as_slice(), at(t))?;
+                let cnt = usize::from(item(nbr_len.as_slice(), at(t))?);
+                for t2 in item(nbrs.as_slice(), at(t))?.into_iter().take(cnt) {
+                    let raw_dst = item(chart_of.as_slice(), at(t2))?;
                     if raw_dst == NONE {
                         continue;
                     }
-                    let dst = item(&chart_parent, at(raw_dst))?;
-                    if at(dst) == cid || item(&raw_size, at(dst))? <= sz {
+                    let dst = item(chart_parent.as_slice(), at(raw_dst))?;
+                    if at(dst) == cid || item(raw_size.as_slice(), at(dst))? <= sz {
                         continue;
                     }
-                    if dot(nt, item(&tri_unit_n, at(t2))?) < ABSORB_EDGE_DOT.max(cos_max) {
+                    if dot(nt, item(tri_unit_n.as_slice(), at(t2))?) < ABSORB_EDGE_DOT.max(cos_max) {
                         continue;
                     }
-                    let dst_n = item(&raw_proj_n, at(dst))?;
+                    let dst_n = item(raw_proj_n.as_slice(), at(dst))?;
                     let mut min_d = 1.0f64;
                     let mut ok = true;
                     for &tk in members {
-                        let d = dot(item(&tri_unit_n, at(tk))?, dst_n);
+                        let d = dot(item(tri_unit_n.as_slice(), at(tk))?, dst_n);
                         if d < ABSORB_PROJ_DOT.max(cos_max) {
                             ok = false;
                             break;
@@ -375,7 +375,7 @@ pub fn unwrap_uvs_planted<'a>(
                     if !ok {
                         continue;
                     }
-                    let dsz = item(&raw_size, at(dst))?;
+                    let dsz = item(raw_size.as_slice(), at(dst))?;
                     if best_dst == NONE
                         || dsz > best_sz
                         || (dsz == best_sz && (min_d > best_dot || (min_d == best_dot && dst < best_dst)))
@@ -387,9 +387,9 @@ pub fn unwrap_uvs_planted<'a>(
                 }
             }
             if best_dst != NONE {
-                *slot(&mut chart_parent, cid)? = best_dst;
-                *slot(&mut raw_size, at(best_dst))? += sz;
-                *slot(&mut raw_size, cid)? = 0;
+                *slot(chart_parent.as_mut_slice(), cid)? = best_dst;
+                *slot(raw_size.as_mut_slice(), at(best_dst))? += sz;
+                *slot(raw_size.as_mut_slice(), cid)? = 0;
                 merged_any = true;
             }
         }
@@ -402,12 +402,12 @@ pub fn unwrap_uvs_planted<'a>(
     let mut remap = filled(raw_count, NONE, s)?;
     let mut charts: V<'_, Chart> = V::new_in(s);
     for cid in 0..raw_count {
-        if item(&raw_size, cid)? == 0 {
+        if item(raw_size.as_slice(), cid)? == 0 {
             continue;
         }
         let new_id = len32(charts.len());
-        *slot(&mut remap, cid)? = new_id;
-        let proj_n = item(&raw_proj_n, cid)?;
+        *slot(remap.as_mut_slice(), cid)? = new_id;
+        let proj_n = item(raw_proj_n.as_slice(), cid)?;
         let u_axis = canonical_tangent(proj_n);
         let raw_v = cross(proj_n, u_axis);
         // The projection normal and canonical tangent are perpendicular
@@ -426,11 +426,11 @@ pub fn unwrap_uvs_planted<'a>(
             },
         )?;
     }
-    for (chart, tri) in chart_of.iter_mut().zip(tris) {
-        let root_cid = item(&chart_parent, at(*chart))?;
-        let cid = item(&remap, at(root_cid))?;
+    for (chart, tri) in chart_of.as_mut_slice().iter_mut().zip(tris) {
+        let root_cid = item(chart_parent.as_slice(), at(*chart))?;
+        let cid = item(remap.as_slice(), at(root_cid))?;
         *chart = cid;
-        let c = slot(&mut charts, at(cid))?;
+        let c = slot(charts.as_mut_slice(), at(cid))?;
         for &v in tri {
             let p = wide(item(positions, at(v))?);
             let u = dot(p, c.u_axis);
@@ -449,7 +449,7 @@ pub fn unwrap_uvs_planted<'a>(
             }
         }
     }
-    for c in charts.iter_mut() {
+    for c in charts.as_mut_slice().iter_mut() {
         // Each surviving chart contains its seed and MeshView bounds positions to finite f32.
         c.w -= c.min_u;
         c.h -= c.min_v;
@@ -458,9 +458,9 @@ pub fn unwrap_uvs_planted<'a>(
     // 4. Deterministic shelf atlas packing.
     let chart_count = len32(charts.len());
     let mut order = counting(chart_count, s)?;
-    order.sort_unstable_by(|&ia, &ib| {
-        let (Some(a), Some(b)) = (charts.get(at(ia)), charts.get(at(ib))) else {
-            return charts.get(at(ia)).is_none().cmp(&charts.get(at(ib)).is_none()).then(ia.cmp(&ib));
+    order.as_mut_slice().sort_unstable_by(|&ia, &ib| {
+        let (Some(a), Some(b)) = (charts.as_slice().get(at(ia)), charts.as_slice().get(at(ib))) else {
+            return charts.as_slice().get(at(ia)).is_none().cmp(&charts.as_slice().get(at(ib)).is_none()).then(ia.cmp(&ib));
         };
         b.h.total_cmp(&a.h).then_with(|| b.w.total_cmp(&a.w)).then_with(|| a.id.cmp(&b.id))
     });
@@ -471,12 +471,12 @@ pub fn unwrap_uvs_planted<'a>(
 
     let mut total_area = 0.0f64;
     let mut max_dim = 0.0f64;
-    for c in charts.iter() {
+    for c in charts.as_slice().iter() {
         total_area += c.w * c.h;
         max_dim = max_dim.max(c.w).max(c.h);
     }
 
-    if !pack_shelves(&charts, &order, 0.0, atlas, gutter, None) {
+    if !pack_shelves(charts.as_slice(), order.as_slice(), 0.0, atlas, gutter, None) {
         return Err(UvError::AtlasOverflow {
             charts: chart_count,
             triangles: tri_count,
@@ -492,7 +492,7 @@ pub fn unwrap_uvs_planted<'a>(
         } else {
             s_dim
         };
-        if pack_shelves(&charts, &order, s_hi, atlas, gutter, None) {
+        if pack_shelves(charts.as_slice(), order.as_slice(), s_hi, atlas, gutter, None) {
             s_hi
         } else {
             // Half a texel on the longest axis has the same packing as scale zero.
@@ -501,7 +501,7 @@ pub fn unwrap_uvs_planted<'a>(
             let mut hi = s_hi;
             for _ in 0..PACK_SEARCH_STEPS {
                 let mid = 0.5 * (lo + hi);
-                if pack_shelves(&charts, &order, mid, atlas, gutter, None) {
+                if pack_shelves(charts.as_slice(), order.as_slice(), mid, atlas, gutter, None) {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -514,7 +514,7 @@ pub fn unwrap_uvs_planted<'a>(
     };
 
     let mut pack_pos = filled(charts.len(), (0.0f64, 0.0f64), s)?;
-    if !pack_shelves(&charts, &order, best_scale, atlas, gutter, Some(&mut pack_pos)) {
+    if !pack_shelves(charts.as_slice(), order.as_slice(), best_scale, atlas, gutter, Some(pack_pos.as_mut_slice())) {
         return Err(UvError::AtlasOverflow {
             charts: chart_count,
             triangles: tri_count,
@@ -526,18 +526,18 @@ pub fn unwrap_uvs_planted<'a>(
     // 5. Seam vertex splitting & crease remapping.
     let corners = tris.len() * 3;
     let mut keys: V<'_, (u32, u32, u32)> = V::try_with_capacity_in(corners, s)?;
-    for (t, (tri, &cid)) in tris.iter().zip(chart_of.iter()).enumerate() {
+    for (t, (tri, &cid)) in tris.iter().zip(chart_of.as_slice().iter()).enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             push(&mut keys, (v, cid, len32(t * 3 + k)))?;
         }
     }
-    keys.sort_unstable();
+    keys.as_mut_slice().sort_unstable();
 
     let mut new_index = filled(corners, 0u32, s)?;
     let mut out: MeshVecs<'a> = MeshVecs::new(opts.alloc);
     let mut last: Option<(u32, u32)> = None;
     let overlap_plant = plant.has(UvPlant::OverlapCharts);
-    for &(orig_v, cid, corner) in keys.iter() {
+    for &(orig_v, cid, corner) in keys.as_slice().iter() {
         if last != Some((orig_v, cid)) {
             last = Some((orig_v, cid));
             if out.data.positions.len() >= at(opts.limits.most_vertices) {
@@ -548,10 +548,10 @@ pub fn unwrap_uvs_planted<'a>(
             }
             let p_raw = item(positions, at(orig_v))?;
             let p = wide(p_raw);
-            let c = item(&charts, at(cid))?;
+            let c = item(charts.as_slice(), at(cid))?;
             let lu = (dot(p, c.u_axis) - c.min_u).max(0.0);
             let lv = (dot(p, c.v_axis) - c.min_v).max(0.0);
-            let (px, py) = if overlap_plant { (0.0, 0.0) } else { item(&pack_pos, at(cid))? };
+            let (px, py) = if overlap_plant { (0.0, 0.0) } else { item(pack_pos.as_slice(), at(cid))? };
             let u_f32 = narrow_f32(((px + margin + lu * best_scale) / atlas).clamp(0.0, 1.0));
             let v_f32 = narrow_f32(((py + margin + lv * best_scale) / atlas).clamp(0.0, 1.0));
             crate::vecs::append(out.alloc, &mut out.data.positions, p_raw)?;
@@ -561,10 +561,10 @@ pub fn unwrap_uvs_planted<'a>(
                 crate::vecs::append(out.alloc, &mut out.data.colours, item(colours, at(orig_v))?)?;
             }
         }
-        *slot(&mut new_index, at(corner))? = len32(out.data.positions.len()) - 1;
+        *slot(new_index.as_mut_slice(), at(corner))? = len32(out.data.positions.len()) - 1;
     }
 
-    remap_uv_faces(view, &new_index, &mut out)?;
+    remap_uv_faces(view, new_index.as_slice(), &mut out)?;
 
     let mut uv_area = 0.0f64;
     for &tri in out.data.triangles.iter() {
@@ -669,8 +669,8 @@ pub fn compute_tangents_planted<'a>(
             let wt = scale(t_dir, area);
             let wb = scale(b_dir, area);
             for i in tri.map(at) {
-                let a = slot(&mut tan1, i)?;
-                let b = slot(&mut tan2, i)?;
+                let a = slot(tan1.as_mut_slice(), i)?;
+                let b = slot(tan2.as_mut_slice(), i)?;
                 *a = add(*a, wt);
                 *b = add(*b, wb);
             }
@@ -680,7 +680,7 @@ pub fn compute_tangents_planted<'a>(
     let skip_ortho = plant.has(UvPlant::SkipTangentOrtho);
     let normals = view.normals();
     let mut out = V::try_with_capacity_in(n_verts, alloc)?;
-    for (v, ((&normal, &t1), &t2)) in normals.iter().zip(tan1.iter()).zip(tan2.iter()).enumerate() {
+    for (v, ((&normal, &t1), &t2)) in normals.iter().zip(tan1.as_slice().iter()).zip(tan2.as_slice().iter()).enumerate() {
         let n = unit(wide(normal)).ok_or(UvError::NoNormal { vertex: VertexId(len32(v)) })?;
         if skip_ortho {
             // Planted bug: skip Gram-Schmidt orthogonalization/normalization and invert handedness.

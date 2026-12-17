@@ -1,5 +1,11 @@
 {
   "crate": "blaze-tiling",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs:167 LayoutItems<T> implements Deref to [T]. blaze-shell/src/main.rs:3028-3029 needs slice methods and coercion for the divider handles.",
+    "src/lib.rs:211 TileLayout implements Deref to TileGeometry. blaze-shell/src/main.rs:3073-3074 reads geometry fields and blaze-shell/src/lib.rs:1353 reads panes.len().",
+    "src/lib.rs:272 PaneIds implements Deref to [PaneId]. blaze-shell/src/main.rs:3180 and 3260 call iter() on active_tab_panes() snapshots."
+  ],
   "status": "clean",
   "wave": 7,
   "last_pr": 4083,
@@ -91,6 +97,7 @@
     "H326 Check active-tab access, cycling and split-coordinate conversions. Static review of all six production safety rules only. No compilation or tests ran.",
     "H345 No legacy vectors or production casts targeted by blaze_edition_as_cast remain. Static verification only. No compilation or tests ran.",
     "H364 static review only. No builds or tests ran. No macro_rules, allow attributes, production wildcard map_err, ignored Results or production casts found. No source changes required.",
-    "H399 queued Pack 1-4 FiniteF32 for validated split ratios and resize inputs pending blaze-std dependency wiring. Static inspection of callers, allocator signatures and ownership paths only. No builds, compiler checks or tests ran."
+    "H399 queued Pack 1-4 FiniteF32 for validated split ratios and resize inputs pending blaze-std dependency wiring. Static inspection of callers, allocator signatures and ownership paths only. No builds, compiler checks or tests ran.",
+    "H431 reviewed #4262 statically. The sole layout_in caller propagates AllocFailure and its allocator outlives the guarded layout. The shell uses layout and passes its own Vec to collect_leaves. Only the three public Deref implementations block the edition change. No examples or other package blockers found. No source changes, builds or tests."
   ]
 }

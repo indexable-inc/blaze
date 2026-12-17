@@ -3,6 +3,11 @@
   "status": "clean",
   "wave": 7,
   "last_pr": 4083,
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs implements Deref for public Owned. The examples access fields through this implementation, including hull.rs out.counts and out.glb, cabin.rs asset.report, mirror.rs asset.report, power_cell.rs asset.parts and pbr_hero.rs cabin_asset.glb.",
+    "Examples cabin.rs, cost.rs, hull.rs, mirror.rs, pbr_hero.rs and power_cell.rs use std. cost.rs and pbr_hero.rs cast to f64 with as. pbr_hero.rs uses the stored-allocator blaze_own::Vec depth buffer for finish_pbr_frame and std::vec::Vec for thread handles."
+  ],
   "fixed": [
     {
       "pr": 3916,
@@ -174,6 +179,27 @@
         "crates/blaze-cad/src/tests.rs"
       ],
       "blocked_by": null
+    },
+    {
+      "lane": "H431",
+      "severity": "P2",
+      "summary": "Removed scratch vector and camera report deref implementations, direct test std use and imported model error conversion macro.",
+      "mechanism": "Use explicit slices, CameraFidelityReport::rows and Picture::pixels. Keep simulator findings typed, write diagnostics with core::fmt and guard all three PBR test planes with LinearGuard. Implement simulator Plant and model error conversions directly and retain the typed GLB read cause and operation in camera previews.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/math_tests.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ],
+      "blocked_by": null
     }
   ],
   "open": [
@@ -217,6 +243,7 @@
     "notes": "Top-level CAD facade belongs together; surface rasterization and asset preparation are candidates for internal submodules only."
   },
   "conclusions": [
+    "H431 reviewed #4262 call sites, grant pairing and cleanup statically. Public Owned field access is required by existing examples. The platform math oracle still compares independent platform functions with blaze-math. No builds or tests ran.",
     "Checked measurement, grid, and transform validation precedes geometry outputs; exhausted checks no longer silently pass (#3916).",
     "Shared BVH and union-find indexing replaces quadratic spatial and connectivity scans across check, lint, fidelity, place, camera, and surface (#3916).",
     "Cross-crate CAD/PBR tuple seam audit verified right-handed metre/Z-up and glTF Y-up (x, z, -y) conventions, fixed 26 P1 seam mismatches across 9 crates, bumped CHECK_SCHEMA to 5, and preserved #![no_std] and all existing public signatures with zero remaining P0/P1 findings after adversarial diff review (#3954).",

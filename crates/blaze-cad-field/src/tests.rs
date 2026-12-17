@@ -18,11 +18,9 @@
 //! | `tapes_round_trip` | decode of encode re-encodes to the same bytes, digest and values | `EncodeConstsAsF32` |
 
 use core::fmt;
-use std::vec;
-use std::vec::Vec;
 
 use blaze_math::{Aabb3, Interval, Vec3};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape as Draw, check, controls};
 use blaze_units::{Angle, Length};
 
@@ -88,7 +86,9 @@ impl fmt::Display for CadBroken {
 type R = Result<(), Broken<CadBroken>>;
 
 fn harness(e: impl fmt::Display) -> Broken<CadBroken> {
-    Broken::Harness(std::format!("{e}"))
+    let mut reason = Default::default();
+    fmt::Write::write_fmt(&mut reason, format_args!("{e}")).expect("write harness failure");
+    Broken::Harness(reason)
 }
 
 fn broken(b: CadBroken) -> R {
@@ -103,6 +103,24 @@ fn nm(n: i64) -> Length {
 
 fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+fn test_vec<T: Copy>(items: impl IntoIterator<Item = T>) -> crate::Buffers<Vec<T>> {
+    let iter = items.into_iter();
+    let mut values: crate::Buffers<Vec<T>> = LinearGuard::new(
+        with alloc = alloc() { Vec::try_with_capacity(iter.size_hint().0).expect("test vector") },
+        |v: Vec<T>| v.drop_with(alloc()),
+    );
+    with alloc = alloc() {
+        for item in iter {
+            values.push(item);
+        }
+    }
+    values
+}
+
+fn filled<T: Copy>(value: T, len: usize) -> crate::Buffers<Vec<T>> {
+    test_vec(core::iter::repeat(value).take(len))
 }
 
 fn graph<P: Planted<CadPlant>>(plant: P) -> Graph<'static, P> {
@@ -292,19 +310,19 @@ fn over_spec(t: &Draw, lang: Lang) -> Over {
 
 fn tree(t: &Draw, lang: Lang, depth: u32, out: &mut Vec<Step>) {
     if depth == 0 || t.one_in(3, "leaf here") {
-        out.push(Step::Leaf(leaf_spec(t, lang)));
+        with alloc = alloc() { out.push(Step::Leaf(leaf_spec(t, lang))) };
     } else {
         tree(t, lang, depth - 1, out);
         tree(t, lang, depth - 1, out);
-        out.push(Step::Join(join_spec(t)));
+        with alloc = alloc() { out.push(Step::Join(join_spec(t))) };
     }
     if depth > 0 && t.one_in(4, "over here") {
-        out.push(Step::Over(over_spec(t, lang)));
+        with alloc = alloc() { out.push(Step::Over(over_spec(t, lang))) };
     }
 }
 
-fn spec(t: &Draw, lang: Lang) -> Vec<Step> {
-    let mut v = Vec::new();
+fn spec(t: &Draw, lang: Lang) -> crate::Buffers<Vec<Step>> {
+    let mut v = test_vec([]);
     tree(t, lang, 3, &mut v);
     v
 }
@@ -357,31 +375,37 @@ fn over<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, o: Over, a: Solid<Bound>) ->
 }
 
 fn build<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, spec: &[Step]) -> Result<Solid<Bound>, crate::CadError> {
-    let mut stack: Vec<Solid<Bound>> = Vec::new();
+    let mut stack = test_vec([]);
     for s in spec {
         match *s {
-            Step::Leaf(l) => stack.push(leaf(g, &l)?),
+            Step::Leaf(l) => with alloc = alloc() { stack.push(leaf(g, &l)?) },
             Step::Join(j) => {
                 let b = stack.pop().expect("a join has two operands (postfix)");
                 let a = stack.pop().expect("a join has two operands (postfix)");
-                stack.push(join(g, j, a, b)?);
+                with alloc = alloc() { stack.push(join(g, j, a, b)?) };
             }
             Step::Over(o) => {
                 let a = stack.pop().expect("an over has an operand (postfix)");
-                stack.push(over(g, o, a)?);
+                with alloc = alloc() { stack.push(over(g, o, a)?) };
             }
         }
     }
     Ok(stack.pop().expect("a model has a root"))
 }
 
-/// The model, or the case discarded when the generator drew one the graph refuses (a deformed
-/// empty intersection): the refusal is the graph's documented answer, not a finding.
-fn built<P: Planted<CadPlant>>(t: &Draw, g: &mut Graph<'_, P>, spec: &[Step]) -> NodeId {
-    match build(g, spec) {
-        Ok(s) => s.id(),
-        Err(_) => t.discard(),
+/// The generator can draw invalid geometry (for example a deformed empty intersection).
+/// Allocation, graph capacity and handle errors are harness failures even during setup.
+fn generated(result: Result<Solid<Bound>, CadError>) -> Result<Option<Solid<Bound>>, Broken<CadBroken>> {
+    match result {
+        Ok(solid) => Ok(Some(solid)),
+        Err(CadError::Argument { .. } | CadError::Unbounded { .. } | CadError::Overlap { .. }) => Ok(None),
+        Err(error @ (CadError::Alloc(_) | CadError::Full { .. } | CadError::Foreign { .. })) => Err(harness(error)),
     }
+}
+
+fn built<P: Planted<CadPlant>>(t: &Draw, g: &mut Graph<'_, P>, spec: &[Step]) -> Result<NodeId, Broken<CadBroken>> {
+    let Some(solid) = generated(build(g, spec))? else { t.discard() };
+    Ok(solid.id())
 }
 
 fn tape_of<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, a: Alloc<'a>) -> Result<Tape<'a>, Broken<CadBroken>> {
@@ -398,26 +422,25 @@ fn point(t: &Draw) -> Vec3 {
 
 fn cell(t: &Draw) -> Aabb3 {
     let c = point(t);
-    let h = 10f64.powf(t.f64_in(-5.0..=-1.7, "log10 half"));
+    let h = blaze_math::pow(10.0, t.f64_in(-5.0..=-1.7, "log10 half"));
     Aabb3::new(Vec3::new(c.x - h, c.y - h, c.z - h), Vec3::new(c.x + h, c.y + h, c.z + h))
 }
 
 /// The eight corners (where an inward end shows) and eight points drawn inside.
-fn points_in(t: &Draw, b: &Aabb3) -> Vec<Vec3> {
+fn points_in(t: &Draw, b: &Aabb3) -> [Vec3; 16] {
     let (lo, hi) = (b.lo, b.hi);
-    let mut v = Vec::new();
-    for k in 0..8 {
-        v.push(Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z }));
-    }
     let inside = |a: f64, b: f64, u: f64| (a + (b - a) * u).max(a).min(b);
-    for _ in 0..8 {
-        v.push(Vec3::new(
-            inside(lo.x, hi.x, t.unit_f64("u")),
-            inside(lo.y, hi.y, t.unit_f64("v")),
-            inside(lo.z, hi.z, t.unit_f64("w")),
-        ));
-    }
-    v
+    core::array::from_fn(|k| {
+        if k < 8 {
+            Vec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z })
+        } else {
+            Vec3::new(
+                inside(lo.x, hi.x, t.unit_f64("u")),
+                inside(lo.y, hi.y, t.unit_f64("v")),
+                inside(lo.z, hi.z, t.unit_f64("w")),
+            )
+        }
+    })
 }
 
 fn same_bits(a: f64, b: f64) -> bool {
@@ -428,11 +451,11 @@ fn same_bits(a: f64, b: f64) -> bool {
 
 fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let mut g = graph(NoPlant);
-    let root = built(t, &mut g, &spec(t, ALL));
+    let root = built(t, &mut g, &spec(t, ALL))?;
     let tape = tape_of(&g, root, alloc())?;
     let b = cell(t);
     let mut s = Scratch::new(alloc());
-    let mut boxes: Vec<Interval> = vec![Interval::ENTIRE; tape.buffers.prog.len()];
+    let mut boxes = filled(Interval::ENTIRE, tape.buffers.prog.len());
     eval_box_each(&tape, &b, &mut s, plant, &mut |j, iv| boxes[j] = iv).unwrap();
     for p in points_in(t, &b) {
         let mut escaped = None;
@@ -449,10 +472,33 @@ fn containment(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum ContainPlant breaks CadBroken {
-        None,
-        IntervalNotOutward => CadBroken::Escapes { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContainPlant {
+    None,
+    IntervalNotOutward,
+}
+
+impl blaze_sim::Plants for ContainPlant {}
+
+impl blaze_sim::Plant<CadBroken> for ContainPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::IntervalNotOutward];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::IntervalNotOutward => "IntervalNotOutward",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::IntervalNotOutward => blaze_sim::Expect::new(
+                stringify!(CadBroken::Escapes { .. }),
+                |broken| matches!(broken, CadBroken::Escapes { .. }),
+            ),
+        }
     }
 }
 
@@ -479,7 +525,7 @@ fn intervals_contain_points_controls() {
 
 fn simplified(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let mut g = graph(NoPlant);
-    let root = built(t, &mut g, &spec(t, ALL));
+    let root = built(t, &mut g, &spec(t, ALL))?;
     let tape = tape_of(&g, root, alloc())?;
     let b = cell(t);
     let mut s = Scratch::new(alloc());
@@ -495,10 +541,33 @@ fn simplified(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum SimplifyPlant breaks CadBroken {
-        None,
-        SimplifyWrongSide => CadBroken::SimplifiedDiffers { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SimplifyPlant {
+    None,
+    SimplifyWrongSide,
+}
+
+impl blaze_sim::Plants for SimplifyPlant {}
+
+impl blaze_sim::Plant<CadBroken> for SimplifyPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::SimplifyWrongSide];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SimplifyWrongSide => "SimplifyWrongSide",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::SimplifyWrongSide => blaze_sim::Expect::new(
+                stringify!(CadBroken::SimplifiedDiffers { .. }),
+                |broken| matches!(broken, CadBroken::SimplifiedDiffers { .. }),
+            ),
+        }
     }
 }
 
@@ -528,23 +597,23 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let mut g = graph(plant);
     let a = leaf_spec(t, lang);
     let model = if t.coin("one leaf") {
-        vec![Step::Leaf(a)]
+        test_vec([Step::Leaf(a)])
     } else {
-        vec![Step::Leaf(a), Step::Leaf(leaf_spec(t, lang)), Step::Join(join_spec(t))]
+        test_vec([Step::Leaf(a), Step::Leaf(leaf_spec(t, lang)), Step::Join(join_spec(t))])
     };
-    let root = built(t, &mut g, &model);
+    let root = built(t, &mut g, &model)?;
     let tape = tape_of(&g, root, alloc())?;
     let mut s = Scratch::new(alloc());
     let near = Vec3::from_array(a.at.map(mm));
-    let mut pts = Vec::new();
+    let mut pts = test_vec([]);
     for _ in 0..48 {
-        pts.push(if t.coin("near the first leaf") { near + point(t) * 0.5 } else { point(t) });
+        with alloc = alloc() { pts.push(if t.coin("near the first leaf") { near + point(t) * 0.5 } else { point(t) }) };
     }
     // A blend stays on its side of the sharp boolean (level table: "below the min or above
     // the max"), checked before anything a wrong sign would also break.
     if let Node::Boolean { op, edge: Edge::Round { .. } | Edge::Chamfer { .. }, a: na, b: nb } = *g.node(root) {
         let (ta, tb) = (tape_of(&g, na, alloc())?, tape_of(&g, nb, alloc())?);
-        for p in &pts {
+        for p in pts.iter() {
             let f = eval_point(&tape, *p, &mut s).unwrap();
             let fa = eval_point(&ta, *p, &mut s).unwrap();
             let fb = eval_point(&tb, *p, &mut s).unwrap();
@@ -561,7 +630,7 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     // Where the level says the field is the distance, a step of `f` along the gradient lands
     // on the surface.
     let level = g.level(root);
-    for p in &pts {
+    for p in pts.iter() {
         let (f, grad) = eval_grad(&tape, *p, &mut s).unwrap();
         let n = grad.length();
         if !f.is_finite() || !n.is_finite() || n < 0.5 {
@@ -582,8 +651,8 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
         }
     }
     // Every level is 1-Lipschitz for these nodes (no deformation guard).
-    for p in &pts {
-        let len = 10f64.powf(t.f64_in(-5.0..=-2.0, "log10 step"));
+    for p in pts.iter() {
+        let len = blaze_math::pow(10.0, t.f64_in(-5.0..=-2.0, "log10 step"));
         let d = Vec3::new(t.f64_in(-1.0..=1.0, "dx"), t.f64_in(-1.0..=1.0, "dy"), t.f64_in(-1.0..=1.0, "dz"));
         let Some(d) = d.normalized() else { continue };
         let q = *p + d * len;
@@ -596,11 +665,39 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum LevelPlant breaks CadBroken {
-        None,
-        EllipsoidExact => CadBroken::NotExact { .. },
-        SmoothUnionWrongSign => CadBroken::BlendCrossesSharp { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LevelPlant {
+    None,
+    EllipsoidExact,
+    SmoothUnionWrongSign,
+}
+
+impl blaze_sim::Plants for LevelPlant {}
+
+impl blaze_sim::Plant<CadBroken> for LevelPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::EllipsoidExact, Self::SmoothUnionWrongSign];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::EllipsoidExact => "EllipsoidExact",
+            Self::SmoothUnionWrongSign => "SmoothUnionWrongSign",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::EllipsoidExact => blaze_sim::Expect::new(
+                stringify!(CadBroken::NotExact { .. }),
+                |broken| matches!(broken, CadBroken::NotExact { .. }),
+            ),
+            Self::SmoothUnionWrongSign => blaze_sim::Expect::new(
+                stringify!(CadBroken::BlendCrossesSharp { .. }),
+                |broken| matches!(broken, CadBroken::BlendCrossesSharp { .. }),
+            ),
+        }
     }
 }
 
@@ -628,7 +725,7 @@ fn fields_keep_their_level_controls() {
 
 fn gradients(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let mut g = graph(NoPlant);
-    let root = built(t, &mut g, &spec(t, Lang { deform: false, ellipsoid: true, detail: true }));
+    let root = built(t, &mut g, &spec(t, Lang { deform: false, ellipsoid: true, detail: true }))?;
     let tape = tape_of(&g, root, alloc())?;
     let mut s = Scratch::new(alloc());
     let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
@@ -652,10 +749,33 @@ fn gradients(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum GradPlant breaks CadBroken {
-        None,
-        GradAbsSignIgnored => CadBroken::GradientOff { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GradPlant {
+    None,
+    GradAbsSignIgnored,
+}
+
+impl blaze_sim::Plants for GradPlant {}
+
+impl blaze_sim::Plant<CadBroken> for GradPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::GradAbsSignIgnored];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::GradAbsSignIgnored => "GradAbsSignIgnored",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::GradAbsSignIgnored => blaze_sim::Expect::new(
+                stringify!(CadBroken::GradientOff { .. }),
+                |broken| matches!(broken, CadBroken::GradientOff { .. }),
+            ),
+        }
     }
 }
 
@@ -691,6 +811,7 @@ fn local(pl: &Placement, p: Vec3) -> Vec3 {
 }
 
 fn shape_ref(s: &Shape, p: Vec3) -> f64 {
+    // Keep the reference formulas independent of the tape interpreter's blaze_math functions.
     let len2 = |a: f64, b: f64| (a * a + b * b).sqrt();
     match *s {
         Shape::HalfSpace => p.z,
@@ -796,13 +917,13 @@ fn reference<P: Planted<CadPlant>>(g: &Graph<'_, P>, id: NodeId, p: Vec3) -> Opt
 
 fn against_reference<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let mut g = graph(plant);
-    let root = built(t, &mut g, &spec(t, Lang { deform: false, ellipsoid: true, detail: true }));
+    let root = built(t, &mut g, &spec(t, Lang { deform: false, ellipsoid: true, detail: true }))?;
     let tape = tape_of(&g, root, alloc())?;
     let mut s = Scratch::new(alloc());
     for _ in 0..16 {
         let p = point(t);
         let Some(want) = reference(&g, root, p) else {
-            return Err(Broken::Harness(std::format!("the reference evaluator has no formula for a node of {root:?}")));
+            return Err(harness(format_args!("the reference evaluator has no formula for a node of {root:?}")));
         };
         let got = eval_point(&tape, p, &mut s).unwrap();
         // The independent formulas may round differently.
@@ -814,10 +935,33 @@ fn against_reference<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum RefPlant breaks CadBroken {
-        None,
-        PlacementShiftDropped => CadBroken::ReferenceDiffers { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RefPlant {
+    None,
+    PlacementShiftDropped,
+}
+
+impl blaze_sim::Plants for RefPlant {}
+
+impl blaze_sim::Plant<CadBroken> for RefPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::PlacementShiftDropped];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::PlacementShiftDropped => "PlacementShiftDropped",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::PlacementShiftDropped => blaze_sim::Expect::new(
+                stringify!(CadBroken::ReferenceDiffers { .. }),
+                |broken| matches!(broken, CadBroken::ReferenceDiffers { .. }),
+            ),
+        }
     }
 }
 
@@ -842,20 +986,20 @@ fn tape_matches_reference_controls() {
 
 // ---- 6. lanes == scalar --------------------------------------------------------------------------
 
-fn lane_inputs(t: &Draw) -> Result<(Tape<'static>, Vec<f64>, Vec<f64>, Vec<f64>), Broken<CadBroken>> {
+fn lane_inputs(t: &Draw) -> Result<(Tape<'static>, crate::Buffers<Vec<f64>>, crate::Buffers<Vec<f64>>, crate::Buffers<Vec<f64>>), Broken<CadBroken>> {
     let mut g = graph(NoPlant);
     let mut model = spec(t, ALL);
     // A division in every tape: a scale by a factor whose reciprocal is inexact.
-    model.push(Step::Over(Over::Scale(t.int_in(1_100_000i64..=1_900_000, "scale ppm"))));
-    let root = built(t, &mut g, &model);
+    with alloc = alloc() { model.push(Step::Over(Over::Scale(t.int_in(1_100_000i64..=1_900_000, "scale ppm")))) };
+    let root = built(t, &mut g, &model)?;
     let tape = tape_of(&g, root, alloc())?;
     let n = t.int_in(1usize..=21, "points");
-    let (mut xs, mut ys, mut zs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut xs, mut ys, mut zs) = (test_vec([]), test_vec([]), test_vec([]));
     for _ in 0..n {
         let p = point(t);
-        xs.push(p.x);
-        ys.push(p.y);
-        zs.push(p.z);
+        with alloc = alloc() { xs.push(p.x) };
+        with alloc = alloc() { ys.push(p.y) };
+        with alloc = alloc() { zs.push(p.z) };
     }
     Ok((tape, xs, ys, zs))
 }
@@ -866,7 +1010,7 @@ fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let n = xs.len();
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for (lanes, name) in [(Lanes::Four, "four"), (Lanes::Eight, "eight"), (Lanes::One, "one")] {
-        let mut out = vec![0.0; n];
+        let mut out = filled(0.0, n);
         eval_points_with(&tape, pts, &mut out, lanes, &mut s, plant).map_err(harness)?;
         for i in 0..n {
             let scalar = eval_point(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s).unwrap();
@@ -878,10 +1022,33 @@ fn lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum LanePlant breaks CadBroken {
-        None,
-        VectorDivReciprocal => CadBroken::LanesDiffer { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LanePlant {
+    None,
+    VectorDivReciprocal,
+}
+
+impl blaze_sim::Plants for LanePlant {}
+
+impl blaze_sim::Plant<CadBroken> for LanePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::VectorDivReciprocal];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::VectorDivReciprocal => "VectorDivReciprocal",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::VectorDivReciprocal => blaze_sim::Expect::new(
+                stringify!(CadBroken::LanesDiffer { .. }),
+                |broken| matches!(broken, CadBroken::LanesDiffer { .. }),
+            ),
+        }
     }
 }
 
@@ -909,18 +1076,18 @@ fn lanes_match_scalar_controls() {
 fn digests<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let model = spec(t, ALL);
     let mut g1 = graph(plant);
-    let r1 = built(t, &mut g1, &model);
+    let r1 = built(t, &mut g1, &model)?;
     // History: the same model after other nodes.
     let mut g2 = graph(plant);
     let junk = spec(t, ALL);
     // A refused build also leaves valid graph history for the digest comparison.
-    let _history = build(&mut g2, &junk);
-    let r2 = built(t, &mut g2, &model);
+    let _history = generated(build(&mut g2, &junk))?;
+    let r2 = built(t, &mut g2, &model)?;
     if g1.digest(r1) != g2.digest(r2) {
         return broken(CadBroken::DigestUnstable);
     }
     // One parameter of one leaf.
-    let leaves: Vec<usize> = (0..model.len()).filter(|i| matches!(model[*i], Step::Leaf(_))).collect();
+    let leaves = test_vec((0..model.len()).filter(|i| matches!(model[*i], Step::Leaf(_))));
     let at = leaves[t.index(leaves.len(), "leaf")];
     let Step::Leaf(mut l) = model[at] else { unreachable!("chosen among leaves") };
     if t.coin("a primitive's parameter") {
@@ -930,20 +1097,43 @@ fn digests<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
         let k = t.index(3, "axis of the shift");
         l.at[k] += 1_000;
     }
-    let mut changed = model.clone();
+    let mut changed = model;
     changed[at] = Step::Leaf(l);
     let mut g3 = graph(plant);
-    let r3 = built(t, &mut g3, &changed);
+    let r3 = built(t, &mut g3, &changed)?;
     if g3.digest(r3) == g1.digest(r1) {
         return broken(CadBroken::DigestBlind { what: "one leaf's parameter" });
     }
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum DigestPlant breaks CadBroken {
-        None,
-        DigestDropsParameter => CadBroken::DigestBlind { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DigestPlant {
+    None,
+    DigestDropsParameter,
+}
+
+impl blaze_sim::Plants for DigestPlant {}
+
+impl blaze_sim::Plant<CadBroken> for DigestPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::DigestDropsParameter];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::DigestDropsParameter => "DigestDropsParameter",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::DigestDropsParameter => blaze_sim::Expect::new(
+                stringify!(CadBroken::DigestBlind { .. }),
+                |broken| matches!(broken, CadBroken::DigestBlind { .. }),
+            ),
+        }
     }
 }
 
@@ -1018,10 +1208,33 @@ fn spellings<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     same(twice, sum, "grown twice and grown by the sum")
 }
 
-blaze_sim::plants! {
-    enum SpellPlant breaks CadBroken {
-        None,
-        OperandsUnordered => CadBroken::SpellingsDiffer { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpellPlant {
+    None,
+    OperandsUnordered,
+}
+
+impl blaze_sim::Plants for SpellPlant {}
+
+impl blaze_sim::Plant<CadBroken> for SpellPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::OperandsUnordered];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::OperandsUnordered => "OperandsUnordered",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::OperandsUnordered => blaze_sim::Expect::new(
+                stringify!(CadBroken::SpellingsDiffer { .. }),
+                |broken| matches!(broken, CadBroken::SpellingsDiffer { .. }),
+            ),
+        }
     }
 }
 
@@ -1053,7 +1266,7 @@ fn rotation<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     if l.at == [0; 3] {
         l.at[0] = 1_000_000;
     }
-    let Ok(part) = leaf(&mut g, &l) else { t.discard() };
+    let Some(part) = generated(leaf(&mut g, &l))? else { t.discard() };
     let axis = *t.pick(&[Axis::X, Axis::Y, Axis::Z], "rotation axis").unwrap_or(&Axis::Z);
     let turn = t.int_in(1i64..=Angle::<blaze_units::Plain>::PER_TURN - 1, "rotation");
     let turned = g.place(part, Placement::rotation(axis, Angle::microarcsec(turn))).map_err(harness)?;
@@ -1063,15 +1276,38 @@ fn rotation<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
         return broken(CadBroken::GeometryRekeyed);
     }
     if p0 == p1 && turned.id() != part.id() {
-        return Err(Broken::Harness(std::format!("a rotation by {turn} micro-arcseconds kept the placement")));
+        return Err(harness(format_args!("a rotation by {turn} micro-arcseconds kept the placement")));
     }
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum FramePlant breaks CadBroken {
-        None,
-        FrameKeptInGeometry => CadBroken::GeometryRekeyed,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FramePlant {
+    None,
+    FrameKeptInGeometry,
+}
+
+impl blaze_sim::Plants for FramePlant {}
+
+impl blaze_sim::Plant<CadBroken> for FramePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::FrameKeptInGeometry];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::FrameKeptInGeometry => "FrameKeptInGeometry",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::FrameKeptInGeometry => blaze_sim::Expect::new(
+                stringify!(CadBroken::GeometryRekeyed),
+                |broken| matches!(broken, CadBroken::GeometryRekeyed),
+            ),
+        }
     }
 }
 
@@ -1097,16 +1333,16 @@ fn rotation_keeps_geometry_controls() {
 // ---- 10. one change rekeys exactly its path -----------------------------------------------------------
 
 fn row_of_spheres<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, radii: &[i64], step: i64) -> Result<Solid<Bound>, crate::CadError> {
-    let mut layer = Vec::new();
+    let mut layer = test_vec([]);
     for (i, r) in (1i64..).zip(radii) {
         let s = g.sphere(SphereOpts { radius: nm(*r), .. })?;
         let x = i * step;
-        layer.push(g.place(s, Placement::shift(nm(x), Length::ZERO, Length::ZERO))?.weaken::<Bound>());
+        with alloc = alloc() { layer.push(g.place(s, Placement::shift(nm(x), Length::ZERO, Length::ZERO))?.weaken::<Bound>()) };
     }
     while layer.len() > 1 {
-        let mut next = Vec::new();
+        let mut next = test_vec([]);
         for pair in layer.chunks(2) {
-            next.push(if pair.len() == 2 { g.union(pair[0], pair[1])? } else { pair[0] });
+            with alloc = alloc() { next.push(if pair.len() == 2 { g.union(pair[0], pair[1])? } else { pair[0] }) };
         }
         layer = next;
     }
@@ -1117,7 +1353,7 @@ fn rekeys<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let k = t.int_in(1u32..=6, "depth");
     let n = 1usize << k;
     let r0 = um(t, 2_000, 4_000, "radius");
-    let mut radii = vec![r0; n];
+    let mut radii = filled(r0, n);
     let mut g = graph(plant);
     row_of_spheres(&mut g, &radii, 10_000_000).map_err(harness)?;
     let before = g.len();
@@ -1133,10 +1369,33 @@ fn rekeys<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum ConsPlant breaks CadBroken {
-        None,
-        NoHashConsing => CadBroken::RekeyedTooMuch { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConsPlant {
+    None,
+    NoHashConsing,
+}
+
+impl blaze_sim::Plants for ConsPlant {}
+
+impl blaze_sim::Plant<CadBroken> for ConsPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::NoHashConsing];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::NoHashConsing => "NoHashConsing",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::NoHashConsing => blaze_sim::Expect::new(
+                stringify!(CadBroken::RekeyedTooMuch { .. }),
+                |broken| matches!(broken, CadBroken::RekeyedTooMuch { .. }),
+            ),
+        }
     }
 }
 
@@ -1194,10 +1453,33 @@ fn region_keys<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum RegionPlant breaks CadBroken {
-        None,
-        TapeDigestSkipsConsts => CadBroken::RegionKey { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RegionPlant {
+    None,
+    TapeDigestSkipsConsts,
+}
+
+impl blaze_sim::Plants for RegionPlant {}
+
+impl blaze_sim::Plant<CadBroken> for RegionPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::TapeDigestSkipsConsts];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::TapeDigestSkipsConsts => "TapeDigestSkipsConsts",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::TapeDigestSkipsConsts => blaze_sim::Expect::new(
+                stringify!(CadBroken::RegionKey { .. }),
+                |broken| matches!(broken, CadBroken::RegionKey { .. }),
+            ),
+        }
     }
 }
 
@@ -1227,7 +1509,7 @@ fn far_parts<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let step = um(t, 10_000, 16_000, "spacing");
     let r0 = um(t, 2_000, 4_000, "radius");
     // Distinct radii, a micrometre apart: each sphere's radius constant names it in a tape.
-    let radii: Vec<i64> = (0..n).map(|i| r0 + i64::from(i) * 1_000).collect();
+    let radii = test_vec((0..n).map(|i| r0 + i64::from(i) * 1_000));
     let mut g = graph(plant);
     let root = row_of_spheres(&mut g, &radii, step).map_err(harness)?;
     let tape = tape_of(&g, root.id(), alloc())?;
@@ -1236,7 +1518,7 @@ fn far_parts<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let lo = Vec3::new(mm(step) - rmax - side, -rmax - side, -rmax - side);
     let hi = Vec3::new(mm(step) * f64::from(n) + rmax + side, rmax + side, rmax + side);
     let count = |a: f64, b: f64| {
-        let cells = ((b - a) / side).ceil();
+        let cells = blaze_math::ceil((b - a) / side);
         let count = crate::eval::grid_index(cells).ok_or_else(|| harness("invalid cell count"))?;
         u32::try_from(count).map_err(harness)
     };
@@ -1254,7 +1536,7 @@ fn far_parts<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
                 }
                 let small = simplify_with(&tape, choices, alloc(), plant).map_err(harness)?;
                 let centre = cell.center();
-                for (q, r) in (1..=n).zip(&radii) {
+                for (q, r) in (1..=n).zip(radii.iter()) {
                     let sx = mm(step) * f64::from(q);
                     let rr = mm(*r);
                     let gap = |c: f64, s: f64| ((c - s).abs() - side / 2.0 - rr).max(0.0);
@@ -1275,10 +1557,33 @@ fn far_parts<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum FarPlant breaks CadBroken {
-        None,
-        SimplifyKeepsBothSides => CadBroken::FarKept { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FarPlant {
+    None,
+    SimplifyKeepsBothSides,
+}
+
+impl blaze_sim::Plants for FarPlant {}
+
+impl blaze_sim::Plant<CadBroken> for FarPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::SimplifyKeepsBothSides];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SimplifyKeepsBothSides => "SimplifyKeepsBothSides",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::SimplifyKeepsBothSides => blaze_sim::Expect::new(
+                stringify!(CadBroken::FarKept { .. }),
+                |broken| matches!(broken, CadBroken::FarKept { .. }),
+            ),
+        }
     }
 }
 
@@ -1372,7 +1677,7 @@ fn field_storage_released_on_success_and_decode_errors() {
 
 fn round_trip(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let mut g = graph(NoPlant);
-    let root = built(t, &mut g, &spec(t, ALL));
+    let root = built(t, &mut g, &spec(t, ALL))?;
     let tape = tape_of(&g, root, alloc())?;
     let mut bytes = with alloc = alloc() { crate::work_vec::<u8>(0).unwrap() };
     with alloc = alloc() { tape.encode_with(&mut bytes, plant).unwrap() };
@@ -1397,10 +1702,33 @@ fn round_trip(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum TripPlant breaks CadBroken {
-        None,
-        EncodeConstsAsF32 => CadBroken::RoundTrip { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TripPlant {
+    None,
+    EncodeConstsAsF32,
+}
+
+impl blaze_sim::Plants for TripPlant {}
+
+impl blaze_sim::Plant<CadBroken> for TripPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::EncodeConstsAsF32];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::EncodeConstsAsF32 => "EncodeConstsAsF32",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::EncodeConstsAsF32 => blaze_sim::Expect::new(
+                stringify!(CadBroken::RoundTrip { .. }),
+                |broken| matches!(broken, CadBroken::RoundTrip { .. }),
+            ),
+        }
     }
 }
 
@@ -1431,8 +1759,8 @@ fn grad_lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     let n = xs.len();
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for (lanes, name) in [(Lanes::Four, "four"), (Lanes::Eight, "eight"), (Lanes::One, "one")] {
-        let mut vals = vec![0.0; n];
-        let mut grads = vec![Vec3::ZERO; n];
+        let mut vals = filled(0.0, n);
+        let mut grads = filled(Vec3::ZERO, n);
         eval_grads_with(&tape, pts, &mut vals, &mut grads, lanes, &mut s, plant).map_err(harness)?;
         for i in 0..n {
             let (sv, sg) = eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut s).unwrap();
@@ -1449,10 +1777,33 @@ fn grad_lanes(t: &Draw, plant: impl Planted<CadPlant>) -> R {
     Ok(())
 }
 
-blaze_sim::plants! {
-    enum GradLanePlant breaks CadBroken {
-        None,
-        VectorDivReciprocal => CadBroken::GradLanesDiffer { .. },
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GradLanePlant {
+    None,
+    VectorDivReciprocal,
+}
+
+impl blaze_sim::Plants for GradLanePlant {}
+
+impl blaze_sim::Plant<CadBroken> for GradLanePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::VectorDivReciprocal];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::VectorDivReciprocal => "VectorDivReciprocal",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<CadBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::VectorDivReciprocal => blaze_sim::Expect::new(
+                stringify!(CadBroken::GradLanesDiffer { .. }),
+                |broken| matches!(broken, CadBroken::GradLanesDiffer { .. }),
+            ),
+        }
     }
 }
 
@@ -1494,11 +1845,11 @@ fn eval_grads_rejects_mismatched_lengths() {
 fn scratch_reuse_matches_fresh_across_varied_tapes() {
     let mut g = graph(NoPlant);
     let small_s = g.sphere(SphereOpts { radius: nm(5_000_000), .. }).unwrap();
-    let mut big_parts = Vec::new();
+    let mut big_parts = test_vec([]);
     for i in 0..16 {
         let s = g.cuboid(BoxOpts { size: [nm(4_000_000); 3], round: nm(500_000), .. }).unwrap();
         let placed = g.place(s, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)).unwrap();
-        big_parts.push(placed);
+        with alloc = alloc() { big_parts.push(placed) };
     }
     let big_s = g.union_all(&big_parts).unwrap();
     let t_small = compile(&g, small_s.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
@@ -1522,14 +1873,14 @@ fn scratch_reuse_matches_fresh_across_varied_tapes() {
             assert!(same_bits(v1, v2) && same_bits(g1.x, g2.x) && same_bits(g1.y, g2.y) && same_bits(g1.z, g2.z));
         }
         for lanes in [Lanes::One, Lanes::Four, Lanes::Eight] {
-            let (mut o1, mut o2) = (vec![0.0; xs.len()], vec![0.0; xs.len()]);
+            let (mut o1, mut o2) = (filled(0.0, xs.len()), filled(0.0, xs.len()));
             eval_points(tape, pts, &mut o1, lanes, &mut reused).unwrap();
             eval_points(tape, pts, &mut o2, lanes, &mut fresh).unwrap();
             for (a, b) in o1.iter().zip(o2.iter()) {
                 assert!(same_bits(*a, *b));
             }
-            let (mut v1, mut v2) = (vec![0.0; xs.len()], vec![0.0; xs.len()]);
-            let (mut g1, mut g2) = (vec![Vec3::ZERO; xs.len()], vec![Vec3::ZERO; xs.len()]);
+            let (mut v1, mut v2) = (filled(0.0, xs.len()), filled(0.0, xs.len()));
+            let (mut g1, mut g2) = (filled(Vec3::ZERO, xs.len()), filled(Vec3::ZERO, xs.len()));
             eval_grads(tape, pts, &mut v1, &mut g1, lanes, &mut reused).unwrap();
             eval_grads(tape, pts, &mut v2, &mut g2, lanes, &mut fresh).unwrap();
             for i in 0..xs.len() {
@@ -1600,10 +1951,10 @@ fn balanced_csg_combinators_and_sweep_polyline() {
     ));
 
     // Level preservation & balanced tree depth.
-    let mut spheres: Vec<Solid<Exact>> = Vec::new();
+    let mut spheres = test_vec([]);
     for i in 0..16 {
         let sp = g.sphere(SphereOpts { radius: nm(4_000_000), .. }).unwrap();
-        spheres.push(g.place(sp, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)).unwrap());
+        with alloc = alloc() { spheres.push(g.place(sp, Placement::shift(nm(i * 6_000_000), Length::ZERO, Length::ZERO)).unwrap()) };
     }
     let u_all: Solid<Outside> = g.union_all(&spheres).unwrap();
     assert_eq!(g.level(u_all.id()), Level::Outside);
@@ -1628,9 +1979,9 @@ fn balanced_csg_combinators_and_sweep_polyline() {
 
     // `sweep_polyline` builds a balanced binary union tree instead of a left-deep chain.
     let prof = g.profile(ProfileOpts { profile: Profile::Circle { radius: nm(1_000_000) }, .. }).unwrap();
-    let mut pts = Vec::new();
+    let mut pts = test_vec([]);
     for i in 0..=16 {
-        pts.push([nm(i * 10_000_000), nm((i % 2) * 2_000_000), Length::ZERO]);
+        with alloc = alloc() { pts.push([nm(i * 10_000_000), nm((i % 2) * 2_000_000), Length::ZERO]) };
     }
     let swept = g.sweep_polyline(prof, SweepPolylineOpts { points: &pts, .. }).unwrap();
     // 16 segments -> balanced union depth 4 + per-segment mitre cuts (depth <= 5) => total <= 10 (vs >= 17 for left-deep).
@@ -1654,19 +2005,19 @@ fn gyroid_prop(t: &Draw) -> R {
 
     // Reference agreement + 1-Lipschitz + forward-mode AD gradient vs finite differences.
     let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
-    let (mut xs, mut ys, mut zs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut xs, mut ys, mut zs) = (test_vec([]), test_vec([]), test_vec([]));
     for _ in 0..10 {
         let p = point(t);
-        xs.push(p.x);
-        ys.push(p.y);
-        zs.push(p.z);
+        with alloc = alloc() { xs.push(p.x) };
+        with alloc = alloc() { ys.push(p.y) };
+        with alloc = alloc() { zs.push(p.z) };
         let got = eval_point(&tape, p, &mut sc).unwrap();
         let want = reference(&g, gyr.id(), p).expect("gyroid in reference");
         if (got - want).abs() > 1e-12 {
             return broken(CadBroken::ReferenceDiffers { tape: got, reference: want });
         }
         // 1-Lipschitz check.
-        let step = 10f64.powf(t.f64_in(-5.0..=-2.5, "log10 step"));
+        let step = blaze_math::pow(10.0, t.f64_in(-5.0..=-2.5, "log10 step"));
         let dir = Vec3::new(t.f64_in(-1.0..=1.0, "dx"), t.f64_in(-1.0..=1.0, "dy"), t.f64_in(-1.0..=1.0, "dz"));
         if let Some(d) = dir.normalized() {
             let q = p + d * step;
@@ -1694,8 +2045,8 @@ fn gyroid_prop(t: &Draw) -> R {
     // SIMD 4/8-lane grad bit-equality on gyroid.
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for (lanes, name) in [(Lanes::Four, "four"), (Lanes::Eight, "eight")] {
-        let mut vals = vec![0.0; xs.len()];
-        let mut grads = vec![Vec3::ZERO; xs.len()];
+        let mut vals = filled(0.0, xs.len());
+        let mut grads = filled(Vec3::ZERO, xs.len());
         eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc).map_err(harness)?;
         for i in 0..xs.len() {
             let (sv, sg) = eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc).unwrap();
@@ -1937,12 +2288,12 @@ fn grid3_coarse_summary_sound_and_round_trips() {
     let origin_nm = [-14_000_000i64, -12_000_000i64, -16_000_000i64];
     let origin = origin_nm.map(mm);
     let r = 0.009;
-    let mut values = Vec::with_capacity(usize::try_from(dims[0] * dims[1] * dims[2]).unwrap());
+    let mut values = with alloc = alloc() { crate::work_vec(usize::try_from(dims[0] * dims[1] * dims[2]).unwrap()).unwrap() };
     for k in 0..dims[2] {
         for j in 0..dims[1] {
             for i in 0..dims[0] {
                 let p = Vec3::new(origin[0] + f64::from(i) * step, origin[1] + f64::from(j) * step, origin[2] + f64::from(k) * step);
-                values.push(p.length() - r);
+                with alloc = alloc() { values.push(p.length() - r) };
             }
         }
     }
@@ -1994,8 +2345,8 @@ fn grid3_coarse_summary_sound_and_round_trips() {
     let zs = [-0.001, 0.004, 0.0, -0.006, 0.002, -0.012, 0.015, -0.018, 0.003];
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for lanes in [Lanes::One, Lanes::Four, Lanes::Eight] {
-        let mut vals = vec![0.0; xs.len()];
-        let mut grads = vec![Vec3::ZERO; xs.len()];
+        let mut vals = filled(0.0, xs.len());
+        let mut grads = filled(Vec3::ZERO, xs.len());
         eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc).unwrap();
         for i in 0..xs.len() {
             let (sv, sg) = eval_grad(&tape, Vec3::new(xs[i], ys[i], zs[i]), &mut sc).unwrap();
@@ -2136,15 +2487,15 @@ fn guided_loft_rails_continuity_and_invariants() {
         Vec3::new(0.0, 0.0, 0.105),
         Vec3::new(-0.014, -0.005, 0.035),
     ];
-    let xs: Vec<f64> = sample_pts.iter().map(|p| p.x).collect();
-    let ys: Vec<f64> = sample_pts.iter().map(|p| p.y).collect();
-    let zs: Vec<f64> = sample_pts.iter().map(|p| p.z).collect();
+    let xs = sample_pts.map(|p| p.x);
+    let ys = sample_pts.map(|p| p.y);
+    let zs = sample_pts.map(|p| p.z);
     let pts = Points { x: &xs, y: &ys, z: &zs };
     for lanes in [Lanes::One, Lanes::Four, Lanes::Eight] {
-        let mut out = vec![0.0; sample_pts.len()];
+        let mut out = filled(0.0, sample_pts.len());
         eval_points(&tape, pts, &mut out, lanes, &mut sc).unwrap();
-        let mut vals = vec![0.0; sample_pts.len()];
-        let mut grads = vec![Vec3::ZERO; sample_pts.len()];
+        let mut vals = filled(0.0, sample_pts.len());
+        let mut grads = filled(Vec3::ZERO, sample_pts.len());
         eval_grads(&tape, pts, &mut vals, &mut grads, lanes, &mut sc).unwrap();
         for (i, &p) in sample_pts.iter().enumerate() {
             let sv = eval_point(&tape, p, &mut sc).unwrap();
@@ -2403,19 +2754,20 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
     let mut g = graph(NoPlant);
     let r = 0.050; // 50 mm radius quarter-circle helical arc
     let n = 9usize;
-    let mut frames = Vec::with_capacity(n);
+    let mut frames = with alloc = alloc() { crate::work_vec(n).unwrap() };
     for k in 0..n {
         let u = f64::from(u32::try_from(k).unwrap()) / f64::from(u32::try_from(n - 1).unwrap());
         let th = core::f64::consts::FRAC_PI_2 * u;
         let (s, c) = blaze_math::sin_cos(th);
         let z = 0.010 * u;
-        frames.push(SweepFrame {
+        let frame = SweepFrame {
             point: [Length::mm(r * c * 1e3), Length::mm(r * s * 1e3), Length::mm(z * 1e3)],
             tangent: [-r * s * core::f64::consts::FRAC_PI_2, r * c * core::f64::consts::FRAC_PI_2, 0.010],
             normal: [c, s, 0.0],
             width: Length::mm(4.0 + 6.0 * u), // 4 mm -> 10 mm
             depth: Length::mm(2.0 + 4.0 * u), // 2 mm -> 6 mm
-        });
+        };
+        with alloc = alloc() { frames.push(frame) };
     }
 
     let channel = g
@@ -2465,18 +2817,19 @@ fn sweep_frames_tapered_channel_and_circular_bead() {
     check_box_contains_samples(&t_chan, &Aabb3::new(Vec3::new(-0.005, 0.044, 0.004), Vec3::new(0.015, 0.056, 0.016)), &mut sc);
 
     // Closed circular bead with smooth joins around a 6-frame ring.
-    let mut ring = Vec::with_capacity(6);
+    let mut ring = with alloc = alloc() { crate::work_vec(6).unwrap() };
     for k in 0..6 {
         let th = 2.0 * core::f64::consts::PI * f64::from(k) / 6.0;
         let (s, c) = blaze_math::sin_cos(th);
         let d = if k % 2 == 0 { 4.0 } else { 6.0 };
-        ring.push(SweepFrame {
+        let frame = SweepFrame {
             point: [Length::mm(30.0 * c), Length::mm(30.0 * s), Length::ZERO],
             tangent: [-s, c, 0.0],
             normal: [0.0, 0.0, 1.0],
             width: Length::mm(d),
             depth: Length::mm(d),
-        });
+        };
+        with alloc = alloc() { ring.push(frame) };
     }
     let bead = g
         .sweep_frames(SweepFramesOpts {
@@ -2792,7 +3145,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
         [Length::mm(40.0), Length::mm(10.0), Length::mm(60.0)],
     ];
     let w3 = [1.0, 1.5, 0.8, 1.2, 1.0];
-    let k3 = LinearGuard::new(crate::clamped_uniform_knots(ctrl3.len(), 3, alloc()).unwrap(), |v: blaze_own::cap::Vec<_>| v.drop_with(alloc()));
+    let k3 = LinearGuard::new(crate::clamped_uniform_knots(ctrl3.len(), 3, alloc()).unwrap(), |v: Vec<_>| v.drop_with(alloc()));
     let curve = crate::NurbsCurve3 {
         degree: 3,
         control_points: &ctrl3,
@@ -2801,7 +3154,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     };
     let frames = LinearGuard::new(curve
         .sample_bishop_frames(10, Length::mm(4.0), Length::mm(4.0), Vec3::new(0.0, 1.0, 0.0), alloc())
-        .unwrap(), |v: blaze_own::cap::Vec<_>| v.drop_with(alloc()));
+        .unwrap(), |v: Vec<_>| v.drop_with(alloc()));
     assert_eq!(frames.len(), 10);
     for fr in frames.iter() {
         let t_v = Vec3::from_array(fr.tangent);
@@ -2821,7 +3174,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     assert!(eval_point(&ts, curve.eval(0.5).unwrap(), &mut sc).unwrap() < 0.0);
 
     // Feed `sample_guide_rail` into `guided_loft`.
-    let rail_pts = LinearGuard::new(curve.sample_guide_rail(6, 0, alloc()).unwrap(), |v: blaze_own::cap::Vec<_>| v.drop_with(alloc()));
+    let rail_pts = LinearGuard::new(curve.sample_guide_rail(6, 0, alloc()).unwrap(), |v: Vec<_>| v.drop_with(alloc()));
     let prof_c = g.profile(ProfileOpts { profile: Profile::Circle { radius: Length::mm(8.0) }, .. }).unwrap();
     let stations = [
         GuidedStation { z: Length::mm(0.0), profile: prof_c, .. },
@@ -2849,7 +3202,7 @@ fn nurbs_partition_of_unity_endpoints_quarter_circle_and_sweep() {
     assert!((bez.eval(1.0) - Vec3::new(0.030, 0.0, 0.020)).length() < 1e-12);
     let bframes = LinearGuard::new(bez
         .sample_bishop_frames(8, Length::mm(3.0), Length::mm(3.0), Vec3::new(0.0, 0.0, 1.0), alloc())
-        .unwrap(), |v: blaze_own::cap::Vec<_>| v.drop_with(alloc()));
+        .unwrap(), |v: Vec<_>| v.drop_with(alloc()));
     let bswept = g.sweep_frames(SweepFramesOpts { frames: &bframes, .. }).unwrap();
     let tb = compile(&g, bswept.id(), CompileOpts { alloc: alloc(), .. }).unwrap();
     assert!(eval_point(&tb, bez.eval(0.5), &mut sc).unwrap() < 0.0);

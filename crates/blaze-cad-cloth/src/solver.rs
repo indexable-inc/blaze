@@ -251,7 +251,7 @@ pub fn simulate_garment<'a>(
 
     // Ensure initial wrapped positions start strictly outside the body/boots collider.
     project_collider_initial(mesh, patterns, collider, margin_m, cad_scratch)?;
-    for (prev, &p) in prev_pos.iter_mut().zip(mesh.pos.iter()) {
+    for (prev, &p) in prev_pos.as_mut_slice().iter_mut().zip(mesh.pos.iter()) {
         *prev = p;
     }
 
@@ -262,7 +262,7 @@ pub fn simulate_garment<'a>(
         }
         let sew_alpha = (f64::from(frame + 1) / f64::from(opts.sewing_frames.max(1))).clamp(0.0, 1.0);
         for _ in 0..opts.substeps.max(1) {
-            integrate_predict(mesh, &mut prev_pos, &mut vel, dt, opts.gravity_y * opts.sewing_gravity_scale)?;
+            integrate_predict(mesh, prev_pos.as_mut_slice(), vel.as_mut_slice(), dt, opts.gravity_y * opts.sewing_gravity_scale)?;
             for _ in 0..opts.iterations.max(1) {
                 project_pins(mesh, true)?;
                 project_seams(mesh, sew_alpha, opts.max_seam_pull.as_m())?;
@@ -271,8 +271,8 @@ pub fn simulate_garment<'a>(
                 project_continuum_membrane(mesh, patterns, dt, 0.75, opts.max_tensile_strain)?;
                 project_dihedral_bending(mesh, dt, 0.50)?;
             }
-            project_collider(mesh, patterns, collider, &prev_pos, margin_m, true, cad_scratch)?;
-            update_velocities(mesh, &prev_pos, &mut vel, dt, 0.92)?;
+            project_collider(mesh, patterns, collider, prev_pos.as_slice(), margin_m, true, cad_scratch)?;
+            update_velocities(mesh, prev_pos.as_slice(), vel.as_mut_slice(), dt, 0.92)?;
         }
     }
 
@@ -293,14 +293,14 @@ pub fn simulate_garment<'a>(
     }
 
     // Topologically weld sewn seams via union-find and rebuild cross-seam bending hinges.
-    let welded_pairs = weld_seams_topologically(mesh, &mut vel, scratch)?;
+    let welded_pairs = weld_seams_topologically(mesh, vel.as_mut_slice(), scratch)?;
     rebuild_bending_hinges(mesh, patterns)?;
     validate_constraints(mesh, patterns)?;
 
     // Release sewing-only pins, damp velocities smoothly, and seed subtle deterministic
     // Euler-buckling asymmetry (±0.9 mm) on free vertices so compressed vertical/horizontal fabric
     // breaks symmetry cleanly into genuine organic 3D gravity drapery waves!
-    for v in vel.iter_mut() {
+    for v in vel.as_mut_slice().iter_mut() {
         *v = *v * 0.20;
     }
     recompute_normals(mesh)?;
@@ -313,7 +313,7 @@ pub fn simulate_garment<'a>(
             let wave = blaze_math::sin(uv.x * 29.0 + uv.y * 17.0) * blaze_math::cos(uv.y * 23.0 - uv.x * 13.0);
             let p = columns.pos.get_mut(i).ok_or(InvalidTopology)?;
             *p = *p + *columns.normals.get(i).ok_or(InvalidTopology)? * (0.0009 * wave);
-            *prev_pos.get_mut(i).ok_or(InvalidTopology)? = *p;
+            *prev_pos.as_mut_slice().get_mut(i).ok_or(InvalidTopology)? = *p;
         }
     }
 
@@ -374,12 +374,12 @@ pub fn simulate_garment<'a>(
         let in_final_polish = frames_left <= 10;
         let eff_damp = if in_final_polish { opts.velocity_damping.min(0.955) } else { opts.velocity_damping };
         for sub in 0..substeps {
-            integrate_predict(mesh, &mut prev_pos, &mut vel, dt, gy)?;
+            integrate_predict(mesh, prev_pos.as_mut_slice(), vel.as_mut_slice(), dt, gy)?;
             let iters = opts.iterations.max(1);
             let mut omega = 1.0f64;
             for iter in 0..iters {
                 if eff_rho2 > 0.01 {
-                    for (cur, &p) in cheb_cur.iter_mut().zip(mesh.pos.iter()) {
+                    for (cur, &p) in cheb_cur.as_mut_slice().iter_mut().zip(mesh.pos.iter()) {
                         *cur = p;
                     }
                 }
@@ -403,7 +403,7 @@ pub fn simulate_garment<'a>(
                         let mesh = mesh.columns_mut();
                         for (i, &rep) in mesh.weld_rep.iter().enumerate() {
                             if idx(rep) == i && *mesh.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0 {
-                                let prev = *cheb_prev.get(i).ok_or(InvalidTopology)?;
+                                let prev = *cheb_prev.as_slice().get(i).ok_or(InvalidTopology)?;
                                 let p = mesh.pos.get_mut(i).ok_or(InvalidTopology)?;
                                 let delta = *p - prev;
                                 if delta.dot(delta) < 0.008 * 0.008 {
@@ -412,7 +412,7 @@ pub fn simulate_garment<'a>(
                             }
                         }
                     }
-                    for (prev, &cur) in cheb_prev.iter_mut().zip(cheb_cur.iter()) {
+                    for (prev, &cur) in cheb_prev.as_mut_slice().iter_mut().zip(cheb_cur.as_slice().iter()) {
                         *prev = cur;
                     }
                 }
@@ -423,22 +423,22 @@ pub fn simulate_garment<'a>(
             if opts.use_ipc && !in_final_polish && sub + 1 == substeps && frame % 2 == 0 {
                 let stats = project_ipc_barriers(
                     mesh,
-                    &prev_pos,
+                    prev_pos.as_slice(),
                     IpcOpts { d_hat: opts.ipc_d_hat, .. },
                     scratch,
                 )?;
                 ipc_vt_contacts = ipc_vt_contacts.saturating_add(stats.vt_contacts);
                 ipc_ee_contacts = ipc_ee_contacts.saturating_add(stats.ee_contacts);
             }
-            project_collider(mesh, patterns, collider, &prev_pos, margin_m, false, cad_scratch)?;
-            update_velocities(mesh, &prev_pos, &mut vel, dt, eff_damp)?;
+            project_collider(mesh, patterns, collider, prev_pos.as_slice(), margin_m, false, cad_scratch)?;
+            update_velocities(mesh, prev_pos.as_slice(), vel.as_mut_slice(), dt, eff_damp)?;
         }
 
         // Check equilibrium speed.
         let mut max_spd = 0.0f64;
         for (i, &rep) in mesh.weld_rep.iter().enumerate() {
             if idx(rep) == i && *mesh.inv_mass.get(i).ok_or(InvalidTopology)? > 0.0 {
-                let s = vel.get(i).ok_or(InvalidTopology)?.length();
+                let s = vel.as_slice().get(i).ok_or(InvalidTopology)?.length();
                 if s > max_spd {
                     max_spd = s;
                 }
@@ -927,14 +927,14 @@ fn project_self_collision(
         let key = [cx, cy, cz];
         push(cells, (key, u32::try_from(i)?))?;
     }
-    cells.sort_unstable();
+    cells.as_mut_slice().sort_unstable();
 
     let r2 = radius * radius;
     // A radius fits in one cell. Visit the forward half of the 27-cell
     // neighborhood exactly once, using contiguous runs along Z. Reject
     // collapsed inputs instead of silently truncating dense contact lists.
     let mut budget = cells.len().saturating_mul(256);
-    for (i, &([x, y, z], a)) in cells.iter().enumerate() {
+    for (i, &([x, y, z], a)) in cells.as_slice().iter().enumerate() {
         let va = idx(a);
         let wa = *mesh.inv_mass.get(va).ok_or(InvalidTopology)?;
         let pa_uv = *mesh.rest_uv_m.get(va).ok_or(InvalidTopology)?;
@@ -945,9 +945,9 @@ fn project_self_collision(
             let start = if dx == 0 && dy == 0 {
                 i + 1
             } else {
-                cells.partition_point(|&(key, _)| key < low)
+                cells.as_slice().partition_point(|&(key, _)| key < low)
             };
-            for &(key, b) in cells.get(start..).ok_or(InvalidTopology)? {
+            for &(key, b) in cells.as_slice().get(start..).ok_or(InvalidTopology)? {
                 if key > high {
                     break;
                 }
@@ -1021,11 +1021,11 @@ fn weld_seams_topologically(
         if !pair.weld {
             continue;
         }
-        let ra = find(&mut parent, pair.a)?;
-        let rb = find(&mut parent, pair.b)?;
+        let ra = find(parent.as_mut_slice(), pair.a)?;
+        let rb = find(parent.as_mut_slice(), pair.b)?;
         if ra != rb {
             let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-            *parent.get_mut(idx(hi)).ok_or(InvalidTopology)? = lo;
+            *parent.as_mut_slice().get_mut(idx(hi)).ok_or(InvalidTopology)? = lo;
             welded_pairs += 1;
         }
     }
@@ -1045,11 +1045,11 @@ fn weld_seams_topologically(
     }
 
     for i in 0..n {
-        let root = find(&mut parent, u32::try_from(i)?)?;
+        let root = find(parent.as_mut_slice(), u32::try_from(i)?)?;
         *mesh.weld_rep.get_mut(i).ok_or(InvalidTopology)? = root;
         let r = idx(root);
-        let fixed = pinned.get_mut(r).ok_or(InvalidTopology)?;
-        let sum = pos_sum.get_mut(r).ok_or(InvalidTopology)?;
+        let fixed = pinned.as_mut_slice().get_mut(r).ok_or(InvalidTopology)?;
+        let sum = pos_sum.as_mut_slice().get_mut(r).ok_or(InvalidTopology)?;
         let p = *mesh.pos.get(i).ok_or(InvalidTopology)?;
         let w = *mesh.inv_mass.get(i).ok_or(InvalidTopology)?;
         if w <= 0.0 {
@@ -1060,27 +1060,27 @@ fn weld_seams_topologically(
                 *sum = Vec3::ZERO;
             }
             *sum = *sum + p;
-            *count.get_mut(r).ok_or(InvalidTopology)? += 1;
+            *count.as_mut_slice().get_mut(r).ok_or(InvalidTopology)? += 1;
         } else if !*fixed {
             let m = 1.0 / w;
-            *mass_sum.get_mut(r).ok_or(InvalidTopology)? += m;
+            *mass_sum.as_mut_slice().get_mut(r).ok_or(InvalidTopology)? += m;
             *sum = *sum + p * m;
-            let speed = vel_sum.get_mut(r).ok_or(InvalidTopology)?;
+            let speed = vel_sum.as_mut_slice().get_mut(r).ok_or(InvalidTopology)?;
             *speed = *speed + *vel.get(i).ok_or(InvalidTopology)? * m;
         }
     }
 
     for (i, &rep) in mesh.weld_rep.iter().enumerate() {
         if idx(rep) == i {
-            if *pinned.get(i).ok_or(InvalidTopology)? {
-                let pins = *count.get(i).ok_or(InvalidTopology)?;
-                *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = *pos_sum.get(i).ok_or(InvalidTopology)? * (1.0 / f64::from(pins));
+            if *pinned.as_slice().get(i).ok_or(InvalidTopology)? {
+                let pins = *count.as_slice().get(i).ok_or(InvalidTopology)?;
+                *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = *pos_sum.as_slice().get(i).ok_or(InvalidTopology)? * (1.0 / f64::from(pins));
                 *vel.get_mut(i).ok_or(InvalidTopology)? = Vec3::ZERO;
                 *mesh.inv_mass.get_mut(i).ok_or(InvalidTopology)? = 0.0;
             } else {
-                let inv = 1.0 / *mass_sum.get(i).ok_or(InvalidTopology)?;
-                *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = *pos_sum.get(i).ok_or(InvalidTopology)? * inv;
-                *vel.get_mut(i).ok_or(InvalidTopology)? = *vel_sum.get(i).ok_or(InvalidTopology)? * inv;
+                let inv = 1.0 / *mass_sum.as_slice().get(i).ok_or(InvalidTopology)?;
+                *mesh.pos.get_mut(i).ok_or(InvalidTopology)? = *pos_sum.as_slice().get(i).ok_or(InvalidTopology)? * inv;
+                *vel.get_mut(i).ok_or(InvalidTopology)? = *vel_sum.as_slice().get(i).ok_or(InvalidTopology)? * inv;
                 *mesh.inv_mass.get_mut(i).ok_or(InvalidTopology)? = inv;
             }
         }

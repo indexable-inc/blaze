@@ -1023,7 +1023,8 @@ impl PolyMesh {
         let bot = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::BOTTOM, op, mat: MatId(0) };
         let upper = FaceMeta { lineage: self.alloc_lineage()?, tag: FaceTag::TOP, op, mat: MatId(0) };
         self.add_face(bottom, bot, alloc)?;
-        self.add_face(top, upper, alloc)
+        self.add_face(top, upper, alloc)?;
+        Ok(())
     }
 
     fn add_regular_ring(&mut self, radius: f64, z: f64, sides: u32, alloc: Alloc<'_>) -> Result<(), PolyError> {

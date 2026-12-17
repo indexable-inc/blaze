@@ -125,6 +125,16 @@
         "crates/blaze-cad-field/src/tape.rs",
         "crates/blaze-cad-field/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H431",
+      "severity": "P2",
+      "summary": "Remove explicit test std imports and plants! invocations and distinguish graph allocation failures from rejected generated geometry.",
+      "mechanism": "Use LinearGuard with cap::Vec for variable-length fixtures, arrays for bounded samples and core::fmt::Write for Broken::Harness. Implement blaze_sim::Plants and Plant explicitly. Keep platform sin, cos and sqrt in the reference formulas for an independent oracle. Route allocation, capacity and foreign-handle failures through the harness during model generation, digest history and rotation setup.",
+      "files": [
+        "crates/blaze-cad-field/src/lib.rs",
+        "crates/blaze-cad-field/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -167,6 +177,11 @@
     "H345 found zero remaining production casts targeted by blaze_edition_as_cast. Static verification only. No compilation or tests ran.",
     "H364 reviewed the explicit graph and level implementations and error propagation. Static review only. No builds or tests ran.",
     "H399 replaced numeric as casts in tests.rs and eval.rs fixtures with checked grid counts, bounded integer conversions and the shared fixed-point conversion.",
-    "H399 reviewed source, capability signatures and callers only. No compilation, checks or tests ran. Pack 1–4 FiniteF64 and WireSlice adoption awaits dependency wiring that avoids a cycle with the blaze-std CAD facade."
+    "H399 reviewed source, capability signatures and callers only. No compilation, checks or tests ran. Pack 1–4 FiniteF64 and WireSlice adoption awaits dependency wiring that avoids a cycle with the blaze-std CAD facade.",
+    "H431 static review traced #4262 graph, curve, encoding, evaluation and inspection calls, error conversions and guard teardown. No source or manifest edition blocker identified. The cost example requires a separate port and still uses the infallible eval_box signature at line 79. No build or tests ran."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "examples/cost.rs uses std::time::Instant (11), Box<dyn std::error::Error> (36), implicit Vec and vec! buffers (21, 47, 57), and numeric as f64 casts (49–51, 66–67, 71, 76, 89, 93–95)."
   ]
 }

@@ -239,7 +239,7 @@ pub fn transfer_skin_weights<'a>(
 
     let mut samples = [(0u32, Vec3::ZERO, [0.0f64; 3], 0.0f64); 6];
     for ((&anchor, &position), row) in garment.rigid_anchor.iter().zip(garment.positions.iter())
-        .zip(dense.chunks_exact_mut(n_joints)) {
+        .zip(dense.as_mut_slice().chunks_exact_mut(n_joints)) {
         let query_p = anchor.unwrap_or(position);
         if !finite(query_p) { return Err(Invalid("non-finite rigid anchor")); }
         let found = body_collider.nearest_surface_samples(query_p, &mut samples);
@@ -293,7 +293,7 @@ pub fn transfer_skin_weights<'a>(
             push(&mut adj_edges, (rc, ra))?;
             push(&mut adj_edges, (ra, rc))?;
         }
-        adj_edges.sort_unstable();
+        adj_edges.as_mut_slice().sort_unstable();
         let mut row_start = Scratch::new(scratch);
         for _ in 0..=n_verts {
             push(&mut row_start, 0usize)?;
@@ -301,39 +301,39 @@ pub fn transfer_skin_weights<'a>(
         // Compact unique adjacency edges.
         let mut unique_nbrs = Scratch::new(scratch);
         let mut prev = (u32::MAX, u32::MAX);
-        for &(u, v) in adj_edges.iter() {
+        for &(u, v) in adj_edges.as_slice().iter() {
             if u != v && (u, v) != prev {
                 prev = (u, v);
                 push(&mut unique_nbrs, v)?;
-                *row_start.get_mut(idx(u) + 1).ok_or(Invalid("adjacency row"))? += 1;
+                *row_start.as_mut_slice().get_mut(idx(u) + 1).ok_or(Invalid("adjacency row"))? += 1;
             }
         }
         let mut offset = 0;
-        for count in row_start.iter_mut() {
+        for count in row_start.as_mut_slice().iter_mut() {
             offset += *count;
             *count = offset;
         }
 
         let mut next_dense = Scratch::new(scratch);
-        for &x in dense.iter() {
+        for &x in dense.as_slice().iter() {
             push(&mut next_dense, x)?;
         }
 
         for _ in 0..smooth_iters {
-            let rows = dense.chunks_exact(n_joints);
-            for (vi, (dest, &anchor)) in next_dense.chunks_exact_mut(n_joints)
+            let rows = dense.as_slice().chunks_exact(n_joints);
+            for (vi, (dest, &anchor)) in next_dense.as_mut_slice().chunks_exact_mut(n_joints)
                 .zip(garment.rigid_anchor.iter()).enumerate() {
                 let id = crate::checked_int::<u32, _>(vi, Invalid("skin vertex index"))?;
                 let r = idx(garment.weld_of(id));
                 let source = rows.clone().nth(r).ok_or(Invalid("skin weld root"))?;
-                let start = at(&row_start, vi)?;
-                let end = at(&row_start, vi + 1)?;
+                let start = at(row_start.as_slice(), vi)?;
+                let end = at(row_start.as_slice(), vi + 1)?;
                 if r != vi || anchor.is_some() || start == end {
                     // Both slices are exact chunks of the same width.
                     dest.copy_from_slice(source);
                     continue;
                 }
-                let neighbors = unique_nbrs.get(start..end).ok_or(Invalid("adjacency range"))?;
+                let neighbors = unique_nbrs.as_slice().get(start..end).ok_or(Invalid("adjacency range"))?;
                 let degree = crate::checked_int::<u32, _>(neighbors.len(), Invalid("skin degree"))?;
                 let nbr_w = 0.50f32 / crate::narrow_f32(f64::from(degree));
                 for (out, &x) in dest.iter_mut().zip(source) {
@@ -357,7 +357,7 @@ pub fn transfer_skin_weights<'a>(
     for vi in 0..n_verts {
         let id = crate::checked_int::<u32, _>(vi, Invalid("skin vertex index"))?;
         let r = idx(garment.weld_of(id));
-        let row = dense.chunks_exact(n_joints).nth(r).ok_or(Invalid("skin weld root"))?;
+        let row = dense.as_slice().chunks_exact(n_joints).nth(r).ok_or(Invalid("skin weld root"))?;
         let mut top_j = [0u16; 4];
         let mut top_w = [0.0f32; 4];
         for (ji, &w) in row.iter().enumerate() {
@@ -565,11 +565,11 @@ pub fn pose_fit_check(
     let mut posed_body_pos = Scratch::new(scratch);
     for ((&point, &joints), &weights) in body_glb.positions.iter()
         .zip(body_glb.joints_0.iter()).zip(body_glb.weights_0.iter()) {
-        let p = lbs_point(point, joints, weights, &skin_mats)
+        let p = lbs_point(point, joints, weights, skin_mats.as_slice())
             .map_err(clearance_failure)?;
         push(&mut posed_body_pos, p).map_err(|e| clearance_failure(e.into()))?;
     }
-    let posed_body_col = match MeshCollider::build(&posed_body_pos, &body_glb.triangles, false, scratch) {
+    let posed_body_col = match MeshCollider::build(posed_body_pos.as_slice(), &body_glb.triangles, false, scratch) {
         Ok(c) => c,
         Err(e) => return Err(clearance_failure(e)),
     };
@@ -579,7 +579,7 @@ pub fn pose_fit_check(
             *garment.positions.get(vi).ok_or_else(unchecked_clearance)?,
             *weights.joints_0.get(vi).ok_or_else(unchecked_clearance)?,
             *weights.weights_0.get(vi).ok_or_else(unchecked_clearance)?,
-            &skin_mats,
+            skin_mats.as_slice(),
         )
             .map_err(clearance_failure)
     })
@@ -675,14 +675,14 @@ pub(crate) fn pose_joints<'a>(
         push(&mut world, [0.0; 16])?;
         push(&mut affected, false)?;
     }
-    for &i in order.iter() {
+    for &i in order.as_slice().iter() {
         let j = body_glb.joints.get(i).ok_or(Invalid("joint index"))?;
         let local = mat4_from_trs(j.translation, j.rotation, j.scale);
         let transform = match j.parent {
-            Some(p) => mat4_mul(at(&world, idx(p))?, local),
+            Some(p) => mat4_mul(at(world.as_slice(), idx(p))?, local),
             None => local,
         };
-        *at_mut(&mut world, i)? = transform;
+        *at_mut(world.as_mut_slice(), i)? = transform;
     }
 
     // 2. Apply each requested world-space pivot rotation to the target joint and its subtree.
@@ -695,7 +695,7 @@ pub(crate) fn pose_joints<'a>(
             .iter()
             .position(|j| j.name() == rot.joint.as_bytes());
         if let Some(ji) = ji_opt {
-            let [.., x, y, z, _] = at(&world, ji)?;
+            let [.., x, y, z, _] = at(world.as_slice(), ji)?;
             let piv = Vec3::new(x, y, z);
             let [ax, ay, az] = rot.axis;
             let ax = Vec3::new(ax, ay, az);
@@ -705,15 +705,15 @@ pub(crate) fn pose_joints<'a>(
             };
             if !finite(axis) || !rot.angle_rad.is_finite() { return Err(Invalid("pose rotation")); }
             let m = pivot_rot(piv, axis, rot.angle_rad);
-            for &i in order.iter() {
+            for &i in order.as_slice().iter() {
                 let parent = body_glb.joints.get(i).ok_or(Invalid("joint index"))?.parent;
                 let rotate = i == ji || match parent {
-                    Some(p) => at(&affected, idx(p))?,
+                    Some(p) => at(affected.as_slice(), idx(p))?,
                     None => false,
                 };
-                *at_mut(&mut affected, i)? = rotate;
+                *at_mut(affected.as_mut_slice(), i)? = rotate;
                 if rotate {
-                    let transform = world.get_mut(i).ok_or(Invalid("joint index"))?;
+                    let transform = world.as_mut_slice().get_mut(i).ok_or(Invalid("joint index"))?;
                     *transform = mat4_mul(m, *transform);
                 }
             }
@@ -722,7 +722,7 @@ pub(crate) fn pose_joints<'a>(
 
     let mut skin_mats = Scratch::new(alloc);
     let mut joint_world_pos = Scratch::new(alloc);
-    for (&transform, joint) in world.iter().zip(body_glb.joints.iter()) {
+    for (&transform, joint) in world.as_slice().iter().zip(body_glb.joints.iter()) {
         let m = mat4_mul(transform, joint.inverse_bind.map(f64::from));
         if m.iter().any(|x| !x.is_finite()) { return Err(Invalid("non-finite skin matrix")); }
         push(&mut skin_mats, m)?;
@@ -739,11 +739,11 @@ pub(crate) fn pose_joints<'a>(
         let p = match mode {
             PoseMode::Sweep if !has_skin => point,
             PoseMode::Canonical => {
-                let m = blended_mat4(at(&body_glb.joints_0, i)?, at(&body_glb.weights_0, i)?, &skin_mats)?;
+                let m = blended_mat4(at(&body_glb.joints_0, i)?, at(&body_glb.weights_0, i)?, skin_mats.as_slice())?;
                 mul_point(m, point)
             }
             PoseMode::Sweep | PoseMode::Drape => {
-                lbs_point(point, at(&body_glb.joints_0, i)?, at(&body_glb.weights_0, i)?, &skin_mats)?
+                lbs_point(point, at(&body_glb.joints_0, i)?, at(&body_glb.weights_0, i)?, skin_mats.as_slice())?
             }
         };
         if !finite(p) { return Err(Invalid("non-finite posed vertex")); }
@@ -925,7 +925,7 @@ fn joint_order<'a>(joints: &[JointDef<'_>], alloc: Alloc<'a>) -> Result<Scratch<
         let base = order.len();
         let mut i = start;
         loop {
-            let status = state.get_mut(i).ok_or(Invalid("joint parent index"))?;
+            let status = state.as_mut_slice().get_mut(i).ok_or(Invalid("joint parent index"))?;
             if *status == 2 { break; }
             if *status == 1 { return Err(Invalid("cyclic joint parents")); }
             *status = 1;
@@ -935,10 +935,10 @@ fn joint_order<'a>(joints: &[JointDef<'_>], alloc: Alloc<'a>) -> Result<Scratch<
                 Some(p) => i = idx(p),
             }
         }
-        let path = order.get_mut(base..).ok_or(Invalid("joint path"))?;
+        let path = order.as_mut_slice().get_mut(base..).ok_or(Invalid("joint path"))?;
         path.reverse();
         for &v in path.iter() {
-            *at_mut(&mut state, v)? = 2;
+            *at_mut(state.as_mut_slice(), v)? = 2;
         }
     }
     Ok(order)
@@ -955,7 +955,7 @@ fn compute_arm_drop_skin_matrices<'a>(
         push(&mut world, [0.0; 16])?;
     }
     let order = joint_order(joints, alloc)?;
-    for &i in order.iter() {
+    for &i in order.as_slice().iter() {
         let j = joints.get(i).ok_or(Invalid("joint index"))?;
         let name = j.name();
         let mut rot = j.rotation;
@@ -965,14 +965,14 @@ fn compute_arm_drop_skin_matrices<'a>(
         }
         let local = mat4_from_trs(j.translation, rot, j.scale);
         let transform = match j.parent {
-            Some(p) => mat4_mul(at(&world, idx(p))?, local),
+            Some(p) => mat4_mul(at(world.as_slice(), idx(p))?, local),
             None => local,
         };
-        *at_mut(&mut world, i)? = transform;
+        *at_mut(world.as_mut_slice(), i)? = transform;
     }
 
     let mut skin = Scratch::new(alloc);
-    for (&transform, joint) in world.iter().zip(joints) {
+    for (&transform, joint) in world.as_slice().iter().zip(joints) {
         let m = mat4_mul(transform, joint.inverse_bind.map(f64::from));
         if m.iter().any(|x| !x.is_finite()) { return Err(Invalid("invalid arm skin matrix")); }
         push(&mut skin, m)?;

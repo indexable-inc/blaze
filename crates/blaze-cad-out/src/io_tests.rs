@@ -1,10 +1,6 @@
 //! Round-trip, validation, error-handling, and determinism tests for STEP AP214, 3MF OPC ZIP,
 //! Wavefront OBJ read/write, Binary+ASCII STL reader, and 1200×900 4-View Blueprint SVG.
 
-use std::string::String;
-use std::vec;
-use std::vec::Vec as StdVec;
-
 use blaze_cad_mesh::geom::P3;
 use blaze_cad_mesh::{
     CheckOpts, MaterialRole, Mesh, MeshLimits, PartId, Soup, Twins, Verified, WeldOpts, check, mass_properties, weld,
@@ -99,12 +95,13 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     // An omitted material uses glTF defaults. Explicit indices still refer to the file palette.
     let json = core::str::from_utf8(&bytes[20..20 + blaze_int::idx(json_len)]).unwrap();
     assert!(!json.contains("\"alphaMode\":\"BLEND\""));
-    let mut bad_tangent = bytes.to_vec();
+    let copy = || crate::guard(with alloc = heap() { bytes.try_clone_in() }.expect("copy GLB"), heap());
+    let mut bad_tangent = copy();
     bad_tangent[at + 12..at + 16].fill(0);
     assert!(matches!(discard(read_glb(&bad_tangent, opts)), Err(GlbReadError::BadMesh { .. })));
     let material_key = "\"material\":";
     let material_at = 20 + json.find(material_key).unwrap();
-    let mut implicit = bytes.to_vec();
+    let mut implicit = copy();
     implicit[material_at + 1] = b'X';
     let implicit = crate::guard(read_glb(&implicit, opts).unwrap(), heap());
     assert_eq!(implicit.materials.len(), 2);
@@ -112,7 +109,7 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     assert_eq!(implicit.materials[0].metallic, 0.0);
     assert_eq!(implicit.materials[1].metallic, 1.0);
     assert_eq!(implicit.materials[1].textures, MaterialTextures::NONE);
-    let mut bad_index = bytes.to_vec();
+    let mut bad_index = copy();
     bad_index[material_at + material_key.len()] = b'1';
     assert!(matches!(discard(read_glb(&bad_index, opts)), Err(GlbReadError::OutOfRange { .. })));
 
@@ -120,19 +117,19 @@ fn glb_nonuniform_grid_preserves_tangent_frame_and_linear_rgba() {
     let key = "\"scale\":[";
     let first = json.rfind(key).unwrap() + key.len();
     let end = first + json[first..].find(',').unwrap();
-    let mut reflected = bytes.to_vec();
+    let mut reflected = copy();
     reflected[20 + first..20 + end].fill(b' ');
     reflected[20 + first..22 + first].copy_from_slice(b"-1");
     let reflected = crate::guard(read_glb(&reflected, opts).unwrap(), heap());
     assert_eq!(reflected.parts.len(), 2);
     assert!(reflected.world_matrix(1).det() < 0.0);
 
-    let mut unsupported = bytes.to_vec();
+    let mut unsupported = copy();
     let extension = json.rfind("KHR_mesh_quantization").unwrap();
     unsupported[20 + extension] = b'X';
     assert!(matches!(discard(read_glb(&unsupported, opts)), Err(GlbReadError::InvalidStructure { .. })));
 
-    let mut invalid = bytes.to_vec();
+    let mut invalid = copy();
     let factor = "\"roughnessFactor\":";
     invalid[20 + json.find(factor).unwrap() + factor.len()] = b'2';
     assert!(matches!(discard(read_glb(&invalid, opts)), Err(GlbReadError::InvalidStructure { .. })));
@@ -357,13 +354,13 @@ fn step_refuses_invalid_inputs() {
 // 2. 3MF OPC ZIP + XML (Multi-Part & AMS Colors)
 // =========================================================================
 
-struct ZipDecodedEntry {
-    name: String,
-    data: StdVec<u8>,
+struct ZipDecodedEntry<'a> {
+    name: &'a str,
+    data: blaze_own::Vec<u8, Alloc<'static>>,
 }
 
 /// Independent strict ZIP reader verifying LFH, CDH, EOCD, fixed DOS timestamps == 0, and CRC-32.
-fn parse_and_verify_zip(zip: &[u8]) -> StdVec<ZipDecodedEntry> {
+fn parse_and_verify_zip(zip: &[u8]) -> [ZipDecodedEntry<'_>; 3] {
     assert!(zip.len() >= 22, "ZIP too short for EOCD");
     let eocd = zip.len() - 22;
     assert_eq!(u32::from_le_bytes([zip[eocd], zip[eocd + 1], zip[eocd + 2], zip[eocd + 3]]), 0x0605_4b50);
@@ -372,9 +369,9 @@ fn parse_and_verify_zip(zip: &[u8]) -> StdVec<ZipDecodedEntry> {
     let cd_off = usize::try_from(u32::from_le_bytes([zip[eocd + 16], zip[eocd + 17], zip[eocd + 18], zip[eocd + 19]])).unwrap();
     assert_eq!(cd_off + cd_size, eocd, "CD must end exactly at EOCD");
 
-    let mut out = StdVec::new();
+    assert_eq!(total_entries, 3, "3MF archive entry count");
     let mut cd_pos = cd_off;
-    for _ in 0..total_entries {
+    let out = core::array::from_fn(|_| {
         assert_eq!(u32::from_le_bytes([zip[cd_pos], zip[cd_pos + 1], zip[cd_pos + 2], zip[cd_pos + 3]]), 0x0201_4b50);
         let method = u16::from_le_bytes([zip[cd_pos + 10], zip[cd_pos + 11]]);
         let mod_time = u16::from_le_bytes([zip[cd_pos + 12], zip[cd_pos + 13]]);
@@ -397,25 +394,24 @@ fn parse_and_verify_zip(zip: &[u8]) -> StdVec<ZipDecodedEntry> {
         assert_eq!(&zip[lfh_off + 30..lfh_off + 30 + lfh_name_len], name.as_bytes());
         let payload = &zip[lfh_off + 30 + lfh_name_len..lfh_off + 30 + lfh_name_len + comp_len];
 
-        let decoded: StdVec<u8> = match method {
-            0 => payload.to_vec(),
+        let mut decoded = blaze_own::Vec::new_in(heap());
+        match method {
+            0 => decoded.try_extend_from_slice(payload).expect("copy ZIP entry"),
             8 => {
-                let mut buf = blaze_own::Vec::new_in(heap());
                 inflate(
                     payload,
                     InflateLimits { most_out: 1 << 24, most_ratio: MAX_RATIO, most_header: 0 },
                     heap(),
-                    &mut buf,
+                    &mut decoded,
                 )
                 .expect("inflate ZIP entry");
-                buf.as_slice().to_vec()
             }
             other => panic!("unexpected ZIP compression method {other}"),
         };
         assert_eq!(decoded.len(), uncomp_len, "uncompressed length mismatch for {name}");
         assert_eq!(crc32(&decoded), want_crc, "CRC-32 mismatch for {name}");
-        out.push(ZipDecodedEntry { name: String::from(name), data: decoded });
-    }
+        ZipDecodedEntry { name, data: decoded }
+    });
     assert_eq!(cd_pos, eocd, "extra bytes in CD");
     out
 }
@@ -678,7 +674,7 @@ fn stl_reader_rejects_corrupt_and_oversized() {
         discard(read_stl_binary(b"short", stl_read_opts(StlUnit::Metres))),
         Err(StlReadError::Truncated { want: 84, got: 5 })
     ));
-    let mut bad_len = vec![0u8; 84];
+    let mut bad_len = [0u8; 84];
     bad_len[80..84].copy_from_slice(&5u32.to_le_bytes());
     assert_eq!(
         discard(read_stl_binary(&bad_len, stl_read_opts(StlUnit::Metres))).unwrap_err(),

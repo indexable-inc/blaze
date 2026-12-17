@@ -58,16 +58,16 @@ fn exercise_buffer_exclusion(mut buffer: MetalBuffer, other: MetalBuffer) {
     assert_eq!(second, expected);
     drop(first);
     // An empty guard owns no reservation and must leave the live reader intact.
-    assert!(buffer.borrow_mut_slice::<u32>().is_empty());
+    assert!(buffer.borrow_mut_slice::<u32>().as_ref().is_empty());
     assert!(buffer.check_gpu_bind().is_err());
     assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
     drop(second);
     let mut writer = buffer.borrow_mut_slice::<u32>();
-    writer[1..].copy_from_slice(&[9]);
+    writer.as_mut()[1..].copy_from_slice(&[9]);
     assert_eq!(writer, [7, 9]);
-    assert_eq!(&writer[..1], &[7]);
+    assert_eq!(&writer.as_ref()[..1], &[7]);
     assert!(buffer.borrow_slice::<u32>().is_empty());
-    assert!(buffer.borrow_mut_slice::<u32>().is_empty());
+    assert!(buffer.borrow_mut_slice::<u32>().as_ref().is_empty());
     assert!(buffer.try_borrow_slice::<u32>().is_err());
     assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
     assert!(buffer.check_gpu_bind().is_err());
@@ -136,7 +136,7 @@ fn async_command_refuses_unscoped_write() -> Result<(), SiliconError> {
     command.bind(&buffer)?;
     assert!(buffer.try_as_mut_slice::<u32>().is_err());
     assert!(buffer.as_mut_slice::<u32>().is_empty());
-    assert!(buffer.borrow_mut_slice::<u32>().is_empty());
+    assert!(buffer.borrow_mut_slice::<u32>().as_ref().is_empty());
     Ok(())
 }
 
@@ -1668,7 +1668,7 @@ kernel void silicon_saxpy(
 
         fn remove(&mut self) -> Result<(), ErrorMsg> {
             if let Some(path) = &self.path {
-                objc::remove_test_archive(path.as_str(), self.archive.as_deref())?;
+                objc::remove_test_archive(path.as_str(), self.archive.as_ref().map(ErrorMsg::as_str))?;
                 self.path = None;
             }
             Ok(())
@@ -1684,7 +1684,7 @@ kernel void silicon_saxpy(
     #[test]
     fn bstd_gpu_metal_binary_archive_cold_warm_e2e_live() {
         let mut dir = ArchiveDir::create();
-        let path = dir.path.as_deref().expect("created archive directory");
+        let path = dir.path.as_ref().expect("created archive directory").as_str();
         let cache = MetalPipelineCache::new(path, MetalLanguageVersion::V2_4)
             .expect("configure binary archive cache");
         let open = || MetalGpuBackend::open(config(3 * BUFFER_BYTES, Some(cache)))
@@ -1696,7 +1696,7 @@ kernel void silicon_saxpy(
             let device = backend.device().info();
             let path = cache.archive_path(spec.msl_source, spec.entry_name, device.name.as_str())
                 .expect("derive binary archive path");
-            assert!(path.ends_with(".metallib"));
+            assert!(path.as_str().ends_with(".metallib"));
             dir.archive = Some(path);
             let stats = backend.register_msl_kernel(&spec).expect("cold pipeline").expect("cache stats");
             assert!(!stats.cache_hit);
@@ -1706,7 +1706,7 @@ kernel void silicon_saxpy(
             run_saxpy(&backend, &kernel);
             stats.archive_bytes
         };
-        let archive = dir.archive.as_deref().expect("recorded archive path");
+        let archive = dir.archive.as_ref().expect("recorded archive path").as_str();
         let file_size = objc::posix_file_size(archive)
             .unwrap_or_else(|err| panic!("read archive size: {}", err.as_str()));
         assert_eq!(file_size, archive_bytes);

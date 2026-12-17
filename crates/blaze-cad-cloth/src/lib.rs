@@ -80,6 +80,12 @@ impl<'a, T> Scratch<'a, T> {
         LinearGuard::dismiss(self.0).0
     }
 
+    /// Export a completed column while keeping its original teardown grant.
+    fn into_guarded(self) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>> {
+        let (values, grant) = LinearGuard::dismiss(self.0);
+        LinearGuard::new(values, move |values| values.drop_with(grant))
+    }
+
     fn as_slice(&self) -> &[T] {
         self.0.0.as_slice()
     }
@@ -115,18 +121,12 @@ impl<'a, T> Scratch<'a, T> {
         let (values, grant) = &mut *self.0;
         with alloc = *grant { values.try_extend_from_slice(src) }
     }
-}
 
-impl<T> core::ops::Deref for Scratch<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
+    fn len(&self) -> usize {
+        self.0.0.len()
     }
-}
 
-impl<T> core::ops::DerefMut for Scratch<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
+    fn as_mut_slice(&mut self) -> &mut [T] {
         self.0.0.as_mut_slice()
     }
 }
@@ -196,24 +196,16 @@ fn trunc_i64(value: f64) -> i64 {
 }
 
 /// Byte sink shared by the SVG and glTF writers. Preserve the first allocation error.
-struct BytePut<B> {
-    buf: B,
+struct BytePut<'a> {
+    buf: Scratch<'a, u8>,
     failed: Option<AllocFailure>,
 }
 
-impl<'a> BytePut<Vec<u8, Alloc<'a>>> {
+impl<'a> BytePut<'a> {
     fn new(alloc: Alloc<'a>) -> Self {
-        Self { buf: Vec::new_in(alloc), failed: None }
-    }
-}
-
-impl<'a> BytePut<Scratch<'a, u8>> {
-    fn scratch(alloc: Alloc<'a>) -> Self {
         Self { buf: Scratch::new(alloc), failed: None }
     }
-}
 
-impl<B: Push<u8>> BytePut<B> {
     fn push_str(&mut self, s: &str) {
         if self.failed.is_some() {
             return;
@@ -227,7 +219,7 @@ impl<B: Push<u8>> BytePut<B> {
     }
 }
 
-impl<B: Push<u8>> blaze_text::Put for BytePut<B> {
+impl blaze_text::Put for BytePut<'_> {
     fn put_str(&mut self, text: &str) {
         self.push_str(text);
     }

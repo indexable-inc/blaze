@@ -971,7 +971,7 @@ impl ReadCtx<'_, '_> {
         // Each group shares one vertex buffer. Mixed accessors require a fresh base per primitive.
         for group in prims.chunks(if shared { prims.len() } else { 1 }) {
             let prim = group.first().ok_or(empty)?;
-            let base_vertex = count32(vecs.positions.len())?;
+            let base_vertex = count32(vecs.positions.as_slice().len())?;
             let pos = self.accessor(prim.position)?;
             let nv = pos.count;
             let vertex_bytes = 24 + if all_uv { 8 } else { 0 } + if all_tan { 16 } else { 0 }
@@ -1101,7 +1101,7 @@ impl ReadCtx<'_, '_> {
             }
         }
         if !all_norm {
-            synthesize_normals(&vecs.positions, &vecs.triangles, self.scratch, &mut vecs.normals)?;
+            synthesize_normals(vecs.positions.as_slice(), vecs.triangles.as_slice(), self.scratch, &mut vecs.normals)?;
         }
 
         Mesh::new(columns).map_err(GlbReadError::Shape)

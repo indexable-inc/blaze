@@ -1,13 +1,11 @@
 use core::fmt;
-use std::vec;
-use std::vec::Vec as StdVec;
 
 use blaze_cad::{Model, ModelOpts, PartOpts};
 use blaze_cad_field::BoxOpts;
 use blaze_cad_mesh::{CheckOpts, Columns, MaterialRole, MeshLimits, MeshView, PartId, check as verify_mesh};
 use blaze_cad_out::decode_png;
 use blaze_math::Mat3;
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, testing::every_failure};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::Vec, testing::every_failure};
 use blaze_text::Shown;
 use blaze_units::Length;
 
@@ -49,17 +47,30 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
-fn on_heap<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T) -> LinearGuard<T, impl FnOnce(T)> {
-    LinearGuard::new(value, |item| item.drop_with(heap()))
+type HeapGuard<T> = LinearGuard<T, fn(T)>;
+
+fn on_heap<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T) -> HeapGuard<T> {
+    LinearGuard::new(value, |item: T| item.drop_with(heap()))
 }
 
-#[derive(Default)]
 struct TestMesh {
-    positions: StdVec<[f32; 3]>,
-    normals: StdVec<[f32; 3]>,
-    triangles: StdVec<[u32; 3]>,
-    parts: StdVec<PartId>,
-    roles: StdVec<MaterialRole>,
+    positions: HeapGuard<Vec<[f32; 3]>>,
+    normals: HeapGuard<Vec<[f32; 3]>>,
+    triangles: HeapGuard<Vec<[u32; 3]>>,
+    parts: HeapGuard<Vec<PartId>>,
+    roles: HeapGuard<Vec<MaterialRole>>,
+}
+
+impl Default for TestMesh {
+    fn default() -> Self {
+        Self {
+            positions: on_heap(Vec::new()),
+            normals: on_heap(Vec::new()),
+            triangles: on_heap(Vec::new()),
+            parts: on_heap(Vec::new()),
+            roles: on_heap(Vec::new()),
+        }
+    }
 }
 
 impl TestMesh {
@@ -89,8 +100,8 @@ impl TestMesh {
     fn add_hexahedron(&mut self, verts: [[f32; 3]; 8], part: u32, role: u32) {
         let base = u32::try_from(self.positions.len()).expect("fixture vertex index");
         for v in verts {
-            self.positions.push(v);
-            self.normals.push([0.0, 0.0, 1.0]);
+            push(heap(), &mut self.positions, v).expect("fixture positions");
+            push(heap(), &mut self.normals, [0.0, 0.0, 1.0]).expect("fixture normals");
         }
         // Outward-facing CCW triangles for all 6 faces.
         let tris = [
@@ -114,9 +125,9 @@ impl TestMesh {
             [1, 6, 5],
         ];
         for t in tris {
-            self.triangles.push([base + t[0], base + t[1], base + t[2]]);
-            self.parts.push(PartId(part));
-            self.roles.push(MaterialRole(role));
+            push(heap(), &mut self.triangles, [base + t[0], base + t[1], base + t[2]]).expect("fixture triangles");
+            push(heap(), &mut self.parts, PartId(part)).expect("fixture parts");
+            push(heap(), &mut self.roles, MaterialRole(role)).expect("fixture roles");
         }
     }
 
@@ -138,15 +149,15 @@ impl TestMesh {
             let mut push_quad = |q: [[f32; 3]; 4], n: [f32; 3]| {
                 let b = u32::try_from(mesh.positions.len()).expect("fixture vertex index");
                 for v in q {
-                    mesh.positions.push(v);
-                    mesh.normals.push(n);
+                    push(heap(), &mut mesh.positions, v).expect("fixture positions");
+                    push(heap(), &mut mesh.normals, n).expect("fixture normals");
                 }
-                mesh.triangles.push([b, b + 1, b + 2]);
-                mesh.triangles.push([b, b + 2, b + 3]);
-                mesh.parts.push(PartId(part));
-                mesh.parts.push(PartId(part));
-                mesh.roles.push(MaterialRole(role));
-                mesh.roles.push(MaterialRole(role));
+                push(heap(), &mut mesh.triangles, [b, b + 1, b + 2]).expect("fixture triangles");
+                push(heap(), &mut mesh.triangles, [b, b + 2, b + 3]).expect("fixture triangles");
+                push(heap(), &mut mesh.parts, PartId(part)).expect("fixture parts");
+                push(heap(), &mut mesh.parts, PartId(part)).expect("fixture parts");
+                push(heap(), &mut mesh.roles, MaterialRole(role)).expect("fixture roles");
+                push(heap(), &mut mesh.roles, MaterialRole(role)).expect("fixture roles");
             };
 
             if !has(cx, cy, cz - 1) {
@@ -191,7 +202,7 @@ impl TestMesh {
 /// - vertical stem: x=0..10mm, y=0..20mm, z=0..30mm
 /// - horizontal cantilevered arm: x=10..40mm, y=0..20mm, z=20..30mm (huge unsupported flat ceiling at z=20!)
 fn inverted_l_bracket() -> TestMesh {
-    let cells = vec![
+    let cells = [
         // vertical stem (3 cells tall, 1 cell wide, 2 deep)
         (0, 0, 0),
         (0, 1, 0),
@@ -289,8 +300,8 @@ fn unused_vertex_cannot_lift_the_part_or_shrink_its_heatmap() {
     let opts = HeatmapOpts { width: 64, height: 64, .. };
     let faces = on_heap(classify_faces(mesh.view(), x1c_pla(), heap(), heap()).expect("cube faces"));
     let before = on_heap(render_heatmap_rgba(mesh.view(), &faces, opts, heap(), heap()).expect("cube"));
-    mesh.positions.push([1e20, 0.0, -1.0]);
-    mesh.normals.push([0.0, 0.0, 1.0]);
+    push(heap(), &mut mesh.positions, [1e20, 0.0, -1.0]).expect("fixture positions");
+    push(heap(), &mut mesh.normals, [0.0, 0.0, 1.0]).expect("fixture normals");
     let report = audit_dfm(mesh.view(), x1c_pla(), heap()).expect("indexed cube");
     assert!(report.build_volume.fits_volume);
     assert_eq!(report.stability.bed_contact_faces, 2);
@@ -417,7 +428,7 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
     assert_eq!(planted.floating_islands.severity, DfmSeverity::Pass);
 
     // 2) Single watertight manifold upside-down J-hook whose hanging tip starts in mid-air at z = 10 mm!
-    let jhook_cells = vec![
+    let jhook_cells = [
         // main column x=0, z=0..3
         (0, 0, 0),
         (0, 0, 1),
@@ -441,8 +452,15 @@ fn check4_planted_floating_island_and_hanging_jhook_caught() {
 fn check5_bridge_span_vs_unsupported_flat_ceiling() {
     // 1) Short 10 mm bridge between two pillars (PLA max bridge = 25 mm -> Pass).
     let arch = |right: i16| {
-        let mut cells = vec![(0, 0, 0), (0, 0, 1), (0, 0, 2), (right, 0, 0), (right, 0, 1), (right, 0, 2)];
-        cells.extend((1..right).map(|x| (x, 0, 2)));
+        let mut cells = on_heap(Vec::new());
+        for x in [0, right] {
+            for z in 0..=2 {
+                push(heap(), &mut cells, (x, 0, z)).expect("arch pillar");
+            }
+        }
+        for x in 1..right {
+            push(heap(), &mut cells, (x, 0, 2)).expect("arch span");
+        }
         TestMesh::from_voxels_mm(&cells, 10.0, 10.0, 10.0, 0, 0)
     };
     let short_arch = arch(2);

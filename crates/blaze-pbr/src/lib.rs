@@ -22,9 +22,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod bloom;
 pub mod brdf;
 pub mod cc0;
@@ -272,7 +269,7 @@ mod tests {
             let u1 = (f64::from(i) + 0.5) / 16.0;
             let x = f64::from(i) * 0.6180339887;
             // The sample index is nonnegative, so floor equals truncation.
-            let u2 = x - x.floor();
+            let u2 = x - core::f64::math::floor(x);
             let ls = sample_ggx_vndf(v, n, t, b, 0.05, 0.0, u1, u2);
             let lr = sample_ggx_vndf(v, n, t, b, 0.65, 0.0, u1, u2);
             dot_smooth += ls.dot(mirror);

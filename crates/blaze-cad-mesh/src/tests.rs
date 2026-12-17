@@ -25,11 +25,9 @@
 //!   size and increasing in switch distance.
 
 use core::fmt;
-use std::collections::BTreeMap;
-use std::{format, string::String, vec, vec::Vec as StdVec};
 
 use blaze_int::idx;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use crate::vecs::guard;
 use blaze_sim::{Broken, Config, NoPlant, Planted, Tape, check, controls};
 
@@ -42,16 +40,80 @@ fn heap() -> Alloc<'static> {
 }
 
 fn harness(e: impl fmt::Debug) -> Broken<MeshBroken> {
-    Broken::Harness(format!("{e:?}"))
+    let mut text = Default::default();
+    fmt::write(&mut text, format_args!("{e:?}")).expect("format harness failure");
+    Broken::Harness(text)
 }
 
-#[derive(Clone, PartialEq, Debug)]
+// Persistent fixtures need a nameable teardown function. All use the same test heap.
+type Fixture<T> = LinearGuard<T, fn(T)>;
+type Buffer<T> = Fixture<cap::Vec<T>>;
+
+fn fixture<T: DropWith<Alloc<'static>>>(#[blaze::consumes] value: T) -> Fixture<T> {
+    LinearGuard::new(value, |v: T| v.drop_with(heap()))
+}
+
+fn buffer<T>(values: impl IntoIterator<Item = T>) -> Buffer<T> {
+    let items = values.into_iter();
+    with alloc = heap() {
+        let mut out = fixture(cap::Vec::with_capacity(items.size_hint().0));
+        for item in items {
+            out.push(item);
+        }
+        out
+    }
+}
+
+fn copies<T: Copy>(value: T, len: usize) -> Buffer<T> {
+    with alloc = heap() { fixture(cap::Vec::from_elem(value, len)) }
+}
+
+fn set<T: Ord>(items: impl IntoIterator<Item = T>) -> Fixture<cap::BTreeSet<T>> {
+    let mut out = fixture(cap::BTreeSet::new());
+    with alloc = heap() {
+        for item in items {
+            out.insert(item);
+        }
+    };
+    out
+}
+
+fn entry<K: Ord + Copy, V>(map: &mut cap::BTreeMap<K, V>, key: K, init: impl FnOnce() -> V) -> &mut V {
+    if map.get(&key).is_none() {
+        let previous = with alloc = heap() { map.insert(key, init()) };
+        assert!(previous.is_none());
+    }
+    map.get_mut(&key).expect("inserted test entry")
+}
+
+struct Message(Fixture<cap::String>);
+
+impl fmt::Write for Message {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = heap() { self.0.push_str(text) };
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.0.as_str(), f)
+    }
+}
+
+fn message(args: fmt::Arguments<'_>) -> Message {
+    let mut out = Message(fixture(cap::String::new()));
+    fmt::write(&mut out, args).expect("format oracle failure");
+    out
+}
+
+#[derive(Debug)]
 enum MeshBroken {
-    Rejected { what: &'static str, why: String },
+    Rejected { what: &'static str, why: Message },
     Accepted { defect: &'static str },
-    WrongDefect { defect: &'static str, got: String },
+    WrongDefect { defect: &'static str, got: Message },
     MassWrong { what: &'static str, got: f64, want: f64 },
-    NotVerified { what: &'static str, why: String },
+    NotVerified { what: &'static str, why: Message },
     OverTarget { got: u32, target: u32 },
     OverError { got: f64, target: f64 },
     CornerLost { at: P3 },
@@ -59,25 +121,25 @@ enum MeshBroken {
     VolumeOverBound { change: f64, bound: f64 },
     OrderDependent { what: &'static str },
     NotPermutation { what: &'static str },
-    NotPartition { why: String },
+    NotPartition { why: Message },
     OverCap { cluster: usize, vertices: u32, triangles: u32 },
-    BoundsWrong { cluster: usize, why: String },
+    BoundsWrong { cluster: usize, why: Message },
     QuantOutOfBound { vertex: usize, axis: usize, error: f64, bound: f64 },
     OctOutOfBound { bits: u32, error: f64, bound: f64 },
     HullMissing { point: usize, height: f64, tolerance: f64 },
-    HullWrong { why: String },
+    HullWrong { why: Message },
     PieceMissing { vertex: usize },
-    LodWrong { why: String },
-    WeldWrong { why: String },
-    ShadeWrong { why: String },
-    MeshDiffers { why: String },
+    LodWrong { why: Message },
+    WeldWrong { why: Message },
+    ShadeWrong { why: Message },
+    MeshDiffers { why: Message },
     RecomputedWrong { recomputed: usize, changed: usize },
     FarVertex { vertex: usize, value: f64, bound: f64 },
     TooDense { what: &'static str, got: u64, bound: u64 },
     GridWrong { at: D3, got: f64, want: f64, bound: f64 },
     UvChartsOverlap { chart_a: usize, chart_b: usize, gap: f64, want: f64 },
-    UvTangentWrong { vertex: usize, why: String },
-    UvWrong { why: String },
+    UvTangentWrong { vertex: usize, why: Message },
+    UvWrong { why: Message },
 }
 
 impl fmt::Display for MeshBroken {
@@ -86,43 +148,125 @@ impl fmt::Display for MeshBroken {
     }
 }
 
-blaze_sim::plants! {
-    impl DecimatePlant breaks MeshBroken {
-        None,
-        CrossCrease => MeshBroken::CornerLost { .. } | MeshBroken::NotVerified { .. },
-        TieByInsertion => MeshBroken::OrderDependent { .. },
-        MovedOnly => MeshBroken::TooDense { .. },
-        MeasuresEverything => MeshBroken::TooDense { .. },
+impl blaze_sim::Plant<MeshBroken> for DecimatePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[
+        Self::CrossCrease,
+        Self::TieByInsertion,
+        Self::MovedOnly,
+        Self::MeasuresEverything,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::CrossCrease => "CrossCrease",
+            Self::TieByInsertion => "TieByInsertion",
+            Self::MovedOnly => "MovedOnly",
+            Self::MeasuresEverything => "MeasuresEverything",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::CrossCrease => blaze_sim::Expect::new(
+                stringify!(MeshBroken::CornerLost { .. } | MeshBroken::NotVerified { .. }),
+                |broken| matches!(broken, MeshBroken::CornerLost { .. } | MeshBroken::NotVerified { .. }),
+            ),
+            Self::TieByInsertion => blaze_sim::Expect::new(
+                stringify!(MeshBroken::OrderDependent { .. }),
+                |broken| matches!(broken, MeshBroken::OrderDependent { .. }),
+            ),
+            Self::MovedOnly => blaze_sim::Expect::new(
+                stringify!(MeshBroken::TooDense { .. }),
+                |broken| matches!(broken, MeshBroken::TooDense { .. }),
+            ),
+            Self::MeasuresEverything => blaze_sim::Expect::new(
+                stringify!(MeshBroken::TooDense { .. }),
+                |broken| matches!(broken, MeshBroken::TooDense { .. }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl ContourPlant breaks MeshBroken {
-        None,
-        KeyWithoutTolerance => MeshBroken::MeshDiffers { .. } | MeshBroken::RecomputedWrong { .. },
-        NoResidualTest => MeshBroken::TooDense { .. },
+impl blaze_sim::Plant<MeshBroken> for ContourPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::KeyWithoutTolerance, Self::NoResidualTest];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::KeyWithoutTolerance => "KeyWithoutTolerance",
+            Self::NoResidualTest => "NoResidualTest",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::KeyWithoutTolerance => blaze_sim::Expect::new(
+                stringify!(MeshBroken::MeshDiffers { .. } | MeshBroken::RecomputedWrong { .. }),
+                |broken| matches!(broken, MeshBroken::MeshDiffers { .. } | MeshBroken::RecomputedWrong { .. }),
+            ),
+            Self::NoResidualTest => blaze_sim::Expect::new(
+                stringify!(MeshBroken::TooDense { .. }),
+                |broken| matches!(broken, MeshBroken::TooDense { .. }),
+            ),
+        }
     }
 }
 
-blaze_sim::plants! {
-    impl UvPlant breaks MeshBroken {
-        None,
-        OverlapCharts => MeshBroken::UvChartsOverlap { .. },
-        SkipTangentOrtho => MeshBroken::UvTangentWrong { .. },
+impl blaze_sim::Plant<MeshBroken> for UvPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::OverlapCharts, Self::SkipTangentOrtho];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::OverlapCharts => "OverlapCharts",
+            Self::SkipTangentOrtho => "SkipTangentOrtho",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::OverlapCharts => blaze_sim::Expect::new(
+                stringify!(MeshBroken::UvChartsOverlap { .. }),
+                |broken| matches!(broken, MeshBroken::UvChartsOverlap { .. }),
+            ),
+            Self::SkipTangentOrtho => blaze_sim::Expect::new(
+                stringify!(MeshBroken::UvTangentWrong { .. }),
+                |broken| matches!(broken, MeshBroken::UvTangentWrong { .. }),
+            ),
+        }
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Meshes the tests own.
 
-#[derive(Clone, Debug, Default)]
 struct Built {
-    positions: StdVec<P3>,
-    normals: StdVec<P3>,
-    triangles: StdVec<[u32; 3]>,
-    parts: StdVec<PartId>,
-    roles: StdVec<MaterialRole>,
-    creases: StdVec<VertexPair>,
+    positions: Buffer<P3>,
+    normals: Buffer<P3>,
+    triangles: Buffer<[u32; 3]>,
+    parts: Buffer<PartId>,
+    roles: Buffer<MaterialRole>,
+    creases: Buffer<VertexPair>,
+}
+
+impl Default for Built {
+    fn default() -> Self {
+        Self {
+            positions: fixture(cap::Vec::new()),
+            normals: fixture(cap::Vec::new()),
+            triangles: fixture(cap::Vec::new()),
+            parts: fixture(cap::Vec::new()),
+            roles: fixture(cap::Vec::new()),
+            creases: fixture(cap::Vec::new()),
+        }
+    }
 }
 
 impl Built {
@@ -143,28 +287,39 @@ impl Built {
 
     fn of(view: &MeshView<'_>) -> Built {
         Built {
-            positions: view.positions().to_vec(),
-            normals: view.normals().to_vec(),
-            triangles: view.triangles().to_vec(),
-            parts: view.parts().to_vec(),
-            roles: view.roles().to_vec(),
-            creases: view.creases().to_vec(),
+            positions: buffer(view.positions().iter().copied()),
+            normals: buffer(view.normals().iter().copied()),
+            triangles: buffer(view.triangles().iter().copied()),
+            parts: buffer(view.parts().iter().copied()),
+            roles: buffer(view.roles().iter().copied()),
+            creases: buffer(view.creases().iter().copied()),
         }
     }
 }
 
-#[derive(Default)]
 struct SoupBuf {
-    corners: StdVec<[P3; 3]>,
-    parts: StdVec<PartId>,
-    roles: StdVec<MaterialRole>,
+    corners: Buffer<[P3; 3]>,
+    parts: Buffer<PartId>,
+    roles: Buffer<MaterialRole>,
+}
+
+impl Default for SoupBuf {
+    fn default() -> Self {
+        Self {
+            corners: fixture(cap::Vec::new()),
+            parts: fixture(cap::Vec::new()),
+            roles: fixture(cap::Vec::new()),
+        }
+    }
 }
 
 impl SoupBuf {
     fn push(&mut self, tri: [P3; 3], part: u32, role: u32) {
-        self.corners.push(tri);
-        self.parts.push(PartId(part));
-        self.roles.push(MaterialRole(role));
+        with alloc = heap() {
+            self.corners.push(tri);
+            self.parts.push(PartId(part));
+            self.roles.push(MaterialRole(role));
+        };
     }
 
     fn weld(&self, twins: Twins) -> Result<Built, Broken<MeshBroken>> {
@@ -242,14 +397,14 @@ fn mark_box_edges(mesh: &mut Built, lo: D3, hi: D3) {
         let x = f64::from(p[axis]);
         if x == lo[axis] || x == hi[axis] { Some(p[axis]) } else { None }
     };
-    let mut marks = StdVec::new();
-    for tri in &mesh.triangles {
+    let mut marks = fixture(cap::Vec::new());
+    for tri in mesh.triangles.iter() {
         for k in 0..3 {
             let (a, b) = (tri[k], tri[(k + 1) % 3]);
             let (p, q) = (mesh.positions[idx(a)], mesh.positions[idx(b)]);
             let shared = (0..3).filter(|&axis| at_bound(p, axis).is_some() && at_bound(p, axis) == at_bound(q, axis)).count();
             if shared >= 2 {
-                marks.push(VertexPair::new(VertexId(a), VertexId(b)));
+                with alloc = heap() { marks.push(VertexPair::new(VertexId(a), VertexId(b))) };
             }
         }
     }
@@ -276,7 +431,7 @@ fn cube(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
 fn icosphere(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
     let level = tape.int_in(0..=2u32, "icosphere level");
     let radius = *tape.pick(&[1.0f64, 2.5], "radius").unwrap_or(&1.0);
-    let t = (1.0 + 5.0f64.sqrt()) / 2.0;
+    let t = (1.0 + blaze_math::sqrt(5.0f64)) / 2.0;
     let v: [D3; 12] = [
         [-1.0, t, 0.0],
         [1.0, t, 0.0],
@@ -314,17 +469,17 @@ fn icosphere(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
         [9, 8, 1],
     ];
     let norm = |p: D3| scale(p, 1.0 / length(p));
-    let mut tris: StdVec<[D3; 3]> = faces.iter().map(|f| [norm(v[f[0]]), norm(v[f[1]]), norm(v[f[2]])]).collect();
+    let mut tris: Buffer<[D3; 3]> = buffer(faces.iter().map(|f| [norm(v[f[0]]), norm(v[f[1]]), norm(v[f[2]])]));
     for _ in 0..level {
-        let mut next = StdVec::new();
-        for [a, b, c] in tris {
+        let mut next = fixture(cap::Vec::new());
+        for &[a, b, c] in tris.iter() {
             let (ab, bc, ca) = (norm(add(a, b)), norm(add(b, c)), norm(add(c, a)));
-            next.extend([[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]);
+            with alloc = heap() { next.extend_from_slice(&[[a, ab, ca], [b, bc, ab], [c, ca, bc], [ab, bc, ca]]) };
         }
         tris = next;
     }
     let mut soup = SoupBuf::default();
-    for [a, b, c] in tris {
+    for &[a, b, c] in tris.iter() {
         let tri = if dot(tri_normal(a, b, c), add(add(a, b), c)) > 0.0 { [a, b, c] } else { [a, c, b] };
         soup.push([narrow(scale(tri[0], radius)), narrow(scale(tri[1], radius)), narrow(scale(tri[2], radius))], 0, 0);
     }
@@ -332,13 +487,13 @@ fn icosphere(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
 }
 
 /// `count` points on the sphere of `radius`, from directions drawn in the cube and normalised.
-fn sphere_points(tape: &Tape, count: usize, radius: f64) -> StdVec<P3> {
-    let mut out = StdVec::new();
+fn sphere_points(tape: &Tape, count: usize, radius: f64) -> Buffer<P3> {
+    let mut out = fixture(cap::Vec::new());
     while out.len() < count {
         let d = [tape.f64_in(-1.0..=1.0, "x"), tape.f64_in(-1.0..=1.0, "y"), tape.f64_in(-1.0..=1.0, "z")];
         let l = length(d);
         if l > 0.1 && l <= 1.0 {
-            out.push(narrow(scale(d, radius / l)));
+            with alloc = heap() { out.push(narrow(scale(d, radius / l))) };
         }
     }
     out
@@ -347,15 +502,15 @@ fn sphere_points(tape: &Tape, count: usize, radius: f64) -> StdVec<P3> {
 fn hull_mesh(points: &[P3]) -> Result<Built, Broken<MeshBroken>> {
     let hull = guard(convex_hull(points, HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() }).map_err(harness)?, heap());
     let mut mesh = Built {
-        positions: hull.points.to_vec(),
-        normals: vec![[0.0; 3]; hull.points.len()],
-        triangles: hull.triangles.to_vec(),
-        parts: vec![PartId(0); hull.triangles.len()],
-        roles: vec![MaterialRole(0); hull.triangles.len()],
-        creases: StdVec::new(),
+        positions: buffer(hull.points.iter().copied()),
+        normals: copies([0.0; 3], hull.points.len()),
+        triangles: buffer(hull.triangles.iter().copied()),
+        parts: copies(PartId(0), hull.triangles.len()),
+        roles: copies(MaterialRole(0), hull.triangles.len()),
+        creases: fixture(cap::Vec::new()),
     };
     let normals = guard(vertex_normals(&mesh.view()?, heap()).map_err(harness)?, heap());
-    mesh.normals = normals.to_vec();
+    mesh.normals = buffer(normals.iter().copied());
     Ok(mesh)
 }
 
@@ -396,31 +551,33 @@ fn solid(tape: &Tape) -> Result<(Built, f64), Broken<MeshBroken>> {
 fn permuted(tape: &Tape, mesh: &Built) -> Result<Built, Broken<MeshBroken>> {
     let n = mesh.positions.len();
     let t_count = mesh.triangles.len();
-    let mut new_of_old: StdVec<u32> = (0..u32::try_from(n).map_err(harness)?).collect();
+    let mut new_of_old: Buffer<u32> = buffer(0..u32::try_from(n).map_err(harness)?);
     for (i, j) in tape.vec(0..=2 * n, "vertex swaps", |tp| (tp.index(n, "vertex"), tp.index(n, "swapped with vertex"))) {
         new_of_old.swap(i, j);
     }
-    let mut order: StdVec<usize> = (0..t_count).collect();
+    let mut order: Buffer<usize> = buffer(0..t_count);
     for (i, j) in tape.vec(0..=2 * t_count, "triangle swaps", |tp| (tp.index(t_count, "triangle"), tp.index(t_count, "swapped with triangle"))) {
         order.swap(i, j);
     }
-    let mut turns = vec![0usize; t_count];
+    let mut turns = copies(0usize, t_count);
     for (t, k) in tape.vec(0..=t_count, "turns", |tp| (tp.index(t_count, "turned triangle"), 1 + tp.index(2, "turned by"))) {
         turns[t] = k;
     }
-    let mut out = Built { positions: vec![[0.0; 3]; n], normals: vec![[0.0; 3]; n], ..Built::default() };
+    let mut out = Built { positions: copies([0.0; 3], n), normals: copies([0.0; 3], n), ..Built::default() };
     for old in 0..n {
         out.positions[idx(new_of_old[old])] = mesh.positions[old];
         out.normals[idx(new_of_old[old])] = mesh.normals[old];
     }
-    for t in order {
+    for &t in order.iter() {
         let tri = mesh.triangles[t].map(|v| new_of_old[idx(v)]);
         let turn = turns[t];
-        out.triangles.push([tri[turn], tri[(turn + 1) % 3], tri[(turn + 2) % 3]]);
-        out.parts.push(mesh.parts[t]);
-        out.roles.push(mesh.roles[t]);
+        with alloc = heap() {
+            out.triangles.push([tri[turn], tri[(turn + 1) % 3], tri[(turn + 2) % 3]]);
+            out.parts.push(mesh.parts[t]);
+            out.roles.push(mesh.roles[t]);
+        };
     }
-    out.creases = mesh.creases.iter().map(|e| VertexPair::new(VertexId(new_of_old[e.lo().index()]), VertexId(new_of_old[e.hi().index()]))).collect();
+    out.creases = buffer(mesh.creases.iter().map(|e| VertexPair::new(VertexId(new_of_old[e.lo().index()]), VertexId(new_of_old[e.hi().index()]))));
     out.creases.sort_unstable();
     Ok(out)
 }
@@ -439,31 +596,32 @@ fn key(p: P3) -> Key {
 
 /// The positions where the features meet other than as a chain: crease marks, part and role
 /// borders and open edges counted per position, every count but 0 and 2.
-fn corners(mesh: &Built) -> StdVec<P3> {
-    let mut edges: BTreeMap<(Key, Key), StdVec<usize>> = BTreeMap::new();
+fn corners(mesh: &Built) -> Buffer<P3> {
+    let mut edges: Fixture<cap::BTreeMap<(Key, Key), Buffer<usize>>> = fixture(cap::BTreeMap::new());
     for (t, tri) in mesh.triangles.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (key(mesh.positions[idx(tri[k])]), key(mesh.positions[idx(tri[(k + 1) % 3])]));
-            edges.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(t);
+            let adjacent = entry(&mut edges, if a < b { (a, b) } else { (b, a) }, || fixture(cap::Vec::new()));
+            with alloc = heap() { adjacent.push(t) };
         }
     }
-    let mut marked = std::collections::BTreeSet::new();
-    for e in &mesh.creases {
+    let mut marked = fixture(cap::BTreeSet::new());
+    for e in mesh.creases.iter() {
         let (a, b) = (key(mesh.positions[e.lo().index()]), key(mesh.positions[e.hi().index()]));
-        marked.insert(if a < b { (a, b) } else { (b, a) });
+        with alloc = heap() { marked.insert(if a < b { (a, b) } else { (b, a) }) };
     }
-    let mut degree: BTreeMap<Key, u32> = BTreeMap::new();
-    for (edge, tris) in &edges {
+    let mut degree: Fixture<cap::BTreeMap<Key, u32>> = fixture(cap::BTreeMap::new());
+    for (edge, tris) in edges.iter() {
         let feature = tris.len() != 2
             || marked.contains(edge)
             || mesh.roles[tris[0]] != mesh.roles[tris[1]]
             || mesh.parts[tris[0]] != mesh.parts[tris[1]];
         if feature {
-            *degree.entry(edge.0).or_default() += 1;
-            *degree.entry(edge.1).or_default() += 1;
+            *entry(&mut degree, edge.0, || 0) += 1;
+            *entry(&mut degree, edge.1, || 0) += 1;
         }
     }
-    degree.into_iter().filter(|&(_, d)| d != 2).map(|(k, _)| [f32::from_bits(k[0]), f32::from_bits(k[1]), f32::from_bits(k[2])]).collect()
+    buffer(degree.iter().filter(|&(_, &d)| d != 2).map(|(k, _)| k.map(f32::from_bits)))
 }
 
 /// The closest point of triangle `abc` to `p` (C. Ericson, Real-Time Collision Detection, 5.1.5).
@@ -525,7 +683,7 @@ fn sample(tape: &Tape, mesh: &Built) -> D3 {
 fn verifier_accepts_generated_solids() {
     check(Config::cases(400), |tape| {
         let (mesh, _) = solid(tape)?;
-        verify(mesh.view()?).map_err(|e| Broken::Oracle(MeshBroken::Rejected { what: "generated solid", why: format!("{e:?}") }))?;
+        verify(mesh.view()?).map_err(|e| Broken::Oracle(MeshBroken::Rejected { what: "generated solid", why: message(format_args!("{e:?}")) }))?;
         Ok::<(), Broken<MeshBroken>>(())
     });
 }
@@ -535,13 +693,13 @@ fn verifier_names_planted_defects() {
     check(Config::cases(400), |tape| {
         let (mesh, _) = solid(tape)?;
         let defect = tape.below(3, "defect");
-        let mut bad = mesh.clone();
+        let mut bad = mesh;
         let (name, want): (&'static str, fn(&Defect) -> bool) = match defect {
             0 => {
                 let t = tape.index(bad.triangles.len(), "removed");
-                bad.triangles.remove(t);
-                bad.parts.remove(t);
-                bad.roles.remove(t);
+                bad.triangles.remove_shift(t);
+                bad.parts.remove_shift(t);
+                bad.roles.remove_shift(t);
                 ("removed triangle", |e| matches!(e, Defect::OpenEdge { .. }))
             }
             1 => {
@@ -567,7 +725,7 @@ fn verifier_names_planted_defects() {
         match verify(bad.view()?) {
             Ok(_) => Err(Broken::Oracle(MeshBroken::Accepted { defect: name })),
             Err(e) if want(&e) => Ok(()),
-            Err(e) => Err(Broken::Oracle(MeshBroken::WrongDefect { defect: name, got: format!("{e:?}") })),
+            Err(e) => Err(Broken::Oracle(MeshBroken::WrongDefect { defect: name, got: message(format_args!("{e:?}")) })),
         }
     });
 }
@@ -583,8 +741,8 @@ fn unused_positions_do_not_move_mass_or_cylindrical_uv_origins() {
     let mode = UvMode::Cylindrical { axis: UvAxis::Z, radius: Length::m(1.0), tile_size: Length::m(1.0) };
     let opts = ProjectUvOpts { mode, alloc: heap(), scratch: heap() };
     let projected = project_uvs(&mesh.view().unwrap(), opts).unwrap();
-    mesh.positions.push([1e20; 3]);
-    mesh.normals.push([0.0, 0.0, 1.0]);
+    with alloc = heap() { mesh.positions.push([1e20; 3]) };
+    with alloc = heap() { mesh.normals.push([0.0, 0.0, 1.0]) };
     let view = mesh.view().unwrap();
     assert_eq!(bounds(&view).max, [1e20; 3]);
     assert_eq!(measure::surface_bounds(&view).max, [1.0; 3]);
@@ -642,13 +800,13 @@ fn weld_is_order_free_and_exact() {
         let euler = 6 * idx(n * n) + 2;
         if first.positions.len() != euler || first.triangles.len() != 12 * idx(n * n) {
             return Err(Broken::Oracle(MeshBroken::WeldWrong {
-                why: format!("{} vertices and {} triangles, want {euler} and {}", first.positions.len(), first.triangles.len(), 12 * n * n),
+                why: message(format_args!("{} vertices and {} triangles, want {euler} and {}", first.positions.len(), first.triangles.len(), 12 * n * n)),
             }));
         }
-        let mut order: StdVec<usize> = (0..soup.corners.len()).collect();
+        let mut order: Buffer<usize> = buffer(0..soup.corners.len());
         tape.shuffle(&mut order, "soup order");
         let mut shuffled = SoupBuf::default();
-        for t in order {
+        for &t in order.iter() {
             let c = soup.corners[t];
             let turn = tape.index(3, "turn");
             shuffled.push([c[turn], c[(turn + 1) % 3], c[(turn + 2) % 3]], soup.parts[t].0, soup.roles[t].0);
@@ -663,7 +821,7 @@ fn weld_is_order_free_and_exact() {
         )
         .map_err(harness)?;
         if welded.duplicates != 1 || welded.degenerate != 1 {
-            return Err(Broken::Oracle(MeshBroken::WeldWrong { why: format!("{} duplicates, {} degenerate", welded.duplicates, welded.degenerate) }));
+            return Err(Broken::Oracle(MeshBroken::WeldWrong { why: message(format_args!("{} duplicates, {} degenerate", welded.duplicates, welded.degenerate)) }));
         }
         if MeshDigest::of(&welded.mesh.view()) != MeshDigest::of(&first.view()?) {
             return Err(Broken::Oracle(MeshBroken::OrderDependent { what: "weld" }));
@@ -683,15 +841,15 @@ fn shade_splits_box_normals_at_creases() {
         let view = shaded.view();
         let want = 6 * idx((n + 1) * (n + 1));
         if view.positions().len() != want {
-            return Err(Broken::Oracle(MeshBroken::ShadeWrong { why: format!("{} vertices, want {want}", view.positions().len()) }));
+            return Err(Broken::Oracle(MeshBroken::ShadeWrong { why: message(format_args!("{} vertices, want {want}", view.positions().len())) }));
         }
         for nrm in view.normals() {
             let axis = nrm.iter().filter(|x| x.abs() == 1.0).count() == 1 && nrm.iter().filter(|&&x| x == 0.0).count() == 2;
             if !axis {
-                return Err(Broken::Oracle(MeshBroken::ShadeWrong { why: format!("normal {nrm:?} is not an axis") }));
+                return Err(Broken::Oracle(MeshBroken::ShadeWrong { why: message(format_args!("normal {nrm:?} is not an axis")) }));
             }
         }
-        verify(view).map_err(|e| Broken::Oracle(MeshBroken::NotVerified { what: "shaded box", why: format!("{e:?}") }))?;
+        verify(view).map_err(|e| Broken::Oracle(MeshBroken::NotVerified { what: "shaded box", why: message(format_args!("{e:?}")) }))?;
         Ok(())
     });
 }
@@ -733,7 +891,7 @@ fn simplified(
     ) {
         Ok(out) => Ok(out),
         Err(DecimateError::LostProof(e)) => {
-            Err(Broken::Oracle(MeshBroken::NotVerified { what: "simplified", why: format!("{e:?}") }))
+            Err(Broken::Oracle(MeshBroken::NotVerified { what: "simplified", why: message(format_args!("{e:?}")) }))
         }
         Err(e) => Err(harness(e)),
     }
@@ -765,7 +923,7 @@ fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resu
     };
     let out = simplified(proof, target, plant)?;
     if out.verified().is_none() {
-        return Err(Broken::Oracle(MeshBroken::NotVerified { what: "simplified", why: String::from("no proof") }));
+        return Err(Broken::Oracle(MeshBroken::NotVerified { what: "simplified", why: message(format_args!("no proof")) }));
     }
     let output = Built::of(&out.mesh.view());
     let bound = out.error_bound.as_m();
@@ -810,8 +968,8 @@ fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resu
         }
     }
     // Every feature corner is still a vertex, where it was.
-    let have: std::collections::BTreeSet<Key> = output.positions.iter().map(|&p| key(p)).collect();
-    for c in corners(&input) {
+    let have = set(output.positions.iter().map(|&p| key(p)));
+    for &c in corners(&input).iter() {
         if !have.contains(&key(c)) {
             return Err(Broken::Oracle(MeshBroken::CornerLost { at: c }));
         }
@@ -852,15 +1010,15 @@ fn axis_planes(mesh: &Built) -> Option<usize> {
     if mesh.parts.iter().any(|&p| p != mesh.parts[0]) || mesh.roles.iter().any(|&r| r != mesh.roles[0]) {
         return None;
     }
-    let mut planes = std::collections::BTreeSet::new();
+    let mut planes = fixture(cap::BTreeSet::new());
     for t in 0..mesh.triangles.len() {
         let [a, b, c] = corners_of(mesh, t);
         let n = tri_normal(a, b, c);
-        let axes: StdVec<usize> = (0..3).filter(|&k| n[k] != 0.0).collect();
+        let axes: Buffer<usize> = buffer((0..3).filter(|&k| n[k] != 0.0));
         let &[k] = axes.as_slice() else {
             return None;
         };
-        planes.insert((k, n[k] > 0.0, a[k].to_bits()));
+        with alloc = heap() { planes.insert((k, n[k] > 0.0, a[k].to_bits())) };
     }
     Some(planes.len())
 }
@@ -878,7 +1036,7 @@ fn oracle_count(value: f64) -> Result<u64, Broken<MeshBroken>> {
 fn cylinder_mesh(r: f64, l: f64, m: u32, k: u32) -> Result<Built, Broken<MeshBroken>> {
     let ring = |i: u32, j: u32| -> D3 {
         let angle = core::f64::consts::TAU * f64::from(i % m) / f64::from(m);
-        [r * angle.cos(), r * angle.sin(), l * f64::from(j) / f64::from(k)]
+        [r * blaze_math::cos(angle), r * blaze_math::sin(angle), l * f64::from(j) / f64::from(k)]
     };
     let mut soup = SoupBuf::default();
     for i in 0..m {
@@ -911,8 +1069,8 @@ fn cylinder_simplifies_to_its_curvature_bound() {
         if out.error_bound.as_m() > t + 1e-9 {
             return Err(Broken::Oracle(MeshBroken::OverError { got: out.error_bound.as_m(), target: t }));
         }
-        let theta = 2.0 * (1.0 - t / r).acos();
-        let m = oracle_count((core::f64::consts::TAU / theta).ceil())?;
+        let theta = 2.0 * blaze_math::acos(1.0 - t / r);
+        let m = oracle_count(blaze_math::ceil(core::f64::consts::TAU / theta))?;
         let bound = 2 * (2 * m + 2 * (m - 2));
         let got = u64::from(out.mesh.view().triangle_count());
         if got > bound {
@@ -941,10 +1099,10 @@ fn half_tube_mesh(big: f64, small: f64, l: f64, m: u32, k: u32) -> Result<Built,
             return [rad, 0.0];
         }
         let a = core::f64::consts::PI * (1.0 + f64::from(i) / f64::from(m));
-        [rad * a.cos(), rad * a.sin()]
+        [rad * blaze_math::cos(a), rad * blaze_math::sin(a)]
     };
     // The profile in `(y, z)`, closed: the outer arc under the axis, a rim, the inner arc back.
-    let profile: StdVec<[f64; 2]> = (0..=m).map(|i| arc(big, i)).chain((0..=m).map(|i| arc(small, m - i))).collect();
+    let profile: Buffer<[f64; 2]> = buffer((0..=m).map(|i| arc(big, i)).chain((0..=m).map(|i| arc(small, m - i))));
     let n = profile.len();
     let along = |i: u32| l * f64::from(i) / f64::from(k);
     let mut soup = SoupBuf::default();
@@ -983,19 +1141,19 @@ fn half_tube_mesh(big: f64, small: f64, l: f64, m: u32, k: u32) -> Result<Built,
 /// (`half − round`) nearest it, moved `round` towards it.
 fn rounded_box_mesh(half: D3, round: f64, band: u32, middle: u32) -> Result<Built, Broken<MeshBroken>> {
     let core = [half[0] - round, half[1] - round, half[2] - round];
-    let coords = |a: usize| -> StdVec<f64> {
+    let coords = |a: usize| -> Buffer<f64> {
         let (c, e) = (core[a], half[a]);
-        let mut v = StdVec::new();
+        let mut v = fixture(cap::Vec::new());
         for i in 0..band {
-            v.push(-e + round * f64::from(i) / f64::from(band));
+            with alloc = heap() { v.push(-e + round * f64::from(i) / f64::from(band)) };
         }
         for i in 0..middle {
-            v.push(-c + 2.0 * c * f64::from(i) / f64::from(middle));
+            with alloc = heap() { v.push(-c + 2.0 * c * f64::from(i) / f64::from(middle)) };
         }
         for i in 0..band {
-            v.push(c + round * f64::from(i) / f64::from(band));
+            with alloc = heap() { v.push(c + round * f64::from(i) / f64::from(band)) };
         }
-        v.push(e);
+        with alloc = heap() { v.push(e) };
         v
     };
     let grid = [coords(0), coords(1), coords(2)];
@@ -1032,7 +1190,7 @@ fn rounded_box_mesh(half: D3, round: f64, band: u32, middle: u32) -> Result<Buil
 
 /// The most a chord of a circle of radius `r` may turn and stay within `t` of it.
 fn chord_angle(r: f64, t: f64) -> f64 {
-    2.0 * (1.0 - t / r).acos()
+    2.0 * blaze_math::acos(1.0 - t / r)
 }
 
 /// The corners simplification's maps may read per input triangle, per unit of
@@ -1094,7 +1252,7 @@ fn sagitta_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resul
     let seed = u64::from(tape.int_in(0..=1_000_000u32, "noise seed"));
     let (input, count, what) = if tape.coin("rounded box") {
         let (half, round) = ([1.0, 0.7, 0.4], 0.2);
-        let q = oracle_count((core::f64::consts::FRAC_PI_2 / chord_angle(round, t)).ceil())?;
+        let q = oracle_count(blaze_math::ceil(core::f64::consts::FRAC_PI_2 / chord_angle(round, t)))?;
         let mut mesh = rounded_box_mesh(half, round, 6, 4)?;
         if noisy_input {
             let core_box = [half[0] - round, half[1] - round, half[2] - round];
@@ -1105,8 +1263,8 @@ fn sagitta_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resul
         (mesh, 12 + 24 * q + 8 * q * q, "simplified rounded box")
     } else {
         let (big, small) = (1.0, 0.97);
-        let o = oracle_count((core::f64::consts::PI / chord_angle(big, t)).ceil())?;
-        let i = oracle_count((core::f64::consts::PI / chord_angle(small, t)).ceil())?;
+        let o = oracle_count(blaze_math::ceil(core::f64::consts::PI / chord_angle(big, t)))?;
+        let i = oracle_count(blaze_math::ceil(core::f64::consts::PI / chord_angle(small, t)))?;
         let mesh = if noisy_input {
             // 64 segments of about 0.049 on the outer arc; 20 rings of 0.05 along a length of 1.
             let mut mesh = half_tube_mesh(big, small, 1.0, 64, 20)?;
@@ -1123,7 +1281,7 @@ fn sagitta_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resul
     let proof = verify(input.view()?).map_err(harness)?;
     let out = simplified(proof, Target::Error(crate::geom::length_up(t)), plant)?;
     let t_out = out.mesh.view().triangle_count().max(1);
-    let budget = oracle_count(CORNER_BUDGET * f64::from(t_in) * (1.0 + (f64::from(t_in) / f64::from(t_out)).ln()))?;
+    let budget = oracle_count(CORNER_BUDGET * f64::from(t_in) * (1.0 + blaze_math::ln(f64::from(t_in) / f64::from(t_out))))?;
     if out.stats.corners > budget {
         return Err(Broken::Oracle(MeshBroken::TooDense { what: "corners read by simplification's maps", got: out.stats.corners, bound: budget }));
     }
@@ -1182,12 +1340,12 @@ fn lod_chain_levels() {
         let mut last: Option<(u32, blaze_units::Length)> = None;
         for (i, level) in chain.levels.iter().enumerate() {
             let view = level.mesh.view();
-            verify(view).map_err(|e| Broken::Oracle(MeshBroken::LodWrong { why: format!("level {i}: {e:?}") }))?;
+            verify(view).map_err(|e| Broken::Oracle(MeshBroken::LodWrong { why: message(format_args!("level {i}: {e:?}")) }))?;
             let count = view.triangle_count();
             if let Some((c, d)) = last {
                 if count >= c || level.switch_distance < d {
                     return Err(Broken::Oracle(MeshBroken::LodWrong {
-                        why: format!("level {i}: {count} triangles at {:?} after {c} at {d:?}", level.switch_distance),
+                        why: message(format_args!("level {i}: {count} triangles at {:?} after {c} at {d:?}", level.switch_distance)),
                     }));
                 }
             }
@@ -1228,7 +1386,7 @@ fn cluster_case(tape: &Tape, plant: impl Planted<ClusterPlant>) -> Result<(), Br
     let view = mesh.view()?;
     let caps = ClusterCaps { most_vertices: tape.int_in(3..=64u32, "vertex cap"), most_triangles: tape.int_in(1..=124u32, "triangle cap") };
     let out = guard(clusters_planted(&view, ClusterOpts { caps, alloc: heap(), scratch: heap() }, plant).map_err(harness)?, heap());
-    let mut seen = vec![0u32; mesh.triangles.len()];
+    let mut seen = copies(0u32, mesh.triangles.len());
     for (i, c) in out.clusters.iter().enumerate() {
         if c.vertex_count > caps.most_vertices || c.triangle_count > caps.most_triangles {
             return Err(Broken::Oracle(MeshBroken::OverCap { cluster: i, vertices: c.vertex_count, triangles: c.triangle_count }));
@@ -1240,31 +1398,46 @@ fn cluster_case(tape: &Tape, plant: impl Planted<ClusterPlant>) -> Result<(), Br
             seen[source] += 1;
             let tri = out.triangles[at].map(|l| verts[usize::from(l)]);
             if tri != mesh.triangles[source] {
-                return Err(Broken::Oracle(MeshBroken::NotPartition { why: format!("cluster {i} triangle {local} is {tri:?}") }));
+                return Err(Broken::Oracle(MeshBroken::NotPartition { why: message(format_args!("cluster {i} triangle {local} is {tri:?}")) }));
             }
             let [a, b, cc] = corners_of(&mesh, source);
             if let Some(n) = unit(tri_normal(a, b, cc)) {
                 if c.cone_cos > -1.0 && dot(n, wide(c.cone_axis)) < f64::from(c.cone_cos) - 1e-6 {
-                    return Err(Broken::Oracle(MeshBroken::BoundsWrong { cluster: i, why: String::from("a normal outside the cone") }));
+                    return Err(Broken::Oracle(MeshBroken::BoundsWrong { cluster: i, why: message(format_args!("a normal outside the cone")) }));
                 }
             }
         }
         for &v in verts {
             if distance(wide(mesh.positions[idx(v)]), wide(c.centre)) > f64::from(c.radius) {
-                return Err(Broken::Oracle(MeshBroken::BoundsWrong { cluster: i, why: format!("vertex {v} outside the sphere") }));
+                return Err(Broken::Oracle(MeshBroken::BoundsWrong { cluster: i, why: message(format_args!("vertex {v} outside the sphere")) }));
             }
         }
     }
     if let Some(t) = seen.iter().position(|&n| n != 1) {
-        return Err(Broken::Oracle(MeshBroken::NotPartition { why: format!("triangle {t} placed {} times", seen[t]) }));
+        return Err(Broken::Oracle(MeshBroken::NotPartition { why: message(format_args!("triangle {t} placed {} times", seen[t])) }));
     }
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl ClusterPlant breaks MeshBroken {
-        None,
-        OverCap => MeshBroken::OverCap { .. },
+impl blaze_sim::Plant<MeshBroken> for ClusterPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::OverCap];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::OverCap => "OverCap",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::OverCap => blaze_sim::Expect::new(
+                stringify!(MeshBroken::OverCap { .. }),
+                |broken| matches!(broken, MeshBroken::OverCap { .. }),
+            ),
+        }
     }
 }
 
@@ -1284,10 +1457,10 @@ fn cluster_plants_are_caught() {
 fn quant_case(tape: &Tape, plant: impl Planted<QuantPlant>) -> Result<(), Broken<MeshBroken>> {
     let spread = *tape.pick(&[1.0f32, 100.0, 0.01], "spread").unwrap_or(&1.0);
     let centre = *tape.pick(&[0.0f32, 5.0, -300.0], "centre").unwrap_or(&0.0);
-    let positions = tape.vec(1..=64, "points", |t| {
+    let positions = buffer(tape.vec(1..=64, "points", |t| {
         [0, 1, 2].map(|_| centre + spread * t.f32_in(-1.0..=1.0, "coordinate"))
-    });
-    let mesh = Built { normals: vec![[0.0, 0.0, 1.0]; positions.len()], positions, ..Built::default() };
+    }));
+    let mesh = Built { normals: copies([0.0, 0.0, 1.0], positions.len()), positions, ..Built::default() };
     // Half the cases on a box handed in that is larger than the points' own.
     let within = if tape.coin("a box handed in") {
         let grow = spread * tape.f32_in(0.0..=2.0, "grow");
@@ -1308,10 +1481,25 @@ fn quant_case(tape: &Tape, plant: impl Planted<QuantPlant>) -> Result<(), Broken
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl QuantPlant breaks MeshBroken {
-        None,
-        TowardZero => MeshBroken::QuantOutOfBound { .. },
+impl blaze_sim::Plant<MeshBroken> for QuantPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::TowardZero];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::TowardZero => "TowardZero",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::TowardZero => blaze_sim::Expect::new(
+                stringify!(MeshBroken::QuantOutOfBound { .. }),
+                |broken| matches!(broken, MeshBroken::QuantOutOfBound { .. }),
+            ),
+        }
     }
 }
 
@@ -1331,8 +1519,8 @@ fn zero_quantization_scale_always_has_zero_codes() {
     // the first extent whose step rounds to the smallest positive f32.
     let hi = [f32::from_bits(32767), f32::from_bits(32768), 0.0];
     let mesh = Built {
-        positions: vec![[0.0; 3], hi],
-        normals: vec![[0.0, 0.0, 1.0]; 2],
+        positions: buffer([[0.0; 3], hi]),
+        normals: copies([0.0, 0.0, 1.0], 2),
         ..Built::default()
     };
     let view = mesh.view().unwrap();
@@ -1378,11 +1566,11 @@ fn hull_case(tape: &Tape, plant: impl Planted<HullPlant>) -> Result<(), Broken<M
     let mut points = if tape.coin("on a sphere") {
         sphere_points(tape, count, 1.0)
     } else {
-        (0..count).map(|_| [0, 1, 2].map(|_| tape.f32_in(-1.0..=1.0, "coordinate"))).collect()
+        buffer((0..count).map(|_| [0, 1, 2].map(|_| tape.f32_in(-1.0..=1.0, "coordinate"))))
     };
     if tape.one_in(4, "repeat a point") {
         let p = points[tape.index(points.len(), "repeated")];
-        points.push(p);
+        with alloc = heap() { points.push(p) };
     }
     let hull = match convex_hull_planted(&points, HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() }, plant) {
         Ok(hull) => guard(hull, heap()),
@@ -1401,17 +1589,32 @@ fn hull_case(tape: &Tape, plant: impl Planted<HullPlant>) -> Result<(), Broken<M
     }
     // The hull is a closed, outward surface.
     let mesh = hull_mesh(&points)?;
-    verify(mesh.view()?).map_err(|e| Broken::Oracle(MeshBroken::HullWrong { why: format!("{e:?}") }))?;
+    verify(mesh.view()?).map_err(|e| Broken::Oracle(MeshBroken::HullWrong { why: message(format_args!("{e:?}")) }))?;
     if !(hull.volume() > 0.0) {
-        return Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("volume {}", hull.volume()) }));
+        return Err(Broken::Oracle(MeshBroken::HullWrong { why: message(format_args!("volume {}", hull.volume())) }));
     }
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl HullPlant breaks MeshBroken {
-        None,
-        SkipVertex => MeshBroken::HullMissing { .. },
+impl blaze_sim::Plant<MeshBroken> for HullPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::SkipVertex];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::SkipVertex => "SkipVertex",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::SkipVertex => blaze_sim::Expect::new(
+                stringify!(MeshBroken::HullMissing { .. }),
+                |broken| matches!(broken, MeshBroken::HullMissing { .. }),
+            ),
+        }
     }
 }
 
@@ -1430,34 +1633,33 @@ fn hull_is_order_free_in_general_position() {
     check(Config::cases(300), |tape| {
         let count = tape.int_in(4..=40usize, "points");
         let points = sphere_points(tape, count, 1.0);
-        let mut moved = points.clone();
+        let mut moved = buffer(points.iter().copied());
         tape.shuffle(&mut moved, "point order");
         let opts = || HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() };
         let (a, b) = match (convex_hull(&points, opts()).map(|h| guard(h, heap())), convex_hull(&moved, opts()).map(|h| guard(h, heap()))) {
             (Ok(a), Ok(b)) => (a, b),
             (Err(HullError::Degenerate { flat: a }), Err(HullError::Degenerate { flat: b })) if a == b => return Ok(()),
             (Err(a), Err(b)) => {
-                return Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("original {a:?}, shuffled {b:?}") }));
+                return Err(Broken::Oracle(MeshBroken::HullWrong { why: message(format_args!("original {a:?}, shuffled {b:?}")) }));
             }
             (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
-                return Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("only one ordering failed: {e:?}") }));
+                return Err(Broken::Oracle(MeshBroken::HullWrong { why: message(format_args!("only one ordering failed: {e:?}")) }));
             }
         };
         // Vertices are in input order, so compare the triangles as sets of position triples.
         let triples = |h: &Hull| {
-            let mut out: StdVec<[Key; 3]> = h
+            let mut out: Buffer<[Key; 3]> = buffer(h
                 .triangles
                 .iter()
                 .map(|t| {
                     let k = t.map(|v| key(h.points[idx(v)]));
                     let first = (0..3).min_by_key(|&i| k[i]).unwrap_or(0);
                     [k[first], k[(first + 1) % 3], k[(first + 2) % 3]]
-                })
-                .collect();
+                }));
             out.sort_unstable();
             out
         };
-        if triples(&a) != triples(&b) {
+        if triples(&a).as_slice() != triples(&b).as_slice() {
             return Err(Broken::Oracle(MeshBroken::OrderDependent { what: "hull" }));
         }
         Ok::<(), Broken<MeshBroken>>(())
@@ -1468,11 +1670,11 @@ fn hull_is_order_free_in_general_position() {
 fn hull_refuses_flat_input_by_name() {
     check(Config::cases(200), |tape| {
         let count = tape.int_in(4..=20usize, "points");
-        let points: StdVec<P3> = (0..count).map(|_| [tape.f32_in(-1.0..=1.0, "x"), tape.f32_in(-1.0..=1.0, "y"), 0.5]).collect();
+        let points: Buffer<P3> = buffer((0..count).map(|_| [tape.f32_in(-1.0..=1.0, "x"), tape.f32_in(-1.0..=1.0, "y"), 0.5]));
         match convex_hull(&points, HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() }).map(|h| guard(h, heap())) {
             Err(HullError::Degenerate { .. }) => Ok(()),
             Ok(h) => Err(Broken::Oracle(MeshBroken::HullWrong {
-                why: format!("flat input gave {:?}", Ok::<_, HullError>(h.points.len())),
+                why: message(format_args!("flat input gave {:?}", Ok::<_, HullError>(h.points.len()))),
             })),
             Err(
                 err @ (HullError::TooFewPoints { .. }
@@ -1483,7 +1685,7 @@ fn hull_refuses_flat_input_by_name() {
                 | HullError::Numerical { .. }
                 | HullError::Alloc(_)),
             ) => Err(Broken::Oracle(MeshBroken::HullWrong {
-                why: format!("flat input gave {:?}", Err::<usize, _>(err)),
+                why: message(format_args!("flat input gave {:?}", Err::<usize, _>(err))),
             })),
         }
     });
@@ -1504,7 +1706,7 @@ fn decomposition_holds_every_vertex() {
         let parts = guard(decompose(&proof, DecomposeOpts { concavity: 0.01, rays: 16, limits, alloc: heap(), scratch: heap() })
             .map_err(harness)?, heap());
         if parts.pieces.len() > idx(limits.most_pieces) {
-            return Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("{} pieces", parts.pieces.len()) }));
+            return Err(Broken::Oracle(MeshBroken::HullWrong { why: message(format_args!("{} pieces", parts.pieces.len())) }));
         }
         for (v, &p) in mesh.positions.iter().enumerate() {
             let held = parts.pieces.iter().any(|piece| {
@@ -1530,12 +1732,12 @@ struct Blob {
     size: i32,
 }
 
-fn blobs(tape: &Tape) -> StdVec<Blob> {
-    tape.vec(1..=3, "blobs", |tp| Blob {
+fn blobs(tape: &Tape) -> Buffer<Blob> {
+    buffer(tape.vec(1..=3, "blobs", |tp| Blob {
         sphere: tp.coin("sphere"),
         at: [tp.int_in(-40..=40i32, "x"), tp.int_in(-40..=40i32, "y"), tp.int_in(-40..=40i32, "z")],
         size: tp.int_in(12..=30i32, "size"),
-    })
+    }))
 }
 
 /// The union of the blobs, compiled.
@@ -1576,7 +1778,7 @@ fn contour_opts(tolerance_mm: f64) -> MeshOpts<'static, 'static, 'static> {
 /// The mesher returning at all means the verifier passed (it runs on every result).
 fn contour_case(tape: &Tape, plant: impl Planted<ContourPlant> + Copy) -> Result<(), Broken<MeshBroken>> {
     let before = blobs(tape);
-    let mut after = before.clone();
+    let mut after = buffer(before.iter().copied());
     let tolerances = [10.0f64, 20.0];
     let first = tape.index(2, "tolerance");
     let edit = tape.below(3, "edit");
@@ -1596,30 +1798,30 @@ fn contour_case(tape: &Tape, plant: impl Planted<ContourPlant> + Copy) -> Result
     let scratch1 = contour::mesh(&t1, o1).map_err(harness)?;
     let mut cache = PieceCache::new(PieceCacheOpts { alloc: heap(), .. });
     // Both from-scratch runs passed: a cached run that fails differs from them.
-    let differs = |e: MeshError| Broken::Oracle(MeshBroken::MeshDiffers { why: format!("the cached run failed: {e:?}") });
+    let differs = |e: MeshError| Broken::Oracle(MeshBroken::MeshDiffers { why: message(format_args!("the cached run failed: {e:?}")) });
     mesh_planted(&t0, o0, Some(&mut cache), plant).map_err(differs)?;
     let cached = mesh_planted(&t1, o1, Some(&mut cache), plant).map_err(differs)?;
 
     let (got, want) = (cached.mesh.view(), scratch1.mesh.view());
     if got.positions() != want.positions() || got.triangles() != want.triangles() {
         return Err(Broken::Oracle(MeshBroken::MeshDiffers {
-            why: format!(
+            why: message(format_args!(
                 "{} vertices and {} triangles cached, {} and {} from scratch ({} pieces reused)",
                 got.vertex_count(),
                 got.triangle_count(),
                 want.vertex_count(),
                 want.triangle_count(),
                 cached.stats.reused
-            ),
+            )),
         }));
     }
 
-    let old: std::collections::BTreeSet<RegionKey> = scratch0.keys().iter().map(|(k, _)| *k).collect();
-    let mut changed: StdVec<[i64; 6]> = scratch1.keys().iter().filter(|(k, _)| !old.contains(k)).map(|(k, _)| k.cell).collect();
-    let mut recomputed: StdVec<[i64; 6]> = cached.keys().iter().filter(|(_, made)| *made).map(|(k, _)| k.cell).collect();
+    let old = set(scratch0.keys().iter().map(|(k, _)| *k));
+    let mut changed: Buffer<[i64; 6]> = buffer(scratch1.keys().iter().filter(|(k, _)| !old.contains(k)).map(|(k, _)| k.cell));
+    let mut recomputed: Buffer<[i64; 6]> = buffer(cached.keys().iter().filter(|(_, made)| *made).map(|(k, _)| k.cell));
     changed.sort_unstable();
     recomputed.sort_unstable();
-    if changed != recomputed {
+    if changed.as_slice() != recomputed.as_slice() {
         return Err(Broken::Oracle(MeshBroken::RecomputedWrong { recomputed: recomputed.len(), changed: changed.len() }));
     }
 
@@ -1702,7 +1904,7 @@ fn adaptive_case(tape: &Tape, plant: impl Planted<ContourPlant> + Copy) -> Resul
     let t = compile(&g, cyl.id(), CompileOpts { alloc: heap(), .. }).map_err(harness)?;
     let leaf = dyadic_nm(tolerance * 1e6 / 2.0);
     let feature = f64::from(1u32 << 23);
-    let side = (2.0 * radius * 1e6 * 2.0 * leaf).sqrt().min(feature);
+    let side = blaze_math::sqrt(2.0 * radius * 1e6 * 2.0 * leaf).min(feature);
     let area = 2.0 * core::f64::consts::PI * radius * height + 2.0 * core::f64::consts::PI * radius * radius;
     let bound = 4.0 * octree_count(4.0 / core::f64::consts::PI, area, side);
     bounded_mesh(&t, tolerance, bound, "cylinder triangles", plant)?;
@@ -1772,10 +1974,25 @@ fn redistance_case(tape: &Tape, plant: impl Planted<RedistancePlant> + Copy) -> 
     Ok(())
 }
 
-blaze_sim::plants! {
-    impl RedistancePlant breaks MeshBroken {
-        None,
-        Unsigned => MeshBroken::GridWrong { .. },
+impl blaze_sim::Plant<MeshBroken> for RedistancePlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::Unsigned];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Unsigned => "Unsigned",
+        }
+    }
+
+    fn breaks(self) -> blaze_sim::Expect<MeshBroken> {
+        match self {
+            Self::None => blaze_sim::Expect::new("no invariant", |_| false),
+            Self::Unsigned => blaze_sim::Expect::new(
+                stringify!(MeshBroken::GridWrong { .. }),
+                |broken| matches!(broken, MeshBroken::GridWrong { .. }),
+            ),
+        }
     }
 }
 
@@ -2066,10 +2283,10 @@ fn find_root(parent: &mut [usize], mut x: usize) -> usize {
 fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32) -> Result<(), Broken<MeshBroken>> {
     let view = mapped.mesh.view();
     let Some(uvs) = view.uvs() else {
-        return Err(Broken::Oracle(MeshBroken::UvWrong { why: String::from("missing uvs") }));
+        return Err(Broken::Oracle(MeshBroken::UvWrong { why: message(format_args!("missing uvs")) }));
     };
     let Some(tangents) = view.tangents() else {
-        return Err(Broken::Oracle(MeshBroken::UvTangentWrong { vertex: 0, why: String::from("missing tangents") }));
+        return Err(Broken::Oracle(MeshBroken::UvTangentWrong { vertex: 0, why: message(format_args!("missing tangents")) }));
     };
     if mapped.chart_count == 0
         || !(mapped.texels_per_metre > 0.0)
@@ -2078,17 +2295,17 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
         || !mapped.atlas_utilization.is_finite()
     {
         return Err(Broken::Oracle(MeshBroken::UvWrong {
-            why: format!(
+            why: message(format_args!(
                 "invalid uv stats: charts={}, tpm={}, util={}",
                 mapped.chart_count, mapped.texels_per_metre, mapped.atlas_utilization
-            ),
+            )),
         }));
     }
 
     for (v, &uv) in uvs.iter().enumerate() {
         if !uv[0].is_finite() || !uv[1].is_finite() || uv[0] < 0.0 || uv[0] > 1.0 || uv[1] < 0.0 || uv[1] > 1.0 {
             return Err(Broken::Oracle(MeshBroken::UvWrong {
-                why: format!("vertex {v} uv out of [0, 1]^2: {uv:?}"),
+                why: message(format_args!("vertex {v} uv out of [0, 1]^2: {uv:?}")),
             }));
         }
     }
@@ -2097,8 +2314,8 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
     // vertex indices recover the exact charts.
     let tris = view.triangles();
     let n_verts = view.positions().len();
-    let mut parent: StdVec<usize> = (0..tris.len()).collect();
-    let mut first_tri = vec![usize::MAX; n_verts];
+    let mut parent: Buffer<usize> = buffer(0..tris.len());
+    let mut first_tri = copies(usize::MAX, n_verts);
     for (t, tri) in tris.iter().enumerate() {
         for &v in tri {
             let vi = idx(v);
@@ -2115,10 +2332,10 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
             }
         }
     }
-    let mut chart_boxes: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
+    let mut chart_boxes: Fixture<cap::BTreeMap<usize, [f64; 4]>> = fixture(cap::BTreeMap::new());
     for (t, tri) in tris.iter().enumerate() {
         let root = find_root(&mut parent, t);
-        let entry = chart_boxes.entry(root).or_insert([f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY]);
+        let entry = entry(&mut chart_boxes, root, || [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY]);
         for &v in tri {
             let uv = uvs[idx(v)];
             let u = f64::from(uv[0]);
@@ -2131,10 +2348,10 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
     }
     if chart_boxes.len() != idx(mapped.chart_count) {
         return Err(Broken::Oracle(MeshBroken::UvWrong {
-            why: format!("recovered {} chart components, expected {}", chart_boxes.len(), mapped.chart_count),
+            why: message(format_args!("recovered {} chart components, expected {}", chart_boxes.len(), mapped.chart_count)),
         }));
     }
-    let boxes: StdVec<[f64; 4]> = chart_boxes.values().copied().collect();
+    let boxes: Buffer<[f64; 4]> = buffer(chart_boxes.values().copied());
     let want_gap = f64::from(gutter_px) / f64::from(atlas_size) - 1e-5;
     for i in 0..boxes.len() {
         for j in (i + 1)..boxes.len() {
@@ -2150,7 +2367,7 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
     }
 
     // Verify orthonormal MikkTSpace tangent frame and handedness at every vertex.
-    let mut expected_tan2 = vec![[0.0f64; 3]; n_verts];
+    let mut expected_tan2 = copies([0.0f64; 3], n_verts);
     let positions = view.positions();
     for tri in tris {
         let i0 = idx(tri[0]);
@@ -2184,7 +2401,7 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
         if !t.iter().all(|x| x.is_finite()) {
             return Err(Broken::Oracle(MeshBroken::UvTangentWrong {
                 vertex: v,
-                why: format!("non-finite tangent {t:?}"),
+                why: message(format_args!("non-finite tangent {t:?}")),
             }));
         }
         let t3 = [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])];
@@ -2192,13 +2409,13 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
         if (t_len - 1.0).abs() > 1e-4 {
             return Err(Broken::Oracle(MeshBroken::UvTangentWrong {
                 vertex: v,
-                why: format!("tangent not unit length: |T| = {t_len}"),
+                why: message(format_args!("tangent not unit length: |T| = {t_len}")),
             }));
         }
         if t[3] != 1.0 && t[3] != -1.0 {
             return Err(Broken::Oracle(MeshBroken::UvTangentWrong {
                 vertex: v,
-                why: format!("tangent handedness w must be +-1, got {}", t[3]),
+                why: message(format_args!("tangent handedness w must be +-1, got {}", t[3])),
             }));
         }
         if let Some(n) = unit(wide(normals[v])) {
@@ -2206,7 +2423,7 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
             if ndott > 1e-4 {
                 return Err(Broken::Oracle(MeshBroken::UvTangentWrong {
                     vertex: v,
-                    why: format!("tangent not orthogonal to normal: |T.N| = {ndott}"),
+                    why: message(format_args!("tangent not orthogonal to normal: |T.N| = {ndott}")),
                 }));
             }
             let b_len = length(expected_tan2[v]);
@@ -2215,7 +2432,7 @@ fn check_uv_and_tangents(mapped: &UvMapped<'_>, gutter_px: u32, atlas_size: u32)
                 if signed.abs() > 1e-6 * b_len && signed * f64::from(t[3]) <= 0.0 {
                     return Err(Broken::Oracle(MeshBroken::UvTangentWrong {
                         vertex: v,
-                        why: format!("wrong tangent handedness: signed={signed}, w={}", t[3]),
+                        why: message(format_args!("wrong tangent handedness: signed={signed}, w={}", t[3])),
                     }));
                 }
             }
@@ -2266,10 +2483,9 @@ fn uv_unwrap_and_tangents_are_valid_non_overlapping_and_deterministic() {
     box_soup(&mut mm_soup, &BoxSpec { lo: [-1.0; 3], hi: [1.0; 3], n: 4, part: 0, top: TopRoles::Halves });
     let mm_mesh = mm_soup.weld(Twins::Keep).expect("weld multi-material box");
     let channel = |step| (0u8..251).cycle().step_by(step);
-    let mm_colours: StdVec<[u8; 4]> = channel(1).zip(channel(7)).zip(channel(13))
+    let mm_colours: Buffer<[u8; 4]> = buffer(channel(1).zip(channel(7)).zip(channel(13))
         .take(mm_mesh.positions.len())
-        .map(|((r, g), b)| [r, g, b, 255])
-        .collect();
+        .map(|((r, g), b)| [r, g, b, 255]));
     let mm_view = MeshView::new(Columns {
         positions: &mm_mesh.positions,
         normals: &mm_mesh.normals,
@@ -2516,7 +2732,7 @@ fn uv_box_metric_and_tangents_orthonormal_with_planted_controls() {
     let tangents = v.tangents().expect("tangents present");
     let normals = v.normals();
     for (t, n) in tangents.iter().zip(normals.iter()) {
-        let len = crate::geom::sqrt(f64::from(t[0]).powi(2) + f64::from(t[1]).powi(2) + f64::from(t[2]).powi(2));
+        let len = length([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])]);
         assert!((len - 1.0).abs() < 1e-4, "tangent must be unit length, got {len}");
         let ndott =
             (f64::from(t[0]) * f64::from(n[0]) + f64::from(t[1]) * f64::from(n[1]) + f64::from(t[2]) * f64::from(n[2])).abs();

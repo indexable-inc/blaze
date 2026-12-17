@@ -20,9 +20,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod boolean;
 pub mod mesh;
 pub mod ops;
