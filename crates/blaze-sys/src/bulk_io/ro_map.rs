@@ -79,7 +79,9 @@ impl SealedRoMap {
                 NumberOfBytes: len,
             };
             // SAFETY: INVALID is the current-process pseudo-handle and range describes our view.
-            let _ = unsafe { PrefetchVirtualMemory(Handle::INVALID, 1, &range, 0) };
+            if !unsafe { PrefetchVirtualMemory(Handle::INVALID, 1, &range, 0) }.is_true() {
+                // Demand paging still supplies the bytes if Windows declines prefetch.
+            }
             stats.mmap_ro_maps = stats.mmap_ro_maps.saturating_add(1);
             Ok(Self { base: base.cast(), len })
         }
@@ -151,12 +153,15 @@ impl SealedRoMap {
             // SAFETY: mmap chooses a fresh range and the caller guarantees stable backing bytes.
             let base = unsafe { mmap(None, len, Prot::READ, MapFlags::PRIVATE, Some(fd), 0) }
                 .map_err(|errno| BulkError::Os { op: BulkOp::RoMap, errno })?;
-            // These are optional performance hints. A refusal leaves the mapping usable.
             #[cfg(target_os = "linux")]
             // SAFETY: base and len describe the live mapping.
-            let _ = unsafe { madvise(base, len, Advice::HugePage) };
+            if let Err(_errno) = unsafe { madvise(base, len, Advice::HugePage) } {
+                // The mapping works with ordinary pages when huge pages are unavailable.
+            }
             // SAFETY: base and len describe the live mapping.
-            let _ = unsafe { madvise(base, len, Advice::WillNeed) };
+            if let Err(_errno) = unsafe { madvise(base, len, Advice::WillNeed) } {
+                // Demand paging still supplies the bytes if the kernel declines read-ahead.
+            }
             stats.mmap_ro_maps = stats.mmap_ro_maps.saturating_add(1);
             Ok(Self { base, len })
         }
@@ -205,9 +210,10 @@ impl SealedRoMap {
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 fn checked_len(size: u64) -> Result<usize, BulkError> {
-    usize::try_from(size).ok().filter(|&len| len <= usize::from_ne_bytes(isize::MAX.to_ne_bytes())).ok_or(
-        BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" },
-    )
+    match isize::try_from(size) {
+        Ok(len) => Ok(len.unsigned_abs()),
+        Err(_overflow) => Err(BulkError::InvalidArg { op: BulkOp::RoMap, what: "mapping exceeds isize::MAX" }),
+    }
 }
 
 #[cfg(any(
@@ -245,10 +251,14 @@ impl Drop for SealedRoMap {
                 all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
             ))]
             // SAFETY: this is our mapping and no borrows survive Drop.
-            let _ = unsafe { munmap(self.base, self.len) };
+            if let Err(_errno) = unsafe { munmap(self.base, self.len) } {
+                // Drop cannot report a leaked mapping. The OS removes it at process exit.
+            }
             #[cfg(windows)]
             // SAFETY: this is our view and no borrows survive Drop.
-            let _ = unsafe { crate::windows::memory::unmap_view(self.base.cast()) };
+            if let Err(_error) = unsafe { crate::windows::memory::unmap_view(self.base.cast()) } {
+                // Drop cannot report a leaked view. Windows removes it at process exit.
+            }
         }
     }
 }

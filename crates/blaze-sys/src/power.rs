@@ -8,13 +8,16 @@ pub enum PowerSource {
     Unknown,
 }
 
-/// Physical cores in the highest performance tier, where the OS reports them.
+/// Physical cores in the highest performance tier, or `None` if the OS cannot report them.
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn performance_cores() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
-        crate::macos::sysctl_u32(cstr!("hw.perflevel0.physicalcpu")).ok().flatten().filter(|&n| n > 0)
+        match crate::macos::sysctl_u32(cstr!("hw.perflevel0.physicalcpu")) {
+            Ok(count) => count.filter(|&n| n > 0),
+            Err(_unavailable) => None,
+        }
     }
     #[cfg(not(target_os = "macos"))]
     None
@@ -86,7 +89,9 @@ mod image {
     impl Drop for Image {
         fn drop(&mut self) {
             // SAFETY: this Image owns one dlopen reference.
-            let _ = unsafe { (self.close)(self.handle.as_ptr()) };
+            if unsafe { (self.close)(self.handle.as_ptr()) } != 0 {
+                // Drop cannot report a loader error. A second close risks another owner's reference.
+            }
         }
     }
 }
@@ -133,10 +138,13 @@ fn macos_power_source() -> Option<PowerSource> {
         if !copied {
             return None;
         }
-        let name = CStr::from_bytes_until_nul(&bytes).ok()?.to_bytes();
-        if name == b"AC Power" {
+        let Ok(name) = CStr::from_bytes_until_nul(&bytes) else {
+            // A malformed source label cannot identify the host's power supply.
+            return None;
+        };
+        if name.to_bytes() == b"AC Power" {
             Some(PowerSource::Ac)
-        } else if name == b"Battery Power" {
+        } else if name.to_bytes() == b"Battery Power" {
             Some(PowerSource::Battery)
         } else {
             None
@@ -150,17 +158,16 @@ fn macos_power_source() -> Option<PowerSource> {
 fn linux_power_source() -> PowerSource {
     use core::ffi::CStr;
 
-    use crate::Path;
+    use crate::{Errno, Path};
     use crate::linux::{CWD, OpenFlags, close, openat, read};
 
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn probe<'a>(path: &CStr, buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
-        let fd = openat(CWD, Path::new(path), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
-            .ok()?;
+    fn probe<'a>(path: &CStr, buf: &'a mut [u8; 32]) -> Result<&'a [u8], Errno> {
+        let fd = openat(CWD, Path::new(path), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)?;
         let result = read(fd.fd(), buf);
-        close(fd).ok()?;
-        let mut bytes = buf.get(..result.ok()?)?;
+        close(fd)?;
+        let mut bytes = buf.get(..result?).ok_or(Errno::Range)?;
         while let [first, tail @ ..] = bytes {
             if !first.is_ascii_whitespace() {
                 break;
@@ -173,7 +180,7 @@ fn linux_power_source() -> PowerSource {
             }
             bytes = head;
         }
-        Some(bytes)
+        Ok(bytes)
     }
 
     let mut buffer = [0; 32];
@@ -185,9 +192,10 @@ fn linux_power_source() -> PowerSource {
         cstr!("/sys/class/power_supply/ADP1/online"),
     ] {
         match probe(path, &mut buffer) {
-            Some(b"1") => return PowerSource::Ac,
-            Some(b"0") => offline = true,
-            Some(_) | None => {}
+            Ok(b"1") => return PowerSource::Ac,
+            Ok(b"0") => offline = true,
+            // Each path describes an optional device. Only a reported zero establishes offline.
+            Ok(_) | Err(_) => {}
         }
     }
     if offline {
@@ -195,9 +203,10 @@ fn linux_power_source() -> PowerSource {
     }
     for path in [cstr!("/sys/class/power_supply/BAT0/status"), cstr!("/sys/class/power_supply/BAT1/status")] {
         match probe(path, &mut buffer) {
-            Some(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
-            Some(b"Charging" | b"Full") => return PowerSource::Ac,
-            Some(_) | None => {}
+            Ok(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
+            Ok(b"Charging" | b"Full") => return PowerSource::Ac,
+            // An unavailable battery provides no evidence about the other battery.
+            Ok(_) | Err(_) => {}
         }
     }
     PowerSource::Unknown

@@ -965,7 +965,10 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     where
         S: KeyHash<Q>,
     {
-        self.remove_where(key, |_, _| true).ok().flatten().map(|(_, value)| value)
+        match self.remove_where(key, |_, _| Ok::<_, core::convert::Infallible>(())) {
+            Ok(taken) => taken.map(|(_, value)| value),
+            Err(never) => match never {},
+        }
     }
 
     /// Takes `key` out if `should(key, value)`: `Ok` with what was taken (or `None` when the
@@ -978,7 +981,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     where
         S: KeyHash<Q>,
     {
-        self.remove_where(key, should)
+        self.remove_where(key, |k, v| should(k, v).then_some(()).ok_or((k, v)))
     }
 
     /// Keeps only the entries `keep` says to, shard by shard under each one's lock.
@@ -1047,11 +1050,11 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         (shard.writer_line.0.held.load(Ordering::Relaxed) >= COLLECT_AT).then(Horizon::now)
     }
 
-    fn remove_where<Q: ?Sized + Equivalent<K>>(
-        &self,
+    fn remove_where<'g, Q: ?Sized + Equivalent<K>, E>(
+        &'g self,
         key: &Q,
-        should: impl FnOnce(&K, &V) -> bool,
-    ) -> Result<Option<(&K, &V)>, (&K, &V)>
+        should: impl FnOnce(&'g K, &'g V) -> Result<(), E>,
+    ) -> Result<Option<(&'g K, &'g V)>, E>
     where
         S: KeyHash<Q>,
     {
@@ -1070,7 +1073,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
             let taken = match taken {
                 None => Ok(None),
                 Some((cell, held)) => {
-                    if should(&held.key, &held.value) {
+                    should(&held.key, &held.value).map(|()| {
                         // Keep the allocation pointer for retirement, including its owner tail.
                         retire_entry(shard, &mut writer, || {
                             let entry = cell.load(Ordering::Relaxed);
@@ -1079,10 +1082,8 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                         }, NoPlant);
                         shard.len.0.fetch_sub(1, Ordering::Relaxed);
                         note_remove(&self.map.approx_len.0, &mut writer);
-                        Ok(Some((&held.key, &held.value)))
-                    } else {
-                        Err((&held.key, &held.value))
-                    }
+                        Some((&held.key, &held.value))
+                    })
                 }
             };
             (taken, horizon.map(|horizon| collect(shard, &mut writer, horizon)))
@@ -1572,7 +1573,7 @@ mod cap_tests {
         let small_pin = small.pin();
         for k in 0u64..64 {
             assert!(!small_pin.is_at_cap(&k, 64));
-            assert_eq!(small_pin.insert_if_under_cap(k, k * 2, 64).ok().copied(), Some(k * 2));
+            assert_eq!(*small_pin.insert_if_under_cap(k, k * 2, 64).expect("room below the cap"), k * 2);
         }
         assert_eq!(small_pin.len(), 64);
         assert!(small_pin.is_at_cap(&999u64, 64));

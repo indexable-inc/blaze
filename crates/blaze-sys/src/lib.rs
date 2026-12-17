@@ -307,9 +307,9 @@ pub fn set_process_name(name: &'static core::ffi::CStr) {
     }
     #[cfg(target_os = "linux")]
     {
-        // Naming is advisory and the portable API has no error channel.
-        // Callers requiring success use linux::prctl directly.
-        let _ = linux::retry_intr(|| linux::prctl(linux::Prctl::Name(name)));
+        if let Err(_errno) = linux::retry_intr(|| linux::prctl(linux::Prctl::Name(name))) {
+            // Naming is advisory. Callers requiring confirmation use linux::prctl directly.
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

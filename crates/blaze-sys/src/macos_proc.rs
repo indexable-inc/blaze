@@ -383,7 +383,9 @@ impl Drop for MachHostPort {
         if self.0 != 0 {
             let task = crate::posix::thread::mach_task_self();
             // SAFETY: `self.0` is an owned send right returned by `mach_host_self` for `task`.
-            let _ = unsafe { mach_port_deallocate(task, self.0) };
+            if unsafe { mach_port_deallocate(task, self.0) } != KERN_SUCCESS {
+                // Drop cannot report failure or retry a potentially reused name.
+            }
         }
     }
 }

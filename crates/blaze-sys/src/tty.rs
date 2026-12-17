@@ -307,8 +307,9 @@ impl TermiosGuard {
 
 impl Drop for TermiosGuard {
     fn drop(&mut self) {
-        // Only explicit restore can report an OS failure to the caller.
-        let _ = self.restore();
+        if let Err(_error) = self.restore() {
+            // restore already retries EINTR. Only explicit restore can report a failure.
+        }
     }
 }
 

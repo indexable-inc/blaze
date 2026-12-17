@@ -230,7 +230,7 @@ struct Load {
 #[blaze::nopanic]
 fn bytes_at<const N: usize>(bytes: &[u8], at: u64, field: u64, what: &'static str) -> Result<[u8; N], VdsoError> {
     at.checked_add(field)
-        .and_then(|at| usize::try_from(at).ok())
+        .map(super::raw::word)
         .and_then(|at| super::take::<N>(bytes, at))
         .ok_or(VdsoError::Malformed { what })
 }
@@ -453,10 +453,9 @@ fn symbol(image: &[u8], load: &Load, name: &[u8], version: &[u8]) -> Result<Opti
     if found.syment.is_some_and(|it| it != SYM_SIZE) {
         return Err(VdsoError::Malformed { what: "DT_SYMENT" });
     }
-    let strtab = usize::try_from(strtab)
-        .ok()
-        .zip(usize::try_from(strsz).ok())
-        .and_then(|(at, size)| image.get(at..at.checked_add(size)?))
+    let at = super::raw::word(strtab);
+    let strtab = at.checked_add(super::raw::word(strsz))
+        .and_then(|end| image.get(at..end))
         .ok_or(VdsoError::Malformed { what: "DT_STRTAB" })?;
     const SYM: &str = "DT_SYMTAB";
     for index in 0..symbol_count(image, &found)? {

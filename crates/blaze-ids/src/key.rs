@@ -744,23 +744,23 @@ mod tests {
         golden(&(), &[0x40, 0], "unit");
         golden(&(1u8, true), &[0x40, 2, 0x02, 1, 0x01, 1], "pair");
         golden(&Seq(&[1u8, 2]), &[0x41, 2, 0, 0, 0, 0, 0, 0, 0, 0x02, 1, 0x02, 2], "seq");
-        let ord = Ordinal::<Variants>::new(3).ok();
-        golden(&ord, &[0x31, 0x24, 7, 0, 3, 0, 0, 0], "ordinal");
+        let Ok(ord) = Ordinal::<Variants>::new(3) else { panic!("3 is a valid ordinal") };
+        golden(&Some(ord), &[0x31, 0x24, 7, 0, 3, 0, 0, 0], "ordinal");
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
         tape.part(&Variant(9));
-        let ok = tape.bytes().ok() == Some(&[0x50, 9, 0, 0x40, 0][..]);
+        let ok = tape.bytes() == Ok(&[0x50, 9, 0, 0x40, 0][..]);
         assert!(ok, "variant");
         let mut kinded = [0u8; 256];
         let mut tape = Tape::new(&mut kinded);
         tape.part(&Item(5));
-        let ok = tape.bytes().ok() == Some(&[0x22, 2, 0, 0x06, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
+        let ok = tape.bytes() == Ok(&[0x22, 2, 0, 0x06, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
         assert!(ok, "kinded");
         // A field: its id u16 LE, then its part.
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
         tape.field(Field::new(0x0102), &1u8);
-        assert!(tape.bytes().ok() == Some(&[0x02, 0x01, 0x02, 1][..]), "field");
+        assert!(tape.bytes() == Ok(&[0x02, 0x01, 0x02, 1][..]), "field");
         std::println!("key parts: every form's golden bytes hold");
     }
 
@@ -781,8 +781,8 @@ mod tests {
         let mut buf = [0u8; 256];
         let mut tape = Tape::new(&mut buf);
         tape.field(F, &long);
-        let want = tape.bytes().ok().map(|b| ContentId::of_domain(&TEST_DOMAIN, b));
-        assert!(Some(KeyWriter::new(&TEST_DOMAIN).field(F, &long).finish()) == want, "a long part");
+        let want = tape.bytes().map(|b| ContentId::of_domain(&TEST_DOMAIN, b));
+        assert!(Ok(KeyWriter::new(&TEST_DOMAIN).field(F, &long).finish()) == want, "a long part");
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -851,8 +851,8 @@ mod tests {
     #[test]
     fn ordinal_refuses_the_sentinel() {
         assert!(Ordinal::<Variants>::new(u32::MAX).err() == Some(OrdinalAtMax));
-        assert!(Ordinal::<Variants>::new(u32::MAX - 1).map(Ordinal::get).ok() == Some(u32::MAX - 1));
-        assert!(Ordinal::<Variants>::new(0).map(Ordinal::get).ok() == Some(0));
+        assert!(Ordinal::<Variants>::new(u32::MAX - 1).map(Ordinal::get) == Ok(u32::MAX - 1));
+        assert!(Ordinal::<Variants>::new(0).map(Ordinal::get) == Ok(0));
         assert!(core::mem::size_of::<Option<Ordinal<Variants>>>() == 4, "none takes the niche");
     }
 

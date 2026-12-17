@@ -76,7 +76,9 @@ impl Drop for Slot {
         if self.entered() {
             // SAFETY: only a successful record_stack owns the +1 from enter.
             // Exclusive drop excludes samplers. Deallocate also handles a dead name.
-            let _ = unsafe { crate::macos_proc::mach_port_deallocate(mach_task_self(), self.marks().thread) };
+            if unsafe { crate::macos_proc::mach_port_deallocate(mach_task_self(), self.marks().thread) } != 0 {
+                // Drop cannot report the failure. Retrying could release a reused port name.
+            }
         }
     }
 }
@@ -91,7 +93,9 @@ pub fn enter(slot: &Slot) -> Result<bool, Kern> {
     if slot.entered() {
         return Ok(false);
     }
-    let stack = this_thread_stack().map_err(|_| Kern(KERN_FAILURE))?;
+    // Darwin mach/error.h: unix_err(errno) = err_kern | err_sub(3) | errno.
+    // Keep the pthread stack query's ERANGE distinct from Mach call failures.
+    let stack = this_thread_stack().map_err(|errno| Kern((3 << 14) | i32::from(errno.raw())))?;
     // SAFETY: pthread_self identifies the calling thread, alive for the query.
     let port = unsafe { pthread_mach_thread_np(pthread_self()) };
     let task = mach_task_self();
@@ -142,7 +146,7 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
         return Ok(Taken::Skipped);
     }
     // Resolve before suspension: the worker may be holding dyld's lock.
-    let _ = crate::macos::cold::mach_vm_read_overwrite();
+    let _resolved_read = crate::macos::cold::mach_vm_read_overwrite();
     // SAFETY: entered() acquired the send reference published by enter. The
     // slot borrow keeps its name reserved even if the worker has since exited.
     let said = unsafe { thread_suspend(port) };

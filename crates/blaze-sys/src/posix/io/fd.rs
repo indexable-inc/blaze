@@ -207,7 +207,9 @@ mod on_macos {
     impl Drop for OwnedFd {
         fn drop(&mut self) {
             // SAFETY: `close` takes a number and no memory; this value owns the descriptor.
-            _ = unsafe { sys_fd::close(self.0) };
+            if unsafe { sys_fd::close(self.0) } != 0 {
+                // Drop cannot report errors. Even on EINTR, macOS may have reused the number.
+            }
         }
     }
 
@@ -367,6 +369,17 @@ mod on_macos {
         Data = 4,
     }
 
+    impl Whence {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        pub(in crate::posix::io) const fn raw(self) -> c_int {
+            match self {
+                Self::Hole => 3,
+                Self::Data => 4,
+            }
+        }
+    }
+
     /// `lseek` with `SEEK_DATA` or `SEEK_HOLE`: where the file's next data, or its next hole,
     /// begins at or after `at`. [`Errno::Nxio`] when there is none. [`crate::linux::lseek`]'s
     /// signature. replaces libc::lseek.
@@ -377,7 +390,7 @@ mod on_macos {
             return Err(Errno::Inval);
         };
         // SAFETY: the call takes numbers and no memory.
-        let found = unsafe { cold::lseek(fd.raw(), at, whence as c_int) };
+        let found = unsafe { cold::lseek(fd.raw(), at, whence.raw()) };
         if found < 0 {
             return Err(crate::posix::signal::errno());
         }
@@ -618,23 +631,46 @@ mod on_macos {
 
     /// `IOPOL_TYPE_DISK` (sys/resource.h, macOS).
     const IOPOL_TYPE_DISK: c_int = 0;
+    const IOPOL_DEFAULT: c_int = 0;
+    const IOPOL_IMPORTANT: c_int = 1;
+    const IOPOL_PASSIVE: c_int = 2;
+    const IOPOL_THROTTLE: c_int = 3;
+    const IOPOL_UTILITY: c_int = 4;
+    const IOPOL_STANDARD: c_int = 5;
+    const IOPOL_SCOPE_PROCESS: c_int = 0;
+    const IOPOL_SCOPE_THREAD: c_int = 1;
 
     /// Disk I/O scheduling policy (`IOPOL_*`, sys/resource.h, macOS).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     #[repr(i32)]
     pub enum IoPolicy {
         /// `IOPOL_DEFAULT`.
-        Default = 0,
+        Default = IOPOL_DEFAULT,
         /// `IOPOL_IMPORTANT` (also `IOPOL_NORMAL`).
-        Important = 1,
+        Important = IOPOL_IMPORTANT,
         /// `IOPOL_PASSIVE`.
-        Passive = 2,
+        Passive = IOPOL_PASSIVE,
         /// `IOPOL_THROTTLE`.
-        Throttle = 3,
+        Throttle = IOPOL_THROTTLE,
         /// `IOPOL_UTILITY`.
-        Utility = 4,
+        Utility = IOPOL_UTILITY,
         /// `IOPOL_STANDARD` (also `IOPOL_APPLICATION`).
-        Standard = 5,
+        Standard = IOPOL_STANDARD,
+    }
+
+    impl IoPolicy {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        const fn raw(self) -> c_int {
+            match self {
+                Self::Default => IOPOL_DEFAULT,
+                Self::Important => IOPOL_IMPORTANT,
+                Self::Passive => IOPOL_PASSIVE,
+                Self::Throttle => IOPOL_THROTTLE,
+                Self::Utility => IOPOL_UTILITY,
+                Self::Standard => IOPOL_STANDARD,
+            }
+        }
     }
 
     /// Scope of a disk I/O policy query or update (`IOPOL_SCOPE_*`, sys/resource.h, macOS).
@@ -642,9 +678,20 @@ mod on_macos {
     #[repr(i32)]
     pub enum IoScope {
         /// `IOPOL_SCOPE_PROCESS`.
-        Process = 0,
+        Process = IOPOL_SCOPE_PROCESS,
         /// `IOPOL_SCOPE_THREAD`.
-        Thread = 1,
+        Thread = IOPOL_SCOPE_THREAD,
+    }
+
+    impl IoScope {
+        #[blaze::noalloc]
+        #[blaze::nopanic]
+        const fn raw(self) -> c_int {
+            match self {
+                Self::Process => IOPOL_SCOPE_PROCESS,
+                Self::Thread => IOPOL_SCOPE_THREAD,
+            }
+        }
     }
 
     /// `getiopolicy_np(IOPOL_TYPE_DISK, scope)`: query the disk I/O policy of the current
@@ -653,14 +700,14 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn get_io_policy(scope: IoScope) -> Result<IoPolicy, Errno> {
         // SAFETY: `getiopolicy_np` takes only integer constants and touches no memory.
-        let raw = said(unsafe { cold::getiopolicy_np(IOPOL_TYPE_DISK, scope as c_int) })?;
+        let raw = said(unsafe { cold::getiopolicy_np(IOPOL_TYPE_DISK, scope.raw()) })?;
         match raw {
-            0 => Ok(IoPolicy::Default),
-            1 => Ok(IoPolicy::Important),
-            2 => Ok(IoPolicy::Passive),
-            3 => Ok(IoPolicy::Throttle),
-            4 => Ok(IoPolicy::Utility),
-            5 => Ok(IoPolicy::Standard),
+            IOPOL_DEFAULT => Ok(IoPolicy::Default),
+            IOPOL_IMPORTANT => Ok(IoPolicy::Important),
+            IOPOL_PASSIVE => Ok(IoPolicy::Passive),
+            IOPOL_THROTTLE => Ok(IoPolicy::Throttle),
+            IOPOL_UTILITY => Ok(IoPolicy::Utility),
+            IOPOL_STANDARD => Ok(IoPolicy::Standard),
             _ => Err(Errno::Inval),
         }
     }
@@ -671,7 +718,7 @@ mod on_macos {
     #[blaze::nopanic]
     pub fn set_io_policy(scope: IoScope, policy: IoPolicy) -> Result<(), Errno> {
         // SAFETY: `setiopolicy_np` takes only integer constants and touches no memory.
-        said(unsafe { cold::setiopolicy_np(IOPOL_TYPE_DISK, scope as c_int, policy as c_int) }).map(|_| ())
+        said(unsafe { cold::setiopolicy_np(IOPOL_TYPE_DISK, scope.raw(), policy.raw()) }).map(|_| ())
     }
 
     /// `F_DUPFD_CLOEXEC` (sys/fcntl.h, macOS).

@@ -628,7 +628,7 @@ fn get_or_insert_with_is_get_then_insert() {
             assert_eq!(ours.get(key.as_str()), Some(value));
         }
         let tried = ours.try_get_or_insert_with("absent-key", |key| (std::string::String::from(key), 7));
-        assert_eq!(tried.ok().map(|value| *value), Some(7));
+        assert_eq!(*tried.expect("room for the absent key"), 7);
     });
 }
 

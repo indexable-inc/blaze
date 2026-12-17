@@ -28,7 +28,10 @@ pub(super) fn wide_path<'a>(
 ) -> Result<WideCStr<'a>, BulkError> {
     let invalid = BulkError::InvalidPath { index };
     // Like an embedded NUL, malformed UTF-8 invalidates this batch entry.
-    let path = core::str::from_utf8(path).ok().filter(|path| !path.is_empty()).ok_or(invalid)?;
+    let path = match core::str::from_utf8(path) {
+        Ok("") | Err(_) => return Err(invalid),
+        Ok(path) => path,
+    };
     let mut len = 0usize;
     for unit in path.encode_utf16() {
         if unit == 0 {

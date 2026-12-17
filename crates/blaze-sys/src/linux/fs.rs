@@ -44,7 +44,9 @@ impl OwnedFd {
 impl Drop for OwnedFd {
     fn drop(&mut self) {
         // SAFETY: `close` takes a number and no memory; this value owns the descriptor.
-        _ = unsafe { raw::syscall1(nr::CLOSE, raw::signed(self.0)) };
+        if unsafe { raw::syscall1(nr::CLOSE, raw::signed(self.0)) } != 0 {
+            // Drop cannot report write-back errors. Retrying could close a reused descriptor.
+        }
     }
 }
 
@@ -333,6 +335,17 @@ pub enum Whence {
     Hole = SEEK_HOLE,
 }
 
+impl Whence {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub(crate) const fn raw(self) -> u32 {
+        match self {
+            Self::Data => SEEK_DATA,
+            Self::Hole => SEEK_HOLE,
+        }
+    }
+}
+
 /// `lseek` with `SEEK_DATA` or `SEEK_HOLE`: where the file's next data, or its next hole,
 /// begins at or after `at`. [`Errno::Nxio`] when there is none: `at` is at or past the
 /// file's end, or (for data) only a hole lies between `at` and the end. A file system that
@@ -342,12 +355,8 @@ pub enum Whence {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn lseek(fd: Fd, at: u64, whence: Whence) -> Result<u64, Errno> {
-    let mode = match whence {
-        Whence::Data => SEEK_DATA,
-        Whence::Hole => SEEK_HOLE,
-    };
     // SAFETY: the call takes numbers and no memory.
-    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), raw::word(at), raw::unsigned(mode)) })
+    raw::check(unsafe { raw::syscall3(nr::LSEEK, arg(fd), raw::word(at), raw::unsigned(whence.raw())) })
         .map(raw::wide)
 }
 

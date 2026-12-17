@@ -82,6 +82,22 @@
         "crates/blaze-ids/src/producer.rs",
         "crates/blaze-ids/src/std_hash.rs"
       ]
+    },
+    {
+      "lane": "H409",
+      "severity": "P2",
+      "summary": "Use caller-owned output slices for batch IDs and make bit storage explicit.",
+      "mechanism": "Consolidate the two public batch APIs into of_many_into with a length check before writes. Remove two internal vector signatures. Ranked consumes a boxed slice, Bits and BitMatrix take explicit storage, and the Vec-backed BitSet alias is local to tests. Keep Fuse8::encode_into for blaze-remote. Invalid hex still yields None under the public OID parser contract. Source counts including tests cover eligible internal legacy public Vec declarations 6→0, numeric and pointer as casts 0→0, macro_rules! definitions 4→4, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 0→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": [
+        "crates/blaze-ids/src/b3.rs",
+        "crates/blaze-ids/src/b3/tests.rs",
+        "crates/blaze-ids/src/bits.rs",
+        "crates/blaze-ids/src/bits/tests.rs",
+        "crates/blaze-ids/src/each.rs",
+        "crates/blaze-ids/src/key.rs",
+        "crates/blaze-ids/src/lib.rs",
+        "crates/blaze-ids/src/many.rs"
+      ]
     }
   ],
   "open": [],

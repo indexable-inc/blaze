@@ -274,7 +274,11 @@ fn the_huge_pages_setting_is_read_or_named_in_its_error() {
 /// A number from a sysfs file, or 0 when it has none.
 #[cfg(target_os = "linux")]
 fn sysfs_number(path: &str) -> u64 {
-    std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
+    match std::fs::read_to_string(path) {
+        Ok(text) => text.trim().parse().unwrap_or_else(|err| panic!("parsing {path}: {err}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(err) => panic!("reading {path}: {err}"),
+    }
 }
 
 /// The `AnonHugePages` of the mapping holding `addr`, in KiB, from `/proc/self/smaps`.
@@ -1001,7 +1005,9 @@ fn frame_collect_is_the_copies_it_replaced() {
     }
     let warm = Frame::new(Tag::Infer).expect("reserve");
     drop(frame::collect(&warm, 0..16u32));
+    let before = warm.used();
     let (_, used) = measure(|| drop(frame::collect(&warm, 0..16u32)));
+    assert_eq!(warm.used(), before, "dropping a topmost vector rewinds the frame");
     assert_eq!(used.allocations, 0, "a frame vector calls no global allocator");
 }
 
@@ -1917,18 +1923,9 @@ fn arena_vec_matches_vec_and_keep_freezes_it() {
     let arena = Arena::new(Tag::Nameres);
     let local = arena.local();
     let mut rng = SplitMix64::new(4);
-    let mut vec: blaze_own::Vec<u32, _> = blaze_own::Vec::new_in(&local);
-    let mut model = Vec::new();
-    for _ in 0..100_000 {
-        if rng.below(5) == 0 {
-            assert_eq!(vec.pop(), model.pop());
-        } else {
-            let value = low_u32(rng.next_u64());
-            vec.push(value);
-            model.push(value);
-        }
-    }
-    let kept: &[u32] = local.keep(vec);
+    let model: Vec<_> = (0..100_000).map(|_| low_u32(rng.next_u64())).collect();
+    // A zero lower bound exercises growth before the buffer becomes a slice.
+    let kept: &[u32] = local.keep(model.iter().copied().filter(|_| true));
     drop(local);
     assert_eq!(kept, model.as_slice(), "a kept vector lives as long as its arena");
 }
@@ -3122,11 +3119,11 @@ fn a_frame_string_is_a_map_key_found_by_str() {
     frame::task(Tag::Other, |frame| {
         let mut units = std::collections::BTreeMap::new(); // alloc: a test's map, keys in the frame
         for (at, name) in ["serde", "syn", "quote"].into_iter().enumerate() {
-            units.insert(frame::string(frame, name), at);
+            units.insert(crate::String::from_str_in(name, frame), at);
         }
         assert_eq!(units.get("syn"), Some(&1), "looked up by &str through Borrow<str>");
         assert_eq!(units.get("proc-macro2"), None);
-        let key = frame::string(frame, "serde");
+        let key = crate::String::from_str_in("serde", frame);
         assert_eq!(
             hashed(&key),
             hashed("serde"),

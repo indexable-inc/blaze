@@ -113,24 +113,24 @@ fn sizes_and_alignments_past_the_limits_are_errors() {
         Err(MemError::TooLarge { .. })
     ));
     assert!(matches!(take(64, 3, Fill::Any, Tag::Other), Err(MemError::TooLarge { .. })));
-    let size = |bytes, align| class_of(bytes, align, Tag::Other).map(class_size).ok();
-    assert_eq!(size(0, 1), Some(64));
-    assert_eq!(size(4096, 4096), Some(4096));
-    assert_eq!(size(8, 4096), Some(4096));
+    let size = |bytes, align| class_size(class_of(bytes, align, Tag::Other).expect("valid block layout"));
+    assert_eq!(size(0, 1), 64);
+    assert_eq!(size(4096, 4096), 4096);
+    assert_eq!(size(8, 4096), 4096);
     #[cfg(target_pointer_width = "64")]
     {
-        assert_eq!(size(65, 1), Some(80));
-        assert_eq!(size(129, 1), Some(160));
-        assert_eq!(size(1000, 8), Some(1024));
-        assert_eq!(size(1025, 8), Some(1280));
-        assert_eq!(size(3000, 8), Some(3072));
+        assert_eq!(size(65, 1), 80);
+        assert_eq!(size(129, 1), 160);
+        assert_eq!(size(1000, 8), 1024);
+        assert_eq!(size(1025, 8), 1280);
+        assert_eq!(size(3000, 8), 3072);
         // 5 KiB is aligned to 1 KiB only: a 4 KiB alignment takes 8 KiB.
-        assert_eq!(size(4097, 1024), Some(5120));
-        assert_eq!(size(4097, 4096), Some(8192));
-        assert_eq!(size(LARGEST - 1, 1), Some(LARGEST));
+        assert_eq!(size(4097, 1024), 5120);
+        assert_eq!(size(4097, 4096), 8192);
+        assert_eq!(size(LARGEST - 1, 1), LARGEST);
     }
     #[cfg(not(target_pointer_width = "64"))]
-    assert_eq!(size(65, 1), Some(128));
+    assert_eq!(size(65, 1), 128);
 }
 
 /// Taking and giving a warm class's blocks, and making and dropping slices in them, never

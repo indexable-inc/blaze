@@ -3,7 +3,7 @@
 //! One set type, [`Bits`], over any storage of `u64` words, so every set shares one copy of
 //! the operations:
 //!
-//! - [`BitSet`]: its words in a `Vec`, sized at creation or grown by `*_growing` inserts;
+//! - [`Bits`] over [`GrowWords`], sized at creation or grown by `*_growing` inserts;
 //! - [`BitArray`]: `W` words inline, no heap; its operations that need no index type are
 //!   `const` ([`Bits::with_bit`], [`Bits::has_bit`], [`Bits::or`]) for sets made at compile
 //!   time;
@@ -212,13 +212,11 @@ impl WordsMut for &mut [u64] {
 }
 
 /// A set of `I`s, a bit each, in the words `S` holds.
-pub struct Bits<S = Vec<u64>, I = usize> {
+pub struct Bits<S, I = usize> {
     words: S,
     index: PhantomData<fn(I) -> I>,
 }
 
-/// A set in a `Vec` of words.
-pub type BitSet<I = usize> = Bits<Vec<u64>, I>;
 /// A set of `W * 64` bits inline.
 pub type BitArray<const W: usize, I = usize> = Bits<[u64; W], I>;
 /// A set read in words held elsewhere.
@@ -872,10 +870,9 @@ fn subtract_words(into: &mut [u64], from: &[u64]) -> bool {
 }
 
 /// A set of `columns` bits per row, every row in one buffer `S`, a row found by one multiply:
-/// the entry sets of every block of a body. The index type comes first, unlike [`Bits`],
-/// because an owned matrix (`BitMatrix<Local>`) is what nearly every caller names; a matrix
-/// over a frame's words is `BitMatrix<I, &'f mut [u64]>`.
-pub struct BitMatrix<I = usize, S = Vec<u64>> {
+/// the entry sets of every block of a body. A matrix over a frame's words is
+/// `BitMatrix<I, &'f mut [u64]>`.
+pub struct BitMatrix<I, S> {
     rows: usize,
     row_words: usize,
     data: S,
@@ -888,19 +885,22 @@ fn matrix_words(rows: usize, columns: usize) -> (usize, usize) {
     (row_words, total)
 }
 
-impl<I: BitIndex> BitMatrix<I> {
-    pub fn new(rows: usize, columns: usize) -> Self {
-        let (row_words, total) = matrix_words(rows, columns);
-        // alloc: one buffer for every row, made once per analysis
-        BitMatrix { rows, row_words, data: vec![0; total], index: PhantomData }
+impl<I: BitIndex, S: GrowWords> BitMatrix<I, S> {
+    pub fn new(rows: usize, columns: usize) -> Self
+    where
+        S: Default,
+    {
+        let mut matrix = Self::default();
+        matrix.reset(rows, columns);
+        matrix
     }
 
     /// Empties it and sizes it for `rows` rows of `columns` bits, keeping its buffer.
     pub fn reset(&mut self, rows: usize, columns: usize) {
         let (row_words, total) = matrix_words(rows, columns);
-        let retained = total.min(self.data.len());
-        self.data.resize(total, 0); // alloc: grown to the largest analysis, then reused
-        self.data.split_at_mut(retained).0.fill(0);
+        let retained = total.min(self.data.words().len());
+        self.data.resize_words(total);
+        self.data.words_mut().split_at_mut(retained).0.fill(0);
         self.rows = rows;
         self.row_words = row_words;
     }
@@ -1127,19 +1127,19 @@ impl Ranked {
         if len % 64 != 0 {
             words.push(word);
         }
-        Ranked::from_words(words, len).expect("a ranked set of more than u32::MAX members")
+        Ranked::from_words(words.into_boxed_slice(), len).expect("a ranked set of more than u32::MAX members")
     }
 
     /// The set of `len` bits whose words are `words`; `None` past `u32::MAX` members. Panics
     /// when `words` is not `words_for(len)` words or has a bit set at or past `len`.
-    pub fn from_words(words: Vec<u64>, len: usize) -> Option<Ranked> {
+    pub fn from_words(words: Box<[u64]>, len: usize) -> Option<Ranked> {
         assert_eq!(words.len(), words_for(len), "the words of a ranked set of {len} bits");
         assert!(
             len % 64 == 0 || !words.last().is_some_and(|last| last & !below(len) != 0),
             "a ranked set of {len} bits with a bit past its end"
         );
         let ranks = ranks_of(&words)?;
-        Some(Ranked { words: words.into_boxed_slice(), ranks, len })
+        Some(Ranked { words, ranks, len })
     }
 
     /// Its bits, members or not.

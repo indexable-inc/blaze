@@ -313,13 +313,18 @@ const SIGABRT: u32 = 6;
 #[blaze::nopanic]
 pub fn abort() -> ! {
     let abrt = SigSet::EMPTY.with(SIGABRT);
-    let me = |signal| tgkill(super::getpid(), super::sample::gettid(), signal);
-    // Each step's error is dropped on purpose: `abort` cannot return one, and the next step is
-    // the stronger form (the doc's list); `exit_group` below ends the process whatever failed.
-    _ = super::rt_sigprocmask(super::MaskHow::Unblock, abrt);
-    _ = me(SIGABRT);
-    _ = super::rt_sigaction(SIGABRT, super::Disposition::Default);
-    _ = super::rt_sigprocmask(super::MaskHow::Unblock, abrt);
-    _ = me(SIGABRT);
+    let raise_abrt = || {
+        if let Err(_errno) = super::rt_sigprocmask(super::MaskHow::Unblock, abrt) {
+            // A filter can deny this even when the signal is already unblocked.
+        }
+        if let Err(_errno) = tgkill(super::getpid(), super::sample::gettid(), SIGABRT) {
+            // A failed send needs the same escalation as a returning handler.
+        }
+    };
+    raise_abrt();
+    if let Err(_errno) = super::rt_sigaction(SIGABRT, super::Disposition::Default) {
+        // The default action may already be in force. Still attempt delivery.
+    }
+    raise_abrt();
     super::exit_group(127)
 }

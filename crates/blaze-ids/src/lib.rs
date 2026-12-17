@@ -117,27 +117,20 @@ impl ContentId {
     /// on AVX-512, 8 on AVX2, 4 on AArch64). Last blocks may have different lengths.
     /// Longer inputs batch whole chunks and pairs of child chaining values.
     ///
-    /// The IDs are in a vector of `alloc`, and the call's scratch in `alloc` too, freed before
-    /// it returns.
+    /// Requires exactly one output slot per input. A mismatch leaves both buffers
+    /// untouched. A warm call with sufficient scratch allocates nothing.
     #[cfg(feature = "radix")]
-    pub fn of_many_in<A: Allocator + Clone>(
+    pub fn of_many_into<A: Allocator + Clone>(
         domain: &'static str,
         inputs: &[&[u8]],
-        alloc: A,
-    ) -> blaze_own::Vec<ContentId, A> {
-        many::of_many_in(&context_key(domain), inputs, alloc)
-    }
-
-    /// [`ContentId::of_many_in`] replacing `out`, working in the caller's `scratch`:
-    /// a warm call whose `out` and `scratch` have the room allocates nothing.
-    #[cfg(feature = "radix")]
-    pub fn of_many_into<A: Allocator, B: Allocator + Clone>(
-        domain: &'static str,
-        inputs: &[&[u8]],
-        out: &mut blaze_own::Vec<ContentId, A>,
-        scratch: &mut ManyScratch<B>,
-    ) {
-        many::of_many_into::<b3::Many, A, B>(&context_key(domain), inputs, out, scratch)
+        out: &mut [ContentId],
+        scratch: &mut ManyScratch<A>,
+    ) -> Result<(), blaze_blake3::CountMismatch> {
+        if inputs.len() != out.len() {
+            return Err(blaze_blake3::CountMismatch { inputs: inputs.len(), digests: out.len() });
+        }
+        many::of_many_into::<b3::Many, A>(&context_key(domain), inputs, out, scratch);
+        Ok(())
     }
 
     fn first_word(&self) -> u64 {
@@ -774,9 +767,12 @@ mod tests {
         Sharded::new_in(SHARDS, TestHeap)
     }
 
-    /// [`ContentId::of_many_in`] on the test heap, as a slice's owner the tests compare.
-    fn of_many(domain: &'static str, inputs: &[&[u8]]) -> std::vec::Vec<ContentId> {
-        ContentId::of_many_in(domain, inputs, TestHeap).as_slice().to_vec()
+    /// [`ContentId::of_many_into`] on the test heap.
+    pub(super) fn of_many(domain: &'static str, inputs: &[&[u8]]) -> Box<[ContentId]> {
+        let mut out = vec![ContentId::default(); inputs.len()].into_boxed_slice();
+        ContentId::of_many_into(domain, inputs, &mut out, &mut ManyScratch::new_in(TestHeap))
+            .expect("one slot per input");
+        out
     }
 
     /// The tag-then-part each caller (base-db's `input.rs` and `lib.rs`, hir-def's `deps`,
@@ -844,13 +840,21 @@ mod tests {
         for domain in DOMAINS {
             let expected: Vec<ContentId> =
                 inputs.iter().map(|it| ContentId::of(domain, it)).collect();
-            assert_eq!(of_many(domain, &inputs), expected, "{domain:?}");
+            assert_eq!(&*of_many(domain, &inputs), expected.as_slice(), "{domain:?}");
         }
-        assert_eq!(of_many("blaze v2 a 1", &[]), Vec::new());
+        assert!(of_many("blaze v2 a 1", &[]).is_empty());
+        let mut scratch = ManyScratch::new_in(TestHeap);
+        let mut out = [ContentId([42; 32])];
+        for batch in [&inputs[..0], &inputs[..2]] {
+            assert_eq!(
+                ContentId::of_many_into("blaze v2 a 1", batch, &mut out, &mut scratch),
+                Err(blaze_blake3::CountMismatch { inputs: batch.len(), digests: 1 }),
+            );
+            assert_eq!(out, [ContentId([42; 32])]);
+        }
     }
 
-    /// `of_many_into` is `of_many_in`, and a warm one into an `out` and a scratch with room
-    /// allocates nothing in either's allocator, nor on the process heap.
+    /// A warm call allocates nothing in the scratch allocator or on the process heap.
     #[cfg(not(blaze_check))]
     #[test]
     fn a_warm_of_many_into_allocates_nothing() {
@@ -860,16 +864,16 @@ mod tests {
         let inputs: Vec<&[u8]> = (0..count).map(|n| &bytes[n % 7..n % 7 + n % 1_100]).collect();
         let expected = of_many("blaze v2 a 1", &inputs);
         let counted = blaze_own::testing::Counting::new(TestHeap);
-        let mut out = blaze_own::Vec::new_in(&counted);
+        let mut out = vec![ContentId::default(); inputs.len()];
         let mut scratch = ManyScratch::new_in(&counted);
-        ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out, &mut scratch);
-        assert_eq!(out.as_slice(), expected.as_slice());
+        ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out, &mut scratch).expect("one slot per input");
+        assert_eq!(out.as_slice(), &*expected);
         let cold = counted.allocations();
         blaze_alloc_count::assert_at_most(0, "a warm of_many_into", || {
-            ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out, &mut scratch);
+            ContentId::of_many_into("blaze v2 a 1", &inputs, &mut out, &mut scratch).expect("one slot per input");
         });
         assert_eq!(counted.allocations(), cold, "a warm of_many_into allocated in its scratch");
-        assert_eq!(out.as_slice(), expected.as_slice());
+        assert_eq!(out.as_slice(), &*expected);
     }
 
     /// A warm [`Hasher::new`] finds its domain's key by address and allocates nothing, and
@@ -898,7 +902,7 @@ mod tests {
                 .map(|(len, copy)| &bytes[copy * 31..copy * 31 + len])
                 .collect();
             let many = of_many("blaze v2 a 1", &inputs);
-            for (input, id) in inputs.iter().zip(&many) {
+            for (input, id) in inputs.iter().zip(many.iter()) {
                 let mut expected = blaze_blake3::Hasher::new_derive_key("blaze v2 a 1");
                 expected.update(input);
                 assert_eq!(

@@ -50,7 +50,7 @@ fn hashes_as_official_blake3() {
     }
 }
 
-/// [`ContentId::of_many_in`] at every one-chunk length and group size, and beyond a chunk, is
+/// [`ContentId::of_many_into`] at every one-chunk length and group size, and beyond a chunk, is
 /// `blaze-blake3`'s scalar derived key of each input.
 #[test]
 fn of_many_is_official_blake3() {
@@ -66,8 +66,8 @@ fn of_many_is_official_blake3() {
             .flat_map(|len| (0..copies).map(move |copy| (len, copy)))
             .map(|(len, copy)| &bytes[copy * 13..copy * 13 + len])
             .collect();
-        let ids = ContentId::of_many_in("blaze v2 a 1", &inputs, blaze_own::testing::TestHeap);
-        for (input, id) in inputs.iter().zip(&ids) {
+        let ids = crate::tests::of_many("blaze v2 a 1", &inputs);
+        for (input, id) in inputs.iter().zip(ids.iter()) {
             let expected =
                 ContentId(blaze_blake3::digest_on(Engine::SCALAR, Mode::DeriveKey(key), input));
             assert_eq!(*id, expected, "{} bytes", input.len());

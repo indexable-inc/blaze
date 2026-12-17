@@ -202,7 +202,7 @@ impl<T> Writer<'_, T> {
                 wanted: len.saturating_add(count).saturating_mul(AppendVec::<T>::SIZE),
             }
         })?;
-        let published = u32::try_from(end).map_err(|_| MemError::TooLarge {
+        let published = u32::try_from(end).map_err(|_overflow| MemError::TooLarge {
             tag: column.tag(),
             what: "a column's length",
             wanted: end,

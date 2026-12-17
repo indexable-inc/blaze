@@ -293,9 +293,10 @@ impl SpawnActions {
 #[cfg(target_os = "macos")]
 impl Drop for SpawnActions {
     fn drop(&mut self) {
-        // SAFETY: the list `init` made, destroyed once, here; its only error is `EINVAL` for a
-        // list never made, which this type cannot hold.
-        _ = unsafe { posix_spawn_file_actions_destroy(core::ptr::addr_of_mut!(self.0)) };
+        // SAFETY: only successful init constructs this owner. Drop destroys its list once.
+        if unsafe { posix_spawn_file_actions_destroy(core::ptr::addr_of_mut!(self.0)) } != 0 {
+            // EINVAL means an invalid list. Drop cannot report it or safely destroy it again.
+        }
     }
 }
 
@@ -353,7 +354,9 @@ impl SpawnAttr {
 impl Drop for SpawnAttr {
     fn drop(&mut self) {
         // SAFETY: only successful init constructs this owner. Drop destroys its handle once.
-        _ = unsafe { posix_spawnattr_destroy(core::ptr::addr_of_mut!(self.0)) };
+        if unsafe { posix_spawnattr_destroy(core::ptr::addr_of_mut!(self.0)) } != 0 {
+            // EINVAL means an invalid attribute handle. Retrying in Drop cannot repair it.
+        }
     }
 }
 

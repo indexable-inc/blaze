@@ -53,6 +53,13 @@
         "crates/blaze-reclaim/src/lib.rs",
         "crates/blaze-reclaim/src/model.rs"
       ]
+    },
+    {
+      "lane": "H409",
+      "severity": "P2",
+      "summary": "Audit reclamation signatures, casts and error handling.",
+      "mechanism": "No source changes were needed. Passed keeps its retirement vector private. No legacy vector or frame container crosses a public signature. Source counts including tests cover eligible internal legacy containers 0→0, numeric and pointer as casts 0→0, macro_rules! definitions 0→0, allow attributes including conditional ones 0→0, map_err(|_| ...) sites 0→0, ignored Result sites using let _ = 0→0. Compilation, tests and linked parity were not run in Horde mode.",
+      "files": []
     }
   ],
   "open": [

@@ -6,9 +6,11 @@ use blaze_sim::Config;
 use crate::rng::SplitMix64;
 
 use super::{
-    AtomicBitSlice, AtomicBits, BitArray, BitMatrix, BitSet, BitSlice, Bits, Ordering, Ranked,
+    AtomicBitSlice, AtomicBits, BitArray, BitMatrix, BitSlice, Bits, Ordering, Ranked,
     rank_in, ranks_of,
 };
+
+type BitSet<I> = Bits<Vec<u64>, I>;
 
 /// The simplest copy `blaze_ids::bits` replaced (blaze-diagnostics' `lints/bodies/bits.rs`),
 /// kept as the reference the differential tests hold the shared set to.
@@ -162,7 +164,7 @@ fn a_growing_union_takes_every_member() {
 
 #[test]
 fn matrix_rows_are_independent() {
-    let mut m = BitMatrix::<usize>::new(3, 70);
+    let mut m = BitMatrix::<usize, Vec<u64>>::new(3, 70);
     m.insert(1, 69);
     m.insert(2, 0);
     assert_eq!(m.row_words(), 2);
@@ -186,7 +188,7 @@ fn matrix_rows_are_independent() {
 /// same words.
 #[test]
 fn borrowed_matrix_is_the_owned_one() {
-    let mut owned = BitMatrix::<u32>::new(3, 70);
+    let mut owned = BitMatrix::<u32, Vec<u64>>::new(3, 70);
     let mut words = [0u64; 6];
     let mut borrowed = BitMatrix::<u32, &mut [u64]>::from_words(3, 70, &mut words[..]);
     for (row, at) in [(1, 69), (2, 0), (0, 64)] {
@@ -368,7 +370,7 @@ fn ranks_are_one_allocation() {
 #[test]
 #[should_panic(expected = "with a bit past its end")]
 fn a_ranked_set_has_no_bit_past_its_end() {
-    let _ = Ranked::from_words(vec![1 << 10], 10);
+    assert!(Ranked::from_words(Box::new([1 << 10]), 10).is_some());
 }
 
 /// blaze-cas' flags: set from many threads, every one lands.
@@ -422,7 +424,7 @@ fn a_slice_moves_its_bits_into_another() {
 fn reads_and_writes_allocate_nothing() {
     let mut a = BitSet::<u32>::new(1000);
     let mut b = BitSet::<u32>::new(1000);
-    let mut m = BitMatrix::<u32>::new(4, 1000);
+    let mut m = BitMatrix::<u32, Vec<u64>>::new(4, 1000);
     let ranked = Ranked::from_bools((0..1000).map(|it| it % 7 == 0));
     let mut frame = [0u64; 32];
     blaze_alloc_count::assert_at_most(0, "bit set reads and writes", || {

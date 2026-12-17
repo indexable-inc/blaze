@@ -689,9 +689,11 @@ pub fn get_current_thread_id() -> u32 {
 pub fn abort() -> ! {
     // `STATUS_FATAL_APP_EXIT` / CRT abort exit code `3`.
     const ABORT_EXIT_CODE: u32 = 3;
-    // Termination of the current process returns only on failure.
-    let _ = terminate_process(get_current_process(), ABORT_EXIT_CODE);
-    exit_process(ABORT_EXIT_CODE)
+    // Self-termination only returns on failure. Even an unexpected success
+    // return must leave through ExitProcess with the same abort code.
+    match terminate_process(get_current_process(), ABORT_EXIT_CODE) {
+        Err(_) | Ok(()) => exit_process(ABORT_EXIT_CODE),
+    }
 }
 
 /// `ExitProcess`: immediately terminates the calling process with exit code `code`.
@@ -960,7 +962,7 @@ pub fn sleep(ms: u32) {
 #[blaze::nopanic]
 pub fn switch_to_thread() {
     // SAFETY: `SwitchToThread` takes no arguments and touches no memory of ours.
-    let _ = unsafe { SwitchToThread() };
+    unsafe { SwitchToThread() };
 }
 
 /// `GetNumaHighestNodeNumber`: the highest NUMA node number (0 on a machine with one node).

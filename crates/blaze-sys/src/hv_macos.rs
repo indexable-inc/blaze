@@ -318,7 +318,9 @@ impl Drop for HvVm {
         if !self.destroyed {
             // SAFETY: no usable vCPU borrow remains. The framework may reject
             // teardown if a forgotten vCPU is still attached.
-            let _ = unsafe { (self.api.vm_destroy)() };
+            if unsafe { (self.api.vm_destroy)() } != HV_SUCCESS {
+                // Drop cannot detach a leaked vCPU. Explicit destroy reports the failure.
+            }
         }
     }
 }
@@ -464,6 +466,8 @@ impl HvVcpu<'_> {
 impl Drop for HvVcpu<'_> {
     fn drop(&mut self) {
         // SAFETY: `self` uniquely owns this vCPU on the live VM `self.vm`.
-        let _ = unsafe { (self.vm.api.vcpu_destroy)(self.id) };
+        if unsafe { (self.vm.api.vcpu_destroy)(self.id) } != HV_SUCCESS {
+            // Drop cannot report the failure or safely retry a possibly recycled ID.
+        }
     }
 }

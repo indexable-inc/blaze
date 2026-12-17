@@ -788,7 +788,8 @@ impl<'a, T, S, A: Allocator + Clone> IntoIterator for &'a OrderSet<T, S, A> {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter().map(set_value as fn((&'a T, &'a ())) -> &'a T)
+        let key: fn((&'a T, &'a ())) -> &'a T = set_value;
+        self.0.iter().map(key)
     }
 }
 
