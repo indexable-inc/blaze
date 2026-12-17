@@ -2893,7 +2893,7 @@ using alloc: Alloc<'a> {
         } else {
             self.unwind(self.work.0.live.len(), span)?
         };
-        if unwind != Unwind::Unreachable && self.place_row(target)?.parent.is_some() {
+        if matches!(unwind, Unwind::Continue | Unwind::Cleanup(_)) && self.place_row(target)?.parent.is_some() {
             // A projected place may be observed by its owner during cleanup.
             // Install the replacement before giving control back to that owner.
             let current = self.current.take();

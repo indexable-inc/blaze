@@ -2137,27 +2137,8 @@ impl<'a> RunMode<'a> {
         }
         let mut entry_bytes = guard(cap::Vec::new(), self.alloc);
         let personality = self.personality_at(&*memory);
-        let entry = match unwind.frame() {
-            None => None,
-            Some(_) => {
-                let eh = |why| RunModeError::Eh { record, why };
-                eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut (&mut entry_bytes.get_mut().0, self.alloc))
-                    .map_err(eh)?;
-                let entry_at = memory.reserve(entry_bytes.as_slice().len(), 8)?;
-                let parts =
-                    eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut (&mut entry_bytes.get_mut().0, self.alloc))
-                        .map_err(eh)?;
-                Some((entry_at, parts))
-            }
-        };
-        let placing = Placing {
-            slot,
-            code_at,
-            code: &code,
-            relro_at,
-            relro: &relro,
-            entry: entry.map(|(at, parts)| (at, entry_bytes.as_slice(), parts)),
-        };
+        let placing = prepare_placing(memory, slot, record, symbol, view, &unwind,
+            At { code: code_at, relro: relro_at }, &code, &relro, personality, &mut entry_bytes)?;
         // Exact `code_unwind` ordering before exposing the variant entry to the poll handler:
         // Copy -> Flush -> Register (do NOT overwrite `slot`'s main entry word).
         memory.carry(Step::Copy, &placing)?;
@@ -2590,26 +2571,8 @@ impl<'a> RunMode<'a> {
         // The program's personality routine (its slot's entry thunk), once the parent named it;
         // `None` before, and a record whose rows land is then `EhError::NoPersonality`.
         let personality = self.personality_at(&*memory);
-        let entry = match unwind.frame() {
-            None => None,
-            Some(_) => {
-                let eh = |why| RunModeError::Eh { record, why };
-                // Sized at address 0, then made at its own: an entry's length does not depend
-                // on its addresses (every one is an 8-byte absptr; TO VERIFY BY A TEST).
-                eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut (&mut entry_bytes.get_mut().0, self.alloc)).map_err(eh)?;
-                let entry_at = memory.reserve(entry_bytes.as_slice().len(), 8)?;
-                let parts = eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut (&mut entry_bytes.get_mut().0, self.alloc)).map_err(eh)?;
-                Some((entry_at, parts))
-            }
-        };
-        let placing = Placing {
-            slot,
-            code_at,
-            code: &code,
-            relro_at,
-            relro: &relro,
-            entry: entry.map(|(at, parts)| (at, entry_bytes.as_slice(), parts)),
-        };
+        let placing = prepare_placing(memory, slot, record, symbol, view, &unwind,
+            At { code: code_at, relro: relro_at }, &code, &relro, personality, &mut entry_bytes)?;
         // Decide the exact body-word / slot-word stores through the unified Observe overlay
         // (preserving active observe stubs and keeping callers on fast tier while any inlined
         // callee is observed).
@@ -2885,35 +2848,19 @@ impl<'a> RunMode<'a> {
                 }
             }
             let mut entry_bytes = guard(cap::Vec::new(), self.alloc);
-            let entry = match unwind.frame() {
-                None => None,
-                Some(_) => {
-                    if eh::entry(&unwind, Placed { entry_at: 0, code_at, personality }, &mut (&mut entry_bytes.get_mut().0, self.alloc)).is_err() {
-                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
-                            txn,
-                            slot: bind.slot,
-                            reason: HotPatchRefuse::RecordInvalid,
-                        });
-                    }
-                    let entry_at = match memory.reserve(entry_bytes.as_slice().len(), 8) {
-                        Ok(at) => at,
-                        Err(RunModeError::AreaFull { .. }) => {
-                            return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
-                                txn,
-                                slot: bind.slot,
-                                reason: HotPatchRefuse::AreaFull,
-                            });
-                        }
-                        Err(why) => return Err(why),
+            let placing = match prepare_placing(memory, local, bind.record, symbol, view, &unwind,
+                At { code: code_at, relro: relro_at }, &code, &relro, personality, &mut entry_bytes)
+            {
+                Ok(placing) => placing,
+                Err(why) => {
+                    let reason = match why {
+                        RunModeError::AreaFull { .. } => HotPatchRefuse::AreaFull,
+                        RunModeError::Eh { .. } => HotPatchRefuse::RecordInvalid,
+                        #[cfg(all(windows, target_arch = "aarch64"))]
+                        RunModeError::Arm64Unwind { .. } => HotPatchRefuse::RecordInvalid,
+                        _ => return Err(why),
                     };
-                    let Ok(parts) = eh::entry(&unwind, Placed { entry_at, code_at, personality }, &mut (&mut entry_bytes.get_mut().0, self.alloc)) else {
-                        return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused {
-                            txn,
-                            slot: bind.slot,
-                            reason: HotPatchRefuse::RecordInvalid,
-                        });
-                    };
-                    Some((entry_at, parts))
+                    return self.emit_hot_patch_up(HotPatchUp::HotPatchRefused { txn, slot: bind.slot, reason });
                 }
             };
             // Exact `code_unwind` ordering: Copy -> Flush -> Register before ANY slot store.
@@ -4159,14 +4106,15 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
     fn arm64_builtin(&mut self, name: &str) -> Result<Option<u64>, RunModeError> {
         let alloc = self.code.pending_words.get().1;
         let mut bytes = guard(cap::Vec::new(), alloc);
-        let emitted = with alloc = alloc { blaze_export::pe::arm64_builtin(name, &mut bytes) };
+        let emitted = with alloc = alloc { blaze_export::pe::arm64_builtin(name, &mut bytes.get_mut().0) };
         if !emitted {
             return Ok(None);
         }
+        let bytes = bytes.as_slice();
         let at = self.reserve(bytes.len(), 4)?;
-        let offset = self.offset(at);
+        let offset = self.reserved_offset(at, bytes.len(), Region::Area)?;
         let mut batch = self.code.begin_patch_batch();
-        batch.write_exec(offset, &bytes).map_err(RunModeError::Sys)?;
+        batch.write_exec(offset, bytes).map_err(RunModeError::Sys)?;
         let _ = batch.finish().map_err(RunModeError::Sys)?;
         Ok(Some(at))
     }
@@ -4203,6 +4151,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         let mut code = guard(cap::Vec::new(), alloc);
         let mut failure = None;
         with alloc = alloc {
+            let code = &mut code.get_mut().0;
             shim.emit(&mut |inst| match inst {
                 Inst::Word(word) => code.extend_from_slice(&word.to_le_bytes()),
                 // printf has two dependencies. A later miss must never
@@ -4228,27 +4177,29 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         }
         let error = |why| RunModeError::Arm64Unwind { record, why };
         let rva = |offset| u32::try_from(offset).map_err(|_| error(PeEmitError::UnwindOutOfBounds));
+        let code = code.as_slice();
         let at = self.reserve(code.len(), 4)?;
         let table_at = self.reserve(0, 8)?;
-        let offset = self.offset(at);
-        let table_offset = self.offset(table_at);
+        let offset = self.reserved_offset(at, code.len(), Region::Area)?;
+        let table_offset = self.offset(table_at)?;
         let mut bytes = guard(cap::Vec::new(), alloc);
         let code_rva = rva(offset)?;
         let table_rva = rva(table_offset)?;
         let count = with alloc = alloc {
-            shim.jit_unwind(symbol, &code, code_rva, table_rva, &mut bytes)
+            shim.jit_unwind(symbol, code, code_rva, table_rva, &mut bytes.get_mut().0)
         }.map_err(error)?;
+        let bytes = bytes.as_slice();
         if count == 0 || self.reserve(bytes.len(), 8)? != table_at {
             return Err(error(PeEmitError::UnwindOutOfBounds));
         }
         // Flush only this wrapper. Publishing pending words from the enclosing
         // batch here could expose bodies before their own Register step.
-        self.code.copy_data(table_offset, &bytes).map_err(RunModeError::Sys)?;
+        self.code.copy_data(table_offset, bytes).map_err(RunModeError::Sys)?;
         let mut batch = self.code.begin_patch_batch();
-        batch.write_exec(offset, &code).map_err(RunModeError::Sys)?;
+        batch.write_exec(offset, code).map_err(RunModeError::Sys)?;
         let _ = batch.finish().map_err(RunModeError::Sys)?;
-        let table = Arm64Table { at: table_at, count, bytes: &bytes };
-        self.register_arm64(at, code.len(), table, u64::from(MOST_SLOTS) + index as u64)?;
+        let table = Arm64Table { at: table_at, count, bytes };
+        self.register_arm64(at, code.len(), table, u64::from(MOST_SLOTS) + wide(index))?;
         self.arm64_ucrt[index] = at;
         Ok(at)
     }
@@ -4360,7 +4311,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
         }
         let thunk = arm64_seh::thunk(cookie)?;
         let at = self.reserve(thunk.len(), 8)?;
-        let offset = self.offset(at);
+        let offset = self.reserved_offset(at, thunk.len(), Region::Area)?;
         // The same append-only mapping pins code, tables, and this thunk.
         // Step::Flush covers the staged thunk before Step::Register.
         self.code.stage_exec(offset, &thunk).map_err(RunModeError::Sys)?;

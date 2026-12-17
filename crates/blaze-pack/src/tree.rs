@@ -387,11 +387,8 @@ pub fn parse_in<'p, 'a>(
         })?;
     let body = text.strip_prefix(HEADER).ok_or(ParseProblem::NoHeader)?;
     let mut entries: Vec<TreeEntry<'p>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut rest = body;
-    while !rest.is_empty() {
-        let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
-        rest = next;
-        let line_no = entries.len() + 2;
+    for (at, line) in body.split_terminator('\n').enumerate() {
+        let line_no = at + 2;
         let refused = |why| ParseProblem::Line { line: line_no, why };
         let mut parts = line.splitn(3, ' ');
         let kind = parts

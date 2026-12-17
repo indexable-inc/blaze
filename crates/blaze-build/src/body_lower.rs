@@ -923,6 +923,7 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     ref_slots: IndexSlots<A>,
     proj_slots: IndexSlots<A>,
     callees: Vec<CalleeTarget, A>,
+    nounwind: bool,
     in_defer: bool,
     using_caps: UsingCapList,
     own_alloc_ordinal: Option<(usize, Mutbl)>,
@@ -1069,6 +1070,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             ref_slots: IndexSlots::new_in(backing),
             proj_slots: IndexSlots::new_in(backing),
             callees: Vec::new_in(backing),
+            nounwind: false,
             in_defer: false,
             using_caps: UsingCapList::EMPTY,
             own_alloc_ordinal: None,
@@ -2517,6 +2519,10 @@ using alloc: Alloc<'a> {
     fn unwind_ranges(&mut self, prefix: usize, suffix: usize, span: Span) -> Result<Unwind, BuildError> {
         if self.adts.panic() == Panic::Abort {
             return Ok(Unwind::Unreachable);
+        }
+        if self.nounwind {
+            // A panic crossing this ABI boundary aborts before any local cleanup.
+            return Ok(Unwind::Terminate);
         }
         if !self.work.0.defers.is_empty() {
             return Err(BuildError::NoCleanup { what: "AIR unwind with an active defer" });

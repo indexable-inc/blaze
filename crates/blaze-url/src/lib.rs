@@ -20,18 +20,13 @@
 #![forbid(unsafe_code)]
 
 // The global heap, until that port: every use says `// alloc:` beside it.
-#[cfg(not(mblaze))]
 extern crate alloc;
 
 pub mod host;
-// Stage 1 needs only the host grammar for manifest validation. Its bootstrap
-// library has neither shared URL text (Arc<str>) nor socket address types.
-#[cfg(not(mblaze))]
 pub mod url;
 
 #[cfg(test)]
 mod tests;
 
 pub use host::{HOST_MOST, HostPort, HostPortError, HostPortWhy};
-#[cfg(not(mblaze))]
 pub use url::{Origin, Scheme, Url, UrlError, UrlWhy};

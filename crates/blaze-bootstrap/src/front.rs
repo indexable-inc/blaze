@@ -3610,9 +3610,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             &mut self.tys,
                             self.alloc,
                         )
-                        .map_err(|why| BootstrapError::Front(fmt_msg(
-                            format_args!("field type for {tc_key:?}: {why:?}"), self.alloc,
-                        )))?
+                        .unwrap_or_else(|why| {
+                            self.field_errors.insert((tc_key, fields.len() as u32), why);
+                            self.tys.intern(PNode::Error).unwrap_or(PTy(0))
+                        })
                     };
                     if let Some(default) = f.default {
                         defaults.push((fields.len(), default));
@@ -3688,9 +3689,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     &mut self.tys,
                                     self.alloc,
                                 )
-                                .map_err(|why| BootstrapError::Front(fmt_msg(
-                                    format_args!("variant field type for {tc_key:?}: {why:?}"), self.alloc,
-                                )))?
+                                .unwrap_or_else(|why| {
+                                    self.field_errors.insert((tc_key, fields.len() as u32), why);
+                                    self.tys.intern(PNode::Error).unwrap_or(PTy(0))
+                                })
                             };
                             if let Some(default) = f.default {
                                 defaults.push((fields.len(), default));

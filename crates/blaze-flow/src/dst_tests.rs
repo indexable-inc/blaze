@@ -236,8 +236,8 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
                 with alloc = alloc { expected.push(finding); }
             }
         };
-        if let Some((mut place, _)) = flow.raw_address(s) {
-            while let Some(prefix) = flow.next_deref_pointer(&mut place) {
+        if let Some((place, _)) = flow.raw_address(s) {
+            for prefix in flow.deref_pointers(place) {
                 // Only the pointer and its ancestors need initialization.
                 check_read(prefix, overlaps[prefix.index()]);
             }

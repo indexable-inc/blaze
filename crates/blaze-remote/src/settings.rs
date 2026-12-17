@@ -32,6 +32,8 @@ use core::fmt;
 use blaze_cas::plain::Namespace;
 use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_own::{Alloc, DropWith, EnvView, LinearGuard, OsStr, String, cap};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use crate::{
     name::{self, BadName},
@@ -284,6 +286,18 @@ pub(crate) fn reject_symlinks(path: &std::path::Path) -> std::io::Result<()> {
 /// such file. The mode is the opened file's own (no second lookup of the name).
 pub(crate) fn read_whole<'a>(
     path: &std::path::Path, most: u64, alloc: Alloc<'a>,
+) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
+    read_file(path, most, alloc, false)
+}
+
+pub(crate) fn read_secret<'a>(
+    path: &std::path::Path, most: u64, alloc: Alloc<'a>,
+) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
+    read_file(path, most, alloc, true)
+}
+
+fn read_file<'a>(
+    path: &std::path::Path, most: u64, alloc: Alloc<'a>, _secret: bool,
 ) -> Result<Option<Whole<impl FnOnce(cap::Vec<u8>) + use<'a>>>, FileWhy> {
     use std::io::Read;
     reject_symlinks(path).map_err(FileWhy::Io)?;

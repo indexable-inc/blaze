@@ -450,11 +450,6 @@ impl<'a, 'c> HttpBucket<'a, 'c> {
             public_url: bucket.public_url.as_ref().map(|s| s.try_clone_in(alloc)).transpose()?,
             credentials,
         };
-        #[cfg(unix)]
-        let places = blaze_http::roots::Places { cert_file: var(env, "SSL_CERT_FILE"), cert_dir: var(env, "SSL_CERT_DIR") };
-        // The Windows driver reads the system certificate store directly.
-        #[cfg(not(unix))]
-        let places = blaze_http::roots::Places::default();
         let driver = |what: &'static str, why: &dyn fmt::Display| Failure::Misused(Misuse::Driver { what, why: format_in!(alloc, "{why}") });
         let places = blaze_http::roots::Places {
             cert_file: var(env, "SSL_CERT_FILE").map_err(|e| driver("SSL_CERT_FILE", &e))?,
@@ -646,7 +641,7 @@ impl core::error::Error for TicketsError<'_> {}
 /// file's bytes while they are read.
 pub fn load_tickets<'d, 's>(dir: &'d std::path::Path, now_unix_s: u64, scratch: Alloc<'_>, alloc: SharedAlloc<'s>) -> Result<FixedVec<blaze_http::h3::Ticket<'s>, { http3::TICKETS_KEPT }>, TicketsError<'d>> {
     let at = Place { dir, file: http3::TICKETS_FILE };
-    let file = match read_whole(as_path(&joined(dir, http3::TICKETS_FILE, scratch)), crate::wide(http3::TICKETS_FILE_MOST), scratch) {
+    let file = match read_secret(as_path(&joined(dir, http3::TICKETS_FILE, scratch)), crate::wide(http3::TICKETS_FILE_MOST), scratch) {
         Err(why) => return Err(TicketsError::Read { at, why }),
         Ok(None) => return Ok(FixedVec::new()),
         Ok(Some(file)) => file,
@@ -690,7 +685,11 @@ pub fn save_tickets<'d>(dir: &'d std::path::Path, tickets: &[blaze_http::h3::Tic
         }
     };
     let aside_path = as_path(&temporary);
-    let written = file.write_all(bytes.as_slice()).and_then(|()| file.sync_all());
+    #[cfg(windows)]
+    let allowed = blaze_core::fs::check_secret_file(&file);
+    #[cfg(not(windows))]
+    let allowed: std::io::Result<()> = Ok(());
+    let written = allowed.and_then(|()| file.write_all(bytes.as_slice())).and_then(|()| file.sync_all());
     drop(file);
     let aside = written.is_err();
     if let Err(why) = written.and_then(|()| std::fs::rename(aside_path, as_path(&path))) {

@@ -414,21 +414,26 @@ fn drive<'a>(
 
     // Stage 3: Offline sysroot toolchain shelf (`blaze-toolchain`) + `unit_crates`.
     phase("packs")?;
-    let sysroot_dir = resolve_sysroot_dir(args.sysroot.as_deref(), alloc)?;
-    let mut shelf = DirShelf { root: sysroot_dir };
-    let tc_id = PINNED;
-    let tc_manifest_raw = open_manifest(&mut shelf, tc_id).map_err(|err| {
-        BootstrapError::Toolchain(fmt_msg(
-            format_args!("offline sysroot at {}: {err}", shelf.root.display()),
-            alloc,
-        ))
-    })?;
-    let tc_manifest_bytes: &'a [u8] = bump.alloc_slice_copy(&tc_manifest_raw);
-    let tc_view = ToolchainView::open(tc_manifest_bytes, tc_id).map_err(|err| {
-        BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
-    })?;
-
-    let mut unit_crates_val = bootstrap_crates(graph, lock, members.as_slice(), tc_view, target.triple(), bump)?;
+    let mut installed: Option<(ToolchainView<'a>, DirShelf)> = None;
+    let mut unit_crates_val = if args.no_sysroot {
+        blaze_scope::units::freestanding_units(graph, lock, members.as_slice(), alloc)
+            .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?
+    } else {
+        let root = resolve_sysroot_dir(args.sysroot.as_deref(), alloc)?;
+        let mut shelf = DirShelf { root };
+        let raw = open_manifest(&mut shelf, PINNED).map_err(|err| {
+            BootstrapError::Toolchain(fmt_msg(
+                format_args!("offline sysroot at {}: {err}", shelf.root.display()),
+                alloc,
+            ))
+        })?;
+        let bytes: &'a [u8] = bump.alloc_slice_copy(&raw);
+        let view = ToolchainView::open(bytes, PINNED).map_err(|err| {
+            BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
+        })?;
+        installed = Some((view, shelf));
+        bootstrap_crates(graph, lock, members.as_slice(), view, target.triple(), bump)?
+    };
     // The scope include resolver derives a member's workspace by stripping its directory
     // from the package folder. UnitCrates initially gives every package a numbered root.
     let workspace = StageWorkspace { root: &workspace_root, bump };
@@ -760,6 +765,10 @@ fn capture_exclusion<'a>(
     {
         let components = |path: &str| -> Buffer<'a, &'a str> {
             let mut parts: Buffer<'a, &'a str> = Buffer::new_in(bump.alloc());
+            #[cfg(target_os = "windows")]
+            let normalized = path.replace("\\", "/");
+            #[cfg(target_os = "windows")]
+            let path = normalized.as_str();
             for part in path.split('/') {
                 match part {
                     "" | "." => {}
@@ -1448,6 +1457,22 @@ fn resolve_unit_graph<'l, 'a>(
         format_args!("unit graph resolution did not converge within 64 passes"),
         alloc,
     )))
+}
+
+// Match the CLI's HOME override on Windows, where native shells usually set only USERPROFILE.
+fn user_home() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.as_str().is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(home) = std::env::var("USERPROFILE")
+        && !home.as_str().is_empty()
+    {
+        return Some(PathBuf::from(home));
+    }
+    None
 }
 
 fn offline_records_dirs<'a>(out_dir: Option<&str>, alloc: Alloc<'a>) -> Buffer<'a, PathBuf> {

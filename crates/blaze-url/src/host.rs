@@ -439,7 +439,6 @@ impl HostPort {
 
     /// The socket address it names when its host is an IP address; `None` for a DNS name,
     /// which needs a lookup.
-    #[cfg(not(mblaze))]
     #[blaze::noalloc(trusted = "core::net::IpAddr::from_str parses into a stack [u16; 8] and never allocates")]
     #[blaze::nonblocking(trusted = "core::net::IpAddr::from_str and ASCII bracket stripping never block")]
     pub fn socket_addr(&self) -> Option<SocketAddr> {

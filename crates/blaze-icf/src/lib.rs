@@ -554,7 +554,7 @@ fn at<T, I: core::slice::SliceIndex<[T]>>(table: &[T], index: I) -> Result<&I::O
     table.get(index).ok_or(FoldError::Incomplete("ICF table index"))
 }
 
-fn at_mut<T>(table: &mut [T], index: usize) -> Result<&mut T, FoldError> {
+fn at_mut<T, I: core::slice::SliceIndex<[T]>>(table: &mut [T], index: I) -> Result<&mut I::Output, FoldError> {
     table.get_mut(index).ok_or(FoldError::Incomplete("ICF table write"))
 }
 
@@ -722,7 +722,7 @@ impl<S: Source> Records<'_, S> {
                 if let Ok(k) = self.by_symbol.binary_search_by_key(&Some(target.symbol), |&i| {
                     self.source.member(idx(i)).map(|node| node.symbol)
                 }) {
-                    if let Some(class) = self.by_symbol.get(k).copied().and_then(|pos| class_of(pos)) {
+                    if let Some(class) = self.by_symbol.get(k).copied().and_then(class_of) {
                         return TargetNorm::FuncClass(class);
                     }
                 }
@@ -815,30 +815,6 @@ fn runs<T>(mut rest: &[T], same: impl Fn(&T, &T) -> bool) -> impl Iterator<Item 
     })
 }
 
-// Refinement only splits classes. Skip hashing and sorting singletons, but keep
-// their positions in the full class map for callers that reference them.
-fn refinement_entries<'a>(
-    classes: &[u32], next: &mut [u32], entries: &'a mut [Entry],
-) -> Result<&'a mut [Entry], FoldError> {
-    // Reuse the destination as scratch before seeding the unchanged classes.
-    if next.len() != classes.len() {
-        return Err(FoldError::Incomplete("ICF refinement classes"));
-    }
-    next.fill(0);
-    for &class in classes {
-        *at_mut(next, idx(class))? += 1;
-    }
-    let mut len = 0;
-    for (pos, &class) in classes.iter().enumerate() {
-        if *at(next, idx(class))? > 1 {
-            at_mut(entries, len)?.pos = index(pos);
-            len += 1;
-        }
-    }
-    next.copy_from_slice(classes);
-    entries.get_mut(..len).ok_or(FoldError::Incomplete("ICF refinement entries"))
-}
-
 fn partition(
     entries: &[Entry],
     classes: &mut [u32],
@@ -879,7 +855,7 @@ fn discover_param_groups(
             && member.record.code().len() > thunk_bytes
             && pinned_symbols.binary_search(&member.symbol).is_err())
     };
-    let mut signatures = LinearGuard::new(CapVec::<(u32, Digest, u32)>::new(), move |v| v.drop_with(alloc));
+    let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     for bucket in runs(structures, |a, b| a.hash == b.hash) {
         let mut add_group = |pos, diff_reloc_idx, member_count: u32| -> Result<(), FoldError> {
             let merged = member_count - 1;
@@ -1038,13 +1014,13 @@ fn sort_words<T: Copy, const N: usize>(
         for i in 1..rows.len() {
             let value = key(*at(rows, i)?)?;
             let mut start = i;
-            for &row in rows.get(..i).ok_or(FoldError::Incomplete("ICF sort prefix"))?.iter().rev() {
+            for &row in at(rows, ..i)?.iter().rev() {
                 if key(row)? <= value {
                     break;
                 }
                 start -= 1;
             }
-            rows.get_mut(start..=i).ok_or(FoldError::Incomplete("ICF insertion range"))?.rotate_right(1);
+            at_mut(rows, start..=i)?.rotate_right(1);
         }
         return Ok(());
     }
@@ -1095,7 +1071,7 @@ fn group_signatures(
         start += sites.len();
     }
     let sigs = signatures.as_mut_slice();
-    sort_words::<Signature, 2>(sigs, scratch, |s| Ok::<[u32; 2], FoldError>([index(s.len), s.hash]))?;
+    sort_words(sigs, scratch, |s| Ok([index(s.len), s.hash]))?;
     let mut run_start = 0;
     while run_start < sigs.len() {
         let first = *at(sigs, run_start)?;
@@ -1106,11 +1082,11 @@ fn group_signatures(
             }
             run_end += 1;
         }
-        let run = sigs.get_mut(run_start..run_end).ok_or(FoldError::Incomplete("ICF signature run"))?;
+        let run = at_mut(sigs, run_start..run_end)?;
         if run.iter().any(|s| !first.same(*s, touches)) {
             // Equal lengths bound all passes together by the number of touched edges.
             for i in (0..first.len).rev() {
-                sort_words::<Signature, 2>(run, scratch, |s| -> Result<[u32; 2], FoldError> {
+                sort_words(run, scratch, |s| {
                     let site = s.sites(touches).and_then(|sites| sites.get(i))
                         .ok_or(FoldError::Incomplete("ICF signature site"))?;
                     Ok([site.2, site.3])
@@ -1290,10 +1266,10 @@ fn refine_splits(
         Ok(())
     })?;
 
-    let mut touches = LinearGuard::new(CapVec::<Touch>::new(), move |v| v.drop_with(alloc));
-    let mut touch_scratch = LinearGuard::new(CapVec::<Touch>::new(), move |v| v.drop_with(alloc));
-    let mut signatures = LinearGuard::new(CapVec::<Signature>::new(), move |v| v.drop_with(alloc));
-    let mut sig_scratch = LinearGuard::new(CapVec::<Signature>::new(), move |v| v.drop_with(alloc));
+    let mut touches = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut touch_scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut sig_scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let mut wl_head = 0;
     while wl_head < part.worklist.len() {
         let wave_end = part.worklist.len();
@@ -1327,9 +1303,7 @@ fn refine_splits(
             }
         }
         wl_head = wave_end;
-        sort_words::<Touch, 4>(touches.as_mut_slice(), &mut touch_scratch, |(c, p, i, s)| {
-            Ok::<[u32; 4], FoldError>([c, p, i, s])
-        })?;
+        sort_words(touches.as_mut_slice(), &mut touch_scratch, |(c, p, i, s)| Ok([c, p, i, s]))?;
         for class in runs(touches.as_slice(), |a, b| a.0 == b.0) {
             group_signatures(class, &mut signatures, &mut sig_scratch)?;
             part.split(idx(at(class, 0)?.0), class, signatures.as_slice())?;
@@ -1459,8 +1433,7 @@ pub fn fold_records<J: HashJobs>(
             }
             Some(hash)
         })?;
-        let singletons = n - active.len();
-        let refined = singletons + partition(active, next.as_mut_slice(), |a, b| {
+        let refined = partition(entries.as_slice(), next.as_mut_slice(), |a, b| {
             Ok(at(classes, idx(a))? == at(classes, idx(b))?
                 && records.same_targets_under_classes(
                     records.member(a).ok_or(FoldError::Incomplete("ICF candidate"))?,

@@ -980,6 +980,9 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         if let Err(why) = expect.check_ready(now, mode.closed) {
             return ready.send(Err(why));
         }
+        if wait_for_test_personality && ready.ready.is_some() && mode.closed {
+            return ready.send(Err(RunModeError::NotBuilt { what: "Windows test channel closed before its personality" }));
+        }
         acts.get_mut().0.clear();
         if shared.is_stopping() {
             return;

@@ -206,8 +206,7 @@ impl ZirFile {
     /// without a clause yields an empty iterator. Non-functions return None.
     pub fn using_capabilities(&self, item: ItemIdx) -> Option<impl Iterator<Item = &str>> {
         let view = self.view();
-        let item = view.outline().item(item)?;
-        if item.kind() != ItemKind::Fn { return None; }
+        let item = view.outline().item(item).filter(|item| item.kind() == ItemKind::Fn)?;
         Some(item.direct_nodes().filter_map(move |inst| {
             if view.tags.get(inst) != Some(&ZirTag::UsingClause.byte()) { return None; }
             let Ok(start) = u32::try_from(inst) else { return None };

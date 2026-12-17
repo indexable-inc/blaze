@@ -1578,13 +1578,13 @@ impl<'t> SplitTop<'t> {
             if byte == b';' || (byte == b'{' && !after_bang) {
                 return true;
             }
-            let Some((prefix, rest)) = text.split_at_checked(at) else { return false };
+            let Some((prefix, rest)) = signature_split(text, at) else { return false };
             if rest.starts_with(char::is_whitespace) || rest.starts_with(['\u{200e}', '\u{200f}']) {
                 return false;
             }
             after_bang = byte == b'!';
             let len = rest.find(|c| !blaze_unicode::is_xid_continue(c)).unwrap_or(rest.len());
-            let Some((word, suffix)) = rest.split_at_checked(len) else { return false };
+            let Some((word, suffix)) = signature_split(rest, len) else { return false };
             word_end = at + len;
             let clause = can_end_type && (word == "where"
                 || (scanning_type && (word == "using" || Self::after_effect_row(rest).is_some()))

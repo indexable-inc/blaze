@@ -112,6 +112,7 @@ impl<A: Allocator> Form<A> {
 
     pub(crate) fn new_in(alloc: A) -> Form<A> {
         Form {
+            windows_hosted_tls: false,
             sites: Vec::new(),
             relro: Vec::new(),
             code_align: blaze_code::record::LEAST_CODE_ALIGN,

@@ -407,8 +407,8 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
 
     pub(crate) fn check_named_arguments(&mut self) -> Result<(), Stop> {
         let mut owners = crate::zir::Guarded::new(blaze_hash::cap::Map::<u32, usize>::new(), self.alloc);
-        let mut candidates = crate::scratch_vec(self.alloc);
-        let mut batches = crate::scratch_vec(self.alloc);
+        let mut candidates = crate::scratch_vec::<NamedArgFix>(self.alloc);
+        let mut batches = crate::scratch_vec::<Option<core::ops::Range<usize>>>(self.alloc);
         for i in 0..self.call_sites.len() {
             let Some(&site) = self.call_sites.get(i) else { return Err(CheckError::Malformed(Malformed::HoleInAnswer).into()) };
             let Some(sig) = self.reads.fn_sig(site.callee)? else { continue };

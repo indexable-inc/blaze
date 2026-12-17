@@ -1710,7 +1710,7 @@ fn edge_at<'l, R>(
     let tools = crate::engine_scripts::tools_with_script_patch_policy(tools, flags.reflect_patches(), rustflags);
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
-    let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
+    let cargo_home = match (var("CARGO_HOME")?, user_home_dir) {
         (Some(cargo), _) => Some(blaze_own::text::format(frame, core::format_args!("{cargo}"))),
         (None, Some(home)) => Some(blaze_own::text::format(frame, core::format_args!("{}/.cargo", home.trim_end_matches('/')))),
         (None, None) => None,
@@ -1718,9 +1718,8 @@ fn edge_at<'l, R>(
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
         Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
-        Ok(exe) => match exe.rsplit_once('/') {
-            Some(("", _)) => Ok(blaze_own::text::format(frame, core::format_args!("/"))),
-            Some((dir, _)) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
+        Ok(exe) => match executable_directory(&exe) {
+            Some(dir) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -3806,9 +3805,8 @@ pub(crate) fn open_pinned_standing<R>(
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
         Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
-        Ok(exe) => match exe.rsplit_once('/') {
-            Some(("", _)) => Ok(blaze_own::text::format(frame, core::format_args!("/"))),
-            Some((dir, _)) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
+        Ok(exe) => match executable_directory(&exe) {
+            Some(dir) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };

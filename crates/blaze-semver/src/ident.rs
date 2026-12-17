@@ -42,7 +42,7 @@ impl<A: Allocator> Drop for Ident<A> {
 
 impl<A: Allocator> Ident<A> {
     /// No identifiers; allocates nothing.
-    pub const EMPTY: Ident<A> = Ident { repr: Repr::Inline(FixedString::<INLINE>::new()) };
+    pub const EMPTY: Ident<A> = Ident { repr: Repr::Inline(FixedString::new()) };
 
     /// Keep validated text in place when it fits and copy longer text into `storage`.
     pub(crate) fn from_valid(text: &str, storage: A) -> Ident<A> {

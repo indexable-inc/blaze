@@ -60,8 +60,8 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
     };
     match stmt.kind {
         StmtKind::Assign { dest, value } => {
-            if let Some((mut place, _)) = flow.raw_address(s) {
-                while let Some(pointer) = flow.next_deref_pointer(&mut place) {
+            if let Some((place, _)) = flow.raw_address(s) {
+                for pointer in flow.deref_pointers(place) {
                     f(access(pointer, false, false));
                 }
             } else {

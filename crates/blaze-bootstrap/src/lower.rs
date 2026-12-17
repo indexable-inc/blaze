@@ -2422,13 +2422,10 @@ pub fn lower_type_ref<'n>(
             });
             let held = crate::scope::held_scope(&scoped, owner)
                 .map_err(|_| refusal("type macro scope not read"))?;
-            let lookup: &dyn blaze_zir::body::by_name::MacroNames<'_> = match &held {
-                Some(body) => body,
-                None => &scoped,
-            };
+            let lookup = held.unwrap_or(crate::scope::OwnerScope::Head(scoped));
             let caller = names.krate(krate);
             let host = TypeHost { names, caller, alloc };
-            let mut expand = blaze_zir::body::by_name::ByName::with_names(lookup, host, alloc);
+            let mut expand = blaze_zir::body::by_name::ByName::with_names(&lookup, host, alloc);
             let mut cfg = crate::front::CrateCfg(&caller.cfg);
             let edition = caller.edition;
             let extensions = ctx.extensions_for(krate, owner)

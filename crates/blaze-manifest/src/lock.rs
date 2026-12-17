@@ -539,26 +539,11 @@ pub fn is_git_commit(commit: &str) -> bool {
     is_git_oid(commit) && !commit.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-/// Fold a full Git object name occupying the suffix at `start`. Preserve the
-/// spelling of short hashes, symbolic names and any prefix before the selector.
-pub fn normalize_git_rev(text: &mut Text<'_>, start: usize) {
-    let Some(rev) = text.as_str().get(start..) else { return };
-    if !is_git_oid(rev) || !rev.bytes().any(|b| b.is_ascii_uppercase()) {
-        return;
-    }
-    // Both object formats fit here. Reuse the text's capacity without a new allocation.
-    let mut bytes = [0u8; 64];
-    let len = rev.len();
-    bytes[..len].copy_from_slice(rev.as_bytes());
-    text.truncate(start);
-    for &byte in &bytes[..len] {
-        text.push(char::from(byte.to_ascii_lowercase()));
-    }
-}
-
 /// A requested revision can also be a short hash or a case-sensitive symbolic name.
 pub(crate) fn git_rev<'a>(mut rev: Text<'a>) -> Text<'a> {
-    normalize_git_rev(&mut rev, 0);
+    if is_git_oid(rev.as_str()) {
+        rev.as_mut_str().make_ascii_lowercase();
+    }
     rev
 }
 
@@ -595,10 +580,9 @@ pub fn is_git_url(url: &str) -> bool {
         Some(_) => return false,
         None => authority,
     };
-    let tail = if server.starts_with('[') {
-        let Some((_, tail)) = server.split_once(']') else { return false };
-        let bracketed = &server[..server.len() - tail.len()];
-        if blaze_url::host::refused_host(bracketed).is_some() {
+    let tail = if let Some(ip) = server.strip_prefix('[') {
+        let Some((ip, tail)) = ip.split_once(']') else { return false };
+        if ip.parse::<core::net::Ipv6Addr>().is_err() {
             return false;
         }
         tail
@@ -754,7 +738,10 @@ mod tests {
         ] {
             assert!(read_git(&format!("{bad}#{OID}")).is_err(), "{bad}");
         }
-        for url in ["file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b"] {
+        for url in [
+            "file:///repo", "file://host/repo", "ssh://git@host:22/repo", "https://[::1]/repo", "ssh://a%40b@host/a%20b",
+            "https://[2001:db8:0:1:2:3:4:5]/repo", "ssh://git@[::ffff:192.0.2.1]:22/repo",
+        ] {
             assert!(read_git(&format!("{url}#{OID}")).is_ok());
         }
         for spelling in ["file:/tmp/repo", "file:///tmp/repo", "FILE:/tmp/repo", "File:///tmp/repo"] {

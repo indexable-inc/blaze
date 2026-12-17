@@ -1474,7 +1474,7 @@ pub struct MFunc<'a> {
     pub ret_live_gprs: u32,
     /// Bitmask of FP/vector registers live-out at `ret`, including passthrough results.
     pub ret_live_fps: u32,
-    /// Target operating system (controls platform-reserved registers such as `X18` on macOS).
+    /// Target operating system (controls platform-reserved registers such as `X18` on macOS and Windows).
     pub os: Os,
     /// `true` prior to register allocation (`VReg` and `ParallelCopy` allowed); `false` post-RA.
     pub is_ssa: bool,

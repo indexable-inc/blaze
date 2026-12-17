@@ -430,22 +430,27 @@ fn collect_units<'a>(
         ("blaze-machine", "blaze_machine", Role::Blaze, None),
         ("blaze-std", "bstd", Role::Bstd, None),
     ];
-    let rows = toolchain.units(triple).ok_or(UnitsError::NoTarget { triple })?;
-    let all = GuardedVec::from_iter_in(rows, alloc);
-    let sys = blaze_toolchain::sysroot(&toolchain, triple, false).ok_or(UnitsError::NoTarget { triple })?;
-    let closure = toolchain_closure(&all, GuardedVec::from_iter_in([idx(sys.bstd.0)], alloc))?;
-    for (index, (row, &reachable)) in all.iter().zip(closure.iter()).enumerate() {
-        if reachable && row.kind == ToolchainKind::Lib && !row.for_host {
-            let krate = toolchain.krate(row.krate);
-            for (package, lib, role, pinned) in &mut providers {
-                if krate.name == *package && krate.lib == *lib && krate.role == *role {
-                    if let Some((first, _, _)) = pinned.replace((index, krate.version, *row)) {
-                        return Err(UnitsError::AmbiguousProvider { package: *package, first, second: index });
+    let pinned = if let Some((toolchain, triple)) = installed {
+        let rows = toolchain.units(triple).ok_or(UnitsError::NoTarget { triple })?;
+        let all = GuardedVec::from_iter_in(rows, alloc);
+        let sys = blaze_toolchain::sysroot(&toolchain, triple, false).ok_or(UnitsError::NoTarget { triple })?;
+        let closure = toolchain_closure(&all, GuardedVec::from_iter_in([idx(sys.bstd.0)], alloc))?;
+        for (index, (row, &reachable)) in all.iter().zip(closure.iter()).enumerate() {
+            if reachable && row.kind == ToolchainKind::Lib && !row.for_host {
+                let krate = toolchain.krate(row.krate);
+                for (package, lib, role, pinned) in &mut providers {
+                    if krate.name == *package && krate.lib == *lib && krate.role == *role {
+                        if let Some((first, _, _)) = pinned.replace((index, krate.version, *row)) {
+                            return Err(UnitsError::AmbiguousProvider { package: *package, first, second: index });
+                        }
                     }
                 }
             }
         }
-    }
+        Some((toolchain, triple, sys, all))
+    } else {
+        None
+    };
     let mut at_of = guard(Vec::from_elem(usize::MAX, units.len()), alloc);
     while let Some(at) = todo.0.pop() {
         let (Some(seen), Some(slot), Some(u)) = (reached.0.get_mut(at), at_of.0.get_mut(at), units.get(at)) else {
@@ -500,7 +505,12 @@ fn collect_units<'a>(
     });
 
     let mut crates: GuardedVec<'a, UnitCrate<'a>> = GuardedVec::new_in(alloc);
-    let (sysroot, test_crate) = toolchain_crates(toolchain, triple, sys, &all, at_of.0.as_mut_slice(), rust_std, blaze, rust_test, &mut crates)?;
+    let (sysroot, test_crate) = match pinned {
+        Some((toolchain, triple, sys, all)) => toolchain_crates(
+            toolchain, triple, sys, &all, at_of.0.as_mut_slice(), rust_std, blaze, rust_test, &mut crates,
+        )?,
+        None => (Sysroot::default(), None),
+    };
     let first = crates.len();
 
     let mut next = first;

@@ -126,8 +126,8 @@ impl<A: Allocator> Pass<'_, '_, A> {
     pub(super) fn stacked_in(&mut self, inst: usize, ty: Ty, slot: Stacked) -> Result<(), EmitError> {
         let bits = self.cell_bits(ty).ok_or(EmitError::Signature { why: "a stacked parameter that is not a scalar" })?;
         let too_far = EmitError::TooLarge { what: "a stacked parameter's signed 32-bit offset from x29" };
-        let Ok(offset) = i32::try_from(slot.at) else { return Err(too_far) };
-        let from = offset.checked_add(16).ok_or(too_far)?;
+        let from = self.entry_sp.checked_add(slot.at)
+            .and_then(|offset| i32::try_from(offset).ok()).ok_or(too_far)?;
         if bits == 128 {
             let off = self.cell_of(inst);
             self.mem(true, Size::X, X9, FP, from);

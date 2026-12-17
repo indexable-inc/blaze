@@ -262,19 +262,6 @@ impl LinkedChild {
         Ok(Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
     }
 
-    /// Only after the process handle signaled. At that point GetExitCodeProcess
-    /// returns the child's final DWORD, including 259. The polling wrapper
-    /// represents exactly that value as None while a process may still be live.
-    fn final_exit_code(&self) -> Result<u32, WinError> {
-        process_exit_code(self.process.handle()).map(|code| code.unwrap_or(STILL_ACTIVE))
-    }
-
-    fn read_exit_code(&self) -> Result<Exit, LinkError> {
-        self.final_exit_code()
-            .map(|code| Exit::Exited(i32::from_ne_bytes(code.to_ne_bytes())))
-            .map_err(|err| self.error(LinkOp::Reap, i32::from_ne_bytes(err.code().to_ne_bytes())))
-    }
-
     fn error(&self, op: LinkOp, os: i32) -> LinkError {
         LinkError { program: PathBuf::from(self.program.as_os_str()), op, os }
     }

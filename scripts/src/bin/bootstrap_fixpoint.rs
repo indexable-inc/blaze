@@ -37,6 +37,9 @@ use blaze_script::{
 mod atomic;
 #[path = "thirdparty/file_chunks.rs"]
 mod file_chunks;
+#[cfg(windows)]
+#[path = "shared/pinned_toolchain.rs"]
+mod pinned_toolchain;
 
 const SCRIPT: &str = "bootstrap_fixpoint";
 const FACT_SHIM: &str = blaze_paths::FACT_SHIM_BIN;

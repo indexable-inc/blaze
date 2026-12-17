@@ -3829,58 +3829,61 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         // Keep the backing strings alive through the launch environment's drop.
         let provider_val;
         let lazy_native = self.native.filter(|_| !eager_native).map(|send| blaze_own::text::format(frame, core::format_args!("lazy:{}", send.hex)));
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         let protocol = CompletionProtocol::ACTIVE;
         #[cfg(target_os = "macos")]
         let unwound_full = self.tests.harnessed().then(|| blaze_own::text::format(frame, core::format_args!("{}/unwound-{row}", self.temp)));
         #[cfg(target_os = "macos")]
         let launch_target = unwound_full.as_ref().map(|path| protocol.launch_target(path.as_str(), frame));
         let mut vars = GuardedVec::with_capacity_in(self.env.len() + self.place.vars.len() + 16, alloc);
-        vars.push(("TMPDIR", temp.as_str()));
-        vars.extend_from_slice(self.place.vars);
-        vars.extend_from_slice(bin_env_pairs.as_slice());
-        let effective_grants = self.grants_wire.or_else(|| {
-            self.place
-                .checkout
-                .contains(crate::remote_checkout::REMOTE_CHECKOUTS)
-                .then_some("1:")
-        });
-        let command = self.env.iter().copied().filter(|(name, _)| {
-            *name != "TMPDIR"
-                && *name != "__BLAZE_PROVIDER"
-                && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
-                && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
-                && !bin_env_pairs.iter().any(|(set, _)| set == name)
-        });
-        run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
-        if let (Some(path), Some(digest)) = (&boot_path, &boot_digest) {
-            vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
-            vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
-            #[cfg(target_os = "macos")]
-            {
-                with alloc = alloc { bin_boot_images.push(path.as_str()); }
+        if TestHost::THIS.unix_sandbox() {
+            vars.push(("TMPDIR", temp.as_str()));
+            vars.extend_from_slice(self.place.vars);
+            vars.extend_from_slice(bin_env_pairs.as_slice());
+            let effective_grants = self.grants_wire.or_else(|| {
+                self.place
+                    .checkout
+                    .contains(crate::remote_checkout::REMOTE_CHECKOUTS)
+                    .then_some("1:")
+            });
+            let command = self.env.iter().copied().filter(|(name, _)| {
+                *name != "TMPDIR"
+                    && *name != "__BLAZE_PROVIDER"
+                    && (effective_grants.is_none() || *name != crate::grant_spec::VAR)
+                    && package.binary_search_by(|(set, _)| set.cmp(name)).is_err()
+                    && !bin_env_pairs.iter().any(|(set, _)| set == name)
+            });
+            run_parent::launch_env(command, self.store, entry.as_str(), None, &mut vars);
+            if let (Some(path), Some(digest)) = (&boot_path, &boot_digest) {
+                vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
+                vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
+                #[cfg(target_os = "macos")]
+                {
+                    with alloc = alloc { bin_boot_images.push(path.as_str()); }
+                }
             }
+            // D177: give every harnessed test a deterministic provider seed derived solely from its
+            // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
+            // `RandomState` stays deterministic and cacheable without masking wall-clock reads.
+            if self.tests.harnessed() {
+                provider_val = with alloc = alloc { format_test_provider(test) };
+                vars.push(("__BLAZE_PROVIDER", provider_val.as_str()));
+            }
+            if let Some(wire) = effective_grants {
+                vars.push((crate::grant_spec::VAR, wire));
+            }
+            if let Some(send) = self.native {
+                let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
+                vars.push(("BLAZE_LAUNCH_NATIVE", value));
+            }
+            if let Some(map) = bin_map_text.as_ref() {
+                vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
+            }
+            // D96 (3): the test's compiled-in `env!("CARGO_MANIFEST_DIR")` is `/workspace/<dir>`;
+            // the launcher serves `/workspace` from this checkout, so a path built from it opens the
+            // package's file and no key holds the machine's path.
+            vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
         }
-        // D177: give every harnessed test a deterministic provider seed derived solely from its
-        // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
-        // `RandomState` stays deterministic and cacheable without masking wall-clock reads.
-        if self.tests.harnessed() {
-            provider_val = with alloc = alloc { format_test_provider(test) };
-            vars.push(("__BLAZE_PROVIDER", provider_val.as_str()));
-        }
-        if let Some(wire) = effective_grants {
-            vars.push((crate::grant_spec::VAR, wire));
-        }
-        if let Some(send) = self.native {
-            let value = lazy_native.as_ref().map_or(send.hex, |s| s.as_str());
-            vars.push(("BLAZE_LAUNCH_NATIVE", value));
-        }
-        if let Some(map) = bin_map_text.as_ref() {
-            vars.push(("BLAZE_LAUNCH_BIN_MAP", map.as_str()));
-        }
-        // D96 (3): the test's compiled-in `env!("CARGO_MANIFEST_DIR")` is `/workspace/<dir>`;
-        // the launcher serves `/workspace` from this checkout, so a path built from it opens the
-        // package's file and no key holds the machine's path.
-        vars.push(("BLAZE_LAUNCH_WORKSPACE", self.place.checkout));
         #[cfg(target_os = "macos")]
         if let Some(target) = launch_target.as_ref() {
             vars.push((sandbox::VAR_UNWOUND_FILE, target.as_str()));
@@ -6263,7 +6266,9 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     }
     let spawner = host.spawner().map_err(DriveError::Missing)?;
     let mut vars = with alloc = alloc { Scratch::new() };
-    with alloc = alloc { vars.extend_from_iter(env.each()); }
+    if TestHost::THIS.unix_sandbox() {
+        with alloc = alloc { vars.extend_from_iter(env.each()); }
+    }
     let sock_nonce = u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(0)
         ^ (u64::from(host.pid()).rotate_left(32));
     let bin_fronts = fronts.get(suites.len()..).unwrap_or(&[]);

@@ -504,10 +504,6 @@ impl HuffTable {
         let &[a0, a1, b0, b1, c0, c1, ref rest @ ..] = src else {
             return false;
         };
-        let mut lengths = [0u8; 6];
-        lengths.copy_from_slice(header);
-        let [a0, a1, b0, b1, c0, c1] = lengths;
-        let rest = &src[6..];
         let s1_len = usize::from(u16::from_le_bytes([a0, a1]));
         let s2_len = usize::from(u16::from_le_bytes([b0, b1]));
         let s3_len = usize::from(u16::from_le_bytes([c0, c1]));

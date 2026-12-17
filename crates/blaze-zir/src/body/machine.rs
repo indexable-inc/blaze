@@ -2515,7 +2515,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         let bytes = buffer.get_mut(..binding.len())?;
         if !binding.bytes().all(|b| b.is_ascii_lowercase()) { return None; }
         bytes.copy_from_slice(binding.as_bytes());
-        bytes.first_mut()?.make_ascii_uppercase();
+        let first = bytes.first_mut()?;
+        *first = first.to_ascii_uppercase();
         let Ok(spelling) = core::str::from_utf8(bytes) else { return None };
         let name = self.synth_name(spelling, r);
         let segment = Segment {

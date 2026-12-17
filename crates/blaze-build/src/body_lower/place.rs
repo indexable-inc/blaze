@@ -228,7 +228,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         }
         let provider = binding.map(|p| self.ground_row(self.place_row(p)?.ty)).transpose()?;
         with alloc = self.air.1 {
-            let mut rows = super::scratch(Vec::new(), self.air.1);
+            let mut rows = super::scratch(Vec::<(Option<PTy>, ProductShape, Option<usize>)>::new(), self.air.1);
             let mut products = Products { heads: PtyMap::new_in(self.backing), rows: &mut rows };
             self.product_shape(ty, provider, &mut products, 0)?;
             let mut remaining = crate::drop_facts::SEEN_CAP;
