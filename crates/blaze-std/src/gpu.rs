@@ -574,8 +574,7 @@ fn checked_byte_len<T>(len: usize) -> Result<u64, GpuError> {
 /// Zero-byte `Copy` proof token proving the caller holds a [`Gpu`] capability.
 ///
 /// Pure `using {}` code has no `GpuToken` and cannot forge one; it is minted only from a live
-/// [`Gpu`] via [`Gpu::token`]. Fits in zero bytes inside [`crate::context::CxBundle`] and
-/// `bstd::using_fn!` (`using(gpu: GpuToken)`).
+/// [`Gpu`] via [`Gpu::token`]. Fits in zero bytes inside [`crate::context::CxBundle`].
 #[blaze::capability]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuToken {
@@ -3736,7 +3735,7 @@ mod tests {
             .expect("host gpu grant");
         assert_eq!(gpu.limits(), limits);
 
-        // Zero-byte Copy proof token works inside CxBundle / using_fn!.
+        // Zero-byte Copy proof token works inside CxBundle.
         let tok: GpuToken = gpu.token();
         assert_eq!(core::mem::size_of_val(&tok), 0);
         let cx_bundle = CxBundle::pair(&gpu, tok);
@@ -4278,34 +4277,7 @@ mod tests {
     }
 
     #[test]
-    fn using_fn_capability_threading_and_new_error_display() {
-        crate::using_fn! {
-            fn compute_vram_limit() -> u64
-            using(gpu: &Gpu, tok: GpuToken)
-            {
-                let _ = tok;
-                gpu.limits().max_buffer_bytes
-            }
-        }
-
-        crate::using_fn! {
-            fn rt_enabled_check() -> bool
-            using(gpu: &Gpu, rt: GpuRayTracing)
-            {
-                let _ = rt;
-                gpu.limits().supports_hw_ray_tracing
-            }
-        }
-
-        let limits = sample_limits(true);
-        let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).expect("gpu");
-        let tok = gpu.token();
-        let rt = gpu.ray_tracing().expect("hw rt enabled");
-
-        let bundle = CxBundle::triple(&gpu, tok, rt);
-        assert_eq!(crate::call_using!(&bundle => compute_vram_limit()), 4096);
-        assert!(crate::call_using!(&bundle => rt_enabled_check()));
-
+    fn gpu_error_display() {
         // Every new error variant formats clearly and names its item/bound.
         let new_errors = [
             GpuError::BufferQuotaExceeded {

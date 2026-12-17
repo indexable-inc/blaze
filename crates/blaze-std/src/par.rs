@@ -810,7 +810,7 @@ mod unified_fanout_tests {
         Boom(usize),
     }
 
-    crate::enum_from!(TestErr { Task(TaskError) });
+    blaze_own::enum_from!(TestErr { Task(TaskError) });
 
     fn nz32(n: u32) -> NonZeroU32 {
         match NonZeroU32::new(n) {

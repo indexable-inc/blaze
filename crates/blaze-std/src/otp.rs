@@ -76,7 +76,7 @@ pub mod base32 {
         Alloc(AllocFailure),
     }
 
-    crate::enum_from!(Base32Error { Alloc(AllocFailure) });
+    blaze_own::enum_from!(Base32Error { Alloc(AllocFailure) });
 
     impl fmt::Display for Base32Error {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -519,7 +519,7 @@ pub mod pem {
         Alloc(AllocFailure),
     }
 
-    crate::enum_from!(PemError { Alloc(AllocFailure), Write(fmt::Error) });
+    blaze_own::enum_from!(PemError { Alloc(AllocFailure), Write(fmt::Error) });
 
     impl fmt::Display for PemError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -796,7 +796,7 @@ pub enum OtpError {
     Alloc(AllocFailure),
 }
 
-crate::enum_from!(OtpError { Alloc(AllocFailure) });
+blaze_own::enum_from!(OtpError { Alloc(AllocFailure) });
 
 impl fmt::Display for OtpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

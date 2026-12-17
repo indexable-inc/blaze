@@ -1015,4 +1015,4 @@ fn hunk_matches_at<B: Allocator>(
     true
 }
 
-crate::enum_from!(ApplyPatchError { Alloc(AllocFailure) });
+blaze_own::enum_from!(ApplyPatchError { Alloc(AllocFailure) });
