@@ -307,7 +307,7 @@ static inline bool mb_str_slice_get(MbStrSlice str, size_t lo, size_t hi, bool i
 }
 
 static inline size_t mb_str_advance_char(MbStrSlice text, size_t start, uint32_t *ch) {
-    size_t advance;
+    size_t advance = 0u;
     if (start >= text.len || text.ptr == NULL ||
         !mb_utf8_decode_next((const uint8_t *)text.ptr + start, text.len - start, ch, &advance)) {
         mblaze_panic("invalid UTF-8 in str");
