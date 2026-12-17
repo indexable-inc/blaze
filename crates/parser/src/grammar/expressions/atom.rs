@@ -37,8 +37,6 @@ pub(crate) fn literal<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker>
     if p.at_regex_string() {
         p.error("regex pattern literals (`re\"...\"`) are only valid in pattern position under a Blaze edition");
         p.bump_remap(REGEX_STRING);
-    } else if p.at_f_string() {
-        p.bump_remap(F_STRING);
     } else {
         p.bump_any();
     }
@@ -225,13 +223,6 @@ pub(super) fn atom_expr<S: Sink>(
         p.bump(DOT);
         record_expr_field_list(p);
         m.complete(p, RECORD_EXPR)
-    } else if kind == DOT && la == IDENT && p.enum_literals_gate() {
-        // An inferred enum variant literal (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
-        // `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
-        // Leading `.` followed by an identifier only occurs at the start of an atom; postfix
-        // field access (`expr.foo`), tuple indexing (`expr.0`), range operators (`..`, `..=`), and
-        // dot-brace records (`.{ .. }`) never reach this arm.
-        inferred_variant_expr(p, r)
     } else if kind == L_CURLY && at_record_value(p) {
         // blaze, under `#![blaze::records]`: `fn f() { open(p, { create: true, .. }); }`
         //
@@ -262,21 +253,6 @@ pub(super) fn atom_expr<S: Sink>(
     let blocklike =
         if BlockLike::is_blocklike(done.kind()) { BlockLike::Block } else { BlockLike::NotBlock };
     Some((done, blocklike))
-}
-
-/// Parses `.Variant` (unit variant or tuple-variant callee for postfix `(...)`) or
-/// `.Variant { fields... }` (struct variant when structs are permitted).
-fn inferred_variant_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> CompletedMarker {
-    assert!(p.at(DOT) && p.nth(1) == IDENT);
-    let m = p.start();
-    p.bump(DOT);
-    name_ref(p);
-    if !r.forbid_structs && p.at(L_CURLY) {
-        record_expr_field_list(p);
-        m.complete(p, RECORD_EXPR)
-    } else {
-        m.complete(p, PATH_EXPR)
-    }
 }
 
 // test tuple_expr
@@ -730,6 +706,7 @@ fn closure_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     }
     params::param_list_closure(p);
     if opt_ret_type(p) {
+        types::opt_effect_row(p);
         // test_err closure_ret_recovery
         // fn foo() { || -> A> { let x = 1; } }
         while p.at(R_ANGLE) {
@@ -738,6 +715,8 @@ fn closure_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         }
         // test lambda_ret_block
         // fn main() { || -> i32 { 92 }(); }
+        block_expr(p);
+    } else if types::opt_slash_effect_row(p) {
         block_expr(p);
     } else if p.at_ts(EXPR_FIRST) {
         // test closure_body_underscore_assignment

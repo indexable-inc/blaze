@@ -195,7 +195,12 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
             // fn foo<T: for<'a> [const] async Trait>() {}
             types::for_binder(p);
         }
-        if path_type_bound(p).is_err() {
+        let bound = if has_paren {
+            p.without_cast_type(path_type_bound)
+        } else {
+            path_type_bound(p)
+        };
+        if bound.is_err() {
             m.abandon(p);
             return false;
         }
@@ -305,7 +310,7 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
         // even `by ::path` and `by <T as Trait>::VALUE` to the impl parser.
         if verify::clause_after_predicate(p, comma)
             || (can_delegate && !comma && p.at_contextual_kw(BY_KW))
-            || matches!(p.current(), L_CURLY | SEMICOLON | EQ)
+            || matches!(p.current(), L_CURLY | SEMICOLON | EQ | SLASH)
         {
             break;
         }

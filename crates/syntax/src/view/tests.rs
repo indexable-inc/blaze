@@ -170,6 +170,11 @@ impl Fixture {
         Fixture::new(SOURCE)
     }
 
+    fn blaze(text: &str) -> Fixture {
+        let parse = SourceFile::parse_shared_with(text, Edition::CURRENT, crate::Extensions::ALL_BLAZE);
+        Fixture { parse }
+    }
+
     fn handle(&self) -> SyntaxNode {
         self.parse.syntax_node()
     }
@@ -742,7 +747,7 @@ fn structs_and_fields() {
     }
     for (h, v) in some(f.nodes::<ast::RecordExprField, view::RecordExprField<'_>>()) {
         assert_eq!(ho(h.field_name()), vo(v.field_name()));
-        let (Ok(owned), Ok(borrowed)) = (h.parent_record_lit(), v.parent_record_lit()) else {
+        let (Some(owned), Some(borrowed)) = (h.parent_record_lit(), v.parent_record_lit()) else {
             panic!("missing parent record lit");
         };
         assert_eq!(hn(&owned), vn(&borrowed));
@@ -871,9 +876,125 @@ fn token_trees() {
 }
 
 #[test]
+fn effect_row_block_structure() {
+    for source in ["fn f() / {diverge, ..e} {}", "fn f() / {} {}", "fn f() ! {Alloc | E} {}"] {
+        let fixture = Fixture::blaze(source);
+        assert!(fixture.parse.errors().is_empty(), "{source}");
+        let root = fixture.view();
+        assert!(root.descendants().any(|node| node.kind() == SyntaxKind::EFFECT_ROW), "{source}");
+        crate::validation::validate_block_structure(root);
+    }
+}
+
+#[test]
+fn effect_rows() {
+    for (source, slash, braced) in [
+        ("fn f() / {diverge, ..e} {}", true, true),
+        ("fn f() / e {}", true, false),
+        ("fn f<T>() where T: Copy / e {}", true, false),
+        ("fn f() ! {Alloc | E} {}", false, true),
+        ("fn f() ! E {}", false, false),
+    ] {
+        let fixture = Fixture::blaze(source);
+        assert!(fixture.parse.errors().is_empty(), "{source}");
+        for (h, v) in some(fixture.nodes::<ast::Fn, view::Fn<'_>>()) {
+            let (Some(a), Some(b)) = (h.effect_row(), v.effect_row()) else {
+                panic!("missing function effect row");
+            };
+            assert_eq!(hn(&a), vn(&b));
+            assert_eq!((a.is_slash(), b.is_slash()), (slash, slash));
+            assert_eq!((a.is_braced(), b.is_braced()), (braced, braced));
+            assert_eq!(a.excl_token().is_some(), !slash);
+            assert_eq!(hto(a.excl_token()), vto(b.excl_token()));
+            assert_eq!(a.pipe_token().is_some(), braced && !slash);
+            assert_eq!(hto(a.pipe_token()), vto(b.pipe_token()));
+            assert_eq!(a.dotdot_token().is_some(), braced && slash);
+            assert_eq!(hto(a.dotdot_token()), vto(b.dotdot_token()));
+            assert_eq!(hto(a.r_curly_token()), vto(b.r_curly_token()));
+            assert_eq!(a.effects().count(), if braced { 2 } else { 1 });
+            assert_eq!(hs(a.effects()), vs(b.effects()));
+        }
+    }
+}
+
+#[test]
+fn callable_bound_effect_row_belongs_to_path_segment() {
+    let f = Fixture::blaze("fn f<T>() where T: Fn(u32) -> u32 / {diverge} {}");
+    assert!(f.parse.errors().is_empty());
+    let segments = f.nodes::<ast::PathSegment, view::PathSegment<'_>>();
+    let mut rows = Vec::new();
+    for (h, v) in segments {
+        assert_eq!(ho(h.effect_row()), vo(v.effect_row()));
+        if let Some(row) = v.effect_row() {
+            rows.push((v.name_ref().map(|name| name.text()), row.syntax().text()));
+        }
+    }
+    assert_eq!(rows, [(Some("Fn"), "/ {diverge}")]);
+}
+
+#[test]
+fn named_arguments_preserve_empty_slots() {
+    for (source, expected) in [
+        ("fn f() { foo(offset: 1, 2); }", vec![Some("1"), Some("2")]),
+        ("fn f() { foo(offset: 1, , 2); }", vec![Some("1"), None, Some("2")]),
+    ] {
+        let f = Fixture::blaze(source);
+        for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
+            assert_eq!(
+                h.args_maybe_empty().map(ho).collect::<Vec<_>>(),
+                v.args_maybe_empty().map(vo).collect::<Vec<_>>()
+            );
+            let args = v.args_maybe_empty().map(|arg| arg.map(|expr| expr.syntax().text()));
+            assert_eq!(args.collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn named_argument_inside_record_has_no_parent_record() {
+    let f = Fixture::blaze("fn f() { let _ = S { x: foo(offset: 1) }; }");
+    assert!(f.parse.errors().is_empty());
+    let fields = f.nodes::<ast::RecordExprField, view::RecordExprField<'_>>();
+    assert_eq!(fields.len(), 2);
+    for ((h, v), (name, parent)) in fields.into_iter().zip([("x", Some("S")), ("offset", None)]) {
+        assert_eq!(v.name_ref().map(|n| n.syntax().text()), Some(name));
+        assert_eq!(ho(h.parent_record_lit()), vo(v.parent_record_lit()));
+        let record = v.parent_record_lit();
+        assert_eq!(record.is_some(), parent.is_some());
+        assert_eq!(record.and_then(|r| r.path()).map(|p| p.syntax().text()), parent);
+    }
+}
+
+#[test]
+fn mixed_call_arguments_preserve_order_and_positional_iteration() {
+    let f = Fixture::blaze("fn f() { foo(1, len: 2); }");
+    assert!(f.parse.errors().is_empty());
+    for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
+        assert!(h.has_named_args() && v.has_named_args());
+        assert_eq!(h.args().count(), 1);
+        assert_eq!(hs(h.args()), vs(v.args()));
+        assert_eq!(h.named_args().count(), 1);
+        assert_eq!(hs(h.named_args()), vs(v.named_args()));
+        assert_eq!(hs(h.call_args()), vs(v.call_args()));
+        assert_eq!(h.call_args().count(), 2);
+        let args = h.call_args().zip(v.call_args());
+        for ((a, b), (named, text)) in args.zip([(false, "1"), (true, "2")]) {
+            assert_eq!((a.is_named(), b.is_named()), (named, named));
+            assert_eq!(a.name().is_some(), named);
+            assert_eq!(ho(a.name()), vo(b.name()));
+            assert_eq!(ho(a.expr()), vo(b.expr()));
+            let Some(expr) = a.expr() else { panic!("missing argument expression") };
+            assert_eq!(expr.syntax().text(), text);
+        }
+    }
+}
+
+#[test]
 fn loops_and_args() {
     let f = Fixture::source();
     for (h, v) in some(f.nodes::<ast::ArgList, view::ArgList<'_>>()) {
+        assert!(!h.has_named_args() && !v.has_named_args());
+        assert_eq!(hs(h.args()), vs(v.call_args()));
         assert_eq!(
             h.args_maybe_empty().map(ho).collect::<Vec<_>>(),
             v.args_maybe_empty().map(vo).collect::<Vec<_>>()
@@ -900,7 +1021,7 @@ fn loops_and_args() {
 
 #[test]
 fn comptime_type_names_are_visible_on_handles_and_views() {
-    let f = Fixture::new(
+    let f = Fixture::blaze(
         "comptime fn Pair(comptime T: type, U: type) -> type { T } \
          type Factory = comptime fn(type) -> type;",
     );
@@ -1040,8 +1161,15 @@ fn expressions() {
 #[test]
 fn literals() {
     let f = Fixture::source();
-    let formatted = Fixture::new(r#"fn f() { f"hello"; }"#);
-    assert!(formatted.parse.errors().is_empty());
+    // Legacy trees can still contain F_STRING independently of the source grammar.
+    let mut tree = crate::SyntaxTreeBuilder::default();
+    tree.start_node(SyntaxKind::SOURCE_FILE);
+    tree.start_node(SyntaxKind::LITERAL);
+    tree.token(SyntaxKind::F_STRING, r#"f"hello""#);
+    tree.finish_node();
+    tree.finish_node();
+    let Some(parse) = tree.finish().cast::<SourceFile>() else { panic!("source file root") };
+    let formatted = Fixture { parse };
     let regex = Fixture::new(r#"fn f() { re"\d+"; }"#);
     let errors = regex.parse.errors();
     assert_eq!(errors.len(), 1, "{errors:?}");

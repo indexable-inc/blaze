@@ -192,7 +192,7 @@ impl LexedStr<'_> {
                     (kind, contextual.unwrap_or(SyntaxKind::IDENT))
                 } else if kind == SyntaxKind::LAZY_BODY {
                     (SyntaxKind::L_CURLY, kind)
-                } else if matches!(kind, SyntaxKind::REGEX_STRING | SyntaxKind::F_STRING) {
+                } else if kind == SyntaxKind::REGEX_STRING {
                     (SyntaxKind::STRING, kind)
                 } else {
                     (kind, SyntaxKind::EOF)

@@ -2,7 +2,7 @@
 //! parentheses where it stands or where it would replace another.
 
 use crate::{
-    T,
+    SyntaxKind,
     view::{self as ast, AstNode, BinaryOp, Expr, HasArgList, Node, RangeItem, Token},
 };
 
@@ -292,7 +292,7 @@ impl<'t> Expr<'t> {
                         return true;
                     }
                 }
-                return self.syntax().last_token().map_or(false, |t| t.kind() == T!['}']);
+                return self.syntax().last_token().map_or(false, |t| t.kind() == SyntaxKind::R_CURLY);
             }
         }
         false
@@ -403,7 +403,7 @@ impl<'t> Expr<'t> {
             .and_then(next_token_of)
             .map(|token| token.kind());
         if self.precedence() == ExprPrecedence::Jump
-            && matches!(next_kind(), Some(T![||] | T![|>] | T![&&]))
+            && matches!(next_kind(), Some(SyntaxKind::PIPE2 | SyntaxKind::PIPE_GT | SyntaxKind::AMP2))
         {
             return true;
         }
@@ -412,7 +412,7 @@ impl<'t> Expr<'t> {
         if let ast::Expr::CastExpr(it) = self {
             if it.ty().and_then(|ty| ty.syntax().last_token())
                 .and_then(|token| ast::NameLike::cast(token.parent()?)).is_some()
-                && matches!(next_kind(), Some(T![<] | T![<<]))
+                && matches!(next_kind(), Some(SyntaxKind::L_ANGLE | SyntaxKind::SHL))
             {
                 return true;
             }

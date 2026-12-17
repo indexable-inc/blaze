@@ -4,7 +4,6 @@
 use crate::{
     SyntaxError,
     SyntaxKind::{self, *},
-    T,
     ast::expr_ext::{
         binary_details, first_two, is_block_like, is_full_range, leading_token,
         pipe_has_placeholder, range_details, standalone_block, unary_op,
@@ -307,7 +306,7 @@ pub enum BlockModifier<'t> {
 impl<'t> ast::BlockExpr<'t> {
     /// The `static` of a `const static { .. }` block (blaze's `#![feature(blaze_comptime)]`).
     pub fn static_token(self) -> Option<Token<'t>> {
-        support::token(self.syntax, T![static])
+        support::token(self.syntax, SyntaxKind::STATIC_KW)
     }
 
     /// Whether the block is `const static { .. }` (blaze's `#![feature(blaze_comptime)]`,
@@ -358,9 +357,13 @@ impl<'t> ast::BlockExpr<'t> {
 }
 
 impl<'t> ast::RecordExprField<'t> {
-    /// Returns the expected ancestor kind if the field is detached from its record.
-    pub fn parent_record_lit(self) -> Result<ast::RecordExpr<'t>, SyntaxKind> {
-        self.syntax.ancestors().find_map(ast::RecordExpr::cast).ok_or(RECORD_EXPR)
+    /// Named call arguments share this node kind but have no parent record.
+    pub fn parent_record_lit(self) -> Option<ast::RecordExpr<'t>> {
+        self.syntax
+            .parent()
+            .filter(|list| list.kind() == RECORD_EXPR_FIELD_LIST)?
+            .parent()
+            .and_then(ast::RecordExpr::cast)
     }
 }
 
@@ -447,9 +450,80 @@ impl<'t> ast::FormatArgsExpr<'t> {
     }
 }
 
+/// A direct argument of a call, including its label when present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallArg<'t> {
+    Positional(ast::Expr<'t>),
+    Named(ast::RecordExprField<'t>),
+}
+
+impl crate::view::Typed for crate::ast::CallArg {
+    type Of<'t> = CallArg<'t>;
+}
+
+impl<'t> AstNode<'t> for CallArg<'t> {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        ast::Expr::can_cast(kind) || kind == SyntaxKind::RECORD_EXPR_FIELD
+    }
+
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        if syntax.kind() == SyntaxKind::RECORD_EXPR_FIELD {
+            Some(Self::Named(ast::RecordExprField { syntax }))
+        } else {
+            ast::Expr::cast(syntax).map(Self::Positional)
+        }
+    }
+
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::Positional(expr) => expr.syntax(),
+            Self::Named(field) => field.syntax(),
+        }
+    }
+}
+
+impl core::fmt::Display for CallArg<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.syntax(), f)
+    }
+}
+
+impl<'t> CallArg<'t> {
+    pub fn name(self) -> Option<ast::NameRef<'t>> {
+        match self {
+            Self::Positional(_) => None,
+            Self::Named(field) => field.name_ref(),
+        }
+    }
+
+    pub fn expr(self) -> Option<ast::Expr<'t>> {
+        match self {
+            Self::Positional(expr) => Some(expr),
+            Self::Named(field) => field.expr(),
+        }
+    }
+
+    pub fn is_named(self) -> bool {
+        matches!(self, Self::Named(_))
+    }
+}
+
 impl<'t> ast::ArgList<'t> {
     #[inline]
     pub fn args(self) -> AstChildren<'t, ast::Expr<'t>> {
         support::children(self.syntax)
+    }
+
+    /// Positional and named arguments in source order.
+    pub fn call_args(self) -> AstChildren<'t, CallArg<'t>> {
+        support::children(self.syntax)
+    }
+
+    pub fn named_args(self) -> AstChildren<'t, ast::RecordExprField<'t>> {
+        support::children(self.syntax)
+    }
+
+    pub fn has_named_args(self) -> bool {
+        self.named_args().next().is_some()
     }
 }

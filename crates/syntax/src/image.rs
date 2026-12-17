@@ -36,7 +36,9 @@ use crate::{
 /// 5: verification qualifiers and ghost bindings, with optional verification blocks.
 /// 6: lowercase `type` in type position forms a path type.
 /// 7: CRLF blank lines detach comments and unfinished literals use checked delimiters.
-pub const TREE_VERSION: u32 = 7;
+/// 8: effect rows form `EFFECT_ROW` nodes and named arguments form `RECORD_EXPR_FIELD`
+/// nodes inside `ARG_LIST`.
+pub const TREE_VERSION: u32 = 8;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"bzp1");
 const HEAD: usize = 12;
@@ -535,12 +537,12 @@ mod tests {
     #[test]
     fn highest_extension_survives_deferred_expansion_and_image_restore() -> Result<(), ImageError> {
         let edition = Edition::CURRENT;
-        let text = Text::from("fn f() { let x = .Variant; }");
-        let extensions = Extensions::ENUM_LITERALS;
+        let text = Text::from("fn f() { let x = &uniq value; }");
+        let extensions = Extensions::ENUM_LITERALS.with(Extensions::UNIQ);
         let parse = SourceFile::parse_outline_with(text.clone(), edition, extensions);
         assert_eq!(parse.syntax_tree().flat().lazy_nodes().len(), 1);
         let (bytes, at) = stored(&parse);
-        assert!(read(&bytes, at, &text, edition, true, Extensions::NONE).is_err());
+        assert!(read(&bytes, at, &text, edition, true, Extensions::UNIQ).is_err());
         let restored = read(&bytes, at, &text, edition, true, extensions)?;
         assert!(restored.errors_with_bodies().is_empty());
         let fresh = SourceFile::parse_shared_with(text, edition, extensions);

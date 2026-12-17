@@ -5,7 +5,7 @@ use core::iter::{self, successors};
 
 use crate::ast::token_ext::marked_comment_contents;
 use crate::{
-    NodeOrToken, SyntaxKind, T, TextSize, WalkEvent,
+    NodeOrToken, SyntaxKind, TextSize, WalkEvent,
     ast::node_ext::{
         block_head, meta_path, range_pat_op,
         second_or_first, split_slice_pats, token_tree_next,
@@ -55,7 +55,7 @@ fn into_comma(it: Element<'_>) -> Option<Token<'_>> {
         NodeOrToken::Node(node) if node.kind() == SyntaxKind::ERROR => node.first_token()?,
         NodeOrToken::Node(_) => return None,
     };
-    (token.kind() == T![,]).then_some(token)
+    (token.kind() == SyntaxKind::COMMA).then_some(token)
 }
 
 impl<'t> ast::Abi<'t> {
@@ -345,13 +345,13 @@ impl<'t> ast::PathSegment<'t> {
     pub fn kind(self) -> Option<PathSegmentKind<'t>> {
         if let Some(name) = self.name_ref() {
             let kind = name.token_kind();
-            return Some(if kind == T![Self] {
+            return Some(if kind == SyntaxKind::SELF_TYPE_KW {
                 PathSegmentKind::SelfTypeKw
-            } else if kind == T![self] {
+            } else if kind == SyntaxKind::SELF_KW {
                 PathSegmentKind::SelfKw
-            } else if kind == T![super] {
+            } else if kind == SyntaxKind::SUPER_KW {
                 PathSegmentKind::SuperKw
-            } else if kind == T![crate] {
+            } else if kind == SyntaxKind::CRATE_KW {
                 PathSegmentKind::CrateKw
             } else {
                 PathSegmentKind::Name(name)
@@ -471,7 +471,7 @@ impl<'t> ast::UseTreeList<'t> {
     pub fn comma(self) -> impl Iterator<Item = Token<'t>> {
         self.syntax
             .children_with_tokens()
-            .filter_map(|it| it.into_token().filter(|it| it.kind() == T![,]))
+            .filter_map(|it| it.into_token().filter(|it| it.kind() == SyntaxKind::COMMA))
     }
 }
 
@@ -519,7 +519,7 @@ impl<'t> ast::Trait<'t> {
     /// The `const` of `const trait Tr`, which the parser keeps as a modifier of the item.
     #[inline]
     pub fn const_token(self) -> Option<Token<'t>> {
-        support::token(self.syntax, T![const])
+        support::token(self.syntax, SyntaxKind::CONST_KW)
     }
 }
 
@@ -845,7 +845,7 @@ impl<'t> ast::SelfParam<'t> {
     /// `#![blaze::views]`'s view, `&self.{a, b}`: the fields written, or `None` for a receiver
     /// written without one.
     pub fn view_fields(self) -> Option<AstChildren<'t, ast::NameRef<'t>>> {
-        support::token(self.syntax, T![.])?;
+        support::token(self.syntax, SyntaxKind::DOT)?;
         Some(support::children(self.syntax))
     }
 }
@@ -1014,14 +1014,14 @@ impl<'t> ast::TokenTree<'t> {
         self.syntax
             .first_child_or_token()?
             .into_token()
-            .filter(|it| matches!(it.kind(), T!['{'] | T!['('] | T!['[']))
+            .filter(|it| matches!(it.kind(), SyntaxKind::L_CURLY | SyntaxKind::L_PAREN | SyntaxKind::L_BRACK))
     }
 
     pub fn right_delimiter_token(self) -> Option<Token<'t>> {
         self.syntax
             .last_child_or_token()?
             .into_token()
-            .filter(|it| matches!(it.kind(), T!['}'] | T![')'] | T![']']))
+            .filter(|it| matches!(it.kind(), SyntaxKind::R_CURLY | SyntaxKind::R_PAREN | SyntaxKind::R_BRACK))
     }
 
     pub fn parent_meta(self) -> Option<ast::Meta<'t>> {
@@ -1061,11 +1061,14 @@ impl<'t> ast::ArgList<'t> {
             if into_comma(it).is_some() {
                 if core::mem::take(&mut after_arg) { None } else { Some(None) }
             } else {
-                let expr = ast::Expr::cast(it.into_node()?);
-                if expr.is_some() {
-                    after_arg = true;
-                }
-                Some(expr)
+                let Some(arg) = ast::CallArg::cast(it.into_node()?) else {
+                    return Some(None);
+                };
+                after_arg = true;
+                Some(match arg {
+                    ast::CallArg::Positional(expr) => Some(expr),
+                    ast::CallArg::Named(field) => field.expr(),
+                })
             }
         })
     }
@@ -1134,7 +1137,7 @@ impl<'t> ast::OrPat<'t> {
             .children_with_tokens()
             .find(|it| !it.kind().is_trivia())
             .and_then(NodeOrToken::into_token)
-            .filter(|it| it.kind() == T![|])
+            .filter(|it| it.kind() == SyntaxKind::PIPE)
     }
 }
 

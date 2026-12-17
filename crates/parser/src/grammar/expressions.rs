@@ -330,8 +330,6 @@ fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
         if p.at(PIPEEQ) { return (1, PIPEEQ, Right); }
         if p.at(PIPE_GT) { return (3, PIPE_GT, Left); }
         (8, op, Left)
-    } else if op == QUESTION && p.at(QUESTION_COLON) {
-        (7, QUESTION_COLON, Right)
     } else if op == R_ANGLE {
         if p.at(SHREQ) { return (1, SHREQ, Right); }
         if p.at(SHR)  { return (11, SHR, Left); }
@@ -422,10 +420,8 @@ fn expr_bp_here<S: Sink>(
     let (mut lhs, mut blocklike) = match lhs(p, r) {
         Some((lhs, blocklike)) => {
             let lhs = lhs.extend_to(p, m);
-            // `?:` (Elvis) and `|>` (pipe) can never start a statement, so allow block-like
-            // expressions such as `try { user?.profile?.email } ?: default` to continue cleanly
-            // into them even in statement/tail position.
-            if r.ends_stmt(lhs.kind(), blocklike) && !p.at(QUESTION_COLON) && !p.at(PIPE_GT) {
+            // A pipe can continue a block-like expression since it cannot start a statement.
+            if r.ends_stmt(lhs.kind(), blocklike) && !p.at(PIPE_GT) {
                 // test stmt_bin_expr_ambiguity
                 // fn f() {
                 //     let _ = {1} & 2;
@@ -699,8 +695,7 @@ fn postfix_expr<S: Sink>(
             lhs = call_expr(p, lhs);
         } else if allow_calls && p.at(L_BRACK) {
             lhs = index_expr(p, lhs);
-        } else if p.at(QUESTION) && !p.at(QUESTION_COLON) {
-            // Only the joint Elvis operator `?:` takes precedence over a postfix `?`.
+        } else if p.at(QUESTION) {
             lhs = try_expr(p, lhs);
         } else {
             break;
@@ -849,8 +844,30 @@ fn cast_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> CompletedM
     p.bump(AS_KW);
     // Use type_no_bounds(), because cast expressions are not
     // allowed to have bounds. blaze: nor an error union, as `x as u8 | y` is an or.
-    p.with_unions(false, types::type_no_bounds);
+    p.with_unions(false, |p| p.with_cast_type(types::type_no_bounds));
     m.complete(p, CAST_EXPR)
+}
+
+/// Scan each leading attribute once, bounded by the end of the input.
+fn at_named_arg<S: Sink>(p: &Parser<'_, S>) -> bool {
+    let mut offset = 0;
+    while p.nth_at(offset, POUND) && p.nth_at(offset + 1, L_BRACK) {
+        offset += 2;
+        let mut depth = 1usize;
+        while depth != 0 {
+            let kind = p.peek_kind(offset);
+            if kind == EOF {
+                return false;
+            }
+            if kind == L_BRACK {
+                depth += 1;
+            } else if kind == R_BRACK {
+                depth -= 1;
+            }
+            offset += 1;
+        }
+    }
+    p.nth_at(offset, IDENT) && p.nth_at(offset + 1, COLON) && !p.nth_at(offset + 1, COLON2)
 }
 
 // test_err arg_list_recovery
@@ -874,7 +891,24 @@ fn arg_list<S: Sink>(p: &mut Parser<'_, S>) {
         COMMA,
         || "expected expression".into(),
         EXPR_FIRST,
-        |p| expr(p).is_some(),
+        |p| {
+            if p.blaze_comptime_enabled() && at_named_arg(p) {
+                let field = p.start();
+                attributes::outer_attrs(p);
+                name_ref(p);
+                // Malformed attribute recovery can leave us short of the predicted colon.
+                if p.at(COLON) {
+                    p.bump(COLON);
+                    expr(p);
+                } else {
+                    p.error("expected `:`");
+                }
+                field.complete(p, RECORD_EXPR_FIELD);
+                true
+            } else {
+                expr(p).is_some()
+            }
+        },
     );
     m.complete(p, ARG_LIST);
 }

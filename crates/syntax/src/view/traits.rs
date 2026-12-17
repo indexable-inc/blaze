@@ -1,7 +1,7 @@
 //! The traits nodes share, on views; implemented in `generated/nodes.rs`.
 
 use crate::{
-    SyntaxKind, T,
+    SyntaxKind,
     view::{self as ast, AstChildren, AstNode, Node, Token, support},
 };
 
@@ -65,7 +65,7 @@ pub trait HasTypeBounds<'t>: AstNode<'t> {
     }
 
     fn colon_token(&self) -> Option<Token<'t>> {
-        support::token(self.syntax(), T![:])
+        support::token(self.syntax(), SyntaxKind::COLON)
     }
 }
 
