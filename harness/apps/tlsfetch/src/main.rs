@@ -17,16 +17,16 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// A body of `len` bytes that depends on nothing but `len`.
-fn payload(len: usize) -> Vec<u8> {
-    (0..len).map(|at| (at * 31 % 251) as u8).collect()
+fn payload(len: usize) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    (0..len).map(|at| u8::try_from(at * 31 % 251)).collect()
 }
 
 async fn respond(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Failure> {
     let path = request.uri().path().to_owned();
     let version = request.version();
-    let response = match path.split('/').collect::<Vec<_>>()[..] {
+    let response = match path.split('/').collect::<Vec<_>>().as_slice() {
         ["", "hello"] => Response::new(Full::from(format!("hello over {version:?}\n"))),
-        ["", "bytes", len] => Response::new(Full::from(payload(len.parse()?))),
+        ["", "bytes", len] => Response::new(Full::from(payload(len.parse()?)?)),
         ["", "echo"] => {
             let body = request.into_body().collect().await?.to_bytes();
             Response::new(Full::from(format!("{} bytes, {:x}\n", body.len(), fnv(&body))))
@@ -43,12 +43,24 @@ async fn respond(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Fa
 async fn serve(listener: TcpListener, config: rustls::ServerConfig) {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     loop {
-        let Ok((stream, _)) = listener.accept().await else { return };
+        let (stream, _) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(err) => {
+                eprintln!("accept failed: {err}");
+                return;
+            }
+        };
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            // The untrusted client deliberately aborts the handshake.
             let Ok(stream) = acceptor.accept(stream).await else { return };
             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            let _ = builder.serve_connection(TokioIo::new(stream), service_fn(respond)).await;
+            if let Err(err) = builder.serve_connection(TokioIo::new(stream), service_fn(respond)).await {
+                // Clients drop pooled connections between rounds.
+                if err.downcast_ref::<hyper::Error>().is_some_and(|e| e.is_user() || e.is_parse()) {
+                    eprintln!("HTTP request failed: {err}");
+                }
+            }
         });
     }
 }
@@ -85,7 +97,9 @@ async fn fetch(client: &Client, addr: SocketAddr, path: &str, body: Vec<u8>) -> 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
     let rounds: usize = std::env::args().nth(1).and_then(|it| it.parse().ok()).unwrap_or(1);
-    rustls::crypto::ring::default_provider().install_default().map_err(|_| "a provider was installed")?;
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|provider| format!("a provider was installed, rejected {provider:?}"))?;
     let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
     let cert: CertificateDer<'static> = made.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.key_pair.serialize_der()));
@@ -104,11 +118,11 @@ async fn main() -> Result<(), Failure> {
             for path in ["/hello", "/bytes/0", "/bytes/1", "/bytes/70000", "/bytes/3000000", "/nothing"] {
                 println!("  {}", fetch(&client, addr, path, Vec::new()).await?);
             }
-            println!("  {}", fetch(&client, addr, "/echo", payload(500_000)).await?);
+            println!("  {}", fetch(&client, addr, "/echo", payload(500_000)?).await?);
             let mut many = tokio::task::JoinSet::new();
-            for n in 0..32usize {
+            for n in 0..32u8 {
                 let client = client.clone();
-                many.spawn(async move { fetch(&client, addr, "/bytes/40000", vec![n as u8; n]).await.is_ok() });
+                many.spawn(async move { fetch(&client, addr, "/bytes/40000", vec![n; usize::from(n)]).await.is_ok() });
             }
             let mut ok = 0;
             while let Some(fetched) = many.join_next().await {

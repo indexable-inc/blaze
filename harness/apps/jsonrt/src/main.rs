@@ -4,6 +4,9 @@
 use std::{collections::BTreeMap, path::Path};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize, Deserialize, PartialEq, Debug, Clone)]
 struct Record {
@@ -40,45 +43,60 @@ enum Attribute {
 struct Lcg(u64);
 
 impl Lcg {
-    fn next(&mut self) -> u64 {
+    fn next(&mut self) -> u32 {
         self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        self.0 >> 33
+        let [a, b, c, d, ..] = self.0.to_be_bytes();
+        u32::from_be_bytes([a, b, c, d]) >> 1
     }
 
-    fn word(&mut self) -> String {
+    fn word(&mut self) -> Fallible<String> {
         const PARTS: &[&str] = &["ka", "to", "\u{e9}", "mi", "\"q\"", "ru", "\\n", "\u{1f980}", "zo", "\t"];
-        (0..2 + self.next() % 4).map(|_| PARTS[self.next() as usize % PARTS.len()]).collect()
-    }
-
-    fn attribute(&mut self, depth: u32) -> Attribute {
-        match self.next() % if depth > 2 { 4 } else { 5 } {
-            0 => Attribute::Flag(self.next() % 2 == 0),
-            1 => Attribute::Count(self.next() as i64 - (1 << 30)),
-            2 => Attribute::Ratio(self.next() as f64 / 1024.0 + 0.5),
-            3 => Attribute::Text(self.word()),
-            _ => Attribute::Many((0..self.next() % 4).map(|_| self.attribute(depth + 1)).collect()),
+        let mut word = String::new();
+        for _ in 0..2 + self.next() % 4 {
+            let index = usize::try_from(self.next())? % PARTS.len();
+            word.push_str(PARTS.get(index).copied().ok_or("missing word part")?);
         }
+        Ok(word)
     }
 
-    fn record(&mut self, id: u64) -> Record {
+    fn attribute(&mut self, depth: u32) -> Fallible<Attribute> {
+        Ok(match self.next() % if depth > 2 { 4 } else { 5 } {
+            0 => Attribute::Flag(self.next() % 2 == 0),
+            1 => Attribute::Count(i64::from(self.next()) - (1 << 30)),
+            2 => Attribute::Ratio(f64::from(self.next()) / 1024.0 + 0.5),
+            3 => Attribute::Text(self.word()?),
+            _ => Attribute::Many((0..self.next() % 4).map(|_| self.attribute(depth + 1)).collect::<Fallible<_>>()?),
+        })
+    }
+
+    fn record(&mut self, id: u64) -> Fallible<Record> {
         let kind = match self.next() % 3 {
             0 => Kind::Plain,
-            1 => Kind::Weighted { weight: self.next() as f32 / 7.0 },
+            1 => {
+                // Both halves are exact in f32, so only the addition rounds the integer.
+                let [a, b, c, d] = self.next().to_be_bytes();
+                let value = f32::from(u16::from_be_bytes([a, b])) * 65_536.0 + f32::from(u16::from_be_bytes([c, d]));
+                Kind::Weighted { weight: value / 7.0 }
+            }
             _ => Kind::Linked {
-                to: (0..self.next() % 5).map(|_| self.next() % (id + 1)).collect(),
-                label: (self.next() % 2 == 0).then(|| self.word()),
+                to: (0..self.next() % 5).map(|_| u64::from(self.next()) % (id + 1)).collect(),
+                label: (self.next() % 2 == 0).then(|| self.word()).transpose()?,
             },
         };
-        Record {
+        Ok(Record {
             id,
-            name: self.word(),
-            tags: (0..self.next() % 6).map(|_| self.word()).collect(),
-            score: self.next() as f64 / 3.0,
-            parent: (self.next() % 3 != 0).then(|| self.next() % (id + 1)),
+            name: self.word()?,
+            tags: (0..self.next() % 6).map(|_| self.word()).collect::<Fallible<_>>()?,
+            score: f64::from(self.next()) / 3.0,
+            parent: (self.next() % 3 != 0).then(|| u64::from(self.next()) % (id + 1)),
             kind,
-            attributes: (0..self.next() % 5).map(|_| (self.word(), self.attribute(0))).collect(),
-            points: (0..self.next() % 4).map(|_| (self.next() as i32, -(self.next() as i32))).collect(),
-        }
+            attributes: (0..self.next() % 5)
+                .map(|_| Ok((self.word()?, self.attribute(0)?)))
+                .collect::<Fallible<_>>()?,
+            points: (0..self.next() % 4)
+                .map(|_| Ok((i32::try_from(self.next())?, -i32::try_from(self.next())?)))
+                .collect::<Fallible<_>>()?,
+        })
     }
 }
 
@@ -87,25 +105,32 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// The records through both parsers and both printers; every form must agree.
-fn generated(count: u64) {
+fn generated(count: u64) -> Fallible<()> {
     let mut lcg = Lcg(42);
-    let records: Vec<Record> = (0..count).map(|id| lcg.record(id)).collect();
-    let compact = serde_json::to_vec(&records).expect("records print");
-    let pretty = serde_json::to_vec_pretty(&records).expect("records print");
+    let records: Vec<Record> = (0..count).map(|id| lcg.record(id)).collect::<Fallible<_>>()?;
+    let compact = serde_json::to_vec(&records)?;
+    let pretty = serde_json::to_vec_pretty(&records)?;
     println!("generated {} records, {} bytes compact {:x}, {} pretty {:x}", count, compact.len(), fnv(&compact), pretty.len(), fnv(&pretty));
-    let back: Vec<Record> = serde_json::from_slice(&pretty).expect("serde_json reads its own");
+    let back: Vec<Record> = serde_json::from_slice(&pretty)?;
     println!("serde_json typed round trip: {}", back == records);
     let mut scratch = compact.clone();
-    let simd: Vec<Record> = simd_json::serde::from_slice(&mut scratch).expect("simd-json reads serde_json's");
+    let simd: Vec<Record> = simd_json::serde::from_slice(&mut scratch)?;
     println!("simd-json typed round trip: {}", simd == records);
-    let again = simd_json::serde::to_vec(&simd).expect("simd-json prints");
-    let reread: Vec<Record> = serde_json::from_slice(&again).expect("serde_json reads simd-json's");
+    let again = simd_json::serde::to_vec(&simd)?;
+    let reread: Vec<Record> = serde_json::from_slice(&again)?;
     println!("simd-json printed {} bytes {:x}, read back equal: {}", again.len(), fnv(&again), reread == records);
-    let value: serde_json::Value = serde_json::from_slice(&compact).expect("a value");
-    let total: f64 = value.as_array().into_iter().flatten().filter_map(|it| it["score"].as_f64()).sum();
+    let value: Value = serde_json::from_slice(&compact)?;
+    let total = value
+        .as_array()
+        .ok_or("expected records array")?
+        .iter()
+        .map(|it| it.get("score").and_then(Value::as_f64).ok_or("missing numeric score"))
+        .sum::<Result<f64, _>>()?;
     println!("scores {total:.3}");
+    Ok(())
 }
 
+// The corpus is best effort. Only readable files contribute bytes or malformed JSON.
 fn json_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -119,7 +144,7 @@ fn json_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 /// Every JSON file under `dir` as a value of each library: what one prints the other reads.
-fn corpus(dir: &Path) {
+fn corpus(dir: &Path) -> Fallible<()> {
     let mut files = Vec::new();
     json_files(dir, &mut files);
     files.sort();
@@ -127,39 +152,43 @@ fn corpus(dir: &Path) {
     for path in &files {
         let Ok(text) = std::fs::read(path) else { continue };
         bytes += text.len();
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&text) else {
+        let Ok(value) = serde_json::from_slice::<Value>(&text) else {
             bad += 1;
             continue;
         };
         let mut scratch = text.clone();
-        let owned = simd_json::to_owned_value(&mut scratch).expect("simd-json reads what serde_json does");
-        let printed = simd_json::to_vec(&owned).expect("simd-json prints");
-        let back: serde_json::Value = serde_json::from_slice(&printed).expect("serde_json reads simd-json's");
-        assert_eq!(back, value, "{}", path.display());
+        let owned = simd_json::to_owned_value(&mut scratch)?;
+        let printed = simd_json::to_vec(&owned)?;
+        let back: Value = serde_json::from_slice(&printed)?;
+        if back != value {
+            return Err(format!("JSON round trip changed {}", path.display()).into());
+        }
         nodes += count(&value);
-        hash ^= fnv(&serde_json::to_vec(&value).expect("a value prints")).rotate_left(nodes as u32 % 64);
+        hash ^= fnv(&serde_json::to_vec(&value)?).rotate_left(u32::try_from(nodes % 64)?);
     }
     println!("corpus {}: {} files, {bytes} bytes, {nodes} nodes, {bad} not JSON, {hash:x}", dir.display(), files.len());
+    Ok(())
 }
 
-fn count(value: &serde_json::Value) -> usize {
+fn count(value: &Value) -> usize {
     match value {
-        serde_json::Value::Array(items) => 1 + items.iter().map(count).sum::<usize>(),
-        serde_json::Value::Object(fields) => 1 + fields.values().map(count).sum::<usize>(),
-        _ => 1,
+        Value::Array(items) => 1 + items.iter().map(count).sum::<usize>(),
+        Value::Object(fields) => 1 + fields.values().map(count).sum::<usize>(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => 1,
     }
 }
 
-fn main() {
+fn main() -> Fallible<()> {
     let mut args = std::env::args().skip(1);
     let records = args.next().and_then(|it| it.parse().ok()).unwrap_or(20_000);
-    generated(records);
+    generated(records)?;
     for dir in args {
-        corpus(Path::new(&dir));
+        corpus(Path::new(&dir))?;
     }
     for broken in ["{\"a\": [1, 2,, 3]}", "[1e999999]", "\"\\ud800\"", "{\"a\":1 \"b\":2}"] {
-        let serde = serde_json::from_str::<serde_json::Value>(broken).map_err(|e| e.to_string());
+        let serde = serde_json::from_str::<Value>(broken).map_err(|e| e.to_string());
         let simd = simd_json::to_owned_value(&mut broken.as_bytes().to_vec()).is_ok();
         println!("{broken:?}: serde_json {serde:?}, simd-json ok {simd}");
     }
+    Ok(())
 }
