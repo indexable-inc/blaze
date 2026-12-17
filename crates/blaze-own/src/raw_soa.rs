@@ -15,9 +15,9 @@ use crate::{
     brand::{BrandedAlloc, DropWith},
     error::{AllocFailure, fail_in},
     soa::{
-        CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Field, Iter, checked_row_size,
-        col_prefix, column_start, dangling_slab, growth_capacity_aligned, most_size, row_align,
-        scratch_layout, shift, shift_columns, slab_layout, starts_in,
+        BIT_PACK_WORD_BITS, CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Field, FieldKind,
+        Iter, bit_words_for, checked_row_size, col_offset_wrapping, dangling_slab,
+        growth_capacity_fields, scratch_layout, shift, shift_columns, slab_layout, starts_in,
     },
     vec::out_of_bounds,
     Alloc, Erased, LinearGuard, cap::CompactVec,
@@ -48,12 +48,13 @@ impl<C: Columns> CompactRaw<'_, C> {
 /// Allocator-free storage for one column per field, with a u32 row count and capacity.
 /// The owner supplies the same declaration-ordered field layouts on every operation,
 /// maintains the initialized prefix, and drops its values before freeing the slab.
-/// Each field must describe its actual type's size and power-of-two alignment,
-/// with size a multiple of alignment. This applies even to all-ZST rows.
+/// Dense fields describe their type's size and power-of-two alignment, with
+/// size a multiple of alignment. Packed columns store one bit per logical row
+/// in initialized u64 words, starting at the least significant bit.
 /// The slab stores neither layouts nor destructors. Its owner must explicitly
 /// retire the rows and release the slab with the original layouts. The typed
 /// [`crate::cap::Soa`] owner provides [`DropWith`] for this purpose.
-/// Empty and all-ZST slabs never allocate.
+/// Zero-capacity and all-ZST slabs never allocate.
 #[must_use]
 pub struct SoaSlab {
     base: NonNull<u8>,
@@ -61,13 +62,19 @@ pub struct SoaSlab {
     cap: u32,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<SoaSlab>() == 2 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<Option<SoaSlab>>() == 2 * core::mem::size_of::<usize>());
+};
+
 impl SoaSlab {
     /// All-ZST rows have the full representable capacity from the start.
     pub const fn new(fields: &[Field]) -> Self {
         Self {
             base: dangling_slab(fields),
             len: 0,
-            cap: if most_size(fields) == 0 { u32::MAX } else { 0 },
+            cap: if matches!(checked_row_size(fields), Some(0)) { u32::MAX } else { 0 },
         }
     }
 
@@ -107,38 +114,92 @@ impl SoaSlab {
         }
     }
 
+    #[inline]
+    fn field_info(fields: &[Field], field: usize, what: &'static str) -> Field {
+        let Some(info) = fields.get(field) else {
+            out_of_bounds(what, field, fields.len());
+        };
+        *info
+    }
+
     /// The column start, or an aligned sentinel for an empty allocation or ZST.
     /// Only the original field list and a valid index identify usable storage.
     #[inline]
     pub fn col_ptr(&self, fields: &[Field], field: usize) -> *mut u8 {
-        let Some(info) = fields.get(field) else {
-            out_of_bounds("SoaSlab::col_ptr", field, fields.len());
-        };
-        if self.cap == 0 || info.size == 0 {
+        let info = Self::field_info(fields, field, "SoaSlab::col_ptr");
+        if self.cap == 0 || info.is_zst() {
             return dangling_slab(fields).as_ptr();
         }
         // Safe even when given unrelated metadata. Dereferencing requires the real layout.
-        column_start(self.base, self.capacity(), col_prefix(fields, field))
+        self.base.as_ptr().wrapping_add(col_offset_wrapping(fields, self.capacity(), field))
     }
 
     /// # Safety
-    /// Supply the original valid fields and a column with `T`'s size and alignment,
+    /// Supply the original valid fields and a dense column with `T`'s size and alignment,
     /// even for a ZST or empty slice. Its first `len()` values must be initialized
     /// as `T` and shared for the duration of the borrow.
     #[inline]
     pub unsafe fn col_slice<T>(&self, fields: &[Field], field: usize) -> &[T] {
+        let info = Self::field_info(fields, field, "SoaSlab::col_slice");
+        assert!(
+            !info.is_bit_packed(),
+            "SoaSlab::col_slice called on bit-packed column; use col_bit_words"
+        );
         // SAFETY: the caller establishes type, initialized prefix and shared access.
         unsafe { slice::from_raw_parts(self.col_ptr(fields, field).cast::<T>(), self.len()) }
     }
 
     /// # Safety
-    /// Supply the original valid fields and a column with `T`'s size and alignment,
+    /// Supply the original valid fields and a dense column with `T`'s size and alignment,
     /// even for a ZST or empty slice. Its first `len()` values must be initialized
     /// as `T` and exclusively borrowed for the duration of the slice.
     #[inline]
     pub unsafe fn col_slice_mut<T>(&mut self, fields: &[Field], field: usize) -> &mut [T] {
+        let info = Self::field_info(fields, field, "SoaSlab::col_slice_mut");
+        assert!(
+            !info.is_bit_packed(),
+            "SoaSlab::col_slice_mut called on bit-packed column; use col_bit_words_mut"
+        );
         // SAFETY: the caller establishes type, initialized prefix and exclusive access.
         unsafe { slice::from_raw_parts_mut(self.col_ptr(fields, field).cast::<T>(), self.len()) }
+    }
+
+    /// Words covering the live rows, including any slack bits in the last word.
+    ///
+    /// # Safety
+    /// Supply the original fields and shared access to all live words.
+    #[inline]
+    pub unsafe fn col_bit_words(&self, fields: &[Field], field: usize) -> &[u64] {
+        let info = Self::field_info(fields, field, "SoaSlab::col_bit_words");
+        assert!(
+            info.is_bit_packed() && info.is_valid(),
+            "SoaSlab::col_bit_words requires a valid bit-packed column"
+        );
+        if self.is_empty() {
+            return &[];
+        }
+        let ptr = self.col_ptr(fields, field).cast::<u64>();
+        // SAFETY: allocation initializes every packed word, and len fits capacity.
+        unsafe { slice::from_raw_parts(ptr, bit_words_for(self.len())) }
+    }
+
+    /// Mutable words covering the live rows, including any slack bits in the last word.
+    ///
+    /// # Safety
+    /// Supply the original fields and exclusive access to all live words.
+    #[inline]
+    pub unsafe fn col_bit_words_mut(&mut self, fields: &[Field], field: usize) -> &mut [u64] {
+        let info = Self::field_info(fields, field, "SoaSlab::col_bit_words_mut");
+        assert!(
+            info.is_bit_packed() && info.is_valid(),
+            "SoaSlab::col_bit_words_mut requires a valid bit-packed column"
+        );
+        if self.is_empty() {
+            return &mut [];
+        }
+        let ptr = self.col_ptr(fields, field).cast::<u64>();
+        // SAFETY: all words are initialized, in bounds and exclusively borrowed.
+        unsafe { slice::from_raw_parts_mut(ptr, bit_words_for(self.len())) }
     }
 
     /// Moves overlapping ranges in every column without changing the length.
@@ -156,19 +217,47 @@ impl SoaSlab {
     /// Both slabs use `fields`. The destination is empty, disjoint and holds at least
     /// `self.len()` rows. Retire the source unless every field is trivially cloneable.
     unsafe fn copy_columns_to(&self, fields: &[Field], dst: &mut Self) {
-        if !self.is_empty() {
-            for (field, info) in fields.iter().enumerate() {
-                if info.size != 0 {
-                    let prefix = col_prefix(fields, field);
-                    // SAFETY: slab_layout checked row_size * capacity for each slab.
-                    // info.size <= row_size and len fits both capacities, so the
-                    // byte count fits each disjoint column without overflowing.
+        for (field, info) in fields.iter().enumerate() {
+            match info.kind {
+                FieldKind::Dense => {
+                    if info.size != 0 && !self.is_empty() {
+                        // SAFETY: both checked layouts fit len rows in disjoint storage.
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                self.col_ptr(fields, field),
+                                dst.col_ptr(fields, field),
+                                info.size * self.len(),
+                            );
+                        }
+                    }
+                }
+                FieldKind::BitPacked1 => {
+                    let live_words = bit_words_for(self.len());
+                    let dst_words = dst.col_ptr(fields, field).cast::<u64>();
+                    let dst_cap_words = bit_words_for(dst.capacity());
+                    // SAFETY: the source words are initialized, the disjoint destination
+                    // fits them and the remaining words lie within its checked layout.
                     unsafe {
-                        ptr::copy_nonoverlapping(
-                            column_start(self.base, self.capacity(), prefix),
-                            column_start(dst.base, dst.capacity(), prefix),
-                            info.size * self.len(),
-                        );
+                        if live_words != 0 {
+                            ptr::copy_nonoverlapping(
+                                self.col_ptr(fields, field).cast::<u64>(),
+                                dst_words,
+                                live_words,
+                            );
+                            let tail = self.len() % BIT_PACK_WORD_BITS;
+                            if tail != 0 {
+                                let mask = (1u64 << tail) - 1;
+                                let last = dst_words.add(live_words - 1);
+                                last.write(last.read() & mask);
+                            }
+                        }
+                        if dst_cap_words > live_words {
+                            ptr::write_bytes(
+                                dst_words.add(live_words),
+                                0,
+                                dst_cap_words - live_words,
+                            );
+                        }
                     }
                 }
             }
@@ -227,8 +316,9 @@ impl SoaSlab {
         let target = if exact {
             needed
         } else {
-            let size = checked_row_size(fields).ok_or(overflow)?;
-            growth_capacity_aligned(size, row_align(fields), self.capacity(), needed).min(idx(u32::MAX))
+            growth_capacity_fields(fields, self.capacity(), needed)
+                .ok_or(overflow)?
+                .min(idx(u32::MAX))
         };
         // SAFETY: target exceeds capacity and the caller supplies the slab's allocator and fields.
         unsafe { self.resize_in(alloc, fields, target, what, overflow) }
@@ -273,7 +363,7 @@ impl SoaSlab {
     ) -> Result<(), AllocFailure> {
         let len = self.len();
         let target = min_cap.max(len);
-        if target >= self.capacity() || most_size(fields) == 0 {
+        if target >= self.capacity() || matches!(checked_row_size(fields), Some(0)) {
             return Ok(());
         }
         let overflow = AllocFailure::CapacityOverflow { what, len, additional: target - len };

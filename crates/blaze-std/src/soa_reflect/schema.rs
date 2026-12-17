@@ -4,13 +4,13 @@ use core::any::TypeId;
 use core::fmt;
 use core::mem::{align_of, size_of};
 
-use blaze_own::soa::{Field, checked_row_size, col_offset, slab_layout};
+use blaze_own::soa::{Field, checked_slab_bytes, col_offset, slab_bytes};
 
-use super::{SoaColumnStorage, units_for};
+use super::SoaColumnStorage;
 use crate::reflect::TypeTag;
 
 /// Rows represented by one word of each packed boolean column.
-pub const SOA_BIT_BLOCK: usize = 64;
+pub const SOA_BIT_BLOCK: usize = blaze_own::soa::BIT_PACK_WORD_BITS;
 
 /// One field of the source row with a deferred type identity.
 #[derive(Clone, Copy)]
@@ -51,11 +51,7 @@ impl SoaFieldMeta {
     }
 
     pub const fn physical_align(&self) -> usize {
-        match self.storage() {
-            SoaColumnStorage::ZeroSized => self.align,
-            SoaColumnStorage::BitPacked1 => align_of::<u64>(),
-            SoaColumnStorage::Dense { elem_align, .. } => elem_align,
-        }
+        self.storage().slab_field(self.align).align
     }
 }
 
@@ -92,20 +88,20 @@ impl fmt::Debug for SoaFieldMeta {
 pub struct SoaLayout<const N: usize> {
     fields: [SoaFieldMeta; N],
     slab_fields: [Field; N],
-    bit_packed_blocks: bool,
+    has_bit_columns: bool,
 }
 
 impl<const N: usize> SoaLayout<N> {
-    /// Validates the byte ranges and derives slab strides. The row implementation
+    /// Validates the byte ranges and derives slab fields. The row implementation
     /// must additionally attest to the actual field types and completeness.
     pub const fn new<T>(fields: [SoaFieldMeta; N]) -> Self {
-        let mut bit_packed_blocks = false;
+        let mut has_bit_columns = false;
+        let mut slab_fields = [Field::new(0, 1); N];
         let mut i = 0;
         while i < N {
             let f = fields[i];
             assert!(f.index == i);
             assert!(f.align.is_power_of_two());
-            assert!(f.src_offset % f.align == 0);
             assert!(f.size % f.align == 0);
             let Some(end) = f.src_offset.checked_add(f.size) else {
                 panic!("SoA field end overflow");
@@ -127,30 +123,24 @@ impl<const N: usize> SoaLayout<N> {
             }
             if matches!(f.type_tag, TypeTag::Bool) {
                 assert!(f.size == 1 && f.align == 1);
-                bit_packed_blocks = true;
+                has_bit_columns = true;
             }
+            slab_fields[i] = f.storage().slab_field(f.align);
             i += 1;
         }
+        assert!(checked_slab_bytes(&slab_fields, 1).is_some());
+        Self { fields, slab_fields, has_bit_columns }
+    }
 
-        let mut slab_fields = [Field::new(0, 1); N];
-        i = 0;
-        while i < N {
-            let f = fields[i];
-            let Some(field) = f.storage().slab_field(f.align, bit_packed_blocks) else {
-                panic!("SoA column stride overflow");
-            };
-            slab_fields[i] = field;
-            i += 1;
-        }
-        assert!(checked_row_size(&slab_fields).is_some());
-        Self { fields, slab_fields, bit_packed_blocks }
+    pub const fn has_bit_columns(&self) -> bool {
+        self.has_bit_columns
     }
 
     pub const fn as_schema(&'static self) -> SoaSchema {
         SoaSchema {
             fields: &self.fields,
             slab_fields: &self.slab_fields,
-            bit_packed_blocks: self.bit_packed_blocks,
+            has_bit_columns: self.has_bit_columns(),
         }
     }
 }
@@ -160,7 +150,7 @@ impl<const N: usize> SoaLayout<N> {
 pub struct SoaSchema {
     fields: &'static [SoaFieldMeta],
     slab_fields: &'static [Field],
-    bit_packed_blocks: bool,
+    has_bit_columns: bool,
 }
 
 impl SoaSchema {
@@ -172,25 +162,17 @@ impl SoaSchema {
         self.slab_fields
     }
 
-    pub const fn bit_packed_blocks(self) -> bool {
-        self.bit_packed_blocks
-    }
-
-    pub(super) const fn units_for(self, rows: usize) -> usize {
-        units_for(rows, self.bit_packed_blocks)
+    pub const fn has_bit_columns(self) -> bool {
+        self.has_bit_columns
     }
 
     /// Zero for empty or all-ZST slabs, `None` for an unrepresentable layout.
     pub const fn slab_bytes_for(self, row_cap: usize) -> Option<usize> {
-        match slab_layout(self.slab_fields, self.units_for(row_cap)) {
-            Some(layout) => Some(layout.size()),
-            None if row_cap == 0 || matches!(checked_row_size(self.slab_fields), Some(0)) => Some(0),
-            None => None,
-        }
+        slab_bytes(self.slab_fields, row_cap)
     }
 
     /// Physical byte offset for a declaration index and logical row capacity.
     pub const fn column_offset(self, field_index: usize, row_cap: usize) -> Option<usize> {
-        col_offset(self.slab_fields, self.units_for(row_cap), field_index)
+        col_offset(self.slab_fields, row_cap, field_index)
     }
 }

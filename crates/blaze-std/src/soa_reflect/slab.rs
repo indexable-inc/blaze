@@ -1,13 +1,17 @@
-//! A slab unit is a row or a block of 64 rows. In a block dense storage
-//! is [MaybeUninit<V>; 64] and each bit word is fully initialized.
-//! Only the logical prefix owns V values, including zero-sized fields.
+//! The slab counts logical rows. Each dense column has one slot per row,
+//! and each packed column has one initialized word per group of up to 64 rows.
+//! Only the live prefix owns values, including zero-sized fields.
 
 use core::mem::{DropGuard, ManuallyDrop, MaybeUninit, needs_drop};
 use core::{ptr, slice};
 
 use blaze_int::idx;
 
-use super::*;
+use super::{
+    Alloc, AllocFailure, Arena, Bump, DropWith, PhantomData, RowId, RowIdIter, SOA_BIT_BLOCK,
+    Soa, SoaBitCol, SoaBitColMut, SoaBitField, SoaColumnStorage, SoaField, SoaPushError,
+    SoaSchema, SoaSlab, read_bit, type_schema_hash, write_bit,
+};
 
 /// A struct whose fields may move independently into columns.
 ///
@@ -41,27 +45,22 @@ impl<T: SoaRow> Default for Soa<T> {
 
 impl<T: SoaRow> Soa<T> {
     pub const fn new() -> Self {
-        Self { slab: SoaSlab::new(T::LAYOUT.slab_fields()), len: 0, _row: PhantomData }
+        Self { slab: SoaSlab::new(T::LAYOUT.slab_fields()), _row: PhantomData }
     }
 
     pub const fn row_schema_hash() -> [u8; 32] { type_schema_hash::<T>() }
 
-    pub const fn len(&self) -> usize { idx(self.len) }
+    pub const fn len(&self) -> usize { self.slab.len() }
 
-    pub const fn is_empty(&self) -> bool { self.len == 0 }
+    pub const fn is_empty(&self) -> bool { self.slab.is_empty() }
 
-    pub fn capacity(&self) -> usize {
-        let units = self.slab.capacity();
-        if T::LAYOUT.bit_packed_blocks() {
-            units.saturating_mul(SOA_BIT_BLOCK).min(idx(u32::MAX))
-        } else {
-            units
-        }
-    }
+    pub const fn capacity(&self) -> usize { self.slab.capacity() }
 
-    /// Actual allocation size including unused slots in the last block.
+    /// Actual allocation size including unused capacity and partial bit words.
     pub fn slab_bytes(&self) -> usize {
-        blaze_own::soa::slab_layout(T::LAYOUT.slab_fields(), self.slab.capacity())
+        // Every allocated slab has a checked layout. Empty and all-ZST
+        // allocations have no layout and occupy zero bytes.
+        blaze_own::soa::slab_layout(T::LAYOUT.slab_fields(), self.capacity())
             .map_or(0, |layout| layout.size())
     }
 
@@ -82,52 +81,41 @@ impl<T: SoaRow> Soa<T> {
     }
 
     fn grow(&mut self, additional: usize, exact: bool) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        let len = self.len();
-        if additional > idx(u32::MAX) - len {
-            return Err(AllocFailure::CapacityOverflow {
-                what: core::any::type_name::<Self>(),
-                len,
-                additional,
-            });
-        }
-        let extra = T::LAYOUT.units_for(len + additional) - self.slab.len();
         // SAFETY: alloc owns the slab, the schema is unchanged and exclusive
-        // access permits moving all units including dense MaybeUninit tails.
-        unsafe { self.slab.try_grow(T::LAYOUT.slab_fields(), extra, exact) }
+        // access permits moving every live row.
+        unsafe { self.slab.try_grow(T::LAYOUT.slab_fields(), additional, exact) }
     }
 
     pub fn try_push(&mut self, row: T) -> Result<RowId<T>, SoaPushError<T>> using alloc: Alloc<'_> {
-        let Some(next) = self.len.checked_add(1) else {
+        let len = self.slab.len();
+        let Ok(raw_id) = u32::try_from(len) else {
             return Err(SoaPushError::IndexOverflow { value: row });
         };
-        let id = RowId::from_raw(self.len);
-        let units = T::LAYOUT.units_for(idx(next));
-        if units > self.slab.capacity() {
+        let Some(next) = raw_id.checked_add(1) else {
+            return Err(SoaPushError::IndexOverflow { value: row });
+        };
+        if self.slab.needs_to_grow(1) {
             if let Err(why) = self.try_reserve(1) {
                 return Err(SoaPushError::Alloc { value: row, why });
             }
         }
-        if T::LAYOUT.bit_packed_blocks() && units > self.slab.len() {
-            let block = self.slab.len();
+        if T::LAYOUT.has_bit_columns() && len % SOA_BIT_BLOCK == 0 {
+            let block = len / SOA_BIT_BLOCK;
             for f in T::LAYOUT.fields() {
                 if f.storage() == SoaColumnStorage::BitPacked1 {
-                    // SAFETY: one push enters at most one vacant block. Its
-                    // aligned u64 slot is reserved and exclusively owned.
+                    // SAFETY: no live bits share this reserved word. Clear
+                    // retired bits before reusing a previously occupied word.
                     unsafe { self.column(f.index).cast::<u64>().add(block).write(0) };
                 }
             }
-            // SAFETY: each new word is initialized, dense blocks are arrays
-            // of MaybeUninit slots, and the unit fits the reserved capacity.
-            unsafe { self.slab.set_len(units) };
         }
         // SAFETY: the new slot is vacant and all covering words initialized.
-        unsafe { self.scatter(id.index(), row) };
-        if !T::LAYOUT.bit_packed_blocks() {
-            // SAFETY: this new unit is exactly the row just initialized.
-            unsafe { self.slab.set_len(units) };
+        // Publish the longer prefix only after every field has moved.
+        unsafe {
+            self.scatter(len, row);
+            self.slab.set_len(idx(next));
         }
-        self.len = next;
-        Ok(id)
+        Ok(RowId::from_raw(raw_id))
     }
 
     fn column(&self, index: usize) -> *mut u8 {
@@ -217,12 +205,12 @@ impl<T: SoaRow> Soa<T> {
     }
 
     pub fn pop(&mut self) -> Option<T> {
-        let last = self.len.checked_sub(1)?;
+        let last = self.len().checked_sub(1)?;
         // SAFETY: last is strictly shorter and the retired slot is still
         // initialized and exclusively ours until moved into the result.
         unsafe {
-            self.shorten(last);
-            Some(self.gather(idx(last)))
+            self.slab.set_len(last);
+            Some(self.gather(last))
         }
     }
 
@@ -246,23 +234,12 @@ impl<T: SoaRow> Soa<T> {
         self.remove_swap(id.index())
     }
 
-    // SAFETY: len may only decrease. The caller must retire the entire
-    // suffix before allowing other operations to reuse or release it.
-    unsafe fn shorten(&mut self, len: u32) {
-        self.len = len;
-        // SAFETY: callers only retire a suffix. All retained units remain
-        // initialized and the caller owns every retired row until moved out.
-        unsafe { self.slab.set_len(T::LAYOUT.units_for(idx(len))) };
-    }
-
     pub fn truncate(&mut self, new_len: usize) {
-        // An unrepresentable bound already exceeds every possible length.
-        let Ok(keep) = u32::try_from(new_len) else { return };
-        if keep >= self.len { return; }
         let end = self.len();
+        if new_len >= end { return; }
         // SAFETY: the suffix needs no drop glue or is drained below, even
         // during unwinding. No other operation can access the slab first.
-        unsafe { self.shorten(keep) };
+        unsafe { self.slab.set_len(new_len) };
         if !needs_drop::<T>() { return; }
 
         // Advance before each destructor so the guard resumes at the next
@@ -305,15 +282,14 @@ impl<T: SoaRow> Soa<T> {
 
     pub fn col_slice<V: 'static>(&self, field: SoaField<T, V>) -> &[V] {
         // SAFETY: the witness proves V, alignment and dense or ZST storage.
-        // Units are contiguous without gaps, with len live values shared
-        // for this borrow. Empty and ZST columns use aligned sentinels.
-        unsafe { slice::from_raw_parts(self.column(field.index).cast::<V>(), self.len()) }
+        // The slab's live prefix contains exactly len initialized values.
+        unsafe { self.slab.col_slice::<V>(T::LAYOUT.slab_fields(), field.index) }
     }
 
     pub fn col_slice_mut<V: 'static>(&mut self, field: SoaField<T, V>) -> &mut [V] {
         // SAFETY: as for col_slice, the witness proves the live prefix of
         // exactly V. Exclusive ownership prevents any concurrent borrow.
-        unsafe { slice::from_raw_parts_mut(self.column(field.index).cast::<V>(), self.len()) }
+        unsafe { self.slab.col_slice_mut::<V>(T::LAYOUT.slab_fields(), field.index) }
     }
 
     pub fn disjoint_col_slices_mut<V1: 'static, V2: 'static>(
@@ -332,17 +308,17 @@ impl<T: SoaRow> Soa<T> {
     }
 
     pub fn bit_col(&self, field: SoaBitField<T>) -> SoaBitCol<'_> {
-        // SAFETY: the witness identifies one initialized u64 per slab
-        // unit and self protects their shared borrow.
-        let words = unsafe { self.slab.col_slice::<u64>(T::LAYOUT.slab_fields(), field.index) };
+        // SAFETY: the witness identifies a packed column and every word
+        // covering a live row is initialized and shared for this borrow.
+        let words = unsafe { self.slab.col_bit_words(T::LAYOUT.slab_fields(), field.index) };
         SoaBitCol { words, len: self.len() }
     }
 
     pub fn bit_col_mut(&mut self, field: SoaBitField<T>) -> SoaBitColMut<'_> {
         let len = self.len();
-        // SAFETY: the witness proves u64 storage, initialized for all
-        // counted units. The slab is exclusively borrowed for this view.
-        let words = unsafe { self.slab.col_slice_mut::<u64>(T::LAYOUT.slab_fields(), field.index) };
+        // SAFETY: the witness proves packed storage, initialized for all
+        // live rows. The slab is exclusively borrowed for this view.
+        let words = unsafe { self.slab.col_bit_words_mut(T::LAYOUT.slab_fields(), field.index) };
         SoaBitColMut { words, len }
     }
 

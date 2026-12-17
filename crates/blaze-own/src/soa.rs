@@ -21,12 +21,11 @@
 //!
 //! # Layout
 //!
-//! For capacity `n` the block is `n * row_size` bytes, aligned to the most aligned field:
-//! the columns one after another, ordered by alignment from most to least (ties in declaration
-//! order), so each column starts aligned with no padding anywhere (every size is a multiple of
-//! its alignment, and alignments are powers of two). A column's start is its prefix (the sizes
-//! of the fields before it in that order) times `n`. Fields sized 0 take no bytes; a row of
-//! only such fields never allocates.
+//! For capacity `n`, each dense column stores exactly `n` elements. Each packed bit
+//! column of a [`SoaSlab`] stores [`bit_words_for`] words, with row zero in the low
+//! bit of the first word. Columns follow descending alignment, breaking ties by
+//! declaration order. Each storage unit's size is a multiple of its alignment, so
+//! no padding is needed between columns. An all-zero-sized row never allocates.
 //!
 //! Growth doubles: a new block, each column copied to its new start, the old block freed, so
 //! growing moves every column.
@@ -64,25 +63,67 @@ use crate::{
 /// Maximum arity of the sealed tuple adapter. [`SoaSlab`] has no arity limit.
 pub const MOST_FIELDS: usize = 12;
 
-/// A field's size and alignment.
+/// Logical rows per word of a packed bit column.
+pub const BIT_PACK_WORD_BITS: usize = 64;
+
+/// Words covering `rows` bits, including a possible partial final word.
+pub const fn bit_words_for(rows: usize) -> usize {
+    if rows == 0 { 0 } else { (rows - 1) / BIT_PACK_WORD_BITS + 1 }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Dense,
+    BitPacked1,
+}
+
+/// Size and alignment describe one storage unit, either an element or a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
     pub size: usize,
     pub align: usize,
+    pub kind: FieldKind,
 }
 
 impl Field {
     /// The element stride must be a multiple of its power-of-two alignment.
     pub const fn new(size: usize, align: usize) -> Field {
-        Field { size, align }
+        Field { size, align, kind: FieldKind::Dense }
     }
 
     pub const fn of<T>() -> Field {
         Field::new(size_of::<T>(), align_of::<T>())
     }
+
+    pub const fn bit_packed1() -> Field {
+        Field { size: size_of::<u64>(), align: align_of::<u64>(), kind: FieldKind::BitPacked1 }
+    }
+
+    pub const fn is_bit_packed(self) -> bool {
+        matches!(self.kind, FieldKind::BitPacked1)
+    }
+
+    /// Checks that the storage unit has a valid stride and alignment for its kind.
+    pub const fn is_valid(self) -> bool {
+        match self.kind {
+            FieldKind::Dense => self.align.is_power_of_two() && self.size % self.align == 0,
+            FieldKind::BitPacked1 => self.size == size_of::<u64>() && self.align == align_of::<u64>(),
+        }
+    }
+
+    pub const fn is_zst(self) -> bool {
+        matches!(self.kind, FieldKind::Dense) && self.size == 0
+    }
+
+    pub const fn units_for(self, rows: usize) -> usize {
+        match self.kind {
+            FieldKind::Dense => rows,
+            FieldKind::BitPacked1 => bit_words_for(rows),
+        }
+    }
 }
 
-/// Bytes per row before `field` in descending alignment order, breaking ties by
+/// Dense bytes per row before `field` in descending alignment order, breaking ties by
 /// declaration order. Requires `field < fields.len()`. Saturates on overflow.
 pub const fn col_prefix(fields: &[Field], field: usize) -> usize {
     let align = fields[field].align;
@@ -90,12 +131,34 @@ pub const fn col_prefix(fields: &[Field], field: usize) -> usize {
     let mut i = 0;
     while i < fields.len() {
         let f = fields[i];
-        if f.align > align || (f.align == align && i < field) {
+        if !f.is_bit_packed() && (f.align > align || (f.align == align && i < field)) {
             sum = sum.saturating_add(f.size);
         }
         i += 1;
     }
     sum
+}
+
+/// Packed bit columns before `field` in the same order as [`col_prefix`].
+pub const fn col_bit_prefix(fields: &[Field], field: usize) -> usize {
+    let align = fields[field].align;
+    let mut count = 0;
+    let mut i = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        if f.is_bit_packed() && (f.align > align || (f.align == align && i < field)) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Byte offset within an already validated slab.
+pub(crate) const fn col_offset_wrapping(fields: &[Field], cap: usize, field: usize) -> usize {
+    col_prefix(fields, field).wrapping_mul(cap).wrapping_add(
+        col_bit_prefix(fields, field).wrapping_mul(size_of::<u64>()).wrapping_mul(bit_words_for(cap)),
+    )
 }
 
 /// Cache all prefixes at compile time for the fixed-arity tuple adapter.
@@ -110,23 +173,48 @@ const fn prefix_of(fields: &[Field]) -> [usize; MOST_FIELDS] {
     prefix
 }
 
-/// Packed byte count, rejecting overflow, invalid alignments and unaligned strides.
-pub const fn checked_row_size(fields: &[Field]) -> Option<usize> {
-    let mut sum = 0usize;
+/// Validate storage units and count dense bytes per row and packed columns.
+pub(crate) const fn checked_field_totals(fields: &[Field]) -> Option<(usize, usize)> {
+    let mut dense = 0usize;
+    let mut bits = 0;
     let mut i = 0;
     while i < fields.len() {
         let f = fields[i];
-        if !f.align.is_power_of_two() || f.size % f.align != 0 {
+        if !f.is_valid() {
             return None;
         }
-        let Some(next) = sum.checked_add(f.size) else { return None };
-        sum = next;
+        match f.kind {
+            FieldKind::Dense => {
+                let Some(next) = dense.checked_add(f.size) else { return None };
+                dense = next;
+            }
+            FieldKind::BitPacked1 => bits += 1,
+        }
         i += 1;
     }
-    Some(sum)
+    Some((dense, bits))
 }
 
-/// Packed byte count per row, or `usize::MAX` for invalid or overflowing rows.
+/// Only dense rows have an integer byte stride. Use [`slab_bytes`] for packed bits.
+pub const fn checked_row_size(fields: &[Field]) -> Option<usize> {
+    let Some((dense, bits)) = checked_field_totals(fields) else { return None };
+    if bits == 0 { Some(dense) } else { None }
+}
+
+const fn checked_column_bytes(dense: usize, bits: usize, capacity: usize) -> Option<usize> {
+    let Some(dense_bytes) = dense.checked_mul(capacity) else { return None };
+    let Some(word_bytes) = bits.checked_mul(size_of::<u64>()) else { return None };
+    let Some(bit_bytes) = word_bytes.checked_mul(bit_words_for(capacity)) else { return None };
+    dense_bytes.checked_add(bit_bytes)
+}
+
+/// Combined column sizes, checked for arithmetic overflow before allocation limits.
+pub const fn checked_slab_bytes(fields: &[Field], capacity: usize) -> Option<usize> {
+    let Some((dense, bits)) = checked_field_totals(fields) else { return None };
+    checked_column_bytes(dense, bits, capacity)
+}
+
+/// Dense byte count per row, or `usize::MAX` for bit-packed, invalid or overflowing rows.
 pub const fn row_size(fields: &[Field]) -> usize {
     match checked_row_size(fields) {
         Some(bytes) => bytes,
@@ -406,7 +494,8 @@ pub(crate) unsafe fn shift<C: Columns>(cols: Cols, from: usize, to: usize, rows:
 /// # Safety
 /// For each nonzero field, `start` must yield its exclusive column base without
 /// unwinding. Both ranges must fit, with initialized source rows. Retire overwritten
-/// values and treat the source as moved to the destination.
+/// values and treat the source as moved to the destination. Packed columns
+/// must have initialized words throughout both ranges.
 #[inline]
 pub(crate) unsafe fn shift_columns(
     fields: &[Field],
@@ -415,17 +504,52 @@ pub(crate) unsafe fn shift_columns(
     to: usize,
     rows: usize,
 ) {
-    if rows == 0 {
+    if rows == 0 || from == to {
         return;
     }
     for (field, info) in fields.iter().enumerate() {
-        if info.size == 0 {
-            continue;
+        match info.kind {
+            FieldKind::Dense => {
+                if info.size != 0 {
+                    let column = start(field);
+                    // SAFETY: both byte ranges fit by contract and copy permits overlap.
+                    unsafe {
+                        ptr::copy(
+                            column.add(from * info.size),
+                            column.add(to * info.size),
+                            rows * info.size,
+                        );
+                    }
+                }
+            }
+            FieldKind::BitPacked1 => {
+                // SAFETY: both ranges lie in initialized words of this exclusive column.
+                unsafe { shift_bits(start(field).cast::<u64>(), from, to, rows) };
+            }
         }
-        let start = start(field);
-        // SAFETY: `rows > 0` and `info.size > 0`, so both ranges are in the live column (the
-        // caller's promise); `copy` allows the overlap.
-        unsafe { ptr::copy(start.add(from * info.size), start.add(to * info.size), rows * info.size) };
+    }
+}
+
+/// # Safety
+/// Both logical ranges must fit in the exclusive, initialized word array.
+unsafe fn shift_bits(words: *mut u64, from: usize, to: usize, count: usize) {
+    if from == to || count == 0 {
+        return;
+    }
+    for i in 0..count {
+        // Moving right consumes the high bits first so unread bits survive overlap.
+        let offset = if to < from { i } else { count - 1 - i };
+        let src = from + offset;
+        let dst = to + offset;
+        // SAFETY: both word indices are in bounds. Read before writing even
+        // when both bits occupy the same word, preserving all other bits.
+        unsafe {
+            let word = words.add(src / BIT_PACK_WORD_BITS).read();
+            let bit = (word >> (src % BIT_PACK_WORD_BITS)) & 1;
+            let target = words.add(dst / BIT_PACK_WORD_BITS);
+            let shift = dst % BIT_PACK_WORD_BITS;
+            target.write((target.read() & !(1u64 << shift)) | (bit << shift));
+        }
     }
 }
 
@@ -442,12 +566,17 @@ pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
 
 /// A valid zero-byte layout still defines column offsets, but needs no allocation.
 const fn checked_layout(fields: &[Field], capacity: usize) -> Option<Layout> {
-    let Some(size) = checked_row_size(fields) else { return None };
-    let Some(bytes) = size.checked_mul(capacity) else { return None };
+    let Some(bytes) = checked_slab_bytes(fields, capacity) else { return None };
     match Layout::from_size_align(bytes, row_align(fields)) {
         Ok(layout) => Some(layout),
         Err(_) => None,
     }
+}
+
+/// Allocation size, including zero for empty capacity and all-zero-sized rows.
+pub const fn slab_bytes(fields: &[Field], capacity: usize) -> Option<usize> {
+    let Some(layout) = checked_layout(fields, capacity) else { return None };
+    Some(layout.size())
 }
 
 /// Single allocation for all columns, or `None` for no bytes, bad strides or overflow.
@@ -461,7 +590,7 @@ pub const fn col_offset(fields: &[Field], capacity: usize, field: usize) -> Opti
     if field >= fields.len() || checked_layout(fields, capacity).is_none() {
         return None;
     }
-    col_prefix(fields, field).checked_mul(capacity)
+    checked_column_bytes(col_prefix(fields, field), col_bit_prefix(fields, field), capacity)
 }
 
 #[inline(always)]
@@ -495,6 +624,49 @@ pub(crate) const fn growth_capacity_aligned(
     let target = if doubled < 4 { 4 } else { doubled };
     let capped = if target > max_rows { max_rows } else { target };
     if capped < needed { needed } else { capped }
+}
+
+/// Double logical capacity, limiting speculative growth to a representable layout.
+/// Keep oversized requests intact so the allocation path reports overflow.
+pub(crate) const fn growth_capacity_fields(
+    fields: &[Field],
+    current: usize,
+    needed: usize,
+) -> Option<usize> {
+    let Some((dense, bits)) = checked_field_totals(fields) else { return None };
+    let align = row_align(fields);
+    if bits == 0 {
+        return Some(growth_capacity_aligned(dense, align, current, needed));
+    }
+    let max_bytes = crate::error::MOST_COUNT & !(align - 1);
+    let doubled = current.saturating_mul(2);
+    if dense == 0 {
+        let Some(word_bytes) = bits.checked_mul(size_of::<u64>()) else { return None };
+        let max_rows = (max_bytes / word_bytes).saturating_mul(BIT_PACK_WORD_BITS);
+        let target = if doubled < BIT_PACK_WORD_BITS { BIT_PACK_WORD_BITS } else { doubled };
+        let capped = if target > max_rows { max_rows } else { target };
+        return Some(if capped < needed { needed } else { capped });
+    }
+    let target = if doubled < 4 { 4 } else { doubled };
+    let capped = if matches!(checked_column_bytes(dense, bits, target), Some(n) if n <= max_bytes) {
+        target
+    } else {
+        // Size increases monotonically, with an extra word per packed column
+        // at each word boundary. Zero always fits and dense bytes bound hi.
+        let mut lo = 0;
+        let limit = max_bytes / dense;
+        let mut hi = if limit < target { limit } else { target };
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if matches!(checked_column_bytes(dense, bits, mid), Some(n) if n <= max_bytes) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+    Some(if capped < needed { needed } else { capped })
 }
 
 #[inline]
@@ -2470,8 +2642,167 @@ macro_rules! soa {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Inline, testing::Counting};
+    use core::{
+        mem::{align_of, size_of},
+        ptr::NonNull,
+    };
+
+    use super::{
+        Field, FieldKind, Soa, SoaSlab, bit_words_for, checked_row_size, checked_slab_bytes,
+        col_bit_prefix, col_offset, col_prefix, dangling_slab, growth_capacity_fields,
+        growth_capacity_for, most_size, row_align, row_size, slab_bytes, slab_layout,
+    };
+    use crate::{
+        AllocFailure, Inline,
+        testing::{Counting, FailAt, TestHeap},
+    };
+
+    #[test]
+    fn bit_packed_layout_rejects_invalid_fields_and_caps_growth_at_last_valid_row() {
+        const BIT: Field = Field::bit_packed1();
+        const MIXED: &[Field] = &[BIT, Field::of::<u8>()];
+        for bad in [
+            Field::new(0, 0),
+            Field::new(6, 3),
+            Field::new(3, 2),
+            Field { size: 0, align: align_of::<u64>(), kind: FieldKind::BitPacked1 },
+            Field { size: 1, align: 1, kind: FieldKind::BitPacked1 },
+            Field { align: 1, ..BIT },
+        ] {
+            assert_eq!(checked_slab_bytes(&[bad], 0), None);
+            assert_eq!(col_offset(&[bad], 1, 0), None);
+            assert_eq!(growth_capacity_fields(&[bad], 0, 1), None);
+            let fields = [bad];
+            let mut slab = SoaSlab::new(&fields);
+            assert_eq!(slab.capacity(), 0);
+            for exact in [false, true] {
+                // SAFETY: the slab is empty and retains its original fields and allocator.
+                assert!(matches!(
+                    unsafe { slab.try_grow_in(&TestHeap, &fields, 1, exact) },
+                    Err(AllocFailure::CapacityOverflow { .. })
+                ));
+                assert_eq!(slab.capacity(), 0);
+            }
+        }
+        assert_eq!(bit_words_for(usize::MAX), usize::MAX / 64 + 1);
+        assert_eq!(checked_row_size(MIXED), None);
+        assert_eq!(checked_slab_bytes(MIXED, usize::MAX), None);
+        assert_eq!(slab_bytes(MIXED, 0), Some(0));
+        assert_eq!(slab_bytes(&[Field::of::<()>()], usize::MAX), Some(0));
+        assert_eq!(growth_capacity_fields(MIXED, 0, 1), Some(4));
+        let Some(limit) = growth_capacity_fields(MIXED, crate::error::MOST_COUNT, 1) else {
+            panic!("valid mixed layout rejected");
+        };
+        assert!(slab_bytes(MIXED, limit).is_some());
+        assert_eq!(slab_bytes(MIXED, limit + 1), None);
+        assert_eq!(growth_capacity_fields(MIXED, limit, limit + 1), Some(limit + 1));
+    }
+
+    #[test]
+    fn bit_packed_slab_layout_growth_shift_and_shrink() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<SoaSlab>(), 2 * size_of::<usize>());
+            assert_eq!(size_of::<Option<SoaSlab>>(), size_of::<SoaSlab>());
+        }
+        const BIT: Field = Field::bit_packed1();
+        const FLAGS: &[Field] = &[BIT, BIT];
+        const MIXED: &[Field] = &[
+            Field::of::<u64>(), BIT, Field::of::<[u64; 0]>(), Field::of::<u8>(),
+        ];
+        assert_eq!(col_prefix(MIXED, 3), 8);
+        assert_eq!(col_bit_prefix(MIXED, 3), 1);
+        for (cap, bit_start, byte_start, bytes) in [
+            (1, 8, 16, 17), (65, 520, 536, 601), (130, 1040, 1064, 1194),
+        ] {
+            assert_eq!(col_offset(MIXED, cap, 0), Some(0));
+            assert_eq!(col_offset(MIXED, cap, 1), Some(bit_start));
+            assert_eq!(col_offset(MIXED, cap, 2), Some(byte_start));
+            assert_eq!(col_offset(MIXED, cap, 3), Some(byte_start));
+            assert_eq!(slab_bytes(MIXED, cap), Some(bytes));
+        }
+
+        let counting = Counting::new(TestHeap);
+        let alloc = FailAt::never(&counting);
+        let mut flags = SoaSlab::new(FLAGS);
+        assert_eq!(flags.capacity(), 0);
+        assert_eq!(growth_capacity_fields(FLAGS, 0, 1), Some(64));
+        // SAFETY: each allocation initializes all packed words. Both columns are
+        // Copy and we keep the original schema and allocator until teardown.
+        unsafe {
+            assert_eq!(flags.try_grow_in(&alloc, FLAGS, 1, true), Ok(()));
+            assert_eq!(flags.capacity(), 1);
+            assert_eq!(counting.live_bytes(), 16);
+            flags.set_len(1);
+            assert_eq!(flags.col_bit_words(FLAGS, 0), &[0]);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[0]);
+            flags.col_bit_words_mut(FLAGS, 0).fill(1);
+            assert_eq!(flags.try_grow_in(&alloc, FLAGS, 64, false), Ok(()));
+            flags.set_len(65);
+            assert_eq!(flags.col_bit_words(FLAGS, 0), &[1, 0]);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[0, 0]);
+            flags.col_bit_words_mut(FLAGS, 1).copy_from_slice(&[1u64 << 63, 1]);
+            assert_eq!(flags.try_grow_in(&alloc, FLAGS, 1, false), Ok(()));
+            assert_eq!(flags.capacity(), 130);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[1u64 << 63, 1]);
+            flags.set_len(64);
+            assert_eq!(flags.try_shrink_to_in(&alloc, FLAGS, 0), Ok(()));
+            assert_eq!(flags.capacity(), 64);
+            assert_eq!(flags.col_bit_words(FLAGS, 1), &[1u64 << 63]);
+            flags.set_len(0);
+            assert_eq!(flags.try_shrink_to_in(&alloc, FLAGS, 0), Ok(()));
+            assert_eq!(flags.capacity(), 0);
+            flags.free_slab_in(&alloc, FLAGS);
+        }
+        counting.assert_empty();
+
+        let mut slab = SoaSlab::new(MIXED);
+        let clean = [(1u64 << 63) | 1, (1u64 << 62) | 1, 2];
+        let [first, second, _] = clean;
+        let dirty = [first, second, u64::MAX - 1];
+        // SAFETY: both dense columns are initialized before publishing the prefix.
+        // All fields are Copy, shifts fit in capacity, and the vacated first
+        // row is initialized before reading the expanded prefix.
+        unsafe {
+            assert_eq!(slab.try_grow_in(&alloc, MIXED, 130, true), Ok(()));
+            for i in 0u8..130 {
+                slab.col_ptr(MIXED, 0).cast::<u64>().add(usize::from(i)).write(u64::from(i));
+                slab.col_ptr(MIXED, 3).add(usize::from(i)).write(130 - i);
+            }
+            slab.set_len(130);
+            slab.col_bit_words_mut(MIXED, 1).copy_from_slice(&dirty);
+            let old = slab.base();
+            alloc.fail_at(alloc.seen());
+            assert!(matches!(
+                slab.try_grow_in(&alloc, MIXED, 1, false),
+                Err(AllocFailure::Refused { .. })
+            ));
+            assert_eq!((slab.base(), slab.len(), slab.capacity()), (old, 130, 130));
+            assert_eq!(slab.col_bit_words(MIXED, 1), &dirty);
+            assert_eq!(slab.try_grow_in(&alloc, MIXED, 1, false), Ok(()));
+            assert_eq!((slab.len(), slab.capacity()), (130, 260));
+            assert_eq!(slab.col_bit_words(MIXED, 1), &clean);
+            let words = slab.col_ptr(MIXED, 1).cast::<u64>();
+            assert_eq!((words.add(3).read(), words.add(4).read()), (0, 0));
+            slab.shift_all(MIXED, 0, 1, 130);
+            slab.col_ptr(MIXED, 0).cast::<u64>().write(0);
+            slab.col_ptr(MIXED, 3).write(0);
+            words.write(words.read() & !1);
+            slab.set_len(131);
+            assert_eq!(slab.col_bit_words(MIXED, 1), &[2, (1u64 << 63) | 3, 4]);
+            slab.shift_all(MIXED, 1, 0, 130);
+            slab.set_len(130);
+            assert_eq!(slab.try_shrink_to_in(&alloc, MIXED, 0), Ok(()));
+            assert_eq!(slab.capacity(), 130);
+            assert_eq!(slab.col_bit_words(MIXED, 1), &clean);
+            assert!(slab.col_slice::<u64>(MIXED, 0).iter().copied().eq(0u64..130));
+            assert!(slab.col_slice::<u8>(MIXED, 3).iter().copied().eq((1u8..=130).rev()));
+            assert_eq!(counting.live_bytes(), 1194);
+            slab.set_len(0);
+            slab.free_slab_in(&alloc, MIXED);
+        }
+        counting.assert_empty();
+    }
 
     #[test]
     fn reflected_slab_packs_and_moves_more_than_twelve_columns() {
@@ -2546,7 +2877,7 @@ mod tests {
         let erased = crate::Erased::new(&counting);
         let mut slab = SoaSlab::new(FIELDS);
         assert_eq!(slab.base(), dangling_slab(FIELDS));
-        assert_eq!((slab.col_ptr(FIELDS, 0) as usize) % align_of::<[u64; 0]>(), 0);
+        assert_eq!(slab.col_ptr(FIELDS, 0).cast::<u8>().align_offset(align_of::<[u64; 0]>()), 0);
         assert_eq!(slab_layout(FIELDS, 4), None);
         with alloc = erased.handle() {
             // SAFETY: [u64; 0] is inhabited, needs no writes or drops, and every
@@ -2693,7 +3024,7 @@ mod tests {
             let mut rows = crate::cap::Soa::<(u8, Marker, u64)>::new();
             for len in 0..=9 {
                 for (bytes, markers, words) in [owned.columns_mut(), rows.columns_mut()] {
-                    assert_eq!((markers.as_ptr() as usize) % align_of::<Marker>(), 0);
+                    assert_eq!(markers.as_ptr().cast::<u8>().align_offset(align_of::<Marker>()), 0);
                     assert_eq!(markers.len(), len);
                     if len > 0 {
                         bytes[len - 1] += 1;
@@ -2851,7 +3182,10 @@ mod tests {
             all_zst.push((AlignedZst, ()));
             let zst_copy = all_zst.clone();
             assert_eq!(zst_copy.len(), 2);
-            assert_eq!((zst_copy.column::<0>().as_ptr() as usize) % align_of::<AlignedZst>(), 0);
+            assert_eq!(
+                zst_copy.column::<0>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()),
+                0
+            );
             assert_eq!(counting.allocations(), 0);
 
             // Mixed over-aligned ZST + non-ZST grow, clone, sort_by_key, and retain.
@@ -2863,7 +3197,10 @@ mod tests {
             cloned.sort_by_key(|table, row| table.column::<0>()[row]);
             assert_eq!(cloned.column::<0>(), &[1, 2, 3]);
             assert_eq!(cloned.column::<2>(), &[10, 20, 30]);
-            assert_eq!((cloned.column::<1>().as_ptr() as usize) % align_of::<AlignedZst>(), 0);
+            assert_eq!(
+                cloned.column::<1>().as_ptr().cast::<u8>().align_offset(align_of::<AlignedZst>()),
+                0
+            );
             cloned.retain(|table, row| table.column::<0>()[row] != 2);
             assert_eq!(cloned.column::<0>(), &[1, 3]);
             assert_eq!(cloned.column::<2>(), &[10, 30]);
