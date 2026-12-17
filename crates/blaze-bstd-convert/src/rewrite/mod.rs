@@ -159,23 +159,23 @@ pub fn convert_workspace(
             }
         }
         if summary.external_deps_before == 0 {
-            crates_at_zero_before += 1;
+            crates_at_zero_before = crates_at_zero_before.saturating_add(1);
         }
         if summary.external_deps_after == 0 {
-            crates_at_zero_after += 1;
+            crates_at_zero_after = crates_at_zero_after.saturating_add(1);
         }
-        total_external_edges_before += summary.external_deps_before;
-        total_external_edges_after += summary.external_deps_after;
-        total_lifted_machines += summary.lifted_machines.len();
-        total_refactored_structs += summary.refactored_structs.len();
+        total_external_edges_before = total_external_edges_before.saturating_add(summary.external_deps_before);
+        total_external_edges_after = total_external_edges_after.saturating_add(summary.external_deps_after);
+        total_lifted_machines = total_lifted_machines.saturating_add(summary.lifted_machines.len());
+        total_refactored_structs = total_refactored_structs.saturating_add(summary.refactored_structs.len());
         if summary.comptime_scaffold_generated {
-            total_comptime_scaffolds += 1;
+            total_comptime_scaffolds = total_comptime_scaffolds.saturating_add(1);
         }
         if summary.c_interop_scaffold_generated {
-            total_c_interop_scaffolds += 1;
+            total_c_interop_scaffolds = total_c_interop_scaffolds.saturating_add(1);
         }
         if summary.newtype_scaffold_generated {
-            total_newtype_scaffolds += 1;
+            total_newtype_scaffolds = total_newtype_scaffolds.saturating_add(1);
         }
         crate_summaries.push(summary);
     }
@@ -190,11 +190,14 @@ pub fn convert_workspace(
             let mut updated = String::new();
             let stats = rewrite_struct_alloc_fields_into(&wf.src, &mut updated);
             if stats.structs_changed > 0 {
+                if parsed_source(&updated).is_none() {
+                    return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() };
+                }
                 late_bstd.insert(wf.summary_idx);
                 wf.src = updated;
-                total_parameterized_structs += stats.structs_changed;
+                total_parameterized_structs = total_parameterized_structs.saturating_add(stats.structs_changed);
                 if let Some(summary) = crate_summaries.get_mut(wf.summary_idx) {
-                    summary.ast_edits_applied += stats.edits_applied;
+                    summary.ast_edits_applied = summary.ast_edits_applied.saturating_add(stats.edits_applied);
                 }
             }
         }
@@ -211,7 +214,7 @@ pub fn convert_workspace(
                 late_bstd.insert(summary_idx);
             }
             if let Some(summary) = crate_summaries.get_mut(summary_idx) {
-                summary.ast_edits_applied += edits;
+                summary.ast_edits_applied = summary.ast_edits_applied.saturating_add(edits);
             }
         },
     );
@@ -221,9 +224,10 @@ pub fn convert_workspace(
     // A caller may first mention bstd when it forwards a capability to a
     // different crate. The original per-crate pass cannot see that edge.
     for index in late_bstd {
-        let summary = &mut crate_summaries[index];
+        let (Some(summary), Some(&path)) = (crate_summaries.get_mut(index), manifests.get(index))
+        else { return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() } };
         if !summary.added_bstd {
-            if let Some(manifest) = out_files.get_mut(manifests[index]) {
+            if let Some(manifest) = out_files.get_mut(path) {
                 let updated = rewrite_manifest(
                     manifest, &[], &[], true, decisions.bstd_path.as_deref(), &[], &[], None, alloc,
                 );
@@ -248,6 +252,35 @@ pub fn convert_workspace(
         total_c_interop_scaffolds,
         total_newtype_scaffolds,
     }
+}
+
+const MAX_EXPANSION_BYTES: usize = 64 << 20;
+
+fn parsed_source(src: &str) -> Option<SourceFile> {
+    if !crate::source_fits(src) {
+        return None;
+    }
+    let parsed = SourceFile::parse(src, Edition::CURRENT);
+    if !parsed.errors_with_bodies().is_empty() {
+        return None;
+    }
+    let root = SourceFile::cast(parsed.syntax_node())?;
+    // Flattening grouped imports repeats each parent path for every leaf.
+    // Bound the materialized names before any pass allocates them.
+    let mut remaining = MAX_EXPANSION_BYTES;
+    for tree in root.syntax().descendants().filter_map(syntax::ast::UseTree::cast) {
+        if tree.use_tree_list().is_some() {
+            continue;
+        }
+        remaining = remaining.checked_sub(usize::from(tree.syntax().text_range().len()))?;
+        for parent in tree.syntax().ancestors().skip(1).filter_map(syntax::ast::UseTree::cast) {
+            if let Some(path) = parent.path() {
+                remaining = remaining.checked_sub(usize::from(path.syntax().text_range().len()))?;
+                remaining = remaining.checked_sub(2)?;
+            }
+        }
+    }
+    Some(root)
 }
 
 fn is_build_script(krate: &CrateAnalysis, path: &str) -> bool {
@@ -321,7 +354,8 @@ fn convert_one_crate(
     for f in &krate.functions {
         if f.is_sm_candidate() {
             per_file.entry(f.file.as_str()).or_default().insert(f.name.as_str());
-            *cand_fn_counts.entry(to_pascal_case(&f.name)).or_default() += 1;
+            let count = cand_fn_counts.entry(to_pascal_case(&f.name)).or_default();
+            *count = count.saturating_add(1);
         }
     }
 
@@ -340,24 +374,23 @@ fn convert_one_crate(
         };
         let (rewritten, edit_count, has_remaining_std) =
             rewrite_rust_source_expressions(slot, &active_crate_rewrites, alloc_strategy);
-        ast_edits_applied += edit_count;
+
         if has_remaining_std {
             still_uses_std = true;
         }
         let src = core::mem::replace(slot, rewritten);
         // Include unresolved paths in attributes, macro input and extern crate
         // declarations. A mapped item name at the end of a path is not a root.
-        let parsed = SourceFile::parse(slot, Edition::CURRENT);
-        if !parsed.errors_with_bodies().is_empty() {
+        let Some(root) = parsed_source(slot) else {
             complete = false;
             *slot = src;
-            ast_edits_applied -= edit_count;
             continue;
-        }
+        };
+        ast_edits_applied = ast_edits_applied.saturating_add(edit_count);
         let mut previous = None;
         let mut before_previous = None;
         let mut after_include = false;
-        for token in parsed.tree().syntax().descendants_with_tokens().filter_map(|item| item.into_token()) {
+        for token in root.syntax().descendants_with_tokens().filter_map(|item| item.into_token()) {
             let kind = token.kind();
             if matches!(kind, SyntaxKind::WHITESPACE | SyntaxKind::COMMENT) {
                 continue;
@@ -644,6 +677,9 @@ pub fn rewrite_rust_source(
 ) -> (String, usize, bool) {
     let (pass_a, count_a, has_remaining_std) =
         rewrite_rust_source_expressions(src, crate_rewrites, alloc_strategy);
+    if count_a != 0 && parsed_source(&pass_a).is_none() {
+        return (src.to_owned(), 0, true);
+    }
     let mut bufs = [WorkspaceFile {
         summary_idx: 0,
         crate_ident: "local".to_owned(),
@@ -655,9 +691,11 @@ pub fn rewrite_rust_source(
     let cross_crate = propagate_and_rewrite_workspace_capabilities(
         &mut bufs,
         alloc_strategy,
-        &mut |_, edits| count_b += edits,
+        &mut |_, edits| count_b = count_b.saturating_add(edits),
     );
-    assert_eq!(cross_crate, 0, "invariant one-crate-rewrite: rewrite_rust_source's one-file workspace forwarded {cross_crate} call(s) into another crate");
+    if cross_crate != 0 {
+        return (src.to_owned(), 0, true);
+    }
     let [file] = bufs;
-    (file.src, count_a + count_b, has_remaining_std)
+    (file.src, count_a.saturating_add(count_b), has_remaining_std)
 }

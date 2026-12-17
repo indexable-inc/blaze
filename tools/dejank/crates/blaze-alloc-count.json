@@ -1,8 +1,8 @@
 {
   "crate": "blaze-alloc-count",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4058,
   "fixed": [
     {
       "pr": 3914,
@@ -23,15 +23,26 @@
       "files": [
         "crates/blaze-alloc-count/src/lib.rs"
       ]
+    },
+    {
+      "pr": 4058,
+      "lane": "H177",
+      "severity": "P1",
+      "summary": "Eliminate reachable panics in TLS access, trace buffer growth, and trace reporting",
+      "mechanism": "Switched record, measurement restoration, measure_traced, traces_since, write_traces, and panic reporting in lib.rs to fallible TLS access, borrowing, allocation growth, and slicing while preserving saturating counters and non-unwinding GlobalAlloc forwarding.",
+      "files": [
+        "crates/blaze-alloc-count/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Shared allocation-budget instrumentation crate used across 19+ workspace crates."
+    "notes": "Shared allocation-budget instrumentation crate used across 19+ workspace crates; clean after H52 (#3914) and H177 (#4058)."
   },
   "conclusions": [
-    "Allocator arguments/layouts pass through to System with thread-local accounting; backtrace capture at measurement entry eliminates recursive std backtrace mutex deadlock (#3914)."
+    "Allocator arguments/layouts pass through to System with thread-local accounting; backtrace capture at measurement entry eliminates recursive std backtrace mutex deadlock (#3914).",
+    "Wave-3 panic-free sweep (#4058, H177) converted TLS access, trace buffer growth, slicing, and panic reporting to fallible non-unwinding paths."
   ]
 }

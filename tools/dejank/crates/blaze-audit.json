@@ -1,8 +1,8 @@
 {
   "crate": "blaze-audit",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3975,
+  "wave": 4,
+  "last_pr": 4058,
   "fixed": [
     {
       "pr": 3912,
@@ -38,18 +38,34 @@
         "crates/blaze-audit/src/tests.rs",
         "crates/blaze-audit/src/tree.rs"
       ]
+    },
+    {
+      "pr": 4058,
+      "lane": "H177",
+      "severity": "P1",
+      "summary": "Eliminate reachable production panics on malformed advisories, dangling lock dependency IDs, extreme dates, and symlink paths",
+      "mechanism": "Checked advisory fence boundaries and counts in advisory.rs, reported dangling lock dependency IDs instead of panicking during graph traversal in audit.rs, removed narrowing casts and year overflow in date.rs, used direct TOML string encoding and checked collection access in pins.rs/policy.rs, and hardened symlink path/index validation in tree.rs while preserving valid colon filenames with regression tests in tests.rs.",
+      "files": [
+        "crates/blaze-audit/src/advisory.rs",
+        "crates/blaze-audit/src/audit.rs",
+        "crates/blaze-audit/src/date.rs",
+        "crates/blaze-audit/src/pins.rs",
+        "crates/blaze-audit/src/policy.rs",
+        "crates/blaze-audit/src/tests.rs",
+        "crates/blaze-audit/src/tree.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean #![no_std] (outside tests) #![forbid(unsafe_code)] dependency-audit, advisory, yanked-check, and tree-pinning crate over blaze-fetch::Digest; clean after H46 (#3912), H78 (#3936), and H107 (#3975)."
+    "notes": "Clean #![no_std] (outside tests) #![forbid(unsafe_code)] dependency-audit, advisory, yanked-check, and tree-pinning crate over blaze-fetch::Digest; clean after H46 (#3912), H78 (#3936), H107 (#3975), and H177 (#4058)."
   },
   "conclusions": [
     "SemVer 2.0.0 precedence, pre-release Op::Less bounds, symlink-safe tree hashing, fail-closed yanked parsing, exhaustive pin/source enums, and duplicate-advisory detection are hardened by construction (#3912).",
     "Cross-crate digest and Git OID seams verified (#3936, #3975): lib.rs consumes blaze_fetch::Digest with ct_eq_digest, and pins/source/fetch share blaze_manifest::lock::{is_git_commit, is_git_oid, is_git_url} for consistent 40-hex SHA-1 and 64-hex SHA-256 handling.",
     "Preserves #![forbid(unsafe_code)] and #![no_std] outside tests (#3936, #3975).",
-    "Zero open P0/P1 issues remain after Wave-3 Git OID parity and adversarial diff review (#3975)."
+    "Wave-4 panic-free untrusted-input sweep (#4058, H177) closed remaining advisory/date/pin/policy/tree/graph-traversal panic and overflow paths with zero open P0/P1 issues."
   ]
 }

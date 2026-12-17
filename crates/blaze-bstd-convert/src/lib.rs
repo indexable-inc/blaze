@@ -21,6 +21,13 @@
 
 
 extern crate alloc;
+// Keep byte offsets and token counts within the syntax library's u32 range.
+const MAX_SOURCE_BYTES: usize = 64 << 20;
+
+fn source_fits(src: &str) -> bool {
+    src.len() <= MAX_SOURCE_BYTES
+}
+
 pub mod analyze;
 pub mod catalog;
 pub mod questions;

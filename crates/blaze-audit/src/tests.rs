@@ -465,6 +465,25 @@ fn report_on(order: &[usize], settings: &Settings, today: &str) -> crate::report
 }
 
 #[test]
+fn a_dangling_public_lock_id_is_reported_without_losing_valid_chains() {
+    let mut lock = lock_of(&[0, 1, 2, 3, 4]);
+    lock.packages[0].deps.push(blaze_manifest::lock::LockId(u32::MAX));
+    let report = audit(Input {
+        lock: &lock,
+        members: &[],
+        outside: &[],
+        pins: &SourcePins::default(),
+        settings: &Settings::default(),
+        database: DatabaseInput::Unset("offline".to_owned()),
+        trees: &mut fork_on_disk(Ok(None)),
+        index: None,
+        today: Date::from_unix_days(0),
+    });
+    assert!(report.not_checked.iter().any(|it| it.contains("absent lock package")));
+    assert!(report.findings.iter().any(|it| it.package == "forked" && it.chain.len() == 2));
+}
+
+#[test]
 fn advisory_scope_agrees_with_the_fetch_plan() {
     let db = database();
     for (source, advised) in [
@@ -681,6 +700,8 @@ fn symlinks_must_stay_inside_the_hashed_tree_at_every_step() {
         assert!(escapes("link", target), "{target:?}");
     }
     assert!(escapes("/dir/link", "file"));
+    assert!(escapes("dir/C:link", "file"));
+    assert!(!escapes("dir/name:link", "file"));
     assert!(escapes("dir/../link", "file"));
     assert!(escapes("dir//./link", "../../file"));
     assert!(escapes("dir/link", "../.cargo-ok"));
@@ -912,6 +933,8 @@ fn a_fetch_of_a_pinned_commit_with_another_tree_is_refused() {
 
 #[test]
 fn days_count_and_turn() {
+    let last = Date { year: u16::MAX, month: 12, day: 31 };
+    assert_eq!(last.next(), last);
     assert_eq!(Date::from_unix_days(0).to_string(), "1970-01-01");
     assert_eq!(Date::from_unix_days(11016).to_string(), "2000-02-29");
     assert_eq!(Date::from_unix_days(20770).to_string(), "2026-11-13");

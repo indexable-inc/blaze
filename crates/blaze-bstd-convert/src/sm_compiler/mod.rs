@@ -121,18 +121,24 @@ pub fn compile_file_functions_opts(
     name_prefix: Option<&str>,
     alloc_mode: SmAllocMode,
 ) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
+    if !crate::source_fits(source) || name_prefix.is_some_and(|prefix| !crate::source_fits(prefix)) {
+        return Err(SmRefusal::unsupported("<file>".to_owned(), String::new()));
+    }
     let parse = SourceFile::parse(source, Edition::CURRENT);
-    if !parse.errors().is_empty() {
+    if !parse.errors_with_bodies().is_empty() {
         return Err(SmRefusal::unsupported(only_fn.unwrap_or("<file>").to_owned(), String::new()));
     }
     let lines = LineIndex::new(source);
     let mut names = BTreeSet::new();
-    let root = parse.tree();
+    let root = SourceFile::cast(parse.syntax_node())
+        .ok_or_else(|| SmRefusal::unsupported(only_fn.unwrap_or("<file>").to_owned(), String::new()))?;
 
     // Pre-scan every function signature in the file so local return types (`let deps = deps_of(...)`)
     // are inferred accurately without needing a separate type checker pass!
     let fn_sigs = collect_file_fn_signatures(&root);
 
+    // A shared prefix or repeated signatures can amplify a small input file.
+    let mut remaining = crate::MAX_SOURCE_BYTES;
     let mut out = Vec::new();
     for node in root.syntax().descendants() {
         if let Some(func) = ast::Fn::cast(node) {
@@ -149,6 +155,10 @@ pub fn compile_file_functions_opts(
                     return Err(SmRefusal::unsupported(name, func.ret_type().and_then(|t| t.ty())
                         .map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned())));
                 }
+                for code in [&compiled.sans_io_code, &compiled.bstd_driver_code, &compiled.sim_test_code] {
+                    remaining = remaining.checked_sub(code.len())
+                        .ok_or_else(|| SmRefusal::unsupported(name.clone(), String::new()))?;
+                }
                 out.push(compiled);
             }
         }
@@ -159,15 +169,25 @@ pub fn compile_file_functions_opts(
 /// Compile a single [`ast::Fn`] into an explicit sans-IO state machine if it performs any effects.
 /// `Ok(None)` for a function with no effect to lift.
 pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMachine>, SmRefusal> {
+    if !crate::source_fits(source) {
+        return Err(SmRefusal::unsupported("<file>".to_owned(), String::new()));
+    }
     let parse = SourceFile::parse(source, Edition::CURRENT);
     let range = func.syntax().text_range();
-    if !parse.errors().is_empty() ||
+    if !parse.errors_with_bodies().is_empty() ||
         source.get(usize::from(range.start())..usize::from(range.end())) != Some(func.syntax().text().to_string().as_str())
     {
         return Err(SmRefusal::unsupported(func.name().map(|n| n.text().to_string()).unwrap_or_default(), String::new()));
     }
-    let fn_sigs = collect_file_fn_signatures(&parse.tree());
-    compile_fn_with_context(&LineIndex::new(source), func, &fn_sigs, None, SmAllocMode::PlainAlloc)
+    let root = SourceFile::cast(parse.syntax_node())
+        .ok_or_else(|| SmRefusal::unsupported("<file>".to_owned(), String::new()))?;
+    // A caller can supply a node built from a different parse. Only lower a
+    // matching function in the validated tree.
+    let validated = root.syntax().descendants().filter_map(ast::Fn::cast)
+        .find(|candidate| candidate.syntax().text_range() == range)
+        .ok_or_else(|| SmRefusal::unsupported("<file>".to_owned(), String::new()))?;
+    let fn_sigs = collect_file_fn_signatures(&root);
+    compile_fn_with_context(&LineIndex::new(source), &validated, &fn_sigs, None, SmAllocMode::PlainAlloc)
 }
 
 fn compile_fn_with_context(
@@ -184,13 +204,14 @@ fn compile_fn_with_context(
 
     // Bound recursive lowering before descending, including malformed or
     // extremely deep expression trees.
+    let unsupported = || SmRefusal::unsupported(
+        func.name().map(|n| n.text().to_string()).unwrap_or_default(),
+        func.ret_type().and_then(|t| t.ty()).map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned()),
+    );
     if body.syntax().descendants().any(|node| node.ancestors().nth(128).is_some()) {
-        return Err(SmRefusal::unsupported(
-            func.name().map(|n| n.text().to_string()).unwrap_or_default(),
-            func.ret_type().and_then(|t| t.ty()).map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned()),
-        ));
+        return Err(unsupported());
     }
-    let Some(cfg) = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix) else { return Ok(None) };
+    let cfg = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix).ok_or_else(unsupported)?;
     let unsupported_params = func.param_list().is_some_and(|p| {
         p.self_param().is_some() || p.params().count() != cfg.params.len()
     });
@@ -207,7 +228,7 @@ fn compile_fn_with_context(
     let Some(loops) = emission_plan(&cfg) else {
         return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
     };
-    let liveness = compute_liveness(&cfg);
+    let liveness = liveness::try_compute_liveness(&cfg).ok_or_else(unsupported)?;
     if liveness.saved_at_suspend.values().flatten().any(|name| !cfg.local_types.contains_key(name)) {
         return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
     }
@@ -218,14 +239,15 @@ fn compile_fn_with_context(
         }
     }
 
-    let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops);
+    let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops)
+        .ok_or_else(unsupported)?;
     let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode);
     let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
 
     Ok(Some(CompiledStateMachine {
         fn_name: cfg.fn_name.clone(),
         machine_name: format!("{}Machine", cfg.pascal_name),
-        state_count: cfg.suspend_count + 2,
+        state_count: cfg.suspend_count.checked_add(2).ok_or_else(unsupported)?,
         effect_kinds,
         liveness,
         sans_io_code,

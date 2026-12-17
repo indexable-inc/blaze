@@ -41,7 +41,7 @@ pub struct LockId(pub u32);
 
 impl LockId {
     pub fn index(self) -> usize {
-        self.0 as usize
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 
@@ -134,9 +134,9 @@ struct EntryKey<'a> {
 }
 
 impl EntryKey<'_> {
-    fn source<'s>(&self, packages: &'s [LockPackage<'_>]) -> (&'s str, &'s str) {
-        let full = packages[self.id.index()].source_text.as_str();
-        (&full[..self.source_base_len], full)
+    fn source<'s>(&self, packages: &'s [LockPackage<'_>]) -> Option<(&'s str, &'s str)> {
+        let full = packages.get(self.id.index())?.source_text.as_str();
+        Some((full.get(..self.source_base_len)?, full))
     }
 }
 
@@ -291,27 +291,24 @@ impl<'a> Lock<'a> {
                 }
             }
             let mut by_name: Vec<LockId, Alloc<'a>> = Vec::with_capacity_in(packages.len(), alloc);
-            for at in 0..packages.len() {
-                by_name.push(LockId(narrow(at)));
-            }
+            by_name.extend(by_entry.iter().map(|row| row.id));
             // Detect duplicate identities even when no dependency names them. Restore file
             // order within each name before exposing the index through named().
             let identity = |id: LockId| {
-                let p = &packages[id.index()];
-                (p.name.as_str(), &p.version, p.source_text.as_str())
+                packages.get(id.index()).map(|p| (p.name.as_str(), &p.version, p.source_text.as_str()))
             };
             by_name.sort_unstable_by(|a, b| identity(*a).cmp(&identity(*b)).then(a.cmp(b)));
-            for pair in by_name.windows(2) {
-                if identity(pair[0]) == identity(pair[1]) {
-                    let p = &packages[pair[1].index()];
-                    return Err(bad(p.line as usize, p.name.as_str(), "repeats a package with the same version and source", p.source_text.as_str(), alloc));
+            for (&left, &right) in by_name.iter().zip(by_name.iter().skip(1)) {
+                if identity(left) == identity(right) {
+                    let p = packages.get(right.index()).ok_or_else(|| bad(1, "", "invalid package index", "", alloc))?;
+                    let line = usize::try_from(p.line).unwrap_or(usize::MAX);
+                    return Err(bad(line, p.name.as_str(), "repeats a package with the same version and source", p.source_text.as_str(), alloc));
                 }
             }
-            by_name.sort_unstable_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()).then(a.cmp(b)));
+            let name = |id: LockId| packages.get(id.index()).map(|p| p.name.as_str());
+            by_name.sort_unstable_by(|a, b| name(*a).cmp(&name(*b)).then(a.cmp(b)));
             by_entry.sort_unstable_by(|a, b| {
-                let left = &packages[a.id.index()];
-                let right = &packages[b.id.index()];
-                left.name.as_str().cmp(right.name.as_str())
+                name(a.id).cmp(&name(b.id))
                     .then_with(|| a.spelling.as_str().cmp(b.spelling.as_str()))
                     .then_with(|| a.source(packages.as_slice()).cmp(&b.source(packages.as_slice())))
             });
@@ -335,7 +332,7 @@ impl<'a> Lock<'a> {
                             return Err(bad(line, rest, "matches more than one package in `[metadata]` checksum", rest, alloc));
                         }
                         EntryMatch::One(id) => {
-                            let package = &mut lock.packages[id.index()];
+                            let package = lock.packages.get_mut(id.index()).ok_or_else(|| bad(line, rest, "invalid checksum package index", rest, alloc))?;
                             match package.checksum {
                                 Checksum::Sha256(_) => {
                                     let why = "has a `[metadata]` checksum that overrides an existing checksum";
@@ -353,14 +350,14 @@ impl<'a> Lock<'a> {
                     match lock.entry(entry) {
                         Some(id) => found.push(id),
                         None => {
-                            let package = &lock.packages[at];
+                            let package = lock.packages.get(at).ok_or_else(|| bad(1, "", "invalid dependency owner", entry, alloc))?;
                             return Err(LockRefused::Dangling { line: package.line, package: package.name.clone_in(alloc), dep: text_in(entry) });
                         }
                     }
                 }
                 found.sort_unstable();
                 found.dedup();
-                lock.packages[at].deps = found;
+                lock.packages.get_mut(at).ok_or_else(|| bad(1, "", "invalid dependency owner", "", alloc))?.deps = found;
             }
             Ok(lock)
         })
@@ -369,10 +366,12 @@ impl<'a> Lock<'a> {
 
     /// Every package named `name`, in the file's order.
     pub fn named<'s>(&'s self, name: &'s str) -> impl Iterator<Item = LockId> + 's {
-        let start = self.by_name.partition_point(|id| self.packages[id.index()].name.as_str() < name);
-        self.by_name[start..].iter().copied().take_while(move |id| self.packages[id.index()].name.as_str() == name)
+        let start = self.by_name.partition_point(|id| self.packages.get(id.index()).is_some_and(|p| p.name.as_str() < name));
+        self.by_name.iter().skip(start).copied().take_while(move |id| self.packages.get(id.index()).is_some_and(|p| p.name.as_str() == name))
     }
 
+    /// Requires an id from this lock with package order and length unchanged.
+    /// For external indices use `lock.packages.get(id.index())`.
     pub fn package(&self, id: LockId) -> &LockPackage<'a> {
         &self.packages[id.index()]
     }
@@ -390,23 +389,23 @@ impl<'a> Lock<'a> {
         let Some((name, version, source)) = split_entry(entry) else { return EntryMatch::None };
         let wanted = source.map(source_key);
         let compare = |row: &EntryKey<'a>| {
-            let package = self.package(row.id);
+            let Some(package) = self.packages.get(row.id.index()) else { return core::cmp::Ordering::Less };
             let order = package.name.as_str().cmp(name);
             let Some(version) = version else { return order };
             let order = order.then_with(|| row.spelling.as_str().cmp(version));
             let Some((base, full)) = wanted else { return order };
             order.then_with(|| {
-                let (candidate, written) = row.source(self.packages.as_slice());
+                let Some((candidate, written)) = row.source(self.packages.as_slice()) else { return core::cmp::Ordering::Less };
                 let order = candidate.cmp(base);
                 if base == full { order } else { order.then_with(|| written.cmp(full)) }
             })
         };
         // Equal prefixes are adjacent. Two hits suffice to establish ambiguity.
         let start = self.by_entry.partition_point(|row| compare(row).is_lt());
-        let hits = &self.by_entry[start..];
-        match hits.first() {
+        let mut hits = self.by_entry.iter().skip(start);
+        match hits.next() {
             Some(first) if compare(first).is_eq() => {
-                if hits.get(1).is_some_and(|next| compare(next).is_eq()) {
+                if hits.next().is_some_and(|next| compare(next).is_eq()) {
                     EntryMatch::Ambiguous
                 } else {
                     EntryMatch::One(first.id)
@@ -431,7 +430,8 @@ impl Lines {
             self.at = 0;
             self.line = 1;
         }
-        self.line += text.as_bytes()[self.at..offset].iter().filter(|&&b| b == b'\n').count();
+        // The cursor never exceeds offset, and a lock has at most MOST_LOCK_BYTES newlines.
+        self.line += text.as_bytes().iter().skip(self.at).take(offset.saturating_sub(self.at)).filter(|&&b| b == b'\n').count();
         self.at = offset;
         self.line
     }
@@ -502,7 +502,7 @@ pub fn is_git_url(url: &str) -> bool {
         return false;
     }
     for escape in rest.split('%').skip(1) {
-        if escape.len() < 2 || !escape.as_bytes()[..2].iter().all(u8::is_ascii_hexdigit) {
+        if !escape.as_bytes().get(..2).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) {
             return false;
         }
     }
@@ -535,7 +535,8 @@ pub fn is_git_url(url: &str) -> bool {
         if host.is_empty() || host.starts_with('.') || host.contains("..") || host.contains(['[', ']', '%']) {
             return false;
         }
-        &server[host.len()..]
+        let Some(tail) = server.strip_prefix(host) else { return false };
+        tail
     };
     match tail.strip_prefix(':') {
         None => tail.is_empty(),
@@ -554,7 +555,11 @@ pub fn git_url<'a>(url: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
     }
     // Only local file URLs may omit the empty authority.
     let path = path.strip_prefix("//").unwrap_or(path);
-    let mut canonical = String::with_capacity_in("file:///".len() + path.len(), alloc);
+    let capacity = "file:///".len().checked_add(path.len())?;
+    if core::alloc::Layout::array::<u8>(capacity).is_err() {
+        return None;
+    }
+    let mut canonical = String::with_capacity_in(capacity, alloc);
     canonical.push_str("file:///");
     canonical.push_str(path);
     Some(canonical)

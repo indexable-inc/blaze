@@ -10,7 +10,7 @@ use alloc::{
 };
 
 use syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind,
+    AstNode, SyntaxKind,
     ast::{self, HasGenericArgs, HasGenericParams, HasName},
 };
 
@@ -37,12 +37,10 @@ pub fn rewrite_struct_alloc_fields_into(
     src: &str,
     out: &mut impl core::fmt::Write,
 ) -> StructAllocStats {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    if !parse.errors_with_bodies().is_empty() {
+    let Some(root) = super::parsed_source(src) else {
         let _ = out.write_str(src);
         return StructAllocStats::default();
-    }
-    let root = parse.tree();
+    };
     let mut edits: Vec<SpanEdit> = Vec::new();
     let shadowed = shadowed_names(&root);
     let mut parameterized_structs = BTreeSet::new();
@@ -196,9 +194,10 @@ fn fresh_alloc_lifetime<'a>(scopes: impl Iterator<Item = &'a syntax::SyntaxNode>
     let mut candidate = "'a".to_owned();
     if taken.contains(&candidate) {
         candidate = "'alloc".to_owned();
-        let mut index = 0usize;
-        while taken.contains(&candidate) {
-            index += 1;
+        for index in 1..=taken.len() {
+            if !taken.contains(&candidate) {
+                break;
+            }
             candidate = format!("'alloc{index}");
         }
     }
@@ -217,18 +216,18 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
     // Parse a single type and walk only its owned type arguments. In particular,
     // commas inside const expressions, token trees and comments are never separators.
     const PREFIX: &str = "type Output = ";
-    let source = format!("{PREFIX}{ty_text};");
-    let parse = SourceFile::parse(&source, Edition::CURRENT);
-    if !parse.errors().is_empty() {
+    if !crate::source_fits(ty_text) || !crate::source_fits(lt) {
         return None;
     }
-    let root = parse.tree();
+    let source = format!("{PREFIX}{ty_text};");
+    let root = super::parsed_source(&source)?;
     let alias = root.syntax().children().find_map(ast::TypeAlias::cast)?;
     let ty = alias.ty()?;
     if ty.syntax().text().to_string() != ty_text.trim() {
         return None;
     }
     let mut pending = vec![ty];
+    let mut lifetime_budget = super::MAX_EXPANSION_BYTES;
     let mut edits = Vec::new();
     while let Some(ty) = pending.pop() {
         if matches!(ty.syntax().kind(), SyntaxKind::TUPLE_TYPE | SyntaxKind::PAREN_TYPE) {
@@ -239,14 +238,15 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
         let path = pt.path()?;
         let segment = path.segment()?;
         let Some(name) = segment.name_ref() else { continue };
-        let start = usize::from(path.syntax().text_range().start()) - PREFIX.len();
-        let end = usize::from(name.syntax().text_range().end()) - PREFIX.len();
+        let start = usize::from(path.syntax().text_range().start()).checked_sub(PREFIX.len())?;
+        let end = usize::from(name.syntax().text_range().end()).checked_sub(PREFIX.len())?;
         let head = ty_text.get(start..end)?;
         if !head.contains("::") && (shadowed.contains(head) || shadowed.contains("*")) {
             continue;
         }
         let Some(list) = segment.generic_arg_list() else {
             if matches!(head, "String" | "std::string::String" | "alloc::string::String") {
+                lifetime_budget = lifetime_budget.checked_sub(lt.len())?;
                 edits.push(SpanEdit {
                     start,
                     end,
@@ -255,9 +255,9 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
             }
             continue;
         };
-        let mut arity = 0;
+        let mut arity = 0usize;
         for arg in list.generic_args() {
-            arity += 1;
+            arity = arity.checked_add(1)?;
             if let ast::GenericArg::TypeArg(arg) = arg {
                 pending.push(arg.ty()?);
             }
@@ -277,8 +277,9 @@ pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<St
             }
             _ => continue,
         };
+        lifetime_budget = lifetime_budget.checked_sub(lt.len())?;
         let close = list.r_angle_token()?;
-        let pos = usize::from(close.text_range().start()) - PREFIX.len();
+        let pos = usize::from(close.text_range().start()).checked_sub(PREFIX.len())?;
         let separator = if follows_comma(&close) { " " } else { ", " };
         edits.push(SpanEdit { start, end, replacement: target.to_owned() });
         edits.push(SpanEdit {

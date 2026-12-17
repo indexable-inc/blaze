@@ -50,7 +50,7 @@ impl<'a> RawWorkspace<'a> {
 
     pub(super) fn dependency(&self, key: &str) -> Option<&RawDep<'a>> {
         match self.dependencies.binary_search_by(|dep| dep.key.as_str().cmp(key)) {
-            Ok(index) => Some(&self.dependencies[index]),
+            Ok(index) => self.dependencies.get(index),
             Err(_) => None,
         }
     }
@@ -310,10 +310,11 @@ pub(super) fn read<'a>(text: &str, id: ManifestId, path: &str, alloc: Alloc<'a>)
         // scan for each span without allocating an offset for every blank line.
         let mut starts = Vec::new_in(alloc);
         let mut start = 0;
-        for block in text.as_bytes().chunks(LINE_BLOCK) {
+        // A block's base and the byte after its last newline are bounded by text.len().
+        for (index, block) in text.as_bytes().chunks(LINE_BLOCK).enumerate() {
             starts.push(start);
             if let Some(last) = block.iter().rposition(|&b| b == b'\n') {
-                start = (starts.len() - 1) * LINE_BLOCK + last + 1;
+                start = index * LINE_BLOCK + last + 1;
             }
         }
         starts.push(start);
@@ -369,7 +370,11 @@ impl<'s, 'a> Reader<'s, 'a> {
         };
         let block = from / LINE_BLOCK;
         let base = block * LINE_BLOCK;
-        let start = self.text.as_bytes()[base..from].iter().rposition(|&b| b == b'\n').map_or(self.starts[block], |i| base + i + 1);
+        let start = self.text.as_bytes().get(base..from)
+            .and_then(|bytes| bytes.iter().rposition(|&b| b == b'\n'))
+            .map(|i| base + i + 1)
+            .or_else(|| self.starts.get(block).copied())
+            .unwrap_or(0);
         let mut end = item.span().end;
         if item.kind() == Kind::Table && item.origin() == Origin::Dotted {
             for child in item.children() {
@@ -465,9 +470,9 @@ impl<'s, 'a> Reader<'s, 'a> {
                 edition = Some(self.edition_value(item)?.0);
             }
             version = self.opt_text(package, "version")?;
-            for (at, &key) in META_KEYS.iter().enumerate() {
+            for (at, (slot, key)) in meta.iter_mut().zip(META_KEYS).enumerate() {
                 if let Some(item) = package.get(key) {
-                    meta[at] = Some(self.meta_value(item, at)?);
+                    *slot = Some(self.meta_value(item, at, key)?);
                 }
             }
         }
@@ -483,8 +488,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     /// The metadata key `META_KEYS[at]`'s value `item` in the form a crate reads it (meta.rs):
     /// `authors` an array of strings joined with `:`; `readme` a path, `true` (`README.md`) or
     /// `false` (`""`); every other key a string.
-    fn meta_value(&self, item: It<'_, '_, '_>, at: usize) -> Result<Text<'a>, LayoutError<'a>> {
-        let key = META_KEYS[at];
+    fn meta_value(&self, item: It<'_, '_, '_>, at: usize, key: &'static str) -> Result<Text<'a>, LayoutError<'a>> {
         if at == AUTHORS {
             let authors = self.texts(item, key)?;
             let mut joined = String::new_in(self.alloc);
@@ -622,11 +626,11 @@ impl<'s, 'a> Reader<'s, 'a> {
             },
         };
         let mut meta: [RawMeta<'a>; 8] = core::array::from_fn(|_| RawMeta::Absent);
-        for (at, &key) in META_KEYS.iter().enumerate() {
+        for (at, (slot, key)) in meta.iter_mut().zip(META_KEYS).enumerate() {
             if let Some(item) = package.get(key) {
-                meta[at] = match self.inherits(item, key)? {
+                *slot = match self.inherits(item, key)? {
                     true => RawMeta::Inherited(self.line(item)),
-                    false => RawMeta::Written(self.meta_value(item, at)?),
+                    false => RawMeta::Written(self.meta_value(item, at, key)?),
                 };
             }
         }

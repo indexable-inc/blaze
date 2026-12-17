@@ -21,7 +21,7 @@ fn effect_path(node: &syntax::SyntaxNode) -> Option<String> {
     let ast::Expr::PathExpr(path) = call.expr()? else { return None };
     let path = path.syntax().text().to_string();
     let compact: String = path.chars().filter(|c| !c.is_whitespace()).collect();
-    let normalized = compact.strip_prefix("::std::").map_or(compact.as_str(), |_| &compact[2..]);
+    let normalized = compact.strip_prefix("::").filter(|s| s.starts_with("std::")).unwrap_or(&compact);
     classify_call_effect(normalized)?;
     Some(normalized.strip_prefix("std::").unwrap_or(normalized).to_owned())
 }
@@ -75,12 +75,14 @@ pub(super) fn supported_effects(body: &ast::BlockExpr, cfg: &SmCfg) -> bool {
             if ast::CallExpr::cast(node).and_then(|call| call.arg_list()).map(|a| a.args().count()) != Some(arity) {
                 return false;
             }
-            count += 1;
+            let Some(next) = count.checked_add(1) else { return false };
+            count = next;
         } else if let Some(name) = macro_effect(&node) {
             if name != "println" && name != "eprintln" {
                 return false;
             }
-            count += 1;
+            let Some(next) = count.checked_add(1) else { return false };
+            count = next;
         }
     }
     if count == 0 || cfg.suspend_count != count {
@@ -90,6 +92,9 @@ pub(super) fn supported_effects(body: &ast::BlockExpr, cfg: &SmCfg) -> bool {
     // A return or ? left inside copied text would exit step() with the
     // source function's value, bypassing Step::Done.
     let has_exit = |text: &str| {
+        if !crate::source_fits(text) {
+            return true;
+        }
         let lex = LexedStr::new(Edition::CURRENT, text);
         (0..lex.len()).any(|idx| matches!(lex.text(idx), "return" | "?"))
     };
@@ -211,17 +216,12 @@ pub(super) fn extract_effect_expr(source: &LineIndex, expr: &ast::Expr) -> Optio
                             .token_tree()
                             .map(|tt| {
                                 let t = tt.syntax().text().to_string();
-                                let inner = if t.len() >= 2
-                                    && matches!(
-                                        (t.as_bytes()[0], t.as_bytes()[t.len() - 1]),
-                                        (b'(', b')') | (b'[', b']') | (b'{', b'}')
-                                    )
-                                {
-                                    &t[1..t.len() - 1]
-                                } else {
-                                    t.as_str()
-                                };
-                                inner.trim().to_owned()
+                                t.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+                                    .or_else(|| t.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+                                    .or_else(|| t.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+                                    .unwrap_or(&t)
+                                    .trim()
+                                    .to_owned()
                             })
                             .unwrap_or_default();
                         let off: usize = mc.syntax().text_range().start().into();

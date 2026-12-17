@@ -94,33 +94,37 @@ fn named(package: &Package) -> String {
 /// The shortest chain from a member to each package: for each, its parent on that chain.
 /// Breadth first from the members in name order over dependencies in (name, version,
 /// source) order, so the chain does not depend on the order of the lock's packages.
-fn parents(lock: &Lock<'_>, members: &[String]) -> Vec<Option<usize>, Global> {
+fn parents(lock: &Lock<'_>, members: &[String], not_checked: &mut Vec<String>) -> Vec<Option<usize>, Global> {
     let mut parent: Vec<Option<usize>, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
     parent.resize(lock.packages.len(), None);
     let mut seen: Vec<bool, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
     seen.resize(lock.packages.len(), false);
-    let mut roots: Vec<usize, Global> = Vec::new_in(Global);
-    roots.extend((0..lock.packages.len()).filter(|&at| {
-        let it = &lock.packages[at];
-        it.source == Source::Path && (members.is_empty() || members.iter().any(|m| m.as_str() == it.name.as_str()))
-    }));
-    roots.sort_by(|a, b| {
-        let (a, b) = (&lock.packages[*a], &lock.packages[*b]);
+    let mut roots: Vec<_, Global> = Vec::new_in(Global);
+    for ((at, it), marked) in lock.packages.iter().enumerate().zip(seen.iter_mut()) {
+        if it.source == Source::Path && (members.is_empty() || members.iter().any(|m| m.as_str() == it.name.as_str())) {
+            *marked = true;
+            roots.push((at, it));
+        }
+    }
+    roots.sort_by(|(_, a), (_, b)| {
         (a.name.as_str(), &a.version).cmp(&(b.name.as_str(), &b.version))
     });
-    let mut queue: VecDeque<usize, Global> = VecDeque::new_in(Global);
-    for root in roots {
-        seen[root] = true;
-        queue.push_back(root);
-    }
+    let mut queue = VecDeque::new_in(Global);
+    queue.extend(roots);
     // Bounded: each package enters the queue once.
-    while let Some(at) = queue.pop_front() {
-        for dep in lock.packages[at].deps.iter() {
+    while let Some((at, package)) = queue.pop_front() {
+        for dep in package.deps.iter() {
             let dep = dep.index();
-            if !seen[dep] {
-                seen[dep] = true;
-                parent[dep] = Some(at);
-                queue.push_back(dep);
+            let (Some(child), Some(marked), Some(slot)) =
+                (lock.packages.get(dep), seen.get_mut(dep), parent.get_mut(dep))
+            else {
+                not_checked.push(format!("dependency chain: {} refers to absent lock package {dep}", named(package)));
+                continue;
+            };
+            if !*marked {
+                *marked = true;
+                *slot = Some(at);
+                queue.push_back((dep, child));
             }
         }
     }
@@ -133,11 +137,12 @@ fn chain(lock: &Lock<'_>, parent: &[Option<usize>], at: usize) -> Vec<String, Gl
     // Bounded: a parent is set once, from a package already seen, so the chain has no cycle
     // and at most one step a package.
     while let Some(it) = here {
-        if out.len() > lock.packages.len() {
+        if out.len() >= lock.packages.len() {
             break;
         }
-        out.push(named(&lock.packages[it]));
-        here = parent[it];
+        let Some(package) = lock.packages.get(it) else { break };
+        out.push(named(package));
+        here = parent.get(it).copied().flatten();
     }
     out.reverse();
     out
@@ -146,9 +151,9 @@ fn chain(lock: &Lock<'_>, parent: &[Option<usize>], at: usize) -> Vec<String, Gl
 /// The audit.
 pub fn audit(input: Input<'_>) -> Report {
     let Input { lock, members, outside, pins, settings, database, trees, index, today } = input;
-    let parent = parents(lock, members);
     let mut findings: Vec<Finding, Global> = Vec::new_in(Global);
     let mut not_checked: Vec<String, Global> = Vec::new_in(Global);
+    let parent = parents(lock, members, &mut not_checked);
     let mut pinned_facts: Vec<PinnedFacts, Global> = Vec::new_in(Global);
     // The locked package a refusal is about: the least version of that name from that source,
     // so it does not depend on the order of the lock's packages.
@@ -169,16 +174,16 @@ pub fn audit(input: Input<'_>) -> Report {
             },
             PinRefused::OutsidePath { .. } => false,
         };
-        (0..lock.packages.len())
-            .filter(|&at| lock.packages[at].name.as_str() == why.package() && from(&lock.packages[at]))
-            .min_by(|a, b| lock.packages[*a].version.cmp(&lock.packages[*b].version))
+        lock.packages.iter().enumerate()
+            .filter(|(_, it)| it.name.as_str() == why.package() && from(it))
+            .min_by(|(_, a), (_, b)| a.version.cmp(&b.version))
     };
 
     // Sources.
     let (refused, pinned) = check(lock, outside, pins, settings, trees);
     for why in refused {
         let at = find(&why);
-        let version = at.map(|it| lock.packages[it].version.to_string()).unwrap_or_default();
+        let version = at.map(|(_, it)| it.version.to_string()).unwrap_or_default();
         let mut finding = Finding::new(Severity::Error, why.rule(), why.package(), &version, why.to_string());
         finding.title = match &why {
             PinRefused::Missing { .. } => "a git source pinned by its commit alone".to_owned(),
@@ -188,7 +193,7 @@ pub fn audit(input: Input<'_>) -> Report {
             PinRefused::NoChecksum { .. } => "a registry package without a checksum".to_owned(),
             PinRefused::OutsidePath { .. } => "a path dependency outside the workspace".to_owned(),
         };
-        if let Some(at) = at {
+        if let Some((at, _)) = at {
             finding.chain = chain(lock, &parent, at);
         }
         findings.push(finding);

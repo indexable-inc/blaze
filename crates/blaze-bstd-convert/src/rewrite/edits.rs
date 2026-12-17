@@ -19,14 +19,19 @@ pub fn apply_span_edits(src: &str, edits: Vec<SpanEdit>) -> String {
 pub(super) fn try_apply_span_edits(src: &str, mut edits: Vec<SpanEdit>) -> Option<String> {
     edits.sort_by_key(|edit| (edit.start, edit.end));
     let mut cursor = 0;
-    let mut out = String::with_capacity(src.len());
+    let mut out = String::new();
+    if out.try_reserve(src.len()).is_err() { return None; }
     for edit in edits {
         // Both slices must exist, including for empty edits inside a multibyte character.
-        out.push_str(src.get(cursor..edit.start)?);
+        let unchanged = src.get(cursor..edit.start)?;
         src.get(edit.start..edit.end)?;
+        if out.try_reserve(unchanged.len().checked_add(edit.replacement.len())?).is_err() { return None; }
+        out.push_str(unchanged);
         out.push_str(&edit.replacement);
         cursor = edit.end;
     }
-    out.push_str(src.get(cursor..)?);
+    let tail = src.get(cursor..)?;
+    if out.try_reserve(tail.len()).is_err() { return None; }
+    out.push_str(tail);
     Some(out)
 }

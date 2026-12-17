@@ -10,7 +10,7 @@ use alloc::{
 use core::fmt::Write as _;
 
 use syntax::{
-    AstNode, Edition, SourceFile, SyntaxKind,
+    AstNode, SourceFile, SyntaxKind,
     ast::{self, HasArgList, HasGenericArgs, HasName},
 };
 
@@ -58,16 +58,23 @@ fn path_under(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|tail| tail.starts_with("::"))
 }
 
-fn map_path(path: &str, core_only: bool, rewrites: &[(&str, &str)]) -> (String, bool, bool) {
-    let absolute = if path.starts_with("::") { "::" } else { "" };
-    let bare = &path[absolute.len()..];
+fn map_path(path: &str, core_only: bool, rewrites: &[(&str, &str)], budget: &mut Option<usize>) -> (String, bool, bool) {
+    let (absolute, bare) = match path.strip_prefix("::") {
+        Some(rest) => ("::", rest),
+        None => ("", path),
+    };
     if let Some(rest) = bare.strip_prefix("std::") {
         let (target, mapped) = if core_only { map_std_leaf_no_std_core(rest) } else { map_std_leaf(rest) };
         return (format!("{absolute}{target}::{mapped}"), target == "std", target == "alloc");
     }
     for &(old, new) in rewrites {
-        if !old.is_empty() && (path_under(bare, old) || (old.ends_with("::") && bare.starts_with(old))) {
-            return (format!("{absolute}{new}{}", &bare[old.len()..]), false, false);
+        let Some(tail) = bare.strip_prefix(old) else { continue };
+        if !old.is_empty() && (tail.is_empty() || tail.starts_with("::") || old.ends_with("::")) {
+            *budget = budget.and_then(|left| left.checked_sub(new.len().saturating_sub(old.len())));
+            if budget.is_none() {
+                return (path.to_owned(), true, false);
+            }
+            return (format!("{absolute}{new}{tail}"), false, false);
         }
     }
     (path.to_owned(), bare == "std", false)
@@ -79,6 +86,7 @@ fn rewrite_use(
     item: &ast::Use,
     core_only: bool,
     rewrites: &[(&str, &str)],
+    budget: &mut Option<usize>,
     edits: &mut Vec<SpanEdit>,
 ) -> (bool, bool) {
     let Some(tree) = item.use_tree() else { return (true, false) };
@@ -103,7 +111,7 @@ fn rewrite_use(
             Some((p, a)) => (p, Some(a)),
             None => (leaf.as_str(), None),
         };
-        let (mut mapped, std, needs_alloc) = map_path(path, core_only, rewrites);
+        let (mut mapped, std, needs_alloc) = map_path(path, core_only, rewrites, budget);
         remaining |= std;
         alloc |= needs_alloc;
         changed |= mapped != path;
@@ -118,8 +126,8 @@ fn rewrite_use(
     if changed {
         // Only split plain private imports. Attributes, docs and visibility
         // belong to the original item and must cover all its branches.
-        let replacement = if targets.len() == 1 {
-            targets.remove(0)
+        let replacement = if let [only] = targets.as_slice() {
+            only.clone()
         } else if item.syntax().text().to_string() == format!("use {raw};")
             && targets.iter().all(|t| !t.starts_with("::") && t.contains("::"))
         {
@@ -128,7 +136,7 @@ fn rewrite_use(
                 groups.entry(root).or_default().push(tail.to_owned());
             }
             groups.into_iter().map(|(root, items)| {
-                if items.len() == 1 { format!("{root}::{}", items[0]) }
+                if let [only] = items.as_slice() { format!("{root}::{only}") }
                 else { format!("{root}::{{{}}}", items.join(", ")) }
             }).collect::<Vec<_>>().join(";\nuse ")
         } else {
@@ -152,6 +160,7 @@ fn rewrite_path(
     src: &str,
     core_only: bool,
     rewrites: &[(&str, &str)],
+    budget: &mut Option<usize>,
     edits: &mut Vec<SpanEdit>,
 ) -> (bool, bool) {
     let mut names = Vec::new();
@@ -165,17 +174,22 @@ fn rewrite_path(
     let Some(first) = names.first() else { return (false, false) };
     let parts: Vec<_> = names.iter().map(|n| n.text().to_string()).collect();
     let head = parts.join("::");
-    let (mapped, remaining, alloc) = map_path(&head, core_only, rewrites);
+    let (mapped, remaining, alloc) = map_path(&head, core_only, rewrites, budget);
     if head != mapped {
         let mut target: Vec<_> = mapped.split("::").collect();
-        let mut len = names.len();
-        while len > 1 && target.len() > 1 && target.last().copied() == Some(parts[len - 1].as_str()) {
-            len -= 1;
+        let mut names_rev = names.iter().rev();
+        let Some(mut last) = names_rev.next() else { return (true, false) };
+        for part in parts.iter().rev() {
+            if target.len() <= 1 || target.last().copied() != Some(part.as_str()) {
+                break;
+            }
+            let Some(next) = names_rev.next() else { break };
+            last = next;
             target.pop();
         }
         let start: usize = first.syntax().text_range().start().into();
-        let end: usize = names[len - 1].syntax().text_range().end().into();
-        if src[start..end].contains('/') {
+        let end: usize = last.syntax().text_range().end().into();
+        if src.get(start..end).is_none_or(|text| text.contains('/')) {
             return (true, false);
         }
         edits.push(SpanEdit { start, end, replacement: target.join("::") });
@@ -186,11 +200,7 @@ fn rewrite_path(
 /// Inspect identifier tokens in the final text, including opaque macro
 /// arguments and attributes. A string or comment spelling std is harmless.
 fn has_std_tokens(src: &str) -> bool {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    if !parse.errors_with_bodies().is_empty() {
-        return true;
-    }
-    let root = parse.tree();
+    let Some(root) = super::parsed_source(src) else { return true };
     root.syntax().descendants_with_tokens().filter_map(|e| e.into_token()).any(|t| {
         t.kind() == SyntaxKind::IDENT && matches!(t.text(), "std" | "r#std")
             && !t.parent().is_some_and(|p| p.ancestors().any(|a| is_cfg_test_item(&a)))
@@ -201,14 +211,13 @@ fn has_std_tokens(src: &str) -> bool {
 /// inside generic arguments and splitting grouped `use std::{...};` imports cleanly.
 /// Returns `(rewritten_source, edits_applied, has_remaining_std_use, needs_alloc_extern)`.
 pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    let root = parse.tree();
     let mut edits = Vec::new();
     let mut has_remaining_std = false;
+    let mut budget = Some(super::MAX_EXPANSION_BYTES);
     let mut needs_alloc = false;
-    if !parse.errors_with_bodies().is_empty() {
+    let Some(root) = super::parsed_source(src) else {
         return (src.to_owned(), 0, true, false);
-    }
+    };
     let mut alloc_prelude_needed: BTreeSet<&'static str> = BTreeSet::new();
     let mut existing_imports: BTreeSet<String> = BTreeSet::new();
     let local_defs = shadowed_names(&root);
@@ -239,14 +248,14 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
             let txt = node.text().to_string();
             has_remaining_std |= txt.contains("path") && txt.contains("..");
         } else if let Some(item) = ast::Use::cast(node.clone()) {
-            let (remaining, alloc) = rewrite_use(&item, true, &[], &mut edits);
+            let (remaining, alloc) = rewrite_use(&item, true, &[], &mut budget, &mut edits);
             has_remaining_std |= remaining;
             needs_alloc |= alloc;
         } else if let Some(path) = ast::Path::cast(node.clone()) {
             if !is_editable_path(&node) {
                 continue;
             }
-            let (remaining, alloc) = rewrite_path(&path, src, true, &[], &mut edits);
+            let (remaining, alloc) = rewrite_path(&path, src, true, &[], &mut budget, &mut edits);
             has_remaining_std |= remaining;
             needs_alloc |= alloc;
             if let Some(name) = path.first_segment().and_then(|s| s.name_ref()) {
@@ -306,28 +315,30 @@ pub fn rewrite_rust_no_std_core(src: &str) -> (String, usize, bool, bool) {
     // Inject missing `alloc` prelude imports cleanly right after inner attributes / doc comments!
     if !has_remaining_std && !alloc_prelude_needed.is_empty() {
         let items: Vec<&str> = alloc_prelude_needed.into_iter().collect();
-        let use_line = if items.len() == 1 {
-            format!("use alloc::{};\n", items[0])
+        let use_line = if let [only] = items.as_slice() {
+            format!("use alloc::{only};\n")
         } else {
             format!("use alloc::{{{}}};\n", items.join(", "))
         };
-        let pos = after_header_insert_pos(&rewritten);
-        let mut with_use = String::with_capacity(rewritten.len() + use_line.len() + 1);
-        with_use.push_str(&rewritten[..pos]);
+        let Some(updated) = super::parsed_source(&rewritten) else { return (src.to_owned(), 0, true, false) };
+        let pos = after_header_insert_pos(&updated, &rewritten);
+        let Some((before, after)) = rewritten.split_at_checked(pos) else {
+            return (src.to_owned(), 0, true, false);
+        };
+        let mut with_use = before.to_owned();
         if pos != 0 && !with_use.ends_with('\n') {
             with_use.push('\n');
         }
         with_use.push_str(&use_line);
-        with_use.push_str(&rewritten[pos..]);
+        with_use.push_str(after);
         rewritten = with_use;
-        count += 1;
+        count = count.saturating_add(1);
     }
 
     (rewritten, count, has_remaining_std, needs_alloc)
 }
 
-fn after_header_insert_pos(src: &str) -> usize {
-    let root = SourceFile::parse(src, Edition::CURRENT).tree();
+fn after_header_insert_pos(root: &SourceFile, src: &str) -> usize {
     for node in root.syntax().children() {
         if ast::Attr::cast(node.clone()).is_some_and(|a| a.excl_token().is_some())
             || ast::DocComment::cast(node.clone()).is_some_and(|d| d.kind().is_inner())
@@ -368,11 +379,7 @@ pub(super) fn is_cfg_test_item(node: &syntax::SyntaxNode) -> bool {
 /// Insert `#![cfg_attr(not(test), no_std)]` (and optional `extern crate alloc;`) cleanly after
 /// leading crate doc comments (`//!`) and inner attributes (`#![...]`).
 pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
-    let parse = SourceFile::parse(lib_src, Edition::CURRENT);
-    if !parse.errors_with_bodies().is_empty() {
-        return lib_src.to_owned();
-    }
-    let root = parse.tree();
+    let Some(root) = super::parsed_source(lib_src) else { return lib_src.to_owned() };
     let already_no_std = root.syntax().children().filter_map(ast::Attr::cast).any(|a| {
         let text: String = a.syntax().text().to_string().split_whitespace().collect();
         matches!(text.as_str(), "#![no_std]" | "#![cfg_attr(not(test),no_std)]")
@@ -383,8 +390,9 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
     if already_no_std && (!add_extern_alloc || already_alloc) {
         return lib_src.to_owned();
     }
-    let pos = after_header_insert_pos(lib_src);
-    let mut out = lib_src[..pos].to_owned();
+    let pos = after_header_insert_pos(&root, lib_src);
+    let Some((before, after)) = lib_src.split_at_checked(pos) else { return lib_src.to_owned() };
+    let mut out = before.to_owned();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
@@ -394,7 +402,7 @@ pub fn insert_no_std_header(lib_src: &str, add_extern_alloc: bool) -> String {
     if add_extern_alloc && !already_alloc {
         out.push_str("extern crate alloc;\n");
     }
-    out.push_str(&lib_src[pos..]);
+    out.push_str(after);
     out
 }
 
@@ -426,37 +434,40 @@ fn map_std_leaf(rest: &str) -> (&'static str, String) {
 /// Flatten a `use` tree into individual `(full_path, alias)` leaves so grouped `use std::{...};`
 /// imports can be cleanly partitioned into `core::`, `bstd::`, and remaining `std::`.
 pub(super) fn flatten_use_tree(prefix: &str, tree: &ast::UseTree, out: &mut Vec<String>) {
-    let seg = tree.path().map(|p| {
-        p.syntax()
-            .text()
-            .to_string()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-    });
-    let combined = match (prefix.is_empty(), seg.as_deref()) {
-        (true, Some(s)) => s.to_owned(),
-        (false, Some("self")) => prefix.to_owned(),
-        (false, Some(s)) => format!("{prefix}::{s}"),
-        (_, None) => prefix.to_owned(),
-    };
-    if let Some(list) = tree.use_tree_list() {
-        for child in list.use_trees() {
-            flatten_use_tree(&combined, &child, out);
-        }
-    } else {
-        let mut leaf = combined;
-        if tree.star_token().is_some() {
-            if !leaf.is_empty() {
-                leaf.push_str("::*");
+    let mut pending = alloc::vec![(alloc::rc::Rc::new(prefix.to_owned()), tree.clone())];
+    while let Some((prefix, tree)) = pending.pop() {
+        let seg = tree.path().map(|p| {
+            p.syntax()
+                .text()
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+        });
+        let combined = match (prefix.is_empty(), seg.as_deref()) {
+            (true, Some(s)) => s.to_owned(),
+            (false, Some("self")) => prefix.as_str().to_owned(),
+            (false, Some(s)) => format!("{prefix}::{s}"),
+            (_, None) => prefix.as_str().to_owned(),
+        };
+        if let Some(list) = tree.use_tree_list() {
+            let children: Vec<_> = list.use_trees().collect();
+            let parent = alloc::rc::Rc::new(combined);
+            pending.extend(children.into_iter().rev().map(|child| (parent.clone(), child)));
+        } else {
+            let mut leaf = combined;
+            if tree.star_token().is_some() {
+                if !leaf.is_empty() {
+                    leaf.push_str("::*");
+                }
             }
-        }
-        if let Some(rename) = tree.rename() {
-            let alias = rename.name().map(|n| n.text().to_string()).unwrap_or_else(|| "_".to_owned());
-            let _ = write!(leaf, " as {alias}");
-        }
-        if !leaf.is_empty() {
-            out.push(leaf);
+            if let Some(rename) = tree.rename() {
+                let alias = rename.name().map(|n| n.text().to_string()).unwrap_or_else(|| "_".to_owned());
+                let _ = write!(leaf, " as {alias}");
+            }
+            if !leaf.is_empty() {
+                out.push(leaf);
+            }
         }
     }
 }
@@ -499,14 +510,13 @@ pub(super) fn rewrite_rust_source_expressions(
     crate_rewrites: &[(&str, &str)],
     alloc_strategy: AllocStrategy,
 ) -> (String, usize, bool) {
-    let parse = SourceFile::parse(src, Edition::CURRENT);
-    let root = parse.tree();
     let mut edits = Vec::new();
     let mut has_remaining_std = false;
+    let mut budget = Some(super::MAX_EXPANSION_BYTES);
 
-    if !parse.errors_with_bodies().is_empty() {
+    let Some(root) = super::parsed_source(src) else {
         return (src.to_owned(), 0, true);
-    }
+    };
     let mut collect_imports = BTreeSet::new();
     let shadowed = shadowed_names(&root);
     if shadowed.contains("std") || shadowed.contains("*") {
@@ -532,7 +542,7 @@ pub(super) fn rewrite_rust_source_expressions(
             has_remaining_std |= txt.contains("path") && txt.contains("..");
             covered_until = end;
         } else if let Some(item) = ast::Use::cast(node.clone()) {
-            has_remaining_std |= rewrite_use(&item, false, crate_rewrites, &mut edits).0;
+            has_remaining_std |= rewrite_use(&item, false, crate_rewrites, &mut budget, &mut edits).0;
         } else if let Some(path) = ast::Path::cast(node.clone()) {
             // A qualified macro invocation can name a replaced dependency
             // (e.g. log::info!). Its token tree remains opaque.
@@ -542,7 +552,7 @@ pub(super) fn rewrite_rust_source_expressions(
                         continue;
                     }
                 }
-                has_remaining_std |= rewrite_path(&path, src, false, crate_rewrites, &mut edits).0;
+                has_remaining_std |= rewrite_path(&path, src, false, crate_rewrites, &mut budget, &mut edits).0;
             }
         } else if let Some(call) = ast::CallExpr::cast(node.clone()) {
             if enclosing_threadable_fn(&node).is_none() {
@@ -558,7 +568,7 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let mut iter = args.args();
             let Some(arg) = iter.next() else {
-                if src[start..end].contains('/') {
+                if src.get(start..end).is_none_or(|text| text.contains('/')) {
                     continue;
                 }
                 let replacement = match (path.as_str(), alloc_arg) {
@@ -586,10 +596,10 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let arg_start: usize = arg.syntax().text_range().start().into();
             let arg_end: usize = arg.syntax().text_range().end().into();
-            if src[start..arg_start].contains('/') || src[arg_end..end].contains('/') {
+            if src.get(start..arg_start).is_none_or(|text| text.contains('/')) || src.get(arg_end..end).is_none_or(|text| text.contains('/')) {
                 continue;
             }
-            let string = arg.syntax().kind() == SyntaxKind::LITERAL && src[arg_start..arg_end].starts_with('"');
+            let string = arg.syntax().kind() == SyntaxKind::LITERAL && src.get(arg_start..arg_end).is_some_and(|text| text.starts_with('"'));
             let (prefix, suffix) = match (path.as_str(), alloc_arg) {
                 ("env::var" | "std::env::var", _) if string => ("env.get(&bstd::var!(".to_owned(), "))".to_owned()),
                 ("Vec::with_capacity", Some(a)) => ("bstd::vec::Vec::with_capacity_in(".to_owned(), format!(", {a})")),
@@ -619,9 +629,10 @@ pub(super) fn rewrite_rust_source_expressions(
             let Some(name) = mc.name_ref() else { continue };
             let Some(recv) = mc.receiver() else { continue };
             let recv_end: usize = recv.syntax().text_range().end().into();
-            if src[recv_end..end].contains('/') || start != usize::from(recv.syntax().text_range().start()) {
+            if src.get(recv_end..end).is_none_or(|text| text.contains('/')) || start != usize::from(recv.syntax().text_range().start()) {
                 continue;
             }
+            let Some(receiver) = src.get(start..recv_end) else { return (src.to_owned(), 0, true) };
             let method = name.text().to_string();
             if method == "collect" && !shadowed.contains("Vec") {
                 if let Some(generic) = mc.generic_arg_list() {
@@ -645,9 +656,9 @@ pub(super) fn rewrite_rust_source_expressions(
                 }
             } else if mc.generic_arg_list().is_none() {
                 if matches!(method.as_str(), "to_string" | "to_owned")
-                    && recv.syntax().kind() == SyntaxKind::LITERAL && src[start..recv_end].starts_with('"')
+                    && recv.syntax().kind() == SyntaxKind::LITERAL && receiver.starts_with('"')
                 {
-                    edits.push(SpanEdit { start, end, replacement: format!("bstd::mem::String::from_str_in({}, {a})", &src[start..recv_end]) });
+                    edits.push(SpanEdit { start, end, replacement: format!("bstd::mem::String::from_str_in({}, {a})", receiver) });
                     covered_until = end;
                 } else if method == "to_vec" && ast::ArrayExpr::cast(recv.syntax().clone()).is_some() {
                     edits.push(SpanEdit { start, end: start, replacement: "bstd::vec::Vec::from_slice_in(&(".to_owned() });
@@ -666,13 +677,17 @@ pub(super) fn rewrite_rust_source_expressions(
             let open: usize = tt.syntax().text_range().start().into();
             let end: usize = tt.syntax().text_range().end().into();
             if shadowed.contains(name.split("::").next().unwrap_or(""))
-                || src[start..open].contains('/') || end.saturating_sub(open) < 2
+                || src.get(start..open).is_none_or(|text| text.contains('/'))
             {
                 continue;
             }
             // Keep the complete token payload including a possible newline
             // terminating a // comment. The item's semicolon is outside tt.
-            let inner = &src[open + 1..end - 1];
+            let Some(payload) = src.get(open..end) else { return (src.to_owned(), 0, true) };
+            let Some(inner) = payload.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                .or_else(|| payload.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+                .or_else(|| payload.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+            else { return (src.to_owned(), 0, true) };
             let replacement = match name.as_str() {
                 "format" | "std::format" | "alloc::format" => format!("bstd::mem::format_in!({a}, {inner})"),
                 "vec" | "std::vec" | "alloc::vec" if inner.trim().is_empty() => format!("bstd::vec::Vec::new_in({a})"),
@@ -684,6 +699,9 @@ pub(super) fn rewrite_rust_source_expressions(
         }
     }
 
+    if budget.is_none() {
+        return (src.to_owned(), 0, true);
+    }
     for pos in collect_imports {
         edits.push(SpanEdit { start: pos, end: pos, replacement: "use bstd::vec::CollectIn as _;\n".to_owned() });
     }

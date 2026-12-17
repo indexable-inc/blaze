@@ -47,7 +47,7 @@ impl Date {
     pub fn parse(text: &str) -> Result<Date, NotADate> {
         let refused = || NotADate { text: text.to_owned() };
         let bytes = text.as_bytes();
-        if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        if bytes.len() != 10 || bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
             return Err(refused());
         }
         let digits = |range: core::ops::Range<usize>| -> Option<u16> {
@@ -57,14 +57,15 @@ impl Date {
         let (Some(year), Some(month), Some(day)) = (digits(0..4), digits(5..7), digits(8..10)) else {
             return Err(refused());
         };
-        let (month, day) = (month as u8, day as u8);
+        let month = u8::try_from(month).map_err(|_| refused())?;
+        let day = u8::try_from(day).map_err(|_| refused())?;
         if year == 0 || !(1..=12).contains(&month) || day == 0 || day > days_in(year, month) {
             return Err(refused());
         }
         Ok(Date { year, month, day })
     }
 
-    /// The day after this one.
+    /// The day after this one, saturating at the last representable year.
     pub fn next(self) -> Date {
         if self.day < days_in(self.year, self.month) {
             return Date { day: self.day + 1, ..self };
@@ -72,7 +73,10 @@ impl Date {
         if self.month < 12 {
             return Date { month: self.month + 1, day: 1, ..self };
         }
-        Date { year: self.year + 1, month: 1, day: 1 }
+        match self.year.checked_add(1) {
+            Some(year) => Date { year, month: 1, day: 1 },
+            None => self,
+        }
     }
 
     /// Days since 0001-01-01: what an age is counted in.
@@ -100,7 +104,10 @@ impl Date {
         while left > 0 && date.year <= 9999 {
             let month_left = u64::from(days_in(date.year, date.month) - date.day) + 1;
             if left < month_left {
-                date.day += left as u8;
+                // At most 30 steps remain within this month.
+                for _ in 0..left {
+                    date = date.next();
+                }
                 break;
             }
             left -= month_left;

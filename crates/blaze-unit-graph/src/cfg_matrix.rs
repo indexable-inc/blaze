@@ -427,8 +427,15 @@ impl core::error::Error for CfgMatrixError {}
 struct Lit(u32);
 
 #[inline]
-fn idx(v: u32) -> usize {
-    usize::try_from(v).expect("u32 index fits in usize")
+fn idx(v: u32) -> Result<usize, CfgMatrixError> {
+    usize::try_from(v).map_err(|_| CfgMatrixError::SolverInvariant)
+}
+
+fn clause<'a>(lits: &'a [Lit], offs: &[u32], ci: usize) -> Result<&'a [Lit], CfgMatrixError> {
+    let Some([start, end, ..]) = offs.get(ci..) else {
+        return Err(CfgMatrixError::SolverInvariant);
+    };
+    lits.get(idx(*start)?..idx(*end)?).ok_or(CfgMatrixError::SolverInvariant)
 }
 
 impl Lit {
@@ -443,8 +450,12 @@ impl Lit {
     }
 
     #[inline]
-    fn var(self) -> usize {
-        idx(self.0 >> 1)
+    fn var(self, limit: usize) -> Result<usize, CfgMatrixError> {
+        let v = idx(self.0 >> 1)?;
+        if v >= limit {
+            return Err(CfgMatrixError::SolverInvariant);
+        }
+        Ok(v)
     }
 
     #[inline]
@@ -502,25 +513,16 @@ impl Cnf {
             tmp.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
         }
         tmp.as_mut_slice().sort_unstable();
-        let mut unique_len = 0usize;
-        for i in 0..tmp.len() {
-            let cur = tmp.as_slice()[i];
-            if unique_len > 0 {
-                let prev = tmp.as_slice()[unique_len - 1];
-                if prev == cur {
-                    continue;
-                }
-                if prev == cur.negate() {
-                    // Tautology (`x || !x`): always satisfied, drop clause.
+        tmp.dedup();
+        // Opposite polarities of one variable are consecutive in literal order.
+        for pair in tmp.as_slice().windows(2) {
+            if let [a, b] = pair {
+                if a.negate() == *b {
                     return Ok(());
                 }
             }
-            tmp.as_mut_slice()[unique_len] = cur;
-            unique_len += 1;
         }
-        // Check tautology across non-adjacent sorted pairs (since `pos(v)` and `neg(v)` are adjacent!).
-        // `pos(v) = 2v`, `neg(v) = 2v + 1`, so opposite polarities are ALWAYS immediately adjacent!
-        for &l in &tmp.as_slice()[..unique_len] {
+        for &l in tmp.as_slice() {
             self.lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
         }
         let end = u32::try_from(self.lits.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
@@ -537,24 +539,27 @@ impl Cnf {
             return Ok(());
         }
         if n <= 8 {
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    self.add_clause(&[Lit::neg(vars[i]), Lit::neg(vars[j])])?;
+            let mut rest = vars;
+            while let Some((&first, tail)) = rest.split_first() {
+                rest = tail;
+                for &other in tail {
+                    self.add_clause(&[Lit::neg(first), Lit::neg(other)])?;
                 }
             }
             return Ok(());
         }
         // Sinz sequential counter: O(n) clauses and n-1 auxiliary variables.
+        let [first, middle @ .., last] = vars else { return Err(CfgMatrixError::SolverInvariant) };
         let mut prev_s = self.alloc_var()?;
-        self.add_clause(&[Lit::neg(vars[0]), Lit::pos(prev_s)])?;
-        for &v in &vars[1..(n - 1)] {
+        self.add_clause(&[Lit::neg(*first), Lit::pos(prev_s)])?;
+        for &v in middle {
             let cur_s = self.alloc_var()?;
             self.add_clause(&[Lit::neg(v), Lit::pos(cur_s)])?;
             self.add_clause(&[Lit::neg(prev_s), Lit::pos(cur_s)])?;
             self.add_clause(&[Lit::neg(v), Lit::neg(prev_s)])?;
             prev_s = cur_s;
         }
-        self.add_clause(&[Lit::neg(vars[n - 1]), Lit::neg(prev_s)])?;
+        self.add_clause(&[Lit::neg(*last), Lit::neg(prev_s)])?;
         Ok(())
     }
 
@@ -588,9 +593,9 @@ enum SatOutcome {
 }
 
 #[inline]
-fn eval_lit(vals: &[i8], lit: Lit) -> i8 {
-    let v = vals.get(lit.var()).copied().unwrap_or(0);
-    if lit.is_neg() { -v } else { v }
+fn eval_lit(vals: &[i8], lit: Lit) -> Result<i8, CfgMatrixError> {
+    let v = vals[lit.var(vals.len())?];
+    Ok(if lit.is_neg() { -v } else { v })
 }
 
 /// Deterministic, fuel-bounded iterative DPLL/CDCL SAT solver over `cnf` with unit `assumptions`.
@@ -659,14 +664,12 @@ using alloc: Alloc<'_>
                     return Err(CfgMatrixError::FuelExhausted);
                 }
                 *fuel -= 1;
-                let start = idx(offs.as_slice()[ci]);
-                let end = idx(offs.as_slice()[ci + 1]);
-                let cl = &lits.as_slice()[start..end];
+                let cl = clause(lits.as_slice(), offs.as_slice(), ci)?;
                 let mut satisfied = false;
                 let mut unassigned = 0usize;
                 let mut unit_lit = Lit(0);
                 for &lit in cl {
-                    let ev = eval_lit(vals.as_slice(), lit);
+                    let ev = eval_lit(vals.as_slice(), lit)?;
                     if ev > 0 {
                         satisfied = true;
                         break;
@@ -683,15 +686,15 @@ using alloc: Alloc<'_>
                     continue;
                 }
                 if unassigned == 0 {
-                    conflict = Some(u32::try_from(ci).unwrap_or(0));
+                    conflict = Some(u32::try_from(ci).map_err(|_| CfgMatrixError::SolverInvariant)?);
                     break;
                 }
                 if unassigned == 1 {
-                    let cur_level = u32::try_from(trail_lim.len()).unwrap_or(0);
-                    let v = unit_lit.var();
+                    let cur_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
+                    let v = unit_lit.var(nvars)?;
                     vals.as_mut_slice()[v] = if unit_lit.is_neg() { -1 } else { 1 };
                     levels.as_mut_slice()[v] = cur_level;
-                    reasons.as_mut_slice()[v] = u32::try_from(ci).unwrap_or(NO_REASON);
+                    reasons.as_mut_slice()[v] = u32::try_from(ci).map_err(|_| CfgMatrixError::SolverInvariant)?;
                     trail.try_push(unit_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
                 }
             }
@@ -702,7 +705,7 @@ using alloc: Alloc<'_>
 
         // 2. Conflict analysis (1-UIP clause learning + non-chronological backjump).
         if let Some(mut confl_ci) = conflict {
-            let cur_level = u32::try_from(trail_lim.len()).unwrap_or(0);
+            let cur_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
             if cur_level == 0 {
                 return Ok(SatOutcome::Unsat);
             }
@@ -715,20 +718,18 @@ using alloc: Alloc<'_>
             learnt.try_push(Lit(0)).map_err(|_| CfgMatrixError::AllocFailed)?;
             let mut counter = 0usize;
             let mut pivot: Option<Lit> = None;
-            let mut tidx = trail.len();
+            let mut trail_rev = trail.as_slice().iter().rev();
 
             loop {
                 if *fuel == 0 {
                     return Err(CfgMatrixError::FuelExhausted);
                 }
                 *fuel -= 1;
-                let start = idx(offs.as_slice()[idx(confl_ci)]);
-                let end = idx(offs.as_slice()[idx(confl_ci) + 1]);
-                for &q in &lits.as_slice()[start..end] {
+                for &q in clause(lits.as_slice(), offs.as_slice(), idx(confl_ci)?)? {
                     if pivot == Some(q) {
                         continue;
                     }
-                    let v = q.var();
+                    let v = q.var(nvars)?;
                     if seen.as_slice()[v] == 0 && levels.as_slice()[v] > 0 {
                         seen.as_mut_slice()[v] = 1;
                         if levels.as_slice()[v] == cur_level {
@@ -740,48 +741,39 @@ using alloc: Alloc<'_>
                 }
                 // Walk backwards along trail to the next seen literal.
                 let next_lit = loop {
-                    if tidx == 0 {
-                        return Err(CfgMatrixError::SolverInvariant);
-                    }
-                    tidx -= 1;
-                    let lit = trail.as_slice()[tidx];
-                    if seen.as_slice()[lit.var()] != 0 {
+                    let &lit = trail_rev.next().ok_or(CfgMatrixError::SolverInvariant)?;
+                    if seen.as_slice()[lit.var(nvars)?] != 0 {
                         break lit;
                     }
                 };
-                seen.as_mut_slice()[next_lit.var()] = 0;
-                counter = counter.saturating_sub(1);
+                seen.as_mut_slice()[next_lit.var(nvars)?] = 0;
+                counter = counter.checked_sub(1).ok_or(CfgMatrixError::SolverInvariant)?;
                 pivot = Some(next_lit);
                 if counter == 0 {
-                    learnt.as_mut_slice()[0] = next_lit.negate();
+                    *learnt.as_mut_slice().first_mut().ok_or(CfgMatrixError::SolverInvariant)? = next_lit.negate();
                     break;
                 }
-                confl_ci = reasons.as_slice()[next_lit.var()];
+                confl_ci = reasons.as_slice()[next_lit.var(nvars)?];
                 if confl_ci == NO_REASON {
                     return Err(CfgMatrixError::SolverInvariant);
                 }
             }
 
-            // Clear `seen` marks for all remaining literals in `learnt`.
-            for &l in &learnt.as_slice()[1..] {
-                seen.as_mut_slice()[l.var()] = 0;
-            }
-
-            // Determine backjump level = highest decision level among `learnt[1..]`.
+            // Clear marks and find the highest remaining decision level.
+            let (&asserting, remaining) = learnt.as_slice().split_first().ok_or(CfgMatrixError::SolverInvariant)?;
             let mut bt_level = 0u32;
-            for &l in &learnt.as_slice()[1..] {
-                let lv = levels.as_slice()[l.var()];
-                if lv > bt_level {
-                    bt_level = lv;
-                }
+            for &l in remaining {
+                let v = l.var(nvars)?;
+                seen.as_mut_slice()[v] = 0;
+                bt_level = bt_level.max(levels.as_slice()[v]);
             }
 
             // Backtrack trail to `bt_level`.
-            let bt_usize = idx(bt_level);
-            let keep_len = trail_lim.as_slice()[bt_usize];
+            let bt_usize = idx(bt_level)?;
+            let keep_len = *trail_lim.as_slice().get(bt_usize).ok_or(CfgMatrixError::SolverInvariant)?;
             while trail.len() > keep_len {
                 if let Some(lit) = trail.pop() {
-                    let v = lit.var();
+                    let v = lit.var(nvars)?;
                     vals.as_mut_slice()[v] = 0;
                     first_free = first_free.min(v);
                     levels.as_mut_slice()[v] = 0;
@@ -793,7 +785,6 @@ using alloc: Alloc<'_>
             if learned_count >= MAX_LEARNED_CLAUSES {
                 return Err(CfgMatrixError::ClauseLimitExceeded);
             }
-            let asserting = learnt.as_slice()[0];
             let reason_ci = u32::try_from(offs.len().saturating_sub(1)).map_err(|_| CfgMatrixError::ClauseLimitExceeded)?;
             for &l in learnt.as_slice() {
                 lits.try_push(l).map_err(|_| CfgMatrixError::AllocFailed)?;
@@ -802,7 +793,7 @@ using alloc: Alloc<'_>
             offs.try_push(end).map_err(|_| CfgMatrixError::AllocFailed)?;
             learned_count += 1;
 
-            let av = asserting.var();
+            let av = asserting.var(nvars)?;
             vals.as_mut_slice()[av] = if asserting.is_neg() { -1 } else { 1 };
             levels.as_mut_slice()[av] = bt_level;
             reasons.as_mut_slice()[av] = reason_ci;
@@ -833,8 +824,8 @@ using alloc: Alloc<'_>
         *fuel -= 1;
 
         trail_lim.try_push(trail.len()).map_err(|_| CfgMatrixError::AllocFailed)?;
-        let new_level = u32::try_from(trail_lim.len()).unwrap_or(1);
-        let decision = Lit::neg(u32::try_from(var).unwrap_or(0));
+        let new_level = u32::try_from(trail_lim.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
+        let decision = Lit::neg(u32::try_from(var).map_err(|_| CfgMatrixError::SolverInvariant)?);
         vals.as_mut_slice()[var] = -1;
         levels.as_mut_slice()[var] = new_level;
         reasons.as_mut_slice()[var] = NO_REASON;
@@ -927,9 +918,7 @@ using alloc: Alloc<'_>
                 stack.try_push(val).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
             Op::Not => {
-                let Some(top) = stack.pop() else {
-                    return Ok(TseitinVal::Const(false));
-                };
+                let top = stack.pop().ok_or(CfgMatrixError::SolverInvariant)?;
                 let neg = match top {
                     TseitinVal::Const(b) => TseitinVal::Const(!b),
                     TseitinVal::Lit(l) => TseitinVal::Lit(l.negate()),
@@ -937,8 +926,8 @@ using alloc: Alloc<'_>
                 stack.try_push(neg).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
             Op::All(count) => {
-                let n = usize::try_from(count).expect("operand count fits in usize");
-                let base = stack.len().saturating_sub(n);
+                let n = idx(count)?;
+                let base = stack.len().checked_sub(n).ok_or(CfgMatrixError::SolverInvariant)?;
                 operand_lits.clear();
                 let mut any_false = false;
                 for &item in &stack.as_slice()[base..] {
@@ -955,8 +944,8 @@ using alloc: Alloc<'_>
                     TseitinVal::Const(false)
                 } else if operand_lits.is_empty() {
                     TseitinVal::Const(true)
-                } else if operand_lits.len() == 1 {
-                    TseitinVal::Lit(operand_lits.as_slice()[0])
+                } else if let [only] = operand_lits.as_slice() {
+                    TseitinVal::Lit(*only)
                 } else {
                     let z = cnf.alloc_var()?;
                     clause_buf.clear();
@@ -971,8 +960,8 @@ using alloc: Alloc<'_>
                 stack.try_push(out).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
             Op::Any(count) => {
-                let n = usize::try_from(count).expect("operand count fits in usize");
-                let base = stack.len().saturating_sub(n);
+                let n = idx(count)?;
+                let base = stack.len().checked_sub(n).ok_or(CfgMatrixError::SolverInvariant)?;
                 operand_lits.clear();
                 let mut any_true = false;
                 for &item in &stack.as_slice()[base..] {
@@ -989,8 +978,8 @@ using alloc: Alloc<'_>
                     TseitinVal::Const(true)
                 } else if operand_lits.is_empty() {
                     TseitinVal::Const(false)
-                } else if operand_lits.len() == 1 {
-                    TseitinVal::Lit(operand_lits.as_slice()[0])
+                } else if let [only] = operand_lits.as_slice() {
+                    TseitinVal::Lit(*only)
                 } else {
                     let z = cnf.alloc_var()?;
                     clause_buf.clear();
@@ -1007,7 +996,8 @@ using alloc: Alloc<'_>
         }
     }
 
-    Ok(stack.pop().unwrap_or(TseitinVal::Const(false)))
+    let [value] = stack.as_slice() else { return Err(CfgMatrixError::SolverInvariant) };
+    Ok(*value)
 }
 
 // ============================================================================
@@ -1059,7 +1049,7 @@ using alloc: Alloc<'_>
             ("target_family", Some("windows")) => windows_family = Some(v),
             ("unix", None) => unix_var = Some(v),
             ("windows", None) => windows_var = Some(v),
-            _ => {}
+            (_, Some(_) | None) => {}
         }
     }
 
@@ -1090,7 +1080,7 @@ using alloc: Alloc<'_>
 
     // Couple `target_os = "..."` with `unix` / `windows` flags whenever present.
     for &ov in os_vars.as_slice() {
-        let os_val = universe[idx(ov)].as_spec().value.ok_or(CfgMatrixError::SolverInvariant)?;
+        let os_val = universe.get(idx(ov)?).ok_or(CfgMatrixError::SolverInvariant)?.as_spec().value.ok_or(CfgMatrixError::SolverInvariant)?;
         if is_unix_target_os(os_val) {
             if let Some(u) = unix_var {
                 cnf.add_clause(&[Lit::neg(ov), Lit::pos(u)])?;
@@ -1335,7 +1325,7 @@ using alloc: Alloc<'_>
                     continue;
                 }
                 // Fast check: if `best_model` already satisfies `cand_lit`, lock it in for free!
-                let already_sat = model_satisfies_lit(best_model.as_slice(), cand_lit);
+                let already_sat = model_satisfies_lit(best_model.as_slice(), cand_lit)?;
                 if already_sat {
                     cube.try_push(cand_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
                     continue;
@@ -1353,8 +1343,9 @@ using alloc: Alloc<'_>
 
             // Mark every obligation satisfied by `best_model` as covered.
             for (oi, &lit) in obligations.as_slice().iter().enumerate() {
-                if model_satisfies_lit(best_model.as_slice(), lit) {
-                    covered.as_mut_slice()[oi] += 1;
+                if model_satisfies_lit(best_model.as_slice(), lit)? {
+                    let count = &mut covered.as_mut_slice()[oi];
+                    *count = count.checked_add(1).ok_or(CfgMatrixError::SolverInvariant)?;
                 }
             }
 
@@ -1381,14 +1372,19 @@ using alloc: Alloc<'_>
             // Count only retained witnesses, avoiding a scan of all other
             // models for every obligation and candidate.
             let model = raw_models.as_slice()[candidate].as_slice();
-            let required = obligations.as_slice().iter().enumerate().any(|(oi, &lit)| {
-                covered.as_slice()[oi] == 1 && model_satisfies_lit(model, lit)
-            });
+            let mut required = false;
+            for (oi, &lit) in obligations.as_slice().iter().enumerate() {
+                if covered.as_slice()[oi] == 1 && model_satisfies_lit(model, lit)? {
+                    required = true;
+                    break;
+                }
+            }
             if !required {
                 keep.as_mut_slice()[candidate] = 0;
                 for (oi, &lit) in obligations.as_slice().iter().enumerate() {
-                    if model_satisfies_lit(model, lit) {
-                        covered.as_mut_slice()[oi] -= 1;
+                    if model_satisfies_lit(model, lit)? {
+                        let count = &mut covered.as_mut_slice()[oi];
+                        *count = count.checked_sub(1).ok_or(CfgMatrixError::SolverInvariant)?;
                     }
                 }
             }
@@ -1409,7 +1405,7 @@ using alloc: Alloc<'_>
             move |v: CapVec<OwnedCfgAtom>| v.drop_with_alloc_elems(alloc),
         );
         for (vi, atom) in universe.as_slice().iter().enumerate() {
-            if model.as_slice().get(vi).copied().unwrap_or(0) != 0 {
+            if *model.as_slice().get(vi).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                 let owned = OwnedCfgAtom::try_from_spec(atom.as_spec())?;
                 if let Err(refused) = active_atoms.try_push(owned) {
                     refused.value.drop_with(alloc);
@@ -1424,7 +1420,7 @@ using alloc: Alloc<'_>
         for (bi, &tval) in branch_vals.as_slice().iter().enumerate() {
             let holds = match tval {
                 TseitinVal::Const(b) => b,
-                TseitinVal::Lit(lit) => model_satisfies_lit(model.as_slice(), lit),
+                TseitinVal::Lit(lit) => model_satisfies_lit(model.as_slice(), lit)?,
             };
             if holds {
                 let bi_u32 = u32::try_from(bi).map_err(|_| CfgMatrixError::AllocFailed)?;
@@ -1452,15 +1448,10 @@ using alloc: Alloc<'_>
         }
     });
     while !slices.is_empty() {
-        let mut best = 0usize;
-        let len = slices.len();
-        let mut idx = 1usize;
-        while idx < len {
-            if slices.as_slice()[idx].atoms.as_slice() < slices.as_slice()[best].atoms.as_slice() {
-                best = idx;
-            }
-            idx += 1;
-        }
+        let best = slices.as_slice().iter().enumerate()
+            .min_by(|(_, a), (_, b)| a.atoms.as_slice().cmp(b.atoms.as_slice()))
+            .map(|(index, _)| index)
+            .ok_or(CfgMatrixError::SolverInvariant)?;
         let next = slices.remove_swap(best);
         if let Err(refused) = sorted_slices.try_push(next) {
             refused.value.drop_with(alloc);
@@ -1471,9 +1462,9 @@ using alloc: Alloc<'_>
     let raw_combos: u128 = if base_var_count >= 127 {
         u128::MAX
     } else {
-        1u128 << u32::try_from(base_var_count).unwrap_or(127)
+        1u128 << base_var_count
     };
-    let slice_len_u128 = u128::try_from(sorted_slices.len()).unwrap_or(u128::MAX);
+    let slice_len_u128 = u128::try_from(sorted_slices.len()).map_err(|_| CfgMatrixError::SolverInvariant)?;
     let pruned_count = u64::try_from(raw_combos.saturating_sub(slice_len_u128)).unwrap_or(u64::MAX);
 
     Ok(CfgMatrixPlan {
@@ -1484,9 +1475,9 @@ using alloc: Alloc<'_>
 }
 
 #[inline]
-fn model_satisfies_lit(model: &[u8], lit: Lit) -> bool {
-    let val = model.get(lit.var()).copied().unwrap_or(0) != 0;
-    if lit.is_neg() { !val } else { val }
+fn model_satisfies_lit(model: &[u8], lit: Lit) -> Result<bool, CfgMatrixError> {
+    let val = model[lit.var(model.len())?] != 0;
+    Ok(if lit.is_neg() { !val } else { val })
 }
 
 // ============================================================================

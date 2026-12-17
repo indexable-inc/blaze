@@ -27,7 +27,6 @@ use alloc::{borrow::ToOwned, format, string::{String, ToString}, vec::Vec};
 use alloc::alloc::Global;
 use core::fmt::Write as _;
 
-use blaze_data::Value;
 use blaze_fetch::Digest;
 use blaze_manifest::lock::is_git_url;
 use blaze_toml::Item;
@@ -66,12 +65,9 @@ pub fn is_commit(commit: &str) -> bool {
 
 /// A TOML basic string.
 fn quoted(text: &str) -> String {
-    let value: Value<Global> = Value::Text(blaze_own::String::from_str_in(text, Global));
     let mut out = blaze_own::String::new_in(Global);
-    match blaze_toml::write_inline(&value, &mut out) {
-        Ok(()) => out.as_str().to_owned(),
-        Err(why) => unreachable!("a text has a TOML form: {why}"),
-    }
+    blaze_toml::write_string(text, &mut out);
+    out.as_str().to_owned()
 }
 
 /// ` (line L, column C)`: where `item` is in `blaze.lock`.
@@ -98,7 +94,11 @@ impl SourcePins {
     /// `pin` recorded, replacing the one of its url and commit.
     pub fn set_git(&mut self, pin: GitPin) {
         match self.git.binary_search_by(|it| (it.url.as_str(), it.commit.as_str()).cmp(&(&pin.url, &pin.commit))) {
-            Ok(at) => self.git[at] = pin,
+            Ok(at) => {
+                if let Some(existing) = self.git.get_mut(at) {
+                    *existing = pin;
+                }
+            }
             Err(at) => self.git.insert(at, pin),
         }
     }

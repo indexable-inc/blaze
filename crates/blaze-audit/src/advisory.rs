@@ -127,11 +127,10 @@ const FENCE_END: &str = "\n```\n";
 
 /// Whether `id` is a RustSec id, `RUSTSEC-YYYY-NNNN`.
 pub fn is_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    id.len() == 17
-        && id.starts_with("RUSTSEC-")
-        && bytes[12] == b'-'
-        && bytes[8..12].iter().chain(&bytes[13..]).all(u8::is_ascii_digit)
+    let Some((year, number)) = id.strip_prefix("RUSTSEC-").and_then(|rest| rest.split_once('-')) else {
+        return false;
+    };
+    year.len() == 4 && number.len() == 4 && year.bytes().chain(number.bytes()).all(|b| b.is_ascii_digit())
 }
 
 /// Whether `name` could be a crate's name: what a directory of `crates/` must be.
@@ -285,8 +284,10 @@ impl Advisory {
         let text = core::str::from_utf8(bytes).map_err(|err| bad(format!("is not UTF-8: {err}")))?;
         let text = text.replace("\r\n", "\n");
         let rest = text.strip_prefix(FENCE).ok_or_else(|| bad("does not open with a ```toml fence".to_owned()))?;
-        let end = rest.find(FENCE_END).ok_or_else(|| bad("has no end to its ```toml fence".to_owned()))?;
-        let (front, body) = (&rest[..end + 1], &rest[end + FENCE_END.len()..]);
+        let no_end = || bad("has no end to its ```toml fence".to_owned());
+        let (prefix, body) = rest.split_once(FENCE_END).ok_or_else(no_end)?;
+        // Keep the fence's leading newline in the TOML for end-of-input diagnostics.
+        let front = rest.get(..=prefix.len()).ok_or_else(no_end)?;
         blaze_toml::Document::with_parsed(front, blaze_toml::Limits::CARGO, Global, |doc| {
             let doc = doc.root();
             if let Some(item) = doc.children().find(|it| !["advisory", "affected", "versions"].contains(&it.key())) {
@@ -485,10 +486,12 @@ impl Database {
     /// must be one.
     pub fn parse(files: &[(&str, &[u8])]) -> Result<Database, AdvisoryRefused> {
         let mut ours: Vec<&(&str, &[u8]), Global> = Vec::new_in(Global);
-        ours.extend(files.iter().filter(|(path, _)| path.starts_with("crates/") && path.ends_with(".md")));
-        if ours.len() > MOST_ADVISORIES {
-            return Err(AdvisoryRefused::TooMany { files: ours.len() });
+        let matching = files.iter().filter(|(path, _)| path.starts_with("crates/") && path.ends_with(".md"));
+        let count = matching.clone().count();
+        if count > MOST_ADVISORIES {
+            return Err(AdvisoryRefused::TooMany { files: count });
         }
+        ours.extend(matching);
         let bytes = ours
             .iter()
             .try_fold(0usize, |acc, (_, it)| acc.checked_add(it.len()))
@@ -509,14 +512,14 @@ impl Database {
             }
         }
         advisories.sort_by(|a, b| package_order(&a.package, &b.package).then_with(|| a.id.cmp(&b.id)));
-        let mut ids: Vec<(&str, &str), Global> = Vec::with_capacity_in(advisories.len() + withdrawn_entries.len(), Global);
+        let mut ids: Vec<(&str, &str), Global> = Vec::with_capacity_in(count, Global);
         ids.extend(advisories.iter().map(|it| (it.id.as_str(), it.package.as_str())));
         ids.extend(withdrawn_entries.iter().map(|(id, package)| (id.as_str(), package.as_str())));
         ids.sort();
-        if let Some(pair) = ids.windows(2).find(|it| it[0].0 == it[1].0) {
+        if let Some((a, b)) = ids.iter().zip(ids.iter().skip(1)).find(|(a, b)| a.0 == b.0) {
             return Err(AdvisoryRefused::Bad {
-                file: format!("crates/{}/{}.md", pair[1].1, pair[1].0),
-                why: format!("has the id `{}`, which the advisory of `{}` has too", pair[1].0, pair[0].1),
+                file: format!("crates/{}/{}.md", b.1, b.0),
+                why: format!("has the id `{}`, which the advisory of `{}` has too", b.0, a.1),
             });
         }
         let mut withdrawn: Vec<String, Global> = withdrawn_entries.into_iter().map(|(id, _)| id).collect();
@@ -528,7 +531,7 @@ impl Database {
     pub fn of(&self, package: &str) -> &[Advisory] {
         let start = self.advisories.partition_point(|it| package_order(&it.package, package).is_lt());
         let end = self.advisories.partition_point(|it| !package_order(&it.package, package).is_gt());
-        &self.advisories[start..end]
+        self.advisories.get(start..end).unwrap_or_default()
     }
 }
 

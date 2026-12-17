@@ -69,8 +69,17 @@ pub fn rewrite_manifest(
         let mut edit = Edit::new_in(doc, alloc);
         for (section, names) in [("dependencies", remove_deps), ("build-dependencies", remove_build_deps)] {
             let Some(table) = doc.root().get(section) else { continue };
+            if !table.is_table() {
+                return None;
+            }
             let packages: BTreeSet<&str> = names.iter().map(String::as_str).collect();
             for item in table.children() {
+                if !item.is_table() && item.as_str().is_none() {
+                    return None;
+                }
+                if item.get("package").is_some_and(|p| p.as_str().is_none()) {
+                    return None;
+                }
                 // Decisions are keyed by package. An unrelated package can reuse a
                 // removed package's name as its local alias.
                 let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
@@ -98,7 +107,9 @@ pub fn rewrite_manifest(
                             present.insert(name.to_owned());
                         }
                     }
-                    (items.is_array(), items.span(), items.is_empty())
+                    let valid = items.is_array() && items.origin() == blaze_toml::Origin::Value
+                        && items.children().all(|item| item.as_str().is_some());
+                    (valid, items.span(), items.is_empty())
                 });
                 (dep.origin(), dep.span(), dep.is_empty(), array, present)
             });
@@ -122,28 +133,36 @@ pub fn rewrite_manifest(
         if !missing.is_empty() {
             use blaze_toml::Origin;
             let values = missing.join(", ");
-            if let Some((is_array, span, empty)) = array {
-                if !is_array {
+            if let Some((valid, span, empty)) = array {
+                if !valid {
                     return src.to_owned();
                 }
                 let comma = if empty { "" } else { ", " };
-                current.insert_str(span.start + 1, &format!("{values}{comma}"));
+                let Some(pos) = after_open(&current, span, '[') else { return src.to_owned() };
+                current.insert_str(pos, &format!("{values}{comma}"));
             } else {
                 let entry = format!("features = [{values}]");
                 match kind {
                     Origin::Inline => {
                         let comma = if empty { "" } else { ", " };
-                        current.insert_str(range.start + 1, &format!("{entry}{comma}"));
+                        let Some(pos) = after_open(&current, range, '{') else { return src.to_owned() };
+                        current.insert_str(pos, &format!("{entry}{comma}"));
                     }
-                    Origin::Header => insert_after_header(&mut current, range.end, &entry),
+                    Origin::Header => {
+                        if insert_after_header(&mut current, range.end, &entry).is_none() {
+                            return src.to_owned();
+                        }
+                    }
                     Origin::Dotted => {
-                        let line = current[..range.start].rfind('\n').map_or(0, |at| at + 1);
-                        let key = current[line..range.end].trim_start_matches('\u{feff}').to_owned();
-                        let pos = range.end - key.len();
-                        current.insert_str(pos, &format!("{key}.{entry}\n"));
+                        let Some(prefix) = current.get(..range.end) else { return src.to_owned() };
+                        let line = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
+                        let key = line.trim_start_matches('\u{feff}');
+                        let Some(pos) = range.end.checked_sub(key.len()) else { return src.to_owned() };
+                        let addition = format!("{key}.{entry}\n");
+                        current.insert_str(pos, &addition);
                     }
                     Origin::Value => {
-                        let version = &current[range.clone()];
+                        let Some(version) = current.get(range.clone()) else { return src.to_owned() };
                         let spec = format!("{{ version = {version}, {entry} }}");
                         current.replace_range(range, &spec);
                     }
@@ -189,7 +208,9 @@ pub fn rewrite_manifest(
             Origin::Header => {
                 // Only the parser can tell a header from text in a multiline value.
                 // Insert immediately after its physical line, including any comment.
-                insert_after_header(&mut current, span.end, &additions.join("\n"));
+                if insert_after_header(&mut current, span.end, &additions.join("\n")).is_none() {
+                    return src.to_owned();
+                }
             }
             Origin::Implicit => {
                 current.push_str("\n[dependencies]\n");
@@ -209,7 +230,8 @@ pub fn rewrite_manifest(
                 if had_entries {
                     entries.push_str(", ");
                 }
-                current.insert_str(span.start + 1, &entries);
+                let Some(pos) = after_open(&current, span, '{') else { return src.to_owned() };
+                current.insert_str(pos, &entries);
             }
             Origin::Value => return src.to_owned(),
         }
@@ -228,15 +250,22 @@ pub fn rewrite_manifest(
     }
 }
 
-fn insert_after_header(text: &mut String, end: usize, entries: &str) {
-    let pos = match text[end..].find('\n') {
-        Some(offset) => end + offset + 1,
+fn after_open(text: &str, span: core::ops::Range<usize>, open: char) -> Option<usize> {
+    let start = span.start;
+    text.get(span)?.strip_prefix(open)?;
+    start.checked_add(open.len_utf8())
+}
+
+fn insert_after_header(text: &mut String, end: usize, entries: &str) -> Option<()> {
+    let pos = match text.get(end..)?.find('\n') {
+        Some(offset) => end.checked_add(offset)?.checked_add(1)?,
         None => {
             text.push('\n');
             text.len()
         }
     };
     text.insert_str(pos, &format!("{entries}\n"));
+    Some(())
 }
 
 /// A single TOML basic string, also usable as a quoted key. Rust's debug
@@ -251,7 +280,7 @@ pub(crate) fn toml_string(value: &str) -> String {
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
             '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}' => {
-                let _ = write!(quoted, "\\u{:04X}", ch as u32);
+                let _ = write!(quoted, "\\u{:04X}", u32::from(ch));
             }
             other => quoted.push(other),
         }

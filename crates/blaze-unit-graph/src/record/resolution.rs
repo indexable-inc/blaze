@@ -35,7 +35,10 @@ impl Source {
     }
 
     pub(super) fn count(&mut self, n: usize) {
-        self.0.part(&u64::try_from(n).expect("hash length fits in u64").to_le_bytes());
+        match u64::try_from(n) {
+            Ok(count) => self.0.part(&count.to_le_bytes()),
+            Err(_) => self.0.part(&n.to_le_bytes()),
+        };
     }
 
     pub(super) fn texts(&mut self, values: &[Text<'_>]) {

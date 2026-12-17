@@ -312,7 +312,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
     let mut questions = Vec::new();
 
     // 1. Global allocator strategy (whenever alloc sites exist).
-    let total_alloc: usize = analysis.crates.iter().map(|c| c.alloc_sites).sum();
+    let total_alloc = analysis.crates.iter().map(|c| c.alloc_sites).fold(0usize, usize::saturating_add);
     if total_alloc > 0 {
         questions.push(Question {
             id: "alloc:strategy".to_owned(),
@@ -571,7 +571,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
     }
 
     // 5. HashMap & Lock policies when used across the workspace.
-    let total_maps: usize = analysis.crates.iter().map(|c| c.map_sites).sum();
+    let total_maps = analysis.crates.iter().map(|c| c.map_sites).fold(0usize, usize::saturating_add);
     if total_maps > 0 {
         questions.push(Question {
             id: "map:hasher".to_owned(),
@@ -597,7 +597,7 @@ pub fn build_questions(analysis: &WorkspaceAnalysis) -> Vec<Question> {
         });
     }
 
-    let total_locks: usize = analysis.crates.iter().map(|c| c.lock_sites).sum();
+    let total_locks = analysis.crates.iter().map(|c| c.lock_sites).fold(0usize, usize::saturating_add);
     if total_locks > 0 {
         questions.push(Question {
             id: "sync:locks".to_owned(),
