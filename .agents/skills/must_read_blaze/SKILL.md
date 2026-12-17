@@ -22,8 +22,8 @@ Read this before touching Rust, Cargo, or tooling in this repo. Also check [`age
 Blaze's `#![no_std]` sans-IO, explicit-allocator, capability-based standard library replacing `std`, `alloc`, and third-party crates ([`docs/plan/design/std.md`](../../../docs/plan/design/std.md), [`crates/blaze-std/src/lib.rs`](../../../crates/blaze-std/src/lib.rs)):
 
 - **Core primitives**:
-  - **One [vector family](../../../docs/plan/design/using-alloc-unification.md).** `bstd::cap::Vec<T>` reexports `blaze_own::cap::Vec<T>`. The vector stores a pointer, length and capacity, with **0 bytes for the allocator**. Supply `using alloc: Alloc<'_>` for growth and keep the provider alive through `DropWith`.
-  - When helpers could mix allocators, use `blaze_own::cap::BrandedVec<'id, T>` inside `bstd::brand::BrandedAlloc::scope`. Pass the same branded capability for growth and teardown.
+  - **[Capability containers](../../../docs/plan/design/using-alloc-unification.md).** Today, use `bstd::cap::{Vec, Box, Soa}`, re-exported from `blaze_own::cap::{Vec, Box, Soa}`. A vector stores a pointer, length and capacity, with **0 bytes for the allocator**. Supply `using alloc: Alloc<'_>` for growth and keep the provider alive through `DropWith`.
+  - When helpers could mix allocators, use `bstd::brand::BrandedAlloc::scope` to bind growth and teardown to the same branded capability.
   - Break public APIs freely across `bstd`, compiler, runtime and tools. Port all callers in one change and delete duplicate containers, compatibility shims and deprecated wrappers.
   - Task context: `bstd::cx::Cx` (monotonic deadline, cancellation, span, frame); capabilities narrowed from `bstd::io::Io` (`Fs`/`Dir`, `Net`, `Clock`, `Rng`, `Env`, `Args`, `Out`, ...).
   - Linear handles (`#[blaze::linear]` / `#[blaze::consumes]`: `Scope`, `Task`, `Pending`, writable `File`, `Conn`) and `#[blaze::args]` options structs (`T::new(TOpts { .. })` with `default_field_values`, rule 83).
@@ -57,12 +57,36 @@ Use [`bstd::safety`](../../../crates/blaze-std/src/safety.rs) for the following 
 
 [Blaze editions](../../../docs/plan/design/edition.md#safe-by-default) are safe by default from `blaze-2026.11` onward. Default to `#![forbid(unsafe_code)]`. Deny production panics, `unwrap`, `expect`, unchecked indexing and narrowing casts.
 
-- **No Rust macros.** `BlazeEdition::denies_macros()` bans `macro_rules!`, `macro` and user procedural macros. Pack 3 ships `blaze::no_macros_in_blaze_edition`. When `ExpandCx` supplies a Blaze edition, `blaze-proc-macro` forwards it and `blaze-expand` rejects user macros before dispatch. Compiler built-ins remain available.
-- **Typed generation.** Use `#[blaze::reflect]` and `inline for` over fields or variants. `BlazeEdition::enables_comptime_type_fns()` sets policy for `comptime fn(...) -> Type`. See [type synthesis](../../../docs/plan/design/comptime.md) for parser and evaluator support.
-- **Preserve results.** Pack 3 also ships `blaze::lossy_map_err`, `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`. Keep the cause, handle failures and consume returned values.
-- **[Pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match)** ship in the parser and ZIR. The formatter still rejects pipe tokens.
+### Edition defaults
+
+Enforce these 11 defaults in [`crates/edition/src/lib.rs`](../../../crates/edition/src/lib.rs) per the [edition plan](../../../docs/edition-force-good-way.md).
+
+| Edition rule | Default |
+| --- | --- |
+| `forces_cap_prelude` | Prelude containers use `using alloc` with zero bytes of allocator storage. |
+| `forces_auto_drop_with` | The compiler inserts `DropWith<Alloc<'_>>` for linear values at scope exit. |
+| `forces_native_entry_and_test` | Lower `fn main() using ...` and `#[blaze::test]` directly. |
+| `forces_comptime_type_position` | Evaluate `comptime fn(...) -> type` directly in type position. |
+| `forces_safe_defaults` | Check conversions, match finite enums exhaustively and ban `.unwrap()` and `.expect()` even in tests. |
+| `forces_explicit_effects` | Omit both `using` and `/` for pure functions (`/ {}`, zero external capabilities). |
+| `forces_single_canonical_syntax` | Use one spelling per concept and one container family, as specified below. |
+| `forces_checked_arith` | In debug and release, integer `+`, `-` and `*` require a `T is lo..=hi` proof or a runtime overflow check that traps. Request wrapping or saturation explicitly with `.wrapping_*` or `.saturating_*`. |
+| `forces_named_ambiguous_args` | Name arguments when two or more adjacent parameters share a type. |
+| `denies_glob_imports` | Never use glob imports (`use foo::*`) outside the edition prelude. |
+| `forces_witness_diagnostics` | Include a typed witness and a machine-applicable fix in diagnostics by default. |
+
+### One canonical way per concept
+
+- **Syntax.** Do not use inferred `.Variant`, Elvis `?:` or interpolated `f"..."` strings. Write `Enum::Variant`, use `Option`/`Result` combinators or `match`, and format with the single macro-free `bstd::fmt::format`/`println` API. Keep `|>` and postfix `.match`.
+- **Effects.** Once `/` and pure-by-default functions are wired, remove and never introduce `#[blaze::pure]`, `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, `#[blaze::expect(..)]` or `! {..}`.
+- **Containers.** Track 2 will expose today’s `bstd::cap::{Vec, Box, Soa}` as `bstd::{Vec, Box, Soa}` and as `Vec`, `Box` and `Soa` in the edition prelude. Port all callers and delete `ABox`, `CapVec` and `blaze_own::Vec<T, A>`. Track 1B then removes `LinearGuard`.
 
 ### Language cheatsheet
+
+- **No Rust macros.** `BlazeEdition::denies_macros()` bans `macro_rules!`, `macro` and user procedural macros. Pack 3 ships `blaze::no_macros_in_blaze_edition`. When `ExpandCx` supplies a Blaze edition, `blaze-proc-macro` forwards it and `blaze-expand` rejects user macros before dispatch. Compiler built-ins remain available.
+- **Typed generation.** Use `#[blaze::reflect]` and `inline for` over fields or variants. `BlazeEdition::enables_comptime_type_fns()` sets policy for `comptime fn(...) -> type`. See [type synthesis](../../../docs/plan/design/comptime.md) for parser and evaluator support.
+- **Preserve results.** Pack 3 also ships `blaze::lossy_map_err`, `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`. Keep the cause, handle failures and consume returned values.
+- **[Pipes and postfix match](../../../docs/plan/design/edition.md#pipes-and-postfix-match)** ship in the parser and ZIR. The formatter still rejects pipe tokens.
 
 - `x |> f(a)` calls `f(x, a)`.
 - `x |> f(a, _)` calls `f(a, x)`. Use one direct placeholder.
@@ -72,7 +96,8 @@ Use [`bstd::safety`](../../../crates/blaze-std/src/safety.rs) for the following 
 - Preserve distinct causes with `ErrA | ErrB` and widen with `?`.
 - Refine a single value with `usize is 1..`. Express relations with `requires(idx < len)` and `ensures`.
 
-- **Effects & verification summary**: `#![blaze::sans_io]`, `#![blaze::pure]`, effect rows `expect(panic, alloc, block, diverge)` ([`crates/blaze-ty/src/effect_ty.rs`](../../../crates/blaze-ty/src/effect_ty.rs)), linear handles (`#[blaze::linear]`, `#[blaze::consumes]`), and Lean theorems (`#[blaze::theorem]`) as extra evidence alongside a DST (rule 43).
+- **Capabilities and effects.** Use `using (...)` only for runtime capabilities (`alloc`, `fs`, `net`, `clock`, `out`, `env`, `rand`, `cx`, trait witnesses). Use `/ { ... }` only for intrinsic compile-time effect rows (`panic`, `block`, `diverge`, `state`, `suspend`, `device`, `convergent`). Keep the sets disjoint and exclude `ALLOC`/`FS`/`NET` bits from [`EffectSet`](../../../crates/blaze-ty/src/effect_ty.rs).
+- **Verification.** Use `#![blaze::sans_io]`, linear handles (`#[blaze::linear]`, `#[blaze::consumes]`) and Lean theorems (`#[blaze::theorem]`) as extra evidence alongside a DST (rule 43).
 
 ### Pattern & Refinement Types (`T is PAT`)
 
