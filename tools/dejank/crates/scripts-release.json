@@ -1,6 +1,7 @@
 {
   "crate": "scripts-release",
   "status": "clean",
+  "lane": "H338",
   "wave": 2,
   "last_pr": 4037,
   "fixed": [
@@ -33,6 +34,16 @@
       "files": [
         "scripts-release/src/bin/toolchain_cut.rs"
       ]
+    },
+    {
+      "lane": "H338",
+      "summary": "Check USTAR header and R2 selftest accesses and bound initial vector allocations.",
+      "mechanism": "Replaced 14 unchecked USTAR header accesses and 22 unchecked accesses in the R2 CLI selftest with checked access or slice patterns. Capped initial capacity for uploads and unit indices at 4,096 entries each while preserving growth for larger inputs.",
+      "files": [
+        "scripts-release/src/bin/library_archive.rs",
+        "scripts-release/src/bin/r2_put.rs",
+        "scripts-release/src/bin/toolchain_cut.rs"
+      ]
     }
   ],
   "open": [],
@@ -43,6 +54,7 @@
   },
   "conclusions": [
     "All three release binaries (library_archive, r2_put, toolchain_cut) enforce #![forbid(unsafe_code)] with zero unsafe blocks and zero production unwrap/expect panics.",
-    "Archive/digest TOCTOU, BZEX01 payload truncation, curl argument/header injection, non-atomic publications, pack-footer underflow, and linear Vec ownership violations are prevented by construction in H166 (#4037)."
+    "Archive/digest TOCTOU, BZEX01 payload truncation, curl argument/header injection, non-atomic publications, pack-footer underflow, and linear Vec ownership violations are prevented by construction in H166 (#4037).",
+    "H338 static sign-off found no remaining violations of the requested production safety rules or blaze_edition_as_cast = Deny across all three binaries. No compilation or tests were run."
   ]
 }

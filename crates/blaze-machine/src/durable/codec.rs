@@ -45,17 +45,18 @@ impl<'a> CborWriter<'a> {
     /// Writes a canonical shortest-form RFC 8949 major-type head.
     fn write_head(&mut self, major: u8, n: u64) -> Result<(), DurableError> {
         let hi = major << 5;
-        if n <= 23 {
-            self.push_byte(hi | (n as u8))
-        } else if n <= u8::MAX as u64 {
+        if let Ok(byte) = u8::try_from(n) {
+            if byte <= 23 {
+                return self.push_byte(hi | byte);
+            }
             self.push_byte(hi | 24)?;
-            self.push_byte(n as u8)
-        } else if n <= u16::MAX as u64 {
+            self.push_byte(byte)
+        } else if let Ok(short) = u16::try_from(n) {
             self.push_byte(hi | 25)?;
-            self.push_slice(&(n as u16).to_be_bytes())
-        } else if n <= u32::MAX as u64 {
+            self.push_slice(&short.to_be_bytes())
+        } else if let Ok(word) = u32::try_from(n) {
             self.push_byte(hi | 26)?;
-            self.push_slice(&(n as u32).to_be_bytes())
+            self.push_slice(&word.to_be_bytes())
         } else {
             self.push_byte(hi | 27)?;
             self.push_slice(&n.to_be_bytes())
@@ -67,7 +68,9 @@ impl<'a> CborWriter<'a> {
     }
 
     pub(super) fn write_bytes(&mut self, b: &[u8]) -> Result<(), DurableError> {
-        self.write_head(2, b.len() as u64)?;
+        let len = u64::try_from(b.len())
+            .map_err(|_| DurableError::Cbor { at: self.pos, why: "byte string length too large" })?;
+        self.write_head(2, len)?;
         self.push_slice(b)
     }
 
@@ -105,6 +108,12 @@ impl<'a> CborReader<'a> {
         Ok(s)
     }
 
+    fn take_integer<const N: usize>(&mut self) -> Result<[u8; N], DurableError> {
+        let start = self.pos;
+        self.take_slice(N)?.try_into()
+            .map_err(|_| DurableError::Cbor { at: start, why: "invalid integer length" })
+    }
+
     /// Reads a strictly canonical shortest-form RFC 8949 head for `expected_major`.
     fn read_head(&mut self, expected_major: u8) -> Result<u64, DurableError> {
         let start = self.pos;
@@ -124,25 +133,22 @@ impl<'a> CborReader<'a> {
                 Ok(v)
             }
             25 => {
-                let s = self.take_slice(2)?;
-                let v = u64::from(u16::from_be_bytes([s[0], s[1]]));
-                if v <= u8::MAX as u64 {
+                let v = u64::from(u16::from_be_bytes(self.take_integer()?));
+                if v <= u64::from(u8::MAX) {
                     return Err(DurableError::Cbor { at: start, why: "non-canonical 2-byte integer" });
                 }
                 Ok(v)
             }
             26 => {
-                let s = self.take_slice(4)?;
-                let v = u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
-                if v <= u16::MAX as u64 {
+                let v = u64::from(u32::from_be_bytes(self.take_integer()?));
+                if v <= u64::from(u16::MAX) {
                     return Err(DurableError::Cbor { at: start, why: "non-canonical 4-byte integer" });
                 }
                 Ok(v)
             }
             27 => {
-                let s = self.take_slice(8)?;
-                let v = u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-                if v <= u32::MAX as u64 {
+                let v = u64::from_be_bytes(self.take_integer()?);
+                if v <= u64::from(u32::MAX) {
                     return Err(DurableError::Cbor { at: start, why: "non-canonical 8-byte integer" });
                 }
                 Ok(v)
@@ -184,27 +190,27 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
-        let j = i * 4;
-        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+        if let Ok(arr) = <[u8; 4]>::try_from(bytes) {
+            *word = u32::from_be_bytes(arr);
+        }
     }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
+    // Slide one word at a time. The next word depends on offsets 0, 1, 9 and 14.
+    let mut window = w.as_mut_slice();
+    while let Some((w0, tail)) = window.split_first_mut() {
+        let [w1, _, _, _, _, _, _, _, w9, _, _, _, _, w14, _, next, ..] = tail else {
+            break;
+        };
+        let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (*w1 >> 3);
+        let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (*w14 >> 10);
+        *next = w0.wrapping_add(s0).wrapping_add(*w9).wrapping_add(s1);
+        window = tail;
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
+    for (k, word) in SHA256_K.into_iter().zip(w) {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ ((!e) & g);
-        let t1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(SHA256_K[i])
-            .wrapping_add(w[i]);
+        let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(word);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let t2 = s0.wrapping_add(maj);
@@ -218,14 +224,9 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
         b = a;
         a = t1.wrapping_add(t2);
     }
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
+    for (slot, word) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *slot = slot.wrapping_add(word);
+    }
 }
 
 pub(super) fn sha256_one_shot(data: &[u8]) -> [u8; 32] {
@@ -233,30 +234,36 @@ pub(super) fn sha256_one_shot(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut chunks = data.chunks_exact(64);
-    for chunk in &mut chunks {
-        let mut blk = [0u8; 64];
-        blk.copy_from_slice(chunk);
-        sha256_compress(&mut state, &blk);
+    let mut blocks = data.chunks_exact(64);
+    for bytes in &mut blocks {
+        if let Ok(block) = <&[u8; 64]>::try_from(bytes) {
+            sha256_compress(&mut state, block);
+        }
     }
-    let rem = chunks.remainder();
-    let mut pad = [0u8; 128];
-    pad[..rem.len()].copy_from_slice(rem);
-    pad[rem.len()] = 0x80;
-    let total_bits = (data.len() as u64).wrapping_mul(8);
-    let pad_len = if rem.len() + 1 + 8 <= 64 { 64 } else { 128 };
-    pad[pad_len - 8..pad_len].copy_from_slice(&total_bits.to_be_bytes());
-    let mut blk0 = [0u8; 64];
-    blk0.copy_from_slice(&pad[..64]);
-    sha256_compress(&mut state, &blk0);
-    if pad_len == 128 {
-        let mut blk1 = [0u8; 64];
-        blk1.copy_from_slice(&pad[64..128]);
-        sha256_compress(&mut state, &blk1);
+    let rem = blocks.remainder();
+    let mut pad = [0u8; 64];
+    for (dst, byte) in pad.iter_mut().zip(rem.iter().copied().chain([0x80])) {
+        *dst = byte;
     }
+    if rem.len() >= 56 {
+        sha256_compress(&mut state, &pad);
+        pad = [0; 64];
+    }
+    // Encode the low 64 bits of the bit length, big endian on every target.
+    let mut len = [0u8; 8];
+    for (dst, byte) in len.iter_mut().zip(data.len().to_le_bytes()) {
+        *dst = byte;
+    }
+    let total_bits = u64::from_le_bytes(len).wrapping_mul(8);
+    for (dst, byte) in pad.iter_mut().rev().zip(total_bits.to_le_bytes()) {
+        *dst = byte;
+    }
+    sha256_compress(&mut state, &pad);
     let mut out = [0u8; 32];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    for (bytes, word) in out.chunks_exact_mut(4).zip(state) {
+        for (dst, src) in bytes.iter_mut().zip(word.to_be_bytes()) {
+            *dst = src;
+        }
     }
     out
 }

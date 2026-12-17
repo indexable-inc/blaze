@@ -306,13 +306,15 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     plant: P,
 ) -> Result<(), GraphError> {
     let n = graph.states.len();
+    let overflow = GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES };
     if n > MAX_GRAPH_STATES {
-        return Err(GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
+        return Err(overflow);
     }
 
     // All indices below are positions in this slice, bounded by MAX_GRAPH_STATES.
-    for (i, state) in graph.states.iter().enumerate() {
-        if graph.states[i + 1..].iter().any(|other| other.id == state.id) {
+    let mut states = graph.states.iter();
+    while let Some(state) = states.next() {
+        if states.as_slice().iter().any(|other| other.id == state.id) {
             return Err(GraphError::DuplicateStateId(state.id));
         }
     }
@@ -327,7 +329,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
         let Some(idx) = find_state_idx(graph.states, tid) else {
             return Err(GraphError::InvalidTerminalState(tid));
         };
-        is_terminal[idx] = true;
+        *is_terminal.get_mut(idx).ok_or(overflow)? = true;
     }
 
     // Cache the unlabelled relation once. Parallel edges count once for progress
@@ -335,25 +337,28 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     let mut successors = [[0u64; MAX_GRAPH_STATES / 64]; MAX_GRAPH_STATES];
     let mut has_outgoing = is_terminal;
     let mut can_escape = is_terminal;
-    for (idx, state) in graph.states.iter().enumerate() {
-        can_escape[idx] |= state.loop_state;
+    for (escape, state) in can_escape.iter_mut().zip(graph.states) {
+        *escape |= state.loop_state;
     }
     for edge in graph.edges {
         let Some(u) = find_state_idx(graph.states, edge.from) else {
             return Err(GraphError::InvalidEdgeSource(edge.from));
         };
-        if !plant.has(GraphPlant::SkipTerminalCheck) && is_terminal[u] {
+        if !plant.has(GraphPlant::SkipTerminalCheck) && *is_terminal.get(u).ok_or(overflow)? {
             return Err(GraphError::TransitionFromTerminalState { from: edge.from });
         }
-        has_outgoing[u] = true;
+        *has_outgoing.get_mut(u).ok_or(overflow)? = true;
         match edge.kind {
             EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
                 let Some(v) = find_state_idx(graph.states, to) else {
                     return Err(GraphError::InvalidEdgeTarget { from: edge.from, to });
                 };
-                successors[u][v / 64] |= 1u64 << (v % 64);
+                let row = successors.get_mut(u).ok_or(overflow)?;
+                *row.get_mut(v / 64).ok_or(overflow)? |= 1u64 << (v % 64);
             }
-            EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => can_escape[u] = true,
+            EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => {
+                *can_escape.get_mut(u).ok_or(overflow)? = true;
+            }
         }
         match edge.handle_op {
             HandleOp::None => {}
@@ -370,52 +375,58 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     // -----------------------------------------------------------------------
     let mut reachable = [false; MAX_GRAPH_STATES];
     let mut worklist: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-    let adjacent = |u: usize, v: usize| successors[u][v / 64] & (1u64 << (v % 64)) != 0;
-    let overflow = GraphError::TooManyStates { count: n, max: MAX_GRAPH_STATES };
-    reachable[entry_idx] = true;
+    let adjacent = |u: usize, v: usize| -> Result<bool, GraphError> {
+        let row = successors.get(u).ok_or(overflow)?;
+        Ok(*row.get(v / 64).ok_or(overflow)? & (1u64 << (v % 64)) != 0)
+    };
+    *reachable.get_mut(entry_idx).ok_or(overflow)? = true;
     worklist.push(entry_idx).map_err(|_| overflow)?;
     while let Some(u) = worklist.pop() {
-        for v in 0..n {
-            if !reachable[v] && adjacent(u, v) {
-                reachable[v] = true;
+        for (v, seen) in reachable.iter_mut().take(n).enumerate() {
+            if !*seen && adjacent(u, v)? {
+                *seen = true;
                 worklist.push(v).map_err(|_| overflow)?;
             }
         }
     }
-    for (idx, state) in graph.states.iter().enumerate() {
-        if !reachable[idx] {
+    for (state, &seen) in graph.states.iter().zip(&reachable) {
+        if !seen {
             return Err(GraphError::UnreachableState(state.id));
         }
     }
 
     // Pass 2: propagate escape backwards from terminals and explicit loops.
     for (idx, state) in graph.states.iter().enumerate() {
-        if !has_outgoing[idx] {
+        if !*has_outgoing.get(idx).ok_or(overflow)? {
             return Err(GraphError::DeadEnd(state.id));
         }
-        if can_escape[idx] {
+        if *can_escape.get(idx).ok_or(overflow)? {
             worklist.push(idx).map_err(|_| overflow)?;
         }
     }
     if !plant.has(GraphPlant::SkipCycleCheck) {
         while let Some(v) = worklist.pop() {
-            for u in 0..n {
-                if !can_escape[u] && adjacent(u, v) {
-                    can_escape[u] = true;
+            for (u, escape) in can_escape.iter_mut().take(n).enumerate() {
+                if !*escape && adjacent(u, v)? {
+                    *escape = true;
                     worklist.push(u).map_err(|_| overflow)?;
                 }
             }
         }
         // Every successor of a trapped state is trapped too. After n hops the
         // deterministic first-successor walk must be on a cycle.
-        if let Some(mut cur) = (0..n).find(|&i| !can_escape[i]) {
+        if let Some(mut cur) = can_escape.iter().take(n).position(|&escape| !escape) {
             for _ in 0..n {
-                let Some(next) = (0..n).find(|&v| adjacent(cur, v)) else {
-                    return Err(GraphError::DeadEnd(graph.states[cur].id));
-                };
+                let mut next = 0;
+                while next < n && !adjacent(cur, next)? {
+                    next += 1;
+                }
+                if next == n {
+                    return Err(GraphError::DeadEnd(graph.states.get(cur).ok_or(overflow)?.id));
+                }
                 cur = next;
             }
-            return Err(GraphError::UnmarkedCycle(graph.states[cur].id));
+            return Err(GraphError::UnmarkedCycle(graph.states.get(cur).ok_or(overflow)?.id));
         }
     }
 
@@ -426,14 +437,15 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     // -----------------------------------------------------------------------
     let mut known_mask: [Option<u32>; MAX_GRAPH_STATES] = [None; MAX_GRAPH_STATES];
     worklist.clear();
-    known_mask[entry_idx] = Some(graph.states[entry_idx].initial_handles);
+    let entry = graph.states.get(entry_idx).ok_or(GraphError::InvalidEntry(graph.entry))?;
+    *known_mask.get_mut(entry_idx).ok_or(overflow)? = Some(entry.initial_handles);
     worklist.push(entry_idx).map_err(|_| overflow)?;
     while let Some(u) = worklist.pop() {
-        let u_id = graph.states[u].id;
-        let Some(mask) = known_mask[u] else {
+        let u_id = graph.states.get(u).ok_or(overflow)?.id;
+        let Some(mask) = *known_mask.get(u).ok_or(overflow)? else {
             return Err(GraphError::UnreachableState(u_id));
         };
-        if !plant.has(GraphPlant::SkipLeakCheck) && is_terminal[u] && mask != 0 {
+        if !plant.has(GraphPlant::SkipLeakCheck) && *is_terminal.get(u).ok_or(overflow)? && mask != 0 {
             return Err(GraphError::HandleLeakedOnTerminal { state: u_id, live_mask: mask });
         }
         for edge in graph.edges {
@@ -446,7 +458,7 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                     let Some(v) = find_state_idx(graph.states, to) else {
                         return Err(GraphError::InvalidEdgeTarget { from: u_id, to });
                     };
-                    let slot = &mut known_mask[v];
+                    let slot = known_mask.get_mut(v).ok_or(overflow)?;
                     match *slot {
                         None => {
                             *slot = Some(next_mask);
@@ -496,20 +508,19 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
     if !plant.has(GraphPlant::SkipCancelBoundCheck) {
         let mut remaining = [0u32; MAX_GRAPH_STATES];
         let mut depth = [0u32; MAX_GRAPH_STATES];
-        for u in 0..n {
-            for word in successors[u] {
-                remaining[u] += word.count_ones();
-            }
-            if remaining[u] == 0 {
+        for (u, (count, row)) in remaining.iter_mut().zip(&successors).take(n).enumerate() {
+            *count = row.iter().map(|word| word.count_ones()).sum();
+            if *count == 0 {
                 worklist.push(u).map_err(|_| overflow)?;
             }
         }
         while let Some(v) = worklist.pop() {
-            for u in 0..n {
-                if adjacent(u, v) {
-                    depth[u] = depth[u].max(depth[v] + 1);
-                    remaining[u] -= 1;
-                    if remaining[u] == 0 {
+            let next_depth = *depth.get(v).ok_or(overflow)? + 1;
+            for (u, (count, longest)) in remaining.iter_mut().zip(&mut depth).take(n).enumerate() {
+                if adjacent(u, v)? {
+                    *longest = (*longest).max(next_depth);
+                    *count -= 1;
+                    if *count == 0 {
                         worklist.push(u).map_err(|_| overflow)?;
                     }
                 }
@@ -521,11 +532,13 @@ pub fn verify_graph_with_terminals_planted<P: Planted<GraphPlant>>(
                     return Err(GraphError::InvalidEdgeTarget { from: edge.from, to });
                 };
                 let max_steps = graph.grace_max_steps;
-                if remaining[v] != 0 || depth[v] + 1 > max_steps {
-                    let steps = if remaining[v] != 0 {
+                let cyclic = *remaining.get(v).ok_or(overflow)? != 0;
+                let steps = *depth.get(v).ok_or(overflow)? + 1;
+                if cyclic || steps > max_steps {
+                    let steps = if cyclic {
                         max_steps.saturating_add(1)
                     } else {
-                        depth[v] + 1
+                        steps
                     };
                     return Err(GraphError::UnboundedCancelCleanup { start: edge.from, steps, max_steps });
                 }

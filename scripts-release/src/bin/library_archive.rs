@@ -220,23 +220,25 @@ fn write_raw_ustar_header(
     linkname: &str,
 ) -> Result<(), String> {
     let mut hdr = [0u8; 512];
-    hdr[..100].get_mut(..name.len()).ok_or("tar name too long")?.copy_from_slice(name.as_bytes());
-    write_octal(&mut hdr[100..108], u64::from(mode))?;
-    write_octal(&mut hdr[108..116], 0)?; // uid = 0
-    write_octal(&mut hdr[116..124], 0)?; // gid = 0
-    write_octal(&mut hdr[124..136], size)?;
-    write_octal(&mut hdr[136..148], 0)?; // mtime = 0
-    hdr[148..156].fill(b' '); // checksum placeholder
-    hdr[156] = typeflag;
-    hdr[157..257].get_mut(..linkname.len()).ok_or("tar link too long")?.copy_from_slice(linkname.as_bytes());
-    hdr[257..263].copy_from_slice(b"ustar\0");
-    hdr[263..265].copy_from_slice(b"00");
-    write_octal(&mut hdr[329..337], 0)?; // devmajor = 0
-    write_octal(&mut hdr[337..345], 0)?; // devminor = 0
+    let name_field = hdr.get_mut(..100).ok_or("missing tar name field")?;
+    name_field.get_mut(..name.len()).ok_or("tar name too long")?.copy_from_slice(name.as_bytes());
+    write_octal(hdr.get_mut(100..108).ok_or("missing tar mode")?, u64::from(mode))?;
+    write_octal(hdr.get_mut(108..116).ok_or("missing tar uid")?, 0)?;
+    write_octal(hdr.get_mut(116..124).ok_or("missing tar gid")?, 0)?;
+    write_octal(hdr.get_mut(124..136).ok_or("missing tar size")?, size)?;
+    write_octal(hdr.get_mut(136..148).ok_or("missing tar mtime")?, 0)?;
+    hdr.get_mut(148..156).ok_or("missing tar checksum")?.fill(b' ');
+    *hdr.get_mut(156).ok_or("missing tar type flag")? = typeflag;
+    let link_field = hdr.get_mut(157..257).ok_or("missing tar link field")?;
+    link_field.get_mut(..linkname.len()).ok_or("tar link too long")?.copy_from_slice(linkname.as_bytes());
+    hdr.get_mut(257..263).ok_or("missing tar magic")?.copy_from_slice(b"ustar\0");
+    hdr.get_mut(263..265).ok_or("missing tar version")?.copy_from_slice(b"00");
+    write_octal(hdr.get_mut(329..337).ok_or("missing tar devmajor")?, 0)?;
+    write_octal(hdr.get_mut(337..345).ok_or("missing tar devminor")?, 0)?;
 
     let sum: u32 = hdr.iter().map(|b| u32::from(*b)).sum();
     let chk = format!("{sum:06o}\0 ");
-    hdr[148..156].copy_from_slice(chk.as_bytes());
+    hdr.get_mut(148..156).ok_or("missing tar checksum")?.copy_from_slice(chk.as_bytes());
     out.write_all(&hdr).map_err(|e| format!("writing tar header for {name}: {e}"))
 }
 

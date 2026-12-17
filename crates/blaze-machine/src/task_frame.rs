@@ -153,51 +153,57 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
     /// Panics while busy because mutable access permits replacing the arena.
     #[inline]
     pub fn parts_mut(&mut self) -> (&mut A, &mut M) {
-        match self.try_parts_mut() {
-            Ok(parts) => parts,
-            Err(_) => panic!("cannot replace arena during DMA"),
-        }
+        assert!(self.in_flight_dma == 0, "cannot replace arena during DMA");
+        let Some((state, arena)) = self.parts.as_mut() else {
+            Self::missing_parts()
+        };
+        (arena, state)
     }
 
     /// Borrows both owners only after the last DMA completion.
     #[inline]
     pub fn try_parts_mut(&mut self) -> Result<(&mut A, &mut M), FrameBusy> {
-        if self.in_flight_dma != 0 {
-            return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
+        match self.parts.as_mut() {
+            Some((state, arena)) if self.in_flight_dma == 0 => Ok((arena, state)),
+            Some(_) | None => Err(FrameBusy { in_flight_dma: self.in_flight_dma }),
         }
-        let (state, arena) = self.parts.as_mut().expect("live task frame");
-        Ok((arena, state))
     }
 
     /// Borrows the pair when neither owner can be in use by the driver.
     #[inline]
     pub const fn try_parts(&self) -> Result<(&A, &M), FrameBusy> {
-        if self.in_flight_dma != 0 {
-            return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
-        }
         match &self.parts {
-            Some((state, arena)) => Ok((arena, state)),
-            None => panic!("live task frame"),
+            Some((state, arena)) if self.in_flight_dma == 0 => Ok((arena, state)),
+            Some(_) | None => Err(FrameBusy { in_flight_dma: self.in_flight_dma }),
+        }
+    }
+
+    // Only Drop and consuming extraction can take the pair. Neither can return
+    // a frame without it.
+    #[cold]
+    const fn missing_parts() -> ! {
+        panic!("live task frame")
+    }
+
+    const fn live_parts(&self) -> &(M, A) {
+        match &self.parts {
+            Some(parts) => parts,
+            None => Self::missing_parts(),
         }
     }
 
     /// Read-only access to the paused state, including during DMA.
     #[inline]
     pub const fn state(&self) -> &M {
-        match &self.parts {
-            Some((state, _)) => state,
-            None => panic!("live task frame"),
-        }
+        &self.live_parts().0
     }
 
     /// Read-only access to the owned arena. Panics during DMA because some arenas
     /// permit reset through a shared reference.
     #[inline]
     pub const fn arena(&self) -> &A {
-        match self.try_parts() {
-            Ok((arena, _)) => arena,
-            Err(_) => panic!("cannot access arena during DMA"),
-        }
+        assert!(self.in_flight_dma == 0, "cannot access arena during DMA");
+        &self.live_parts().1
     }
 
     /// Number of DMA operations currently referencing memory in this frame.
@@ -235,9 +241,8 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
     #[blaze::consumes]
     #[inline]
     pub fn complete_dma(&mut self, ticket: DmaTicket) {
-        if self.try_complete_dma(ticket).is_err() {
-            panic!("DMA ticket belongs to a different TaskFrame");
-        }
+        let completion = self.try_complete_dma(ticket);
+        assert!(completion.is_ok(), "DMA ticket belongs to a different TaskFrame");
     }
 
     /// Preserve a misrouted completion so it can still drain the original frame.
@@ -262,7 +267,10 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
         if !self.plant.has(TaskFramePlant::ResetWhileDmaInFlight) && self.in_flight_dma != 0 {
             return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
         }
-        reset_arena(&mut self.parts.as_mut().expect("live task frame").1);
+        let Some((_, arena)) = self.parts.as_mut() else {
+            return Err(FrameBusy { in_flight_dma: self.in_flight_dma });
+        };
+        reset_arena(arena);
         Ok(())
     }
 
@@ -275,7 +283,10 @@ impl<A, M, P: Planted<TaskFramePlant>> TaskFrame<A, M, P> {
             let busy = FrameBusy { in_flight_dma: self.in_flight_dma };
             return Err((self, busy));
         }
-        let (state, arena) = self.parts.take().expect("live task frame");
+        let Some((state, arena)) = self.parts.take() else {
+            let busy = FrameBusy { in_flight_dma: self.in_flight_dma };
+            return Err((self, busy));
+        };
         Ok((arena, state))
     }
 }

@@ -37,12 +37,10 @@
 use crate::fixed::FixedVec;
 use crate::graph::{EdgeKind, MAX_GRAPH_STATES, MachineGraph, StateId, StateNode};
 use crate::planted::{NoPlant, Planted, Plants};
+use self::BuchiError::WitnessLimit;
 
 const NONE_U16: u16 = u16::MAX;
 const PROD_CAP: usize = MAX_GRAPH_STATES * 2;
-// Every worklist enqueues each dense index at most once. Even the largest product
-// index must fit below the sentinel used by parent links.
-const _: () = assert!(PROD_CAP <= 65_535);
 
 /// Fairness assumption ruling out unfair starvation/livelock cycles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,33 +120,30 @@ impl LassoCounterexample {
     pub fn verify(&self, graph: &MachineGraph<'_>, spec: &LivenessSpec<'_>) -> bool {
         let cycle = self.cycle.as_slice();
         // Matching raw edge IDs alone could certify a cycle through undeclared states.
-        if cycle.is_empty() || validate_inputs(graph, spec, None, true).is_err() {
+        let Some(&entry) = cycle.first() else {
+            return false;
+        };
+        if validate_inputs(graph, spec, None, true).is_err() {
             return false;
         }
         let prefix = self.prefix.as_slice();
 
         // 1. Verify start state is `graph.entry`.
-        let start = if let Some(&first) = prefix.first() { first } else { cycle[0] };
+        let start = prefix.first().copied().unwrap_or(entry);
         if start != graph.entry {
             return false;
         }
 
         // 2. Verify all consecutive prefix edges and `prefix.last() -> cycle[0]`.
-        for w in prefix.windows(2) {
-            if !has_monitored_edge(graph, w[0], w[1], spec.include_cancel_edges) {
-                return false;
-            }
-        }
-        if let Some(&last_pre) = prefix.last() {
-            if !has_monitored_edge(graph, last_pre, cycle[0], spec.include_cancel_edges) {
+        for (&from, &to) in prefix.iter().zip(prefix.iter().skip(1).chain(cycle)) {
+            if !has_monitored_edge(graph, from, to, spec.include_cancel_edges) {
                 return false;
             }
         }
 
         // 3. Verify all cycle edges `c_i -> c_{(i+1) % k}`.
-        for i in 0..cycle.len() {
-            let next = cycle[(i + 1) % cycle.len()];
-            if !has_monitored_edge(graph, cycle[i], next, spec.include_cancel_edges) {
+        for (&from, &next) in cycle_edges(cycle) {
+            if !has_monitored_edge(graph, from, next, spec.include_cancel_edges) {
                 return false;
             }
         }
@@ -197,9 +192,8 @@ impl LassoCounterexample {
                         }
                         if rule_enabled {
                             let mut taken_in_cycle = false;
-                            for i in 0..cycle.len() {
-                                if cycle[i] == from {
-                                    let next = cycle[(i + 1) % cycle.len()];
+                            for (&state, &next) in cycle_edges(cycle) {
+                                if state == from {
                                     let matched = graph.edges.iter().any(|e| {
                                         e.from == from
                                             && e.label == label
@@ -288,7 +282,7 @@ pub enum BuchiError {
     InvalidTerminalState(StateId),
     TransitionFromTerminalState(StateId),
     DeadNonTerminalState(StateId),
-    /// A starving cycle exists but the fixed-size witness cannot hold its expansion.
+    /// A fixed-size witness, worklist or parent link cannot hold the search.
     WitnessLimit,
     SpecCountOverflow { accepting: usize, fairness: usize },
     LivenessViolation(LassoCounterexample),
@@ -313,8 +307,26 @@ fn find_state_idx(states: &[StateNode], id: StateId) -> Option<usize> {
 }
 
 #[inline]
-fn to_u16(val: usize) -> Option<u16> {
-    u16::try_from(val).ok()
+fn cycle_edges<T>(nodes: &[T]) -> impl Iterator<Item = (&T, &T)> {
+    nodes.iter().zip(nodes.iter().cycle().skip(1))
+}
+
+// Worklist entries also serve as parent links. Reserve the sentinel even
+// if the graph bound grows beyond the current product capacity.
+fn dense_index(val: usize) -> Result<u16, BuchiError> {
+    match u16::try_from(val) {
+        Ok(NONE_U16) | Err(_) => Err(WitnessLimit),
+        Ok(index) => Ok(index),
+    }
+}
+
+fn read<T: Copy>(items: &[T], index: usize) -> Result<T, BuchiError> {
+    items.get(index).copied().ok_or(WitnessLimit)
+}
+
+fn mark(flags: &mut [bool], index: usize) -> Result<bool, BuchiError> {
+    let slot = flags.get_mut(index).ok_or(WitnessLimit)?;
+    Ok(!core::mem::replace(slot, true))
 }
 
 #[inline]
@@ -424,8 +436,8 @@ fn validate_inputs(
     let n = graph.states.len();
     let accepting = spec.accepting_states.len();
     let fairness = spec.fairness.len();
-    let (Some(accepting_states_count), Some(fairness_rules_count)) =
-        (to_u16(accepting), to_u16(fairness))
+    let (Ok(accepting_states_count), Ok(fairness_rules_count)) =
+        (u16::try_from(accepting), u16::try_from(fairness))
     else {
         return Err(BuchiError::SpecCountOverflow { accepting, fairness });
     };
@@ -433,7 +445,7 @@ fn validate_inputs(
         return Err(BuchiError::TooManyStates { count: n, max: MAX_GRAPH_STATES });
     }
     for (i, state) in graph.states.iter().enumerate() {
-        if graph.states[i + 1..].iter().any(|other| other.id == state.id) {
+        if graph.states.iter().skip(i + 1).any(|other| other.id == state.id) {
             return Err(BuchiError::DuplicateStateId(state.id));
         }
     }
@@ -446,14 +458,14 @@ fn validate_inputs(
         let Some(idx) = find_state_idx(graph.states, tid) else {
             return Err(BuchiError::InvalidTerminalState(tid));
         };
-        is_terminal[idx] = true;
+        mark(&mut is_terminal, idx)?;
     }
 
     for edge in graph.edges {
         let Some(src_idx) = find_state_idx(graph.states, edge.from) else {
             return Err(BuchiError::InvalidEdgeSource(edge.from));
         };
-        if is_terminal[src_idx] {
+        if read(&is_terminal, src_idx)? {
             return Err(BuchiError::TransitionFromTerminalState(edge.from));
         }
         if let EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } = edge.kind {
@@ -469,22 +481,20 @@ fn validate_inputs(
         let Some(idx) = find_state_idx(graph.states, id) else {
             return Err(BuchiError::InvalidSpecState(id));
         };
-        is_accepting[idx] = true;
+        mark(&mut is_accepting, idx)?;
     }
 
     let mut is_request = [false; MAX_GRAPH_STATES];
     if spec.request_states.is_empty() {
-        for idx in 0..n {
-            if !is_accepting[idx] {
-                is_request[idx] = true;
-            }
+        for (request, accepting) in is_request.iter_mut().zip(is_accepting.iter()).take(n) {
+            *request = !*accepting;
         }
     } else {
         for &id in spec.request_states {
             let Some(idx) = find_state_idx(graph.states, id) else {
                 return Err(BuchiError::InvalidSpecState(id));
             };
-            is_request[idx] = true;
+            mark(&mut is_request, idx)?;
         }
     }
 
@@ -501,7 +511,7 @@ fn validate_inputs(
                     return Err(BuchiError::InvalidSpecState(state));
                 };
                 if use_fairness && state_has_escape_edge(graph, state, spec.include_cancel_edges) {
-                    weak_fair_escape[idx] = true;
+                    mark(&mut weak_fair_escape, idx)?;
                 }
             }
         }
@@ -544,29 +554,23 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
     let mut prod_parent = [NONE_U16; PROD_CAP];
     let mut prod_queue: FixedVec<u16, PROD_CAP> = FixedVec::new();
 
-    if let Some(entry_u16) = to_u16(entry_idx) {
-        prod_visited[entry_idx] = true;
-        let _ = prod_queue.push(entry_u16);
-    }
+    mark(&mut prod_visited, entry_idx)?;
+    prod_queue.push(dense_index(entry_idx)?).map_err(|_| WitnessLimit)?;
 
     let mut q_head = 0usize;
-    while q_head < prod_queue.len() {
-        let p_u16 = prod_queue.as_slice()[q_head];
+    while let Some(&p_u16) = prod_queue.as_slice().get(q_head) {
         let p = usize::from(p_u16);
         q_head += 1;
 
         let in_tracking = p >= n;
         let u = if in_tracking { p - n } else { p };
-        let u_id = graph.states[u].id;
+        let u_id = read(graph.states, u)?.id;
 
-        if !in_tracking && is_request[u] && !is_accepting[u] {
+        if !in_tracking && read(&is_request, u)? && !read(&is_accepting, u)? {
             let track_p = n + u;
-            if !prod_visited[track_p] {
-                prod_visited[track_p] = true;
-                prod_parent[track_p] = p_u16;
-                if let Some(tp_u16) = to_u16(track_p) {
-                    let _ = prod_queue.push(tp_u16);
-                }
+            if mark(&mut prod_visited, track_p)? {
+                *prod_parent.get_mut(track_p).ok_or(WitnessLimit)? = p_u16;
+                prod_queue.push(dense_index(track_p)?).map_err(|_| WitnessLimit)?;
             }
         }
 
@@ -577,51 +581,36 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             let Some(to_id) = edge_target(edge.kind, spec.include_cancel_edges) else {
                 continue;
             };
-            let Some(v) = find_state_idx(graph.states, to_id) else {
+            let v = find_state_idx(graph.states, to_id)
+                .ok_or(BuchiError::InvalidEdgeTarget { from: u_id, to: to_id })?;
+            if in_tracking && read(&is_accepting, v)? {
                 continue;
-            };
-            if in_tracking {
-                if is_accepting[v] {
-                    continue;
-                }
-                let next_p = n + v;
-                if !prod_visited[next_p] {
-                    prod_visited[next_p] = true;
-                    prod_parent[next_p] = p_u16;
-                    if let Some(np_u16) = to_u16(next_p) {
-                        let _ = prod_queue.push(np_u16);
-                    }
-                }
-            } else if !prod_visited[v] {
-                prod_visited[v] = true;
-                prod_parent[v] = p_u16;
-                if let Some(v_u16) = to_u16(v) {
-                    let _ = prod_queue.push(v_u16);
-                }
+            }
+            let next_p = if in_tracking { n + v } else { v };
+            if mark(&mut prod_visited, next_p)? {
+                *prod_parent.get_mut(next_p).ok_or(WitnessLimit)? = p_u16;
+                prod_queue.push(dense_index(next_p)?).map_err(|_| WitnessLimit)?;
             }
         }
     }
 
     let mut states_explored: u16 = 0;
     let mut request_monitored: u16 = 0;
-    let mut tracking_reachable = [false; MAX_GRAPH_STATES];
-    for u in 0..n {
-        if prod_visited[u] {
+    let tracking_reachable = prod_visited.get(n..).ok_or(WitnessLimit)?;
+    for (u, state) in graph.states.iter().enumerate() {
+        if read(&prod_visited, u)? {
             states_explored = states_explored.saturating_add(1);
-            if is_request[u] {
+            if read(&is_request, u)? {
                 request_monitored = request_monitored.saturating_add(1);
             }
             if terminal_states.is_some()
-                && !is_terminal[u]
+                && !read(&is_terminal, u)?
                 && !graph.edges.iter().any(|e| {
-                    e.from == graph.states[u].id && monitored(e.kind, spec.include_cancel_edges)
+                    e.from == state.id && monitored(e.kind, spec.include_cancel_edges)
                 })
             {
-                return Err(BuchiError::DeadNonTerminalState(graph.states[u].id));
+                return Err(BuchiError::DeadNonTerminalState(state.id));
             }
-        }
-        if prod_visited[n + u] {
-            tracking_reachable[u] = true;
         }
     }
 
@@ -638,10 +627,9 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                 let FairnessRule::StrongEdge { from, label } = *rule else {
                     continue;
                 };
-                let Some(from_idx) = find_state_idx(graph.states, from) else {
-                    continue;
-                };
-                if fair_excluded[from_idx] {
+                let from_idx = find_state_idx(graph.states, from)
+                    .ok_or(BuchiError::InvalidSpecState(from))?;
+                if read(&fair_excluded, from_idx)? {
                     continue;
                 }
                 let mut rule_enabled = false;
@@ -661,19 +649,18 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                     let Some(to_idx) = find_state_idx(graph.states, to_id) else {
                         return Err(BuchiError::InvalidEdgeTarget { from, to: to_id });
                     };
-                    if attempted[to_idx] {
+                    if !mark(&mut attempted, to_idx)? {
                         continue;
                     }
-                    attempted[to_idx] = true;
                     if shortest_path_in_allowed(
                         graph, to_idx, from_idx, &fair_excluded, spec.include_cancel_edges,
-                    ).is_some() {
+                    )?.is_some() {
                         can_cycle_via_fair_edge = true;
                         break;
                     }
                 }
                 if rule_enabled && !can_cycle_via_fair_edge {
-                    fair_excluded[from_idx] = true;
+                    mark(&mut fair_excluded, from_idx)?;
                     changed = true;
                 }
             }
@@ -699,25 +686,22 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
     let mut red_stack: FixedVec<(u16, usize), MAX_GRAPH_STATES> = FixedVec::new();
 
     for root in 0..n {
-        if !tracking_reachable[root] || fair_excluded[root] || blue_visited[root] {
+        if !read(tracking_reachable, root)? || read(&fair_excluded, root)?
+            || !mark(&mut blue_visited, root)?
+        {
             continue;
         }
-        let Some(root_u16) = to_u16(root) else {
-            continue;
-        };
-        blue_visited[root] = true;
-        on_blue_stack[root] = true;
+        mark(&mut on_blue_stack, root)?;
         blue_visits = blue_visits.saturating_add(1);
-        let _ = blue_stack.push((root_u16, 0));
+        blue_stack.push((dense_index(root)?, 0)).map_err(|_| WitnessLimit)?;
 
         while let Some(&(u_u16, edge_cursor)) = blue_stack.last() {
             let u = usize::from(u_u16);
-            let u_id = graph.states[u].id;
+            let u_id = read(graph.states, u)?.id;
             let mut advanced = false;
             let mut next_cursor = edge_cursor;
 
-            while next_cursor < graph.edges.len() {
-                let edge = graph.edges[next_cursor];
+            while let Some(edge) = graph.edges.get(next_cursor) {
                 next_cursor += 1;
                 if edge.from != u_id {
                     continue;
@@ -725,22 +709,16 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                 let Some(to_id) = edge_target(edge.kind, spec.include_cancel_edges) else {
                     continue;
                 };
-                let Some(v) = find_state_idx(graph.states, to_id) else {
-                    continue;
-                };
-                if fair_excluded[v] || !tracking_reachable[v] {
+                let v = find_state_idx(graph.states, to_id)
+                    .ok_or(BuchiError::InvalidEdgeTarget { from: u_id, to: to_id })?;
+                if read(&fair_excluded, v)? || !read(tracking_reachable, v)? {
                     continue;
                 }
-                if !blue_visited[v] {
-                    if let Some(top) = blue_stack.as_mut_slice().last_mut() {
-                        top.1 = next_cursor;
-                    }
-                    blue_visited[v] = true;
-                    on_blue_stack[v] = true;
+                if mark(&mut blue_visited, v)? {
+                    blue_stack.as_mut_slice().last_mut().ok_or(WitnessLimit)?.1 = next_cursor;
+                    mark(&mut on_blue_stack, v)?;
                     blue_visits = blue_visits.saturating_add(1);
-                    if let Some(v_u16) = to_u16(v) {
-                        let _ = blue_stack.push((v_u16, 0));
-                    }
+                    blue_stack.push((dense_index(v)?, 0)).map_err(|_| WitnessLimit)?;
                     advanced = true;
                     break;
                 }
@@ -754,16 +732,15 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             // fair cycle closing on `u` (or an active Blue-stack ancestor).
             if !plant.has(BuchiPlant::SkipRedDfs) {
                 red_stack.clear();
-                let _ = red_stack.push((u_u16, 0));
+                red_stack.push((u_u16, 0)).map_err(|_| WitnessLimit)?;
 
                 while let Some(&(r_u16, r_cursor)) = red_stack.last() {
                     let r = usize::from(r_u16);
-                    let r_id = graph.states[r].id;
+                    let r_id = read(graph.states, r)?.id;
                     let mut r_advanced = false;
                     let mut r_next = r_cursor;
 
-                    while r_next < graph.edges.len() {
-                        let edge = graph.edges[r_next];
+                    while let Some(edge) = graph.edges.get(r_next) {
                         r_next += 1;
                         if edge.from != r_id {
                             continue;
@@ -771,18 +748,17 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                         let Some(to_id) = edge_target(edge.kind, spec.include_cancel_edges) else {
                             continue;
                         };
-                        let Some(v) = find_state_idx(graph.states, to_id) else {
-                            continue;
-                        };
-                        if fair_excluded[v] {
+                        let v = find_state_idx(graph.states, to_id)
+                            .ok_or(BuchiError::InvalidEdgeTarget { from: r_id, to: to_id })?;
+                        if read(&fair_excluded, v)? {
                             continue;
                         }
                         // Weak fairness justice: skip a pure self-loop `r -> r` when `r` has an
                         // escape edge; any length >= 2 cycle through `r` still closes with `r != v`.
-                        if v == r && weak_fair_escape[r] {
+                        if v == r && read(&weak_fair_escape, r)? {
                             continue;
                         }
-                        if v == u || on_blue_stack[v] {
+                        if v == u || read(&on_blue_stack, v)? {
                             let lasso = build_lasso(
                                 graph,
                                 spec,
@@ -794,15 +770,10 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                             )?;
                             return Err(BuchiError::LivenessViolation(lasso));
                         }
-                        if !red_visited[v] {
-                            if let Some(top) = red_stack.as_mut_slice().last_mut() {
-                                top.1 = r_next;
-                            }
-                            red_visited[v] = true;
+                        if mark(&mut red_visited, v)? {
+                            red_stack.as_mut_slice().last_mut().ok_or(WitnessLimit)?.1 = r_next;
                             red_visits = red_visits.saturating_add(1);
-                            if let Some(v_u16) = to_u16(v) {
-                                let _ = red_stack.push((v_u16, 0));
-                            }
+                            red_stack.push((dense_index(v)?, 0)).map_err(|_| WitnessLimit)?;
                             r_advanced = true;
                             break;
                         }
@@ -812,10 +783,10 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
                         let _ = red_stack.pop();
                     }
                 }
-                red_visited[u] = true;
+                mark(&mut red_visited, u)?;
             }
 
-            on_blue_stack[u] = false;
+            *on_blue_stack.get_mut(u).ok_or(WitnessLimit)? = false;
             let _ = blue_stack.pop();
         }
     }
@@ -836,23 +807,22 @@ fn shortest_path_in_allowed(
     goal: usize,
     excluded: &[bool; MAX_GRAPH_STATES],
     include_cancel: bool,
-) -> Option<FixedVec<usize, MAX_GRAPH_STATES>> {
-    if excluded[start] || excluded[goal] {
-        return None;
+) -> Result<Option<FixedVec<usize, MAX_GRAPH_STATES>>, BuchiError> {
+    if read(excluded, start)? || read(excluded, goal)? {
+        return Ok(None);
     }
     let mut visited = [false; MAX_GRAPH_STATES];
     let mut parent = [NONE_U16; MAX_GRAPH_STATES];
     let mut queue: FixedVec<u16, MAX_GRAPH_STATES> = FixedVec::new();
-    visited[start] = true;
-    let s_u16 = to_u16(start)?;
-    let _ = queue.push(s_u16);
+    mark(&mut visited, start)?;
+    queue.push(dense_index(start)?).map_err(|_| WitnessLimit)?;
     let mut found = start == goal;
     let mut qh = 0usize;
     while !found && qh < queue.len() {
-        let u_u16 = queue.as_slice()[qh];
+        let u_u16 = read(queue.as_slice(), qh)?;
         let u = usize::from(u_u16);
         qh += 1;
-        let u_id = graph.states[u].id;
+        let u_id = read(graph.states, u)?.id;
         for edge in graph.edges {
             if edge.from != u_id {
                 continue;
@@ -860,46 +830,37 @@ fn shortest_path_in_allowed(
             let Some(to_id) = edge_target(edge.kind, include_cancel) else {
                 continue;
             };
-            let Some(v) = find_state_idx(graph.states, to_id) else {
-                continue;
-            };
-            if excluded[v] || visited[v] {
+            let v = find_state_idx(graph.states, to_id)
+                .ok_or(BuchiError::InvalidEdgeTarget { from: u_id, to: to_id })?;
+            if read(excluded, v)? || !mark(&mut visited, v)? {
                 continue;
             }
-            visited[v] = true;
-            parent[v] = u_u16;
+            *parent.get_mut(v).ok_or(WitnessLimit)? = u_u16;
             if v == goal {
                 found = true;
                 break;
             }
-            if let Some(v_u16) = to_u16(v) {
-                let _ = queue.push(v_u16);
-            }
+            queue.push(dense_index(v)?).map_err(|_| WitnessLimit)?;
         }
     }
     if !found {
-        return None;
+        return Ok(None);
     }
     let mut rev: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
     let mut cur = goal;
-    let mut steps = 0usize;
-    while steps < MAX_GRAPH_STATES {
-        let _ = rev.push(cur);
+    loop {
+        rev.push(cur).map_err(|_| WitnessLimit)?;
         if cur == start {
             break;
         }
-        let p = parent[cur];
+        let p = read(&parent, cur)?;
         if p == NONE_U16 {
-            return None;
+            return Err(WitnessLimit);
         }
         cur = usize::from(p);
-        steps += 1;
     }
-    let mut path: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-    while let Some(node) = rev.pop() {
-        let _ = path.push(node);
-    }
-    Some(path)
+    rev.as_mut_slice().reverse();
+    Ok(Some(rev))
 }
 
 fn build_lasso(
@@ -915,19 +876,18 @@ fn build_lasso(
     // 1. Reconstruct shortest prefix from `(entry, Searching)` to `(cycle_entry, Tracking)`.
     let mut rev_prod: FixedVec<usize, PROD_CAP> = FixedVec::new();
     let mut cur = n + cycle_entry;
-    let mut steps = 0usize;
-    while steps < PROD_CAP {
-        let _ = rev_prod.push(cur);
-        let p = prod_parent[cur];
+    loop {
+        rev_prod.push(cur).map_err(|_| WitnessLimit)?;
+        let p = read(prod_parent, cur)?;
         if p == NONE_U16 {
             break;
         }
         cur = usize::from(p);
-        steps += 1;
     }
 
     let mut prefix: FixedVec<StateId, MAX_GRAPH_STATES> = FixedVec::new();
-    let mut trigger_state = graph.states[cycle_entry].id;
+    let entry_id = read(graph.states, cycle_entry)?.id;
+    let mut trigger_state = entry_id;
     let mut saw_tracking = false;
 
     // Collect deduplicated state sequence `[entry, ..., cycle_entry]`, skipping the zero-step
@@ -938,7 +898,7 @@ fn build_lasso(
         let s_idx = if in_tracking { p - n } else { p };
         if in_tracking && !saw_tracking {
             saw_tracking = true;
-            trigger_state = graph.states[s_idx].id;
+            trigger_state = read(graph.states, s_idx)?.id;
         }
         if p == n + cycle_entry {
             break;
@@ -946,24 +906,24 @@ fn build_lasso(
         if !in_tracking && rev_prod.last() == Some(&(n + p)) {
             continue;
         }
-        prefix.push(graph.states[s_idx].id).map_err(|_| BuchiError::WitnessLimit)?;
+        prefix.push(read(graph.states, s_idx)?.id).map_err(|_| WitnessLimit)?;
     }
 
     // 2. Extract shortest base cycle starting and ending at `cycle_entry` inside `!fair_excluded`.
     let mut cycle_indices: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-    let entry_id = graph.states[cycle_entry].id;
 
     // Check length-1 self-loop first when permitted by weak fairness.
-    let self_loop_allowed = !weak_fair_escape[cycle_entry]
+    let weak_escape = read(weak_fair_escape, cycle_entry)?;
+    let self_loop_allowed = !weak_escape
         && has_monitored_edge(graph, entry_id, entry_id, spec.include_cancel_edges);
     if self_loop_allowed {
-        let _ = cycle_indices.push(cycle_entry);
+        cycle_indices.push(cycle_entry).map_err(|_| WitnessLimit)?;
     } else {
         // BFS from every non-excluded neighbor `w` of `cycle_entry` back to `cycle_entry`.
         let mut visited = [false; MAX_GRAPH_STATES];
         let mut parent = [NONE_U16; MAX_GRAPH_STATES];
         let mut queue: FixedVec<u16, MAX_GRAPH_STATES> = FixedVec::new();
-        let entry_u16 = to_u16(cycle_entry).ok_or(BuchiError::WitnessLimit)?;
+        let entry_u16 = dense_index(cycle_entry)?;
 
         for edge in graph.edges {
             if edge.from != entry_id {
@@ -972,28 +932,24 @@ fn build_lasso(
             let Some(to_id) = edge_target(edge.kind, spec.include_cancel_edges) else {
                 continue;
             };
-            let Some(w) = find_state_idx(graph.states, to_id) else {
-                continue;
-            };
-            if fair_excluded[w] || (w == cycle_entry && weak_fair_escape[cycle_entry]) {
+            let w = find_state_idx(graph.states, to_id)
+                .ok_or(BuchiError::InvalidEdgeTarget { from: entry_id, to: to_id })?;
+            if read(fair_excluded, w)? || (w == cycle_entry && weak_escape) {
                 continue;
             }
-            if !visited[w] {
-                visited[w] = true;
-                parent[w] = entry_u16;
-                if let Some(w_u16) = to_u16(w) {
-                    let _ = queue.push(w_u16);
-                }
+            if mark(&mut visited, w)? {
+                *parent.get_mut(w).ok_or(WitnessLimit)? = entry_u16;
+                queue.push(dense_index(w)?).map_err(|_| WitnessLimit)?;
             }
         }
 
         let mut hit_prev: Option<usize> = None;
         let mut qh = 0usize;
         while hit_prev.is_none() && qh < queue.len() {
-            let u_u16 = queue.as_slice()[qh];
+            let u_u16 = read(queue.as_slice(), qh)?;
             let u = usize::from(u_u16);
             qh += 1;
-            let u_id = graph.states[u].id;
+            let u_id = read(graph.states, u)?.id;
             for edge in graph.edges {
                 if edge.from != u_id {
                     continue;
@@ -1001,47 +957,31 @@ fn build_lasso(
                 let Some(to_id) = edge_target(edge.kind, spec.include_cancel_edges) else {
                     continue;
                 };
-                let Some(v) = find_state_idx(graph.states, to_id) else {
-                    continue;
-                };
-                if fair_excluded[v] {
+                let v = find_state_idx(graph.states, to_id)
+                    .ok_or(BuchiError::InvalidEdgeTarget { from: u_id, to: to_id })?;
+                if read(fair_excluded, v)? {
                     continue;
                 }
                 if v == cycle_entry {
                     hit_prev = Some(u);
                     break;
                 }
-                if !visited[v] {
-                    visited[v] = true;
-                    parent[v] = u_u16;
-                    if let Some(v_u16) = to_u16(v) {
-                        let _ = queue.push(v_u16);
-                    }
+                if mark(&mut visited, v)? {
+                    *parent.get_mut(v).ok_or(WitnessLimit)? = u_u16;
+                    queue.push(dense_index(v)?).map_err(|_| WitnessLimit)?;
                 }
             }
         }
 
-        if let Some(mut cur_node) = hit_prev {
-            let mut rev_cyc: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
-            let mut guard = 0usize;
-            while guard < MAX_GRAPH_STATES {
-                let _ = rev_cyc.push(cur_node);
-                if cur_node == cycle_entry {
-                    break;
-                }
-                let p = parent[cur_node];
-                if p == NONE_U16 {
-                    break;
-                }
-                cur_node = usize::from(p);
-                guard += 1;
+        let mut cur_node = hit_prev.ok_or(WitnessLimit)?;
+        loop {
+            cycle_indices.push(cur_node).map_err(|_| WitnessLimit)?;
+            if cur_node == cycle_entry {
+                break;
             }
-            while let Some(idx) = rev_cyc.pop() {
-                let _ = cycle_indices.push(idx);
-            }
-        } else {
-            return Err(BuchiError::WitnessLimit);
+            cur_node = usize::from(read(&parent, cur_node)?);
         }
+        cycle_indices.as_mut_slice().reverse();
     }
 
     // A detour may introduce sources whose rules appeared earlier. Each splice preserves
@@ -1056,7 +996,9 @@ fn build_lasso(
                 continue;
             };
             let nodes = cycle_indices.as_slice();
-            let Some(pos) = nodes.iter().position(|&idx| graph.states[idx].id == from) else {
+            let source = find_state_idx(graph.states, from)
+                .ok_or(BuchiError::InvalidSpecState(from))?;
+            let Some(pos) = nodes.iter().position(|&idx| idx == source) else {
                 continue;
             };
             let mut detour = None;
@@ -1072,20 +1014,17 @@ fn build_lasso(
                 let Some(target) = find_state_idx(graph.states, to) else {
                     return Err(BuchiError::InvalidEdgeTarget { from, to });
                 };
-                if attempted[target] {
+                if !mark(&mut attempted, target)? {
                     continue;
                 }
-                attempted[target] = true;
-                if nodes.iter().enumerate().any(|(i, &idx)| {
-                    idx == nodes[pos] && nodes[(i + 1) % nodes.len()] == target
-                }) {
+                if cycle_edges(nodes).any(|(&a, &b)| a == source && b == target) {
                     taken = true;
                     break;
                 }
                 if detour.is_none() {
                     detour = shortest_path_in_allowed(
-                        graph, target, nodes[pos], fair_excluded, spec.include_cancel_edges,
-                    );
+                        graph, target, source, fair_excluded, spec.include_cancel_edges,
+                    )?;
                 }
             }
             if taken {
@@ -1094,10 +1033,10 @@ fn build_lasso(
             if let Some(path) = detour {
                 let mut rebuilt: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
                 for (i, &node) in nodes.iter().enumerate() {
-                    rebuilt.push(node).map_err(|_| BuchiError::WitnessLimit)?;
+                    rebuilt.push(node).map_err(|_| WitnessLimit)?;
                     if i == pos {
                         for &step in path.as_slice() {
-                            rebuilt.push(step).map_err(|_| BuchiError::WitnessLimit)?;
+                            rebuilt.push(step).map_err(|_| WitnessLimit)?;
                         }
                     }
                 }
@@ -1111,7 +1050,7 @@ fn build_lasso(
 
     let mut cycle: FixedVec<StateId, MAX_GRAPH_STATES> = FixedVec::new();
     for &idx in cycle_indices.as_slice() {
-        cycle.push(graph.states[idx].id).map_err(|_| BuchiError::WitnessLimit)?;
+        cycle.push(read(graph.states, idx)?.id).map_err(|_| WitnessLimit)?;
     }
 
     Ok(LassoCounterexample { trigger_state, prefix, cycle })

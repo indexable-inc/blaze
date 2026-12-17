@@ -356,7 +356,7 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
     };
 
     let mut pin = (!args.pin.is_empty()).then(|| args.pin.clone());
-    let mut puts = Vec::with_capacity(paths.len());
+    let mut puts = Vec::with_capacity(paths.len().min(4096));
     for path in paths {
         let name = path
             .file_name()
@@ -950,6 +950,11 @@ fn selftest() -> Result<(), String> {
     write("B3SUMS", b3.as_bytes())?;
     write("unrelated.tar.gz", b"")?;
     let release = planned(&args)?;
+    let [_, _, darwin, darwin_sha, windows, windows_gz_sha, windows_sha, linux, _, archive, release_sysroot] =
+        release.as_slice()
+    else {
+        return Err(format!("expected 11 release uploads, got {}", release.len()));
+    };
     expect(
         SCRIPT,
         keys(&release)
@@ -967,19 +972,19 @@ fn selftest() -> Result<(), String> {
                 "v0.2/sysroot-v0.2-aarch64-apple-darwin.bzex01",
             ]
             && release.iter().all(|put| put.cache == IMMUTABLE)
-            && release[2].content_type == "application/gzip"
-            && release[3].content_type == "text/plain"
-            && release[4].content_type == "application/gzip"
-            && release[5].content_type == "text/plain"
-            && release[6].content_type == "text/plain"
-            && release[7].content_type == "application/gzip"
-            && release[9].content_type == "application/x-xz"
-            && release[10].content_type == "application/octet-stream",
+            && darwin.content_type == "application/gzip"
+            && darwin_sha.content_type == "text/plain"
+            && windows.content_type == "application/gzip"
+            && windows_gz_sha.content_type == "text/plain"
+            && windows_sha.content_type == "text/plain"
+            && linux.content_type == "application/gzip"
+            && archive.content_type == "application/x-xz"
+            && release_sysroot.content_type == "application/octet-stream",
         "release keys, cache policy, and media types",
     );
     expect(
         SCRIPT,
-        upload_hash(&release[2], io::sink())? == payload_hash,
+        upload_hash(darwin, io::sink())? == payload_hash,
         "streaming file digest matches the AWS example payload",
     );
     // The signed CI manifest also covers the provenance, library and sidecars.
@@ -1016,22 +1021,26 @@ fn selftest() -> Result<(), String> {
         canary_only: false,
     };
     let sysroot_puts = planned(&sysroot_args)?;
+    let [pinned_sysroot] = sysroot_puts.as_slice() else {
+        return Err(format!("expected one pinned sysroot upload, got {}", sysroot_puts.len()));
+    };
     expect(
         SCRIPT,
         keys(&sysroot_puts) == [format!("sysroot/{digest}/sysroot-aarch64-apple-darwin.bzex01")]
-            && sysroot_puts[0].cache == FRESH
-            && sysroot_puts[0].content_type == "application/octet-stream",
+            && pinned_sysroot.cache == FRESH
+            && pinned_sysroot.content_type == "application/octet-stream",
         "pinned sysroot R2 object key, header verification, and cache policy",
     );
     expect(
         SCRIPT,
-        upload_hash(&release[10], io::sink())? == upload_hash(&sysroot_puts[0], io::sink())?,
+        upload_hash(release_sysroot, io::sink())? == upload_hash(pinned_sysroot, io::sink())?,
         "both sysroot keys sign the validated file",
     );
     let mut fake_bzex01 = bundle.as_slice().to_vec();
-    fake_bzex01[24] ^= 1; // Corrupt the manifest root without changing the file size.
+    // Corrupt the manifest root without changing the file size.
+    *fake_bzex01.get_mut(24).ok_or("missing selftest manifest root")? ^= 1;
     write(sysroot, &fake_bzex01)?;
-    for put in [&release[10], &sysroot_puts[0]] {
+    for put in [release_sysroot, pinned_sysroot] {
         expect(SCRIPT, upload_hash(put, io::sink()).is_err(), "reject a same-size sysroot replacement");
     }
     for mode in [&args, &sysroot_args] {
@@ -1041,7 +1050,7 @@ fn selftest() -> Result<(), String> {
             "reject a corrupt manifest root",
         );
     }
-    fake_bzex01[24] ^= 1;
+    *fake_bzex01.get_mut(24).ok_or("missing selftest manifest root")? ^= 1;
     fake_bzex01.push(0);
     write(sysroot, &fake_bzex01)?;
     for mode in [&args, &sysroot_args] {
@@ -1058,9 +1067,11 @@ fn selftest() -> Result<(), String> {
         planned(&wrong_pin_args).is_err_and(|e| e.contains("disagrees with requested pin")),
         "refuse uploading sysroot bundle whose BZEX01 header pin disagrees",
     );
-    fake_bzex01[8..12].copy_from_slice(&1u32.to_le_bytes());
-    fake_bzex01[16..24].copy_from_slice(&264u64.to_le_bytes()); // Fixed contract plus one row.
-    write(sysroot, &fake_bzex01[..BUNDLE_HEADER_LEN])?;
+    let header = fake_bzex01.get_mut(..BUNDLE_HEADER_LEN).ok_or("short selftest BZEX01 header")?;
+    header.get_mut(8..12).ok_or("missing segment count")?.copy_from_slice(&1u32.to_le_bytes());
+    // Fixed contract plus one row.
+    header.get_mut(16..24).ok_or("missing bundle length")?.copy_from_slice(&264u64.to_le_bytes());
+    write(sysroot, header)?;
     expect(
         SCRIPT,
         planned(&Args { pin: digest, ..wrong_pin_args }).is_err_and(|e| e.contains("BZEX01")),
@@ -1090,7 +1101,8 @@ fn selftest() -> Result<(), String> {
     let puts = planned(&args)?;
     expect(
         SCRIPT,
-        keys(&puts) == [format!("native/{archive_name}")] && puts[0].cache == IMMUTABLE,
+        keys(&puts) == [format!("native/{archive_name}")]
+            && puts.first().is_some_and(|put| put.cache == IMMUTABLE),
         "recursive native lookup and immutable key",
     );
     args.dir = native.join("nested/..").display().to_string();
@@ -1126,6 +1138,9 @@ fn selftest() -> Result<(), String> {
     write("stable", b"0.2\n")?;
     write("canary", b"0.20261207.1\n")?;
     let channels = planned(&args)?;
+    let [_, stable] = channels.as_slice() else {
+        return Err(format!("expected two channel uploads, got {}", channels.len()));
+    };
     expect(
         SCRIPT,
         keys(&channels) == ["channels/canary", "channels/stable"]
@@ -1133,7 +1148,7 @@ fn selftest() -> Result<(), String> {
         "sorted channel keys with a short cache lifetime",
     );
     write("stable", b"0.3\n")?;
-    expect(SCRIPT, upload_hash(&channels[1], io::sink()).is_err(), "reject a same-size channel replacement");
+    expect(SCRIPT, upload_hash(stable, io::sink()).is_err(), "reject a same-size channel replacement");
     fs::remove_file(path.join("stable")).map_err(|e| e.to_string())?;
     args.canary_only = true;
     expect(SCRIPT, keys(&planned(&args)?) == ["channels/canary"], "canary-only without stable");

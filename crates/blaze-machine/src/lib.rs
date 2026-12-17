@@ -435,7 +435,9 @@ impl<R, const CAP: usize> Batch<R, CAP> {
     /// Maximum requests with distinct, representable [`BatchReady::index`] values.
     #[inline]
     pub const fn cap(&self) -> usize {
-        let slots = (u16::MAX as usize).saturating_add(1);
+        let Some(slots) = 1usize.checked_shl(u16::BITS) else {
+            return CAP;
+        };
         if CAP < slots { CAP } else { slots }
     }
 
@@ -736,11 +738,11 @@ pub enum DoStatus {
 /// Returns `None` on an unrecognized status code or a point ordinal past `u32::MAX`.
 #[inline]
 pub const fn decode_do_status(status: u64, point: u64) -> Option<DoStatus> {
-    if point > u32::MAX as u64 {
+    let [a, b, c, d, 0, 0, 0, 0] = point.to_le_bytes() else {
         return None;
-    }
+    };
     match status {
-        DO_STATUS_ASK => Some(DoStatus::Ask { point: point as u32 }),
+        DO_STATUS_ASK => Some(DoStatus::Ask { point: u32::from_le_bytes([a, b, c, d]) }),
         DO_STATUS_DONE => Some(DoStatus::Done),
         _ => None,
     }

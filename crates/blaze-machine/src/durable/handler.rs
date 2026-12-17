@@ -260,13 +260,13 @@ where
                 journal.append(Req::ANS_SCHEMA_HASH, JournalKind::Answer, encoded(&buf, len)?)?;
             }
             Perform::Stopped(stopped) => {
-                let mut ev = [0u8; 13];
-                ev[0] = match stopped.reason {
+                let tag = match stopped.reason {
                     CancelReason::Cancelled => 0,
                     CancelReason::Deadline => 1,
                 };
-                ev[1..9].copy_from_slice(&stopped.grace.max_ns.to_le_bytes());
-                ev[9..13].copy_from_slice(&stopped.grace.max_steps.to_le_bytes());
+                let [a, b, c, d, e, f, g, h] = stopped.grace.max_ns.to_le_bytes();
+                let [i, j, k, l] = stopped.grace.max_steps.to_le_bytes();
+                let ev = [tag, a, b, c, d, e, f, g, h, i, j, k, l];
                 journal.append(stop_schema(), JournalKind::Event, &ev)?;
             }
         }

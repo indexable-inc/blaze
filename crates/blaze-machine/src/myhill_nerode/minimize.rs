@@ -1,7 +1,7 @@
 //! Hopcroft refinement and canonical quotient construction.
 
 use super::{
-    IndexedGraph, MAX_MINIMIZE_EDGES, MinimizeError, MinimizePlant, MinimizedMachine,
+    INVALID_METADATA, IndexedGraph, MAX_MINIMIZE_EDGES, MinimizeError, MinimizePlant, MinimizedMachine,
     MinimizedMachineGraph, NONE_U16, StateEquivalenceMap, StateMappingEntry,
     UnverifiedMinimization, to_u16, verify_minimality_with_terminals,
 };
@@ -79,7 +79,6 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
 ) -> Result<UnverifiedMinimization, MinimizeError> {
     let index = IndexedGraph::new(graph, terminal_states)?;
     let reach_to_orig = index.order.as_slice();
-    let entry_orig = reach_to_orig[0];
     let r_count = reach_to_orig.len();
     let orig_to_reach = &index.rank;
 
@@ -92,12 +91,12 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let mut deterministic = true;
     for &u_orig in reach_to_orig {
         let first_edge = dense_edges.len();
-        let u = orig_to_reach[u_orig];
-        for &row in index.outgoing(u_orig) {
+        let u = *orig_to_reach.get(u_orig).ok_or(INVALID_METADATA)?;
+        for &row in index.outgoing(u_orig)? {
             let i = usize::from(row);
-            let Some(v_orig) = index.target[i] else { continue };
-            let edge = graph.edges[i];
-            let v = orig_to_reach[v_orig];
+            let Some(v_orig) = *index.target.get(i).ok_or(INVALID_METADATA)? else { continue };
+            let edge = graph.edges.get(i).ok_or(INVALID_METADATA)?;
+            let v = *orig_to_reach.get(v_orig).ok_or(INVALID_METADATA)?;
             let is_cancel_cleanup = matches!(edge.kind, EdgeKind::CancelCleanup { .. });
             let Some(sym) = intern_symbol(
                 &mut symbols,
@@ -109,7 +108,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                 });
             };
             let de = DenseEdge { from: u, to: v, sym };
-            let row_edges = &dense_edges.as_slice()[first_edge..];
+            let row_edges = dense_edges.as_slice().get(first_edge..).ok_or(INVALID_METADATA)?;
             if row_edges.contains(&de) {
                 continue;
             }
@@ -129,82 +128,69 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     // Pass 3: Initial partition P_0 by `(loop_state, terminal_obs_set, enabled_symbols)`.
     // -----------------------------------------------------------------------
     let initial = [0u16; MAX_GRAPH_STATES];
-    let mut init_class = [0u16; MAX_GRAPH_STATES];
-    let mut class_rep = [0u16; MAX_GRAPH_STATES];
-    let mut num_blocks: usize = 0;
+    let mut block_of = [0u16; MAX_GRAPH_STATES];
+    let mut class_rep: FixedVec<usize, MAX_GRAPH_STATES> = FixedVec::new();
+    let mut block_counts = [0usize; MAX_GRAPH_STATES];
 
-    for u in 0..r_count {
-        let u_orig = reach_to_orig[u];
+    for (&u_orig, class) in reach_to_orig.iter().zip(&mut block_of) {
         let mut found_block = None;
-        for b in 0..num_blocks {
-            let rep_reach = usize::from(class_rep[b]);
-            let rep_orig = reach_to_orig[rep_reach];
-            if index.same_signature(u_orig, rep_orig, &initial) {
+        for (b, &rep_orig) in class_rep.as_slice().iter().enumerate() {
+            if index.same_signature(u_orig, rep_orig, &initial)? {
                 found_block = Some(b);
                 break;
             }
         }
-        let b_idx = match found_block {
+        let b = match found_block {
             Some(b) => b,
             None => {
-                let b = num_blocks;
-                class_rep[b] = to_u16(u).expect("bounded index");
-                num_blocks += 1;
+                let b = class_rep.len();
+                class_rep.push(u_orig).map_err(|_| INVALID_METADATA)?;
                 b
             }
         };
-        init_class[u] = to_u16(b_idx).expect("bounded index");
+        *class = to_u16(b).ok_or(INVALID_METADATA)?;
+        *block_counts.get_mut(b).ok_or(INVALID_METADATA)? += 1;
     }
 
-    // Build Valmari/Hopcroft O(1)-move refinable partition (`elem`, `loc`, `first`, `past`, `block_of`).
-    let mut block_counts = [0usize; MAX_GRAPH_STATES];
-    for u in 0..r_count {
-        block_counts[usize::from(init_class[u])] += 1;
-    }
-
-    let mut first = [0usize; MAX_GRAPH_STATES];
-    let mut past = [0usize; MAX_GRAPH_STATES];
+    // Each block occupies one half-open range in the permutation of reachable states.
+    let mut num_blocks = class_rep.len();
+    let mut bounds = [(0usize, 0usize); MAX_GRAPH_STATES];
     let mut cursor = [0usize; MAX_GRAPH_STATES];
     let mut offset = 0usize;
-    for b in 0..num_blocks {
-        first[b] = offset;
-        cursor[b] = offset;
-        offset += block_counts[b];
-        past[b] = offset;
+    let blocks = bounds.iter_mut().zip(&mut cursor).zip(block_counts);
+    for ((range, next), count) in blocks.take(num_blocks) {
+        *next = offset;
+        *range = (offset, offset + count);
+        offset += count;
     }
 
     let mut elem = [0u16; MAX_GRAPH_STATES];
     let mut loc = [0usize; MAX_GRAPH_STATES];
-    let mut block_of = [0u16; MAX_GRAPH_STATES];
-    for u in 0..r_count {
-        let b = usize::from(init_class[u]);
-        let pos = cursor[b];
-        cursor[b] += 1;
-        elem[pos] = to_u16(u).expect("bounded index");
-        loc[u] = pos;
-        block_of[u] = init_class[u];
+    for (u, (&block, location)) in block_of.iter().zip(&mut loc).take(r_count).enumerate() {
+        let next = cursor.get_mut(usize::from(block)).ok_or(INVALID_METADATA)?;
+        *elem.get_mut(*next).ok_or(INVALID_METADATA)? = to_u16(u).ok_or(INVALID_METADATA)?;
+        *location = *next;
+        *next += 1;
     }
 
     // -----------------------------------------------------------------------
     // Pass 4: Build reverse CSR adjacency list for O(deg_in(C)) splitter refinement.
     // -----------------------------------------------------------------------
-    let m = dense_edges.len();
     let mut rev_start = [0usize; MAX_GRAPH_STATES + 1];
     for e in dense_edges.as_slice() {
-        rev_start[usize::from(e.to) + 1] += 1;
+        *rev_start.get_mut(usize::from(e.to) + 1).ok_or(INVALID_METADATA)? += 1;
     }
-    for v in 0..r_count {
-        rev_start[v + 1] += rev_start[v];
+    let mut total = 0;
+    for end in rev_start.iter_mut().skip(1).take(r_count) {
+        total += *end;
+        *end = total;
     }
     let mut rev_fill = rev_start;
-    let mut rev_src = [0u16; MAX_MINIMIZE_EDGES];
-    let mut rev_sym = [0u16; MAX_MINIMIZE_EDGES];
+    let mut incoming = [(0u16, 0u16); MAX_MINIMIZE_EDGES];
     for e in dense_edges.as_slice() {
-        let v = usize::from(e.to);
-        let pos = rev_fill[v];
-        rev_fill[v] += 1;
-        rev_src[pos] = e.from;
-        rev_sym[pos] = e.sym;
+        let next = rev_fill.get_mut(usize::from(e.to)).ok_or(INVALID_METADATA)?;
+        *incoming.get_mut(*next).ok_or(INVALID_METADATA)? = (e.from, e.sym);
+        *next += 1;
     }
 
     // -----------------------------------------------------------------------
@@ -219,59 +205,49 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         // Push all initial blocks into the splitter worklist (for deterministic graphs, skipping
         // the single largest block is also sound; pushing all initial blocks is uniform and
         // preserves O((n + m) log n)).
-        for b in 0..num_blocks {
-            if let Some(b_u16) = to_u16(b) {
-                let _ = worklist.push(b_u16);
-                in_worklist[b] = true;
-            }
+        for (b, queued) in in_worklist.iter_mut().take(num_blocks).enumerate() {
+            worklist.push(to_u16(b).ok_or(INVALID_METADATA)?).map_err(|_| INVALID_METADATA)?;
+            *queued = true;
         }
 
-        // Per-splitter symbol grouping lists (`sym_head`, `list_src`, `list_next`).
+        // Each symbol heads a linked list of (source, next) pairs.
         let mut sym_head = [NONE_U16; MAX_MINIMIZE_EDGES];
-        let mut list_src = [0u16; MAX_MINIMIZE_EDGES];
-        let mut list_next = [NONE_U16; MAX_MINIMIZE_EDGES];
+        let mut nodes: FixedVec<(u16, u16), MAX_MINIMIZE_EDGES> = FixedVec::new();
         let mut touched_syms: FixedVec<u16, MAX_MINIMIZE_EDGES> = FixedVec::new();
 
         // Per-symbol deduplication epoch + touched-block tracking.
         let mut seen_epoch = [0u32; MAX_GRAPH_STATES];
         let mut epoch: u32 = 0;
-        let mut in_touched_blocks = [false; MAX_GRAPH_STATES];
-        let mut split_pos = [0usize; MAX_GRAPH_STATES];
+        let mut split_pos = [None; MAX_GRAPH_STATES];
         let mut touched_blocks: FixedVec<u16, MAX_GRAPH_STATES> = FixedVec::new();
 
         // Initially <= r_count entries. Every push thereafter requires a strict
         // split, with at most two pushes per split and fewer than r_count splits.
         while let Some(c_u16) = worklist.pop() {
             let c = usize::from(c_u16);
-            in_worklist[c] = false;
+            *in_worklist.get_mut(c).ok_or(INVALID_METADATA)? = false;
 
-            // Gather all incoming edges `(u, sym)` into states `v in C`, grouped by `sym`.
-            let c_first = first[c];
-            let c_past = past[c];
-            let mut list_len: usize = 0;
+            // Gather all incoming edges (u, sym) into states v in C, grouped by symbol.
+            let &(start, end) = bounds.get(c).ok_or(INVALID_METADATA)?;
+            nodes.clear();
             touched_syms.clear();
-
-            for pos in c_first..c_past {
-                let v = usize::from(elem[pos]);
-                let e_start = rev_start[v];
-                let e_end = rev_start[v + 1];
-                for e_idx in e_start..e_end {
-                    let sym = usize::from(rev_sym[e_idx]);
-                    if sym_head[sym] == NONE_U16 {
-                        let _ = touched_syms.push(rev_sym[e_idx]);
+            for &v in elem.get(start..end).ok_or(INVALID_METADATA)? {
+                let v = usize::from(v);
+                let start = *rev_start.get(v).ok_or(INVALID_METADATA)?;
+                let end = *rev_fill.get(v).ok_or(INVALID_METADATA)?;
+                for &(src, sym) in incoming.get(start..end).ok_or(INVALID_METADATA)? {
+                    let head = sym_head.get_mut(usize::from(sym)).ok_or(INVALID_METADATA)?;
+                    if *head == NONE_U16 {
+                        touched_syms.push(sym).map_err(|_| INVALID_METADATA)?;
                     }
-                    if list_len < m {
-                        list_src[list_len] = rev_src[e_idx];
-                        list_next[list_len] = sym_head[sym];
-                        sym_head[sym] = to_u16(list_len).expect("bounded index");
-                        list_len += 1;
-                    }
+                    let node = to_u16(nodes.len()).ok_or(INVALID_METADATA)?;
+                    nodes.push((src, *head)).map_err(|_| INVALID_METADATA)?;
+                    *head = node;
                 }
             }
 
-            // Refine blocks against `(C, sym)` for each symbol that actually enters `C`.
-            for &sym_u16 in touched_syms.as_slice() {
-                let sym = usize::from(sym_u16);
+            // Refine blocks against (C, sym) for each symbol that actually enters C.
+            for &sym in touched_syms.as_slice() {
                 epoch = epoch.wrapping_add(1);
                 if epoch == 0 {
                     seen_epoch = [0u32; MAX_GRAPH_STATES];
@@ -279,202 +255,166 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                 }
                 touched_blocks.clear();
 
-                let mut cur = sym_head[sym];
+                let head = sym_head.get_mut(usize::from(sym)).ok_or(INVALID_METADATA)?;
+                let mut cur = core::mem::replace(head, NONE_U16);
                 while cur != NONE_U16 {
-                    let node_idx = usize::from(cur);
-                    let u_u16 = list_src[node_idx];
-                    let u = usize::from(u_u16);
-                    cur = list_next[node_idx];
-
-                    if seen_epoch[u] == epoch {
+                    let &(source, next) =
+                        nodes.as_slice().get(usize::from(cur)).ok_or(INVALID_METADATA)?;
+                    cur = next;
+                    let u = usize::from(source);
+                    let seen = seen_epoch.get_mut(u).ok_or(INVALID_METADATA)?;
+                    if *seen == epoch {
                         continue;
                     }
-                    seen_epoch[u] = epoch;
+                    *seen = epoch;
 
-                    let b_u16 = block_of[u];
-                    let b = usize::from(b_u16);
-                    if !in_touched_blocks[b] {
-                        in_touched_blocks[b] = true;
-                        split_pos[b] = first[b];
-                        let _ = touched_blocks.push(b_u16);
+                    let block = *block_of.get(u).ok_or(INVALID_METADATA)?;
+                    let b = usize::from(block);
+                    let split = split_pos.get_mut(b).ok_or(INVALID_METADATA)?;
+                    if split.is_none() {
+                        touched_blocks.push(block).map_err(|_| INVALID_METADATA)?;
                     }
+                    let target = split.get_or_insert(bounds.get(b).ok_or(INVALID_METADATA)?.0);
 
-                    // Move `u` into the hit prefix `[first[b], split_pos[b])` in O(1).
-                    let target_pos = split_pos[b];
-                    let cur_pos = loc[u];
-                    if cur_pos != target_pos {
-                        let swapped_u = elem[target_pos];
-                        elem[target_pos] = u_u16;
-                        elem[cur_pos] = swapped_u;
-                        loc[u] = target_pos;
-                        loc[usize::from(swapped_u)] = cur_pos;
+                    // Move u into the hit prefix in O(1) and update both inverse positions.
+                    let pos = *loc.get(u).ok_or(INVALID_METADATA)?;
+                    if pos != *target {
+                        let dest = elem.get_mut(*target).ok_or(INVALID_METADATA)?;
+                        let swapped = core::mem::replace(dest, source);
+                        *elem.get_mut(pos).ok_or(INVALID_METADATA)? = swapped;
+                        *loc.get_mut(u).ok_or(INVALID_METADATA)? = *target;
+                        *loc.get_mut(usize::from(swapped)).ok_or(INVALID_METADATA)? = pos;
                     }
-                    split_pos[b] += 1;
+                    *target += 1;
                 }
 
-                // Commit every strict split `first[b] < split_pos[b] < past[b]`.
-                for &b_u16 in touched_blocks.as_slice() {
-                    let b = usize::from(b_u16);
-                    in_touched_blocks[b] = false;
-                    let b_first = first[b];
-                    let b_past = past[b];
-                    let hit_end = split_pos[b];
-
-                    if hit_end <= b_first || hit_end >= b_past {
+                // Commit strict splits only.
+                for &block in touched_blocks.as_slice() {
+                    let b = usize::from(block);
+                    let range = bounds.get_mut(b).ok_or(INVALID_METADATA)?;
+                    let (start, end) = *range;
+                    let split = split_pos.get_mut(b).ok_or(INVALID_METADATA)?;
+                    let hit_end = split.take().ok_or(INVALID_METADATA)?;
+                    if hit_end == end {
                         continue;
                     }
-
-                    let left_len = hit_end - b_first;
-                    let right_len = b_past - hit_end;
+                    if hit_end <= start || hit_end > end {
+                        return Err(INVALID_METADATA);
+                    }
                     let new_b = num_blocks;
-                    if new_b >= MAX_GRAPH_STATES {
-                        continue;
-                    }
-                    let Some(new_b_u16) = to_u16(new_b) else {
-                        continue;
-                    };
+                    let new_id = to_u16(new_b).ok_or(INVALID_METADATA)?;
                     num_blocks += 1;
-                    refinement_splits = refinement_splits.saturating_add(1);
+                    refinement_splits = refinement_splits.checked_add(1).ok_or(INVALID_METADATA)?;
 
-                    // Assign the smaller half to `new_b` so `block_of` updates touch O(n log n)
+                    // Assign the smaller half to new_b so block_of updates touch O(n log n)
                     // elements total across the entire refinement run.
-                    if left_len <= right_len {
-                        first[new_b] = b_first;
-                        past[new_b] = hit_end;
-                        first[b] = hit_end;
+                    let (lo, hi) = if hit_end - start <= end - hit_end {
+                        range.0 = hit_end;
+                        (start, hit_end)
                     } else {
-                        first[new_b] = hit_end;
-                        past[new_b] = b_past;
-                        past[b] = hit_end;
+                        range.1 = hit_end;
+                        (hit_end, end)
+                    };
+                    *bounds.get_mut(new_b).ok_or(INVALID_METADATA)? = (lo, hi);
+                    for &u in elem.get(lo..hi).ok_or(INVALID_METADATA)? {
+                        *block_of.get_mut(usize::from(u)).ok_or(INVALID_METADATA)? = new_id;
                     }
 
-                    for pos in first[new_b]..past[new_b] {
-                        block_of[usize::from(elem[pos])] = new_b_u16;
-                    }
-
-                    // Hopcroft smaller-half worklist rule (and both halves for non-deterministic
-                    // LTS to guarantee exact strong bisimulation).
-                    if !in_worklist[new_b] {
-                        let _ = worklist.push(new_b_u16);
-                        in_worklist[new_b] = true;
-                    }
-                    if !deterministic && !in_worklist[b] {
-                        let _ = worklist.push(b_u16);
-                        in_worklist[b] = true;
+                    // Hopcroft smaller-half worklist rule (both halves for non-deterministic LTS).
+                    worklist.push(new_id).map_err(|_| INVALID_METADATA)?;
+                    *in_worklist.get_mut(new_b).ok_or(INVALID_METADATA)? = true;
+                    let queued = in_worklist.get_mut(b).ok_or(INVALID_METADATA)?;
+                    if !deterministic && !*queued {
+                        worklist.push(block).map_err(|_| INVALID_METADATA)?;
+                        *queued = true;
                     }
                 }
-
-                sym_head[sym] = NONE_U16;
             }
         }
     }
 
+    let classes = block_of.get_mut(..r_count).ok_or(INVALID_METADATA)?;
     // Optional planted bug: corrupt the quotient by merging two distinct classes.
     if plant.has(MinimizePlant::CorruptMerge) && num_blocks >= 2 {
-        let victim = to_u16(num_blocks - 1).expect("bounded index");
-        let target = to_u16(num_blocks - 2).expect("bounded index");
-        for u in 0..r_count {
-            if block_of[u] == victim {
-                block_of[u] = target;
+        let victim = to_u16(num_blocks - 1).ok_or(INVALID_METADATA)?;
+        let target = to_u16(num_blocks - 2).ok_or(INVALID_METADATA)?;
+        for class in classes.iter_mut() {
+            if *class == victim {
+                *class = target;
             }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Pass 6: Canonical BFS-order class numbering starting from `entry` (`StateId(0)`).
+    // Pass 6: Canonical BFS-order class numbering starting from entry (StateId(0)).
     // -----------------------------------------------------------------------
     let mut old_to_canon = [NONE_U16; MAX_GRAPH_STATES];
-    let mut canon_rep_orig = [0usize; MAX_GRAPH_STATES];
-    let mut canon_count: usize = 0;
-
-    for u in 0..r_count {
-        let old_b = usize::from(block_of[u]);
-        if old_to_canon[old_b] == NONE_U16 {
-            let Some(cid) = to_u16(canon_count) else {
-                return Err(MinimizeError::TooManyStates {
-                    count: canon_count,
-                    max: MAX_GRAPH_STATES,
-                });
-            };
-            old_to_canon[old_b] = cid;
-            canon_rep_orig[canon_count] = reach_to_orig[u];
-            canon_count += 1;
+    class_rep.clear();
+    let reps = &mut class_rep;
+    for (class, &orig) in classes.iter_mut().zip(reach_to_orig) {
+        let canon = old_to_canon.get_mut(usize::from(*class)).ok_or(INVALID_METADATA)?;
+        if *canon == NONE_U16 {
+            *canon = to_u16(reps.len()).ok_or(INVALID_METADATA)?;
+            reps.push(orig).map_err(|_| INVALID_METADATA)?;
         }
-    }
-
-    let mut reach_canon = [0u16; MAX_GRAPH_STATES];
-    for u in 0..r_count {
-        reach_canon[u] = old_to_canon[usize::from(block_of[u])];
+        *class = *canon;
     }
 
     // Optional planted bug: split a class with >= 2 members into two identical duplicate classes
     // (preserves bisimulation soundness while breaking minimality).
-    if plant.has(MinimizePlant::SplitEquivalent) && canon_count < MAX_GRAPH_STATES {
-        for c in 0..canon_count {
-            let c_u16 = to_u16(c).expect("bounded index");
-            let mut first_member = None;
-            let mut second_member = None;
-            for u in 0..r_count {
-                if reach_canon[u] == c_u16 {
-                    if first_member.is_none() {
-                        first_member = Some(u);
-                    } else {
-                        second_member = Some(u);
-                        break;
-                    }
-                }
-            }
-            if let Some(u2) = second_member {
-                let new_cid = to_u16(canon_count).expect("bounded class count");
-                reach_canon[u2] = new_cid;
-                canon_rep_orig[canon_count] = reach_to_orig[u2];
-                canon_count += 1;
+    if plant.has(MinimizePlant::SplitEquivalent) && reps.len() < MAX_GRAPH_STATES {
+        for c in 0..reps.len() {
+            let id = to_u16(c).ok_or(INVALID_METADATA)?;
+            let mut members = classes.iter_mut().zip(reach_to_orig)
+                .filter(|(class, _)| **class == id);
+            if let Some((class, &orig)) = members.nth(1) {
+                *class = to_u16(reps.len()).ok_or(INVALID_METADATA)?;
+                reps.push(orig).map_err(|_| INVALID_METADATA)?;
                 break;
             }
         }
     }
 
-    // Build `StateEquivalenceMap`.
+    // Build StateEquivalenceMap.
     let mut map_entries: FixedVec<StateMappingEntry, MAX_GRAPH_STATES> = FixedVec::new();
-    for (orig_idx, state) in graph.states.iter().enumerate() {
-        let r_idx = orig_to_reach[orig_idx];
-        let mapped = if r_idx == NONE_U16 {
+    for (state, &rank) in graph.states.iter().zip(orig_to_reach) {
+        let mapped = if rank == NONE_U16 {
             None
         } else {
-            Some(StateId(reach_canon[usize::from(r_idx)]))
+            Some(StateId(*classes.get(usize::from(rank)).ok_or(INVALID_METADATA)?))
         };
-        let _ = map_entries.push(StateMappingEntry { original: state.id, minimized: mapped });
+        let entry = StateMappingEntry { original: state.id, minimized: mapped };
+        map_entries.push(entry).map_err(|_| INVALID_METADATA)?;
     }
     let map = StateEquivalenceMap {
         entries: map_entries,
-        class_count: to_u16(canon_count).expect("bounded index"),
-        reachable_count: to_u16(r_count).expect("bounded index"),
+        class_count: to_u16(reps.len()).ok_or(INVALID_METADATA)?,
+        reachable_count: to_u16(r_count).ok_or(INVALID_METADATA)?,
     };
 
-    // Build canonical `MinimizedMachineGraph`.
+    // Build canonical MinimizedMachineGraph.
     let mut min_states: FixedVec<StateNode, MAX_GRAPH_STATES> = FixedVec::new();
-    for c in 0..canon_count {
-        let rep = graph.states[canon_rep_orig[c]];
-        let initial_handles = if c == 0 { graph.states[entry_orig].initial_handles } else { 0 };
-        let _ = min_states.push(StateNode {
-            id: StateId(to_u16(c).expect("bounded index")),
+    let mut min_edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
+    for (c, &orig) in reps.as_slice().iter().enumerate() {
+        let rep = graph.states.get(orig).ok_or(INVALID_METADATA)?;
+        let from_id = StateId(to_u16(c).ok_or(INVALID_METADATA)?);
+        let state = StateNode {
+            id: from_id,
             name: rep.name,
             loop_state: rep.loop_state,
-            initial_handles,
-        });
-    }
-
-    let mut min_edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
-    for c in 0..canon_count {
-        let from_id = StateId(to_u16(c).expect("bounded class count"));
+            initial_handles: if c == 0 { rep.initial_handles } else { 0 },
+        };
+        min_states.push(state).map_err(|_| INVALID_METADATA)?;
         let first_edge = min_edges.len();
-        for &row in index.outgoing(canon_rep_orig[c]) {
-            let edge = graph.edges[usize::from(row)];
+        for &row in index.outgoing(orig)? {
+            let i = usize::from(row);
+            let edge = *graph.edges.get(i).ok_or(INVALID_METADATA)?;
             let kind = match edge.kind {
                 EdgeKind::Ask { to } | EdgeKind::CancelCleanup { to } => {
-                    let v = index.target[usize::from(row)]
+                    let v = index.target.get(i).copied().flatten()
                         .ok_or(MinimizeError::InvalidEdgeTarget { from: edge.from, to })?;
-                    let target = StateId(reach_canon[usize::from(index.rank[v])]);
+                    let rank = *index.rank.get(v).ok_or(INVALID_METADATA)?;
+                    let target = StateId(*classes.get(usize::from(rank)).ok_or(INVALID_METADATA)?);
                     if matches!(edge.kind, EdgeKind::Ask { .. }) {
                         EdgeKind::Ask { to: target }
                     } else {
@@ -484,7 +424,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                 EdgeKind::Done | EdgeKind::Fail | EdgeKind::Abandon => edge.kind,
             };
             let new_edge = GraphEdge { from: from_id, kind, ..edge };
-            if !min_edges.as_slice()[first_edge..].contains(&new_edge) && min_edges.push(new_edge).is_err() {
+            let row_edges = min_edges.as_slice().get(first_edge..).ok_or(INVALID_METADATA)?;
+            if !row_edges.contains(&new_edge) && min_edges.push(new_edge).is_err() {
                 return Err(MinimizeError::TooManyEdges {
                     count: graph.edges.len(),
                     max: MAX_MINIMIZE_EDGES,
