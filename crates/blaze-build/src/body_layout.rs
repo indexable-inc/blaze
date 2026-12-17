@@ -3100,7 +3100,7 @@ fn wide_tuple_projections_leave_field_directories_empty() {
         let tuple = tys.push(PortableTy::Tuple(members));
         let mut body = guard(AirBodyBuilder::new(tys), alloc);
         for (ty, kind) in [(unit, LocalKind::Return), (tuple, LocalKind::Param(0))] {
-            let local = Local(body.0.locals.len() as u32);
+            let local = Local(u32::try_from(body.0.locals.len()).expect("fixture local index"));
             body.0.locals.push(LocalDecl {
                 ty, kind, mutable: true, drop_context: None, region_alloc: false,
             });

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-world",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 6,
   "last_pr": 4126,
@@ -124,6 +125,22 @@
         "crates/blaze-world/src/tests.rs",
         "crates/blaze-world/src/toolchain.rs"
       ]
+    },
+    {
+      "lane": "H463",
+      "severity": "P2",
+      "summary": "Remove the private scope vector's Deref and DerefMut implementations and 42 numeric casts in tests.",
+      "mechanism": "Borrow slices and mutable vectors explicitly while keeping LinearGuard cleanup and fallible reservations. Use world and crate ID index conversions, checked fixture lengths and checked DMA capacity.",
+      "files": [
+        "crates/blaze-world/src/check_scope.rs",
+        "crates/blaze-world/src/check_scope_macro_tests.rs",
+        "crates/blaze-world/src/list_tests.rs",
+        "crates/blaze-world/src/machine.rs",
+        "crates/blaze-world/src/procs/files.rs",
+        "crates/blaze-world/src/script_setting_tests.rs",
+        "crates/blaze-world/src/tests.rs",
+        "crates/blaze-world/src/toolchain.rs"
+      ]
     }
   ],
   "open": [],
@@ -143,6 +160,7 @@
     "H325 reviewed production source, including the std-enabled fixture module. Replaced 12 is_some_and calls, checked graph and record lookups, file reads, feature counts and allocation sizes, and reused ordered crate keys for deterministic placement. Invalid fixture construction now returns empty bytes or an empty shelf. Public signatures and both forbid(unsafe_code) gates remain intact. Found no lossy narrowing, unordered output iteration, float comparison or alignment issues, finite-enum wildcard arms or remaining requested Stage-0 traps. Graph walks are iterative. Static review only. No compilation or tests ran.",
     "H353 reviewed production source only. Migrated the proc-macro pin cache to a guarded cap::Vec. Allocation failure returns ProcsError::Store with the allocation cause. Replaced five numeric casts in world indices, fixture lengths and toolchain keys, and let the scope guard coerce its release function. No compilation or tests ran.",
     "H393 removed core_with_langs and six lossy error mappings. The CLI matches WorldError::Pack with .. and uses the unchanged shelf functions. SourceError::Plan and UnitKind::Bin require blaze-unit-graph Text, and package_files_digest_in returns an allocator string. No blaze-std dependency, allow attributes or ignored production Results. Static review only.",
-    "H425 source review only. CrateInput and joined preserve implicit.std and prelude. No ExpandCx implementation here. In this checkout blaze-scope Host, ParHost and Watched inherit the None default. No legacy blaze_own::Vec or CompletionV1. macro_rules! appears only in fixture text. Public APIs unchanged."
+    "H425 source review only. CrateInput and joined preserve implicit.std and prelude. No ExpandCx implementation here. In this checkout blaze-scope Host, ParHost and Watched inherit the None default. No legacy blaze_own::Vec or CompletionV1. macro_rules! appears only in fixture text. Public APIs unchanged.",
+    "H463 static review. #4295 matches current graph, shelf, scope and cap::Vec interfaces. World preserves both Blaze editions in implicit.std, prelude and crate keys and checks proc macros against their original editions. Build uses #4252's resolver and AIR definitions. The #4251 evaluator has a separate record key and no direct build dependency. Its lower_lir.rs has zero crate:: dependencies. The default std feature still needs Rust std for checkout files, paths and OnceLock. Proc registration, fixtures and tests also use Rust std. Keep the conditional extern crate std. Macro definitions, unsafe traits and Future occur only in fixture text. No builds or tests ran."
   ]
 }

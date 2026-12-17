@@ -1257,7 +1257,7 @@ impl<'a, 's, A: Allocator + Copy> Projection<'a, 's, A> {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Global;
+    use alloc::alloc::Global;
 
     use blaze_typeck::typed_body::{
         AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, Place, PortableTys, Span, Statement,
@@ -1311,23 +1311,23 @@ mod tests {
 
     fn add_local(body: &mut AirBodyBuilder, ty: AirTy, kind: LocalKind) -> PlaceId
     using alloc: Alloc<'_> {
-        let local = Local(body.locals.len() as u32);
+        let local = Local(u32::try_from(body.locals.len()).unwrap());
         body.locals.push(LocalDecl {
             ty, kind, mutable: true, drop_context: None, region_alloc: false,
         });
-        let place = PlaceId(body.places.len() as u32);
+        let place = PlaceId(u32::try_from(body.places.len()).unwrap());
         body.places.push(Place { local, parent: None, projection: None, ty });
         place
     }
 
     fn add_block(body: &mut AirBodyBuilder, statements: &[StmtKind]) -> u32
     using alloc: Alloc<'_> {
-        let start = body.statements.len() as u32;
+        let start = u32::try_from(body.statements.len()).unwrap();
         for &kind in statements {
             body.statements.push(Statement { kind, span: Span::default() });
         }
         body.blocks.push(BlockDecl {
-            stmts: Range { start, end: body.statements.len() as u32 },
+            stmts: Range { start, end: u32::try_from(body.statements.len()).unwrap() },
             kind: BlockKind::Normal,
         });
         start
@@ -1348,7 +1348,7 @@ mod tests {
             let contextual = add_local(&mut body, int, LocalKind::Param(1));
             let linear = add_local(&mut body, int, LocalKind::Param(2));
             let selector = add_local(&mut body, int, LocalKind::Param(3));
-            let ctx = Local(body.locals.len() as u32);
+            let ctx = Local(u32::try_from(body.locals.len()).unwrap());
             add_local(&mut body, int, LocalKind::Param(4));
             let sink = add_local(&mut body, int, LocalKind::Temp(0));
             let linear_local = body.places[linear.index()].local;

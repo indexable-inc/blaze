@@ -9,7 +9,7 @@
 //! ordinal is its position among its owner body's `async` blocks in expression (`ExprId`)
 //! order; nested blocks count in the same sequence.
 
-use std::vec::Vec;
+use alloc::vec::Vec;
 
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{BodyView, CheckedExecBody, ExprId, InferCtx, Needs, Outcome};
@@ -83,7 +83,7 @@ fn both_ordinal_rules_agree_on_a_body_with_three_blocks() {
     let root = b.block(&[s, end], None);
     let (body, builder) = checked_ordinals(&b, root, &[]);
     assert_eq!(builder.len(), 3, "three async blocks: {builder:?}");
-    assert_eq!(builder.iter().map(|&(_, e)| e).collect::<Vec<_>>(), std::vec![inner, outer, last]);
+    assert_eq!(builder.iter().map(|&(_, e)| e).collect::<Vec<_>>(), alloc::vec![inner, outer, last]);
     for &(ordinal, e) in &builder {
         assert_eq!(blaze_typeck::coroutine_id::async_ordinal(&body, e), Some(ordinal), "block {e:?}");
         assert_eq!(blaze_typeck::coroutine_id::coroutine_ordinal(&body, e), Some(ordinal), "block {e:?}");
@@ -106,7 +106,7 @@ fn both_ordinal_rules_agree_on_async_closures_and_blocks() {
     let end = b.semi(async_cl);
     let root = b.block(&[s1, s2, end], None);
     let (body, builder) = checked_ordinals(&b, root, &[]);
-    assert_eq!(builder, std::vec![(0, blk), (blaze_typeck::coroutine_id::CLOSURE_BASE + 1, async_cl)]);
+    assert_eq!(builder, alloc::vec![(0, blk), (blaze_typeck::coroutine_id::CLOSURE_BASE + 1, async_cl)]);
     for &(ordinal, e) in &builder {
         assert_eq!(blaze_typeck::coroutine_id::coroutine_ordinal(&body, e), Some(ordinal), "expr {e:?}");
     }
@@ -126,7 +126,7 @@ fn erased_future_does_not_consume_a_runtime_ordinal() {
     let root = b.block(&[first, second], None);
     let blocks = [ghost];
     let (_, ordinals) = checked_ordinals(&b, root, &blocks);
-    assert_eq!(ordinals, std::vec![(0, runtime)]);
+    assert_eq!(ordinals, alloc::vec![(0, runtime)]);
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn unreachable_futures_still_count_in_expression_order() {
     let stmts = [b.semi(ret), b.semi(closure), b.semi(block)];
     let root = b.block(&stmts, None);
     let (_, ids) = checked_ordinals(&b, root, &[]);
-    assert_eq!(ids, std::vec![(blaze_typeck::coroutine_id::CLOSURE_BASE, closure), (0, block)]);
+    assert_eq!(ids, alloc::vec![(blaze_typeck::coroutine_id::CLOSURE_BASE, closure), (0, block)]);
 }
 
 #[test]
@@ -252,11 +252,11 @@ fn facts_and_build_lookup_skip_async_closure_witnesses() {
     let adts = super::TestAdts { world: &super::TestWorld::new(), body: &super::BodyBuf::new() };
     let mut subst = crate::Subst { args: &[], ground: &mut ground, scratch: alloc };
     assert!(matches!(
-        crate::build_coroutine(&body, &checked, 0, &mut subst, &adts, None, std::alloc::Global),
+        crate::build_coroutine(&body, &checked, 0, &mut subst, &adts, None, alloc::alloc::Global),
         Err(crate::BuildError::NoLangFn { expr: Some(e), .. }) if e == block
     ));
     assert!(matches!(
-        crate::build_coroutine(&body, &checked, CLOSURE_BASE + 2, &mut subst, &adts, None, std::alloc::Global),
+        crate::build_coroutine(&body, &checked, CLOSURE_BASE + 2, &mut subst, &adts, None, alloc::alloc::Global),
         Err(crate::BuildError::Unsupported { expr, .. }) if expr == closure
     ));
 }

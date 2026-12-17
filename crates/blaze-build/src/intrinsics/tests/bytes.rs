@@ -12,17 +12,17 @@ use blaze_lir::builder::MemAttrs;
 use blaze_lir::func::SlotKind;
 use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_typeck::{Mutbl, PNode};
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use super::{Env, I8, I32, U8, U16, U32, U64, USIZE, eval, func, lir_of, ops, scalar};
 use crate::intrinsics::{Arg, Call, GenericArg, Out, Which, byte_order, int_cast_bits};
 
 /// `bytes` stored one by one into a new slot of their length; its address.
 fn bytes_at(b: &mut Builder<Global, Full>, bytes: &[Value], align: u8) -> Value {
-    let slot = b.slot(bytes.len() as u32, align, SlotKind::Temp);
+    let slot = b.slot(u32::try_from(bytes.len()).expect("slot length"), align, SlotKind::Temp);
     let at = b.slot_addr(slot);
     for (i, &v) in bytes.iter().enumerate() {
-        b.store(Flags::NONE, v, at, i as i32, MemAttrs::aligned(0));
+        b.store(Flags::NONE, v, at, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
     }
     at
 }
@@ -62,15 +62,15 @@ fn blaze_int_cast_is_int_cast_bits() {
 #[test]
 fn raw_eq_compares_every_byte() {
     for (n, align, elem, by_memcmp) in [(6u64, 1u8, U16, false), (40, 0, U8, true)] {
-        for differ in [None, Some(0), Some(n as usize - 1)] {
+        for differ in [None, Some(0), Some(n - 1)] {
             let mut env = Env::new();
             let e = env.g.n(elem);
             let count = if elem == U16 { n / 2 } else { n };
             let arr = env.g.array(e, count);
             let bool_ = env.g.n(PNode::Bool);
             let f = func(&[], &[Ty::I8], |b, _| {
-                let left: Vec<Value> = (0..n).map(|i| b.iconst(Ty::I8, u128::from(i as u8) * 3)).collect();
-                let right: Vec<Value> = (0..n as usize).map(|i| b.iconst(Ty::I8, u128::from(i as u8) * 3 + u128::from(differ == Some(i)))).collect();
+                let left: Vec<Value> = (0..n).map(|i| b.iconst(Ty::I8, u128::from(i) * 3)).collect();
+                let right: Vec<Value> = (0..n).map(|i| b.iconst(Ty::I8, u128::from(i) * 3 + u128::from(differ == Some(i)))).collect();
                 let (pa, pb) = (bytes_at(b, &left, align), bytes_at(b, &right, align));
                 let c = Call { which: Which::RawEq, generics: &[GenericArg::Ty(arr)], args: &[Arg::Scalar(pa), Arg::Scalar(pb)], ret: bool_, site: None };
                 vec![scalar(env.call(b, &c).unwrap())]
@@ -97,8 +97,10 @@ fn compare_bytes_orders_as_byte_order() {
             vec![scalar(env.call(b, &c).unwrap())]
         });
         assert!(ops(&f).iter().any(|&(op, _)| op == Op::Memcmp), "\"will usually lower to `memcmp`\"");
-        let got = (eval(&f, &[n])[0] as u32 as i32).signum();
-        let want = byte_order(&l[..n as usize], &r[..n as usize]);
+        let bits = eval(&f, &[n])[0] & u128::from(u32::MAX);
+        let got = u32::try_from(bits).expect("low word").cast_signed().signum();
+        let len = usize::try_from(n).expect("test length");
+        let want = byte_order(&l[..len], &r[..len]);
         assert_eq!(got, want, "{l:?} against {r:?}, {n} bytes");
     }
 }
@@ -116,7 +118,7 @@ fn volatile_aggregates_move_by_volatile_pieces() {
         let src = b.slot_addr(src);
         for k in 0..4 {
             let v = b.iconst(Ty::I32, 10 + k);
-            b.store(Flags::NONE, v, src, (4 * k) as i32, MemAttrs::aligned(2));
+            b.store(Flags::NONE, v, src, i32::try_from(4 * k).expect("word offset"), MemAttrs::aligned(2));
         }
         b.store(Flags::NONE, a[0], src, 12, MemAttrs::aligned(2));
         let dst = b.slot(16, 2, SlotKind::Temp);

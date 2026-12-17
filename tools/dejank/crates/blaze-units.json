@@ -1,5 +1,6 @@
 {
   "crate": "blaze-units",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4126,
@@ -85,6 +86,16 @@
         "crates/blaze-units/src/telemetry.rs",
         "crates/blaze-units/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H463",
+      "severity": "P2",
+      "summary": "Remove three integer-to-float casts from quantity tests.",
+      "mechanism": "Use the exact signed grid conversion with unit one for drawn counts. Keep the signed minimum boundary independent with an exact floating-point literal.",
+      "files": [
+        "crates/blaze-units/src/exact.rs",
+        "crates/blaze-units/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -104,6 +115,7 @@
     "H325 reviewed all six production files. Telemetry uses checked and saturating methods and IEEE ratios. Display converts only rounded magnitudes below 9e15 to i128. No requested Stage-0 calls, unchecked indexing, finite enum wildcards or unsafe code found. Replaced four stale panic expectations with assertions for saturation, signed zero, infinity and NaN. No compilation or tests ran.",
     "H353 reviewed production source only. Removed six numeric casts in exact.rs and show.rs. The ratio fast path combines exact 32-bit halves. The slow path encodes the rounded significand and exponent, including carry. Display reuses grid conversion for bounded integral values. No legacy vectors found. No compilation or tests ran.",
     "H393 reviewed CAD callers, the blaze-std re-export and the mblaze fixture. No legacy public containers, panic sites, allow attributes or discarded errors found. No blaze-std dependency. Static review only.",
-    "H425 source audit only. No blaze_own::Vec, macro_rules! or CompletionV1 in src. Display tests use FixedString."
+    "H425 source audit only. No blaze_own::Vec, macro_rules! or CompletionV1 in src. Display tests use FixedString.",
+    "H463 static review. No remaining edition blockers found after removing the test casts. This no_std crate uses only workspace dependencies and inherits Rust 2024. Physical units and telemetry carry no compiler edition state."
   ]
 }

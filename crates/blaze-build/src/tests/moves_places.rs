@@ -27,13 +27,13 @@ fn tuple_pat(b: &mut BodyBuf, elems: &[PatId]) -> PatId {
 }
 
 fn match_on(b: &mut BodyBuf, scrutinee: ExprId, list: &[(PatId, ExprId)]) -> ExprId {
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
     for &(pat, body) in list {
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat, guard: None, body });
         }
     }
-    let arms = List { start, len: list.len() as u32 };
+    let arms = List { start, len: u32::try_from(list.len()).expect("fixture index") };
     b.e(Expr::Match { scrutinee, arms })
 }
 
@@ -54,10 +54,10 @@ fn drops_of(
         None => None,
     };
     let main = build_instance(w, b, MAIN, root, &[], &mut ground)?;
-    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
-    let mut seen: Vec<i32, Global> = Vec::new_in(Global);
+    #[cfg(not(target_arch = "aarch64"))]
+    let seen = Vec::new_in(Global);
     #[cfg(target_arch = "aarch64")]
-    {
+    let seen = {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
         with alloc = blaze_own::testing::heap().alloc() {
@@ -87,7 +87,7 @@ fn drops_of(
         DROPPED.with(|d| d.borrow_mut().clear());
         match &extra_built {
             Some((item, built)) => run_native_with(
-                &[(G_DROP, host_g_drop as usize as u64)],
+                &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))],
                 &[
                     (DROP_IN_PLACE, Some(args), &glue),
                     (DROP_IN_PLACE, Some(tuple_args), &tuple_glue),
@@ -96,12 +96,12 @@ fn drops_of(
                 ],
             ),
             None => run_native_with(
-                &[(G_DROP, host_g_drop as usize as u64)],
+                &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))],
                 &[(DROP_IN_PLACE, Some(args), &glue), (DROP_IN_PLACE, Some(tuple_args), &tuple_glue), (MAIN, None, &main)],
             ),
         };
-        seen = DROPPED.with(|d| d.borrow().clone());
-    }
+        DROPPED.with(|d| d.borrow().clone())
+    };
     let _ = (&main, &extra_built, g);
     Ok(seen)
 }
@@ -249,7 +249,7 @@ fn place_scrutinees_through_a_reference_move_nothing() {
         let xy = b.bin(BinOp::Add, x100, y10);
         let sum = b.bin(BinOp::Add, xy, ze);
         let path = b.path("G");
-        let start = b.field_inits.0.len() as u32;
+        let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: sum });
         }
@@ -311,7 +311,7 @@ fn a_move_out_of_a_place_behind_a_reference_is_refused_by_name() {
 /// `ManuallyDrop { value }` literal expression.
 fn md_lit(b: &mut BodyBuf, value: ExprId) -> ExprId {
     let path = b.path("ManuallyDrop");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
     }
@@ -549,7 +549,7 @@ fn manually_drop_field_scrutinee_and_ref_move_control() {
     let x10 = b.bin(BinOp::Mul, xe, ten);
     let sum = b.bin(BinOp::Add, x10, ze);
     let g_path = b.path("G");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: sum });
     }
@@ -624,7 +624,7 @@ fn loop_local_assign_then_partial_move_drops_once_both_inner_and_outer() {
         let kv = b.int(k, None);
         let id = b.bin(BinOp::Add, i10, kv);
         let gp = b.path("G");
-        let start = b.field_inits.0.len() as u32;
+        let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: id });
         }

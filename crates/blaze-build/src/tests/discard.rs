@@ -11,10 +11,10 @@ use super::*;
 fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, g: PNode) -> Result<Vec<i32, Global>, String> {
     let mut ground = PortableTys::new_in(Alloc::global());
     let main = build_instance(w, b, MAIN, root, &[], &mut ground)?;
-    #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
-    let mut seen: Vec<i32, Global> = Vec::new_in(Global);
+    #[cfg(not(target_arch = "aarch64"))]
+    let seen: Vec<i32, Global> = Vec::new_in(Global);
     #[cfg(target_arch = "aarch64")]
-    {
+    let seen = {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
         with alloc = blaze_own::testing::heap().alloc() {
@@ -43,11 +43,11 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, g: PNode) -> Result<Vec<i3
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
-            &[(G_DROP, host_g_drop as usize as u64)],
+            &[(G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop))],
             &[(DROP_IN_PLACE, Some(args), &glue), (DROP_IN_PLACE, Some(tuple_args), &tuple_glue), (MAIN, None, &main)],
         );
-        seen = DROPPED.with(|d| d.borrow().clone());
-    }
+        DROPPED.with(|d| d.borrow().clone())
+    };
     let _ = (&main, g);
     Ok(seen)
 }

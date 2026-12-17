@@ -11,7 +11,7 @@ const U64: PNode = PNode::Uint(UintTy::U64);
 
 /// A byte string literal pattern of `text`'s bytes (tests.rs `str_pat` reads `pat_strs`).
 fn bytes_pat(b: &mut BodyBuf, text: &'static str) -> PatId {
-    let p = b.pat(Pat::Lit(Lit::ByteStr(text.len() as u64)));
+    let p = b.pat(Pat::Lit(Lit::ByteStr(blaze_own::blaze_int::Cast::<usize, u64>::widen(text.len()))));
     with alloc = blaze_own::testing::heap().alloc() {
         b.pat_strs.0.push((p, text));
     }
@@ -19,13 +19,13 @@ fn bytes_pat(b: &mut BodyBuf, text: &'static str) -> PatId {
 }
 
 fn arms(b: &mut BodyBuf, list: &[(PatId, ExprId)]) -> List {
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
     for &(pat, body) in list {
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat, guard: None, body });
         }
     }
-    List { start, len: list.len() as u32 }
+    List { start, len: u32::try_from(list.len()).expect("fixture index") }
 }
 
 /// `[bytes..]` of `u8`s.
@@ -166,7 +166,7 @@ fn byte_strings_and_zero_sized_enums_through_references_match() {
     let root = b.block(&stmts, Some(sum));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 22_378);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 22_378);
     let _ = built;
 }
 
@@ -212,24 +212,24 @@ fn constant_patterns_compare_structurally() {
     let e = PNode::Adt(ItemKey(90), List::EMPTY);
     let f64_ = PNode::Float(blaze_typeck::FloatTy::F64);
     let pair = w.tuple(&[U8, U32]);
-    let limbs_bytes = |l: [u64; 4]| -> std::vec::Vec<u8> { l.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let limbs_bytes = |l: [u64; 4]| -> alloc::vec::Vec<u8> { l.iter().flat_map(|x| x.to_le_bytes()).collect() };
     // (key, name, type, bytes, log2 alignment)
-    let consts: [(u128, &str, PNode, std::vec::Vec<u8>, u8); 13] = [
+    let consts: [(u128, &str, PNode, alloc::vec::Vec<u8>, u8); 13] = [
         (100, "ZERO", u, limbs_bytes([0, 0, 0, 0]), 3),
         (101, "ONE", u, limbs_bytes([1, 0, 0, 0]), 3),
         (102, "Y", u, limbs_bytes([1, 0, 0, 0]), 3),
         (103, "Y2", u, limbs_bytes([1, 0, 0, 5]), 3),
         // The tag first, `A`'s `u32` at 4 (a `u8` or a `u32` tag reads the same bytes).
-        (104, "EA7", e, std::vec![0, 0, 0, 0, 7, 0, 0, 0], 2),
-        (105, "EA8", e, std::vec![0, 0, 0, 0, 8, 0, 0, 0], 2),
-        (106, "EB", e, std::vec![1, 0, 0, 0, 0, 0, 0, 0], 2),
-        (107, "EBV", e, std::vec![1, 0, 0, 0, 9, 0, 0, 0], 2),
+        (104, "EA7", e, alloc::vec![0, 0, 0, 0, 7, 0, 0, 0], 2),
+        (105, "EA8", e, alloc::vec![0, 0, 0, 0, 8, 0, 0, 0], 2),
+        (106, "EB", e, alloc::vec![1, 0, 0, 0, 0, 0, 0, 0], 2),
+        (107, "EBV", e, alloc::vec![1, 0, 0, 0, 9, 0, 0, 0], 2),
         (108, "NAN", f64_, f64::NAN.to_le_bytes().to_vec(), 3),
         (109, "ZEROF", f64_, 0.0f64.to_le_bytes().to_vec(), 3),
         (110, "NEGZ", f64_, (-0.0f64).to_le_bytes().to_vec(), 3),
         // repr(Rust) orders by alignment: the `u32` (.1) at 0, the `u8` (.0) at 4.
-        (111, "PAIR", pair, std::vec![9, 0, 0, 0, 3, 0, 0, 0], 2),
-        (112, "PAIR_B", pair, std::vec![8, 0, 0, 0, 3, 0, 0, 0], 2),
+        (111, "PAIR", pair, alloc::vec![9, 0, 0, 0, 3, 0, 0, 0], 2),
+        (112, "PAIR_B", pair, alloc::vec![8, 0, 0, 0, 3, 0, 0, 0], 2),
     ];
     for (key, name, ty, bytes, align) in consts.iter() {
         w.func(*key, name, &[], *ty);
@@ -244,11 +244,11 @@ fn constant_patterns_compare_structurally() {
         for (i, &c) in pats.iter().enumerate() {
             let path = b.path(c);
             let p = b.pat(Pat::Path(path));
-            let r = b.int(i as u128 + 1, None);
+            let r = b.int(blaze_own::blaze_int::Cast::<usize, u128>::widen(i) + 1, None);
             list.push((p, r));
         }
         let wild = b.pat(Pat::Wild);
-        let r = b.int(pats.len() as u128 + 1, None);
+        let r = b.int(blaze_own::blaze_int::Cast::<usize, u128>::widen(pats.len()) + 1, None);
         list.push((wild, r));
         let arms = arms(b, &list);
         let s = b.path(scrutinee);
@@ -275,7 +275,7 @@ fn constant_patterns_compare_structurally() {
     let root = b.block(&stmts, Some(sum));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 2_232_312);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 2_232_312);
     let _ = built;
 
     // The control: a NaN constant as a pattern is refused by name.
@@ -422,11 +422,11 @@ fn slice_and_ref_constant_patterns_compare_pointees() {
         for (i, &c) in pats.iter().enumerate() {
             let path = b.path(c);
             let p = b.pat(Pat::Path(path));
-            let r = b.int(i as u128 + 1, None);
+            let r = b.int(blaze_own::blaze_int::Cast::<usize, u128>::widen(i) + 1, None);
             list.push((p, r));
         }
         let wild = b.pat(Pat::Wild);
-        let r = b.int(pats.len() as u128 + 1, None);
+        let r = b.int(blaze_own::blaze_int::Cast::<usize, u128>::widen(pats.len()) + 1, None);
         list.push((wild, r));
         let al = arms(b, &list);
         let s = b.path(scrutinee);
@@ -451,7 +451,7 @@ fn slice_and_ref_constant_patterns_compare_pointees() {
     let root = b.block(&stmts, Some(sum));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 23_222);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 23_222);
     let _ = built;
 }
 
@@ -590,6 +590,6 @@ fn match_on_ref_to_enum_with_catchall_binding() {
     let root = b.block(&stmts, Some(sum));
     let main = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(inspect_ref, &f_ref), (inspect_ref_ref, &f_ref_ref), (MAIN, &main)]) as u32, 1705);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(inspect_ref, &f_ref), (inspect_ref_ref, &f_ref_ref), (MAIN, &main)])), 1705);
     let _ = (f_ref, f_ref_ref, main);
 }

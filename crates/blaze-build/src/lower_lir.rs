@@ -84,7 +84,7 @@ impl FieldLayout {
     pub const fn bitfield(ty: Option<AirTy>, bit_offset: u32, bit_width: u16, signed: bool) -> Self {
         Self {
             ty,
-            offset: (bit_offset / 8) as u64,
+            offset: Cast::<u32, u64>::widen(bit_offset / 8),
             bit: Some(BitFieldLayout { bit_offset, bit_width, signed }),
         }
     }
@@ -5381,6 +5381,10 @@ mod tests {
     use blaze_lir::eval::{Outcome, Val, run_calls_in, run_in};
     use blaze_sim::{Broken, Config, Planted, Tape, controls, plants};
 
+    fn fixture_index(index: usize) -> u32 {
+        u32::try_from(index).expect("fixture index fits in u32")
+    }
+
     #[derive(Debug)]
     enum DropOracle {
         Order,
@@ -5451,7 +5455,7 @@ mod tests {
         fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
             Ok(if statement == self.drop_row {
                 DropState::Partial(DropPlan {
-                    root: Range { start: 0, end: self.live_len as u32 },
+                    root: Range { start: 0, end: fixture_index(self.live_len) },
                     steps: &self.live[..self.live_len],
                     variants: &[],
                 })
@@ -5465,11 +5469,11 @@ mod tests {
 
     fn add_local(builder: &mut AirBodyBuilder, ty: AirTy, kind: LocalKind) -> PlaceId
     using alloc: Alloc<'_> {
-        let local = Local(builder.locals.len() as u32);
+        let local = Local(fixture_index(builder.locals.len()));
         builder.locals.push(LocalDecl {
             ty, kind, mutable: true, drop_context: None, region_alloc: false,
         });
-        let place = PlaceId(builder.places.len() as u32);
+        let place = PlaceId(fixture_index(builder.places.len()));
         builder.places.push(Place { local, parent: None, projection: None, ty });
         place
     }
@@ -5480,7 +5484,7 @@ mod tests {
 
     fn end_block(builder: &mut AirBodyBuilder, start: u32) using alloc: Alloc<'_> {
         builder.blocks.push(BlockDecl {
-            stmts: Range { start, end: builder.statements.len() as u32 },
+            stmts: Range { start, end: fixture_index(builder.statements.len()) },
             kind: AirBlockKind::Normal,
         });
     }
@@ -5496,7 +5500,7 @@ mod tests {
                 let mut operands = view.operands(inst);
                 let op = view.op(inst);
                 if matches!(op, Op::Call | Op::Invoke) {
-                    let reference = view.refs[operands.reference().0 as usize].place;
+                    let reference = view.refs[idx(operands.reference().0)].place;
                     if len == events.len() {
                         return Err(Broken::Oracle(DropOracle::Exit));
                     }
@@ -5551,19 +5555,19 @@ mod tests {
             };
             let mut live_len = 0;
             for (index, ty) in field_tys.into_iter().enumerate() {
-                let place = PlaceId(body.places.len() as u32);
+                let place = PlaceId(fixture_index(body.places.len()));
                 body.places.push(Place {
-                    local: Local(4), parent: Some(aggregate), projection: Some(Proj::Field(index as u32)), ty,
+                    local: Local(4), parent: Some(aggregate), projection: Some(Proj::Field(fixture_index(index))), ty,
                 });
                 if index < 2 || (index == 2 && include_third) {
                     live[live_len] = DropStep::Field(DropField { place, flagged: false });
                     live_len += 1;
-                    let value = ConstId(body.consts.len() as u32);
-                    body.consts.push(ConstDecl { ty, kind: ConstKind::Scalar { bits: index as u128 + 1 } });
+                    let value = ConstId(fixture_index(body.consts.len()));
+                    body.consts.push(ConstDecl { ty, kind: ConstKind::Scalar { bits: Cast::<usize, u128>::widen(index) + 1 } });
                     add_statement(&mut body, StmtKind::Assign { dest: place, value: Value::Use(Operand::Const(value)) });
                 }
             }
-            let drop_row = body.statements.len() as u32;
+            let drop_row = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::DropPlace {
                 place: aggregate, next: AirBlock(1),
                 unwind: if raise.is_some() { Unwind::Continue } else { Unwind::Unreachable },
@@ -5573,14 +5577,14 @@ mod tests {
                 (contextual, true, false), (heap, false, false),
                 (bump_droppable, true, !plant.has(DropPlant::ElideDroppable)),
             ].into_iter().enumerate() {
-                let start = body.statements.len() as u32;
+                let start = fixture_index(body.statements.len());
                 add_statement(&mut body, StmtKind::DropWith {
                     place, ctx: context, is_bump_alloc: bump, needs_drop,
-                    next: AirBlock(i as u32 + 2), unwind: Unwind::Unreachable,
+                    next: AirBlock(fixture_index(i) + 2), unwind: Unwind::Unreachable,
                 });
                 end_block(&mut body, start);
             }
-            let start = body.statements.len() as u32;
+            let start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Return);
             end_block(&mut body, start);
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
@@ -5864,7 +5868,7 @@ mod tests {
         with alloc = alloc {
             // Feed nonzero values even into unused x7. Each field gets a distinct increment
             // so a reversed pair on entry and a reversed pair at the call cannot cancel out.
-            let input: [Val; 12] = core::array::from_fn(|i| Val::Int(i as u128 + 1));
+            let input: [Val; 12] = core::array::from_fn(|i| Val::Int(Cast::<usize, u128>::widen(i) + 1));
             let cases: [(bool, u32, u32, &[u128]); 5] = [
                 (true, 7, 1, &[1, 2, 3, 4, 5, 6, 7, 0, 109, 210, 11]),
                 (true, 6, 1, &[1, 2, 3, 4, 5, 6, 107, 208, 9]),
@@ -5879,7 +5883,7 @@ mod tests {
                 let mut body = AirBodyBuilder::new(types);
                 for kind in [blaze_typeck::typed_body::ref_kind::ADT, blaze_typeck::typed_body::ref_kind::FN] {
                     body.refs.push(RefEntry {
-                        key: [kind as u32, 0, 0, 0], name_start: 0, name_end: 0, arity: 0, kind, flags: 0,
+                        key: [u32::from(kind), 0, 0, 0], name_start: 0, name_end: 0, arity: 0, kind, flags: 0,
                     });
                 }
                 body.callees.push(Callee::FnItem { item: ItemId(1), args: EMPTY });
@@ -5891,7 +5895,7 @@ mod tests {
                     body.operands.push(Operand::Copy(place));
                     if ty == pair {
                         for field in 0..2 {
-                            let dest = PlaceId(body.places.len() as u32);
+                            let dest = PlaceId(fixture_index(body.places.len()));
                             body.places.push(Place {
                                 local: Local(i + 1), parent: Some(place), projection: Some(Proj::Field(field)), ty: word,
                             });
@@ -5911,7 +5915,7 @@ mod tests {
                     dest: Some(ret), next: Some(AirBlock(1)), unwind: Unwind::Unreachable,
                 });
                 end_block(&mut body, 0);
-                let next = body.statements.len() as u32;
+                let next = fixture_index(body.statements.len());
                 add_statement(&mut body, StmtKind::Return);
                 end_block(&mut body, next);
                 let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
@@ -6023,7 +6027,7 @@ mod tests {
             for inst in 0..view.ops.len() {
                 let op = view.op(inst);
                 if op == Op::Load {
-                    assert_eq!(view.ty(Ssa(inst as u32)), Ty::I8);
+                    assert_eq!(view.ty(Ssa(fixture_index(inst))), Ty::I8);
                     loaded = true;
                 } else if op == Op::Store {
                     assert_eq!(view.ty(view.operands(inst).value()), Ty::I8);
@@ -6097,7 +6101,7 @@ mod tests {
     fn niche_case(tape: &Tape, plant: impl Planted<DispatchPlant>) -> Result<(), Broken<DispatchOracle>> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let variant = tape.below(3, "constructed variant") as u32;
+            let variant = u32::try_from(tape.below(3, "constructed variant")).expect("bounded choice");
             let payload = tape.range(2..256, "niche-valid payload");
             let mut types = PortableTys::new();
             let byte = types.push(PortableTy::U8);
@@ -6144,11 +6148,11 @@ mod tests {
                 };
                 let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
                 let view = lowered.view();
-                let stores = view.ops.iter().filter(|&&op| op == Op::Store as u8).count();
+                let stores = view.ops.iter().filter(|&&op| op == Op::Store.to_byte()).count();
                 let wanted_stores = if i == 0 && variant == 1 { 2 } else { 1 };
                 let output = run_in(view, &[], 256, alloc).unwrap();
                 if stores != wanted_stores || !matches!(output, Outcome::Returned(values)
-                    if values.as_slice() == [Val::Int(discriminants[variant as usize])])
+                    if values.as_slice() == [Val::Int(discriminants[idx(variant)])])
                 {
                     return Err(Broken::Oracle(DispatchOracle::Niche));
                 }
@@ -6220,7 +6224,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let value = tape.below(1024, "witness result");
-            let slot = 32 + 8 * tape.below(2, "witness method slot") as u32;
+            let slot = 32 + 8 * u32::try_from(tape.below(2, "witness method slot")).expect("bounded choice");
             let other = 72 - slot;
             let mut types = PortableTys::new();
             let byte = types.push(PortableTy::U8);
@@ -6303,7 +6307,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let kind = [ClosureKind::Fn, ClosureKind::FnMut, ClosureKind::FnOnce]
-                [tape.below(3, "closure kind") as usize];
+                [usize::try_from(tape.below(3, "closure kind")).expect("bounded choice")];
             let lhs = tape.range(16..256, "first capture");
             let rhs = tape.below(16, "second capture");
             let mut types = PortableTys::new();
@@ -6411,7 +6415,7 @@ mod tests {
             let layout = lowered.state_layout().unwrap();
             let drop = lowered.drop_glue().unwrap().view();
             if layout.points != 2 || !layout.fields.iter().any(|field| matches!(field.what, coroutine::Saved::Slot(_)))
-                || !drop.ops.contains(&(Op::Switch as u8))
+                || !drop.ops.contains(&Op::Switch.to_byte())
             {
                 return Err(Broken::Oracle(DispatchOracle::Coroutine));
             }
@@ -6422,7 +6426,7 @@ mod tests {
     #[test]
     fn wide_struct_queries_each_field_once_per_read_or_write() {
         const N: u32 = 64;
-        const SIZE: u64 = 4 * N as u64;
+        const SIZE: u64 = 4 * Cast::<u32, u64>::widen(N);
 
         struct WideFacts {
             wide: AirTy,
@@ -6490,7 +6494,7 @@ mod tests {
             });
             let sum = add_local(&mut body, word, LocalKind::Return);
             let record = add_local(&mut body, wide, LocalKind::Var(0));
-            let first = body.places.len() as u32;
+            let first = fixture_index(body.places.len());
             for index in 0..N {
                 body.places.push(Place {
                     local: Local(1), parent: Some(record), projection: Some(Proj::Field(index)), ty: word,
@@ -6628,13 +6632,13 @@ mod tests {
             let acc2 = add_local(&mut body, u32_ty, LocalKind::Temp(5));
             let acc3 = add_local(&mut body, u32_ty, LocalKind::Temp(6));
 
-            let p_version = PlaceId(body.places.len() as u32);
+            let p_version = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(0)), ty: u4 });
-            let p_ihl = PlaceId(body.places.len() as u32);
+            let p_ihl = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(1)), ty: u4 });
-            let p_dscp = PlaceId(body.places.len() as u32);
+            let p_dscp = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(2)), ty: u6 });
-            let p_ecn = PlaceId(body.places.len() as u32);
+            let p_ecn = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(3)), ty: u2 });
 
             // Constants: 4u4, 5u4, 46u6, 1u2, 3u2, 12u32, 8u32, 2u32
@@ -6648,7 +6652,8 @@ mod tests {
                 ConstDecl { ty: u32_ty, kind: ConstKind::Scalar { bits: 8 } },
                 ConstDecl { ty: u32_ty, kind: ConstKind::Scalar { bits: 2 } },
             ]);
-            let agg_ops = Range { start: body.operands.len() as u32, end: body.operands.len() as u32 + 4 };
+            let start = fixture_index(body.operands.len());
+            let agg_ops = Range { start, end: start + 4 };
             body.operands.extend_from_slice(&[
                 Operand::Const(ConstId(0)),
                 Operand::Const(ConstId(1)),
@@ -6803,7 +6808,7 @@ mod tests {
             for (input, expected_i32) in [(0u32, 1i32), (14, 15), (15, -16), (16, -15), (31, 0)] {
                 let mut mem = LinearGuard::new(EvalMem::new(), |m| m.drop_with(alloc));
                 let report = eval(lowered.view(), &[SimVal::Scalar(u128::from(input))], &mut mem, &NoCallees, alloc);
-                let expected_bits = u128::from(expected_i32 as u32);
+                let expected_bits = u128::from(u32::from_ne_bytes(expected_i32.to_ne_bytes()));
                 assert!(
                     matches!(report.outcome, EvalOutcome::Returned([val, _], 1) if (val & 0xFFFF_FFFF) == expected_bits),
                     "i5 input={input}: expected {expected_i32} ({expected_bits:#x}), got {:?}",
@@ -6873,7 +6878,7 @@ mod tests {
             });
             let ret = add_local(&mut body, ptr_u6, LocalKind::Return);
             let h = add_local(&mut body, header_ty, LocalKind::Var(0));
-            let p_dscp = PlaceId(body.places.len() as u32);
+            let p_dscp = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place { local: Local(1), parent: Some(h), projection: Some(Proj::Field(2)), ty: u6 });
             add_statement(&mut body, StmtKind::Assign {
                 dest: ret,
@@ -7031,14 +7036,14 @@ mod tests {
             let pay_u64 = add_local(&mut body, u64_ty, LocalKind::Temp(1));
             let shifted = add_local(&mut body, u64_ty, LocalKind::Temp(2));
 
-            let down = PlaceId(body.places.len() as u32);
+            let down = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place {
                 local: Local(1),
                 parent: Some(slot),
                 projection: Some(Proj::Downcast(1)),
                 ty: u_ab,
             });
-            let pay_field = PlaceId(body.places.len() as u32);
+            let pay_field = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place {
                 local: Local(1),
                 parent: Some(down),
@@ -7050,7 +7055,8 @@ mod tests {
                 ConstDecl { ty: u8_ty, kind: ConstKind::Scalar { bits: 0x5A } },
                 ConstDecl { ty: u64_ty, kind: ConstKind::Scalar { bits: 8 } },
             ]);
-            let ops = Range { start: body.operands.len() as u32, end: body.operands.len() as u32 + 1 };
+            let start = fixture_index(body.operands.len());
+            let ops = Range { start, end: start + 1 };
             body.operands.push(Operand::Const(ConstId(0)));
             add_statement(&mut body, StmtKind::Assign {
                 dest: slot,
@@ -7300,7 +7306,7 @@ mod tests {
                 body.cases.push(blaze_typeck::typed_body::SwitchCase {
                     value: u128::from(arm), target: AirBlock(arm),
                 });
-                let start = body.statements.len() as u32;
+                let start = fixture_index(body.statements.len());
                 add_statement(&mut body, StmtKind::Assign { dest: temp, value: Value::Use(one) });
                 for rhs in [one, one, one, Operand::Copy(temp)] {
                     add_statement(&mut body, StmtKind::Assign {
@@ -7311,11 +7317,11 @@ mod tests {
                 add_statement(&mut body, StmtKind::Goto(AirBlock(arm + 1)));
                 end_block(&mut body, start);
             }
-            let exit = body.statements.len() as u32;
+            let exit = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign { dest: ret, value: Value::Use(Operand::Copy(input)) });
             add_statement(&mut body, StmtKind::Return);
             end_block(&mut body, exit);
-            let dispatch = body.statements.len() as u32;
+            let dispatch = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::SwitchInt {
                 on: Operand::Copy(input),
                 cases: Range { start: 0, end: EXIT - 1 },
@@ -7331,12 +7337,12 @@ mod tests {
             let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
             let view = lowered.view();
             assert_eq!(view.blocks(), 150);
-            assert!((1..view.blocks()).all(|i| view.params(Block(i as u32)).len() == 1));
+            assert!((1..view.blocks()).all(|i| view.params(Block(fixture_index(i))).len() == 1));
             // One live word, 296 CFG edges. Allow two visits per edge.
             // The old successor rescan visited 22,052 edges. Counting work
             // excludes first-call JIT compilation and host scheduling noise.
             let edges = lowered.stats().liveness_edges;
-            assert!((1..=4 * EXIT as usize).contains(&edges), "{edges} liveness edge visits");
+            assert!((1..=4 * idx(EXIT)).contains(&edges), "{edges} liveness edge visits");
         }
     }
 
@@ -7352,7 +7358,7 @@ mod tests {
             let input = add_local(&mut body, int, LocalKind::Param(0));
             let mut dead = [PlaceId(0); 8];
             for (i, slot) in dead.iter_mut().enumerate() {
-                *slot = add_local(&mut body, int, LocalKind::Temp(i as u32));
+                *slot = add_local(&mut body, int, LocalKind::Temp(fixture_index(i)));
             }
             let acc = add_local(&mut body, int, LocalKind::Var(0));
             let counter = add_local(&mut body, int, LocalKind::Var(1));
@@ -7384,7 +7390,7 @@ mod tests {
             end_block(&mut body, 0);
 
             // Block 1 (header): live_in = {acc, counter} (2 params; cond is local, dead* & input & ret are dead).
-            let b1_start = body.statements.len() as u32;
+            let b1_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: cond,
                 value: Value::Binary {
@@ -7401,7 +7407,7 @@ mod tests {
             end_block(&mut body, b1_start);
 
             // Block 2 (body): live_in = {acc, counter} (2 params).
-            let b2_start = body.statements.len() as u32;
+            let b2_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: acc,
                 value: Value::Binary {
@@ -7422,7 +7428,7 @@ mod tests {
             end_block(&mut body, b2_start);
 
             // Block 3 (exit): live_in = {acc} (1 param; heterogeneous vs Block 2 in SwitchInt!).
-            let b3_start = body.statements.len() as u32;
+            let b3_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: ret,
                 value: Value::Use(Operand::Copy(acc)),
@@ -7437,11 +7443,11 @@ mod tests {
             };
             let lowered = lower_stage_a_to_b(&checked, &mut facts, OPTS).unwrap();
             let view = lowered.view();
-            let ssa_locals = lowered.stats().ssa_promoted_locals as usize;
+            let ssa_locals = idx(lowered.stats().ssa_promoted_locals);
             assert_eq!(ssa_locals, 13);
             assert_eq!(view.blocks(), 4);
             let non_entry_params: usize = (1..view.blocks())
-                .map(|b| view.params(Block(b as u32)).len())
+                .map(|b| view.params(Block(fixture_index(b))).len())
                 .sum();
             assert_eq!(view.params(Block(1)).len(), 2);
             assert_eq!(view.params(Block(2)).len(), 2);
@@ -7456,11 +7462,11 @@ mod tests {
             let mut order = scratch(Vec::with_capacity(direct.stmt_len()), alloc);
             for i in (0..direct.stmt_len()).rev() {
                 physical.push(*direct.statement_at(i));
-                order.push(i as u32);
+                order.push(fixture_index(i));
             }
             let mut roots = scratch(Vec::with_capacity(direct.locals.len()), alloc);
             for i in 0..direct.locals.len() {
-                roots.push(Some(PlaceId(i as u32)));
+                roots.push(Some(PlaceId(fixture_index(i))));
             }
             direct.statements = physical.as_slice();
             direct.stmt_order = Some(order.as_slice());
@@ -7533,21 +7539,21 @@ mod tests {
             let unused_b = add_local(&mut body, int, LocalKind::Temp(1));
             let unused_c = add_local(&mut body, int, LocalKind::Temp(2));
 
-            let p_elem_0 = PlaceId(body.places.len() as u32);
+            let p_elem_0 = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place {
                 local: Local(3),
                 parent: Some(arr),
                 projection: Some(Proj::ConstIndex { offset: 0, min_length: 4, from_end: false }),
                 ty: int,
             });
-            let p_elem_idx = PlaceId(body.places.len() as u32);
+            let p_elem_idx = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place {
                 local: Local(3),
                 parent: Some(arr),
                 projection: Some(Proj::Index(Local(1))),
                 ty: int,
             });
-            let p_deref_ptr = PlaceId(body.places.len() as u32);
+            let p_deref_ptr = PlaceId(fixture_index(body.places.len()));
             body.places.push(Place {
                 local: Local(4),
                 parent: Some(ptr),
@@ -7581,7 +7587,7 @@ mod tests {
             end_block(&mut body, 0);
 
             // Block 1: non-root writes `*ptr = 100` and `arr[idx] = val` MUST keep ptr, idx, val live-in.
-            let b1_start = body.statements.len() as u32;
+            let b1_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: p_deref_ptr,
                 value: Value::Use(Operand::Const(ConstId(2))),
@@ -7594,7 +7600,7 @@ mod tests {
             end_block(&mut body, b1_start);
 
             // Block 2: reads `*ptr + arr[idx]` -> live_in = {idx, ptr} (val and dead* omitted).
-            let b2_start = body.statements.len() as u32;
+            let b2_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: ret,
                 value: Value::Binary {
@@ -7615,7 +7621,7 @@ mod tests {
             assert_eq!(view.params(Block(1)).len(), 3);
             assert_eq!(view.params(Block(2)).len(), 2);
             let non_entry_params = view.params(Block(1)).len() + view.params(Block(2)).len();
-            assert!(non_entry_params < (view.blocks() - 1) * lowered.stats().ssa_promoted_locals as usize);
+            assert!(non_entry_params < (view.blocks() - 1) * idx(lowered.stats().ssa_promoted_locals));
 
             // idx = 2 -> arr[0] = 100, arr[2] = 42 -> 142
             let r1 = run_in(view, &[Val::Int(2), Val::Int(42)], 256, alloc).unwrap();
@@ -7650,7 +7656,7 @@ mod tests {
             end_block(&mut body, 0);
 
             // Block 1: `x = call()` with normal return to Block 2 and `Unwind::Cleanup` to Block 3.
-            let b1_start = body.statements.len() as u32;
+            let b1_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::CallPoly {
                 callee: CalleeId(0),
                 witness_args: EMPTY,
@@ -7663,7 +7669,7 @@ mod tests {
             end_block(&mut body, b1_start);
 
             // Block 2 (normal return): returns newly written `x`.
-            let b2_start = body.statements.len() as u32;
+            let b2_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: ret,
                 value: Value::Use(Operand::Copy(x)),
@@ -7672,14 +7678,14 @@ mod tests {
             end_block(&mut body, b2_start);
 
             // Block 3 (unwind cleanup): reads previous `x` (call never wrote `dest` on unwind!).
-            let b3_start = body.statements.len() as u32;
+            let b3_start = fixture_index(body.statements.len());
             add_statement(&mut body, StmtKind::Assign {
                 dest: ret,
                 value: Value::Use(Operand::Copy(x)),
             });
             add_statement(&mut body, StmtKind::Resume);
             body.blocks.push(BlockDecl {
-                stmts: Range { start: b3_start, end: body.statements.len() as u32 },
+                stmts: Range { start: b3_start, end: fixture_index(body.statements.len()) },
                 kind: AirBlockKind::Cleanup,
             });
 

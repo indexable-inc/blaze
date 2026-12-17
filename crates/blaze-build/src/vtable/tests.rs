@@ -1,7 +1,8 @@
 //! The vtable's shape, bytes and key against a hand-written fixture of the facts the checker
 //! gives (codegen.md, "Trait objects: vtables and dynamic calls").
 
-use std::alloc::Global;
+use alloc::alloc::Global;
+use blaze_own::blaze_int::{Cast, idx};
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_typeck::{Adt, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys, UintTy};
@@ -34,9 +35,9 @@ const C: ItemKey = ItemKey(0x40);
 
 #[test]
 fn relocation_limits_count_header_bytes_before_allocation() {
-    let limit = (u32::MAX as usize).min(isize::MAX as usize) / 8;
+    let limit = idx(u32::MAX).min(usize::try_from(isize::MAX).unwrap()) / 8;
     for header in [HEADER_WORDS, super::WITNESS_HEADER_WORDS] {
-        let body = limit - header as usize;
+        let body = limit - idx(header);
         assert_eq!(super::table_bytes(body, header), Ok(limit * 8));
         assert_eq!(super::table_bytes(body + 1, header), Err(VtableError::TooLarge));
         assert_eq!(super::table_bytes(usize::MAX, header), Err(VtableError::TooLarge));
@@ -56,8 +57,17 @@ fn repeated_supers_keep_first_visit_order_across_index_growth() {
     assert_eq!(&shape.prefix[..], &[ItemKey(100), C]);
     assert_eq!(shape.words.len(), 99);
     for (i, w) in shape.words.iter().enumerate() {
-        assert_eq!(*w, Word::Super { trait_: ItemKey(101 + i as u128), args: TraitArgs::At(List::EMPTY) });
+        assert_eq!(*w, Word::Super { trait_: ItemKey(101 + Cast::<usize, u128>::widen(i)), args: TraitArgs::At(List::EMPTY) });
     }
+    let events = blaze_own::testing::every_failure(&blaze_own::testing::TestHeap, |failing| {
+        let erased = blaze_own::Erased::new(failing);
+        let result = Shape::of(C, facts, erased.handle()).map(drop);
+        if let Err(error) = result {
+            assert!(matches!(error, VtableError::Allocation(_)), "{error}");
+        }
+        result
+    });
+    assert!(matches!(events, Ok(n) if n > 0), "{events:?}");
 }
 
 fn m(item: u128, dispatch: bool) -> ObjectMethod {
@@ -157,7 +167,7 @@ fn the_record_is_bytes_and_relocations_and_its_key_covers_the_shape() {
     let build = |g: &mut PortableTys<'_>, drop: Option<Instance>| Vtable::build(&s, u32_, &[], 4, 4, drop, None, g, &NoFacts, alloc, alloc).unwrap();
     let t1 = build(&mut g, None);
     let t2 = build(&mut g, None);
-    assert_eq!(t1.bytes.len() as u32, 8 * (HEADER_WORDS + 5));
+    assert_eq!(t1.bytes.len(), 8 * (idx(HEADER_WORDS) + 5));
     let mut want = vec![0u8; 64];
     want[8] = 4;
     want[16] = 4;
@@ -446,12 +456,12 @@ fn place_table(f: &Fixture, t: ItemKey, concrete: blaze_typeck::PTy, size: u64, 
     let words: Vec<u64> = table.bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let words: &'static mut [u64] = Vec::leak(words);
     for &(offset, to) in table.relocs.iter() {
-        words[offset as usize / 8] = match to {
-            VtableTarget::Fn(i) | VtableTarget::ByValueShim(i) => 0x1000 + i.item.0 as u64,
+        words[idx(offset) / 8] = match to {
+            VtableTarget::Fn(i) | VtableTarget::ByValueShim(i) => 0x1000 + u64::try_from(i.item.0).unwrap(),
             VtableTarget::Super(sup) => place_table(f, sup.principal, concrete, size, align, g),
         };
     }
-    words.as_ptr() as u64
+    Cast::<usize, u64>::widen(words.as_ptr().expose_provenance())
 }
 
 /// The address of a vtable in generated code (codegen.md, "Trait objects": "A wide pointer ...
@@ -490,7 +500,7 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     assert_eq!(named, [RelocTo::Vtable(0)], "one literal word, the table's");
     let table = place_table(&f, C, concrete, 24, 8, &mut g);
     let exec = Executable::written(code.bytes.len(), 0, |out, _| {
-        let base = out.as_ptr() as u64;
+        let base = Cast::<usize, u64>::widen(out.as_ptr().expose_provenance());
         out.copy_from_slice(&code.bytes);
         for r in code.relocs.iter() {
             let to = match r.to {
@@ -498,7 +508,8 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
                 RelocTo::Code(off) => base + u64::from(off),
                 other => panic!("no {other:?} here"),
             };
-            out[r.at as usize..r.at as usize + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
+            let at = idx(r.at);
+            out[at..at + 8].copy_from_slice(&to.wrapping_add_signed(r.addend).to_le_bytes());
         }
     })
     .expect("the code maps");
@@ -506,12 +517,14 @@ fn a_vtable_address_in_code_is_a_relocation_to_the_placed_table() {
     let run: extern "C" fn() -> u64 = unsafe { exec.as_fn() };
     let got = run();
     assert_eq!(got, table);
+    let table_ptr = core::ptr::with_exposed_provenance::<u64>(usize::try_from(got).unwrap());
     // SAFETY: `got` is the leaked 8-word table `place_table` made (header 3 + 5 words).
-    let words = unsafe { core::slice::from_raw_parts(got as *const u64, 8) };
+    let words = unsafe { core::slice::from_raw_parts(table_ptr, 8) };
     assert_eq!((words[0], words[1], words[2]), (0, 24, 8), "no glue; size 24; alignment 8");
     assert_eq!(words[3], 0x1000 + 0x11, "z1 first: the first chain's root");
+    let b_ptr = core::ptr::with_exposed_provenance::<u64>(usize::try_from(words[6]).unwrap());
     // SAFETY: word 6 is the address of `(u64, B)`'s leaked table (header 3 + b1, z1 is shared: 2 words).
-    let b_words = unsafe { core::slice::from_raw_parts(words[6] as *const u64, 5) };
+    let b_words = unsafe { core::slice::from_raw_parts(b_ptr, 5) };
     assert_eq!((b_words[1], b_words[2]), (24, 8));
 }
 
@@ -603,8 +616,8 @@ fn poly_witness_descriptor_matches_header_words_and_keys_slot_mask() {
     assert_eq!(WITNESS_GET_TAG_OFFSET, 32);
     assert_eq!(WITNESS_STORE_TAG_OFFSET, 40);
     assert_eq!(desc.header_words, 6);
-    assert_eq!(desc.body_words as usize, shape.words.len());
-    assert_eq!(desc.byte_len(), 8 * (6 + shape.words.len() as u64));
+    assert_eq!(idx(desc.body_words), shape.words.len());
+    assert_eq!(desc.byte_len(), 8 * (6 + Cast::<usize, u64>::widen(shape.words.len())));
     assert_eq!(PolyWitness::method_offset(0).unwrap(), 48);
     assert_eq!(PolyWitness::method_offset(1).unwrap(), 56);
 

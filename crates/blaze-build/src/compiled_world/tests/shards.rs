@@ -1,4 +1,4 @@
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_ids::ContentId;
 use blaze_ids::extent::MANIFEST_MAGIC;
@@ -138,7 +138,7 @@ fn dependency_heads_borrow_rows_and_preserve_the_full_payload_range() {
     let heads: SealedShardView<'_, DependencyHeads> = candidate
         .verify_with(|row| {
             assert_eq!(row.index(), calls);
-            assert_eq!(row.head(), &items[calls as usize].payload[32..]);
+            assert_eq!(row.head(), &items[usize::try_from(calls).unwrap()].payload[32..]);
             calls += 1;
             Ok::<(), ()>(())
         })
@@ -447,7 +447,7 @@ fn private_edits_and_partition_boundaries_leave_the_api_byte_identical() {
     for count in [1, 2, 1, 0, 255, 256, 257, 511, 512, 513, 512, 256] {
         let after = CrateShardSplit::build_in(&items[..=count], &imports, Global).unwrap();
         assert_eq!(after.summary.api_item_count, 1);
-        assert_eq!(after.summary.priv_item_count as usize, count);
+        assert_eq!(usize::try_from(after.summary.priv_item_count).unwrap(), count);
         assert_eq!(before.api.as_bytes(), after.api.as_bytes());
         assert_eq!(before.summary.api_digest, after.summary.api_digest);
         assert!(!before.summary.api_changed(&after.summary));
@@ -603,7 +603,7 @@ fn split_rejects_duplicate_inputs_and_resealed_corrupt_tables() {
     seal_frame(&mut bad, CONTRACT_API_SHARD).unwrap();
     assert_eq!(ApiShardView::from_bytes(&bad).unwrap_err(), ShardError::Checksum);
 
-    let rows = split.api.view().header().delta_table_off as usize;
+    let rows = usize::try_from(split.api.view().header().delta_table_off).unwrap();
     bad.copy_from_slice(bytes);
     let body = &mut bad[FRAME_LEN..];
     let second = HEADER + (rows - HEADER) / 2;
@@ -637,7 +637,7 @@ fn sealed_shard_rejects_a_resealed_partial_import_row() {
     let mut bytes = empty.as_bytes().to_vec_in(Global);
     bytes.push(0);
     let body = &mut bytes[FRAME_LEN..];
-    let end = (body.len() as u32).to_le_bytes();
+    let end = (u32::try_from(body.len()).unwrap()).to_le_bytes();
     // With no items, the row offset, payload offset and length all equal the end.
     for offset in [20, 24, 28] {
         body[offset..offset + 4].copy_from_slice(&end);
@@ -675,7 +675,7 @@ fn shard_images_ignore_crate_partition_and_rewrite_only_the_edited_shard() {
     let mega = fixture(1, false);
     let mut tiny = fixture(100, false);
     let count = shard_count_for_items(10_000);
-    assert_eq!(mega.shards().len(), count as usize);
+    assert_eq!(mega.shards().len(), usize::try_from(count).unwrap());
     assert_eq!(tiny.shards().len(), mega.shards().len());
     let mut original = Vec::new_in(Global);
     for (i, shard) in mega.shards().iter().enumerate() {
@@ -686,7 +686,7 @@ fn shard_images_ignore_crate_partition_and_rewrite_only_the_edited_shard() {
         let view = ItemShardView::from_bytes(bytes).unwrap();
         assert_eq!(view.as_bytes().as_ptr(), bytes.as_ptr());
         assert_eq!(view.as_bytes(), bytes);
-        assert_eq!(view.header().shard_index as usize, i);
+        assert_eq!(usize::try_from(view.header().shard_index).unwrap(), i);
         assert_eq!(view.header().shard_count, count);
         // A partitioner returning shard zero would also produce identical images.
         assert!(view.header().item_count > 0);
@@ -694,7 +694,7 @@ fn shard_images_ignore_crate_partition_and_rewrite_only_the_edited_shard() {
     let mut digests = Vec::new_in(Global);
     for n in 0..10_000 {
         let key = ItemKey(n);
-        let idx = shard_index_for_key(key, count).0 as usize;
+        let idx = usize::try_from(shard_index_for_key(key, count).0).unwrap();
         let row = mega.shards()[idx].view().lookup_item(key).unwrap();
         assert_eq!(row.key, key);
         assert_eq!(row.content_hash, n + 1);
@@ -711,7 +711,7 @@ fn shard_images_ignore_crate_partition_and_rewrite_only_the_edited_shard() {
     let full = mega.manifest().diff(&digests).unwrap();
     assert_eq!(full.dirty_shards, plan.dirty_shards);
     assert_eq!(full.changed_items, plan.changed_items);
-    let index = dirty.0 as usize;
+    let index = usize::try_from(dirty.0).unwrap();
     let before = mega.shards()[index].view();
     let replacement = before.rewrite_item_in(EDIT, NEW_HASH, REPLACEMENT, Global).unwrap();
     assert_ne!(replacement.as_bytes(), before.as_bytes());
@@ -758,7 +758,7 @@ fn reopen_preserves_a_sparse_partition_and_rejects_invalid_frames() {
         assert_ne!(shard.as_bytes().as_ptr(), frame.as_ptr());
     }
 
-    let occupied = frames[shard_index_for_key(ItemKey(0), 2).0 as usize];
+    let occupied = frames[usize::try_from(shard_index_for_key(ItemKey(0), 2).0).unwrap()];
     for invalid in [&[][..], &[occupied][..], &[occupied, occupied][..]] {
         assert!(matches!(
             ShardSet::from_existing_shards_in(invalid, Global),
@@ -996,7 +996,7 @@ fn portable_std_directory_binds_scope_and_rejects_torn_or_ambiguous_rows() {
 
 #[test]
 fn registry_feature_sets_targets_and_compilers_use_disjoint_addresses() {
-    let mut ids = std::collections::BTreeSet::new();
+    let mut ids = alloc::collections::BTreeSet::new();
     for triple in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
         for compiler in [1, 2] {
             for features in ["default", "default,simd", "simd"] {

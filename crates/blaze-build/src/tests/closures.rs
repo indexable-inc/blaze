@@ -9,8 +9,8 @@
 //! fn main() -> u64;
 //! ```
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::{Bb, Fx};
@@ -113,13 +113,13 @@ fn open_world() -> World {
     let call_once = fx.trait_fn(fn_once, "call_once", true, &[p0, p1], out);
     fx.set_header(call_once, rust_call);
     let sup = fx.bound(fn_once, &[p0, p1]);
-    let fn_mut = fx.tr("FnMut", 2, std::vec![sup], &[]);
+    let fn_mut = fx.tr("FnMut", 2, alloc::vec![sup], &[]);
     fx.lang(LangItem::FnMut, fn_mut);
     let m_self = fx.r(Mutbl::Mut, p0);
     let call_mut = fx.trait_fn(fn_mut, "call_mut", true, &[m_self, p1], out);
     fx.set_header(call_mut, rust_call);
     let sup = fx.bound(fn_mut, &[p0, p1]);
-    let fn_ = fx.tr("Fn", 2, std::vec![sup], &[]);
+    let fn_ = fx.tr("Fn", 2, alloc::vec![sup], &[]);
     fx.lang(LangItem::Fn, fn_);
     let r_self = fx.r(Mutbl::Not, p0);
     let call = fx.trait_fn(fn_, "call", true, &[r_self, p1], out);
@@ -223,7 +223,7 @@ impl Adts for FxAdts<'_> {
     }
 
     fn fn_trait_method(&self, which: FnTrait) -> Option<ItemKey> {
-        Some(self.w.methods[which as usize])
+        Some(self.w.methods[match which { FnTrait::Fn => 0, FnTrait::FnMut => 1, FnTrait::FnOnce => 2 }])
     }
 }
 
@@ -297,7 +297,7 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
     let mut rows = StdVec::new();
     for ((p, c), view) in progs.iter().zip(checked.iter()).zip(views.iter()) {
         let s = w.fx.sig_of(p.item).expect("the fn's signature");
-        for ordinal in 0..c.closures.len() as u32 {
+        for ordinal in 0..u32::try_from(c.closures.len()).expect("fixture fits u32") {
             let (kind, sig, env) = crate::layout::closure_facts(view, c, ordinal, s.parent_count + s.own_count, &mut table, blaze_own::testing::heap().alloc())
                 .unwrap_or_else(|e| panic!("closure {ordinal}'s facts: {e}"));
             rows.push((p.item, ordinal, kind, sig, env));
@@ -350,7 +350,7 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
                 let kind = adts.closure(c.owner, c.ordinal).expect("closure facts").kind;
                 if which == kind {
                     super::direct_lir::assert_direct();
-                    let (_, expr) = crate::closure::closures_in(&views[at]).nth(c.ordinal as usize).expect("closure");
+                    let (_, expr) = crate::closure::closures_in(&views[at]).nth(crate::u32_to_usize(c.ordinal)).expect("closure");
                     let mut subst = Subst { args: &oargs, ground: &mut reference, scratch };
                     let erased = blaze_own::Erased::new(Global);
                     let air = crate::lower_closure_to_air(&views[at], &checked[at], expr, which, &mut subst, &adts, Global)
@@ -359,7 +359,7 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
                     super::direct_lir::assert_owned(&built, &air.0, &mut subst, &adts);
                     assert_eq!(ground, reference);
                 } else {
-                    assert!(built.refs.iter().any(|r| r.item == w.methods[kind as usize] && r.args == args));
+                    assert!(built.refs.iter().any(|r| r.item == adts.fn_trait_method(kind).expect("closure method") && r.args == args));
                     let counts = crate::lowering_counts::snapshot();
                     assert_eq!(counts.checked_body_lowering_visits, 0);
                     assert_eq!(counts.owned_air_materializations, 0);
@@ -400,7 +400,7 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
     // each body whose built callees are all placed; a body reached twice (a glue named by two
     // callers) is placed once, before both.
     let mut fns: StdVec<(ItemKey, Option<List>, &Built<Global>)> = StdVec::new();
-    let mut placed = std::vec![false; bodies.len()];
+    let mut placed = alloc::vec![false; bodies.len()];
     for _ in 0..=bodies.len() {
         for (j, (i, a, b)) in bodies.iter().enumerate() {
             let ready = b.refs.iter().all(|r| {
@@ -415,10 +415,10 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
     assert!(placed.iter().all(|&p| p), "a cycle among the built bodies");
     fns.push((w.main, None, &main));
     let host = [
-        (w.drop_d, host_drop_d as usize as u64),
-        (w.mk_d, host_mk_d as usize as u64),
-        (w.drops, host_drops as usize as u64),
-        (w.mk_s, host_mk_s as usize as u64),
+        (w.drop_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_drop_d)),
+        (w.mk_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_d)),
+        (w.drops, crate::tests::host_address::<extern "C" fn() -> _>(host_drops)),
+        (w.mk_s, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_s)),
     ];
     (run_native_with(&host, &fns), closures)
 }
@@ -490,7 +490,7 @@ fn apply(w: &mut World, tr: usize, calls: usize) -> (ItemKey, Bb, ExprId) {
     let args = w.fx.tuple(&[u64_]);
     let bound = w.fx.bound(w.traits[tr], &[p0, args]);
     let out = w.fx.proj(w.traits[2], &[p0, args], "Output", u64_);
-    let item = w.fx.func("apply", 1, &[p0, u64_], u64_, std::vec![bound, out]);
+    let item = w.fx.func("apply", 1, &[p0, u64_], u64_, alloc::vec![bound, out]);
     let mut b = Bb::new();
     let (f, x) = (b.param("f"), b.param("x"));
     let mut stmts = StdVec::new();
@@ -739,7 +739,7 @@ fn a_closure_of_three_parameters_takes_them_in_order() {
     let f = b.bind("f");
     let s0 = b.let_(f, None, clo);
     let mut args = StdVec::new();
-    let mut lets = std::vec![s0];
+    let mut lets = alloc::vec![s0];
     for (name, v) in [("p", 1), ("q", 2), ("r", 3)] {
         let (s, p) = let_u64(&mut b, &mut lits, name, v);
         lets.push(s);
@@ -800,7 +800,7 @@ fn a_closure_by_reference_to_a_generic_fn_is_called_through_its_referent() {
     let targs = w.fx.tuple(&[u64_]);
     let bound = w.fx.bound(w.traits[0], &[p0, targs]);
     let out = w.fx.proj(w.traits[2], &[p0, targs], "Output", u64_);
-    let item = w.fx.func("apply", 1, &[rf, u64_], u64_, std::vec![bound, out]);
+    let item = w.fx.func("apply", 1, &[rf, u64_], u64_, alloc::vec![bound, out]);
     w.fx.finish();
     let mut ab = Bb::new();
     let (f, x) = (ab.param("f"), ab.param("x"));
@@ -1634,7 +1634,7 @@ fn issue_2914_fru_closure_runs_and_drops_disjoint_field() {
 
     let settings_k = w.fx.strukt("Settings", 0, &[("kept", u64_), ("replaced", u64_)]);
     let settings_ty = w.fx.adt(settings_k, &[]);
-    w.fx.imp("copy_settings", 0, settings_ty, Some((copy_tr, &[])), &[], std::vec![]);
+    w.fx.imp("copy_settings", 0, settings_ty, Some((copy_tr, &[])), &[], alloc::vec![]);
     let _job_k = w.fx.strukt("Job", 0, &[("settings", settings_ty), ("owned", dt)]);
 
     let nc_k = w.fx.strukt("Nc", 0, &[("kept", dt), ("replaced", u64_)]);

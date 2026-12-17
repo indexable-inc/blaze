@@ -1,13 +1,95 @@
-//! A checked caller of two nominal types, with no ordinary ADT backing either at build time.
+//! Checked callers of synthesized nominal types with no ordinary ADT at build time.
 
 use super::*;
 use blaze_ids::ContentId;
 use blaze_typeck::comptime_types::{ComptimeTypeError, ComptimeTypeResolver};
 use blaze_typeck::typed_body::comptime_type::{
     ComptimeTypeDef, ComptimeTypeKey, SynthEnumDef, SynthField, SynthRepr, SynthStructDef,
-    SynthVariant, SynthVariantFields, SynthVisibility,
+    SynthTypeError, SynthVariant, SynthVariantFields, SynthVisibility,
 };
 use crate::comptime_type::{ComptimeAdts, ComptimeTypes, Error};
+
+pub(super) struct NominalAlias {
+    pub(super) name: Name,
+    pub(super) item: ItemKey,
+    pub(super) ty: PTy,
+    pub(super) edition: blaze_typeck::BlazeEdition,
+    pub(super) types: Guarded<'static, ComptimeTypes<'static>>,
+}
+
+/// `type Wrapped = Wrap<Empty>; fn main() -> Wrapped { Wrapped {} }`
+#[test]
+fn evaluated_alias_is_read_by_typeck_and_lowered_to_lir() {
+    use blaze_typeck::comptime_types::{ComptimeStructTransform, ComptimeTypeArg, comptime_call_key};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let edition = blaze_typeck::BlazeEdition::LATEST;
+    let mut types = guard(ComptimeTypes::new(PTys::EMPTY, &|item| item == MAIN), alloc);
+    let registered = with alloc = alloc {
+        let mut resolver = guard(ComptimeTypeResolver::with_builtins().expect("resolver"), alloc);
+        let source = resolver.0.arena.register_source_struct(
+            "Empty", Default::default(), Default::default(), &[],
+        ).expect("reflected source");
+        let mut function = resolver.0.arena.key_of(source).expect("source key");
+        function.0 = [1; 32];
+        let mut ctor_key = function;
+        ctor_key.0 = [2; 32];
+        resolver.0.register_fn("Wrap", ComptimeStructTransform::WrapGeneric {
+            fn_key: function, repr: Default::default(), ctor_key, ctor_name: blaze_own::TextHead::of("Cell"),
+        }).expect("register Wrap");
+        let key = comptime_call_key(&resolver.0.arena, function, &[ComptimeTypeArg::Type(source)])
+            .expect("invocation key");
+        // WrapGeneric dispatches through typeck's MappedFields evaluator hook.
+        let result = guard(resolver.0.eval_type_expr(
+            "Wrapped", "Wrap<Empty>", edition.rust(), edition.default_extensions(),
+        ).expect("evaluate Wrap"), alloc);
+        let wrong = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::C, fields: &[] });
+        assert!(matches!(
+            types.0.intern_resolved(
+                &mut resolver.0, Some(edition), &result.0, key.comptime_args_digest, wrong, |_| None,
+            ),
+            Err(Error::Synth(SynthTypeError::ConflictingDefinition { .. }))
+        ));
+        let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &[] });
+        let published = types.0.intern_resolved(
+            &mut resolver.0, Some(edition), &result.0, key.comptime_args_digest, def, |_| None,
+        ).expect("publish evaluated result");
+        let table = resolver.0.nominal_types();
+        assert_eq!(table.digest(table.lookup(key).expect("evaluated call")), Some(published.digest));
+        published
+    };
+
+    let mut world = TestWorld::new();
+    let item = registered.item;
+    let output = PNode::Adt(item, List::EMPTY);
+    let ty = world.ty(output);
+    world.func(MAIN.0, "main", &[], output);
+    world.nominal = Some(NominalAlias { name: Name::of("Wrapped"), item, ty, edition, types });
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(edition);
+    let path = body.path("Wrapped");
+    let root = body.e(Expr::Struct { path, fields: List::EMPTY, base: blaze_typeck::StructBase::None });
+    let view = body.view(MAIN, root);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) = blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
+        .expect("type check") else { panic!("missing alias facts") };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    assert!(checked.reads.holds(&blaze_typeck::Question::TypeAlias(item)));
+    assert_eq!(
+        blaze_typeck::replay(&world, &view, &checked.reads, alloc).expect("replay alias lookup"),
+        blaze_typeck::Replay::Holds,
+    );
+
+    let inner = TestAdts { world: &world, body: &body };
+    let alias = world.nominal.as_ref().expect("published alias");
+    let adts = ComptimeAdts::new(&inner, &alias.types.0);
+    let sig = world.sig(MAIN).expect("main signature");
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let stage = crate::build_checked_stage_b(&view, &checked, &sig, &mut subst, &adts, Global)
+        .expect("lower alias constructor");
+    blaze_lir::verify(stage.lir.view()).expect("verified LIR");
+}
 
 /// let p = P { a: 40, b: 2 };
 /// match Present(p.a + p.b) { Empty => 0, Present(n) => n }

@@ -143,8 +143,6 @@ pub enum VtableError {
     NoTrait(ItemKey),
     /// A table past the byte offset limit (or its type table is full).
     TooLarge,
-    /// An invalid slot in the table of visited supertraits.
-    SuperArg { trait_: ItemKey, super_: ItemKey },
     /// Reading or composing the supertrait's type arguments failed.
     SuperType { trait_: ItemKey, super_: ItemKey, cause: CheckError },
     /// A trait reached twice in one tree at different arguments (`trait X: A<u8> + A<u16>`):
@@ -158,9 +156,6 @@ impl fmt::Display for VtableError {
             VtableError::Allocation(cause) => write!(f, "allocating vtable shape: {cause}"),
             VtableError::NoTrait(t) => write!(f, "trait {:#x}: no trait-object facts (its methods and supertraits)", t.0),
             VtableError::TooLarge => write!(f, "a vtable or its type table exceeds the representation limit"),
-            VtableError::SuperArg { trait_, super_ } => {
-                write!(f, "trait {:#x}: missing supertrait {:#x} in the visited table", trait_.0, super_.0)
-            }
             VtableError::SuperType { trait_, super_, cause } => {
                 write!(f, "trait {:#x}: arguments of supertrait {:#x}: {cause}", trait_.0, super_.0)
             }
@@ -217,14 +212,13 @@ impl<'a> Shape<'a> {
             return Ok(shape);
         }
         let Shape { words, prefix, tys, .. } = &mut shape;
-        let mut seen = crate::guarded::guard(CapVec::new(), alloc);
-        let mut index = crate::instance::IndexSlots::new_in(alloc);
-        let hash = |row: &(ItemKey, TraitArgs)| crate::instance::hash_item_key(row.0);
+        // The traversal stack determines order. Keep lookup and fallible growth together.
+        let mut seen = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
         let mut stack = crate::guarded::guard(CapVec::new(), alloc);
         let mut copied = crate::guarded::guard(CapVec::new(), alloc);
         let mut parent_with_self = crate::guarded::guard(CapVec::new(), alloc);
         with alloc = alloc {
-            seen.0.try_push((principal, TraitArgs::Principal)).map_err(|r| VtableError::Allocation(r.why))?;
+            seen.0.try_insert(principal, TraitArgs::Principal).map_err(|r| VtableError::Allocation(r.why))?;
             stack.0.try_push((principal, 0, true, TraitArgs::Principal)).map_err(|r| VtableError::Allocation(r.why))?;
         }
         while let Some(frame) = stack.0.last_mut() {
@@ -233,7 +227,6 @@ impl<'a> Shape<'a> {
             if let Some(&s) = o.supers.get(next) {
                 frame.1 = next + 1;
                 let is_first = next == 0;
-                let bad = VtableError::SuperArg { trait_: t, super_: s.trait_ };
                 let type_error = |cause| VtableError::SuperType { trait_: t, super_: s.trait_, cause };
                 let written = o.tys.list(s.args).map_err(type_error)?;
                 let composed = if written.is_empty() {
@@ -269,10 +262,8 @@ impl<'a> Shape<'a> {
                     }
                     tys.intern_list(&copied.0).map_err(type_error)?
                 };
-                let key = crate::instance::hash_item_key(s.trait_);
-                match index.find_by(&seen.0, key, |row| row.0 == s.trait_) {
-                    Some(i) => {
-                        let before = seen.0.get(i).ok_or(bad)?.1;
+                match seen.0.get(&s.trait_).copied() {
+                    Some(before) => {
                         // The principal as its own supertrait is a cycle the checker refuses
                         // (E0391); it is met here only as already laid out.
                         let same = match before {
@@ -285,8 +276,8 @@ impl<'a> Shape<'a> {
                     }
                     None => {
                         with alloc = alloc {
-                            seen.0.try_push((s.trait_, TraitArgs::At(composed))).map_err(|r| VtableError::Allocation(r.why))?;
-                            index.record_push(&seen.0, seen.0.len() - 1, key, hash);
+                            seen.0.try_insert(s.trait_, TraitArgs::At(composed))
+                                .map_err(|r| VtableError::Allocation(r.why))?;
                             stack.0.try_push((s.trait_, 0, first && is_first, TraitArgs::At(composed)))
                                 .map_err(|r| VtableError::Allocation(r.why))?;
                         }
@@ -369,19 +360,28 @@ pub fn vtable_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: Conten
     table_key(concrete, principal, args, shape, None, ground, scratch)
 }
 
+fn allocation(cause: AllocFailure) -> BuildError {
+    BuildError::Vtable { at: None, error: VtableError::Allocation(cause) }
+}
+
+fn principal_types<'a>(concrete: PTy, args: &[PTy], scratch: Alloc<'a>)
+    -> Result<crate::guarded::Guarded<'a, CapVec<PTy>>, BuildError>
+{
+    let mut types = crate::guarded::guard(CapVec::new(), scratch);
+    with alloc = scratch {
+        types.0.try_extend_from_iter(core::iter::once(concrete).chain(args.iter().copied()))
+            .map_err(allocation)?;
+    }
+    Ok(types)
+}
+
 fn table_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: ContentId, mask: Option<u64>, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<VtableKey, BuildError> {
     let mut code = Hasher::new(if mask.is_some() { "blaze-build poly witness table 2" } else { VTABLE_DOMAIN });
     code.id(&shape).update(&principal.0.to_le_bytes());
     if let Some(mask) = mask {
         code.update(&mask.to_le_bytes());
     }
-    let mut all = with alloc = scratch {
-        crate::guarded::guard(CapVec::with_capacity(1 + args.len()), scratch)
-    };
-    with alloc = scratch {
-        all.0.push(concrete);
-        all.0.extend_from_slice(args);
-    }
+    let all = principal_types(concrete, args, scratch)?;
     let list = ground.intern_list(&all.0).map_err(BuildError::Erasure)?;
     Ok(VtableKey(instance_key(code.finish(), list, ground.view(), scratch)?.0))
 }
@@ -507,13 +507,7 @@ impl<A: Allocator + Copy> Vtable<A> {
             relocs.push((u32::try_from(WITNESS_STORE_TAG_OFFSET).map_err(invalid)?, VtableTarget::Fn(store)));
         }
         bytes.resize(len, 0u8);
-        let mut with_args = with alloc = scratch {
-            crate::guarded::guard(CapVec::with_capacity(1 + args.len()), scratch)
-        };
-        with alloc = scratch {
-            with_args.0.push(concrete);
-            with_args.0.extend_from_slice(args);
-        }
+        let with_args = principal_types(concrete, args, scratch)?;
         let principal_args = ground.intern_list(&with_args.0).map_err(BuildError::Erasure)?;
         let shape_view = shape.tys.view();
         let mut picked = crate::guarded::guard(CapVec::new(), scratch);
@@ -535,12 +529,12 @@ impl<A: Allocator + Copy> Vtable<A> {
                     let at = shape_view.list(list).map_err(BuildError::Erasure)?;
                     picked.0.clear();
                     with alloc = scratch {
-                        picked.0.push(concrete);
+                        picked.0.try_push(concrete).map_err(|r| allocation(r.why))?;
                     }
                     for &a in at {
                         let g = crate::instance::ground(shape_view, a, &with_args.0, ground, scratch, facts)?;
                         with alloc = scratch {
-                            picked.0.push(g);
+                            picked.0.try_push(g).map_err(|r| allocation(r.why))?;
                         }
                     }
                     let args: List = ground.intern_list(&picked.0).map_err(BuildError::Erasure)?;
@@ -557,7 +551,7 @@ impl<A: Allocator + Copy> Vtable<A> {
                     for &a in at {
                         let g = crate::instance::ground(shape_view, a, &with_args.0, ground, scratch, facts)?;
                         with alloc = scratch {
-                            picked.0.push(g);
+                            picked.0.try_push(g).map_err(|r| allocation(r.why))?;
                         }
                     }
                     let args: List = ground.intern_list(&picked.0).map_err(BuildError::Erasure)?;

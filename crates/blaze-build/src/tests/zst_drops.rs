@@ -92,9 +92,9 @@ const HOST: [(ItemKey, extern "C" fn(*mut u8)); 3] = [(Z1_DROP, host_z1_drop), (
 
 fn host() -> Vec<(ItemKey, u64), Global> {
     let mut all = Vec::new_in(Global);
-    all.extend(HOST.iter().map(|&(k, f)| (k, f as usize as u64)));
-    all.push((TOUCH1, host_touch as usize as u64));
-    all.push((TOUCH2, host_touch as usize as u64));
+    all.extend(HOST.iter().map(|&(k, f)| (k, host_address(f))));
+    all.push((TOUCH1, host_address::<extern "C" fn(_) -> _>(host_touch)));
+    all.push((TOUCH2, host_address::<extern "C" fn(_) -> _>(host_touch)));
     all
 }
 
@@ -168,7 +168,7 @@ fn zero_sized_locals_fields_and_elements_drop_in_reverse_order() {
     let seven = b.int(7, None);
     let z = z_lit(&mut b, "Z3");
     let w_path = b.path("W");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: seven });
         b.field_inits.0.push(FieldInit { name: Name::of("z"), expr: z });

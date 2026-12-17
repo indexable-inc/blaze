@@ -83,7 +83,7 @@ fn run(env: &mut Env, xs: [u8; 8], ys: [u8; 8], body: impl FnOnce(&mut Env, &mut
         let addr = b.slot_addr(slot);
         for (i, &lane) in lanes.iter().enumerate() {
             let v = b.iconst(Ty::I8, u128::from(lane));
-            b.store(Flags::NONE, v, addr, i as i32, MemAttrs::aligned(0));
+            b.store(Flags::NONE, v, addr, i32::try_from(i).expect("byte offset"), MemAttrs::aligned(0));
         }
         addrs[k] = addr;
     }
@@ -261,9 +261,10 @@ fn wide_512bit_simd_chunks_into_four_native_128bit_vectors() {
         let va = b.iconst(Ty::I32, u128::from(0x0102_0304u32.wrapping_add(i.wrapping_mul(0x1111_0001))));
         let vb = b.iconst(Ty::I32, u128::from(i + 1));
         let vsh = b.iconst(Ty::I32, 4);
-        b.store(Flags::NONE, va, pa, (i * 4) as i32, MemAttrs::aligned(2));
-        b.store(Flags::NONE, vb, pb, (i * 4) as i32, MemAttrs::aligned(2));
-        b.store(Flags::NONE, vsh, psh, (i * 4) as i32, MemAttrs::aligned(2));
+        let offset = i32::try_from(i * 4).expect("lane offset");
+        b.store(Flags::NONE, va, pa, offset, MemAttrs::aligned(2));
+        b.store(Flags::NONE, vb, pb, offset, MemAttrs::aligned(2));
+        b.store(Flags::NONE, vsh, psh, offset, MemAttrs::aligned(2));
     }
 
     let add_out = at(env
@@ -293,9 +294,9 @@ fn wide_512bit_simd_chunks_into_four_native_128bit_vectors() {
 
     // BLAKE3 `ByBytes::<2>` shuffle across all 64 bytes: each 4-byte word rotates right by 2 bytes.
     let mut idx_bytes = [0u8; 64 * 4];
-    for k in 0..64u32 {
+    for (k, dst) in (0..64u32).zip(idx_bytes.chunks_exact_mut(4)) {
         let src = (k / 4) * 4 + ((k % 4) + 2) % 4;
-        idx_bytes[(k as usize) * 4..(k as usize) * 4 + 4].copy_from_slice(&src.to_le_bytes());
+        dst.copy_from_slice(&src.to_le_bytes());
     }
     let idx_ref = b.data(&idx_bytes, 4, &[]);
     let idx_ptr = b.data_addr(idx_ref);

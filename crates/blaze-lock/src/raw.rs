@@ -31,6 +31,7 @@
     reason = "a lock's data is reached through its word: each `unsafe` says what the word orders"
 )]
 
+use blaze_own::LinearGuard;
 use core::{
     cell::UnsafeCell,
     fmt,
@@ -633,26 +634,20 @@ impl<T: ?Sized> MutexGuard<'_, T> {
     /// A caller can catch a panic and use this same guard again. Restore its
     /// ownership even if the kernel wait or the ordinary reacquire panics.
     fn unlocked<R>(&mut self, wait: impl FnOnce() -> R) -> R {
-        struct Restore<'a>(&'a RawMutex);
-
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                // Unwinding only. Avoid another fallible park and preserve any
-                // sleepers' wake obligation when acquiring the free word.
-                while self.0.word.value.swap(CONTENDED, Ordering::Acquire) != FREE {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-
         let raw = &self.lock.raw;
-        let restore = Restore(raw);
+        let restore = LinearGuard::new(raw, |mutex| {
+            // Unwinding only. Avoid another fallible park and preserve any
+            // sleepers' wake obligation when acquiring the free word.
+            while mutex.word.value.swap(CONTENDED, Ordering::Acquire) != FREE {
+                core::hint::spin_loop();
+            }
+        });
         // SAFETY: this exclusive borrow keeps the guard inaccessible until
-        // either lock() or Restore has retaken the released word.
+        // either lock() or the unwind guard has retaken the released word.
         unsafe { raw.unlock() };
         let result = wait();
         raw.lock();
-        core::mem::forget(restore);
+        let _ = LinearGuard::dismiss(restore);
         result
     }
 }
@@ -1189,29 +1184,25 @@ impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
-    type Target = T;
+impl<T: ?Sized> RwLockReadGuard<'_, T> {
     #[inline]
-    fn deref(&self) -> &T {
+    pub(crate) fn get(&self) -> &T {
         // SAFETY: this guard's counted Acquire read excludes writers until
         // drop, which the returned borrow prevents.
         unsafe { &*self.lock.data.get() }
     }
 }
 
-impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
-    type Target = T;
+impl<T: ?Sized> RwLockWriteGuard<'_, T> {
     #[inline]
-    fn deref(&self) -> &T {
+    pub(crate) fn get(&self) -> &T {
         // SAFETY: WRITE_LOCKED excludes all other guards. This shared
         // borrow of the guard prevents a mutable reborrow or release.
         unsafe { &*self.lock.data.get() }
     }
-}
 
-impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut T {
+    pub(crate) fn get_mut(&mut self) -> &mut T {
         // SAFETY: WRITE_LOCKED excludes other guards, and &mut self excludes
         // even shared reborrows of this guard's UnsafeCell contents.
         unsafe { &mut *self.lock.data.get() }

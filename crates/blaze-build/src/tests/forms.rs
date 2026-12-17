@@ -154,13 +154,13 @@ fn offset_of_adds_each_steps_offset() {
     let mut b = BodyBuf::new();
     let s_ty = b.types.intern(PNode::Adt(ItemKey(72), List::EMPTY)).expect("a type interns");
     let path = |b: &mut BodyBuf, names: &[&str]| {
-        let start = b.segments.0.len() as u32;
+        let start = u32::try_from(b.segments.0.len()).expect("fixture fits u32");
         for n in names {
             with alloc = blaze_own::testing::heap().alloc() {
                 b.segments.0.push(Segment { name: Name::of(n), generic_args: List::EMPTY, has_args: false });
             }
         }
-        b.e(Expr::OffsetOf { ty: s_ty, fields: List { start, len: names.len() as u32 } })
+        b.e(Expr::OffsetOf { ty: s_ty, fields: List { start, len: u32::try_from(names.len()).expect("fixture fits u32") } })
     };
     let ob = path(&mut b, &["b"]);
     let k = b.int(100, None);

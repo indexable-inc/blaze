@@ -62,14 +62,14 @@ fn a_tracked_call_passes_its_location_last() {
     let view = main.func.view();
     let text = blaze_lir::print(view);
     assert!(has_call_sig(&main, &[Ty::I32, Ty::PTR], &[Ty::I32]), "{text}");
-    let with = (0..view.datas.len() as u32).map(blaze_lir::func::DataId).find(|&d| !view.data_positions_of(d).is_empty());
+    let with = (0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId).find(|&d| !view.data_positions_of(d).is_empty());
     let row = with.unwrap_or_else(|| panic!("no `Location` row with source positions: {text}"));
     let positions = view.data_positions_of(row);
     assert_eq!(positions.len(), 2, "a line and a column: {text}");
     for p in positions {
         assert_eq!((p.item_key(), p.site), (TRACK_SITE.item.0, TRACK_SITE.offset), "{text}");
         let bytes = view.data_bytes_of(row);
-        assert_eq!(&bytes[p.offset as usize..p.offset as usize + 4], &[0; 4], "no absolute line or column: {text}");
+        assert_eq!(&bytes[crate::u32_to_usize(p.offset)..crate::u32_to_usize(p.offset) + 4], &[0; 4], "no absolute line or column: {text}");
     }
 
     let main = build_main(true).unwrap_or_else(|e| panic!("{e}"));
@@ -135,7 +135,7 @@ fn a_fn_shim_passes_its_fn_methods_definition_site() {
     assert!(has_call_sig(&shim, &[Ty::I32, Ty::PTR], &[Ty::I32]), "the location passed last: {text}");
     let rows: Vec<_, Global> = {
         let mut v = Vec::new_in(Global);
-        v.extend((0..view.datas.len() as u32).map(blaze_lir::func::DataId).filter(|&d| !view.data_positions_of(d).is_empty()));
+        v.extend((0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId).filter(|&d| !view.data_positions_of(d).is_empty()));
         v
     };
     assert_eq!(rows.len(), 1, "one `Location` row: {text}");
@@ -283,7 +283,7 @@ fn a_reify_shim_passes_its_fns_own_definition_site() {
     assert_eq!(shim.refs.as_slice(), &[Instance { item: CALLEE, args: List::EMPTY }], "{text}");
     assert!(has_direct_call_sig(view, &[Ty::I32, Ty::PTR], &[Ty::I32]), "reify shim calls callee with hidden location last: {text}");
     let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-    for d in (0..view.datas.len() as u32).map(blaze_lir::func::DataId) {
+    for d in (0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId) {
         if !view.data_positions_of(d).is_empty() {
             with alloc = alloc {
                 rows.0.push(d);
@@ -296,7 +296,7 @@ fn a_reify_shim_passes_its_fns_own_definition_site() {
     for p in positions {
         assert_eq!((p.item_key(), p.site), (CALLEE_DEF_SITE.item.0, CALLEE_DEF_SITE.offset), "callee's own def site: {text}");
         let bytes = view.data_bytes_of(rows.0[0]);
-        assert_eq!(&bytes[p.offset as usize..p.offset as usize + 4], &[0; 4], "no absolute line or column: {text}");
+        assert_eq!(&bytes[crate::u32_to_usize(p.offset)..crate::u32_to_usize(p.offset) + 4], &[0; 4], "no absolute line or column: {text}");
     }
 
     let Err(refused) = build_reify(true, false) else { panic!("a tracked fn's reify shim with no def_site must be refused") };
@@ -452,7 +452,7 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
     assert!(has_own_sig(view, &[Ty::PTR], &[]), "drop_in_place takes no hidden location: {text}");
     assert!(has_direct_call_sig(view, &[Ty::PTR, Ty::PTR], &[]), "drop_glue passes location last to tracked Drop::drop: {text}");
     let mut rows = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-    for d in (0..view.datas.len() as u32).map(blaze_lir::func::DataId) {
+    for d in (0..u32::try_from(view.datas.len()).expect("fixture index")).map(blaze_lir::func::DataId) {
         if !view.data_positions_of(d).is_empty() {
             with alloc = alloc {
                 rows.0.push(d);
@@ -465,7 +465,7 @@ fn drop_glue_passes_def_site_to_tracked_drop_impl() {
     for p in positions {
         assert_eq!((p.item_key(), p.site), (DROP_SITE.item.0, DROP_SITE.offset), "drop_in_place def site: {text}");
         let bytes = view.data_bytes_of(rows.0[0]);
-        assert_eq!(&bytes[p.offset as usize..p.offset as usize + 4], &[0; 4], "no absolute line or column: {text}");
+        assert_eq!(&bytes[crate::u32_to_usize(p.offset)..crate::u32_to_usize(p.offset) + 4], &[0; 4], "no absolute line or column: {text}");
     }
 
     // 2. Untracked `Drop::drop`: calls with `(ptr) -> ()` and makes no `Location` row.

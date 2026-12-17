@@ -190,7 +190,7 @@ fn let_chains_while_let_and_let_else_take_the_right_branch() {
     let root = b.block(&stmts, Some(total));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 340_760_448);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 340_760_448);
     let _ = built;
 }
 
@@ -285,6 +285,6 @@ fn if_let_and_let_else_destructure_a_dereferenced_slice() {
     let root = b.block(&[st0, st1, st2, st3, st4, st5, st6], Some(total));
     let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(MAIN, &built)]) as u32, 34_734);
+    assert_eq!(blaze_own::blaze_int::Cast::<u64, u32>::truncate(run_native(&[(MAIN, &built)])), 34_734);
     let _ = built;
 }

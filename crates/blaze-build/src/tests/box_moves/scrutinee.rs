@@ -53,7 +53,11 @@ fn run_s(w: &TestWorld, body: impl FnOnce(&mut BodyBuf) -> ExprId) -> Vec<i32, G
         fns.push((DROP_IN_PLACE, Some(*args), built));
     }
     fns.push((MAIN, None, &main));
-    let host = [(G_DROP, host_g_drop as usize as u64), (BOX_DROP, host_box_drop as usize as u64), (MK_P, host_mk_p as usize as u64)];
+    let host = [
+        (G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop)),
+        (BOX_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_box_drop)),
+        (MK_P, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_mk_p)),
+    ];
     DROPPED.with(|d| d.borrow_mut().clear());
     run_native_with(&host, &fns);
     DROPPED.with(|d| d.borrow().clone())
@@ -61,7 +65,7 @@ fn run_s(w: &TestWorld, body: impl FnOnce(&mut BodyBuf) -> ExprId) -> Vec<i32, G
 
 /// `P { <field>: <pat>, .. }`.
 fn p_pat(b: &mut BodyBuf, field: &str, pat: PatId) -> PatId {
-    let start = b.field_pats.0.len() as u32;
+    let start = u32::try_from(b.field_pats.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_pats.0.push(FieldPat { name: Name::of(field), pat });
     }
@@ -82,7 +86,7 @@ fn match_a(b: &mut BodyBuf, scrutinee: ExprId, by_ref: bool, guard: Option<ExprI
     let pat = p_pat(b, "a", a);
     let a_e = b.local(a);
     let body = b.field(a_e, "x");
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat, guard, body });
     }
@@ -104,7 +108,7 @@ fn g_times_ten(b: &mut BodyBuf, x: PatId) -> ExprId {
     let ten = b.int(10, None);
     let v = b.bin(BinOp::Mul, xe, ten);
     let path = b.path("G");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: v });
     }
@@ -170,7 +174,7 @@ fn let_s(b: &mut BodyBuf, stmts: &mut Vec<Stmt, Global>) -> PatId {
     let bx = b.call("mk_p", &[five, six]);
     let k = g_lit(b, 7);
     let path = b.path("S");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("bx"), expr: bx });
         b.field_inits.0.push(FieldInit { name: Name::of("k"), expr: k });
@@ -226,7 +230,7 @@ fn an_if_let_on_a_fields_box_contents_moves_by_the_locals_word() {
                 let ten = b.int(10, None);
                 let v = b.bin(BinOp::Mul, ax, ten);
                 let path = b.path("G");
-                let start = b.field_inits.0.len() as u32;
+                let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
                 with alloc = blaze_own::testing::heap().alloc() {
                     b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: v });
                 }
@@ -398,13 +402,13 @@ fn run_temp(w: &TestWorld, body: impl FnOnce(&mut BodyBuf) -> ExprId) -> Vec<i32
     }
     fns.push((MAIN, None, &main));
     let host = [
-        (G_DROP, host_g_drop as usize as u64),
-        (BOX_DROP, host_box_drop as usize as u64),
-        (MK_P, host_mk_p as usize as u64),
-        (BOX_E, host_box_e as usize as u64),
-        (BOX_BP, host_box_bp as usize as u64),
-        (MK_REF, host_mk_ref as usize as u64),
-        (D_WRAP_DROP, host_d_drop as usize as u64),
+        (G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop)),
+        (BOX_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_box_drop)),
+        (MK_P, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_mk_p)),
+        (BOX_E, crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_box_e)),
+        (BOX_BP, crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_box_bp)),
+        (MK_REF, crate::tests::host_address::<extern "C" fn() -> _>(host_mk_ref)),
+        (D_WRAP_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_d_drop)),
     ];
     DROPPED.with(|d| d.borrow_mut().clear());
     run_native_with(&host, &fns);
@@ -416,7 +420,7 @@ fn p_lit(b: &mut BodyBuf, a: u128, c: u128) -> ExprId {
     let ga = g_lit(b, a);
     let gc = g_lit(b, c);
     let path = b.path("P");
-    let start = b.field_inits.0.len() as u32;
+    let start = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: ga });
         b.field_inits.0.push(FieldInit { name: Name::of("c"), expr: gc });
@@ -439,7 +443,7 @@ fn star_box_e(b: &mut BodyBuf, is_a: bool) -> ExprId {
 
 /// `A(<inner>)`.
 fn a_pat(b: &mut BodyBuf, inner: PatId) -> PatId {
-    let start = b.pat_lists.0.len() as u32;
+    let start = u32::try_from(b.pat_lists.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.pat_lists.0.push(inner);
     }
@@ -449,7 +453,7 @@ fn a_pat(b: &mut BodyBuf, inner: PatId) -> PatId {
 
 /// `B(<inner>)`.
 fn b_pat(b: &mut BodyBuf, inner: PatId) -> PatId {
-    let start = b.pat_lists.0.len() as u32;
+    let start = u32::try_from(b.pat_lists.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         b.pat_lists.0.push(inner);
     }
@@ -550,7 +554,7 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
             let pat3 = b_pat(b, g);
             let body3 = b.local(g);
 
-            let start = b.arms.0.len() as u32;
+            let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.arms.0.push(Arm { pat: pat1, guard: Some(guard), body: body1 });
                 b.arms.0.push(Arm { pat: pat2, guard: None, body: body2 });
@@ -578,7 +582,7 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
         let scrutinee = b.field(paren, "a");
         let g = b.bind("g");
         let body = b.local(g);
-        let start = b.arms.0.len() as u32;
+        let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: g, guard: None, body });
         }
@@ -602,7 +606,7 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
         let a = bind_a(b, false);
         let pat = p_pat(b, "a", a);
         let body = b.local(a);
-        let start = b.arms.0.len() as u32;
+        let start = u32::try_from(b.arms.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat, guard: None, body });
         }
@@ -622,7 +626,7 @@ fn a_match_on_a_temporary_box_handles_guards_arms_fields_and_nesting() {
         let bx = b.call("mk_p", &[five, six]);
         let g7 = g_lit(b, 7);
         let spath = b.path("S");
-        let fstart = b.field_inits.0.len() as u32;
+        let fstart = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             b.field_inits.0.push(FieldInit { name: Name::of("bx"), expr: bx });
             b.field_inits.0.push(FieldInit { name: Name::of("k"), expr: g7 });
@@ -685,7 +689,7 @@ fn a_temporary_box_scrutinee_negative_controls_and_unwind() {
             let six = b.int(6, None);
             let bx = b.call("mk_p", &[five, six]);
             let dpath = b.path("D");
-            let fstart = b.field_inits.0.len() as u32;
+            let fstart = u32::try_from(b.field_inits.0.len()).expect("fixture fits u32");
             with alloc = blaze_own::testing::heap().alloc() {
                 b.field_inits.0.push(FieldInit { name: Name::of("bx"), expr: bx });
             }

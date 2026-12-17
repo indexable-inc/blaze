@@ -7,7 +7,7 @@
 //! is Nearest at V4F32"; `a_barrier_stays_a_barrier` prints "isb stays a barrier;
 //! llvm.roundeven.f16 refused: `llvm.roundeven.f16` is not a target intrinsic blaze knows".
 
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_lir::func::BlockKind;
 use blaze_lir::{Builder, Full, Op, Ty};

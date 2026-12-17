@@ -59,7 +59,7 @@ fn cntvct() -> Built<Global> {
     with alloc = blaze_own::testing::heap().alloc() {
         b.asm_operands.0.push(TcOperand { kind: AsmKind::Out, reg: Some(AsmReg::Class { first: 16, len: 3 }), expr: place, out_expr: None });
     }
-    let options = blaze_lir::func::AsmRec::NOMEM as u16 | blaze_lir::func::AsmRec::NOSTACK as u16;
+    let options = u16::try_from(blaze_lir::func::AsmRec::NOMEM | blaze_lir::func::AsmRec::NOSTACK).expect("asm options");
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
         operands: List { start: 0, len: 1 },
@@ -87,7 +87,7 @@ fn quanta_cntvct() {
     assert_eq!(asms.len(), 1, "one `asm` instruction:\n{text}");
     assert_eq!(view.asms.len(), 1, "one `asm!` block:\n{text}");
     // The one output is the instruction's result, an `i64`, with no inputs.
-    assert_eq!(view.ty(Value(asms[0] as u32)), Ty::I64, "{text}");
+    assert_eq!(view.ty(Value(u32::try_from(asms[0]).expect("fixture fits u32"))), Ty::I64, "{text}");
     // Operands are read field by field, as each op's layout (blaze-lir op.rs) lays them out:
     // `asm` is its block's row, then the list of its inputs.
     let mut asm_operands = view.operands(asms[0]);
@@ -99,13 +99,13 @@ fn quanta_cntvct() {
     let jump = asms[0] + 1;
     assert_eq!(view.op(jump), Op::Jump, "{text}");
     let target = view.operands(jump).target();
-    let output = Value(asms[0] as u32);
+    let output = Value(u32::try_from(asms[0]).expect("fixture fits u32"));
     let argument = target.args.iter().position(|arg| arg == output)
         .unwrap_or_else(|| panic!("the jump does not carry the asm result:\n{text}"));
     let param = view.params(target.block).nth(argument).expect("one parameter per jump argument");
     let ret = view.terminator(target.block);
     assert_eq!(view.op(ret), Op::Return, "{text}");
-    assert!(view.operands(ret).values().iter().eq([Value(param as u32)]), "{text}");
+    assert!(view.operands(ret).values().iter().eq([Value(u32::try_from(param).expect("fixture fits u32"))]), "{text}");
 }
 
 /// x86-64's `asm!` builds as AArch64's does (the walk keeps register and class names as
@@ -191,9 +191,9 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     b.asm_text = joined;
     with alloc = blaze_own::testing::heap().alloc() {
         b.asm_pieces.0.extend_from_iter([
-                TcPiece::Text { first: 0, len: pre.len() as u32 },
+                TcPiece::Text { first: 0, len: u32::try_from(pre.len()).expect("fixture fits u32") },
                 TcPiece::Operand { index: 0, modifier: None },
-                TcPiece::Text { first: pre.len() as u32, len: post.len() as u32 },
+                TcPiece::Text { first: u32::try_from(pre.len()).expect("fixture fits u32"), len: u32::try_from(post.len()).expect("fixture fits u32") },
             ]);
     }
     let path = b.path("target");
@@ -201,7 +201,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     with alloc = blaze_own::testing::heap().alloc() {
         b.asm_operands.0.push(TcOperand { kind: AsmKind::Sym, reg: None, expr: target_expr, out_expr: None });
     }
-    let naked_opts = (AsmRec::NAKED | AsmRec::NORETURN) as u16;
+    let naked_opts = u16::try_from(AsmRec::NAKED | AsmRec::NORETURN).expect("asm options");
     let asm = b.e(Expr::Asm {
         pieces: List { start: 0, len: 3 },
         operands: List { start: 0, len: 1 },
@@ -258,7 +258,7 @@ fn naked_asm_with_params_and_sym_checks_builds_and_emits_bare_code() {
     let safe_asm = b_ctrl.e(Expr::Asm {
         pieces: List { start: 0, len: 1 },
         operands: List::EMPTY,
-        options: AsmRec::NORETURN as u16,
+        options: u16::try_from(AsmRec::NORETURN).expect("asm options"),
         clobber_abis: List::EMPTY,
         arch: AsmArch::Aarch64,
     });

@@ -88,6 +88,6 @@ fn wide_pointers_enums_and_fn_items_cast() {
     let mut g = PortableTys::new_in(blaze_own::testing::heap().alloc());
     let id = build_instance(&w, &callee, ItemKey(3), root, &[], &mut g).unwrap_or_else(|e| panic!("{e}"));
     #[cfg(target_arch = "aarch64")]
-    assert_eq!(run_native(&[(ItemKey(3), &id), (MAIN, &built)]) as u32, 2507);
+    assert_eq!(run_native(&[(ItemKey(3), &id), (MAIN, &built)]) & u64::from(u32::MAX), 2507);
     let _ = (built, id);
 }

@@ -105,7 +105,7 @@ fn a_field_moved_out_then_assigned_drops_by_its_bit() {
             let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
-            run_native_with(&[(G_DROP, host_g_drop as usize as u64)], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
+            run_native_with(&[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))], &[(DROP_IN_PLACE, Some(args), &glue), (MAIN, None, &main)]);
             let seen = DROPPED.with(|d| d.borrow().clone());
             assert_eq!(seen.as_slice(), want, "sel={sel}");
         }
@@ -182,7 +182,7 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
         let pat_c = variant_pat(&mut b, "C", &[y, wc]);
         let body1 = b.block(&[], None);
 
-        let start = b.arms.0.len() as u32;
+        let start = u32::try_from(b.arms.0.len()).expect("fixture index");
         with alloc = blaze_own::testing::heap().alloc() {
             b.arms.0.push(Arm { pat: pat_or, guard: None, body: body0 });
             b.arms.0.push(Arm { pat: pat_c, guard: None, body: body1 });
@@ -226,7 +226,7 @@ fn whole_local_scrutinee_bound_in_or_pattern_drops_once() {
                 .unwrap_or_else(|e| panic!("{e}"));
             DROPPED.with(|d| d.borrow_mut().clear());
             run_native_with(
-                &[(G_DROP, host_g_drop as usize as u64)],
+                &[(G_DROP, host_address::<extern "C" fn(_) -> _>(host_g_drop))],
                 &[
                     (DROP_IN_PLACE, Some(g_args), &glue_g),
                     (DROP_IN_PLACE, Some(e_args), &glue_e),
@@ -288,7 +288,7 @@ fn whole_local_scrutinee_or_pattern_unwind_verifies_with_flag_guard() {
     let pat_c = variant_pat(&mut b, "C", &[wc]);
     let body1 = b.block(&[], None);
 
-    let start = b.arms.0.len() as u32;
+    let start = u32::try_from(b.arms.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         b.arms.0.push(Arm { pat: pat_or, guard: None, body: body0 });
         b.arms.0.push(Arm { pat: pat_c, guard: None, body: body1 });

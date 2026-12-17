@@ -34,7 +34,8 @@
 //! version asserts per `invoke`, by its callee, what its own cleanup path must do.
 
 use core::cell::{Cell, RefCell};
-use std::{alloc::Global, println, string::String, vec::Vec as StdVec};
+use alloc::{alloc::Global, string::String, vec::Vec as StdVec};
+use std::println;
 
 use blaze_own::Alloc;
 use blaze_typeck::{Adt, Capture, ExprId, InferCtx, ItemKey, Needs, Outcome, PTy, PortableTys};

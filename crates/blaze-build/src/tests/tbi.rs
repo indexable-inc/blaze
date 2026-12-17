@@ -31,13 +31,13 @@ impl Names for LeafNames {
 }
 
 fn match_arms(body: &mut BodyBuf, scrutinee: ExprId, arms: &[(PatId, ExprId)]) -> ExprId {
-    let start = body.arms.0.len() as u32;
+    let start = u32::try_from(body.arms.0.len()).expect("fixture index");
     with alloc = blaze_own::testing::heap().alloc() {
         for &(pat, value) in arms {
             body.arms.0.push(Arm { pat, guard: None, body: value });
         }
     }
-    body.e(Expr::Match { scrutinee, arms: List { start, len: arms.len() as u32 } })
+    body.e(Expr::Match { scrutinee, arms: List { start, len: u32::try_from(arms.len()).expect("fixture index") } })
 }
 
 fn variant_pat(body: &mut BodyBuf, name: &str, payload: PatId) -> PatId {
@@ -217,8 +217,8 @@ fn tbi_aarch64_native_construct_match_deref_and_compare() {
             let narrow_ptr = &raw const narrow;
             let a = make(0, wide_ptr, narrow_ptr);
             let b = make(1, wide_ptr, narrow_ptr);
-            assert_eq!(a, (wide_ptr as u64) & crate::layout::TBI_ADDR_MASK);
-            assert_eq!(b, ((narrow_ptr as u64) & crate::layout::TBI_ADDR_MASK) | (1 << 56));
+            assert_eq!(a, blaze_own::blaze_int::Cast::<usize, u64>::widen(wide_ptr.addr()) & crate::layout::TBI_ADDR_MASK);
+            assert_eq!(b, (blaze_own::blaze_int::Cast::<usize, u64>::widen(narrow_ptr.addr()) & crate::layout::TBI_ADDR_MASK) | (1 << 56));
             assert_eq!(get(&raw const a, narrow_ptr), wide);
             assert_eq!(get(&raw const b, narrow_ptr), u64::from(narrow));
             assert_eq!(equal(&raw const b, narrow_ptr), 1);

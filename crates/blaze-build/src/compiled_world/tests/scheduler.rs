@@ -1,4 +1,4 @@
-use std::alloc::Global;
+use alloc::alloc::Global;
 
 use blaze_sim::{Broke, Config, Tape};
 
@@ -88,7 +88,7 @@ fn exercise_dag(tape: &Tape, omit_edge: bool) -> Result<(), Broke> {
         let report = scheduler.complete(id).unwrap();
         assert_eq!(scheduler.ready_count(), ready + report.newly_ready);
     }
-    assert_eq!(done.count_ones() as usize, n);
+    assert_eq!(crate::u32_to_usize(done.count_ones()), n);
     assert!(scheduler.is_finished());
     assert_eq!(scheduler.completed_count(), n);
     assert_eq!(scheduler.in_flight_count(), 0);
@@ -372,7 +372,7 @@ fn simulate_eight_workers(lpt: bool) -> (u64, u64) {
             }
             let node = scheduler.poll_ready().unwrap();
             *previous = Some(node);
-            node.0 as usize
+            usize::try_from(node.0).unwrap()
         } else {
             fifo
         };
@@ -427,7 +427,7 @@ fn chunks_cover_gapped_source_spans_and_isolate_giant_items() {
         let mut cursor = 0;
         for chunk in chunks {
             assert_eq!(chunk.first_item_idx, cursor);
-            assert_eq!(chunk.byte_start, items[cursor as usize].byte_start);
+            assert_eq!(chunk.byte_start, items[usize::try_from(cursor).unwrap()].byte_start);
             if cursor == 12 {
                 assert_eq!((chunk.item_count, chunk.total_weight), (1, 14_000));
             } else {
@@ -435,9 +435,9 @@ fn chunks_cover_gapped_source_spans_and_isolate_giant_items() {
                 assert_eq!(chunk.total_weight, 2 * u64::from(balanced));
             }
             cursor += chunk.item_count;
-            let last = &items[cursor as usize - 1];
+            let last = &items[usize::try_from(cursor).unwrap() - 1];
             assert_eq!(chunk.byte_end, last.byte_start + last.byte_len);
         }
-        assert_eq!(cursor as usize, items.len());
+        assert_eq!(usize::try_from(cursor).unwrap(), items.len());
     }
 }

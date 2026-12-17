@@ -511,6 +511,7 @@ mod tests {
         assert_eq!(read.check(), Ok(()));
         // Control: a `Local` target past the end is refused through the view as by the record.
         let bad = record(vec![alloc(&[0; 8], 0, &[DataReloc { offset: 0, target: DataTarget::Local(1) }])]);
-        assert_eq!((&bad as &dyn DataRead).check(), Err(DataError::Local { alloc: 0, target: 1 }));
+        let read: &dyn DataRead = &bad;
+        assert_eq!(read.check(), Err(DataError::Local { alloc: 0, target: 1 }));
     }
 }

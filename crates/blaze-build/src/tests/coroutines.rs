@@ -4,8 +4,8 @@
 //! value, an await pending twice, drop while suspended, nested) come with the emit points.
 
 use core::cell::Cell;
-use std::alloc::Global;
-use std::format;
+use alloc::alloc::Global;
+use alloc::format;
 use std::println;
 
 use blaze_lir::Ty;
@@ -219,7 +219,7 @@ impl NicheWorld {
         let wide = types.intern(PNode::Uint(UintTy::U64)).unwrap();
         let fields = types.intern_list(&[wide]).unwrap();
         let env = types.intern(PNode::Tuple(fields)).unwrap();
-        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: std::vec::Vec::new_in(Global), suspend_point_ids: std::vec::Vec::new_in(Global) };
+        let layout = blaze_lir::coroutine::StateLayout { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8, points: 1, fields: alloc::vec::Vec::new_in(Global), suspend_point_ids: alloc::vec::Vec::new_in(Global) };
         let state = StateShape::of(&layout);
         let niche = answer_niche.then(|| crate::niche_of(&layout));
         let mut option_types = PortableTys::new_in(Alloc::global());

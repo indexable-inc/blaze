@@ -337,7 +337,7 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
     let x_e = c.local(xp);
     let value = c.call("transmute", &[x_e]);
     let one = c.int(1, None);
-    let start = c.field_inits.0.len() as u32;
+    let start = u32::try_from(c.field_inits.0.len()).expect("fixture fits u32");
     with alloc = blaze_own::testing::heap().alloc() {
         c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
         c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: one });
@@ -349,7 +349,7 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
 
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(run_native_with(&host, &[(NEW_DISPLAY, None, &ctor), (MAIN, None, &main)]), 1_111_192);
     }
     let _ = ctor;
@@ -492,7 +492,7 @@ fn format_args_reads_a_width_from_an_argument() {
         let x_e = c.local(xp);
         let value = c.call("transmute", &[x_e]);
         let k = c.int(code, None);
-        let start = c.field_inits.0.len() as u32;
+        let start = u32::try_from(c.field_inits.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
             c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
@@ -509,7 +509,7 @@ fn format_args_reads_a_width_from_an_argument() {
 
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(
             run_native_with(&host, &[(NEW_DISPLAY, None, &display), (FROM_USIZE, None, &count), (MAIN, None, &main)]),
             1_121_211
@@ -650,7 +650,7 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
         let x_e = c.local(xp);
         let value = c.call("transmute", &[x_e]);
         let k = c.int(code, None);
-        let start = c.field_inits.0.len() as u32;
+        let start = u32::try_from(c.field_inits.0.len()).expect("fixture fits u32");
         with alloc = blaze_own::testing::heap().alloc() {
             c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
             c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
@@ -667,7 +667,7 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
 
     #[cfg(target_arch = "aarch64")]
     {
-        let host = [(ItemKey(5), host_bounds as usize as u64)];
+        let host = [(ItemKey(5), crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_bounds))];
         assert_eq!(
             run_native_with(&host, &[(NEW_DISPLAY, None, &display), (FROM_USIZE, None, &count), (MAIN, None, &main)]),
             1_121_211

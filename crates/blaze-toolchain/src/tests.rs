@@ -26,7 +26,7 @@ impl Bytes {
         fn release(#[blaze::consumes] v: Vec<u8>) {
             v.drop_with(heap());
         }
-        Self(LinearGuard::new(bytes, release as fn(_)))
+        Self(LinearGuard::new(bytes, release))
     }
 }
 
@@ -36,22 +36,15 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
-impl core::ops::Deref for Bytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.as_ref()
-    }
-}
-
-impl core::ops::DerefMut for Bytes {
-    fn deref_mut(&mut self) -> &mut [u8] {
+impl AsMut<[u8]> for Bytes {
+    fn as_mut(&mut self) -> &mut [u8] {
         self.0.as_mut_slice()
     }
 }
 
 impl core::fmt::Debug for Bytes {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("Bytes").field(&self.len()).finish()
+        f.debug_tuple("Bytes").field(&self.as_ref().len()).finish()
     }
 }
 
@@ -79,8 +72,8 @@ fn sample() -> (Bytes, [Bytes; 2]) {
             dir: "core",
             role: Role::Core,
             pack_kind: 3,
-            pack_len: u64::try_from(library.len()).expect("pack length fits u64"),
-            pack: digest(&library),
+            pack_len: u64::try_from(library.as_ref().len()).expect("pack length fits u64"),
+            pack: digest(library.as_ref()),
         },
         CrateIn {
             name: "blaze-std",
@@ -91,8 +84,8 @@ fn sample() -> (Bytes, [Bytes; 2]) {
             dir: "crates/blaze-std",
             role: Role::Bstd,
             pack_kind: 3,
-            pack_len: u64::try_from(workspace.len()).expect("pack length fits u64"),
-            pack: digest(&workspace),
+            pack_len: u64::try_from(workspace.as_ref().len()).expect("pack length fits u64"),
+            pack: digest(workspace.as_ref()),
         },
     ];
     let units = [
@@ -108,8 +101,8 @@ fn sample() -> (Bytes, [Bytes; 2]) {
 #[test]
 fn a_record_reads_back_as_written() {
     let (bytes, _) = sample();
-    let id = ToolchainView::id_of_bytes(&bytes);
-    let view = ToolchainView::open(&bytes, id).expect("its own id");
+    let id = ToolchainView::id_of_bytes(bytes.as_ref());
+    let view = ToolchainView::open(bytes.as_ref(), id).expect("its own id");
     let names = view.crates().map(|c| (c.name, c.lib, c.dir, c.role));
     assert!(names.eq([("core", "core", "core", Role::Core), ("blaze-std", "bstd", "crates/blaze-std", Role::Bstd)]));
     assert_eq!(view.with_role(Role::Bstd).map(|c| c.index), Some(1));
@@ -133,14 +126,16 @@ fn a_record_reads_back_as_written() {
 #[test]
 fn a_record_refuses_another_id_and_any_changed_byte() {
     let (bytes, _) = sample();
-    let id = ToolchainView::id_of_bytes(&bytes);
-    assert!(matches!(ToolchainView::open(&bytes, ToolchainId([1; 32])), Err(RecordRefused::NotTheId { .. })));
+    let bytes = bytes.as_ref();
+    let id = ToolchainView::id_of_bytes(bytes);
+    assert!(matches!(ToolchainView::open(bytes, ToolchainId([1; 32])), Err(RecordRefused::NotTheId { .. })));
     // Control: the untouched bytes open; then each byte flipped is refused.
-    assert!(ToolchainView::open(&bytes, id).is_ok());
-    let mut changed = Bytes::copy(&bytes);
+    assert!(ToolchainView::open(bytes, id).is_ok());
+    let mut changed = Bytes::copy(bytes);
+    let changed = changed.as_mut();
     for at in 0..bytes.len() {
         changed[at] ^= 1;
-        assert!(ToolchainView::open(&changed, id).is_err(), "byte {at} flipped was taken");
+        assert!(ToolchainView::open(changed, id).is_err(), "byte {at} flipped was taken");
         changed[at] ^= 1;
     }
 }
@@ -171,12 +166,12 @@ impl Shelf for Memory {
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
         let key = parse_hex(name.as_bytes()).expect("a shelf is asked only for hex names");
-        Ok(self.0.get(&key).map(|b| u64::try_from(b.len()).expect("shelf length fits u64")))
+        Ok(self.0.get(&key).map(|b| u64::try_from(b.as_ref().len()).expect("shelf length fits u64")))
     }
     fn read(&mut self, name: &str, size: u64) -> Result<Bytes, &'static str> {
         let key = parse_hex(name.as_bytes()).expect("a shelf is asked only for hex names");
-        let bytes = self.0.get(&key).ok_or("gone")?;
-        let size = usize::from_le_bytes(core::array::from_fn(|i| size.to_le_bytes()[i]));
+        let bytes = self.0.get(&key).ok_or("gone")?.as_ref();
+        let size = usize::try_from(size).map_err(|_| "shelf read size exceeds usize")?;
         Ok(Bytes::copy(&bytes[..bytes.len().min(size)]))
     }
 }
@@ -186,12 +181,12 @@ fn filled() -> (Memory, ToolchainId) {
         files.drop_with(heap());
     }
     let (bytes, packs) = sample();
-    let id = ToolchainView::id_of_bytes(&bytes);
-    let mut files = LinearGuard::new(Files::new(), release as fn(_));
+    let id = ToolchainView::id_of_bytes(bytes.as_ref());
+    let mut files: LinearGuard<Files, fn(Files)> = LinearGuard::new(Files::new(), release);
     with alloc = heap() {
         files.insert(id.0, bytes);
         for p in packs {
-            files.insert(shelf::pack_digest(&p).expect("a pack"), p);
+            files.insert(shelf::pack_digest(p.as_ref()).expect("a pack"), p);
         }
     }
     (Memory(files), id)
@@ -201,7 +196,7 @@ fn filled() -> (Memory, ToolchainId) {
 fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
     let (mut shelf, id) = filled();
     let manifest = shelf::open_manifest(&mut shelf, id).expect("the manifest");
-    let view = ToolchainView::open(&manifest, id).expect("checked");
+    let view = ToolchainView::open(manifest.as_ref(), id).expect("checked");
     let core = view.with_role(Role::Core).expect("core");
     let pack = shelf::open_pack(&mut shelf, id, &core).expect("core's pack");
     let other_kind = crate::CrateRow { pack_kind: 1, ..core };
@@ -209,7 +204,7 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
         shelf::open_pack(&mut shelf, id, &other_kind).expect_err("tree advertised as a crate").why,
         Why::Pack(blaze_pack::PackRefused::NotTheSource)
     );
-    let files = PackView::open_verified(&pack).expect("a pack");
+    let files = PackView::open_verified(pack.as_ref()).expect("a pack");
     let root = files.read("core/src/lib.rs", heap()).expect("read").expect("core's root");
     assert_eq!(root.bytes.as_slice(), b"pub mod result;");
 
@@ -235,7 +230,7 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
 fn a_shelf_refuses_a_changed_pack_before_and_after_reading() {
     let (mut shelf, id) = filled();
     let manifest = shelf::open_manifest(&mut shelf, id).expect("the manifest");
-    let view = ToolchainView::open(&manifest, id).expect("checked");
+    let view = ToolchainView::open(manifest.as_ref(), id).expect("checked");
     let core = view.with_role(Role::Core).expect("core");
     // One byte longer: refused by its size, before a byte is read.
     with alloc = heap() { shelf.0.get_mut(&core.pack).expect("there").0.push(0) };
@@ -243,10 +238,10 @@ fn a_shelf_refuses_a_changed_pack_before_and_after_reading() {
     // Same size, one byte of a file changed: refused by its digest.
     let bytes = shelf.0.get_mut(&core.pack).expect("there");
     bytes.0.pop();
-    bytes[100] ^= 1;
+    bytes.as_mut()[100] ^= 1;
     assert!(matches!(shelf::open_pack(&mut shelf, id, &core).expect_err("changed").why, Why::Pack(_)));
     // A manifest that is another's bytes under this id's name.
-    let other = Bytes::copy(shelf.0.get(&core.pack).expect("there"));
+    let other = Bytes::copy(shelf.0.get(&core.pack).expect("there").as_ref());
     with alloc = heap() { shelf.0.insert(id.0, other) };
     assert!(matches!(shelf::open_manifest(&mut shelf, id).expect_err("not a manifest").why, Why::Record(_)));
 }
@@ -258,7 +253,8 @@ fn target_cfg_and_desc_preserve_recorded_atoms() {
     let host_cfg = [("panic", Some("unwind")), ("target_os", Some("macos")), ("unix", None)];
     let targets = [TargetIn { triple: "aarch64-apple-darwin", units: &[], cfg: &host_cfg }];
     let bytes = Bytes::own(record::write(&[], &targets, alloc).expect("record"));
-    let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("view");
+    let bytes = bytes.as_ref();
+    let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("view");
 
     let host_atoms = crate::target_cfg(&view, "aarch64-apple-darwin").expect("host cfg");
     assert!(host_atoms.eq(host_cfg));

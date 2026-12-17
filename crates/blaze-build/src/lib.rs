@@ -7,6 +7,7 @@
 // Keep exceptions local to the L1 allocator, read-back entry and native test fixtures.
 #![deny(unsafe_code)]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![cfg_attr(test, feature(fn_static))]
 #![register_tool(blaze)]
 
 extern crate alloc;
@@ -523,7 +524,7 @@ pub trait Adts {
     /// reads the old method's answer; when the last is ported the old method goes and this
     /// default answers none (tools/switches.txt).
     fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn data::DataRead> {
-        self.const_value(item, args).map(|r| r as &dyn data::DataRead)
+        self.const_value(item, args).map(|r| -> &dyn data::DataRead { r })
     }
 
     /// [`Adts::const_block_value`] read through [`data::DataRead`], as [`Adts::const_record`].
@@ -533,7 +534,7 @@ pub trait Adts {
         block: ExprId,
         args: &[PTy],
     ) -> Option<&dyn data::DataRead> {
-        self.const_block_value(owner, block, args).map(|r| r as &dyn data::DataRead)
+        self.const_block_value(owner, block, args).map(|r| -> &dyn data::DataRead { r })
     }
 
     /// [`Adts::promoted_value`] read through [`data::DataRead`], as [`Adts::const_record`].
@@ -543,7 +544,7 @@ pub trait Adts {
         borrow: ExprId,
         args: &[PTy],
     ) -> Option<&dyn data::DataRead> {
-        self.promoted_value(owner, borrow, args).map(|r| r as &dyn data::DataRead)
+        self.promoted_value(owner, borrow, args).map(|r| -> &dyn data::DataRead { r })
     }
 
     /// The fn instance that key `key` names in an evaluated constant's record (a

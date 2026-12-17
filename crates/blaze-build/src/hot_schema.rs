@@ -704,7 +704,7 @@ mod tests {
                 name: Name(1),
                 ctor: CtorKind::Braces,
                 discriminant: None,
-                field_count: self.fields.len() as u32,
+                field_count: u32::try_from(self.fields.len()).unwrap(),
             })
         }
 
@@ -715,7 +715,7 @@ mod tests {
             _variant: u32,
             field: u32,
         ) -> Result<FieldSchemaInfo, SchemaHashError> {
-            let f = &self.fields[field as usize];
+            let f = &self.fields[crate::u32_to_usize(field)];
             Ok(FieldSchemaInfo { name: f.name_id, offset: Some(f.offset), ty: f.ty })
         }
     }
@@ -741,7 +741,7 @@ mod tests {
             field: u32,
             out: &mut dyn FnMut(&str),
         ) -> Result<(), HotSchemaError> {
-            out(self.fields[field as usize].name);
+            out(self.fields[crate::u32_to_usize(field)].name);
             Ok(())
         }
 
@@ -753,7 +753,7 @@ mod tests {
             _field_ty: PTy,
             _tys: PTys<'_>,
         ) -> Result<HotFieldFlags, HotSchemaError> {
-            Ok(self.fields[field as usize].flags)
+            Ok(self.fields[crate::u32_to_usize(field)].flags)
         }
     }
 

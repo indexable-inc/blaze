@@ -32,10 +32,13 @@
 //! ```
 //! optionally after [`FAR_PAD`] lets, which put the operation past `sp + 32 KiB` in the frame.
 
-use std::alloc::Global;
-use std::format;
-use std::string::String;
-use std::vec::Vec as StdVec;
+// The native panic oracle uses fork, pipe and waitpid.
+#![cfg(unix)]
+
+use alloc::alloc::Global;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_sim::{Broke, Config, Tape};
@@ -180,7 +183,7 @@ impl Int {
     /// Bits `v` (masked) read as a value of this type.
     fn value(self, v: u128) -> i128 {
         let v = v & self.mask();
-        if self.signed && v >> (self.bits - 1) == 1 { v as i128 - (1i128 << self.bits) } else { v as i128 }
+        if self.signed && v >> (self.bits - 1) == 1 { v.cast_signed() - (1i128 << self.bits) } else { v.cast_signed() }
     }
 
     fn min(self) -> i128 {
@@ -188,12 +191,13 @@ impl Int {
     }
 
     fn max(self) -> i128 {
-        if self.signed { (1i128 << (self.bits - 1)) - 1 } else { self.mask() as i128 }
+        if self.signed { (1i128 << (self.bits - 1)) - 1 } else { self.mask().cast_signed() }
     }
 
     /// `v` wrapped into this type, then `as i64`.
     fn wrapped_as_i64(self, v: i128) -> i64 {
-        self.value(v as u128) as i64
+        let bits = self.value(v.cast_unsigned()).cast_unsigned() & u128::from(u64::MAX);
+        u64::try_from(bits).expect("low word").cast_signed()
     }
 }
 
@@ -242,7 +246,7 @@ fn definition(form: Form, t: Int, checks: bool, a: u128, b: u128) -> End {
     let exact = |v: Option<i128>, p: PanicConst| match v {
         Some(v) if fits(v) || !checks => End::Value(t.wrapped_as_i64(v)),
         // Past i128 only for a 64-bit product, which wraps to the low 64 bits of the product.
-        None if !checks => End::Value(t.wrapped_as_i64((x as u128).wrapping_mul(y as u128) as i128)),
+        None if !checks => End::Value(t.wrapped_as_i64(x.wrapping_mul(y))),
         Some(_) | None => End::Panic(p),
     };
     match form {
@@ -270,8 +274,8 @@ fn definition(form: Form, t: Int, checks: bool, a: u128, b: u128) -> End {
             if checks && amount >= u128::from(t.bits) {
                 return End::Panic(if shl { PanicConst::ShlOverflow } else { PanicConst::ShrOverflow });
             }
-            let n = (amount % u128::from(t.bits)) as u32;
-            End::Value(if shl { t.wrapped_as_i64(((a & t.mask()) << n) as i128) } else { t.wrapped_as_i64(x >> n) })
+            let n = u32::try_from(amount % u128::from(t.bits)).expect("shift count");
+            End::Value(if shl { t.wrapped_as_i64(((a & t.mask()) << n).cast_signed()) } else { t.wrapped_as_i64(x >> n) })
         }
         Form::Neg => {
             if checks && x == t.min() {
@@ -399,7 +403,7 @@ fn run(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<En
         crate::build(&view, &checked, &sig, &mut subst, &adts, Global).map_err(|error| format!("the build of main failed: {error}"))?
     };
     blaze_lir::verify(built.func.view()).map_err(|error| format!("main does not verify: {error}"))?;
-    let host: StdVec<(ItemKey, u64)> = w.panics.iter().zip(HOSTS).map(|(&k, f)| (k, f as usize as u64)).collect();
+    let host: StdVec<(ItemKey, u64)> = w.panics.iter().zip(HOSTS).map(|(&k, f)| (k, crate::tests::host_address(f))).collect();
     // Emit and map BEFORE `fork()` so the child performs zero heap allocations (calling glibc
     // `malloc` after `fork()` in a multi-threaded test process deadlocks on Linux arena locks).
     let placed = super::place_native_with(&host, &[(w.main, None, &built)], Global);
@@ -466,7 +470,10 @@ fn agree(w: &World, form: Form, t: Int, a: u128, b: u128, s: Setting) -> Result<
 /// An operand's bits: an edge of the type (0, 1, -1, MIN, MAX, MIN + 1, the width and around
 /// it), or any bits.
 fn operand(tape: &Tape, t: Int, label: &'static str) -> u128 {
-    let edges = [0, 1, t.mask(), t.min() as u128, t.max() as u128, (t.min() + 1) as u128, u128::from(t.bits), u128::from(t.bits) - 1, 2];
+    let edges = [
+        0, 1, t.mask(), t.min().cast_unsigned(), t.max().cast_unsigned(), (t.min() + 1).cast_unsigned(),
+        u128::from(t.bits), u128::from(t.bits) - 1, 2,
+    ];
     if tape.coin(label) { edges[tape.index(edges.len(), label)] & t.mask() } else { u128::from(tape.next_u64(label)) & t.mask() }
 }
 
@@ -478,7 +485,7 @@ fn case(w: &World, tape: &Tape, planted: Planted) -> Result<(), Broke> {
     let checks = tape.coin("overflow checks");
     // A quarter of the cases are a pair at the edge of some check, drawn as a pair: two
     // independent edges would meet (`MIN`, `-1`) once in thousands of cases.
-    let (min, max, ones, width) = (t.min() as u128 & t.mask(), t.max() as u128, t.mask(), u128::from(t.bits));
+    let (min, max, ones, width) = (t.min().cast_unsigned() & t.mask(), t.max().cast_unsigned(), t.mask(), u128::from(t.bits));
     let pairs = [(min, ones), (max, ones), (min, 0), (max, max), (min, min), (min, 1), (1, width), (1, width - 1), (max, 2)];
     let (a, b) = if tape.index(4, "an edge pair") == 0 {
         pairs[tape.index(pairs.len(), "which pair")]
@@ -512,7 +519,7 @@ fn the_control_no_check_on_rem_is_caught() {
 fn the_edges_end_as_the_reference_defines() {
     let w = world();
     for t in INTS {
-        let edges = [0, 1, t.mask(), t.min() as u128, t.max() as u128, u128::from(t.bits)];
+        let edges = [0, 1, t.mask(), t.min().cast_unsigned(), t.max().cast_unsigned(), u128::from(t.bits)];
         for form in FORMS {
             if form == Form::Neg && !t.signed {
                 continue;
@@ -536,7 +543,7 @@ const FAR_PAD: u32 = 2100;
 
 /// Bits of the value `v` at `t`.
 fn bits_of(t: Int, v: i128) -> u128 {
-    v as u128 & t.mask()
+    v.cast_unsigned() & t.mask()
 }
 
 /// `+ - *`, `+= -= *=` and `-x` at every type of the table, overflow checks on, each built

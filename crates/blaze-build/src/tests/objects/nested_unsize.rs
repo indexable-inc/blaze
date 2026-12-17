@@ -26,9 +26,9 @@
 //! zero-sized" for `Wrap` (16 bytes before, 24 after), and for `Outer<Wrap<_>>` the same; (c)
 //! is refused there too, but by that message, not by the rule's.
 
-use std::alloc::Global;
-use std::string::String;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::string::String;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
@@ -62,7 +62,7 @@ fn world_nested() -> (World, Nested) {
     fx.use_path("Wrap", tuple(wrap));
     let (wt, wu) = (fx.adt(wrap, &[p0]), fx.adt(wrap, &[p1]));
     let t_unsize_u = fx.bound(unsize, &[p0, p1]);
-    let i = fx.imp("cu_wrap", 2, wt, Some((coerce, &[wu])), &[], std::vec![t_unsize_u]);
+    let i = fx.imp("cu_wrap", 2, wt, Some((coerce, &[wu])), &[], alloc::vec![t_unsize_u]);
     fx.unsized_param(i, 0);
     fx.unsized_param(i, 1);
 
@@ -70,13 +70,13 @@ fn world_nested() -> (World, Nested) {
     fx.use_path("Outer", tuple(outer));
     let (ot, ou) = (fx.adt(outer, &[p0]), fx.adt(outer, &[p1]));
     let t_cu_u = fx.bound(coerce, &[p0, p1]);
-    fx.imp("cu_outer", 2, ot, Some((coerce, &[ou])), &[], std::vec![t_cu_u]);
+    fx.imp("cu_outer", 2, ot, Some((coerce, &[ou])), &[], alloc::vec![t_cu_u]);
 
     let two = fx.tuple_strukt("Two", 1, &[box_p0, box_p0]);
     fx.use_path("Two", tuple(two));
     let (tt, tu) = (fx.adt(two, &[p0]), fx.adt(two, &[p1]));
     let t_unsize_u = fx.bound(unsize, &[p0, p1]);
-    let i = fx.imp("cu_two", 2, tt, Some((coerce, &[tu])), &[], std::vec![t_unsize_u]);
+    let i = fx.imp("cu_two", 2, tt, Some((coerce, &[tu])), &[], alloc::vec![t_unsize_u]);
     fx.unsized_param(i, 0);
     fx.unsized_param(i, 1);
 
@@ -144,7 +144,7 @@ fn try_build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let sig = w.fx.sig_of(owner).expect("the owner's signature");
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).map_err(|e| std::format!("{e}"))
+    crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).map_err(|e| alloc::format!("{e}"))
 }
 
 /// objects.rs's `run_body` with the drop glue of the three structs at `A` and at `dyn Ob`
@@ -256,7 +256,7 @@ fn a_wrapped_box_unsizes_keeping_its_other_field() {
         let field0 = tfield(b, xe, 0);
         let wide = as_u64(b, field0);
         let sum = add(b, took, wide);
-        (b.block(&[s0, s1], Some(sum)), std::vec![(tag, 900u128)])
+        (b.block(&[s0, s1], Some(sum)), alloc::vec![(tag, 900u128)])
     });
     assert_eq!(got, 921);
     assert_eq!(logged(), [1, 108]);
@@ -295,7 +295,7 @@ fn an_outer_struct_unsizes_through_two_levels() {
         let f0 = tfield(b, xe, 0);
         let rhs = as_u64(b, f0);
         let sum = add(b, lhs, rhs);
-        (b.block(&[s0, s1], Some(sum)), std::vec![(small, 7u128), (tag, 900u128)])
+        (b.block(&[s0, s1], Some(sum)), alloc::vec![(small, 7u128), (tag, 900u128)])
     });
     assert_eq!(got, 907);
     assert_eq!(logged(), [1, 108]);

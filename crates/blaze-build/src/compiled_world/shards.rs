@@ -910,7 +910,7 @@ pub struct ToolchainShard {
 
 impl Drop for ToolchainShard {
     fn drop(&mut self) {
-        replace_linear(&mut self.rows, CapVec::new()).drop_with(Erased::new(std::alloc::Global).handle());
+        replace_linear(&mut self.rows, CapVec::new()).drop_with(Erased::new(alloc::alloc::Global).handle());
     }
 }
 
@@ -965,7 +965,7 @@ impl ToolchainShard {
         if *scope != expected.0 {
             return Err(ShardError::DigestMismatch { expected, actual: ContentId(*scope) });
         }
-        let heap = Erased::new(std::alloc::Global);
+        let heap = Erased::new(alloc::alloc::Global);
         let mut rows = scratch(CapVec::<ToolchainRow>::new(), heap.handle());
         while !tail.is_empty() {
             let (header, rest) =

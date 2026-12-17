@@ -22,8 +22,8 @@
 //! = 16`, the `dyn` at `16 + round_up(1, 16) = 32`; `size_of_val` is `Tl`'s `round_up(16 + 16,
 //! 16) = 32`, then `Nest`'s `round_up(16 + 32, 16) = 48`; `align_of_val` 16.
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
@@ -64,7 +64,7 @@ fn world_nested_dyn() -> (World, Added) {
     let transmute = fx.func("transmute", 2, &[p0], p1, Vec::new());
     fx.finish();
     w.intrinsics.push((transmute, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
-    w.traits.push((get_tr, StdVec::new(), std::vec![ObjectMethod { item: get, dispatch: MethodDispatch::Direct }]));
+    w.traits.push((get_tr, StdVec::new(), alloc::vec![ObjectMethod { item: get, dispatch: MethodDispatch::Direct }]));
     (w, Added { nest, get_tr, get, get_u128 })
 }
 

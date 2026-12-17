@@ -152,10 +152,10 @@ fn run(w: &TestWorld, body: impl FnOnce(&mut BodyBuf) -> ExprId) -> Vec<i32, Glo
     }
     fns.push((MAIN, None, &main));
     let host = [
-        (G_DROP, host_g_drop as usize as u64),
-        (BOX_DROP, host_box_drop as usize as u64),
-        (MK, host_mk as usize as u64),
-        (MK_P, host_mk_p as usize as u64),
+        (G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop)),
+        (BOX_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_box_drop)),
+        (MK, crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_mk)),
+        (MK_P, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_mk_p)),
     ];
     DROPPED.with(|d| d.borrow_mut().clear());
     run_native_with(&host, &fns);
@@ -457,9 +457,9 @@ fn a_field_moved_out_of_a_temporary_or_nested_box_drops_the_rest_then_frees() {
         }
         fns.push((MAIN, None, &main));
         let host = [
-            (G_DROP, host_g_drop as usize as u64),
-            (BOX_DROP, host_box_drop as usize as u64),
-            (MK_BP, host_mk_bp as usize as u64),
+            (G_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_g_drop)),
+            (BOX_DROP, crate::tests::host_address::<extern "C" fn(_) -> _>(host_box_drop)),
+            (MK_BP, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_mk_bp)),
         ];
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(&host, &fns);

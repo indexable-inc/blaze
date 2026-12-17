@@ -33,7 +33,8 @@
 //! leaves; the oracle (three polls, `twice()` called once) must then fail.
 
 use core::cell::{Cell, RefCell};
-use std::{alloc::Global, println, thread_local, vec::Vec as StdVec};
+use alloc::{alloc::Global, vec::Vec as StdVec};
+use std::{println, thread_local};
 
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv, RefKind, SlotKind};
@@ -709,11 +710,11 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     let payload = ls.variant(id, 0).and_then(|v| ls.field_offset(v, 0)).expect("`Ready`'s field has an offset");
     POLL.with(|p| {
         p.set(PollLayout {
-            tag_at: ready.offset as usize,
+            tag_at: usize::try_from(ready.offset).expect("fixture offset"),
             tag_bytes: 1usize << ready.scalar.prim.align(),
-            ready: ready.value as u64,
-            pending: pending.value as u64,
-            payload_at: payload as usize,
+            ready: u64::try_from(ready.value).expect("Poll tag"),
+            pending: u64::try_from(pending.value).expect("Poll tag"),
+            payload_at: usize::try_from(payload).expect("fixture offset"),
         })
     });
 
@@ -815,7 +816,10 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     }
 
     let (item, at, state) = driven.expect("one `async fn` to drive");
-    TAG.with(|t| t.set((state.tag_offset as usize, (state.tag_ty.bits(64) / 8) as usize)));
+    TAG.with(|t| t.set((
+        usize::try_from(state.tag_offset).expect("fixture offset"),
+        crate::u32_to_usize(state.tag_ty.bits(64) / 8),
+    )));
     let main = main_lir(
         state,
         [Instance { item, args: none }, Instance { item: w.poll_fn, args: at }, Instance { item: w.dip, args: at }, Instance { item: w.drive, args: none }],
@@ -837,17 +841,17 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     assert!(placed.iter().all(|&p| p), "a cycle among the built bodies");
     fns.push((w.main, None, &main));
     let host = [
-        (w.drop_d, host_drop_d as *const () as usize as u64),
-        (w.mk_d, host_mk_d as *const () as usize as u64),
-        (w.consume_d, host_consume_d as *const () as usize as u64),
-        (w.twice, host_twice as *const () as usize as u64),
-        (w.twice_poll, host_poll_twice as *const () as usize as u64),
-        (w.zst_fut, host_zst_fut as *const () as usize as u64),
-        (w.zst_fut_poll, host_poll_zst_fut as *const () as usize as u64),
-        (w.mk_big, host_mk_big as *const () as usize as u64),
-        (w.sum_big, host_sum_big as *const () as usize as u64),
-        (w.tag_plus, host_tag_plus as *const () as usize as u64),
-        (w.drive, host_drive as *const () as usize as u64),
+        (w.drop_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_drop_d)),
+        (w.mk_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_d)),
+        (w.consume_d, crate::tests::host_address::<extern "C" fn(_) -> _>(host_consume_d)),
+        (w.twice, crate::tests::host_address::<extern "C" fn(_) -> _>(host_twice)),
+        (w.twice_poll, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_poll_twice)),
+        (w.zst_fut, crate::tests::host_address::<extern "C" fn() -> _>(host_zst_fut)),
+        (w.zst_fut_poll, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_poll_zst_fut)),
+        (w.mk_big, crate::tests::host_address::<extern "C" fn(_) -> _>(host_mk_big)),
+        (w.sum_big, crate::tests::host_address::<extern "C" fn(_) -> _>(host_sum_big)),
+        (w.tag_plus, crate::tests::host_address::<extern "C" fn(_, _) -> _>(host_tag_plus)),
+        (w.drive, crate::tests::host_address::<extern "C" fn(_, _, _) -> _>(host_drive)),
     ];
     DROPS.with(|d| d.set(0));
     MADE.with(|m| m.set(0));

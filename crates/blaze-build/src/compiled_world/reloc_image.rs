@@ -1121,7 +1121,7 @@ fn put(bytes: &mut [u8], at: usize, n: u32) {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::alloc::Global;
+    use alloc::alloc::Global;
 
     use super::*;
 
@@ -1190,10 +1190,11 @@ pub(super) mod tests {
             let sections = [h.crates, h.symbols, h.impls, h.heads, h.bodies, h.code_index];
             let mut end = HEADER_SIZE;
             for (r, len) in sections.into_iter().zip([59, 84, 44, 16, 17, 25]) {
-                assert_eq!(r.offset as usize, end + (8 - end % 8) % 8);
+                let start = usize::try_from(r.offset).unwrap();
+                assert_eq!(start, end + (8 - end % 8) % 8);
                 assert_eq!(r.len, len);
-                assert!(mapped[end..r.offset as usize].iter().all(|&b| b == 0));
-                end = (r.offset + r.len) as usize;
+                assert!(mapped[end..start].iter().all(|&b| b == 0));
+                end = usize::try_from(r.offset + r.len).unwrap();
             }
             assert_eq!(end, mapped.len());
             let krate = view.crate_entry(CrateIdx(0)).unwrap();
@@ -1231,7 +1232,7 @@ pub(super) mod tests {
                 (code.code, h.code_index, 20),
                 (code.relocations, h.code_index, 23),
             ] {
-                let start = section.offset as usize + offset;
+                let start = usize::try_from(section.offset).unwrap() + offset;
                 assert!(core::ptr::eq(bytes, &mapped[start..start + bytes.len()]));
             }
             assert_eq!(view.crate_entry(CrateIdx(u32::MAX)), None);
@@ -1299,8 +1300,8 @@ pub(super) mod tests {
             for ns in [0, 1] {
                 let pair = mix(seed ^ u64::from(ns));
                 names.push(RelocSymbol {
-                    parent_mod: (pair >> 32) as u32,
-                    name_sym: pair as u32,
+                    parent_mod: u32::try_from(pair >> 32).unwrap(),
+                    name_sym: blaze_own::blaze_int::Cast::<u64, u32>::truncate(pair),
                     ns,
                     item: WorldItemId(0),
                 });
@@ -1469,7 +1470,7 @@ pub(super) mod tests {
             (5, 16),
         ] {
             let mut bytes = original.clone();
-            let base = word(&bytes, DIRECTORY + i * 8) as usize;
+            let base = usize::try_from(word(&bytes, DIRECTORY + i * 8)).unwrap();
             put(&mut bytes, base + off, u32::MAX);
             reseal(&mut bytes);
             assert!(
@@ -1496,7 +1497,7 @@ pub(super) mod tests {
             (Impls, 8 + 2 * 16 + 12, 0, "impl directory"),
         ] {
             let mut bytes = original.clone();
-            let start = word(&bytes, kind.descriptor()) as usize;
+            let start = usize::try_from(word(&bytes, kind.descriptor())).unwrap();
             put(&mut bytes, start + off, value);
             reseal(&mut bytes);
             assert_eq!(VerifiedRelocWorld::mount_verified(&bytes).unwrap_err(), InvalidTable(why));
@@ -1504,10 +1505,10 @@ pub(super) mod tests {
         for (kind, column) in [(Heads, 4), (Bodies, 8)] {
             let mut bytes = original.clone();
             let data = range(&bytes, kind.descriptor());
-            let symbols = word(&bytes, Symbols.descriptor()) as usize;
+            let symbols = usize::try_from(word(&bytes, Symbols.descriptor())).unwrap();
             // Keep the redundant row offset consistent, but place it beyond
             // the final sentinel so only the monotonicity check can reject it.
-            put(&mut bytes, data.offset as usize + 8, data.len + 1);
+            put(&mut bytes, usize::try_from(data.offset).unwrap() + 8, data.len + 1);
             put(&mut bytes, symbols + 16 + 12 + column, data.len + 1);
             reseal(&mut bytes);
             assert_eq!(
@@ -1573,7 +1574,7 @@ pub(super) mod tests {
             Err(RelocError::DuplicateSymbol)
         );
         let mut buf = scratch(CapVec::new(), Alloc::global());
-        let result = with alloc = Alloc::global() { table(&mut buf, u32::MAX as usize, 16, 4) };
+        let result = with alloc = Alloc::global() { table(&mut buf, crate::u32_to_usize(u32::MAX), 16, 4) };
         assert_eq!(result, Err(TooLarge));
         let mut crates = [writer().crates[0]; 2];
         crates[0].item_count = u32::MAX;

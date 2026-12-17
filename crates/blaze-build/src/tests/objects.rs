@@ -2,8 +2,8 @@
 //! and run natively: unsizing to `dyn`, `size_of_val` through the vtable, dynamic calls.
 //! codegen.md, "Trait objects: vtables and dynamic calls".
 
-use std::alloc::Global;
-use std::vec::Vec as StdVec;
+use alloc::alloc::Global;
+use alloc::vec::Vec as StdVec;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::Alloc;
@@ -83,12 +83,12 @@ fn world_with(field: BoxField) -> World {
     let tr = fx.tr("Tr", 1, Vec::new(), &[]);
     let m = fx.trait_fn(tr, "m", true, &[r_self], u64_);
     let tr_self = fx.bound(tr, &[p0]);
-    let sub = fx.tr("Sub", 1, std::vec![tr_self], &[]);
+    let sub = fx.tr("Sub", 1, alloc::vec![tr_self], &[]);
     let n = fx.trait_fn(sub, "n", true, &[r_self], u64_);
     let other = fx.tr("Other", 1, Vec::new(), &[]);
     let o = fx.trait_fn(other, "o", true, &[r_self], u64_);
     let other_self = fx.bound(other, &[p0]);
-    let both = fx.tr("Both", 1, std::vec![tr_self, other_self], &[]);
+    let both = fx.tr("Both", 1, alloc::vec![tr_self, other_self], &[]);
     let mut impls = StdVec::new();
     for (label, tr_k, method, c, v) in [
         ("tr_u64", tr, m, u64_, 7),
@@ -114,12 +114,12 @@ fn world_with(field: BoxField) -> World {
     let boxes = boxes(&mut fx, p0, u64_, &mut impls, field);
     fx.finish();
     let method = |item| ObjectMethod { item, dispatch: MethodDispatch::Direct };
-    let traits = std::vec![
-        (tr, StdVec::new(), std::vec![method(m)]),
-        (sub, std::vec![ObjectSuper::plain(tr)], std::vec![method(n)]),
-        (other, StdVec::new(), std::vec![method(o)]),
-        (both, std::vec![ObjectSuper::plain(tr), ObjectSuper::plain(other)], StdVec::new()),
-        (boxes.ob, StdVec::new(), std::vec![method(boxes.get), method(boxes.take)]),
+    let traits = alloc::vec![
+        (tr, StdVec::new(), alloc::vec![method(m)]),
+        (sub, alloc::vec![ObjectSuper::plain(tr)], alloc::vec![method(n)]),
+        (other, StdVec::new(), alloc::vec![method(o)]),
+        (both, alloc::vec![ObjectSuper::plain(tr), ObjectSuper::plain(other)], StdVec::new()),
+        (boxes.ob, StdVec::new(), alloc::vec![method(boxes.get), method(boxes.take)]),
     ];
     World { fx, traits, impls, intrinsics, main, main_us, tr, sub, other, both, u64_, u8_, boxes, rust_call: StdVec::new() }
 }
@@ -177,7 +177,7 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
     let (box_t, p1) = (fx.adt(box_k, &[p0]), fx.param(1));
     let box_u = fx.adt(box_k, &[p1]);
     let t_unsize_u = fx.bound(unsize, &[p0, p1]);
-    let cu = fx.imp("cu_box", 2, box_t, Some((coerce, &[box_u])), &[], std::vec![t_unsize_u]);
+    let cu = fx.imp("cu_box", 2, box_t, Some((coerce, &[box_u])), &[], alloc::vec![t_unsize_u]);
     fx.unsized_param(cu, 0);
     fx.unsized_param(cu, 1);
     let dr = fx.imp("deref_box", 1, box_t, Some((deref, &[])), &[("Target", p0)], Vec::new());
@@ -194,8 +194,8 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
     for (i, (name, log)) in logs.into_iter().enumerate() {
         let k = if name == "Z" { fx.strukt(name, 0, &[]) } else { fx.strukt(name, 0, &[("x", u64_)]) };
         let c = fx.adt(k, &[]);
-        let i = i as u128;
-        let im = fx.imp(&std::format!("ob_{name}"), 0, c, Some((ob, &[])), &[], Vec::new());
+        let i = blaze_own::blaze_int::Cast::<usize, u128>::widen(i);
+        let im = fx.imp(&alloc::format!("ob_{name}"), 0, c, Some((ob, &[])), &[], Vec::new());
         let rc = fx.r(Mutbl::Not, c);
         let g = fx.impl_fn(im, "get", true, &[rc], u64_);
         impls.push((get, c, g, 1 + i));
@@ -203,29 +203,29 @@ fn boxes(fx: &mut Fx, p0: PTy, u64_: PTy, impls: &mut StdVec<(ItemKey, PTy, Item
         let t = fx.impl_fn(im, "take", true, &[bc], u64_);
         impls.push((take, c, t, 21 + i));
         let mc = fx.r(Mutbl::Mut, c);
-        let d = fx.func(&std::format!("drop_{name}"), 0, &[mc], unit, Vec::new());
+        let d = fx.func(&alloc::format!("drop_{name}"), 0, &[mc], unit, Vec::new());
         drops.push((k, d));
-        host.push((d, log as usize as u64));
+        host.push((d, crate::tests::host_address(log)));
         concrete.push((k, c));
     }
     let mut_box = fx.r(Mutbl::Mut, box_t);
     let box_drop = fx.func("box_drop", 1, &[mut_box], unit, Vec::new());
     fx.unsized_fn_param(box_drop, 0);
     drops.push((box_k, box_drop));
-    host.push((box_drop, host_box_drop as usize as u64));
+    host.push((box_drop, crate::tests::host_address::<extern "C" fn(_) -> _>(host_box_drop)));
     let makers: [(&str, extern "C" fn(*mut *mut u64)); 3] = [("mk_a", host_mk_a), ("mk_b", host_mk_b), ("mk_z", host_mk_z)];
     for (j, (name, mk)) in makers.into_iter().enumerate() {
         let bc = fx.adt(box_k, &[concrete[j].1]);
         let f = fx.func(name, 0, &[], bc, Vec::new());
-        host.push((f, mk as usize as u64));
+        host.push((f, crate::tests::host_address(mk)));
     }
     let a = concrete[0].1;
     let raw_a = fx.ty(PNode::Ptr(Mutbl::Mut, a));
     let f = fx.func("raw_a", 0, &[], raw_a, Vec::new());
-    host.push((f, host_raw_a as usize as u64));
+    host.push((f, crate::tests::host_address::<extern "C" fn() -> _>(host_raw_a)));
     let ref_a = fx.r(Mutbl::Not, a);
     let f = fx.func("ref_a", 0, &[], ref_a, Vec::new());
-    host.push((f, host_ref_a as usize as u64));
+    host.push((f, crate::tests::host_address::<extern "C" fn() -> _>(host_ref_a)));
     let raw_t = fx.ty(PNode::Ptr(Mutbl::Mut, p0));
     let dip = fx.func("drop_in_place", 1, &[raw_t], unit, Vec::new());
     fx.unsized_fn_param(dip, 0);
@@ -248,13 +248,13 @@ fn log(v: u64) {
 
 #[expect(unsafe_code, reason = "allocate and initialize a tracked fixture word")]
 fn host_alloc(x: u64) -> *mut u64 {
-    let layout = std::alloc::Layout::from_size_align(8, 8).expect("a layout");
+    let layout = alloc::alloc::Layout::from_size_align(8, 8).expect("a layout");
     // SAFETY: the layout is of nonzero size.
-    let p = unsafe { std::alloc::alloc(layout) }.cast::<u64>();
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<u64>();
     assert!(!p.is_null(), "the host allocation failed");
     // SAFETY: `p` is a fresh allocation of one u64.
     unsafe { p.write(x) };
-    LIVE.with(|l| l.borrow_mut().push((p as u64, 8)));
+    LIVE.with(|l| l.borrow_mut().push((blaze_own::blaze_int::Cast::<usize, u64>::widen(p.expose_provenance()), 8)));
     p
 }
 
@@ -318,9 +318,9 @@ extern "C" fn host_box_drop(p: *const u64) {
     });
     match found {
         Some((a, size)) => {
-            let layout = std::alloc::Layout::from_size_align(size as usize, 8).expect("a layout");
+            let layout = alloc::alloc::Layout::from_size_align(usize::try_from(size).expect("host allocation"), 8).expect("a layout");
             // SAFETY: `a` was allocated by `host_alloc` with this layout and is freed once.
-            unsafe { std::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(a as usize), layout) };
+            unsafe { alloc::alloc::dealloc(core::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(a).expect("host allocation")), layout) };
             log(100 + size);
         }
         // A panic here would abort (an `extern "C"` fn): an address the host never allocated
@@ -334,8 +334,8 @@ impl World {
     fn object_trait(&self, t: ItemKey) -> Option<ObjectTrait<'_>> {
         let (_, supers, methods) = self.traits.iter().find(|(k, _, _)| *k == t)?;
         // The hash covers the trait and every trait above it (a stack, each once).
-        let mut text = std::string::String::new();
-        let mut stack = std::vec![t];
+        let mut text = alloc::string::String::new();
+        let mut stack = alloc::vec![t];
         let mut seen = StdVec::new();
         while let Some(k) = stack.pop() {
             if seen.contains(&k) {
@@ -343,7 +343,7 @@ impl World {
             }
             seen.push(k);
             let (_, s, m) = self.traits.iter().find(|(x, _, _)| *x == k)?;
-            text.push_str(&std::format!("{k:?} {s:?} {m:?};"));
+            text.push_str(&alloc::format!("{k:?} {s:?} {m:?};"));
             stack.extend(s.iter().rev().map(|x| x.trait_));
         }
         Some(ObjectTrait { supers, tys: blaze_typeck::PTys::EMPTY, methods, shape: id(&text) })
@@ -460,7 +460,7 @@ fn run_main(w: &World, x_ty: PTy, obj: ItemKey, tail: impl FnOnce(&mut Bb, ExprI
         let s1 = b.let_(r, Some(r_ty), borrow);
         let re = b.local(r);
         let out = tail(b, re);
-        (b.block(&[s0, s1], Some(out)), std::vec![(lit, 5u128)])
+        (b.block(&[s0, s1], Some(out)), alloc::vec![(lit, 5u128)])
     })
 }
 
@@ -635,7 +635,7 @@ fn run_boxes(w: &World, makers: &[&str], tail: impl FnOnce(&mut Bb, &[PatId]) ->
         let mut pats = StdVec::new();
         for (i, m) in makers.iter().enumerate() {
             let t = box_dyn(w, b);
-            let (s, p) = let_call(b, &std::format!("x{i}"), t, m);
+            let (s, p) = let_call(b, &alloc::format!("x{i}"), t, m);
             stmts.push(s);
             pats.push(p);
         }
@@ -647,7 +647,7 @@ fn run_boxes(w: &World, makers: &[&str], tail: impl FnOnce(&mut Bb, &[PatId]) ->
 /// A literal 5 as the block's value.
 fn five(b: &mut Bb, _: &[PatId]) -> (ExprId, StdVec<(ExprId, u128)>) {
     let e = b.int(None);
-    (e, std::vec![(e, 5)])
+    (e, alloc::vec![(e, 5)])
 }
 
 /// The Reference, "Type coercions", "Unsized Coercions" (`Box<T>` to `Box<U>` through
@@ -764,7 +764,7 @@ fn drop_in_place_of_an_object_runs_its_glue() {
 /// What an edit rebuilds, as records: `main` (`let x = 5u64; let r: &dyn <obj> = &x; r.<method>()`)
 /// as LIR text, and `u64`'s table of `obj`: its key, bytes and relocation targets.
 struct Records {
-    main: std::string::String,
+    main: alloc::string::String,
     /// `main`'s record key, made before its build.
     main_key: crate::vtable::RecordKey,
     key: crate::vtable::VtableKey,
@@ -857,7 +857,7 @@ fn a_trait_edit_rekeys_exactly_the_callers_whose_slot_moved() {
 }
 
 /// `fn m(&self) -> u64 { <v> }` for `u64`, as LIR text.
-fn impl_text(w: &World, v: u128) -> std::string::String {
+fn impl_text(w: &World, v: u128) -> alloc::string::String {
     let mut ground = PortableTys::new_in(Alloc::global());
     let &(_, _, f, _) = w.impls.first().expect("`impl Tr for u64`");
     let mut b = Bb::new();
