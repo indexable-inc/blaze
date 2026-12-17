@@ -19,7 +19,7 @@
 //!   set. `blaze cache keys sign '<json>'`: a key list signed by the anchor seed
 //!   (`BLAZE_CACHE_ANCHOR_SEED`, read from the environment only), written to `out`. The JSON is
 //!   `{"namespace": "public", "serial": N, "issued": unix_s, "keys": [{"key": "<64 hex>",
-//!   "roles": ["build", "root"], "from": unix_s, "until": unix_s}], "out": "<path>"}`.
+//!   "roles": ["build", "root"], "from": unix_s, "until": unix_s}], "out": "<relative path>"}`.
 //!
 //! Everything is made in the caller's allocator (`alloc`; the store in its own, `store`), the
 //! environment is the caller's [`Env`] and the time its `now_s`. `std` is named by path for
@@ -36,7 +36,7 @@ use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_keyed::store::StoreError;
 use blaze_own::{Alloc, BTreeMap, Box, OsStr, String, Vec, format_in, format_into, vec_in};
 
-use crate::settings::{FileWhy, Place, Unread, read_json, read_whole};
+use crate::settings::{FILE_MOST, FileWhy, Place, Unread, as_path, joined, read_json, read_whole, reject_symlinks};
 use crate::{
     Bounded,
     bucket::{Bucket, Failure, drive::drive},
@@ -46,7 +46,7 @@ use crate::{
     push::{BundleOut, Plan, Push},
     segment::{SegmentId, SegmentRef},
     settings::{Env, Leaves, Settings, SettingsError},
-    trust::{BadSeed, KEY_LIST_MOST, KeyEntry, KeyList, Ledger, PublicKey, Roles, Signer, Trusted, Why, tier_named},
+    trust::{BadSeed, KEY_LIST_MOST, KEYS_MOST, KeyEntry, KeyList, Ledger, PublicKey, Roles, Signer, Trusted, Why, tier_named},
 };
 
 /// The words this module answers after `blaze cache`.
@@ -201,7 +201,7 @@ pub fn run<'a>(root: &'a Path, env: Env<'_>, words: &[&str], now_s: u64, connect
     match words {
         ["status"] => {
             let settings = Settings::read(root, env, alloc)?;
-            let store_settings = StoreSettings::read(root).map_err(CmdError::StoreSettings)?;
+            let store_settings = read_store_settings(root, alloc)?;
             let mut out = store_status(&store_settings, alloc);
             out.push_str(&status(&settings, alloc));
             Ok(out)
@@ -334,6 +334,27 @@ fn contacts_nothing<'a>(settings: &Settings<'_>, alloc: Alloc<'a>) -> CmdError<'
     CmdError::ContactsNothing { status: status(settings, alloc) }
 }
 
+fn read_store_settings<'a>(root: &Path, alloc: Alloc<'a>) -> Result<StoreSettings, CmdError<'a>> {
+    let file = joined(root, blaze_cas::plain::settings::FILE, alloc);
+    let path = as_path(&file);
+    match read_whole(path, FILE_MOST, alloc) {
+        Ok(None) => Ok(StoreSettings::default()),
+        Ok(Some(input)) => StoreSettings::parse(&input.bytes, alloc)
+            .map_err(|why| CmdError::StoreSettings(std::format!("{}: {why}", path.display()))),
+        Err(why) => Err(CmdError::StoreSettings(std::format!("{}: {why}", path.display()))),
+    }
+}
+
+// Driven::open creates root/plain before opening the native filesystem driver.
+fn check_store_dir(root: &Path, alloc: Alloc<'_>) -> Result<(), StoreError> {
+    let dir = joined(root, "plain", alloc);
+    reject_symlinks(as_path(&dir)).map_err(|why| StoreError::Io {
+        doing: "checking",
+        file: blaze_keyed::store::StoreFile::Directory,
+        error: std::format!("{}: {why}", as_path(&dir).display()),
+    })
+}
+
 fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &str, namespace: &str, connect: Connect<'_, '_, 'a>, alloc: Alloc<'a>, store: Alloc<'_>) -> Result<String<Alloc<'a>>, CmdError<'a>> {
     let settings = Settings::read(root, env, alloc)?;
     if settings.contacts().is_none() {
@@ -342,11 +363,12 @@ fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &s
     let id = BundleId::new(toolchain, target, cfg)?;
     let ns = name::namespace_named(namespace)?;
     let trusted = trusted(&settings, id.toolchain.clone(), ns, alloc)?;
-    let store_settings = StoreSettings::read(root).map_err(CmdError::StoreSettings)?;
+    let store_settings = read_store_settings(root, alloc)?;
     let reads = store_settings.reads(alloc);
     if !reads.contains(&ns) {
         return Err(CmdError::NotRead { namespace: String::from_str_in(namespace, alloc), reads: Vec::from_slice_in(&reads, alloc) });
     }
+    check_store_dir(root, alloc)?;
     let mut driven = Driven::open(root, &store_settings, store)?;
     driven.map_all_for_maintenance()?;
     let mut have = BTreeMap::new_in(alloc);
@@ -446,8 +468,9 @@ fn push<'a>(root: &'a Path, env: Env<'_>, json: &str, now_s: u64, connect: Conne
     let tier = tier_named(&input.tier).map_err(|_| CmdError::Tier { text: input.tier.clone() })?;
     let toolchain = Toolchain::new(&input.toolchain)?;
     let ns = name::namespace_named(&input.namespace)?;
-    let store_settings = StoreSettings::read(root).map_err(CmdError::StoreSettings)?;
+    let store_settings = read_store_settings(root, alloc)?;
     let store_file = Place { dir: root, file: blaze_cas::plain::settings::FILE };
+    check_store_dir(root, alloc)?;
     let mut driven = Driven::open(root, &store_settings, store)?;
     if !store_settings.trusted_writer {
         // By construction: a machine that is not a trusted writer files everything in
@@ -619,6 +642,7 @@ fn publish_keys(path: &Path, bytes: &[u8], first: usize, alloc: Alloc<'_>) -> st
     use std::{fs, io::Write};
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
+    reject_symlinks(path)?;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     #[cfg(unix)]
     let directory = fs::File::open(dir)?;
@@ -633,8 +657,8 @@ fn publish_keys(path: &Path, bytes: &[u8], first: usize, alloc: Alloc<'_>) -> st
         if destination.is_some_and(|name| name.trim_end_matches([' ', '.']).eq_ignore_ascii_case(leaf.as_str())) {
             continue;
         }
-        let staging = crate::settings::joined(dir, &leaf, alloc);
-        let temp = crate::settings::as_path(&staging);
+        let staging = joined(dir, &leaf, alloc);
+        let temp = as_path(&staging);
         let mut file = match options.open(temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -659,7 +683,7 @@ fn publish_keys_skips_stale_files_and_the_destination() {
     use std::fs;
     let alloc = blaze_own::testing::heap().alloc();
     let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format_in!(alloc, "blaze-remote-keys-{pid}").as_str());
+    let dir = std::env::temp_dir().canonicalize().expect("temporary directory").join(format_in!(alloc, "blaze-remote-keys-{pid}").as_str());
     fs::create_dir(&dir).unwrap();
     let stale = dir.join(format_in!(alloc, ".blaze-keys-{pid}-0.tmp").as_str());
     let path = dir.join(format_in!(alloc, ".blaze-keys-{pid}-1.tmp").as_str());
@@ -667,6 +691,14 @@ fn publish_keys_skips_stale_files_and_the_destination() {
     publish_keys(&path, b"signed", 0, alloc).unwrap();
     assert_eq!(fs::read(&stale).unwrap().as_slice(), b"stale");
     assert_eq!(fs::read(&path).unwrap().as_slice(), b"signed");
+    #[cfg(unix)]
+    {
+        let link = dir.join("plain");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(check_store_dir(&dir, alloc).is_err());
+        assert!(publish_keys(&link.join("keys"), b"signed", 0, alloc).is_err());
+        assert!(!dir.join("keys").exists());
+    }
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -678,6 +710,15 @@ fn keys_sign<'a>(env: Env<'_>, json: &str, alloc: Alloc<'a>) -> Result<String<Al
         return Err(not_configured("the anchor seed (BLAZE_CACHE_ANCHOR_SEED)", alloc));
     };
     let namespace = name::namespace_named(&input.namespace)?;
+    if input.keys.len() > KEYS_MOST {
+        return Err(CmdError::KeyList {
+            namespace: input.namespace,
+            why: Why::TooMany { count: input.keys.len() as u64, most: KEYS_MOST as u64 },
+        });
+    }
+    if !name::valid_relative(&input.out) {
+        return Err(CmdError::Write { path: input.out, why: std::io::ErrorKind::InvalidInput.into() });
+    }
     let mut keys = Vec::with_capacity_in(input.keys.len(), alloc);
     let mut unique = blaze_own::BTreeSet::new_in(alloc);
     for it in input.keys.iter() {
@@ -889,6 +930,7 @@ pub fn install_store_bundle<SA: core::alloc::Allocator + Clone>(
     }
     let header = header.map_err(StoreBundleInstallError::Bundle)?;
     if let Some(batch) = batch {
+        check_store_dir(root, alloc).map_err(StoreBundleInstallError::Store)?;
         let mut driven = Driven::open(root, store_settings, store_alloc).map_err(StoreBundleInstallError::Store)?;
         driven.commit(&[&batch]).map_err(StoreBundleInstallError::Store)?;
     }

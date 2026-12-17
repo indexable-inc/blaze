@@ -27,7 +27,10 @@ use blaze_json::Str;
 use blaze_own::{Alloc, String, Vec};
 use blaze_text::{Put, Show, Writes as _};
 
-use super::line::Field;
+use super::line::{FIELDS, Field};
+
+pub(super) const MAX_RECORD_BYTES: u64 = 128 << 20;
+const MAX_VALIDATOR_BYTES: usize = 16 << 10;
 
 /// The first seven bytes of every index record.
 pub const MAGIC: [u8; 7] = *b"blzidx\0";
@@ -121,14 +124,7 @@ impl DepKind {
         }
     }
 
-    fn from_code(code: u8) -> Option<DepKind> {
-        match code {
-            0 => Some(DepKind::Normal),
-            1 => Some(DepKind::Development),
-            2 => Some(DepKind::Build),
-            _ => None,
-        }
-    }
+    const KINDS: [Self; 3] = [Self::Normal, Self::Development, Self::Build];
 }
 
 /// One version as the parser holds it before the record is written.
@@ -240,8 +236,12 @@ impl<'a> Table<'a> {
             + self.features.len() as u64 * FEATURE_ROW as u64
             + self.values.len() as u64 * VALUE as u64
             + self.strings.len() as u64;
-        let total = body.saturating_add(name.len() as u64).saturating_add(validator.map_or(0, str::len) as u64);
-        let most = u64::from(u32::MAX).min(isize::MAX as u64);
+        let validator_len = validator.map_or(0, str::len);
+        if validator_len > MAX_VALIDATOR_BYTES {
+            return Err(TooLarge { len: validator_len as u64, most: MAX_VALIDATOR_BYTES as u64 });
+        }
+        let total = body.saturating_add(name.len() as u64).saturating_add(validator_len as u64);
+        let most = MAX_RECORD_BYTES;
         if total > most {
             return Err(TooLarge { len: total, most });
         }
@@ -415,6 +415,9 @@ impl<'r> IndexView<'r> {
             return Err(ViewRefused::Code { at: 28 });
         }
         self.check_span(32, kind != VALIDATOR_NONE)?;
+        if u32_at(self.bytes, 36) as usize > MAX_VALIDATOR_BYTES {
+            return Err(ViewRefused::Span { at: 32 });
+        }
         self.check_span(40, true)?;
         for row in 0..self.versions as usize {
             let at = self.versions_at() + row * VERSION_ROW;
@@ -428,7 +431,7 @@ impl<'r> IndexView<'r> {
             let (status, field) = (self.bytes[at + 96], self.bytes[at + 97]);
             let known = match status {
                 STATUS_CANDIDATE | STATUS_YANKED | STATUS_UNSUPPORTED => field == 0,
-                STATUS_INVALID => Field::from_code(field).is_some(),
+                STATUS_INVALID => field != 0 && usize::from(field) <= FIELDS.len(),
                 _ => false,
             };
             if !known || self.bytes[at + 98..at + VERSION_ROW] != [0; 6] {
@@ -444,7 +447,7 @@ impl<'r> IndexView<'r> {
             self.check_span(at + 16, true)?;
             self.check_run(at + 40, self.values)?;
             let (kind, flags) = (self.bytes[at + 48], self.bytes[at + 49]);
-            if DepKind::from_code(kind).is_none() || flags & !FLAGS_ALL != 0 || self.bytes[at + 50..at + DEP_ROW] != [0; 6] {
+            if usize::from(kind) >= DepKind::KINDS.len() || flags & !FLAGS_ALL != 0 || self.bytes[at + 50..at + DEP_ROW] != [0; 6] {
                 return Err(ViewRefused::Code { at: (at + 48) as u64 });
             }
         }
@@ -602,7 +605,7 @@ impl<'r> VersionRow<'r> {
             STATUS_YANKED => Status::Yanked,
             STATUS_UNSUPPORTED => Status::Unsupported(self.schema()),
             STATUS_INVALID => {
-                Status::Invalid(Field::from_code(self.view.bytes[self.at + 97]).unwrap_or_else(|| unreachable!("checked at open")))
+                Status::Invalid(FIELDS[usize::from(self.view.bytes[self.at + 97]) - 1])
             }
             _ => Status::Candidate,
         }
@@ -669,7 +672,7 @@ impl<'r> DepRow<'r> {
     }
 
     pub fn kind(&self) -> DepKind {
-        DepKind::from_code(self.view.bytes[self.at + 48]).unwrap_or_else(|| unreachable!("checked at open"))
+        DepKind::KINDS[usize::from(self.view.bytes[self.at + 48])]
     }
 
     fn flag(&self, flag: u8) -> bool {

@@ -34,11 +34,15 @@ use blaze_own::Alloc;
 use bstd::cli::Matches;
 
 use crate::{
-    IoStreams,
-    disk::{BgitDiskStore, open_or_infect, write_file_atomic},
+    IoStreams, check_dir, read_bounded, read_bounded_text,
+    disk::{BgitDiskStore, ensure_directory, open_or_infect, write_file_atomic},
     error::{BgitError, FsOp, fs_err, remove_file_if_present},
     required_positional, resolve_bgit_binary, resolve_path,
 };
+
+// BGOV entries have at least eight bytes each. Limit decoded counts through
+// the same byte budget on both sides of the registry.
+const MAX_OVERLAY_BYTES: u64 = 16 << 20;
 
 /// Parsed mount registry record stored in `~/.bgit/vfs/<id>/mount.info`.
 #[derive(Clone, Debug)]
@@ -84,7 +88,7 @@ fn is_actively_mounted(mountpoint: &Path) -> bool {
 /// mount was stopped); a file that exists but cannot be read or parsed is an error naming it.
 fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
     let path = state_dir.join("mount.info");
-    let text = match fs::read_to_string(&path) {
+    let text = match read_bounded_text(&path, 64 << 10) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &path)(e)),
@@ -102,13 +106,22 @@ fn read_mount_info(state_dir: &Path) -> io::Result<Option<MountInfo>> {
     let mut lines = text.lines();
     let mountpoint = PathBuf::from(lines.next().ok_or_else(malformed)?);
     let repo_dir = PathBuf::from(lines.next().ok_or_else(malformed)?);
-    let pid: u32 = lines.next().and_then(|l| l.parse().ok()).ok_or_else(malformed)?;
-    let port: u16 = lines.next().and_then(|l| l.parse().ok()).ok_or_else(malformed)?;
+    let pid: u32 = lines.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
+    let port: u16 = lines.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
+    if lines.next().is_some() || !mountpoint.is_absolute() || !repo_dir.is_absolute()
+        || state_dir != vfs_registry_root().join(mount_id_for(&mountpoint)).as_path()
+    {
+        return Err(malformed());
+    }
     Ok(Some(MountInfo { state_dir: state_dir.to_path_buf(), mountpoint, repo_dir, pid, port }))
 }
 
 fn write_mount_info(info: &MountInfo) -> io::Result<()> {
-    fs::create_dir_all(&info.state_dir)?;
+    if [info.mountpoint.as_path(), info.repo_dir.as_path()].iter().any(|p| {
+        p.to_str().is_none_or(|s| s.contains(['\r', '\n']))
+    }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid mount registry path"));
+    }
     let body = format!(
         "{}\n{}\n{}\n{}\n",
         info.mountpoint.display(),
@@ -121,6 +134,7 @@ fn write_mount_info(info: &MountInfo) -> io::Result<()> {
 
 fn list_active_mounts() -> io::Result<Vec<MountInfo>> {
     let root = vfs_registry_root();
+    check_dir(&root).map_err(io::Error::other)?;
     let rd = match fs::read_dir(&root) {
         Ok(rd) => rd,
         // No registry directory: nothing was ever mounted.
@@ -154,7 +168,7 @@ pub(crate) fn try_vfs_mount_status<'a>(
     for info in list_active_mounts()? {
         if canon == info.mountpoint || canon.starts_with(&info.mountpoint) {
             let overlay_path = info.state_dir.join("overlay.bgov");
-            let bytes = fs::read(&overlay_path)?;
+            let bytes = read_bounded(&overlay_path, MAX_OVERLAY_BYTES)?;
             let manifest = decode_overlay_status(&bytes, alloc).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("bad BGOV overlay: {e}"))
             })?;
@@ -215,7 +229,7 @@ pub(crate) fn cmd_mount<'a>(
         for info in active {
             // An active mount always has a published overlay (the daemon writes gen 0 first).
             let overlay_path = info.state_dir.join("overlay.bgov");
-            let bytes = fs::read(&overlay_path).map_err(fs_err(FsOp::ReadStateFile, &overlay_path))?;
+            let bytes = read_bounded(&overlay_path, MAX_OVERLAY_BYTES).map_err(fs_err(FsOp::ReadStateFile, &overlay_path))?;
             let dirty = decode_overlay_status(&bytes, alloc)
                 .map_err(|e| {
                     io::Error::new(
@@ -265,7 +279,8 @@ pub(crate) fn spawn_background_mount(
     read_only: bool,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    fs::create_dir_all(mountpoint)?;
+    check_dir(repo_dir).map_err(io::Error::other)?;
+    ensure_directory(mountpoint)?;
     let canon_repo = fs::canonicalize(repo_dir)?;
     let canon_mnt = fs::canonicalize(mountpoint)?;
     if is_actively_mounted(&canon_mnt) {
@@ -276,7 +291,7 @@ pub(crate) fn spawn_background_mount(
     }
 
     let state_dir = vfs_registry_root().join(mount_id_for(&canon_mnt));
-    fs::create_dir_all(&state_dir)?;
+    ensure_directory(&state_dir)?;
     let ready_file = state_dir.join("ready");
     remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
     let mut ready_cleaned = false;
@@ -298,7 +313,9 @@ pub(crate) fn spawn_background_mount(
     if read_only {
         cmd.arg("--ro");
     }
-    let log_file = fs::File::create(state_dir.join("vfs.log"))?;
+    let log_path = state_dir.join("vfs.log");
+    remove_file_if_present(&log_path, FsOp::RemoveFile)?;
+    let log_file = fs::File::create_new(&log_path)?;
     let log_err = log_file.try_clone()?;
     cmd.stdin(Stdio::null()).stdout(Stdio::from(log_file)).stderr(Stdio::from(log_err));
 
@@ -306,7 +323,7 @@ pub(crate) fn spawn_background_mount(
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         // The daemon renames the ready file into place once: absent means "not yet".
-        let ready = match fs::read_to_string(&ready_file) {
+        let ready = match read_bounded_text(&ready_file, 64 << 10) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(fs_err(FsOp::ReadStateFile, &ready_file)(e)),
@@ -315,10 +332,11 @@ pub(crate) fn spawn_background_mount(
             remove_file_if_present(&ready_file, FsOp::RemoveFile)?;
             ready_cleaned = true;
             if let Some(rest) = text.strip_prefix("ok\t") {
-                let parts: Vec<&str> = rest.trim().split('\t').collect();
-                let port = parts.first().copied().unwrap_or("?");
-                let pid = parts.get(1).copied().unwrap_or("?");
-                let head_desc = parts.get(2).copied().unwrap_or("HEAD");
+                let mut parts = rest.trim_end().splitn(3, '\t');
+                let malformed = || io::Error::new(io::ErrorKind::InvalidData, "invalid VFS ready file");
+                let port: u16 = parts.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
+                let pid: u32 = parts.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
+                let head_desc = parts.next().ok_or_else(malformed)?;
                 writeln!(
                     out,
                     "Mounted {} ({}) lazily at {} via NFSv3 (127.0.0.1:{}, pid {}, 0 files written to disk)\n  \
@@ -338,8 +356,7 @@ pub(crate) fn spawn_background_mount(
             return Err(io::Error::other(format!("vfs mount failed: {msg}")));
         }
         if let Some(status) = child.try_wait()? {
-            let log_path = state_dir.join("vfs.log");
-            let log = fs::read_to_string(&log_path).map_err(fs_err(FsOp::ReadStateFile, &log_path))?;
+            let log = read_bounded_text(&log_path, 1 << 20).map_err(fs_err(FsOp::ReadStateFile, &log_path))?;
             return Err(io::Error::other(format!(
                 "vfs daemon exited early ({status}): {}",
                 log.trim()
@@ -409,9 +426,10 @@ pub(crate) fn cmd_unmount_path(mnt: &Path, force: bool, writer: &mut dyn Write) 
     }
 
     // Signal background daemon to exit cleanly and clean up registry metadata.
-    if state_dir.is_dir() {
+    check_dir(&state_dir).map_err(io::Error::other)?;
+    if state_dir.try_exists()? {
         let stop = state_dir.join("stop");
-        fs::write(&stop, b"1").map_err(fs_err(FsOp::WriteStateFile, &stop))?;
+        write_file_atomic(&stop, b"1").map_err(fs_err(FsOp::WriteStateFile, &stop))?;
         remove_file_if_present(&state_dir.join("mount.info"), FsOp::RemoveFile)?;
         remove_file_if_present(&state_dir.join("overlay.bgov"), FsOp::RemoveFile)?;
     }
@@ -455,6 +473,9 @@ impl<'a> SharedVfsState<'a> {
                 &entries,
                 &mut buf,
             );
+        }
+        if buf.is_empty() || buf.len() as u64 > MAX_OVERLAY_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid overlay size"));
         }
         let dst = self.state_dir.join("overlay.bgov");
         write_file_atomic(&dst, buf.as_slice()).map_err(fs_err(FsOp::WriteStateFile, &dst))?;
@@ -514,10 +535,10 @@ fn resolve_rev_for_vfs<'a>(
                 Some(c.tree)
             }
             Some(ObjectKind::Tree) => Some(commit_oid),
-            other => {
+            Some(ObjectKind::Blob | ObjectKind::Tag) | None => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("revision {rev} is {other:?}, expected commit or tree"),
+                    format!("revision {rev} is {kind:?}, expected commit or tree"),
                 ));
             }
         }
@@ -536,7 +557,8 @@ fn serve_vfs_mount<'a>(
     ready_file: Option<&Path>,
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
-    fs::create_dir_all(mountpoint)?;
+    check_dir(repo_dir).map_err(io::Error::other)?;
+    ensure_directory(mountpoint)?;
     let canon_repo = fs::canonicalize(repo_dir)?;
     let canon_mnt = fs::canonicalize(mountpoint)?;
     let mnt_meta = fs::metadata(&canon_mnt)?;
@@ -555,7 +577,7 @@ fn serve_vfs_mount<'a>(
     listener.set_nonblocking(true)?;
 
     let state_dir = vfs_registry_root().join(mount_id_for(&canon_mnt));
-    fs::create_dir_all(&state_dir)?;
+    ensure_directory(&state_dir)?;
     remove_file_if_present(&state_dir.join("stop"), FsOp::RemoveFile)?;
 
     let info = MountInfo {
@@ -586,6 +608,9 @@ fn serve_vfs_mount<'a>(
             &[],
             &mut init_buf,
         );
+    }
+    if init_buf.is_empty() || init_buf.len() as u64 > MAX_OVERLAY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid initial overlay size"));
     }
     write_file_atomic(&state_dir.join("overlay.bgov"), init_buf.as_slice())?;
 
@@ -693,7 +718,7 @@ fn serve_vfs_mount<'a>(
             let mut did_work = false;
 
             // Accept any pending TCP connections (MOUNTv3 + NFSv3).
-            loop {
+            while conns.len() < 64 {
                 match listener.accept() {
                     Ok((stream, peer)) => {
                         did_work = true;

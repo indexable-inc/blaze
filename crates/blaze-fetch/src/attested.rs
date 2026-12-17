@@ -265,6 +265,7 @@ impl Show for ManifestField {
 /// [`PrebuiltTargetSpec`] failed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ManifestBuildError {
+    InvalidCoordinate { field: ManifestField },
     FieldTooLong { field: ManifestField, len: usize, max: usize },
     TooManyEntries { count: usize, max: usize },
 }
@@ -272,6 +273,9 @@ pub enum ManifestBuildError {
 impl Show for ManifestBuildError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            ManifestBuildError::InvalidCoordinate { field } => {
+                out.str("invalid prebuilt coordinate `").show(&field).str("`");
+            }
             ManifestBuildError::FieldTooLong { field, len, max } => {
                 out.str("manifest field `")
                     .show(&field)
@@ -487,6 +491,7 @@ impl MinimalBundleGuard {
         entries: &[MinimalEntry],
         max_bundle_bytes: u64,
     ) -> Result<MinimalBundleProof, MinimalBundleError> {
+        let max_bundle_bytes = max_bundle_bytes.min(MAX_BUNDLE_BYTES);
         if !is_safe_bin_name(bin_name) {
             return Err(MinimalBundleError::InvalidBinName);
         }
@@ -514,7 +519,7 @@ impl MinimalBundleGuard {
             if entry.kind == EntryKind::Symlink {
                 return Err(MinimalBundleError::SymlinkEscape { path: entry.path });
             }
-            if is_path_traversal(path) {
+            if entry.path.is_refused() || is_path_traversal(path) {
                 return Err(MinimalBundleError::PathTraversal { path: entry.path });
             }
             if is_secret_or_hidden_path(path) {
@@ -1147,7 +1152,7 @@ pub struct PrebuiltTargetInput<'a> {
 impl PrebuiltTargetSpec {
     /// Builds a validated [`PrebuiltTargetSpec`].
     pub fn try_new(input: PrebuiltTargetInput<'_>) -> Result<PrebuiltTargetSpec, ManifestBuildError> {
-        Ok(PrebuiltTargetSpec {
+        let spec = PrebuiltTargetSpec {
             require_package: true,
             require_bin: true,
             repo: copy_fixed::<160>(input.repo, ManifestField::Repo)?,
@@ -1156,7 +1161,28 @@ impl PrebuiltTargetSpec {
             package: copy_fixed::<96>(input.package, ManifestField::Package)?,
             bin: copy_fixed::<96>(input.bin, ManifestField::Bin)?,
             ix_registry_url: copy_fixed::<160>(input.ix_registry_url, ManifestField::RegistryUrl)?,
-        })
+        };
+        for (field, valid) in [
+            (ManifestField::Repo, is_valid_repo_ident(input.repo)),
+            (ManifestField::CommitSha, is_valid_commit_sha(input.commit_sha)),
+            (ManifestField::TargetTriple, is_safe_target_triple(input.target_triple)),
+            (ManifestField::Package, is_safe_bin_name(input.package)),
+            (ManifestField::Bin, is_safe_bin_name(input.bin)),
+        ] {
+            if !valid {
+                return Err(ManifestBuildError::InvalidCoordinate { field });
+            }
+        }
+        // Bound the full URL including separators before any fixed-buffer writes.
+        let suffix_len = "/v1/artifacts/".len() + 3 + "/bundle.tar.gz".len()
+            + input.repo.len() + input.commit_sha.len() + input.target_triple.len() + input.bin.len();
+        let base_len = input.ix_registry_url.trim_end_matches('/').len();
+        if base_len + suffix_len > 512 {
+            return Err(ManifestBuildError::FieldTooLong {
+                field: ManifestField::RegistryUrl, len: base_len, max: 512 - suffix_len,
+            });
+        }
+        Ok(spec)
     }
 
     /// For an omitted selector, the registry's default manifest supplies the actual name.
@@ -1655,7 +1681,7 @@ fn push_trunc<const N: usize>(out: &mut FixedString<N>, text: &str) {
 }
 
 fn is_safe_bin_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > 96 || name.starts_with('.') || name.contains("..") {
+    if name.is_empty() || name.len() > 96 || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
         return false;
     }
     name.bytes()
@@ -1663,7 +1689,9 @@ fn is_safe_bin_name(name: &str) -> bool {
 }
 
 fn is_safe_target_triple(triple: &str) -> bool {
-    if triple.is_empty() || triple.len() > 96 || triple.starts_with('-') || triple.contains("..") {
+    if triple.is_empty() || triple.len() > 96 || triple.starts_with('-') || triple.starts_with('.')
+        || triple.ends_with('.') || triple.contains("..")
+    {
         return false;
     }
     triple
@@ -1756,6 +1784,7 @@ fn is_path_traversal(path: &str) -> bool {
         || path.starts_with('/')
         || path.ends_with('/')
         || path.contains('\\')
+        || path.contains(':')
         || path.contains("//")
         || path.bytes().any(|b| b < 0x20 || b == 0x7F)
     {

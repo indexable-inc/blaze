@@ -84,14 +84,14 @@ pub(crate) fn read_pkt_request(r: &mut impl Read) -> io::Result<Option<Vec<u8>>>
         if len == 3 || len > blaze_git_fetch::pkt::MOST + 4 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid pkt-line length"));
         }
-        let end = bound_transfer(out.len(), len.max(4))?;
+        bound_transfer(out.len(), len.max(4))?;
         out.extend_from_slice(&hdr);
         if len == 0 {
             return Ok(Some(out));
         }
-        let prev = out.len();
-        out.resize(end, 0);
-        r.read_exact(out.get_mut(prev..).ok_or_else(transfer_limit)?)?;
+        if len > 4 {
+            append_exact(r, len - 4, &mut out)?;
+        }
         r.read_exact(&mut hdr)?;
     }
 }
@@ -411,6 +411,9 @@ impl BlazeTlsStream {
         if self.unread_pos > 0 && self.unread_pos < self.unread_wire.len() {
             self.unread_wire.drain(..self.unread_pos);
             self.unread_pos = 0;
+        }
+        if self.unread_wire.len().saturating_add(n) > 64 << 10 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "TLS input backlog exceeds 64 KiB"));
         }
         self.unread_wire.extend_from_slice(io_prefix(&wire, n)?);
         if !self.pump_buffered_tls()? && self.unread_pos < self.unread_wire.len() {
@@ -1241,7 +1244,7 @@ fn h1_exchange<S: Read + Write>(
         read_chunked_body(stream)?
     } else if let Some(len) = content_length {
         let mut buf = Vec::new();
-        read_body_bytes(stream, len, &mut buf)?;
+        append_exact(stream, len, &mut buf)?;
         buf
     } else {
         close_conn = true;
@@ -1254,10 +1257,11 @@ fn h1_exchange<S: Read + Write>(
     ))
 }
 
-fn read_body_bytes(r: &mut impl Read, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
+// Grow only as bytes arrive, even when the declared length is within budget.
+fn append_exact(r: &mut impl Read, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
     bound_transfer(out.len(), n)?;
     if r.take(n as u64).read_to_end(out)? != n {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short HTTP response body"));
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short transfer payload"));
     }
     Ok(())
 }
@@ -1302,7 +1306,7 @@ pub(crate) fn read_chunked_body<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
             trailers = true;
             continue;
         }
-        read_body_bytes(r, n, &mut out)?;
+        append_exact(r, n, &mut out)?;
         let mut crlf = [0u8; 2];
         r.read_exact(&mut crlf)?;
         if crlf != *b"\r\n" {

@@ -51,6 +51,7 @@ pub struct SetName<'s> {
 pub enum SetNameError {
     Empty { what: &'static str },
     TooLong { what: &'static str, len: usize },
+    Reserved { what: &'static str },
     /// A byte outside `[0-9a-z._-]`, or a first byte that is not a letter or digit.
     Byte { what: &'static str, at: usize, byte: u8 },
 }
@@ -59,6 +60,7 @@ impl fmt::Display for SetNameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SetNameError::Empty { what } => write!(f, "a published set's {what} is empty"),
+            SetNameError::Reserved { what } => write!(f, "a published set's {what} is a reserved or aliased filename"),
             SetNameError::TooLong { what, len } => write!(f, "a published set's {what} is {len} bytes, past the {PART_MOST} a name part holds"),
             SetNameError::Byte { what, at, byte } => {
                 write!(f, "a published set's {what} has byte {byte:#04x} at {at}: a part is `[0-9a-z._-]` and starts with a letter or digit, so it never leaves its folder")
@@ -82,6 +84,9 @@ fn part(what: &'static str, text: &str) -> Result<(), SetNameError> {
         if !ok {
             return Err(SetNameError::Byte { what, at, byte });
         }
+    }
+    if !crate::name::valid_component(text.as_bytes()) {
+        return Err(SetNameError::Reserved { what });
     }
     Ok(())
 }
@@ -186,7 +191,7 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let set = SetName::new(id, "aarch64-apple-darwin").expect("a toolchain id and a triple");
         assert_eq!(set.dir(), ["public", id, "aarch64-apple-darwin"]);
-        for bad in ["", ".", "..", "../x", "a/b", "A", ".hidden", "-x", "a b"] {
+        for bad in ["", ".", "..", "../x", "a/b", "A", ".hidden", "-x", "a b", "x.", "nul", "con.txt"] {
             assert!(SetName::new(bad, "t").is_err(), "{bad:?} taken as a toolchain");
             assert!(SetName::new("t", bad).is_err(), "{bad:?} taken as a target");
         }

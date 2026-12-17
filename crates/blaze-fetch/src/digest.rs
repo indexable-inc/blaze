@@ -13,6 +13,7 @@
 use core::fmt;
 
 use blaze_own::FixedString;
+use blaze_text::Writes;
 
 /// An algorithm a pin may be in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -224,15 +225,9 @@ pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// `bytes` as lower-case hex in an inline string of `N` digits; every caller passes at most
 /// `N / 2` bytes (a digest's length), so it always fits.
 pub(crate) fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
-    let mut digits = [0u8; N];
     let mut out = FixedString::new();
-    match blaze_hex::encode_into(bytes, &mut digits) {
-        Ok(text) => {
-            if out.try_push_str(text).is_err() {
-                unreachable!("{} digits fit the {N} a digest's hex holds", text.len());
-            }
-        }
-        Err(_) => unreachable!("{} bytes of digest are at most {N} hex digits", bytes.len()),
+    for &byte in bytes {
+        out.hex_fixed(byte, 2);
     }
     out
 }
@@ -295,15 +290,16 @@ impl Hashing {
 
     pub fn finish(self) -> Hashed {
         let blake3 = Blake3(self.blake3.finalize());
-        let digest = match self.other {
-            Other::None => Digest::new(Algo::Blake3, &blake3.0),
-            Other::Sha256(it) => Digest::new(Algo::Sha256, &it.finish()),
-            Other::Sha512(it) => Digest::new(Algo::Sha512, &it.finalize()),
+        let short = |algo, hash: [u8; 32]| {
+            let mut bytes = [0; 64];
+            bytes[..32].copy_from_slice(&hash);
+            Digest { algo, bytes }
         };
-        Hashed {
-            digest: digest.expect("each hasher's output is its algorithm's length"),
-            blake3,
-            len: self.len,
-        }
+        let digest = match self.other {
+            Other::None => short(Algo::Blake3, blake3.0),
+            Other::Sha256(it) => short(Algo::Sha256, it.finish()),
+            Other::Sha512(it) => Digest { algo: Algo::Sha512, bytes: it.finalize() },
+        };
+        Hashed { digest, blake3, len: self.len }
     }
 }

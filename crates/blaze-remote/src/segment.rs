@@ -75,7 +75,12 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
     let id = SegmentId(described.digest);
     let segment = SegmentRef::new(id, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a segment's reference", why })?;
     let run = Segment::of(&described, len).run(bytes);
-    let mut records = Vec::with_capacity_in(described.count as usize, alloc);
+    // SegmentRef proves count * ENTRY consumes exactly the index before the footer.
+    if described.count > crate::read::form::COUNT_MOST {
+        return Err(StoreError::Layout { segment: id, what: "too many records for a remote segment", at: described.index_at });
+    }
+    let mut records = Vec::try_with_capacity_in(described.count as usize, alloc)
+        .map_err(|_| StoreError::Other { what: "could not allocate the remote segment's records" })?;
     // The store checks each range independently. Bound total work as well, so
     // repeated references to one large payload cannot amplify value hashing.
     let mut remaining = described.index_at - HEADER as u64;
@@ -108,7 +113,11 @@ pub fn read<'a>(bytes: &[u8], alloc: Alloc<'a>, ledger: &Ledger<'_>) -> Result<R
 /// so only under `sign` or a test, where `std` is linked.
 #[cfg(any(feature = "sign", test))]
 pub fn make<'a, P: AsRef<[u8]>>(namespace: Namespace, records: &[(RecordRef, P)], alloc: Alloc<'a>) -> Result<std::vec::Vec<u8, Alloc<'a>>, StoreError> {
-    let mut refs = Vec::with_capacity_in(records.len(), alloc);
+    if records.len() > crate::read::form::COUNT_MOST as usize {
+        return Err(StoreError::Other { what: "too many records for a remote segment" });
+    }
+    let mut refs = Vec::try_with_capacity_in(records.len(), alloc)
+        .map_err(|_| StoreError::Other { what: "could not allocate the remote segment's record references" })?;
     refs.extend(records.iter().map(|(record, payload)| (*record, payload.as_ref())));
     let mut out = std::vec::Vec::new_in(alloc);
     plain::seal_segment(namespace, &refs, &mut out)?;

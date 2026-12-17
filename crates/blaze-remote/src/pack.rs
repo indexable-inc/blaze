@@ -475,6 +475,10 @@ impl<'a> VerifiedPackIndex<'a> {
 
     /// Zero-copy binary search for `key` inside this verified pack index.
     pub fn lookup(&self, key: &ContentId) -> Option<PackRecord> {
+        self.record(self.record_index(key)?)
+    }
+
+    fn record_index(&self, key: &ContentId) -> Option<usize> {
         let recs_start = PACK_HEADER + (self.segments as usize) * PACK_SEG_ROW;
         let n = self.records as usize;
         let (mut lo, mut hi) = (0usize, n);
@@ -485,9 +489,7 @@ impl<'a> VerifiedPackIndex<'a> {
             match cur.cmp(&key.0[..]) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
-                core::cmp::Ordering::Equal => {
-                    return Some(decode_rec_row(&self.bytes[at..at + PACK_REC_ROW]));
-                }
+                core::cmp::Ordering::Equal => return Some(mid),
             }
         }
         None
@@ -815,6 +817,7 @@ impl<'a> PackFetchMachine<'a> {
     /// Adds a verified pack closure to the fetch set, deduplicating overlapping segments and
     /// records across all added packs. If `needed_keys` is `Some(keys)`, only records whose key
     /// appears in `keys` are scheduled; if `None`, all records in `pack` are scheduled.
+    /// The combined plan holds at most `PACK_RECORDS_MOST` unique records.
     pub fn add_pack(
         &mut self,
         pack: VerifiedPackIndex<'_>,
@@ -855,28 +858,31 @@ impl<'a> PackFetchMachine<'a> {
                     return Err(PackFetchError::ConflictingRecord { key: rec.key });
                 }
             } else {
+                if self.record_slots.len().saturating_add(additions.len()) >= PACK_RECORDS_MOST as usize {
+                    return Err(PackFetchError::Misuse { what: "combined pack record limit exceeded" });
+                }
                 additions.push((rec.seg_idx, row));
             }
             Ok(())
         };
         if let Some(keys) = needed_keys {
-            let mut sorted = Vec::new_in(self.alloc);
-            sorted.extend_from_slice(keys);
-            sorted.sort_unstable();
-            sorted.dedup();
-            for key in sorted.as_slice() {
-                if let Some(rec) = pack.lookup(key) {
-                    select(rec)?;
+            // Bound scratch by verified rows even for a large, duplicate-heavy filter.
+            let mut selected = Vec::new_in(self.alloc);
+            selected.resize(pack.record_count(), false);
+            for key in keys {
+                if let Some(i) = pack.record_index(key) {
+                    selected[i] = true;
+                }
+            }
+            for (i, &wanted) in selected.iter().enumerate() {
+                if wanted {
+                    select(pack.record(i).ok_or(PackFetchError::Misuse { what: "missing pack record" })?)?;
                 }
             }
         } else {
             for i in 0..pack.record_count() {
                 select(pack.record(i).ok_or(PackFetchError::Misuse { what: "missing pack record" })?)?;
             }
-        }
-        // Each selected record needs at most two IDs (peer and origin).
-        if self.record_slots.len().saturating_add(additions.len()) > (u32::MAX / 2) as usize {
-            return Err(PackFetchError::Misuse { what: "pack action IDs exhausted" });
         }
         for &(seg_idx, row) in additions.as_slice() {
             let meta = pack.segment(usize::from(seg_idx))
@@ -926,7 +932,7 @@ impl<'a> PackFetchMachine<'a> {
         };
 
         let gap_most = u64::from(self.limits.gap_most);
-        let range_most = u64::from(self.limits.range_most.max(1));
+        let range_most = u64::from(self.limits.range_most);
         let den = self.limits.whole_density_den.max(1);
         let num = self.limits.whole_density_num;
 
@@ -947,6 +953,11 @@ impl<'a> PackFetchMachine<'a> {
             by_off.clear();
             by_off.extend_from_slice(seg.records.as_slice());
             by_off.sort_unstable_by_key(|r| (r.offset, r.key));
+            // Distinct keys cannot claim the same payload bytes. Otherwise a
+            // single range could expand into arbitrarily many callback writes.
+            if by_off.len() > seg.meta.count as usize {
+                return Err(PackFetchError::ConflictingSegment { segment: seg.meta.segment });
+            }
 
             // Coalesce payload ranges sorted by offset.
             seg_ranges.clear();
@@ -956,13 +967,21 @@ impl<'a> PackFetchMachine<'a> {
             let mut cur_rec_lo: usize = 0;
             let mut has_cur = false;
             let mut any_exceeds_range = false;
+            let mut occupied_end = 0;
 
             for (i, rec) in by_off.iter().enumerate() {
                 let rec_len = u64::from(rec.len);
+                // Empty records occupy no bytes, even within a nonempty range.
+                let rec_end = rec.offset.saturating_add(rec_len);
+                if rec_len != 0 {
+                    if rec.offset < occupied_end {
+                        return Err(PackFetchError::ConflictingSegment { segment: seg.meta.segment });
+                    }
+                    occupied_end = rec_end;
+                }
                 if rec_len > range_most {
                     any_exceeds_range = true;
                 }
-                let rec_end = rec.offset.saturating_add(rec_len);
                 if !has_cur {
                     cur_start = rec.offset;
                     cur_end = rec_end;
@@ -1682,6 +1701,35 @@ mod tests {
             wire,
             records,
         }
+    }
+
+    #[test]
+    fn pack_filters_deduplicate_keys_and_reject_overlapping_payloads() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let seg = build_segment(15, 2, 1, 2, alloc);
+        let mut bytes = OwnVec::new_in(alloc);
+        let first = seg.records[0].0;
+        let second = PackRecord { key: seg.records[1].0.key, ..first };
+        let digest = encode_pack_index(
+            Namespace::PUBLIC, first.key, &[seg.meta], &[first, second], &mut bytes,
+        ).unwrap();
+        let pack = VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap();
+        let mut m = PackFetchMachine::new(PackFetchLimits { range_most: 0, ..PackFetchLimits::DEFAULT }, alloc);
+        m.add_pack(pack, Some(&[first.key, first.key])).unwrap();
+        let plan = m.plan(false).unwrap();
+        assert_eq!((plan.unique_records, plan.wire_segments), (1, 1));
+        let mut all = PackFetchMachine::new(PackFetchLimits::DEFAULT, alloc);
+        all.add_pack(pack, None).unwrap();
+        assert!(matches!(all.plan(false), Err(PackFetchError::ConflictingSegment { .. })));
+
+        let empty = PackRecord { len: 0, ..second };
+        bytes.clear();
+        let digest = encode_pack_index(
+            Namespace::PUBLIC, first.key, &[seg.meta], &[first, empty], &mut bytes,
+        ).unwrap();
+        let mut mixed = PackFetchMachine::new(PackFetchLimits::DEFAULT, alloc);
+        mixed.add_pack(VerifiedPackIndex::verify(&bytes, digest, Namespace::PUBLIC).unwrap(), None).unwrap();
+        assert_eq!(mixed.plan(false).unwrap().unique_records, 2);
     }
 
     #[test]

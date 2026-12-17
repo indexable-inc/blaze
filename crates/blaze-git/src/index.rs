@@ -370,8 +370,9 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
         return Err(err(4, ErrorKind::UnsupportedVersion(version)));
     }
     let count = be32(bytes, 8)?;
-    if count > limits.most_index_entries {
-        return Err(err(8, ErrorKind::TooManyEntries { count, most: limits.most_index_entries }));
+    let most = limits.most_index_entries.min(Limits::SHIPPED.most_index_entries);
+    if count > most {
+        return Err(err(8, ErrorKind::TooManyEntries { count, most }));
     }
     if bytes.len() > MAX_INDEX_BYTES {
         return Err(err(0, ErrorKind::BudgetExceeded));
@@ -381,9 +382,9 @@ fn index_header(bytes: &[u8], limits: Limits) -> Result<(u32, u32), GitError> {
     if count as usize > (end - 12) / 64 {
         return Err(err(8, ErrorKind::Malformed));
     }
-    // index.skipHash writes a zero trailer in place of the SHA-1.
+    // index.skipHash supplies no integrity proof. Require a real digest.
     let trailer = &bytes[end..];
-    if trailer != &[0u8; 20] && blaze_sha1::digest(&bytes[..end]).as_slice() != trailer {
+    if blaze_sha1::digest(&bytes[..end]).as_slice() != trailer {
         return Err(err(end, ErrorKind::ChecksumMismatch));
     }
 
@@ -466,7 +467,7 @@ fn parse_index_body<'i, 'a>(
             }
             let kept = prev_v4.len() - drop as usize;
             let nul = memchr(0, &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
-            if kept + nul > MAX_INDEX_BYTES - v4_paths.len() {
+            if kept + nul > crate::MAX_PATH_BYTES + 1 || kept + nul > MAX_INDEX_BYTES - v4_paths.len() {
                 return Err(err(pos, ErrorKind::BudgetExceeded));
             }
             prev_v4.truncate(kept);
@@ -501,9 +502,7 @@ fn parse_index_body<'i, 'a>(
             0o100644 | 0o100755 | 0o120000 | 0o160000 => path_slice,
             _ => return Err(err(start, ErrorKind::Malformed)),
         };
-        if path_len.min(0x0fff) != name_len_hint
-            || !worktree_path.split(|&b| b == b'/').all(crate::valid_git_component)
-        {
+        if path_len.min(0x0fff) != name_len_hint || !crate::valid_entry_path(worktree_path, mode) {
             return Err(err(start, ErrorKind::Malformed));
         }
         if let Some((offset, len, last_stage)) = previous {
@@ -617,15 +616,17 @@ fn parse_cache_tree<'a>(
     // Stack frames: (node_idx, remaining_children, last_child_idx).
     let mut stack: Scratch<'a, (u32, u32, u32)> = Scratch::new();
     let mut pos = start;
+    let most = limits.most_cache_tree_nodes.min(Limits::SHIPPED.most_cache_tree_nodes);
+    let depth = limits.most_dir_depth.min(Limits::SHIPPED.most_dir_depth);
 
     while pos < end {
         let my_idx = u32::try_from(nodes.len()).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
-        if my_idx >= limits.most_cache_tree_nodes {
+        if my_idx >= most {
             return Err(err(
                 pos,
                 ErrorKind::TooManyEntries {
                     count: my_idx.checked_add(1).ok_or_else(|| err(pos, ErrorKind::BudgetExceeded))?,
-                    most: limits.most_cache_tree_nodes,
+                    most,
                 },
             ));
         }
@@ -635,7 +636,7 @@ fn parse_cache_tree<'a>(
             if !name.is_empty() {
                 return Err(err(pos, ErrorKind::Malformed));
             }
-        } else if stack.is_empty() || !crate::valid_git_component(name) {
+        } else if stack.is_empty() || !crate::valid_git_entry(name, 0o040000) {
             return Err(err(pos, ErrorKind::Malformed));
         }
         let name_start = u32::try_from(pos).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
@@ -685,8 +686,8 @@ fn parse_cache_tree<'a>(
         }
 
         if subtree_count > 0 {
-            if stack.len() >= usize::from(limits.most_dir_depth) {
-                return Err(err(pos, ErrorKind::DepthExceeded { most: limits.most_dir_depth }));
+            if stack.len() >= usize::from(depth) {
+                return Err(err(pos, ErrorKind::DepthExceeded { most: depth }));
             }
             stack.push((my_idx, subtree_count, u32::MAX));
         } else {

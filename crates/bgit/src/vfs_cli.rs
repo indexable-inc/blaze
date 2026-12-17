@@ -33,9 +33,9 @@ use blaze_own::{Alloc, Vec as OwnVec};
 use bstd::cli::Matches;
 
 use crate::{
-    IoStreams,
+    IoStreams, check_dir, read_bounded, read_bounded_text,
     disk::{
-        BgitVfsDiskStore, FileLock, acquire_lock, locate_git_dir, locate_vfs_bgit_dir,
+        BgitVfsDiskStore, FileLock, acquire_lock, ensure_directory, locate_git_dir, locate_vfs_bgit_dir,
         resolve_common_git_dir, tree_entry_name, valid_ref_name,
         validate_worktree_path, worktree_target, write_file_atomic, write_file_atomic_mode,
     },
@@ -143,7 +143,7 @@ pub(crate) fn resolve_non_interactive_signing_key<'a>(
                 key_path.set_extension("");
             }
             {
-                let pem = fs::read(&key_path)?;
+                let pem = read_bounded(&key_path, 1 << 20)?;
                 match Ed25519SigningKey::parse_openssh_private_key(&pem, alloc) {
                     Ok(key) => return Ok(Some(key)),
                     Err(SshKeyError::EncryptedPassphraseRequired) => {
@@ -190,7 +190,7 @@ pub(crate) fn resolve_non_interactive_signing_key<'a>(
     if let Some((priv_path, _)) = blaze_signing_key_paths() {
         if priv_path.try_exists()? {
             {
-                let pem = fs::read(&priv_path)?;
+                let pem = read_bounded(&priv_path, 1 << 20)?;
                 match Ed25519SigningKey::parse_openssh_private_key(&pem, alloc) {
                     Ok(key) => return Ok(Some(key)),
                     Err(SshKeyError::EncryptedPassphraseRequired) => {
@@ -231,7 +231,7 @@ pub(crate) fn cmd_key<'a>(
         "init" => {
             let force = matches.flag("force");
             if priv_path.is_file() && !force {
-                let pub_txt = fs::read_to_string(&pub_path)?;
+                let pub_txt = read_bounded_text(&pub_path, 1 << 20)?;
                 writeln!(
                     io.out,
                     "Signing key already exists at {} (pass --force to rotate).\n\
@@ -258,7 +258,7 @@ pub(crate) fn cmd_key<'a>(
             };
 
             if let Some(parent) = priv_path.parent() {
-                fs::create_dir_all(parent)?;
+                ensure_directory(parent)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
@@ -291,7 +291,7 @@ pub(crate) fn cmd_key<'a>(
                     ),
                 ));
             }
-            let pub_txt = fs::read_to_string(&pub_path)?;
+            let pub_txt = read_bounded_text(&pub_path, 1 << 20)?;
             write!(io.out, "{pub_txt}")?;
             Ok(())
         }
@@ -303,13 +303,26 @@ pub(crate) fn cmd_key<'a>(
 // `bgit vfs <subcmd>` — Virtual-First Merkle VFS CLI
 // ---------------------------------------------------------------------------
 
+fn read_vfs_input(cwd: &Path, from: Option<&str>) -> io::Result<Vec<u8>> {
+    let limit = PackLimits::SHIPPED.most_object;
+    if let Some(path) = from {
+        return read_bounded(&resolve_path(cwd, path), limit);
+    }
+    let mut bytes = Vec::new();
+    io::stdin().take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "VFS input exceeds object limit"));
+    }
+    Ok(bytes)
+}
+
 // Lock before reading vfs.bgws, the WAL and refs. Keep the guard through publication,
 // including tx edits, which also advance the main workspace's WAL watermark.
 fn open_vfs_writer<'a>(
     base_dir: &Path,
     alloc: Alloc<'a>,
 ) -> io::Result<(FileLock, BgitVfsDiskStore<'a>)> {
-    let dir = locate_vfs_bgit_dir(base_dir).ok_or_else(|| {
+    let dir = locate_vfs_bgit_dir(base_dir)?.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, format!("no VFS database at {}", base_dir.display()))
     })?;
     let lock = acquire_lock(&dir.join(".vfs.lock"))?;
@@ -430,13 +443,7 @@ pub(crate) fn cmd_vfs<'a>(
             let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let mode = if matches.flag("exec") { 0o100755 } else { 0o100644 };
-            let bytes = if let Some(from) = matches.opt("from") {
-                fs::read(resolve_path(cwd, from))?
-            } else {
-                let mut stdin_buf = Vec::new();
-                io::stdin().read_to_end(&mut stdin_buf)?;
-                stdin_buf
-            };
+            let bytes = read_vfs_input(cwd, matches.opt("from"))?;
             let cur_root = store.superblock.work_tree.b3;
             let next_root = MerkleVfs::put_file(&mut store, cur_root, path, mode, &bytes, alloc)
                 .map_err(vfs_io_err)?;
@@ -577,6 +584,11 @@ pub(crate) fn cmd_vfs<'a>(
         "add" => {
             let (_lock, mut store) = open_vfs_writer(base_dir, alloc)?;
             let paths = matches.positionals();
+            for &path in paths {
+                if path != "." && path != "-A" {
+                    validate_worktree_path(path)?;
+                }
+            }
             if paths.is_empty() || paths.iter().any(|&p| p == "." || p == "-A") {
                 store.superblock.index_tree = store.superblock.work_tree;
             } else {
@@ -762,7 +774,9 @@ fn cmd_vfs_import<'a>(
     alloc: Alloc<'a>,
     io: &mut IoStreams<'_>,
 ) -> io::Result<()> {
-    let src = fs::canonicalize(resolve_path(cwd, required_positional(matches, 0, "SRC")?))?;
+    let src = resolve_path(cwd, required_positional(matches, 0, "SRC")?);
+    check_dir(&src).map_err(io::Error::other)?;
+    let src = fs::canonicalize(src)?;
     if !fs::metadata(&src)?.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, src.display().to_string()));
     }
@@ -808,16 +822,11 @@ fn populate_import<'a>(
     // If `src` is a `.git` repository, ingest its entire Git DAG via 2-pass streaming pack ingest!
     if let Some(git_dir) = git_dir {
         let common_dir = resolve_common_git_dir(src)?.unwrap_or_else(|| git_dir.clone());
-        let local_limits = PackLimits {
-            most_objects: 16_000_000,
-            most_object: 1 << 30,
-            most_total: 64 << 30,
-            most_depth: 4096,
-            most_cache: 128 << 20,
-        };
-        let mut builder = InfectBuilder::new(local_limits, alloc);
+        let limits = PackLimits::SHIPPED;
+        let mut builder = InfectBuilder::new(limits, alloc);
 
         let pack_dir = common_dir.join("objects").join("pack");
+        check_dir(&pack_dir).map_err(io::Error::other)?;
         if pack_dir.try_exists()? {
             let mut packs: Vec<PathBuf> = Vec::new();
             for ent in fs::read_dir(&pack_dir)? {
@@ -828,7 +837,7 @@ fn populate_import<'a>(
             }
             packs.sort();
             for p in packs {
-                let bytes = fs::read(&p)?;
+                let bytes = read_bounded(&p, limits.most_total)?;
                 builder
                     .feed_packfile(&bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", p.display())))?;
@@ -836,6 +845,7 @@ fn populate_import<'a>(
         }
         // Loose objects
         let obj_dir = common_dir.join("objects");
+        check_dir(&obj_dir).map_err(io::Error::other)?;
         if obj_dir.try_exists()? {
             for ent in fs::read_dir(&obj_dir)? {
                 let ent = ent?;
@@ -844,11 +854,12 @@ fn populate_import<'a>(
                 if fstr.len() != 2 || !fstr.bytes().all(|b| b.is_ascii_hexdigit()) {
                     continue;
                 }
+                check_dir(&ent.path()).map_err(io::Error::other)?;
                 for sub in fs::read_dir(ent.path())? {
                     let sub = sub?;
                     let hex = format!("{fstr}{}", sub.file_name().to_string_lossy());
                     if let Some(oid) = Oid::parse_hex(hex.as_bytes()) {
-                        let raw = fs::read(sub.path())?;
+                        let raw = read_bounded(&sub.path(), limits.most_object + (1 << 20))?;
                         builder.feed_loose_object(oid, &raw).map_err(|e| {
                             io::Error::new(io::ErrorKind::InvalidData, format!("loose {hex}: {e}"))
                         })?;
@@ -860,10 +871,11 @@ fn populate_import<'a>(
         // Refs & HEAD
         let packed_refs = common_dir.join("packed-refs");
         if packed_refs.try_exists()? {
-            builder.feed_packed_refs(&fs::read(&packed_refs)?)
+            builder.feed_packed_refs(&read_bounded(&packed_refs, 64 << 20)?)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", packed_refs.display())))?;
         }
         let refs_dir = common_dir.join("refs");
+        check_dir(&refs_dir).map_err(io::Error::other)?;
         if refs_dir.try_exists()? {
             let mut stack = vec![(refs_dir, String::from("refs"))];
             while let Some((dir, prefix)) = stack.pop() {
@@ -884,7 +896,7 @@ fn populate_import<'a>(
                         if !valid_ref_name(&name) {
                             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid ref: {name}")));
                         }
-                        builder.feed_loose_ref(&name, &fs::read(&p)?)
+                        builder.feed_loose_ref(&name, &read_bounded(&p, 64 << 10)?)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}")))?;
                     } else {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported ref file: {name}")));
@@ -893,7 +905,7 @@ fn populate_import<'a>(
             }
         }
         let head_file = git_dir.join("HEAD");
-        builder.feed_head(&fs::read(&head_file)?)
+        builder.feed_head(&read_bounded(&head_file, 64 << 10)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", head_file.display())))?;
 
         let mut all_oids = Scratch::new_in(alloc);
@@ -1021,6 +1033,9 @@ fn import_os_dir_into_vfs<'a>(
             io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 path: {}", path.display()))
         })?;
         validate_worktree_path(rel_str)?;
+        if !blaze_git::git_name_allows_kind(name.as_encoded_bytes(), meta.is_file()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid import entry {rel_str:?}")));
+        }
         if meta.file_type().is_symlink() {
             let target = fs::read_link(&path)?;
             let target = target.to_str().ok_or_else(|| {
@@ -1039,7 +1054,7 @@ fn import_os_dir_into_vfs<'a>(
         } else if meta.is_dir() {
             enqueue(&path, &mut pending)?;
         } else if meta.is_file() {
-            let bytes = fs::read(&path)?;
+            let bytes = read_bounded(&path, PackLimits::SHIPPED.most_object)?;
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -1061,16 +1076,16 @@ fn export_b3_tree_to_dir<'a>(
     out_dir: &Path,
     alloc: Alloc<'a>,
 ) -> io::Result<u32> {
-    fs::create_dir_all(out_dir)?;
-    if !fs::symlink_metadata(out_dir)?.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::NotADirectory, out_dir.display().to_string()));
-    }
-    let mut stack: Vec<(B3Id, PathBuf)> = vec![(root, out_dir.to_path_buf())];
+    ensure_directory(out_dir)?;
+    // A shared subtree expands once per occurrence, even with a small object store.
+    let mut entries_left = blaze_git::Limits::SHIPPED.most_worktree_entries;
+    let mut directory_bytes_left = 64usize << 20;
+    let mut stack = vec![(root, out_dir.to_path_buf(), blaze_git::Limits::SHIPPED.most_dir_depth)];
     let mut tree_buf = Scratch::new_in(alloc);
     let mut blob_buf = Scratch::new_in(alloc);
     let mut written = 0u32;
 
-    while let Some((tid, dir)) = stack.pop() {
+    while let Some((tid, dir, depth_left)) = stack.pop() {
         if tid == empty_tree_b3() {
             continue;
         }
@@ -1083,7 +1098,13 @@ fn export_b3_tree_to_dir<'a>(
         if view.git_tree_sha1().map_err(|e| io::Error::other(format!("{e}")))? != tree_oid {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("tree checksum mismatch: {tree_oid}")));
         }
+        entries_left = entries_left.checked_sub(view.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "VFS export exceeds worktree entry limit")
+        })?;
         for i in 0..view.len() {
+            let next_depth = depth_left.checked_sub(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "VFS export exceeds directory depth limit")
+            })?;
             let entry = view.entry(i)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
             let name = tree_entry_name(tree_oid, entry.name)?;
@@ -1093,12 +1114,11 @@ fn export_b3_tree_to_dir<'a>(
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("inconsistent child {child}")));
             }
             if entry.mode == 0o040000 {
-                match fs::create_dir(&target) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(&target)?.is_dir() => {}
-                    Err(e) => return Err(e),
-                }
-                stack.push((child, target));
+                directory_bytes_left = directory_bytes_left.checked_sub(target.capacity()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "VFS export exceeds directory path budget")
+                })?;
+                ensure_directory(&target)?;
+                stack.push((child, target, next_depth));
                 continue;
             }
             if entry.mode == 0o160000 {
@@ -1192,13 +1212,7 @@ pub(crate) fn cmd_tx<'a>(
             let path = required_positional(matches, 0, "PATH")?;
             validate_worktree_path(path)?;
             let mode = if matches.flag("exec") { 0o100755 } else { 0o100644 };
-            let bytes = if let Some(from) = matches.opt("from") {
-                fs::read(resolve_path(cwd, from))?
-            } else {
-                let mut buf = Vec::new();
-                io::stdin().read_to_end(&mut buf)?;
-                buf
-            };
+            let bytes = read_vfs_input(cwd, matches.opt("from"))?;
             let mut tx = VfsTx::resume(
                 tx_ws.head_commit,
                 tx_ws.head_tree,
@@ -1529,9 +1543,12 @@ fn resolve_vfs_commit_rev<'a>(
             if cur.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("revision `{rev}` walks past root")));
             }
-            with alloc = alloc { store.read_canonical_into(&cur.b3, &mut buf) }
+            let kind = with alloc = alloc { store.read_canonical_into(&cur.b3, &mut buf) }
                 .map_err(|e| io::Error::other(format!("{e}")))?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing commit"))?;
+            if kind != ObjectKind::Commit || store.b3_to_sha1(&cur.b3) != Some(cur.sha1) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid commit {}", cur.b3)));
+            }
             let view = B3CommitView::parse(&buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e}")))?;
             let Some(parent_b3) = view.parent_b3(0) else {
@@ -1540,6 +1557,11 @@ fn resolve_vfs_commit_rev<'a>(
             let parent_sha1 = store.b3_to_sha1(&parent_b3).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("missing parent {parent_b3} of {}", cur.b3))
             })?;
+            let commit = Commit::parse(view.raw_git_commit())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("commit {}: {e:?}", cur.b3)))?;
+            if commit.parents().next() != Some(parent_sha1) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("inconsistent parent of {}", cur.b3)));
+            }
             cur = DualId { b3: parent_b3, sha1: parent_sha1 };
         }
         return Ok(if cur.is_zero() { None } else { Some(cur) });
@@ -1571,6 +1593,7 @@ fn resolve_vfs_commit_rev<'a>(
     Err(io::Error::new(io::ErrorKind::NotFound, format!("unknown VFS revision `{rev}`")))
 }
 
+#[cfg(test)]
 #[test]
 fn transaction_preserves_base_index_and_excludes_other_writers() {
     use blaze_own::Erased;

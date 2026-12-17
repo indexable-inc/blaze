@@ -25,6 +25,8 @@ use crate::{
 /// Maximum single SunRPC TCP record accepted (2 MiB, rule `bounded-progress`).
 pub const MOST_RPC_RECORD_BYTES: usize = 2 << 20;
 
+const MAX_TRANSFER_BYTES: u32 = 131_072;
+
 const RPC_CALL: u32 = 0;
 const RPC_REPLY: u32 = 1;
 const RPC_VERSION: u32 = 2;
@@ -436,7 +438,7 @@ fn handle_nfs3<'a>(
             let ino = r.fh()?;
             let offset = r.u64()?;
             let count = r.u32()?;
-            let clamped = (count as usize).min(1024 * 1024);
+            let clamped = count.min(MAX_TRANSFER_BYTES) as usize;
             r.accept(xid, out)?;
             let mut data = Scratch::new();
             match vfs.read(ino, offset, clamped, store, &mut data) {
@@ -460,7 +462,7 @@ fn handle_nfs3<'a>(
             let count = r.u32()?;
             let stable = r.u32()?;
             let data = r.opaque()?;
-            if stable > 2 || data.len() != count as usize {
+            if stable > 2 || count > MAX_TRANSFER_BYTES || data.len() != count as usize {
                 return None;
             }
             r.accept(xid, out)?;
@@ -647,10 +649,10 @@ fn handle_nfs3<'a>(
             if !put_fs_status(out, vfs.getattr(ino, store)) {
                 return Some(());
             }
-            put_u32(out, 131_072); // rtmax
+            put_u32(out, MAX_TRANSFER_BYTES); // rtmax
             put_u32(out, 65_536); // rtpref
             put_u32(out, 4096); // rtmult
-            put_u32(out, 131_072); // wtmax
+            put_u32(out, MAX_TRANSFER_BYTES); // wtmax
             put_u32(out, 65_536); // wtpref
             put_u32(out, 4096); // wtmult
             put_u32(out, 65_536); // dtpref

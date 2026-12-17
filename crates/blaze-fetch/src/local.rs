@@ -79,7 +79,7 @@ pub fn git_db_folder(repo: &str, folder: &str) -> bool {
         let stripped = raw.strip_suffix(".git").unwrap_or(raw);
         if stripped.is_empty() { "_empty" } else { stripped }
     };
-    if stem == "." || stem == ".." || stem.contains('/') || stem.contains('\\') {
+    if stem == "." || stem == ".." || stem.contains(['/', '\\', '\0', ':']) {
         return false;
     }
     let Some(hash) = folder.strip_prefix(stem).and_then(|rest| rest.strip_prefix('-')) else {
@@ -206,11 +206,9 @@ pub fn adopt_in<'a, S: Sink>(
     let Unit::Crate { name, version, sha256, .. } = unit else {
         return Err(AdoptRefused::NotACrate);
     };
-    let got = blaze_sha256::digest(archive);
-    if got != *sha256 {
-        return Err(AdoptRefused::Mismatch { want: *sha256, got });
-    }
-    unpack::crate_record_in(name, version.as_str(), *sha256, archive, limits, out, alloc).map_err(AdoptRefused::Unpack)
+    let verified = unpack::VerifiedCrate::verify(archive, *sha256)
+        .map_err(|got| AdoptRefused::Mismatch { want: *sha256, got })?;
+    unpack::verified_record_in(name, version.as_str(), verified, limits, out, alloc).map_err(AdoptRefused::Unpack)
 }
 
 /// [`adopt_in`], into the heap.

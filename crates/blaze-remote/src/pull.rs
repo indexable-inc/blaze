@@ -86,9 +86,16 @@ impl Proven<'_> {
         &self.read.records
     }
 
-    /// The payload of `rec`, one of [`Proven::records`].
-    pub fn payload(&self, rec: &segment::Rec) -> &[u8] {
-        &self.bytes[rec.at as usize..rec.at as usize + rec.len as usize]
+    /// The payload of `rec`, or None if it is not one of [`Proven::records`].
+    pub fn payload(&self, rec: &segment::Rec) -> Option<&[u8]> {
+        // Rec has public fields. Slice only with offsets from the checked, key-sorted index.
+        let Ok(i) = self.records().binary_search_by_key(&rec.key, |entry| entry.key) else { return None };
+        let entry = &self.records()[i];
+        if entry != rec {
+            return None;
+        }
+        let start = usize::try_from(entry.at).ok()?;
+        self.bytes.as_slice().get(start..start.checked_add(entry.len as usize)?)
     }
 
     pub fn namespace(&self) -> Namespace {
@@ -163,7 +170,7 @@ impl<'a> Fetch<'a> {
     /// A fetch of `wanted` (each segment once, in the order first named), in `alloc`.
     pub fn new(namespace: Namespace, toolchain: name::Toolchain, wanted: &[SegmentRef], alloc: Alloc<'a>) -> Fetch<'a> {
         let mut seen = BTreeSet::new_in(alloc);
-        let mut queue = VecDeque::with_capacity_in(wanted.len(), alloc);
+        let mut queue = VecDeque::new_in(alloc);
         for it in wanted {
             if seen.insert(it.digest()) {
                 queue.push_back(*it);
@@ -172,8 +179,8 @@ impl<'a> Fetch<'a> {
         Fetch { namespace, toolchain, alloc, wanted: queue, arriving: BTreeMap::new_in(alloc), pending: Pending::new(alloc), ready: VecDeque::new_in(alloc), handed: 0 }
     }
 
-    fn names(&self, digest: &SegmentId) -> (ObjectName, ObjectName) {
-        (name::segment(self.namespace, &self.toolchain, &digest.0).expect("a namespace already named"), name::statement(self.namespace, &self.toolchain, &digest.0).expect("a namespace already named"))
+    fn names(&self, digest: &SegmentId) -> Result<(ObjectName, ObjectName), name::BadName> {
+        Ok((name::segment(self.namespace, &self.toolchain, &digest.0)?, name::statement(self.namespace, &self.toolchain, &digest.0)?))
     }
 
     fn on(&mut self, part: Part, reply: Reply<'a>) -> Result<(), Failure<'a>> {
@@ -181,7 +188,7 @@ impl<'a> Fetch<'a> {
             Part::Bytes(d) => (d, true),
             Part::Statement(d) => (d, false),
         };
-        let (object, st_object) = self.names(&digest);
+        let (object, st_object) = self.names(&digest)?;
         let got = match reply {
             Reply::Got { bytes, .. } => bytes,
             other => return Err(failed(if is_bytes { object } else { st_object }, other)),
@@ -198,23 +205,30 @@ impl<'a> Fetch<'a> {
             arriving.statement = Some(got);
         }
         if arriving.bytes.is_some() && arriving.statement.is_some() {
-            let (want, arriving) = self.arriving.remove(&digest).expect("just seen");
-            let (bytes, statement) = arriving.bytes.zip(arriving.statement).expect("both just seen");
+            let (want, arriving) = self.arriving.remove(&digest).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
+            let (bytes, statement) = arriving.bytes.zip(arriving.statement).ok_or(Failure::Misused(Misuse::SegmentNotAsked { object }))?;
             self.ready.push_back(Fetched { namespace: self.namespace, segment: want, bytes, statement });
         }
         Ok(())
     }
 
-    /// Asks for the next segments. A reference's length is within the most a segment is by its
-    /// type ([`SegmentRef::new`]), so no size is checked here.
-    fn refill(&mut self, now: u64, out: &mut Asks<'a>) {
+    /// Bound both the number and combined size of outstanding segment reads.
+    /// Each reference fits the budget on its own by construction.
+    fn refill(&mut self, now: u64, out: &mut Asks<'a>) -> Result<(), Failure<'a>> {
+        let mut bytes = self.arriving.values().map(|(want, _)| want.size()).sum::<u64>();
         while self.arriving.len() < IN_FLIGHT {
             let Some(want) = self.wanted.pop_front() else { break };
-            let (object, st_object) = self.names(&want.digest());
+            bytes += want.size();
+            if bytes > segment::SegmentLen::MOST {
+                self.wanted.push_front(want);
+                break;
+            }
+            let (object, st_object) = self.names(&want.digest())?;
             self.arriving.insert(want.digest(), (want, Arriving::default()));
             self.pending.ask(out, now, Op::Get { name: st_object, range: None, most: Statement::LEN as u64 }, Part::Statement(want.digest()));
             self.pending.ask(out, now, Op::Get { name: object, range: None, most: want.size() }, Part::Bytes(want.digest()));
         }
+        Ok(())
     }
 }
 
@@ -238,7 +252,9 @@ impl<'a> Machine<'a> for Fetch<'a> {
             }
         }
         let mut out = Vec::new_in(self.alloc);
-        self.refill(now_ms, &mut out);
+        if let Err(failure) = self.refill(now_ms, &mut out) {
+            return Step::Done(Err(failure));
+        }
         // What is ready is taken by the driver before it looks at the step, a last step too.
         if self.pending.is_empty() && self.wanted.is_empty() {
             return Step::Done(Ok(self.handed + self.ready.len()));
@@ -371,7 +387,7 @@ impl<'b, 'a> Remote<'b, 'a> {
         for entry in &answer.found {
             self.located.insert(entry.segment().digest(), namespace);
         }
-        self.report.found += answer.found.len();
+        self.report.found = self.report.found.saturating_add(answer.found.len());
         Ok(answer)
     }
 
@@ -390,7 +406,7 @@ impl<'b, 'a> Remote<'b, 'a> {
         let done = drive(&mut fetch, &mut *self.bucket, &mut |fetched| sink(trusted.prove(fetched, alloc, ledger)?), alloc);
         self.report.counts = self.bucket.counts();
         let done = done?;
-        self.report.segments += done;
+        self.report.segments = self.report.segments.saturating_add(done);
         Ok(done)
     }
 
@@ -432,6 +448,15 @@ impl<'b, 'a> Remote<'b, 'a> {
             None
         };
         let missing = sketch.as_ref().map_or(&bundle.segments[..], |(missing, _)| missing.as_slice());
+        // Fetch keeps all prefetched bytes until the store takes them. Bound the
+        // combined working set across calls, before requesting any segment.
+        let mut total = 0u64;
+        for segment in self.held.values().map(|held| &held.segment).chain(missing.iter()) {
+            total = total.saturating_add(segment.size());
+            if total > segment::SegmentLen::MOST {
+                return Err(Refusal::new(&object, None, Why::TooLarge { len: total, most: segment::SegmentLen::MOST }).into());
+            }
+        }
         let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), missing, alloc);
         let mut held = Vec::new_in(alloc);
         let done = drive(
@@ -451,7 +476,7 @@ impl<'b, 'a> Remote<'b, 'a> {
         for it in &bundle.segments {
             self.located.insert(it.digest(), namespace);
         }
-        self.report.segments += done;
+        self.report.segments = self.report.segments.saturating_add(done);
         let (wanted, metrics) = match sketch {
             Some((missing, metrics)) if known.is_some() => (missing, Some(metrics)),
             sketch => (Vec::from_slice_in(&bundle.segments, alloc), sketch.map(|(_, metrics)| metrics)),

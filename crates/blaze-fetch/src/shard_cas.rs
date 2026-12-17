@@ -217,11 +217,14 @@ pub fn decode_signed_bundle(bytes: &[u8]) -> Result<SignedShardBundle, RemoteSha
 pub fn verify_bundle(
     bytes: &[u8], pins: &[Digest], now: u64, target: Digest, producer: Digest,
 ) -> Result<Manifest, RemoteShardError> {
-    verify_pinned(bytes, &pin_index(pins), now, target, producer)
+    verify_pinned(bytes, &pin_index(pins)?, now, target, producer)
 }
 
-fn pin_index(pins: &[Digest]) -> BTreeMap<Digest, Digest> {
-    pins.iter().map(|pin| (key_id(pin), *pin)).collect()
+fn pin_index(pins: &[Digest]) -> Result<BTreeMap<Digest, Digest>, RemoteShardError> {
+    if pins.len() > MAX_METADATA_BYTES / core::mem::size_of::<(Digest, Digest)>() {
+        return Err(Local("shard pin index exceeds metadata limit".into()));
+    }
+    Ok(pins.iter().map(|pin| (key_id(pin), *pin)).collect())
 }
 
 fn verify_pinned(
@@ -343,7 +346,7 @@ pub fn fetch_inline_batch(
     get: impl FnOnce(&[Request]) -> Result<Vec<Result<Vec<u8>, RemoteShardError>>, RemoteShardError>,
 ) -> Result<(u64, Vec<(Entry, Arc<[u8]>)>), RemoteShardError> {
     let requested = requested_keys(keys, pins)?;
-    let trusted = pin_index(pins);
+    let trusted = pin_index(pins)?;
     let mut rows = Vec::with_capacity(requested.len());
     let mut remaining = MAX_BATCH_BYTES;
     let mut expiry = u64::MAX;
@@ -401,7 +404,7 @@ pub fn fetch_batch(
         return Err(Local("invalid shard batch size or concurrency".into()));
     }
     let requested = requested_keys(keys, pins)?;
-    let trusted = pin_index(pins);
+    let trusted = pin_index(pins)?;
     let mut entries = Vec::with_capacity(requested.len());
     let mut unique = BTreeMap::<Digest, Entry>::new();
     let mut total = 0usize;

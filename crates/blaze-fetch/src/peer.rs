@@ -284,16 +284,14 @@ pub enum PeerRequest {
 
 /// Parses an HTTP/1.x request head for the peer server (`GET /v1/crate/<64-lower-hex>`).
 pub fn parse_http_request(buf: &[u8]) -> PeerRequest {
-    let head_end = find_crlf_crlf(buf);
+    // The final CRLF pair is part of the head budget.
+    let head_end = find_crlf_crlf(&buf[..buf.len().min(MAX_REQUEST_HEAD)]);
     let Some(end) = head_end else {
         if buf.len() >= MAX_REQUEST_HEAD {
             return PeerRequest::BadRequest;
         }
         return PeerRequest::NeedMore;
     };
-    if end > MAX_REQUEST_HEAD {
-        return PeerRequest::BadRequest;
-    }
     let Some(head) = buf.get(..end) else {
         return PeerRequest::BadRequest;
     };

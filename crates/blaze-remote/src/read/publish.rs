@@ -131,10 +131,8 @@ pub fn publish_bound<'a>(
             digests.push(form::page_digest(&index[from..to]));
         }
         let mut summary = Vec::new_in(alloc);
-        form::encode_summary(described.digest, &keys, page_entries, &digests, &mut summary);
-        if summary.len() as u64 > form::SUMMARY_MOST {
-            return Err(PublishError::Entry { segment: described.digest, index: described.count, what: "summary exceeds the reader limit" });
-        }
+        form::encode_summary(described.digest, &keys, page_entries, &digests, &mut summary)
+            .map_err(|what| PublishError::Entry { segment: described.digest, index: described.count, what })?;
         prefix_len += form::ROW as u64 + summary.len() as u64;
         if prefix_len > form::PREFIX_MOST {
             return Err(PublishError::PrefixTooLarge { len: prefix_len });
@@ -162,7 +160,8 @@ pub fn publish_bound<'a>(
     }
     rows.sort_unstable_by_key(|row| row.segment);
     let mut manifest = Vec::new_in(alloc);
-    form::encode_manifest(namespace, generation, &rows, &mut manifest);
+    form::encode_manifest(namespace, generation, &rows, &mut manifest)
+        .map_err(|_| PublishError::TooMany { segments: rows.len() as u64 })?;
     let digest = ContentId::of(form::MANIFEST_DOMAIN, &manifest);
     let head = Head { namespace, generation, manifest: digest, manifest_len: manifest.len() as u64, signer: signer.public() };
     let head = head.encode(|domain, body| match bound {
@@ -208,6 +207,9 @@ pub fn seal_pack_index<'a>(
     }
     for sealed in sealed_objects {
         if let Object::SegmentWire(segment) = sealed.object {
+            if wires.len() >= form::PACK_SEGMENTS_MOST as usize {
+                return Err(PublishError::TooMany { segments: wires.len() as u64 + 1 });
+            }
             if wires.insert(segment, sealed.bytes.as_slice()).is_some() {
                 return Err(PublishError::Entry { segment, index: 0, what: "duplicate wire segment" });
             }

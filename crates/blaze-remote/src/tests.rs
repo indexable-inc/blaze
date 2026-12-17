@@ -189,8 +189,12 @@ fn pull_all<'a>(w: &World, store: &Shared<'a>, namespace: Namespace, keys: &[[u8
     let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
     let mut got = BTreeMap::new_in(alloc);
     let pulled = remote.pull(namespace, Vec::from_slice_in(keys, alloc), &mut |proven: Proven<'a>| {
+        if let Some(record) = proven.records().first() {
+            let foreign = segment::Rec { at: u64::MAX, ..*record };
+            assert!(proven.payload(&foreign).is_none());
+        }
         for rec in proven.records() {
-            got.insert(rec.key, (rec.tag, Vec::from_slice_in(proven.payload(rec), alloc)));
+            got.insert(rec.key, (rec.tag, Vec::from_slice_in(proven.payload(rec).expect("verified record"), alloc)));
         }
         Ok(())
     });
@@ -672,7 +676,9 @@ fn an_index_entry_outside_its_segment_is_refused() {
     assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 32), Err(Why::OutsideSegment));
     assert_eq!(Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64 - 1, 1), Err(Why::OutsideSegment));
     let inside = Entry::new([3; 32], ContentId([1; 32]), segment, HEADER as u64, 16).expect("inside");
-    let (digest, bytes) = shard::encode(Namespace::PUBLIC, 1, &[inside], alloc);
+    assert!(shard::encode(Namespace::PUBLIC, 1, &[], alloc).is_err());
+    assert!(shard::encode(Namespace::PUBLIC, 1, &[inside, inside], alloc).is_err());
+    let (digest, bytes) = shard::encode(Namespace::PUBLIC, 1, &[inside], alloc).expect("valid shard");
     let shard_ref = ShardRef { first: inside.key, digest, count: 1 };
     let mut cache = Cache::new(alloc);
     let entries = shard::decode_whole("a shard", &bytes, &shard_ref, Namespace::PUBLIC, &mut cache, alloc, &ledger).expect("inside");
@@ -761,6 +767,10 @@ fn a_name_that_could_escape_its_directory_is_refused() {
         assert!(BundleId::new(TOOLCHAIN, bad, "std").is_err(), "target {bad:?} taken");
     }
     assert!(name::namespace_named("local").is_err());
+    for bad in ["/x", "../x", "x/../y", "x\\y", "C:/keys", "//host/x", "a\0b", ".Git/config", "a/.BGIT/x", "a.", "con.txt", "Lpt1", "COM¹", "LPT²", "LPT³.txt"] {
+        assert!(!name::valid_relative(bad), "{bad:?}");
+    }
+    assert!(name::valid_relative("cache/keys.bin"));
     assert!(name::space(Namespace::LOCAL).is_err());
     assert!(name::is_under("public/t/x", Namespace::PUBLIC) && !name::is_under("publicx/t", Namespace::PUBLIC));
     for bad in ["public/../x", "public//x", "public/%2e%2e/x", "public/x\0", "public/a\\b"] {
@@ -863,7 +873,7 @@ fn rlnc_iblt_bundle_is_pulled_whole_and_checked_once() {
     let bundle = remote
         .bundle(Namespace::PUBLIC, &id, &mut |proven| {
             for rec in proven.records() {
-                got.insert(rec.key, (rec.tag, Vec::from_slice_in(proven.payload(rec), alloc)));
+                got.insert(rec.key, (rec.tag, Vec::from_slice_in(proven.payload(rec).expect("verified record"), alloc)));
             }
             Ok(())
         })
@@ -999,7 +1009,7 @@ fn bucket_requests(remote: &Remote<'_, '_>) -> u64 {
 fn temp_dir(label: &str) -> std::path::PathBuf {
     let mut name = blaze_own::FixedString::<64>::new();
     core::fmt::Write::write_fmt(&mut name, format_args!("blaze-remote-{label}-{}", std::process::id())).expect("a short name");
-    std::env::temp_dir().join(name.as_str())
+    std::env::temp_dir().canonicalize().expect("temporary directory").join(name.as_str())
 }
 
 /// The seam: a segment as this crate hands it on, with its statement as a push signs it, is one
@@ -1177,15 +1187,13 @@ fn a_push_from_a_machine_that_is_not_a_trusted_writer_sends_nothing() {
     let dir = temp_dir("untrusted");
     std::fs::create_dir_all(&dir).expect("a directory");
     let (secret, seed) = (derived(b"blaze-remote push test: not a credential", alloc), derived(b"blaze-remote push test: not a seed", alloc));
-    let keys = dir.join("keys");
-    let keys = keys.to_str().expect("a temporary directory named in UTF-8");
     let vars = [
         var("BLAZE_CACHE_ENDPOINT", "https://bucket.invalid"),
         var("BLAZE_CACHE_BUCKET", "b"),
         var("BLAZE_CACHE_ACCESS_KEY_ID", "test-id"),
         var("BLAZE_CACHE_SECRET_ACCESS_KEY", &secret),
         var("BLAZE_CACHE_SIGNING_SEED", &seed),
-        var("BLAZE_CACHE_KEY_LIST", keys),
+        var("BLAZE_CACHE_KEY_LIST", "keys"),
     ];
     let env = EnvView { vars: &vars };
     let store = fake::shared(alloc);
@@ -1315,7 +1323,12 @@ fn sigv4_signs_as_the_algorithm_defines() {
     let credentials = crate::settings::Credentials { access_key_id: String::from_str_in("test-id", alloc), secret: crate::settings::Secret::new(secret.clone()) };
     let sign = |method: &str, name: &str, body: &[u8], unix_s: u64, credentials: &crate::settings::Credentials<'_>| {
         crate::s3::sign(method, "https://bucket.invalid", "b", name, &[("uploadId", "u-1"), ("partNumber", "1")], &[("If-None-Match", "*")], body, credentials, unix_s, alloc)
+            .expect("valid S3 request")
     };
+    for key in ["../x", "a/../x", "/x", "a//x", "a\\x", "C:/x", ".Git/config", "a/.bgit/x", "a\0x"] {
+        assert!(crate::s3::public("https://bucket.invalid", key, alloc).is_err());
+        assert!(crate::s3::sign("GET", "https://bucket.invalid", "b", key, &[], &[], b"", &credentials, 0, alloc).is_err());
+    }
     let body = b"hello";
     let signed = sign("PUT", "public/x y", body, 1_794_571_199, &credentials);
     let sha = |bytes: &[u8]| hex_of(&blaze_sha256::digest(bytes));
@@ -1754,7 +1767,7 @@ fn shards_round_trip() {
             })
             .collect_in(alloc);
         let ns = Namespace(tape.int::<u64>("namespace"));
-        let (digest, bytes) = shard::encode(ns, 3, &entries, alloc);
+        let (digest, bytes) = shard::encode(ns, 3, &entries, alloc).expect("sorted shard");
         let shard_ref = ShardRef { first: entries[0].key, digest, count: entries.len() as u32 };
         assert_eq!(shard::decode_whole("s", &bytes, &shard_ref, ns, &mut Cache::new(alloc), alloc, &ledger).expect("decodes"), entries);
         assert_eq!(ledger.checks().twice, 0);

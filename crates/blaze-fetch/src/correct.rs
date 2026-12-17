@@ -86,6 +86,7 @@ pub enum Refused<'t> {
     Pattern { name: &'t str, decision: &'t str, which: &'static str },
     /// A row lists no files.
     NoFiles { name: &'t str, decision: &'t str },
+    InvalidFile { name: &'t str, decision: &'t str, file: &'t str },
     /// A file a row lists is not in the crate.
     MissingFile { name: &'t str, version: &'t str, file: &'t str, decision: &'t str },
     /// A file a row lists is not UTF-8.
@@ -105,6 +106,9 @@ impl fmt::Display for Refused<'_> {
                 write!(f, "source correction {name} ({decision}): its `{which}` is not a balanced, non-empty token tree")
             }
             Refused::NoFiles { name, decision } => write!(f, "source correction {name} ({decision}) lists no files"),
+            Refused::InvalidFile { name, decision, file } => {
+                write!(f, "source correction {name} ({decision}) lists an invalid or duplicate path {file:?}")
+            }
             Refused::MissingFile { name, version, file, decision } => {
                 write!(f, "source correction {name} ({decision}): {name} {version} has no file {file}")
             }
@@ -162,9 +166,12 @@ struct Sig {
     end: u32,
 }
 
+const MAX_SOURCE_BYTES: usize = 64 << 20;
+const MAX_TOKENS: usize = 4 << 20;
+
 /// Nonempty, balanced token trees with offsets representable by `Corrected::replaced`.
 fn significant<A: Allocator + Clone>(text: &str, cpu: Cpu, alloc: A) -> Option<Vec<Sig, A>> {
-    if text.is_empty() || text.len() > u32::MAX as usize {
+    if text.is_empty() || text.len() > MAX_SOURCE_BYTES {
         return None;
     }
     let mut expected = Vec::new_in(alloc.clone());
@@ -185,6 +192,9 @@ fn significant<A: Allocator + Clone>(text: &str, cpu: Cpu, alloc: A) -> Option<V
             }
         }
         if !matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            if out.len() == MAX_TOKENS {
+                return None;
+            }
             out.push(Sig { kind: token.kind, start, end: at });
         }
     }
@@ -239,7 +249,7 @@ impl<A: Allocator + Clone> Row<A> {
         field("name", &self.name, &mut hasher);
         hasher.update(b"versions").update(&[0xfe]);
         // Writing into a hasher cannot fail.
-        fmt::write(&mut Feed(&mut hasher), format_args!("{}", self.versions)).expect("hash writes are infallible");
+        let _ = fmt::write(&mut Feed(&mut hasher), format_args!("{}", self.versions));
         hasher.update(&[0xff]);
         for file in self.files.iter() {
             field("file", file, &mut hasher);
@@ -264,6 +274,14 @@ impl<A: Allocator + Clone> Row<A> {
         let (name, decision) = (self.name.as_str(), self.decision.as_str());
         if self.files.is_empty() {
             return Err(Refused::NoFiles { name, decision });
+        }
+        for (at, path) in self.files.iter().enumerate() {
+            let file = path.as_str();
+            if at >= 4096 || file.len() > 4096 || crate::tree::bad_path(file).is_some()
+                || self.files.iter().take(at).any(|p| p.as_str().eq_ignore_ascii_case(file))
+            {
+                return Err(Refused::InvalidFile { name, decision, file });
+            }
         }
         for pin in self.digests.iter() {
             let (file, hex) = (pin.file.as_str(), pin.sha256.as_bytes());
@@ -324,12 +342,18 @@ impl<A: Allocator + Clone> Row<A> {
                     *start = i + 1;
                 }
                 if token.kind != TokenKind::Comma {
-                    groups.pop().expect("significant checked matching delimiters");
+                    // significant already checked balanced delimiters.
+                    let _ = groups.pop();
                 }
             }
         }
         if replaced.is_empty() {
             return Corrected { text: Text::Same(text), replaced };
+        }
+        let kept = replaced.iter().fold(text.len(), |n, r| n - (r.end - r.start) as usize);
+        if self.replace.len() > (MAX_SOURCE_BYTES - kept) / replaced.len() {
+            // As with an oversized token stream, correct_crate refuses this as a stale row.
+            return Corrected { text: Text::Same(text), replaced: Vec::new_in(alloc) };
         }
         let mut out = String::new_in(alloc);
         let mut at = 0usize;
@@ -396,12 +420,15 @@ impl<A: Allocator + Clone> Table<A> {
     /// The row naming this crate version, if any (the table holds at most one per crate
     /// version: [`Table::read`]'s caller keeps that by review of a small file).
     pub fn find<B: Allocator>(&self, name: &str, version: &Version<B>) -> Option<&Row<A>> {
-        self.rows.iter().find(|row| row.applies(name, version))
+        self.rows.iter().find(|row| row.files.is_empty() || row.applies(name, version))
     }
 
     /// [`Table::find`] by a lock's version text; a version that does not parse names no row
     /// (a lock's versions always parse).
     pub fn find_text(&self, name: &str, version: &str) -> Option<&Row<A>> {
+        if let Some(refused) = self.rows.as_slice().first().filter(|row| row.files.is_empty()) {
+            return Some(refused);
+        }
         if !self.rows.iter().any(|row| row.name.as_str() == name) {
             return None;
         }
@@ -426,12 +453,28 @@ impl<A: Allocator + Clone> Table<A> {
         out
     }
 
-    /// The checked-in table, [`TABLE`]. Its reading is a test (`tests::synstructure_seven_sites`),
-    /// so a refusal here is a tree whose own data is broken: it panics naming the row.
+    /// The checked-in table, [`TABLE`]. This infallible API must not turn corrupt built-in
+    /// data into an empty correction set. Retain the cause in a no-files row (impossible
+    /// in a validated table), so every lookup gets a distinct pin and fails [`Row::check`].
     pub fn checked_in(alloc: A) -> Table<A> {
-        match Table::read(TABLE, Cpu::BASELINE, alloc) {
+        match Table::read(TABLE, Cpu::BASELINE, alloc.clone()) {
             Ok(table) => table,
-            Err(error) => panic!("{error}"),
+            Err(error) => {
+                let mut rows = Vec::new_in(alloc.clone());
+                rows.push(Row {
+                    name: String::from_str_in("invalid correction table", alloc.clone()),
+                    versions: VersionReq::star_in(alloc.clone()),
+                    files: Vec::new_in(alloc.clone()),
+                    find: String::new_in(alloc.clone()),
+                    replace: String::new_in(alloc.clone()),
+                    reason: String::new_in(alloc.clone()),
+                    decision: alloc_text(&error, alloc.clone()),
+                    upstream: String::new_in(alloc.clone()),
+                    issue: String::new_in(alloc.clone()),
+                    digests: Vec::new_in(alloc),
+                });
+                Table { rows }
+            }
         }
     }
 }
@@ -446,7 +489,7 @@ fn alloc_text<A: Allocator + Clone>(what: &dyn fmt::Display, alloc: A) -> String
     }
     let mut out = String::new_in(alloc);
     // Writing into a string cannot fail.
-    fmt::write(&mut Into(&mut out), format_args!("{what}")).expect("string writes are infallible");
+    let _ = fmt::write(&mut Into(&mut out), format_args!("{what}"));
     out
 }
 

@@ -39,7 +39,7 @@ use blaze_ids::ContentId;
 use blaze_ids::fuse::Fuse8;
 use blaze_hex::Hex;
 use blaze_keyed::store::{ENTRY, FOOTER, HEADER, SEGMENT_MOST};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, TextHead, Vec};
 
 use crate::trust::{Ledger, PublicKey};
 use crate::wire::{id_at, key_at, sig_at, u32_at, u64_at};
@@ -107,15 +107,11 @@ pub enum Object {
 /// An object's name: `head`, or a prefix and 64 lowercase hex digits. At most 73 bytes, every one
 /// of `[a-z0-9-]`, so it never holds a `/`, a `.` or anything else a path could be made of.
 #[derive(Clone, Copy)]
-pub struct Name {
-    bytes: [u8; 73],
-    len: u8,
-}
+pub struct Name(TextHead<{ "manifest-".len() + 64 }>);
 
 impl Name {
     pub fn as_str(&self) -> &str {
-        // Every byte was written from ASCII below.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("an object's name is ASCII")
+        self.0.kept()
     }
 }
 
@@ -127,28 +123,17 @@ impl fmt::Display for Name {
 
 impl Object {
     pub fn name(&self) -> Name {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut bytes = [0u8; 73];
-        let (prefix, digest): (&[u8], Option<&ContentId>) = match self {
-            Object::Head => (b"head", None),
-            Object::Prefix => (b"prefix", None),
-            Object::Manifest(id) => (b"manifest-", Some(id)),
-            Object::Segment(id) => (b"seg-", Some(id)),
-            Object::SegmentWire(id) => (b"segz-", Some(id)),
-            Object::Summary(id) => (b"sum-", Some(id)),
-            Object::Index(id) => (b"idx-", Some(id)),
-            Object::PackIndex(id) => (b"pack-", Some(id)),
+        let (prefix, digest) = match self {
+            Object::Head => return Name(TextHead::of("head")),
+            Object::Prefix => return Name(TextHead::of("prefix")),
+            Object::Manifest(id) => ("manifest-", id),
+            Object::Segment(id) => ("seg-", id),
+            Object::SegmentWire(id) => ("segz-", id),
+            Object::Summary(id) => ("sum-", id),
+            Object::Index(id) => ("idx-", id),
+            Object::PackIndex(id) => ("pack-", id),
         };
-        bytes[..prefix.len()].copy_from_slice(prefix);
-        let mut len = prefix.len();
-        if let Some(id) = digest {
-            for byte in id.0 {
-                bytes[len] = HEX[usize::from(byte >> 4)];
-                bytes[len + 1] = HEX[usize::from(byte & 15)];
-                len += 2;
-            }
-        }
-        Name { bytes, len: len as u8 }
+        Name(TextHead::shown(&format_args!("{prefix}{}", Hex(&digest.0))))
     }
 }
 
@@ -389,10 +374,12 @@ impl Row {
 }
 
 /// A manifest's bytes: `rows` sorted by segment, each once.
-/// Panics if the row count exceeds the wire field.
-pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], out: &mut Vec<u8, Alloc<'_>>) {
-    let count = u32::try_from(rows.len()).expect("manifest row count exceeds u32");
+pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
     out.clear();
+    if rows.len() > ROWS_MOST as usize {
+        return Err("manifest exceeds the row limit");
+    }
+    let count = rows.len() as u32;
     out.extend_from_slice(&MANIFEST_MAGIC);
     out.extend_from_slice(&FORMAT.to_le_bytes());
     out.extend_from_slice(&namespace.0.to_le_bytes());
@@ -402,6 +389,7 @@ pub fn encode_manifest(namespace: Namespace, generation: u64, rows: &[Row], out:
     for row in rows {
         row.encode_into(out);
     }
+    Ok(())
 }
 
 /// The rows of the manifest `head` names, its bytes checked against the head's digest first.
@@ -433,9 +421,15 @@ pub fn decode_manifest(bytes: &[u8], head: &Head, into: &mut Vec<Row, Alloc<'_>>
         return Err(Refused::Malformed { object, what: "manifest generation differs from its head", at: 24 });
     }
     let mut decoded = Vec::<Row, _>::with_capacity_in(rows as usize, *into.allocator());
+    // Even when fetched separately, the retained summaries must fit a published prefix.
+    let mut total = HEAD_LEN as u64 + head.manifest_len;
     for i in 0..rows as usize {
         let at = MANIFEST_HEADER + i * ROW;
         let row = Row::decode(object, &bytes[at..at + ROW], at as u64)?;
+        total += row.summary_len;
+        if total > PREFIX_MOST {
+            return Err(Refused::TooLarge { object, what: "the complete prefix", len: total, most: PREFIX_MOST });
+        }
         if decoded.as_slice().last().is_some_and(|last| last.segment >= row.segment) {
             return Err(Refused::Malformed { object, what: "its rows are not sorted by segment, each once", at: at as u64 });
         }
@@ -455,23 +449,34 @@ pub struct Summary<'a> {
 
 /// The first eight bytes of a key, as the filter holds it.
 pub fn filter_word(key: &ContentId) -> u64 {
-    u64::from_le_bytes(key.0[0..8].try_into().expect("8 bytes"))
+    u64_at(&key.0, 0)
 }
 
 /// A summary's bytes for the segment `segment` of `entries` (each its key), cut in pages of
 /// `page_entries`, whose page digests are `pages`. The filter is built in `out`'s allocator.
-/// Panics if a count or the encoded filter length exceeds its wire field.
-pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32, pages: &[ContentId], out: &mut Vec<u8, Alloc<'_>>) {
-    let records = u32::try_from(keys.len()).expect("summary record count exceeds u32");
-    let page_count = u32::try_from(pages.len()).expect("summary page count exceeds u32");
+pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32, pages: &[ContentId], out: &mut Vec<u8, Alloc<'_>>) -> Result<(), &'static str> {
+    out.clear();
+    if keys.len() > COUNT_MOST as usize || !(1..=PAGE_ENTRIES_MOST).contains(&page_entries)
+        || pages.len() != keys.len().div_ceil(page_entries as usize)
+    {
+        return Err("invalid summary record or page count");
+    }
+    let records = keys.len() as u32;
+    let page_count = pages.len() as u32;
+    let fences = u64::from(page_count) * FENCE as u64;
+    if SUMMARY_HEADER as u64 + fences > SUMMARY_MOST {
+        return Err("summary fences exceed the reader limit");
+    }
     let alloc = *out.allocator();
     let filter = (!keys.is_empty()).then(|| {
         let words = Vec::from_iter_in(keys.iter().map(filter_word), alloc);
         Fuse8::of_in(&words, alloc)
     });
     let filter_len = u32::try_from(filter.as_ref().map_or(0, |filter| filter.encoded_len()))
-        .expect("summary filter length exceeds u32");
-    out.clear();
+        .map_err(|_| "summary filter length exceeds u32")?;
+    if (SUMMARY_HEADER as u64 + u64::from(filter_len)).next_multiple_of(8) + fences > SUMMARY_MOST {
+        return Err("summary exceeds the reader limit");
+    }
     out.extend_from_slice(&SUMMARY_MAGIC);
     out.extend_from_slice(&FORMAT.to_le_bytes());
     out.extend_from_slice(&segment.0);
@@ -484,10 +489,11 @@ pub fn encode_summary(segment: ContentId, keys: &[ContentId], page_entries: u32,
         filter.encode_into(out);
     }
     out.resize(out.len().next_multiple_of(8), 0);
-    for (page, digest) in pages.iter().enumerate() {
-        out.extend_from_slice(&keys[page * page_entries as usize].0);
+    for (first, digest) in keys.iter().step_by(page_entries as usize).zip(pages) {
+        out.extend_from_slice(&first.0);
         out.extend_from_slice(&digest.0);
     }
+    Ok(())
 }
 
 impl<'a> Summary<'a> {
@@ -524,7 +530,7 @@ impl<'a> Summary<'a> {
         let filter = match (row.count, filter_len) {
             (0, 0) => None,
             (0, _) | (_, 0) => return Err(bad("a filter for no records, or none for some", 52)),
-            _ => Some(Fuse8::decode_in(&bytes[SUMMARY_HEADER..SUMMARY_HEADER + filter_len as usize], alloc).map_err(|why| bad(why.what(), SUMMARY_HEADER as u64))?),
+            (1.., 1..) => Some(Fuse8::decode_in(&bytes[SUMMARY_HEADER..SUMMARY_HEADER + filter_len as usize], alloc).map_err(|why| bad(why.what(), SUMMARY_HEADER as u64))?),
         };
         let fences = &bytes[fences_at as usize..];
         for page in 1..row.pages as usize {
@@ -558,14 +564,15 @@ impl<'a> Summary<'a> {
         (lo > 0).then(|| (lo - 1) as u32)
     }
 
-    pub fn page_digest(&self, page: u32) -> ContentId {
-        id_at(&self.fences, page as usize * FENCE + 32)
+    pub fn page_digest(&self, page: u32) -> Option<ContentId> {
+        (u64::from(page) < (self.fences.len() / FENCE) as u64)
+            .then(|| id_at(&self.fences, page as usize * FENCE + 32))
     }
 
     /// Validate the signed search order once, before caching a page for binary seeks.
     pub(super) fn check_page(&self, row: &Row, page: u32, bytes: &[u8]) -> Result<(), Refused> {
         let object = Object::Index(row.segment);
-        if page_digest(bytes) != self.page_digest(page) {
+        if Some(page_digest(bytes)) != self.page_digest(page) {
             return Err(Refused::Digest { object });
         }
         let fence = page as usize * FENCE;

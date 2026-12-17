@@ -18,7 +18,7 @@ use blaze_own::{Alloc, Vec as OutputVec};
 use crate::{
     ErrorKind, GitError, GitFile,
     guarded::{Scratch, Text, guard},
-    pack_write::{PackWriteOpts, unpack_pack_into_store, write_pack_from_store_planted, write_pack_index_v2},
+    pack_write::{MAX_PACK, PackWriteOpts, unpack_pack_into_store, write_pack_from_store_planted, write_pack_index_v2},
     refs::{HeadFile, packed_record, parse_head, parse_loose_ref, valid_ref_name},
     slab::{
         SlabCompression, SlabWriter, build_commit_graph_from_store, encode_reftable,
@@ -65,8 +65,9 @@ impl<'a> InfectBuilder<'a> {
     /// Ingests one loose `.git/objects/<aa>/<bb...>` file, verifying its zlib stream and SHA-1 OID.
     pub fn feed_loose_object(&mut self, oid: Oid, compressed_bytes: &[u8]) -> Result<(), GitError> {
         let mut whole = OutputVec::new_in(self.alloc);
+        let most = self.limits.most_object.min(MAX_PACK.most_object);
         let (kind, body_start) =
-            git_store::loose(compressed_bytes, &oid, self.limits.most_object, self.alloc, &mut whole)
+            git_store::loose(compressed_bytes, &oid, most, self.alloc, &mut whole)
                 .map_err(|(at, why)| GitError {
                     file: GitFile::LooseObject(oid),
                     at,
@@ -121,6 +122,9 @@ impl<'a> InfectBuilder<'a> {
                 can_peel = false;
             } else {
                 let (oid, name) = packed_record(line).ok_or_else(|| malformed(at))?;
+                if records.len() >= crate::Limits::SHIPPED.most_index_entries as usize {
+                    return Err(GitError { file: GitFile::PackedRefs, at, kind: ErrorKind::BudgetExceeded });
+                }
                 records.push_in((name, oid, at));
                 can_peel = true;
             }

@@ -7,8 +7,8 @@
 //!
 //! `kind` is `file`, `exec` (a file with any executable bit), `link` (a symlink, its bytes
 //! where it points) or `submodule` (a gitlink `0o160000`, its bytes its 20-byte pinned commit
-//! SHA-1). A path is `/`-separated UTF-8 with no empty, `.`, `..` or `.git` part, drive
-//! prefix, NUL, backslash or newline. Directories are not listed, and no path is
+//! SHA-1). A path is `/`-separated UTF-8 with no empty, `.`, `..`, `.git` or `.bgit` part, drive
+//! prefix, colon, NUL, backslash or newline. Directories are not listed, and no path is
 //! twice or both a file and a directory, compared by Unicode canonical caseless match, so that no
 //! listing written out on a case-insensitive file system (APFS, NTFS) puts a file under
 //! another file or a symlink. [`parse`] refuses all of it as [`listing`] does. A change to any
@@ -149,8 +149,61 @@ impl From<ParseProblem> for TreeRefused {
     }
 }
 
+pub(crate) fn metadata_part(part: &str) -> bool {
+    let part = part.trim_end_matches([' ', '.']);
+    part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".bgit")
+}
+
+fn bad_part(part: &str) -> Option<&'static str> {
+    if metadata_part(part) {
+        return Some("names repository metadata");
+    }
+    // Win32 strips trailing dots/spaces and interprets a colon as a stream separator.
+    if part.contains(':') || part.ends_with([' ', '.']) {
+        return Some("has a nonportable Windows component");
+    }
+    None
+}
+
+pub(crate) fn bad_path(path: &str) -> Option<&'static str> {
+    tree::bad_path(path).or_else(|| path.split('/').find_map(bad_part))
+}
+
+// Bound both copies of the listing and the component index built by blaze-pack.
+const MAX_ENTRIES: usize = crate::unpack::Limits::REAL.pack.most_files as usize;
+const MAX_PATH: usize = crate::unpack::Limits::REAL.pack.most_path as usize;
+pub(crate) const MAX_PATH_BYTES: usize = 32 << 20;
+pub(crate) const MAX_COMPONENTS: usize = 2 << 20;
+
+fn check_paths<'p>(
+    paths: impl Iterator<Item = &'p str>,
+    refused: impl Fn(usize, &str, &'static str) -> TreeRefused,
+) -> Result<(), TreeRefused> {
+    let mut bytes = 0;
+    let mut components = 0;
+    for (at, path) in paths.enumerate() {
+        if at >= MAX_ENTRIES || path.len() > MAX_PATH {
+            return Err(refused(at, path, "exceeds the tree entry or path limit"));
+        }
+        bytes += path.len();
+        for part in path.split('/') {
+            if let Some(why) = bad_part(part) {
+                return Err(refused(at, path, why));
+            }
+            components += 1;
+        }
+        if bytes > MAX_PATH_BYTES || components > MAX_COMPONENTS {
+            return Err(refused(at, path, "exceeds the tree path index limit"));
+        }
+    }
+    Ok(())
+}
+
 /// The listing of `entries`, sorted in place by path first.
 pub fn listing(entries: &mut [Entry]) -> Result<Vec<u8>, TreeRefused> {
+    check_paths(entries.iter().map(|entry| entry.path.as_str()), |_, path, why| {
+        TreeProblem::Path { path: blaze_pack::Cut::of(path.as_bytes()), why }.into()
+    })?;
     entries.sort_unstable_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     let mut borrowed = tree_buffer("tree entries", entries.len())?;
     for entry in entries.iter() {
@@ -171,6 +224,16 @@ pub fn listing(entries: &mut [Entry]) -> Result<Vec<u8>, TreeRefused> {
 
 /// The entries of a listing [`listing`] wrote, in its order; anything else is refused.
 pub fn parse(bytes: &[u8]) -> Result<Vec<Entry>, TreeRefused> {
+    // At most 97 non-path bytes per row (kind, hex, length, spaces and newline).
+    if bytes.len() > tree::HEADER.len() + MAX_PATH_BYTES + 97 * MAX_ENTRIES {
+        return Err(TreeRefused::Line { line: 0, why: "exceeds the tree listing limit" });
+    }
+    let body = bytes.strip_prefix(tree::HEADER.as_bytes()).ok_or(TreeRefused::NoHeader)?;
+    let text = core::str::from_utf8(body)
+        .map_err(|_| TreeRefused::Line { line: 0, why: "is not UTF-8" })?;
+    // A malformed row without three separators cannot yield an entry in parse_in.
+    let paths = text.split_terminator('\n').map(|row| row.splitn(4, ' ').nth(3).unwrap_or(""));
+    check_paths(paths, |at, _, why| TreeRefused::Line { line: at + 2, why })?;
     let mut entries = tree_buffer::<Entry>("tree entries", 0)?;
     // Give pack the same global allocator as the entry buffer, including in no_std builds.
     let erased = Erased::new(*entries.allocator());

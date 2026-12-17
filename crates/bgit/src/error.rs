@@ -241,6 +241,11 @@ pub(crate) fn git_err(op: GitOp) -> impl FnOnce(GitError) -> io::Error {
 
 /// Removes `path`, where "already absent" is the normal answer; every other error propagates.
 pub(crate) fn remove_file_if_present(path: &Path, op: FsOp) -> io::Result<()> {
+    // Unlinking a symlink is safe, following one in a parent directory is not.
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid file path: {}", path.display()))
+    })?;
+    crate::check_dir(parent).map_err(io::Error::other)?;
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-git",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4027,
+  "wave": 6,
+  "last_pr": 4105,
   "fixed": [
     {
       "pr": 3938,
@@ -62,6 +62,39 @@
         "crates/blaze-git/src/wire.rs",
         "crates/blaze-git/src/worktree.rs"
       ]
+    },
+    {
+      "pr": 4105,
+      "lane": "H194",
+      "severity": "P0",
+      "summary": "Harden canonical path/symlink/ref containment, OFS_DELTA/REF_DELTA cycle and depth caps, bounded pre-allocations, and mandatory digest verification",
+      "mechanism": "Unified canonical path/component validation in lib.rs (rejecting .., backslashes, drive/UNC prefixes, NUL, .git/.bgit, and symlink/non-regular .gitmodules while allowing regular .gitmodules); enforced symlink containment, rename destination checks, and bounded traversal in vfs.rs, merkle_vfs.rs, nfs3.rs, merge.rs, objects.rs, worktree.rs, and ignore.rs; enforced OFS_DELTA/REF_DELTA cycle detection, depth/output budgets, bounded reservations, and decompression limits across pack_write.rs, machine.rs, guarded.rs, infect.rs, index.rs, commit_graph.rs, wire.rs, and ssh_sign.rs; required index SHA-1 and verified object reads in storage.rs, merkle.rs, slab.rs, and wal.rs; confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards.",
+      "files": [
+        "crates/blaze-git/src/commit_graph.rs",
+        "crates/blaze-git/src/engine_tests.rs",
+        "crates/blaze-git/src/guarded.rs",
+        "crates/blaze-git/src/ignore.rs",
+        "crates/blaze-git/src/index.rs",
+        "crates/blaze-git/src/infect.rs",
+        "crates/blaze-git/src/lib.rs",
+        "crates/blaze-git/src/machine.rs",
+        "crates/blaze-git/src/merge.rs",
+        "crates/blaze-git/src/merkle.rs",
+        "crates/blaze-git/src/merkle_tests.rs",
+        "crates/blaze-git/src/merkle_vfs.rs",
+        "crates/blaze-git/src/nfs3.rs",
+        "crates/blaze-git/src/objects.rs",
+        "crates/blaze-git/src/pack_write.rs",
+        "crates/blaze-git/src/refs.rs",
+        "crates/blaze-git/src/slab.rs",
+        "crates/blaze-git/src/ssh_sign.rs",
+        "crates/blaze-git/src/storage.rs",
+        "crates/blaze-git/src/tests.rs",
+        "crates/blaze-git/src/vfs.rs",
+        "crates/blaze-git/src/wal.rs",
+        "crates/blaze-git/src/wire.rs",
+        "crates/blaze-git/src/worktree.rs"
+      ]
     }
   ],
   "open": [
@@ -83,6 +116,7 @@
     "Wave-2 hardening closed OID/digest/CRC verification, WAL slab-ID reuse, VFS/NFSv3 invariants, wire/commit-graph edge cases, and quadratic scans across 25 source files (#3938).",
     "H102 cross-crate seam audit across (blaze-git, bgit, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero P0/P1 mismatches (#3959).",
     "Only P2 scalar-reduction deduplication (ssh_sign.rs -> blaze-ed25519) remains open.",
-    "H171 production panic-free untrusted-input sweep hardened 16 production files and confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027)."
+    "H171 production panic-free untrusted-input sweep hardened 16 production files and confirmed #![forbid(unsafe_code)], zero production unwrap/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
+    "H194 path/symlink/ref containment, delta-chain/decompression/allocation bounding, and digest-integrity sweep hardened 24 files and confirmed #![forbid(unsafe_code)], zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
   ]
 }

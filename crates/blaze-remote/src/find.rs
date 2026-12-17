@@ -247,7 +247,7 @@ impl<'a> Find<'a> {
                 other => Err(failed(self.root_object, other)),
             },
             Asking::Keys(serial) => {
-                let object = name::keys(self.namespace, serial).expect("a namespace already named");
+                let object = name::keys(self.namespace, serial).map_err(|why| Refusal::new(&self.root_object, None, Why::Name(why)))?;
                 match reply {
                     Reply::Got { bytes, .. } => {
                         trusted.take_named_list(&object, self.namespace, serial, &bytes, ledger)?;
@@ -330,13 +330,13 @@ impl<'a> Find<'a> {
                     // A key list is checked once a process: the one held is used while it is the
                     // one the root names or a newer one (which decides revocations).
                     if trusted.list(self.namespace).is_none_or(|it| it.serial < serial) {
-                        let name = name::keys(self.namespace, serial).expect("a namespace already named");
+                        let name = name::keys(self.namespace, serial).map_err(|why| Refusal::new(&self.root_object, None, Why::Name(why)))?;
                         self.pending.ask(out, now, Op::Get { name, range: None, most: crate::trust::KEY_LIST_MOST }, Asking::Keys(serial));
                         return Ok(None);
                     }
                 }
                 Phase::Keys => {
-                    let seen = self.seen.as_ref().expect("a root");
+                    let seen = self.seen.as_ref().ok_or(Failure::Misused(Misuse::RootAnswerStalled))?;
                     self.authorize_root(seen, trusted)?;
                     for run in &seen.root.runs {
                         if run.generation > seen.root.generation {
@@ -373,7 +373,7 @@ impl<'a> Find<'a> {
                     }
                 }
                 Phase::Heads => {
-                    let seen = self.seen.as_ref().expect("a root");
+                    let seen = self.seen.as_ref().ok_or(Failure::Misused(Misuse::RootAnswerStalled))?;
                     self.phase = Phase::Blocks;
                     let mut wanted: BTreeMap<ContentId, (ShardRef, BTreeSet<usize, Alloc<'a>>), Alloc<'a>> = BTreeMap::new_in(alloc);
                     for key in self.open_keys(seen, cache) {
@@ -417,17 +417,17 @@ impl<'a> Find<'a> {
                 }
                 Phase::Blocks => {
                     // The caller can replace authority between steps, even during block reads.
-                    self.authorize_root(self.seen.as_ref().expect("a root"), trusted)?;
-                    return self.answer(cache).map(Some);
+                    let seen = self.seen.as_ref().ok_or(Failure::Misused(Misuse::RootAnswerStalled))?;
+                    self.authorize_root(seen, trusted)?;
+                    return self.answer(seen, cache).map(Some);
                 }
             }
         }
     }
 
-    fn answer(&mut self, cache: &mut Cache<'a>) -> Result<Answer<'a>, Failure<'a>> {
+    fn answer(&self, seen: &RootSeen<'a>, cache: &mut Cache<'a>) -> Result<Answer<'a>, Failure<'a>> {
         let alloc = self.alloc;
-        let seen = self.seen.clone().expect("a root");
-        let open = self.open_keys(&seen, cache);
+        let open = self.open_keys(seen, cache);
         let mut found = Vec::new_in(alloc);
         let mut absent = Vec::new_in(alloc);
         for key in open {
@@ -443,6 +443,11 @@ impl<'a> Find<'a> {
                 let entries = cache.blocks.get(&(shard.digest, b)).ok_or_else(|| {
                     Refusal::new(&self.root_object, None, Why::Malformed("missing shard block during lookup"))
                 })?;
+                if let Some(limit) = run.covers(i).1 {
+                    if entries.last().is_some_and(|entry| entry.key >= limit) || head.blocks.last().is_some_and(|block| block.0 >= limit) {
+                        return Err(Refusal::new(&self.root_object, None, Why::Malformed("overlapping shards in a run")).into());
+                    }
+                }
                 let hit_at = entries.binary_search_by(|it| it.key.cmp(&key)).map(|at| entries[at]);
                 cache.touch_block((shard.digest, b));
                 if let Ok(entry) = hit_at {
@@ -460,7 +465,7 @@ impl<'a> Find<'a> {
             *cached = (seen.digest, BTreeSet::new_in(alloc));
         }
         cached.1.extend(absent);
-        Ok(Answer { root: Some(seen), found })
+        Ok(Answer { root: Some(seen.clone()), found })
     }
 
     /// One step, over the caller's key lists, cache and ledger: the machine's step with what it

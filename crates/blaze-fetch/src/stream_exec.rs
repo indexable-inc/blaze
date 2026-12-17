@@ -68,6 +68,9 @@ pub const MAX_CHUNKS: u32 = 65_536;
 /// Upper bound on lazy function slots in one `BZST01` binary header (rule 18).
 pub const MAX_SLOTS: u32 = 262_144;
 
+// Full in-memory packing has a tighter budget than incremental execution.
+const MAX_PACKED_PAYLOAD_BYTES: usize = 512 * 1024 * 1024;
+
 /// Maximum UTF-8 byte length for package, binary, or target identifiers (rule 18).
 pub const MAX_IDENT_BYTES: usize = 96;
 
@@ -326,15 +329,9 @@ impl PgoSpinePlanner {
         if slots.is_empty() {
             return Err(StreamExecError::EmptyBundle);
         }
-        let slot_count_u32 = u32::try_from(slots.len()).map_err(|_| StreamExecError::TooManySlots {
-            count: slots.len(),
-            max: MAX_SLOTS,
-        })?;
-        if slot_count_u32 > MAX_SLOTS {
-            return Err(StreamExecError::TooManySlots {
-                count: slots.len(),
-                max: MAX_SLOTS,
-            });
+        let count = slots.len().max(profiles.len());
+        if !matches!(u32::try_from(count), Ok(n) if n <= MAX_SLOTS) {
+            return Err(StreamExecError::TooManySlots { count, max: MAX_SLOTS });
         }
 
         let mut seen_ids = LinearGuard::new(
@@ -1625,17 +1622,10 @@ fn pack_stream_bundle_ordered<'id>(
     if slots.is_empty() {
         return Err(StreamExecError::EmptyBundle);
     }
-    let slot_count_u32 = u32::try_from(slots.len()).map_err(|_| StreamExecError::TooManySlots {
-        count: slots.len(),
-        max: MAX_SLOTS,
-    })?;
-    if slot_count_u32 > MAX_SLOTS {
-        return Err(StreamExecError::TooManySlots {
-            count: slots.len(),
-            max: MAX_SLOTS,
-        });
+    let count = slots.len().max(startup_list.len()).max(pgo_weights.len());
+    if !matches!(u32::try_from(count), Ok(n) if n <= MAX_SLOTS) {
+        return Err(StreamExecError::TooManySlots { count, max: MAX_SLOTS });
     }
-
     let max_chunk_usize = usize::try_from(max_chunk_bytes).map_err(|_| {
         StreamExecError::InvalidChunkSize { byte_len: max_chunk_bytes, max: STREAM_CHUNK_SIZE }
     })?;
@@ -1683,6 +1673,7 @@ fn pack_stream_bundle_ordered<'id>(
         }
         total_payload_len = total_payload_len
             .checked_add(sp.bytes.len())
+            .filter(|&len| len <= MAX_PACKED_PAYLOAD_BYTES)
             .ok_or(StreamExecError::AllocFailure)?;
 
         let mut startup_order = u32::MAX;
@@ -2362,6 +2353,19 @@ fn verify_stream_header_inner<'id>(
         usize::try_from(chunk_count).map_err(|_| StreamExecError::AllocFailure)?;
     let slot_count_usize =
         usize::try_from(slot_count).map_err(|_| StreamExecError::AllocFailure)?;
+    let expected = chunk_count_usize.checked_mul(CHUNK_DESC_WIRE_SIZE)
+        .and_then(|n| n.checked_add(cur.pos))
+        .and_then(|n| slot_count_usize.checked_mul(SLOT_MAP_WIRE_SIZE)?.checked_add(n))
+        .ok_or(StreamExecError::InvalidHeader)?;
+    if header_bytes.len() < expected {
+        return Err(StreamExecError::InvalidHeaderLength {
+            actual: header_bytes.len(),
+            expected_min: expected,
+        });
+    }
+    if header_bytes.len() > expected {
+        return Err(StreamExecError::TrailingHeaderBytes { extra: header_bytes.len() - expected });
+    }
 
     let mut chunks = LinearGuard::new(
         CapVec::try_with_capacity(chunk_count_usize)
@@ -2394,7 +2398,7 @@ fn verify_stream_header_inner<'id>(
         if byte_len == 0 || byte_len > STREAM_CHUNK_SIZE {
             return Err(StreamExecError::InvalidChunkSize { byte_len, max: STREAM_CHUNK_SIZE });
         }
-        if byte_offset < prev_end {
+        if byte_offset != prev_end {
             return Err(StreamExecError::NonMonotonicChunkRange { chunk_id });
         }
         let next_end = byte_offset
@@ -2472,10 +2476,6 @@ fn verify_stream_header_inner<'id>(
         slots
             .try_push(SlotChunkMap { slot_id, chunk_id })
             .map_err(|_| StreamExecError::AllocFailure)?;
-    }
-
-    if cur.pos != header_bytes.len() {
-        return Err(StreamExecError::TrailingHeaderBytes { extra: header_bytes.len() - cur.pos });
     }
 
     // Recompute canonical BLAKE3 Merkle root and verify in constant time.
@@ -3090,6 +3090,11 @@ pub const MAX_BOOT_CHUNK_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 /// Compaction threshold for [`BootStreamDecoder`]'s sliding buffer so streaming stays O(1 chunk).
 const BOOT_DECODER_COMPACT_THRESHOLD: usize = 64 * 1024;
 
+// Allow one incomplete preamble plus a read containing an entire chunk frame.
+const MAX_BOOT_BUFFER_BYTES: usize = BOOT_DECODER_COMPACT_THRESHOLD
+    + 14 + MAX_BOOT_HEADER_BYTES + MAX_BOOT_ATTESTATION_BYTES
+    + 12 + MAX_BOOT_PROOF_BYTES + MAX_BOOT_CHUNK_PAYLOAD_BYTES;
+
 /// Encodes a [`MerkleProof`] into canonical little-endian bytes:
 /// `leaf_index(u32_le) | leaf_count(u32_le) | depth(u8) | siblings[0..depth]`.
 pub fn encode_merkle_proof(
@@ -3302,6 +3307,12 @@ impl<'id> BootStreamDecoder<'id> {
             return Ok(());
         }
         self.compact_if_needed();
+        if matches!(self.stage, BootDecodeStage::Finished)
+            || incoming.len() > MAX_BOOT_BUFFER_BYTES.saturating_sub(self.buf.len())
+        {
+            self.stage = BootDecodeStage::Failed;
+            return Err(StreamExecError::InvalidHeader);
+        }
         let erased = Erased::new(alloc.alloc());
         with alloc = erased.handle() {
             self.buf
@@ -3394,6 +3405,10 @@ impl<'id> BootStreamDecoder<'id> {
                     ]);
                     self.cursor = start + 4;
                     if chunk_id == BOOT_STREAM_EOF_CHUNK_ID {
+                        if avail != 4 {
+                            self.stage = BootDecodeStage::Failed;
+                            return Err(StreamExecError::InvalidHeader);
+                        }
                         self.stage = BootDecodeStage::Finished;
                         return Ok(Some(BootStreamEvent::EndOfStream));
                     }
@@ -3441,7 +3456,7 @@ impl<'id> BootStreamDecoder<'id> {
                         slice[proof_end + 3],
                     ]);
                     let payload_len = usize::try_from(payload_len_u32).unwrap_or(usize::MAX);
-                    if payload_len > MAX_BOOT_CHUNK_PAYLOAD_BYTES {
+                    if payload_len_u32 == 0 || payload_len_u32 > STREAM_CHUNK_SIZE {
                         self.stage = BootDecodeStage::Failed;
                         return Err(StreamExecError::InvalidHeader);
                     }

@@ -1305,14 +1305,20 @@ impl P2pMeshCore {
             {
                 return Err(self.reject_metadata(p_idx, slot_idx));
             }
-        } else if first + k > MAX_SLOT_RECORD_BYTES.div_ceil(sl)
-            || slot.stripes[..idx].iter().any(|s| {
-                s.stripe_data_slices != 0 && s.stripe_data_slices < slot.nominal_stripe_k
-            })
-            || (k < nominal && slot.stripes[idx + 1..].iter().any(|s| s.stripe_data_slices != 0))
-        {
-            // Only the final stripe may be short, even when parity precedes data.
-            return Err(self.reject_metadata(p_idx, slot_idx));
+        } else {
+            // Parity may arrive before the length. Its last slice must still
+            // start within both the policy limit and the fixed slot.
+            let limit = usize::try_from(self.policy.max_record_bytes())
+                .map_or(MAX_SLOT_RECORD_BYTES, |max| max.min(MAX_SLOT_RECORD_BYTES));
+            if first + k > limit.div_ceil(sl)
+                || slot.stripes[..idx].iter().any(|s| {
+                    s.stripe_data_slices != 0 && s.stripe_data_slices < slot.nominal_stripe_k
+                })
+                || (k < nominal && slot.stripes[idx + 1..].iter().any(|s| s.stripe_data_slices != 0))
+            {
+                // Only the final stripe may be short, even when parity precedes data.
+                return Err(self.reject_metadata(p_idx, slot_idx));
+            }
         }
 
         let slot = &mut self.slots[slot_idx];
@@ -1811,9 +1817,11 @@ impl P2pPeerResponder {
     }
 
     /// Computes `(num_stripes, this_stripe_k)` for `payload_len` at `stripe_id`.
+    /// Returns `None` for empty payloads, out-of-range stripes, or transfers
+    /// exceeding the mesh receiver's byte or stripe capacity.
     #[must_use]
     pub fn stripe_geometry(&self, payload_len: usize, stripe_id: u32) -> Option<(usize, u16)> {
-        if payload_len == 0 || u32::try_from(payload_len).is_err() {
+        if payload_len == 0 || payload_len > MAX_SLOT_RECORD_BYTES {
             return None;
         }
         let sl = usize::from(self.slice_len);
@@ -1821,7 +1829,7 @@ impl P2pPeerResponder {
         let total_slices = payload_len.div_ceil(sl);
         let num_stripes = total_slices.div_ceil(nominal_k);
         let s_idx = usize::try_from(stripe_id).ok()?;
-        if s_idx >= num_stripes {
+        if num_stripes > MAX_STRIPES_PER_SLOT || s_idx >= num_stripes {
             return None;
         }
         let first_slice = s_idx * nominal_k;

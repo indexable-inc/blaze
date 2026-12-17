@@ -34,7 +34,8 @@ pub(crate) fn cut_to<const N: usize>(text: &str) -> FixedString<N> {
         end -= 1;
     }
     let mut held = FixedString::new();
-    held.try_push_str(&text[..end]).expect("at most N bytes fit N");
+    // A fresh buffer has N bytes free and end only decreases from min(len, N).
+    let _ = held.try_push_str(&text[..end]);
     held
 }
 
@@ -55,11 +56,12 @@ impl ObjectName {
     }
 
     /// A name of validated parts: at most [`NAME_MOST`] bytes by the assertions above.
-    fn built(parts: fmt::Arguments<'_>) -> ObjectName {
+    fn built(parts: fmt::Arguments<'_>) -> Result<ObjectName, BadName> {
         let mut text = FixedString::new();
-        fmt::Write::write_fmt(&mut text, parts).expect("a name of validated parts fits NAME_MOST bytes");
+        fmt::Write::write_fmt(&mut text, parts)
+            .map_err(|_| BadName::of("object", text.as_str(), NameWhy::TooLong))?;
         let len = text.len();
-        ObjectName { text, len }
+        Ok(ObjectName { text, len })
     }
 
     pub fn as_str(&self) -> &str {
@@ -105,8 +107,10 @@ impl fmt::Debug for ObjectName {
 pub enum NameWhy {
     Empty,
     TooLong,
-    /// It starts with `.` (so it could be `.` or `..`).
+    /// It starts or ends with a dot.
     Dot,
+    /// A reserved Windows device name.
+    Reserved,
     /// It holds a byte outside `[0-9a-z._-]`.
     Byte { at: usize, byte: u8 },
     /// The local namespace, which never leaves this machine.
@@ -118,7 +122,8 @@ impl fmt::Display for NameWhy {
         match self {
             NameWhy::Empty => f.write_str("it is empty"),
             NameWhy::TooLong => f.write_str("it is too long"),
-            NameWhy::Dot => f.write_str("it starts with '.'"),
+            NameWhy::Dot => f.write_str("it starts or ends with '.'"),
+            NameWhy::Reserved => f.write_str("it names a reserved device"),
             NameWhy::Byte { at, byte } => write!(f, "it holds byte {byte:#04x} at {at}, outside [0-9a-z._-]"),
             NameWhy::Local => f.write_str("the local namespace never leaves this machine"),
         }
@@ -164,11 +169,14 @@ pub fn part(what: &'static str, name: &str) -> Result<(), BadName> {
     if name.len() > PART_MOST {
         return bad(NameWhy::TooLong);
     }
-    if name.starts_with('.') {
+    if name.starts_with('.') || name.ends_with('.') {
         return bad(NameWhy::Dot);
     }
     if let Some((at, &byte)) = name.as_bytes().iter().enumerate().find(|(_, b)| !(b.is_ascii_digit() || b.is_ascii_lowercase() || **b == b'.' || **b == b'_' || **b == b'-')) {
         return bad(NameWhy::Byte { at, byte });
+    }
+    if !valid_component(name.as_bytes()) {
+        return bad(NameWhy::Reserved);
     }
     Ok(())
 }
@@ -214,7 +222,7 @@ pub fn space(namespace: Namespace) -> Result<ObjectName, BadName> {
     if namespace == Namespace::LOCAL {
         return Err(BadName::of("namespace", "local", NameWhy::Local));
     }
-    Ok(if namespace == Namespace::PUBLIC { ObjectName::built(format_args!("public")) } else { ObjectName::built(format_args!("{:016x}", namespace.0)) })
+    if namespace == Namespace::PUBLIC { ObjectName::built(format_args!("public")) } else { ObjectName::built(format_args!("{:016x}", namespace.0)) }
 }
 
 /// The namespace a settings file names: `public`, or an organisation's name hashed as the
@@ -229,43 +237,65 @@ pub fn namespace_named(name: &str) -> Result<Namespace, BadName> {
 }
 
 fn under(namespace: Namespace, toolchain: &Toolchain) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/t/{}", space(namespace)?, toolchain.as_str())))
+    ObjectName::built(format_args!("{}/t/{}", space(namespace)?, toolchain.as_str()))
 }
 
 pub fn keys(namespace: Namespace, serial: u64) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/keys/{serial:016x}", space(namespace)?)))
+    ObjectName::built(format_args!("{}/keys/{serial:016x}", space(namespace)?))
 }
 
 pub fn segment(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/segments/{}", under(namespace, toolchain)?, hex(digest))))
+    ObjectName::built(format_args!("{}/segments/{}", under(namespace, toolchain)?, hex(digest)))
 }
 
 pub fn statement(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/segments/{}.statement", under(namespace, toolchain)?, hex(digest))))
+    ObjectName::built(format_args!("{}/segments/{}.statement", under(namespace, toolchain)?, hex(digest)))
 }
 
 pub fn shard(namespace: Namespace, toolchain: &Toolchain, generation: u64, digest: &ContentId) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/index/{generation:016x}/{}", under(namespace, toolchain)?, hex(digest))))
+    ObjectName::built(format_args!("{}/index/{generation:016x}/{}", under(namespace, toolchain)?, hex(digest)))
 }
 
 pub fn root(namespace: Namespace, toolchain: &Toolchain, name: &str) -> Result<ObjectName, BadName> {
     part("root", name)?;
-    Ok(ObjectName::built(format_args!("{}/roots/{name}", under(namespace, toolchain)?)))
+    ObjectName::built(format_args!("{}/roots/{name}", under(namespace, toolchain)?))
 }
 
 pub fn bundle(namespace: Namespace, toolchain: &Toolchain, target: &str, cfg: &str) -> Result<ObjectName, BadName> {
     part("target", target)?;
     part("cfg", cfg)?;
-    Ok(ObjectName::built(format_args!("{}/bundles/{target}/{cfg}", under(namespace, toolchain)?)))
+    ObjectName::built(format_args!("{}/bundles/{target}/{cfg}", under(namespace, toolchain)?))
 }
 
 pub(crate) fn bundle_sketch(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/bundle-sketches/{}", under(namespace, toolchain)?, hex(digest))))
+    ObjectName::built(format_args!("{}/bundle-sketches/{}", under(namespace, toolchain)?, hex(digest)))
 }
 
 /// The prefix of everything of one toolchain in a namespace: what expiry deletes.
 pub fn toolchain_prefix(namespace: Namespace, toolchain: &Toolchain) -> Result<ObjectName, BadName> {
-    Ok(ObjectName::built(format_args!("{}/", under(namespace, toolchain)?)))
+    ObjectName::built(format_args!("{}/", under(namespace, toolchain)?))
+}
+
+/// Portable component, including Windows' device names even when followed by an extension.
+pub(crate) fn valid_component(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || matches!(bytes.last(), Some(b'.' | b' '))
+        || bytes.eq_ignore_ascii_case(b".git") || bytes.eq_ignore_ascii_case(b".bgit")
+        || bytes.iter().any(|b| matches!(*b, 0..=31 | b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return false;
+    }
+    let stem = bytes.split(|&b| b == b'.').next().unwrap_or_default().trim_ascii_end();
+    if [b"con", b"prn", b"aux", b"nul"].iter().any(|name| stem.eq_ignore_ascii_case(*name)) {
+        return false;
+    }
+    // Windows also treats superscript ¹, ² and ³ as device numbers.
+    !matches!(stem, [prefix @ .., b'1'..=b'9'] | [prefix @ .., 0xc2, 0xb9 | 0xb2 | 0xb3]
+        if prefix.eq_ignore_ascii_case(b"com") || prefix.eq_ignore_ascii_case(b"lpt"))
+}
+
+#[cfg(feature = "sign")]
+pub(crate) fn valid_relative(path: &str) -> bool {
+    path.len() <= 32768 && path.split('/').all(|part| valid_component(part.as_bytes()))
 }
 
 /// Diagnostic names may contain arbitrary text. Only accept canonical object keys.
@@ -277,7 +307,7 @@ pub(crate) fn valid_object(name: &str) -> bool {
         && space.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         && space > "0000000000000001");
     namespace && name.len() <= NAME_MOST && tail.split('/').all(|part| {
-        !part.is_empty() && !part.starts_with('.')
+        !part.starts_with('.') && valid_component(part.as_bytes())
             && part.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || matches!(b, b'.' | b'_' | b'-'))
     })
 }

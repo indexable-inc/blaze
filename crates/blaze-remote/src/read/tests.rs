@@ -439,7 +439,7 @@ fn head_bytes<'a>(objects: &Objects<'a>) -> Vec<u8, Alloc<'a>> {
 fn a_manifest_needs_a_full_header_and_the_signed_generation() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut bytes = Vec::new_in(alloc);
-    form::encode_manifest(NS, 1, &[], &mut bytes);
+    assert!(form::encode_manifest(NS, 1, &[], &mut bytes).is_ok());
     for len in [0, form::MANIFEST_HEADER - 1, form::MANIFEST_HEADER] {
         let manifest = ContentId::of(form::MANIFEST_DOMAIN, &bytes[..len]);
         let head = Head { namespace: NS, generation: 2, manifest, manifest_len: len as u64, signer: PublicKey([0; 32]) };
@@ -544,6 +544,24 @@ fn a_manifest_claiming_too_many_rows_is_refused() {
     assert!(matches!(form::decode_manifest(&bytes, &head, &mut rows), Err(Refused::Digest { .. })));
 }
 
+#[test]
+fn summaries_fetched_separately_still_share_one_prefix_budget() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let rows = [1u8, 2].map(|id| Row {
+        segment: ContentId([id; 32]), len: 176, index_at: 128, count: 0, pages: 0,
+        page_entries: 8, summary: ContentId([0; 32]), summary_len: form::SUMMARY_MOST,
+        wire_len: crate::wire_segment::WIRE_MIN_LEN,
+    });
+    let mut bytes = Vec::new_in(alloc);
+    assert!(form::encode_manifest(NS, 1, &rows, &mut bytes).is_ok());
+    let head = Head {
+        namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, &bytes),
+        manifest_len: bytes.len() as u64, signer: PublicKey([0; 32]),
+    };
+    assert!(matches!(form::decode_manifest(&bytes, &head, &mut Vec::new_in(alloc)),
+        Err(Refused::TooLarge { most: form::PREFIX_MOST, .. })));
+}
+
 /// A summary whose filter length runs past its bytes is refused, not read past.
 #[test]
 fn a_summary_whose_lengths_disagree_is_refused() {
@@ -552,13 +570,17 @@ fn a_summary_whose_lengths_disagree_is_refused() {
     keys.sort_unstable();
     let digests = [ContentId([1; 32]), ContentId([2; 32]), ContentId([3; 32])];
     let mut bytes = Vec::new_in(alloc);
-    form::encode_summary(ContentId([5; 32]), &keys, 8, &digests, &mut bytes);
+    assert!(form::encode_summary(ContentId([5; 32]), &keys, 0, &digests, &mut bytes).is_err());
+    assert!(form::encode_summary(ContentId([5; 32]), &keys, 8, &digests[..2], &mut bytes).is_err());
+    assert!(form::encode_summary(ContentId([5; 32]), &keys, 8, &digests, &mut bytes).is_ok());
     let mut bad = Vec::from_slice_in(bytes.as_slice(), alloc);
     bad[52..56].copy_from_slice(&u32::MAX.to_le_bytes());
     let row = Row { segment: ContentId([5; 32]), len: 0, index_at: 0, count: 20, pages: 3, page_entries: 8, summary: ContentId::of(form::SUMMARY_DOMAIN, &bad), summary_len: bad.len() as u64, wire_len: 0 };
     assert!(matches!(Summary::decode(&bad, &row, alloc), Err(Refused::Malformed { .. })));
     let row = Row { summary: ContentId::of(form::SUMMARY_DOMAIN, &bytes), summary_len: bytes.len() as u64, ..row };
     let summary = Summary::decode(&bytes, &row, alloc).expect("the honest summary");
+    assert_eq!(summary.page_digest(u32::MAX), None);
+    assert_eq!(summary.page_digest(2), Some(digests[2]));
     for (i, k) in keys.iter().enumerate() {
         assert!(summary.may_hold(k));
         assert_eq!(summary.page_of(k), Some((i / 8) as u32));
@@ -597,14 +619,14 @@ fn previous_format_is_refused() {
     let erased = Erased::new(&arena);
     let alloc = erased.handle();
     let mut manifest_v1 = Vec::new_in(alloc);
-    form::encode_manifest(NS, 1, &[], &mut manifest_v1);
+    assert!(form::encode_manifest(NS, 1, &[], &mut manifest_v1).is_ok());
     manifest_v1.as_mut_slice()[4..8].copy_from_slice(&1u32.to_le_bytes());
     let mhead = Head { namespace: NS, generation: 1, manifest: ContentId::of(form::MANIFEST_DOMAIN, manifest_v1.as_slice()), manifest_len: manifest_v1.len() as u64, signer: signer.public() };
     let mut rows = Vec::new_in(alloc);
     assert!(matches!(form::decode_manifest(manifest_v1.as_slice(), &mhead, &mut rows), Err(Refused::Format { found: 1, wanted: form::FORMAT, .. })));
 
     let mut summary_v1 = Vec::new_in(alloc);
-    form::encode_summary(ContentId([5; 32]), &[], 8, &[], &mut summary_v1);
+    assert!(form::encode_summary(ContentId([5; 32]), &[], 8, &[], &mut summary_v1).is_ok());
     summary_v1.as_mut_slice()[4..8].copy_from_slice(&1u32.to_le_bytes());
     let row = Row {
         segment: ContentId([5; 32]),

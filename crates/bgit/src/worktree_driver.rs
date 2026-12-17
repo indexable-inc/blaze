@@ -50,6 +50,19 @@ use crate::{
 
 const WORKTREES_FILE: &str = "worktrees.bgwt";
 const MOST_WORKTREES: usize = 4_096;
+const MAX_REGISTRY_BYTES: u64 = 64 << 20;
+const MAX_BLOB_BYTES: u64 = 512 << 20;
+
+// Registry roots are absolute host paths. Only their leading slash is special.
+fn check_worktree_root(path: &Path) -> io::Result<()> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if !raw.strip_prefix(b"/").is_some_and(|rel| blaze_git::valid_entry_path(rel, 0o040000)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput, format!("invalid worktree root {}", path.display()),
+        ));
+    }
+    crate::check_dir(path).map_err(io::Error::other)
+}
 
 pub(crate) fn canonical_branch_ref(name: &str) -> String {
     if name.starts_with("refs/") { name.to_string() } else { format!("refs/heads/{name}") }
@@ -64,20 +77,25 @@ fn load_worktrees<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<Scratch<'a, WorktreeRecord<'a>>> {
     let path = bgit_dir.join(WORKTREES_FILE);
-    let bytes = match fs::read(&path) {
+    let bytes = match crate::read_bounded(&path, MAX_REGISTRY_BYTES) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Scratch::new_in(alloc)),
         Err(e) => return Err(fs_err(FsOp::ReadStateFile, &path)(e)),
     };
     let records = with alloc = alloc { decode_worktrees(&bytes, MOST_WORKTREES) }
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad worktrees.bgwt: {e}")))?;
+    let store_root = fs::canonicalize(bgit_dir)?;
     for r in records.iter() {
+        let root = Path::new(r.path.as_str());
         if !valid_ref_name(r.branch.as_str())
             || (!r.track_branch.is_empty() && !valid_ref_name(r.track_branch.as_str()))
-            || !Path::new(r.path.as_str()).is_absolute()
+            || !root.is_absolute()
+            || store_root.starts_with(root)
+            || root.starts_with(&store_root)
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad worktrees.bgwt ref or path"));
         }
+        check_worktree_root(root)?;
     }
     Ok(records)
 }
@@ -96,6 +114,9 @@ fn save_worktrees<'a>(
     alloc: Alloc<'a>,
 ) -> io::Result<()> {
     let buf = with alloc = alloc { encode_worktrees(records) };
+    if buf.is_empty() || buf.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "worktree registry too large"));
+    }
     let path = bgit_dir.join(WORKTREES_FILE);
     write_file_atomic(&path, buf.as_slice()).map_err(fs_err(FsOp::WriteStateFile, &path))
 }
@@ -172,6 +193,7 @@ fn cmd_wt_add<'a>(
         }
     };
 
+    crate::check_dir(&repo_dir).map_err(io::Error::other)?;
     let canon_repo = fs::canonicalize(&repo_dir)?;
     let mut store = open_or_infect(&canon_repo, alloc)?;
 
@@ -224,8 +246,10 @@ fn cmd_wt_add<'a>(
             existing.unwrap_or(base_oid)
         }
     };
+    crate::net_driver::validate_clone_destination(&wt_path_raw)?;
     fs::create_dir_all(&wt_path_raw)?;
     let canon_wt = fs::canonicalize(&wt_path_raw)?;
+    check_worktree_root(&canon_wt)?;
 
     if fs::read_dir(&canon_wt)?.next().transpose()?.is_some() {
         return Err(io::Error::new(
@@ -382,6 +406,7 @@ fn cmd_wt_watch<'a>(
         .unwrap_or(250)
         .clamp(50, 10_000);
 
+    crate::check_dir(&repo_dir).map_err(io::Error::other)?;
     let canon_repo = fs::canonicalize(&repo_dir)?;
     writeln!(
         io.out,
@@ -873,6 +898,7 @@ fn remove_worktree_folder<'a>(
         cmd_unmount_path(wt_path, force, out)?;
     }
     if wt_path.try_exists()? {
+        crate::check_dir(wt_path).map_err(io::Error::other)?;
         fs::remove_dir_all(wt_path)?;
         if let Some(parent) = wt_path.parent() {
             sync_directory(parent)?;
@@ -897,7 +923,8 @@ fn read_disk_file<'a>(wt_dir: &Path, rel: &str, alloc: Alloc<'a>) -> io::Result<
         let raw = target.as_os_str().as_encoded_bytes();
         Scratch::from_slice_in(raw, alloc)
     } else if meta.is_file() {
-        let raw = fs::read(&full).map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
+        let raw = crate::read_bounded(&full, MAX_BLOB_BYTES)
+            .map_err(fs_err(FsOp::ReadWorktreeFile, &full))?;
         Scratch::from_slice_in(&raw, alloc)
     } else {
         return Ok(None);
@@ -953,6 +980,8 @@ fn walk_worktree<'a>(
     mut visit: impl FnMut(String, u32, Oid) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut stack = vec![(root, String::new(), 0u16)];
+    // A small DAG can expand to many distinct paths in the deletion scan.
+    let mut remaining = 256usize << 20;
     let mut raw = Scratch::new_in(alloc);
     while let Some((tree, prefix, depth)) = stack.pop() {
         let kind = with alloc = alloc { store.read_object_into(&tree, &mut raw) }
@@ -963,6 +992,13 @@ fn walk_worktree<'a>(
         let mut iter = TreeIter::new(tree, &raw);
         while let Some(te) = iter.next_entry().map_err(|e| io::Error::other(format!("{e}")))? {
             let name = tree_entry_name(tree, te.name)?;
+            let path_len = prefix.len() + usize::from(!prefix.is_empty()) + name.len();
+            if path_len > 4096 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "worktree path too long"));
+            }
+            remaining = remaining.checked_sub(path_len + 64).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "worktree entry budget exceeded")
+            })?;
             let rel = if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") };
             if te.is_dir() {
                 if depth >= MergeOpts::DEFAULT.limits.most_tree_depth {
@@ -1020,6 +1056,7 @@ fn count_dirty_against_tree<'a>(
     let mut stack = vec![String::new()];
     while let Some(rel_dir) = stack.pop() {
         let full_dir = wt_dir.join(&rel_dir);
+        crate::check_dir(&full_dir).map_err(io::Error::other)?;
         let rd = fs::read_dir(&full_dir).map_err(fs_err(FsOp::ReadWorktreeFile, &full_dir))?;
         for entry in rd {
             let entry = entry.map_err(fs_err(FsOp::ReadWorktreeFile, &full_dir))?;
@@ -1047,7 +1084,8 @@ fn count_dirty_against_tree<'a>(
             } else if (mode & 0o170000) == 0o100000 && meta.is_file()
                 && ((mode & 0o111 != 0) == (meta.mode() & 0o111 != 0))
             {
-                fs::read(&path).map_err(fs_err(FsOp::ReadWorktreeFile, &path))?
+                crate::read_bounded(&path, MAX_BLOB_BYTES)
+                    .map_err(fs_err(FsOp::ReadWorktreeFile, &path))?
             } else {
                 dirty += 1;
                 continue;
@@ -1074,7 +1112,7 @@ pub(crate) fn install_git_worktree_hooks(repo_root: &Path) -> io::Result<()> {
 
     // No hook yet is the normal case; a hook that exists but cannot be read (or is not UTF-8)
     // must not be overwritten as if it were empty.
-    let existing = match fs::read_to_string(&hook_path) {
+    let existing = match crate::read_bounded_text(&hook_path, 8 << 20) {
         Ok(existing) => existing,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(fs_err(FsOp::ReadHook, &hook_path)(e)),
@@ -1175,7 +1213,8 @@ fn newest_git_ref_mtime(wt_git_dir: &Path, common_git_dir: &Path) -> io::Result<
     for rel in ["packed-refs", "refs", "refs/heads", "refs/tags", "refs/remotes"] {
         bump(&common_git_dir.join(rel))?;
     }
-    let raw = fs::read_to_string(&head_path).map_err(fs_err(FsOp::ReadStateFile, &head_path))?;
+    let raw = crate::read_bounded_text(&head_path, 64 << 10)
+        .map_err(fs_err(FsOp::ReadStateFile, &head_path))?;
     if let Some(sym) = raw.trim().strip_prefix("ref:") {
         let sym = sym.trim();
         if !valid_ref_name(sym) {
@@ -1188,6 +1227,7 @@ fn newest_git_ref_mtime(wt_git_dir: &Path, common_git_dir: &Path) -> io::Result<
         }
     }
     let remotes = common_git_dir.join("refs/remotes");
+    crate::check_dir(&remotes).map_err(io::Error::other)?;
     if remotes.try_exists()? {
         for entry in fs::read_dir(remotes)? {
             bump(&entry?.path())?;
@@ -1217,6 +1257,7 @@ fn ref_tree_fingerprint(repo_dir: &Path) -> io::Result<u64> {
         hash_file(&common.join("packed-refs"))?;
         let mut stack = vec![common.join("refs")];
         while let Some(dir) = stack.pop() {
+            crate::check_dir(&dir).map_err(io::Error::other)?;
             let rd = match fs::read_dir(&dir) {
                 Ok(rd) => rd,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

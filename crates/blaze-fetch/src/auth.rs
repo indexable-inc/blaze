@@ -785,6 +785,11 @@ pub fn resolve_credential(
     process: &mut impl CredentialProcess,
     alloc: Alloc<'_>,
 ) -> Result<ResolveOutcome, AuthError> {
+    if input.registry_name.len() > 4096 || input.index_url.len() > crate::index::request::MAX_URL_BYTES {
+        return Err(AuthError::InvalidConfig {
+            file: "registry", field: "name or index", why: "registry identifier exceeds size limit",
+        });
+    }
     let registry = fixed_truncate::<128>(input.registry_name);
     let env_token_var = registry_env_var_in(input.registry_name, "TOKEN", alloc);
     let env_token_fixed = fixed_truncate::<128>(env_token_var.as_str());
@@ -984,6 +989,11 @@ fn collect_providers(
     // `$CARGO_HOME/config.toml`. Cargo evaluates global-credential-providers from last to first.
     match env.get("CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS") {
         Ok(Some(raw)) => {
+            if raw.len() > MAX_CREDENTIALS_BYTES || raw.split(',').count() > MAX_PROVIDER_ARGS {
+                return Err(AuthError::InvalidConfig {
+                    file: "environment", field: "global-credential-providers", why: "provider list exceeds limit",
+                });
+            }
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 // Cargo allows comma- or whitespace-separated list in env (or single provider).
@@ -1054,6 +1064,11 @@ fn extract_global_providers(
                     why: "must be an array of provider strings",
                 });
             };
+            if list.len() > MAX_PROVIDER_ARGS {
+                return Err(AuthError::InvalidConfig {
+                    file, field: "global-credential-providers", why: "provider list exceeds limit",
+                });
+            }
             // Cargo evaluates `global-credential-providers` in reverse order (last wins).
             out.reserve(list.len());
             for s in list.iter().rev() {
@@ -1098,6 +1113,9 @@ fn parse_provider_str(
     field: &'static str,
     raw: &str,
 ) -> Result<ProviderSpec, AuthError> using alloc: Alloc<'_> {
+    if raw.len() > MAX_CREDENTIALS_BYTES {
+        return Err(AuthError::InvalidConfig { file, field, why: "credential provider exceeds size limit" });
+    }
     let mut parts = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     for token in raw.split_ascii_whitespace() {
         if parts.len() >= MAX_PROVIDER_ARGS {
@@ -1172,6 +1190,7 @@ fn run_provider(
         encode_credential_request_in(input.index_url, Some(input.registry_name), &mut stdin);
     }
     let extra_env = build_provider_env(input);
+    let most_bytes = input.max_process_output_bytes.min(MAX_PROCESS_OUTPUT_BYTES);
     let output = process
         .run(
             program,
@@ -1179,7 +1198,7 @@ fn run_provider(
             stdin.as_str().as_bytes(),
             &extra_env,
             input.process_timeout_ms,
-            input.max_process_output_bytes,
+            most_bytes,
         )
         .map_err(|failure| AuthError::ProcessFailed {
             registry: fixed_truncate(input.registry_name),
@@ -1187,6 +1206,13 @@ fn run_provider(
             failure,
         })?;
     let output = LinearGuard::new(output, |o| o.drop_with(alloc));
+    if output.stdout.len() > most_bytes {
+        return Err(AuthError::ProcessFailed {
+            registry: fixed_truncate(input.registry_name),
+            program: fixed_truncate(program),
+            failure: ProcessFailure::OutputTooLarge { most_bytes },
+        });
+    }
     if output.exit_code != 0 {
         return Err(AuthError::ProcessExitedNonZero {
             registry: fixed_truncate(input.registry_name),
@@ -1607,6 +1633,12 @@ impl<'t> TomlCursor<'t> {
             return Err(self.err(self.at));
         }
         self.at += 1;
+        // Each entry owns its expanded key. Bound repeated copies of a large table prefix.
+        if prefix.len() + parts.len() > 64
+            || prefix.iter().chain(parts.as_slice()).map(|p| p.as_str().len()).sum::<usize>() > 4096
+        {
+            return Err(self.err(self.at));
+        }
         Ok(clone_path(prefix, parts.as_slice()))
     }
 

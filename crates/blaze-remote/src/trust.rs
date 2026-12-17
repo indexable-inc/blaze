@@ -327,6 +327,12 @@ impl Refusal {
     }
 }
 
+impl From<BadName> for crate::bucket::Failure<'_> {
+    fn from(why: BadName) -> Self {
+        Self::Refused(Refusal::new(why.name.as_str(), None, Why::Name(why)))
+    }
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} refused", self.object)?;

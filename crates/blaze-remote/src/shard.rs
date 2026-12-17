@@ -124,13 +124,18 @@ fn blocks_of(count: usize) -> usize {
 
 /// A shard's whole length for `count` entries.
 pub fn shard_len(count: u32) -> usize {
-    head_len(count) + count as usize * ENTRY
+    head_len(count).saturating_add((count as usize).saturating_mul(ENTRY))
 }
 
 /// A shard of `entries` (sorted, distinct, 1 to [`SHARD_MOST`]): its digest and its bytes, in
 /// `alloc`.
-pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], alloc: Alloc<'a>) -> (ContentId, Vec<u8, Alloc<'a>>) {
-    assert!(!entries.is_empty() && entries.len() <= SHARD_MOST, "a shard holds 1 to {SHARD_MOST} entries");
+pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], alloc: Alloc<'a>) -> Result<(ContentId, Vec<u8, Alloc<'a>>), Why> {
+    if entries.is_empty() || entries.len() > SHARD_MOST {
+        return Err(Why::Malformed("a shard of no entries or too many"));
+    }
+    if entries.windows(2).any(|pair| pair[0].key >= pair[1].key) {
+        return Err(Why::Malformed("shard keys are not strictly sorted"));
+    }
     let blocks = blocks_of(entries.len());
     let mut body = Vec::with_capacity_in(entries.len() * ENTRY, alloc);
     for entry in entries {
@@ -149,7 +154,7 @@ pub fn encode<'a>(namespace: Namespace, generation: u64, entries: &[Entry], allo
     }
     let digest = ContentId::of(SHARD_DOMAIN, &out);
     out.extend_from_slice(&body);
-    (digest, out)
+    Ok((digest, out))
 }
 
 /// A shard's head, checked against the digest the root names.
@@ -369,9 +374,12 @@ impl<'a> Run<'a> {
     }
 
     /// The keys shard `i` covers: from its first key to the next shard's (exclusive), or to
-    /// the end.
+    /// the end. A missing shard covers an empty interval.
     pub fn covers(&self, i: usize) -> ([u8; 32], Option<[u8; 32]>) {
-        (self.shards[i].first, self.shards.get(i + 1).map(|it| it.first))
+        match self.shards.get(i) {
+            Some(shard) => (shard.first, self.shards.get(i + 1).map(|it| it.first)),
+            None => ([0; 32], Some([0; 32])),
+        }
     }
 }
 
@@ -440,10 +448,11 @@ impl<'a> Root<'a> {
         if u32_at(bytes, 44) != 0 {
             return Err(refuse(Why::Malformed("nonzero reserved root field")));
         }
-        if runs_n > RUNS_MOST {
+        let end = body - 32;
+        // Each run has a 16-byte header and at least one 72-byte reference.
+        if runs_n > RUNS_MOST || runs_n > (end - 80) / (16 + 72) {
             return Err(refuse(Why::Malformed("a root of more runs than a reader takes")));
         }
-        let end = body - 32;
         let mut at = 80;
         let mut runs = Vec::with_capacity_in(runs_n, alloc);
         for _ in 0..runs_n {

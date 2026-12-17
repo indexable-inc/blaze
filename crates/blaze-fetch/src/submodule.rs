@@ -105,6 +105,11 @@ pub fn submodules<'v, 'a>(view: &PackView<'v>, parent: &str, alloc: Alloc<'a>) -
         return Ok(out);
     }
     let Some(file) = view.find_entry(".gitmodules") else { return Ok(out) };
+    if !matches!(file.mode, Mode::File | Mode::Exec) {
+        return Err(SubmoduleRefused::Gitmodules(PackRefused::Form {
+            why: ".gitmodules must be a regular file",
+        }));
+    }
     if file.raw_len > MOST_GITMODULES {
         return Err(SubmoduleRefused::TooLarge { bytes: file.raw_len });
     }
@@ -144,6 +149,10 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
             out.push((path, url));
         }
     }
+    let bytes = u64::try_from(text.len()).unwrap_or(u64::MAX);
+    if bytes > MOST_GITMODULES {
+        return Err(SubmoduleRefused::TooLarge { bytes });
+    }
     let mut out = Vec::new_in(alloc);
     // In a submodule section: the path and the url it gave so far.
     let mut section: Option<(Option<&'t str>, Option<&'t str>)> = None;
@@ -173,7 +182,12 @@ pub fn gitmodules<'t, 'a>(text: &'t str, alloc: Alloc<'a>) -> Result<Vec<(&'t st
         let Some((path, url)) = section.as_mut() else { continue };
         let value = value_of(value).ok_or(bad.clone())?;
         let slot = match key.trim() {
-            key if key.eq_ignore_ascii_case("path") => path,
+            key if key.eq_ignore_ascii_case("path") => {
+                if crate::tree::bad_path(value).is_some() {
+                    return Err(bad);
+                }
+                path
+            }
             key if key.eq_ignore_ascii_case("url") => url,
             _ => continue,
         };
@@ -219,8 +233,11 @@ fn value_of(raw: &str) -> Option<&str> {
 pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
     let mut url = String::new_in(alloc);
     if !(written.starts_with("./") || written.starts_with("../")) {
+        if !repo_url(written) {
+            return None;
+        }
         url.push_str(written);
-        return repo_url(&url).then_some(url);
+        return Some(url);
     }
     let host_end = "https://".len() + parent.strip_prefix("https://")?.find('/')?;
     let mut base = parent.trim_end_matches('/');
@@ -238,6 +255,10 @@ pub fn resolve_url<'a>(parent: &str, written: &str, alloc: Alloc<'a>) -> Option<
         } else {
             break;
         }
+    }
+    // Match repo_url's bound before growing the output.
+    if base.len().checked_add(1)?.checked_add(rest.len())? > "https://".len() + 512 {
+        return None;
     }
     url.push_str(base);
     url.push_str("/");

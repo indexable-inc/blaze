@@ -14,7 +14,7 @@ use crate::bloom::{
     BLOOM_MIN_HASH_K, MAX_BLOOM_FRAGMENTS,
 };
 use crate::fec::{MAX_STRIPE_DATA_SLICES, PARITY_SLICE_COUNT};
-use crate::trust::MAX_NAMESPACE_LEN;
+use crate::trust::{MAX_NAMESPACE_LEN, validate_namespace};
 
 /// Outer 6-byte transport magic for Blaze's `IXTP01` UDP transport.
 pub const IXTP_MAGIC: [u8; 6] = *b"IXTP01";
@@ -531,17 +531,11 @@ pub(crate) fn validate_want_batch(f: &RecordWantBatchFrame<'_>) -> Result<(), Wi
     Ok(())
 }
 
-fn validate_statement_frame(f: &RecordStatementFrame<'_>) -> Result<(), WireError> {
-    if f.namespace.is_empty()
-        || f.namespace.len() > MAX_NAMESPACE_LEN
-        || core::str::from_utf8(f.namespace).is_err()
-    {
-        return Err(WireError::InvalidFieldValue {
-            field: "namespace_len",
-            value: u64::try_from(f.namespace.len()).unwrap_or(u64::MAX),
-        });
-    }
-    Ok(())
+fn validate_statement_frame(f: &RecordStatementFrame<'_>) -> Result<u16, WireError> {
+    validate_namespace(f.namespace).map(u16::from).map_err(|_| WireError::InvalidFieldValue {
+        field: "namespace_len",
+        value: u64::try_from(f.namespace.len()).unwrap_or(u64::MAX),
+    })
 }
 
 fn validate_stripe(
@@ -672,13 +666,7 @@ pub fn encode_frame(
             w.put_slice(f.digests_bytes)?;
         }
         Frame::RecordStatement(f) => {
-            validate_statement_frame(f)?;
-            let ns_len = u16::try_from(f.namespace.len()).map_err(|_| {
-                WireError::InvalidFieldValue {
-                    field: "namespace_len",
-                    value: u64::try_from(f.namespace.len()).unwrap_or(u64::MAX),
-                }
-            })?;
+            let ns_len = validate_statement_frame(f)?;
             w.put_u64(f.transfer_id)?;
             w.put_slice(&f.record_digest)?;
             w.put_u64(f.byte_len)?;

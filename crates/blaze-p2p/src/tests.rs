@@ -634,6 +634,38 @@ fn wire_all_frames_roundtrip_under_1200_mtu_and_adversarial_rejection() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn namespace_rules_match_across_policy_signing_and_wire() {
+    let key = Ed25519SigningKey::from_seed(&[0x11; 32]);
+    let mut msg = [0; MAX_STATEMENT_SIGNING_BYTES];
+    let mut packet = [0; MAX_UDP_PACKET_BYTES];
+    let mut statement = RecordStatementFrame {
+        transfer_id: 1,
+        record_digest: [0; 32],
+        byte_len: 1,
+        publisher_key: *key.public_key(),
+        ed25519_sig: [0; 64],
+        namespace: b"a/bc",
+    };
+    let len = encode_frame(1, &Frame::RecordStatement(statement), &mut packet)
+        .expect("canonical namespace");
+    for name in ["/abc", "abc/", "a//b", "a/..", "./ab", "a\\bc", "c:/b", "a/\0b", "a/ b"] {
+        assert!(matches!(
+            TrustedNamespacePolicy::new(name, &[*key.public_key()], 1),
+            Err(TrustError::InvalidNamespace)
+        ));
+        statement.namespace = name.as_bytes();
+        assert_eq!(
+            encode_signing_message_parts(name.as_bytes(), &[0; 32], 1, key.public_key(), &mut msg),
+            Err(TrustError::InvalidNamespace)
+        );
+        let mut scratch = [0; MAX_UDP_PACKET_BYTES];
+        assert!(encode_frame(1, &Frame::RecordStatement(statement), &mut scratch).is_err());
+        packet[len - 4..len].copy_from_slice(name.as_bytes());
+        assert!(matches!(decode_frame(&packet[..len]), Err(WireError::InvalidFieldValue { .. })));
+    }
+}
+
+#[test]
 fn trust_boundary_accepts_valid_and_refuses_all_attack_classes() {
     let pub_sk = Ed25519SigningKey::from_seed(&[0x11u8; 32]);
     let rogue_sk = Ed25519SigningKey::from_seed(&[0x22u8; 32]);
@@ -1721,6 +1753,11 @@ fn mesh_rejects_conflicting_duplicates_early_parity_and_bad_recovered_padding() 
     let stmt = make_signed_statement(&key, "test", &payload);
     let digest = stmt.record_digest;
     let peer = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 2);
+    let wide = P2pPeerResponder::new(1, SIM_SESSION_ID, 4, 1024);
+    assert_eq!(peer.stripe_geometry(32, 3), Some((4, 4)));
+    assert_eq!(peer.stripe_geometry(33, 0), None);
+    assert_eq!(wide.stripe_geometry(MAX_SLOT_RECORD_BYTES, 1), Some((2, 4)));
+    assert_eq!(wide.stripe_geometry(MAX_SLOT_RECORD_BYTES + 1, 0), None);
     let mut mesh = P2pMeshCore::new(&policy, MeshConfig::lan_default(9, SIM_SESSION_ID));
     let mut bloom = RecordBloom::new(
         BLOOM_FRAGMENT_MAX_BYTES, BLOOM_DEFAULT_HASH_K, 1, 1, *policy.namespace_hash(),
@@ -1739,6 +1776,14 @@ fn mesh_rejects_conflicting_duplicates_early_parity_and_bad_recovered_padding() 
         };
         transfer_id
     };
+    // The second stripe starts at the policy ceiling even before a length arrives.
+    let tid = start(&mut mesh, 0);
+    let n = wide.encode_parity_slice(tid, &digest, &[0; 4097], 1, 0, &mut pkt).expect("P");
+    assert!(matches!(
+        mesh.on_packet(1, &pkt[..n], 1, &mut out),
+        Err(MeshError::InconsistentTransferMetadata { .. })
+    ));
+    assert_eq!(mesh.active_slot_count(), 0);
     for (now, parity) in [(1, false), (4, true)] {
         let tid = start(&mut mesh, now);
         let n = if parity {

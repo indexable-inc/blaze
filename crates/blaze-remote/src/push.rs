@@ -201,13 +201,12 @@ impl<'p, 'a> Push<'p, 'a> {
     pub fn new(plan: Plan<'p, 'a>) -> Result<Push<'p, 'a>, Failure<'a>> {
         let Plan { namespace, root_name, tier, signer, key_list, mut trusted, segments, bundles, rebuilt, sample_per_1024, cas, now_s, ledger, alloc } = plan;
         let toolchain = trusted.toolchain.clone();
-        let bad = |it: BadName| refused(it.name.as_str(), None, Why::Name(it));
-        let root_object = name::root(namespace, &toolchain, root_name).map_err(bad)?;
+        let root_object = name::root(namespace, &toolchain, root_name)?;
         if tier == Tier::Fast && namespace == Namespace::PUBLIC {
             return Err(refused(&root_object, None, Why::Tier));
         }
         let list: KeyList<'a> = trusted.take_list("the key list to push", namespace, key_list, ledger)?.clone();
-        let keys_object = name::keys(namespace, list.serial).map_err(bad)?;
+        let keys_object = name::keys(namespace, list.serial)?;
         list.allows(&keys_object, &signer.public(), Roles::BUILD, now_s)?;
         list.allows(&keys_object, &signer.public(), Roles::ROOT, now_s)?;
 
@@ -215,11 +214,12 @@ impl<'p, 'a> Push<'p, 'a> {
         let mut entries = Vec::new_in(alloc);
         for (i, bytes) in segments.iter().copied().enumerate() {
             let mut object = FixedString::<48>::new();
-            write!(object, "segment {i} of this push").expect("a segment's place fits 48 bytes");
+            write!(object, "segment {i} of this push")
+                .map_err(|_| refused("this push", None, Why::Malformed("segment number too long")))?;
             let object = object.as_str();
             let read = segment::read(bytes, alloc, ledger).map_err(|why| refused(object, None, Why::Segment(why)))?;
             if read.namespace != namespace && !crate::planted(crate::Plant::SkipPrivacy) {
-                let object = name::segment(namespace, &toolchain, &read.segment.digest().0).map_err(bad)?;
+                let object = name::segment(namespace, &toolchain, &read.segment.digest().0)?;
                 return Err(refused(&object, None, Why::Private { segment: read.namespace.0, wanted: namespace.0 }));
             }
             let at = read.segment;
@@ -252,9 +252,12 @@ impl<'p, 'a> Push<'p, 'a> {
         }
         let mut outs = Vec::with_capacity_in(bundles.len(), alloc);
         for out in bundles {
-            let object = out.id.object(namespace).map_err(bad)?;
+            let object = out.id.object(namespace)?;
             if out.id.toolchain != toolchain {
                 return Err(refused(&object, None, Why::Toolchain));
+            }
+            if out.segments.len() > bundle::SEGMENTS_MOST {
+                return Err(refused(&object, None, Why::TooMany { count: out.segments.len() as u64, most: bundle::SEGMENTS_MOST as u64 }));
             }
             let mut refs = Vec::with_capacity_in(out.segments.len(), alloc);
             for digest in &out.segments {
@@ -322,20 +325,20 @@ impl<'p, 'a> Push<'p, 'a> {
         self
     }
 
-    fn seg_object(&self, i: usize) -> ObjectName {
-        name::segment(self.namespace, &self.toolchain, &self.segs[i].at.digest().0).expect("named in new")
+    fn seg_object(&self, i: usize) -> Result<ObjectName, BadName> {
+        name::segment(self.namespace, &self.toolchain, &self.segs[i].at.digest().0)
     }
 
-    fn statement_object(&self, i: usize) -> ObjectName {
-        name::statement(self.namespace, &self.toolchain, &self.segs[i].at.digest().0).expect("named in new")
+    fn statement_object(&self, i: usize) -> Result<ObjectName, BadName> {
+        name::statement(self.namespace, &self.toolchain, &self.segs[i].at.digest().0)
     }
 
-    fn shard_object(&self, generation: u64, digest: &ContentId) -> ObjectName {
-        name::shard(self.namespace, &self.toolchain, generation, digest).expect("named in new")
+    fn shard_object(&self, generation: u64, digest: &ContentId) -> Result<ObjectName, BadName> {
+        name::shard(self.namespace, &self.toolchain, generation, digest)
     }
 
-    fn keys_object(&self) -> ObjectName {
-        name::keys(self.namespace, self.key_serial).expect("named in new")
+    fn keys_object(&self) -> Result<ObjectName, BadName> {
+        name::keys(self.namespace, self.key_serial)
     }
 
     /// The runs of a root put now: this push's run, then the runs of the root seen.
@@ -350,14 +353,14 @@ impl<'p, 'a> Push<'p, 'a> {
     fn op_for(&self, doing: &Doing) -> Result<Op<'a>, Failure<'a>> {
         let alloc = self.alloc;
         Ok(match *doing {
-            Doing::KeyList => Op::Put { name: self.keys_object(), bytes: Vec::from_slice_in(self.key_list, alloc), cond: Cond::Absent },
-            Doing::ReadKeyList => Op::Get { name: self.keys_object(), range: None, most: crate::trust::KEY_LIST_MOST },
-            Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i) },
-            Doing::PutSeg(i) => Op::Put { name: self.seg_object(i), bytes: Vec::from_slice_in(self.segs[i].bytes, alloc), cond: Cond::Absent },
-            Doing::Begin(i, _) => Op::Begin { name: self.seg_object(i) },
+            Doing::KeyList => Op::Put { name: self.keys_object()?, bytes: Vec::from_slice_in(self.key_list, alloc), cond: Cond::Absent },
+            Doing::ReadKeyList => Op::Get { name: self.keys_object()?, range: None, most: crate::trust::KEY_LIST_MOST },
+            Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i)? },
+            Doing::PutSeg(i) => Op::Put { name: self.seg_object(i)?, bytes: Vec::from_slice_in(self.segs[i].bytes, alloc), cond: Cond::Absent },
+            Doing::Begin(i, _) => Op::Begin { name: self.seg_object(i)? },
             Doing::Part(i, n) => {
                 let bytes = self.segs[i].bytes;
-                let name = self.seg_object(i);
+                let name = self.seg_object(i)?;
                 let part = (n as usize).checked_sub(1)
                     .and_then(|index| index.checked_mul(self.part))
                     .and_then(|at| bytes.get(at..at.saturating_add(self.part).min(bytes.len())))
@@ -366,7 +369,7 @@ impl<'p, 'a> Push<'p, 'a> {
                 Op::Part { name, upload, number: n, bytes: Vec::from_slice_in(part, alloc) }
             }
             Doing::Finish(i) => {
-                let name = self.seg_object(i);
+                let name = self.seg_object(i)?;
                 let (upload, etags, _) = self.uploads.get(&i).ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
                 let mut parts = Vec::with_capacity_in(etags.len(), alloc);
                 for (n, etag) in (1..=u32::MAX).zip(etags.iter()) {
@@ -388,11 +391,11 @@ impl<'p, 'a> Push<'p, 'a> {
                     signature: [0; 64],
                 };
                 self.signer.sign_statement(&mut statement);
-                Op::Put { name: self.statement_object(i), bytes: Vec::from_slice_in(&statement.encode(), alloc), cond: Cond::Absent }
+                Op::Put { name: self.statement_object(i)?, bytes: Vec::from_slice_in(&statement.encode(), alloc), cond: Cond::Absent }
             }
             Doing::PutBundle(i) => {
                 let (bundle, manifest) = &self.bundles[i];
-                let name = bundle.id.object(self.namespace).expect("named in new");
+                let name = bundle.id.object(self.namespace)?;
                 Op::Put { name, bytes: manifest.clone(), cond: Cond::Any }
             }
             Doing::PutShard | Doing::PutSketch(..) | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => {
@@ -432,26 +435,27 @@ impl<'p, 'a> Push<'p, 'a> {
                     self.queue.push_back(Doing::ReadKeyList);
                     Ok(())
                 }
-                other => Err(failed(self.keys_object(), other)),
+                other => Err(failed(self.keys_object()?, other)),
             },
             // A serial does not identify the bytes. Compare with the signed
             // list verified in new before any other put.
             Doing::ReadKeyList => match reply {
                 Reply::Got { bytes, .. } => {
                     if bytes.as_slice() != self.key_list {
-                        return Err(refused(&self.keys_object(), None, Why::Malformed("conflicting key lists under one serial")));
+                        return Err(refused(&self.keys_object()?, None, Why::Malformed("conflicting key lists under one serial")));
                     }
                     self.queue_segments();
                     Ok(())
                 }
-                other => Err(failed(self.keys_object(), other)),
+                other => Err(failed(self.keys_object()?, other)),
             },
             Doing::HeadSeg(i) => match reply {
                 Reply::Missing => {
                     let next = if self.segs[i].at.size() > self.multipart_over {
                         let count = self.segs[i].bytes.len().div_ceil(self.part);
+                        let name = self.seg_object(i)?;
                         let parts = u32::try_from(count).map_err(|_| {
-                            refused(&self.seg_object(i), None, Why::TooMany { count: count as u64, most: u64::from(u32::MAX) })
+                            refused(&name, None, Why::TooMany { count: count as u64, most: u64::from(u32::MAX) })
                         })?;
                         Doing::Begin(i, parts)
                     } else {
@@ -465,8 +469,8 @@ impl<'p, 'a> Push<'p, 'a> {
                     self.queue.push_back(Doing::PutStatement(i));
                     Ok(())
                 }
-                Reply::Exists { len } => Err(refused(&self.seg_object(i), None, Why::Length { len, wanted: self.segs[i].at.size() })),
-                other => Err(failed(self.seg_object(i), other)),
+                Reply::Exists { len } => Err(refused(&self.seg_object(i)?, None, Why::Length { len, wanted: self.segs[i].at.size() })),
+                other => Err(failed(self.seg_object(i)?, other)),
             },
             Doing::PutSeg(i) | Doing::Finish(i) => match reply {
                 // Another pusher put the same digest: the same bytes.
@@ -475,7 +479,7 @@ impl<'p, 'a> Push<'p, 'a> {
                     self.queue.push_back(Doing::PutStatement(i));
                     Ok(())
                 }
-                other => Err(failed(self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i)?, other)),
             },
             Doing::Begin(i, parts) => match reply {
                 Reply::Begun { upload } => {
@@ -485,11 +489,11 @@ impl<'p, 'a> Push<'p, 'a> {
                     }
                     Ok(())
                 }
-                other => Err(failed(self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i)?, other)),
             },
             Doing::Part(i, n) => match reply {
                 Reply::Done { etag } => {
-                    let name = self.seg_object(i);
+                    let name = self.seg_object(i)?;
                     let (_, etags, remaining) = self.uploads.get_mut(&i)
                         .ok_or_else(|| refused(&name, None, Why::Malformed("missing multipart upload")))?;
                     let slot = (n as usize).checked_sub(1).and_then(|index| etags.as_mut_slice().get_mut(index))
@@ -502,12 +506,12 @@ impl<'p, 'a> Push<'p, 'a> {
                     }
                     Ok(())
                 }
-                other => Err(failed(self.seg_object(i), other)),
+                other => Err(failed(self.seg_object(i)?, other)),
             },
             Doing::PutStatement(i) => match reply {
                 // A statement already there is another valid one for the same bytes.
                 Reply::Done { .. } | Reply::Precondition => Ok(()),
-                other => Err(failed(self.statement_object(i), other)),
+                other => Err(failed(self.statement_object(i)?, other)),
             },
             Doing::PutShard => match reply {
                 Reply::Done { .. } | Reply::Precondition => {
@@ -530,7 +534,7 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::Load(shard, older) => {
                 let merging = self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?;
                 let generation = if older { merging.older.generation } else { merging.newer.generation };
-                let object = name::shard(self.namespace, &self.toolchain, generation, &shard.digest).expect("named");
+                let object = name::shard(self.namespace, &self.toolchain, generation, &shard.digest)?;
                 match reply {
                     Reply::Got { bytes, .. } => {
                         let entries = shard::decode_whole_for(&object, &bytes, &shard, self.namespace, Some(generation), &mut self.cache, self.alloc, self.ledger)?;
@@ -575,7 +579,7 @@ impl<'p, 'a> Push<'p, 'a> {
     fn after_find(&mut self, answer: Answer<'a>) -> Result<(), Failure<'a>> {
         if let Some(seen) = &answer.root {
             if seen.root.keys_serial > self.key_serial {
-                return Err(refused(&self.keys_object(), None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
+                return Err(refused(&self.keys_object()?, None, Why::StaleKeyList { serial: self.key_serial, seen: seen.root.keys_serial }));
             }
         }
         if !self.rereading {
@@ -602,11 +606,12 @@ impl<'p, 'a> Push<'p, 'a> {
         Ok(())
     }
 
-    fn put_shard(&mut self, now: u64, out: &mut Asks<'a>, generation: u64, entries: &[Entry]) -> ShardRef {
-        let (digest, bytes) = shard::encode(self.namespace, generation, entries, self.alloc);
-        let name = self.shard_object(generation, &digest);
+    fn put_shard(&mut self, now: u64, out: &mut Asks<'a>, generation: u64, entries: &[Entry]) -> Result<ShardRef, Failure<'a>> {
+        let (digest, bytes) = shard::encode(self.namespace, generation, entries, self.alloc)
+            .map_err(|why| refused(&self.root_object, None, why))?;
+        let name = self.shard_object(generation, &digest)?;
         self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutShard);
-        ShardRef { first: entries[0].key, digest, count: entries.len() as u32 }
+        Ok(ShardRef { first: entries[0].key, digest, count: entries.len() as u32 })
     }
 
     /// Puts the root over `self.runs`, or refuses when they are more than a root holds
@@ -644,7 +649,7 @@ impl<'p, 'a> Push<'p, 'a> {
             let carry = mem::replace(&mut m.carry, Vec::new_in(alloc));
             let mut shards = mem::replace(&mut m.out, Vec::new_in(alloc));
             if !carry.is_empty() {
-                shards.push(self.put_shard(now, out, generation, &carry));
+                shards.push(self.put_shard(now, out, generation, &carry)?);
             }
             let merged = Run::new(generation, shards).map_err(|why| refused(&self.root_object, None, why))?;
             // The two runs merged (newest first) become the one.
@@ -680,7 +685,7 @@ impl<'p, 'a> Push<'p, 'a> {
         }
         if !wanted.is_empty() {
             for (shard, is_older) in wanted {
-                let name = self.shard_object(if is_older { older_gen } else { newer_gen }, &shard.digest);
+                let name = self.shard_object(if is_older { older_gen } else { newer_gen }, &shard.digest)?;
                 self.ask(now, out, Op::Get { name, range: None, most: shard::shard_len(shard.count) as u64 }, Doing::Load(shard, is_older));
             }
             return Ok(());
@@ -740,7 +745,7 @@ impl<'p, 'a> Push<'p, 'a> {
             let full_len = m.carry.len() / SHARD_MOST * SHARD_MOST;
             let full: Vec<Entry, Alloc<'a>> = m.carry.drain(..full_len).collect_in(alloc);
             for part in shard::cut(&full) {
-                let shard = self.put_shard(now, out, generation, part);
+                let shard = self.put_shard(now, out, generation, part)?;
                 self.merging.as_mut().ok_or(Failure::Misused(Misuse::ShardWithoutMerge))?.out.push(shard);
             }
         }
@@ -762,14 +767,14 @@ impl<'p, 'a> Push<'p, 'a> {
                         let entries = mem::replace(&mut self.entries, Vec::new_in(self.alloc));
                         let mut shards = Vec::new_in(self.alloc);
                         for part in shard::cut(&entries) {
-                            shards.push(self.put_shard(now, out, self.generation, part));
+                            shards.push(self.put_shard(now, out, self.generation, part)?);
                         }
                         self.entries = entries;
                         self.new_run = Some(Run::new(self.generation, shards).map_err(|why| refused(&self.root_object, None, why))?);
                     }
                     for i in 0..self.bundles.len() {
                         let (bundle, manifest) = &self.bundles[i];
-                        let name = name::bundle_sketch(self.namespace, &self.toolchain, &bundle::sketch_id(manifest)).expect("named in new");
+                        let name = name::bundle_sketch(self.namespace, &self.toolchain, &bundle::sketch_id(manifest))?;
                         let mut keys: Vec<[u8; 32], Alloc<'a>> = bundle.segments.iter().map(|it| it.digest().0.0).collect_in(self.alloc);
                         keys.sort_unstable();
                         keys.dedup();

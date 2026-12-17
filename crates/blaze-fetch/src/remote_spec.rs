@@ -16,7 +16,7 @@ use blaze_own::{Alloc, AllocFailure, String};
 use crate::digest::{Algo, Hashed, ct_eq_32};
 use crate::index::line::{IndexLimits, IndexRefused, parse_in};
 use crate::index::record::{IndexView, Status, Validator, ViewRefused};
-use crate::index::request::{NameRefused, check_name, index_path_in, render_crate_url};
+use crate::index::request::{MAX_URL_BYTES, NameRefused, check_name, index_path_in, render_crate_url};
 
 /// Accepted short scheme prefix for crates.io remote specifications (`crate:<name>[@version]`).
 pub const CRATE_SCHEME: &str = "crate:";
@@ -200,6 +200,10 @@ pub fn sparse_index_url_in<'a>(
     name: &str,
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, CrateResolveError> {
+    check_name(name).map_err(CrateResolveError::InvalidName)?;
+    if base_url.len() > MAX_URL_BYTES {
+        return Err(CrateResolveError::InvalidName(NameRefused::UrlTooLong));
+    }
     let trimmed = base_url.trim_end_matches('/');
     let mut path = String::try_with_capacity_in(name.len().saturating_add(8), alloc)
         .map_err(CrateResolveError::Alloc)?;
@@ -216,9 +220,16 @@ pub fn crate_download_url_in<'a>(
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, CrateResolveError> {
     check_name(name).map_err(CrateResolveError::InvalidName)?;
+    if !is_valid_exact_semver(version) {
+        return Err(CrateResolveError::InvalidVersionRecord);
+    }
     let mut url = String::new_in(alloc);
-    render_crate_url(dl_template, name, version, sha256, &mut url, |out, part| out.try_push_str(part))
-        .map_err(CrateResolveError::Alloc)?;
+    render_crate_url(dl_template, name, version, sha256, &mut url, |out, part| {
+        if out.len().saturating_add(part.len()) > MAX_URL_BYTES {
+            return Err(CrateResolveError::InvalidName(NameRefused::UrlTooLong));
+        }
+        out.try_push_str(part).map_err(CrateResolveError::Alloc)
+    })?;
     Ok(url)
 }
 
@@ -230,6 +241,11 @@ pub fn crate_checkout_leaf_in<'a>(
     sha256: &[u8; 32],
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, AllocFailure> {
+    if check_name(name).is_err() || !is_valid_exact_semver(version) {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "invalid crate checkout component", len: name.len(), additional: version.len(),
+        });
+    }
     let mut hex_buf = [0u8; 64];
     let hex = blaze_hex::encode_array_str::<32, 64>(sha256, &mut hex_buf);
     crate::github::push_parts(&["crate-", name, "-", version, "-", hex], alloc)

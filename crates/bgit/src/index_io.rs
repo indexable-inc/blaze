@@ -5,7 +5,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Read},
+    io,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -70,39 +70,11 @@ impl WritableIndexEntry {
 }
 
 // Bound the complete file, including extensions, as well as the entry count.
-const MAX_INDEX_BYTES: usize = 512 << 20;
+pub(crate) const MAX_INDEX_BYTES: usize = 512 << 20;
+const MAX_CONFIG_BYTES: u64 = 8 << 20;
 
-/// Resolves the canonical index file path (`.git/index` when `.git` exists, else `.bgit/index`).
-pub(crate) fn index_path_for(repo_root: &Path) -> io::Result<PathBuf> {
-    match locate_git_dir(repo_root) {
-        Ok(git_dir) => Ok(git_dir.join("index")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            match fs::symlink_metadata(repo_root.join(".git")) {
-                Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(repo_root.join(".bgit/index")),
-                Err(source) => Err(source),
-                Ok(_) => Err(e),
-            }
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Loads the repository index into a path-sorted map (`BTreeMap<repo_rel_path, entry>`).
-/// Returns an empty map if no index file exists yet (e.g. freshly initialized repo).
-pub(crate) fn load_index<'a>(
-    repo_root: &Path,
-    alloc: Alloc<'a>,
-) -> io::Result<BTreeMap<String, WritableIndexEntry>> {
-    let idx_path = index_path_for(repo_root)?;
-    let file = match fs::File::open(&idx_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(fs_err(FsOp::ReadStateFile, &idx_path)(e)),
-    };
-    let mut raw = Vec::new();
-    file.take(MAX_INDEX_BYTES as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(fs_err(FsOp::ReadStateFile, &idx_path))?;
+/// Validate the complete DIRC envelope before either status or porcelain parses it.
+pub(crate) fn verify_index(raw: &[u8], idx_path: &Path) -> io::Result<()> {
     if raw.len() > MAX_INDEX_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
             "invalid index length {} at {}", raw.len(), idx_path.display()
@@ -122,9 +94,45 @@ pub(crate) fn load_index<'a>(
     // Every supported DIRC version needs at least 64 bytes per entry. Reject
     // impossible counts before the parser reserves its entry table.
     let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if count > Limits::SHIPPED.most_index_entries {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "too many index entries"));
+    }
     if u64::from(count) > (entries.len() / 64) as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated index entries"));
     }
+    Ok(())
+}
+
+/// Resolves the canonical index file path (`.git/index` when `.git` exists, else `.bgit/index`).
+pub(crate) fn index_path_for(repo_root: &Path) -> io::Result<PathBuf> {
+    let path = match locate_git_dir(repo_root) {
+        Ok(git_dir) => git_dir.join("index"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(repo_root.join(".git")) {
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => repo_root.join(".bgit/index"),
+                Err(source) => return Err(source),
+                Ok(_) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    crate::check_file(&path).map_err(io::Error::other)?;
+    Ok(path)
+}
+
+/// Loads the repository index into a path-sorted map (`BTreeMap<repo_rel_path, entry>`).
+/// Returns an empty map if no index file exists yet (e.g. freshly initialized repo).
+pub(crate) fn load_index<'a>(
+    repo_root: &Path,
+    alloc: Alloc<'a>,
+) -> io::Result<BTreeMap<String, WritableIndexEntry>> {
+    let idx_path = index_path_for(repo_root)?;
+    let raw = match crate::read_bounded(&idx_path, MAX_INDEX_BYTES as u64) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(fs_err(FsOp::ReadStateFile, &idx_path)(e)),
+    };
+    verify_index(&raw, &idx_path)?;
     let parsed = parse_index(&raw, Limits::SHIPPED, alloc, NoPlant)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("index parse: {e}")))?;
     if parsed.conflicted_count != 0 {
@@ -183,7 +191,9 @@ pub(crate) fn write_index(
 
     // BTreeMap already iterates in Git byte order when the key matches the path.
     for (path, e) in entries {
-        validate_worktree_path(path)?;
+        if !blaze_git::valid_entry_path(path.as_bytes(), e.mode) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid index path {path:?}")));
+        }
         if path != &e.path {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "index key and path disagree"));
         }
@@ -240,6 +250,8 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
     fs::write(root.join("a"), b"unstaged").unwrap();
     let mut flat = BTreeMap::new();
     flat.insert("a".to_owned(), (0o100755, oid_of(ObjectKind::Blob, b"staged")));
+    flat.insert(".gitmodules".to_owned(), (0o100644, oid_of(ObjectKind::Blob, b"")));
+    flat.insert("sub/.GitModules".to_owned(), (0o100755, oid_of(ObjectKind::Blob, b"config")));
     let entries = index_from_flat_tree(&root, &flat);
     assert_eq!(entries["a"].mode, 0o100755);
     assert_eq!(entries["a"].file_size, 0);
@@ -248,6 +260,19 @@ fn index_round_trip_rejects_corruption_and_unmerged_stages() {
     assert_eq!(load_index(&root, alloc).unwrap(), entries);
     let path = index_path_for(&root).unwrap();
     let mut raw = fs::read(&path).unwrap();
+    for mode in [0o120000, 0o040000, 0o160000] {
+        let mut invalid = entries.clone();
+        invalid.get_mut("sub/.GitModules").unwrap().mode = mode;
+        assert_eq!(write_index(&root, &invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
+    for name in ["a".repeat(4097), format!("{}a", "a/".repeat(128)), "a/.GiTmOdUlEs/b".to_owned()] {
+        let mut entry = entries["a"].clone();
+        entry.path = name.clone();
+        let invalid = BTreeMap::from([(name, entry)]);
+        assert_eq!(write_index(&root, &invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
     raw[12 + 60] |= 0x10;
     fs::write(&path, &raw).unwrap();
     assert_eq!(load_index(&root, alloc).unwrap_err().kind(), io::ErrorKind::InvalidData);
@@ -273,7 +298,11 @@ pub(crate) fn stat_to_index_entry(
 ) -> io::Result<WritableIndexEntry> {
     let full = worktree_target(repo_root, rel_path)?;
     let meta = fs::symlink_metadata(&full)?;
+    if !meta.is_file() && !meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected file or symlink at {rel_path:?}")));
+    }
     let mode = if meta.file_type().is_symlink() {
+        validate_entry_name(&full, 0o120000)?;
         0o120000
     } else if meta.permissions().mode() & 0o111 != 0 {
         0o100755
@@ -302,6 +331,7 @@ pub(crate) fn stat_to_index_entry(
 pub(crate) fn read_worktree_blob(path: &Path) -> io::Result<(u32, Vec<u8>)> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
+        validate_entry_name(path, 0o120000)?;
         let target = fs::read_link(path)?;
         let bytes = target.as_os_str().as_encoded_bytes().to_vec();
         Ok((0o120000, bytes))
@@ -311,14 +341,7 @@ pub(crate) fn read_worktree_blob(path: &Path) -> io::Result<(u32, Vec<u8>)> {
                 "expected file or symlink at {}", path.display()
             )));
         }
-        let limit = Limits::SHIPPED.most_object_bytes;
-        let mut bytes = Vec::new();
-        fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                "blob exceeds {limit} bytes at {}", path.display()
-            )));
-        }
+        let bytes = crate::read_bounded(path, Limits::SHIPPED.most_object_bytes)?;
         let mode = if meta.permissions().mode() & 0o111 != 0 { 0o100755 } else { 0o100644 };
         Ok((mode, bytes))
     }
@@ -431,8 +454,8 @@ fn build_tree_rec<'a>(
     let mut subdirs: BTreeMap<String, Vec<(&str, u32, Oid)>> = BTreeMap::new();
 
     for &(rel, mode, oid) in items {
-        if depth == 0 {
-            validate_worktree_path(rel)?;
+        if depth == 0 && !blaze_git::valid_entry_path(rel.as_bytes(), mode) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid tree path {rel:?}")));
         }
         if let Some((dir, rest)) = rel.split_once('/') {
             subdirs.entry(dir.to_owned()).or_default().push((rest, mode, oid));
@@ -545,10 +568,12 @@ pub(crate) fn checkout_tree_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     let mut buf = Scratch::new_in(alloc);
     let mut untracked = Vec::new();
     for (path, &(mode, oid)) in new_flat {
+        if !blaze_git::valid_entry_path(path.as_bytes(), mode) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid checkout path {path:?}")));
+        }
         if !force && old_flat.get(path) == Some(&(mode, oid)) {
             continue;
         }
-        validate_worktree_path(path)?;
         let dst = repo_root.join(path);
         if mode != 0o160000 {
             with alloc = alloc { read_checkout_blob(store, &dst, mode, oid, &mut buf) }?;
@@ -649,6 +674,13 @@ fn checkout_preflights_replacements_and_gitlinks() {
     assert!(root.join("a").is_dir());
     checkout_tree_to_worktree(&root, &store, &link, &file, false, alloc).unwrap();
     assert_eq!(fs::read(root.join("a")).unwrap(), b"tracked");
+    let modules = BTreeMap::from([(".GitModules".to_owned(), (0o100644, oid))]);
+    checkout_tree_to_worktree(&root, &store, &file, &modules, false, alloc).unwrap();
+    for mode in [0o120000, 0o040000, 0o160000] {
+        let invalid = BTreeMap::from([(".GitModules".to_owned(), (mode, oid))]);
+        assert!(checkout_tree_to_worktree(&root, &store, &modules, &invalid, true, alloc).is_err());
+        assert_eq!(fs::read(root.join(".GitModules")).unwrap(), b"tracked");
+    }
 }
 
 fn checkout_obstruction(path: &Path) -> io::Error {
@@ -699,12 +731,7 @@ fn read_checkout_blob<'a, S: ObjectStore<'a> + ?Sized>(
         ));
     }
     if mode == 0o120000 {
-        core::str::from_utf8(buf.as_slice()).map_err(|source| {
-            BgitError::NonUtf8SymlinkTarget { path: dst.to_path_buf() }.with_utf8_source(source)
-        })?;
-        if buf.is_empty() || buf.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid symlink target"));
-        }
+        symlink_target(dst, buf.as_slice())?;
     } else if !matches!(mode, 0o100644 | 0o100755) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid blob mode {mode:o}")));
     }
@@ -720,6 +747,7 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     buf: &mut CapVec<u8>,
 ) -> io::Result<()> using alloc: Alloc<'a> {
     if mode == 0o160000 {
+        validate_entry_name(dst, mode)?;
         match fs::symlink_metadata(dst) {
             Ok(meta) if meta.is_dir() => return Ok(()),
             Ok(_) => return Err(checkout_obstruction(dst)),
@@ -735,15 +763,30 @@ pub(crate) fn write_blob_to_worktree<'a, S: ObjectStore<'a> + ?Sized>(
     }
 }
 
+fn validate_entry_name(path: &Path, mode: u32) -> io::Result<()> {
+    if !path.file_name().is_some_and(|name| blaze_git::valid_entry_path(name.as_encoded_bytes(), mode)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid entry {} for mode {mode:o}", path.display())));
+    }
+    Ok(())
+}
+
+fn symlink_target<'a>(path: &Path, bytes: &'a [u8]) -> io::Result<&'a str> {
+    validate_entry_name(path, 0o120000)?;
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid symlink target"));
+    }
+    core::str::from_utf8(bytes).map_err(|source| {
+        BgitError::NonUtf8SymlinkTarget { path: path.to_path_buf() }.with_utf8_source(source)
+    })
+}
+
 /// Stage the symlink in the destination directory. A bad target or failed
 /// creation must leave the previous file in place.
 pub(crate) fn write_symlink_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
-    let target = core::str::from_utf8(bytes).map_err(|source| {
-        BgitError::NonUtf8SymlinkTarget { path: path.to_path_buf() }.with_utf8_source(source)
-    })?;
+    let target = symlink_target(path, bytes)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     ensure_directory(parent)?;
     for _ in 0..32 {
@@ -816,6 +859,7 @@ pub(crate) fn prune_empty_parents(repo_root: &Path, mut dir: Option<&Path>) -> i
         if !cur.starts_with(repo_root) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory outside worktree"));
         }
+        crate::check_dir(cur).map_err(io::Error::other)?;
         if !cur.try_exists()? {
             dir = cur.parent();
             continue;
@@ -846,7 +890,7 @@ pub(crate) fn walk_working_tree<'a>(
         match locate_git_dir(repo_root) {
             Ok(git_dir) => {
                 let exclude = git_dir.join("info/exclude");
-                match fs::read(&exclude) {
+                match crate::read_bounded(&exclude, MAX_CONFIG_BYTES) {
                     Ok(bytes) => stack.set_info_exclude(&bytes, NoPlant),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(fs_err(FsOp::ReadConfig, &exclude)(e)),
@@ -877,11 +921,13 @@ fn walk_dir_rec(
     } else {
         repo_root.join(rel_dir)
     };
+    crate::check_dir(&abs_dir).map_err(io::Error::other)?;
     if !include_ignored {
         let gi = abs_dir.join(".gitignore");
         match fs::symlink_metadata(&gi) {
             Ok(meta) if meta.is_file() => {
-                let bytes = fs::read(&gi).map_err(fs_err(FsOp::ReadConfig, &gi))?;
+                let bytes = crate::read_bounded(&gi, MAX_CONFIG_BYTES)
+                    .map_err(fs_err(FsOp::ReadConfig, &gi))?;
                 stack.add_folder_gitignore(rel_dir, &bytes, NoPlant);
             }
             Ok(_) => {}
@@ -911,6 +957,9 @@ fn walk_dir_rec(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (name, ft) in entries {
+        if !blaze_git::git_name_allows_kind(name.as_bytes(), ft.is_file()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid entry {name:?} under {rel_dir:?}")));
+        }
         let rel = if rel_dir.is_empty() {
             name
         } else {
@@ -920,6 +969,7 @@ fn walk_dir_rec(
         if !include_ignored && stack.is_ignored(&rel, is_dir) {
             continue;
         }
+        validate_worktree_path(&rel)?;
         if is_dir {
             walk_dir_rec(repo_root, &rel, include_ignored, stack, out, remaining)?;
         } else if ft.is_file() || ft.is_symlink() {
@@ -980,8 +1030,10 @@ pub(crate) struct GitConfig {
 }
 
 impl GitConfig {
-    pub(crate) fn parse(text: &str) -> Self {
+    fn parse(text: &str) -> io::Result<Self> {
         let mut cfg = GitConfig::default();
+        // Section and subsection are cloned per key, even on very short lines.
+        let mut remaining = 64usize << 20;
         let mut cur_sec = String::new();
         let mut cur_sub: Option<String> = None;
         for raw_line in text.lines() {
@@ -1002,19 +1054,24 @@ impl GitConfig {
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
+                let cost = std::mem::size_of::<(String, Option<String>, String, String)>()
+                    + cur_sec.len() + cur_sub.as_ref().map_or(0, String::len) + line.len();
+                remaining = remaining.checked_sub(cost).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "expanded Git config too large")
+                })?;
                 let key = k.trim().to_ascii_lowercase();
                 let val = strip_inline_comment(v.trim());
                 cfg.entries.push((cur_sec.clone(), cur_sub.clone(), key, val));
             }
         }
-        cfg
+        Ok(cfg)
     }
 
     /// Reads and parses the config at `path`. An absent file is an empty config (git's own
     /// answer); a file that exists but cannot be read, or is not UTF-8, is an error naming it.
     pub(crate) fn load_file(path: &Path) -> io::Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(s) => Ok(Self::parse(&s)),
+        match crate::read_bounded_text(path, MAX_CONFIG_BYTES) {
+            Ok(s) => Self::parse(&s).map_err(fs_err(FsOp::ReadConfig, path)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(fs_err(FsOp::ReadConfig, path)(e)),
         }
@@ -1125,7 +1182,12 @@ impl GitConfig {
 
     /// Serializes cleanly back to Git INI format grouped by section header.
     pub(crate) fn save_file(&self, path: &Path) -> io::Result<()> {
-        write_file_atomic(path, self.to_ini().as_bytes())
+        crate::check_file(path).map_err(io::Error::other)?;
+        let text = self.to_ini();
+        if text.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Git config too large"));
+        }
+        write_file_atomic(path, text.as_bytes())
     }
 
     fn to_ini(&self) -> String {
@@ -1171,14 +1233,15 @@ impl GitConfig {
 
 #[cfg(test)]
 #[test]
-fn config_preserves_first_seen_sections_and_repeated_keys() {
+fn config_preserves_first_seen_sections_and_repeated_keys() -> io::Result<()> {
     let config = GitConfig::parse(
         "[remote \"z\"]\nurl = first\n[core]\nbare = false\n[remote \"a\"]\nurl = a\n[remote \"z\"]\nurl = last\n",
-    );
+    )?;
     assert_eq!(
         config.to_ini(),
         "[remote \"z\"]\n\turl = first\n\turl = last\n[core]\n\tbare = false\n[remote \"a\"]\n\turl = a\n"
     );
+    Ok(())
 }
 
 fn split_config_key(dotted: &str) -> Option<(String, Option<String>, String)> {
@@ -1552,7 +1615,10 @@ pub(crate) fn index_entry_stat_clean(repo_root: &Path, e: &WritableIndexEntry) -
     if e.mtime_sec == 0 && e.file_size == 0 {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(repo_root.join(&e.path)) else {
+    let Ok(path) = worktree_target(repo_root, &e.path) else {
+        return false;
+    };
+    let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     let is_link = meta.file_type().is_symlink();

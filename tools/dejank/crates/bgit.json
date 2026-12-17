@@ -1,8 +1,8 @@
 {
   "crate": "bgit",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4027,
+  "wave": 6,
+  "last_pr": 4105,
   "fixed": [
     {
       "pr": 3938,
@@ -45,6 +45,28 @@
         "crates/bgit/src/vfs_cli.rs",
         "crates/bgit/src/vfs_driver.rs"
       ]
+    },
+    {
+      "pr": 4105,
+      "lane": "H194",
+      "severity": "P0",
+      "summary": "Harden worktree/VFS/checkout path & symlink containment, bounded transport/disk/NFSv3 allocations, and pre-persistence digest verification",
+      "mechanism": "Added shared canonical-path, symlink-free parent-directory, and bounded-read helpers in lib.rs, error.rs, and machine.rs (rejecting .git/.bgit for all modes and symlink/non-regular .gitmodules while allowing regular .gitmodules); enforced pack, loose-object, slab, and WAL limits plus duplicate-object digest checks and filesystem boundary checks in disk.rs; unified index SHA-1 verification and bounded cache/journal/pack reads in index_io.rs, status_driver.rs, and fsmonitor.rs; hardened checkout/rm/mv/worktree/VFS paths and bounded tree/overlay/NFSv3/pkt-line/HTTP/TLS/chunked buffers in porcelain.rs, worktree_driver.rs, net_driver.rs, remote_transport.rs, vfs_cli.rs, and vfs_driver.rs; verified fetched tips before ref publication; confirmed #![forbid(unsafe_code)] in lib.rs and main.rs, zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards.",
+      "files": [
+        "crates/bgit/src/disk.rs",
+        "crates/bgit/src/error.rs",
+        "crates/bgit/src/fsmonitor.rs",
+        "crates/bgit/src/index_io.rs",
+        "crates/bgit/src/lib.rs",
+        "crates/bgit/src/machine.rs",
+        "crates/bgit/src/net_driver.rs",
+        "crates/bgit/src/porcelain.rs",
+        "crates/bgit/src/remote_transport.rs",
+        "crates/bgit/src/status_driver.rs",
+        "crates/bgit/src/vfs_cli.rs",
+        "crates/bgit/src/vfs_driver.rs",
+        "crates/bgit/src/worktree_driver.rs"
+      ]
     }
   ],
   "open": [],
@@ -56,6 +78,7 @@
   "conclusions": [
     "Wave-2 hardening made disk/index/ref/VFS publication crash-atomic, enforced object/reftable/shallow verification, and hardened porcelain, transport framing, and NFS reply draining across 14 source files (#3938).",
     "H102 cross-crate seam audit across (bgit, blaze-git, blaze-git-meta) confirmed consistent OID, slab, WAL, index, ref, Merkle VFS, NFSv3, and wire contracts with zero open P0/P1 findings (#3959).",
-    "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027)."
+    "H171 production panic-free untrusted-input sweep hardened 10 production files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero production unwrap/expect/todo/unimplemented/unreachable, zero Stage-0 traps, and zero finite-enum wildcards (#4027).",
+    "H194 path/symlink containment, bounded allocation/transport/slab caps, and digest-verification sweep hardened 13 files and confirmed #![forbid(unsafe_code)] in lib.rs/main.rs, zero Stage-0 traps, zero #[allow], and zero finite-enum wildcards (#4105)."
   ]
 }

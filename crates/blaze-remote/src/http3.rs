@@ -129,6 +129,7 @@ struct Pending<'a, 's> {
     want: Want,
     range: Option<(u64, u64)>,
     head: Option<ResponseHead<'s>>,
+    most: u64,
     body: Vec<u8, Alloc<'a>>,
 }
 
@@ -252,7 +253,7 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         }
         // The URL is made in the machines' allocator and dropped here; the core takes its
         // path in its own.
-        let url = s3::public(&self.public_url, op.name(), self.alloc);
+        let url = s3::public(&self.public_url, op.name(), self.alloc).map_err(|_| NotAsked::Invalid)?;
         let path = url.strip_prefix(self.public_url.as_str()).ok_or(NotAsked::Invalid)?;
         let path = String::from_str_in(path, self.shared);
         let authority = String::from_str_in(&self.authority, self.shared);
@@ -361,7 +362,11 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
                 Event::ResponseData { request, bytes } => {
                     self.endpoint.consumed_response(request, bytes.len());
                     if let Some(pending) = self.pending.get_mut(&request) {
-                        pending.body.extend_from_slice(&bytes);
+                        if bytes.len() as u64 > pending.most.saturating_sub(pending.body.len() as u64) {
+                            self.fail_request(request, &"HTTP/3 data exceeded the requested byte limit");
+                        } else if let Err(error) = pending.body.try_extend_from_slice(&bytes) {
+                            self.fail_request(request, &format_args!("HTTP/3 response allocation failed: {error:?}"));
+                        }
                     }
                 }
                 Event::RequestEnded { request, end } => {
@@ -396,16 +401,21 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
         }
     }
 
-    /// Fails every read still waiting, saying `why`.
-    fn fail_pending(&mut self, why: &dyn fmt::Display) {
-        let pending = core::mem::replace(&mut self.pending, BTreeMap::new_in(self.alloc));
-        for (request, pending) in pending {
+    fn fail_request(&mut self, request: RequestId, why: &dyn fmt::Display) {
+        if let Some(pending) = self.pending.remove(&request) {
             let detail = match self.endpoint.cancel(request) {
                 Ok(()) => format_in!(self.alloc, "{}: {why}", pending.object),
                 Err(error) => format_in!(self.alloc, "{}: {why}, cancellation failed: {error}", pending.object),
             };
             let reply = Reply::Failed { why: detail };
             self.answered.push((pending.ticket, reply));
+        }
+    }
+
+    /// Fails every read still waiting, saying `why`.
+    fn fail_pending(&mut self, why: &dyn fmt::Display) {
+        while let Some((&request, _)) = self.pending.first_key_value() {
+            self.fail_request(request, why);
         }
     }
 
@@ -433,10 +443,20 @@ impl<'a, 's, W: Wire> H3Bucket<'a, 's, W> {
             self.came.clear();
             self.came_ends.clear();
             let (came, came_ends) = (&mut self.came, &mut self.came_ends);
+            let mut oversized = false;
             Wire::wait(&mut self.wire, until, &mut |from, bytes| {
+                // Bound both packet storage and the table, including empty datagrams.
+                if oversized || bytes.len() > 65_535 || came_ends.len() >= 4096 || bytes.len() > (8 << 20) - came.len() {
+                    oversized = true;
+                    return;
+                }
                 came.extend_from_slice(bytes);
                 came_ends.push((from, came.len()));
             });
+            if oversized {
+                self.fail_pending(&"HTTP/3 datagram batch exceeded receive limits");
+                return core::mem::replace(&mut self.answered, Vec::new_in(self.alloc));
+            }
             let now = self.wire.now();
             self.endpoint.advance_clock(now);
             let mut start = 0;
@@ -464,8 +484,9 @@ impl<'a, W: Wire> Bucket<'a> for H3Bucket<'a, '_, W> {
             match self.ask(&op, Duration::from_millis(deadline_ms)) {
                 Ok((request, want)) => {
                     let body = Vec::new_in(self.alloc);
+                    let most = op.receives();
                     let range = if let Op::Get { range, .. } = op { range } else { None };
-                    self.pending.insert(request, Pending { ticket, object, want, head: None, body, range });
+                    self.pending.insert(request, Pending { ticket, object, want, head: None, most, body, range });
                 }
                 Err(why) => {
                     let why = self.not_asked(&object, &why);
@@ -540,7 +561,7 @@ impl<'a, W: Wire, S: Ready<'a>> Bucket<'a> for Routed<'a, '_, W, S> {
     }
 
     fn in_flight(&self) -> usize {
-        self.h3.in_flight() + self.h1.in_flight()
+        self.h3.in_flight().saturating_add(self.h1.in_flight())
     }
 
     fn wait(&mut self) -> Replies<'a> {
@@ -672,7 +693,7 @@ pub fn decode_tickets<'s>(bytes: &[u8], now_unix_s: u64, alloc: SharedAlloc<'s>)
         return Err(TicketsRefused::TooMany { count });
     }
     let mut at = Reader { bytes: rest };
-    let mut out = Vec::with_capacity_in(count, alloc);
+    let mut out = Vec::new_in(alloc);
     for i in 0..count {
         let short = TicketsRefused::Cut { ticket: i };
         let name_len = usize::from(at.u16().ok_or(short)?);

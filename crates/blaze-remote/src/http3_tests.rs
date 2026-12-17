@@ -399,8 +399,17 @@ fn a_body_past_what_was_asked_is_a_failure_naming_the_object() {
     let objects = objects();
     let (sim, pin) = Sim::new(&objects);
     let mut bucket = bucket(sim, pin, &[]);
-    let object = objects[0].0;
-    let replies = ask_all(&mut bucket, vec_in![alloc(); Op::Get { name: name(object), range: None, most: 10 }], ALLOWED_MS);
+    let object = objects[1].0;
+    let replies = ask_all(
+        &mut bucket,
+        vec_in![
+            alloc();
+            Op::Get { name: name(object), range: None, most: 3 },
+            Op::Get { name: name(objects[0].0), range: None, most: 100_000 },
+        ],
+        ALLOWED_MS,
+    );
+    assert_eq!(replies[&Ticket(1)], got(&objects[0].1, "\"v100000\""));
     let Reply::Failed { why } = &replies[&Ticket(0)] else { panic!("{replies:?}") };
     assert!(why.contains(object), "{why}");
 }

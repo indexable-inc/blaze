@@ -44,7 +44,11 @@ use crate::{
 };
 
 /// The most bytes an S3 answer that is not an object may be (XML of a multipart upload).
-pub const XML_MOST: u64 = 1 << 20;
+pub const XML_MOST: u64 = s3::XML_MOST as u64;
+
+// The largest object read whole is a plain segment. A response must also
+// fit a single allocation on the target.
+const OBJECT_MOST: u64 = blaze_keyed::store::SEGMENT_MOST;
 
 /// How long past the earliest deadline in flight [`Bucket::wait`] waits for the driver's
 /// answer: the driver's clock and this one read the same time apart by at most this.
@@ -106,20 +110,30 @@ pub fn anonymous(op: &Op<'_>) -> bool {
 /// ObjectName::cut is for diagnostics and can contain unvalidated text.
 pub(crate) fn valid_request(op: &Op<'_>) -> bool {
     let name = op.name();
-    if name.is_cut() || !crate::name::valid_object(name) {
+    if name.is_cut() || !crate::name::valid_object(name) || op.receives().max(op.sends()) > OBJECT_MOST.min(isize::MAX as u64) {
         return false;
     }
+    let valid_cond = |cond: &Cond<'_>| match cond {
+        Cond::Any | Cond::Absent => true,
+        Cond::Matches(tag) => valid_etag(tag),
+    };
     match op {
         // The HTTP/3 encoder computes the exclusive end before subtracting one.
         Op::Get { range: Some((at, len)), most, .. } => *len != 0 && len <= most && at.checked_add(*len).is_some(),
-        Op::Put { cond: Cond::Matches(tag), .. } | Op::Finish { cond: Cond::Matches(tag), .. } => valid_etag(tag),
-        Op::Get { range: None, .. } | Op::Head { .. } | Op::Begin { .. } | Op::Part { .. }
-        | Op::Put { cond: Cond::Any | Cond::Absent, .. } | Op::Finish { cond: Cond::Any | Cond::Absent, .. } => true,
+        Op::Part { upload, number, .. } => s3::valid_upload(upload) && (1..=10_000).contains(number),
+        Op::Finish { upload, parts, cond, .. } => {
+            s3::valid_upload(upload) && (1..=10_000).contains(&parts.len())
+                && parts.iter().all(|(n, tag)| (1..=10_000).contains(n) && valid_etag(tag))
+                && parts.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                && valid_cond(cond)
+        }
+        Op::Put { cond, .. } => valid_cond(cond),
+        Op::Get { range: None, .. } | Op::Head { .. } | Op::Begin { .. } => true,
     }
 }
 
 fn valid_etag(tag: &str) -> bool {
-    tag.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+    tag.len() <= 1024 && tag.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
         .is_some_and(|s| s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
 }
 
@@ -167,10 +181,7 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
         return Err(invalid);
     }
     if let (true, Some(public_url)) = (anonymous, &access.public_url) {
-        if http3::origin(public_url).is_err() {
-            return Err(invalid);
-        }
-        let url = s3::public(public_url, op.name(), scratch);
+        let url = s3::public(public_url, op.name(), scratch).map_err(|_| invalid)?;
         let (method, want, most, range) = match *op {
             Op::Get { range: Some((at, len)), most, .. } => (Method::Get, Want::Get { ranged: true }, most.min(len), Some(range_of(at, len))),
             Op::Get { most, .. } => (Method::Get, Want::Get { ranged: false }, most, None),
@@ -189,11 +200,6 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
             anonymous,
         });
     };
-    if http3::origin(endpoint).is_err() || crate::name::part("bucket", bucket).is_err()
-        || credentials.access_key_id.is_empty() || !credentials.access_key_id.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err(invalid);
-    }
     let name: &str = op.name();
     let sign = |method: &str, query: &[(&str, &str)], extra: &[(&str, &str)], body: &[u8]| s3::sign(method, endpoint, bucket, name, query, extra, body, credentials, unix_s, scratch);
     let mut range = None;
@@ -218,6 +224,7 @@ pub fn request<'s>(access: &Access<'_>, op: &Op<'_>, unix_s: u64, scratch: Alloc
             (Method::Post, Want::Finish, XML_MOST, sign("POST", &[("uploadId", upload.as_str())], cond_header(cond).as_slice(), &xml), Vec::from_slice_in(&xml, alloc))
         }
     };
+    let signed = signed.map_err(|_| invalid)?;
     // The client writes `Host` and `Range` itself, from the URL and the typed range; the signed
     // values are the same bytes (`bytes=a-b`), so the signature holds.
     let mut headers = Vec::with_capacity_in(signed.headers.len(), alloc);
@@ -246,11 +253,24 @@ pub(crate) fn reply_for<'a, H: AsRef<str>>(
     object: &str, want: Want, status: u16, headers: &[(H, H)], body: Vec<u8, Alloc<'a>>,
     alloc: Alloc<'a>, range: Option<(u64, u64)>,
 ) -> Reply<'a> {
+    let most = match want {
+        Want::Get { .. } => OBJECT_MOST,
+        Want::Head => 0,
+        Want::Put | Want::Begin | Want::Part | Want::Finish => XML_MOST,
+    };
+    if body.len() as u64 > most || headers.len() > 128 {
+        return Reply::Failed { why: format_in!(alloc, "{object}: oversized response") };
+    }
+    let mut remaining = 64 * 1024usize;
     let mut etag = "";
     let mut length = None;
     let mut content_range = None;
     for (key, value) in headers {
         let (key, value) = (key.as_ref(), value.as_ref());
+        let Some(left) = remaining.checked_sub(key.len()).and_then(|n| n.checked_sub(value.len())) else {
+            return Reply::Failed { why: format_in!(alloc, "{object}: oversized response headers") };
+        };
+        remaining = left;
         if key.eq_ignore_ascii_case("etag") {
             if !etag.is_empty() || !valid_etag(value) {
                 return Reply::Failed { why: format_in!(alloc, "{object}: invalid or duplicate ETag") };
@@ -571,6 +591,7 @@ pub fn save_tickets<'d>(dir: &'d std::path::Path, tickets: &[blaze_http::h3::Tic
     use std::os::unix::fs::OpenOptionsExt;
     let at = Place { dir, file: http3::TICKETS_FILE };
     let path = joined(dir, http3::TICKETS_FILE, scratch);
+    crate::settings::reject_symlinks(as_path(&path)).map_err(|why| TicketsError::Write { at, aside: false, why })?;
     use core::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let bytes = http3::encode_tickets(tickets, scratch);
