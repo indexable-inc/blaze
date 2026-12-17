@@ -54,7 +54,7 @@ use blaze_typeck::{ItemKey, Name, PNode, PTys, Shape};
 use super::anon::prim_name;
 use super::check::{Records, make_for};
 use super::const_qpath::LeafTy;
-use super::consts::{ConstFail, Consts, defining_layout, int_of};
+use super::consts::{ConstFail, Consts, HeadEval, defining_layout};
 use super::keys::{anon_const_key, checker_of};
 use super::source::NamesSource;
 use super::types::{Env, Heads, SelfTy};
@@ -851,7 +851,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         let out = match find(r, e, &mut |r, need_c| super::check::eval_len(r, need_c)) {
             Ok(Some(FoundConst::Inherent { constant, ty })) => match r.consts.take() {
                 Some((consts, prepared)) => {
-                    let got = consts.value(r, prepared, constant).map(int_of);
+                    let got = consts.head_bits(r, prepared, constant, None, HeadEval::Standalone);
                     r.consts = Some((consts, prepared));
                     match got {
                         Ok(Some(bits)) => Ok(Some((bits, ty))),
@@ -863,7 +863,7 @@ pub fn eval_asked<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             },
             Ok(Some(FoundConst::Trait { declared, self_node, ty })) => match r.consts.take() {
                 Some((consts, prepared)) => {
-                    let got = consts.trait_const_value(r, prepared, declared, self_node).map(int_of);
+                    let got = consts.head_bits(r, prepared, declared, Some(self_node), HeadEval::Standalone);
                     r.consts = Some((consts, prepared));
                     match got {
                         Ok(Some(bits)) => Ok(Some((bits, ty))),
@@ -916,7 +916,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
     }
     r.store.maps.inherents.borrow_mut().set(c, State::Running);
     let out = match find(r, e, &mut |r, need_c| consts.eval_const_need(r, prepared, need_c)) {
-        Ok(Some(FoundConst::Inherent { constant, ty })) => match consts.eval_const_key(r, prepared, constant).map(int_of) {
+        Ok(Some(FoundConst::Inherent { constant, ty })) => match consts.head_bits(r, prepared, constant, None, HeadEval::Dependency) {
             Ok(Some(bits)) => Ok(Some((bits, ty))),
             Ok(None) => Err(InherentFail::NotInteger { constant }),
             Err(error) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {
@@ -925,7 +925,7 @@ pub fn first<'n, S: NamesSource<'n>>(consts: &mut Consts<'n>, r: &mut Records<'_
             }
             Err(error) => Err(InherentFail::Eval { constant, error }),
         },
-        Ok(Some(FoundConst::Trait { declared, self_node, ty })) => match consts.eval_trait_const_key(r, prepared, declared, self_node).map(int_of) {
+        Ok(Some(FoundConst::Trait { declared, self_node, ty })) => match consts.head_bits(r, prepared, declared, Some(self_node), HeadEval::Dependency) {
             Ok(Some(bits)) => Ok(Some((bits, ty))),
             Ok(None) => Err(InherentFail::NotInteger { constant: declared }),
             Err(error) if super::const_open::needed_first(&error).is_some() || error.infra_head_error().is_some() => {

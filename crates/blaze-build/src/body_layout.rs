@@ -28,7 +28,7 @@ use crate::guarded::{Guarded, guard, scratch as scratch_vec};
 use crate::instance::{PtyMap, ground};
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListAbi, Which};
-use crate::layout::{DynChain, Fields, LayoutCx, LayoutError, LayoutId, Layouts, Refusal, TagEncoding, Tail, Variants};
+use crate::layout::{DynChain, Fields, LayoutCx, LayoutError, LayoutId, Layouts, PtrBytes, Refusal, TagEncoding, Tail, TargetLayout, Variants};
 use crate::lower_lir::{
     BitFieldLayout, BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState,
     DropTarget, DynamicReceiverPlan, EnumTag, FieldAt, FieldLayout, IndirectReceiver, IntrinsicResult,
@@ -884,6 +884,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
     layouts: Layouts<A>,
+    target: TargetLayout,
     // This lowering owns one append-only ground table and borrows one set of
     // layout and impl facts. A PTy is a stable key only within that scope.
     drop_answers: PtyMap<bool, A>,
@@ -949,7 +950,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             Some(_) | None => UsingCapQuery::Known(air.using_caps),
         };
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
-        let mut layouts = Layouts::new_in(alloc);
+        let target = adts.target_layout();
+        let mut layouts = Layouts::with_target_layout_in(target, alloc);
         let coroutine_state = match coroutine {
             Some(c) if c.plan.do_machine.is_none() => {
                 let local = c.plan.state_param.checked_add(1)
@@ -1035,6 +1037,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             callees: air.callees,
             layout_cx,
             layouts,
+            target,
             drop_answers,
             drops,
             transport: None,
@@ -1130,7 +1133,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
 
     fn stage_opts(&self) -> StageBOpts {
         StageBOpts {
-            ptr_bits: u32::from(self.layouts.ptr_bytes()) * 8,
+            ptr_bits: self.target.ptr_bits(),
             conv: Conv::C,
             coroutine_ty: self.coroutine.map(|coroutine| coroutine.ty),
         }
@@ -1234,7 +1237,10 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
         let (kind, stride) = match row.tail {
             Tail::Slice { stride } => {
-                let metadata = if self.layouts.ptr_bytes() == 4 { Ty::I32 } else { Ty::I64 };
+                let metadata = match self.target.ptr_bytes {
+                    PtrBytes::B4 => Ty::I32,
+                    PtrBytes::B8 => Ty::I64,
+                };
                 (LayoutKind::Unsized { metadata }, stride)
             }
             Tail::Dyn => (LayoutKind::Unsized { metadata: Ty::PTR }, row.size),
@@ -2284,7 +2290,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
     ) -> Result<Ssa, StageBError> {
         let body = self.body.view();
         let missing = || StageBError::MissingConstantData { constant };
-        const_data::check_address_width(self.layouts.ptr_bytes(), builder.ptr_bits()).map_err(|error| {
+        const_data::check_address_width(self.target.ptr_bytes, builder.ptr_bits()).map_err(|error| {
             self.failure = Some(error);
             missing()
         })?;
@@ -3414,7 +3420,7 @@ fn wide_tuple_projections_leave_field_directories_empty() {
     with alloc = alloc {
         let mut tys = PortableTys::new();
         let unit = tys.push(PortableTy::Unit);
-        let word = tys.push(PortableTy::U64);
+        let word = tys.push(PortableTy::Usize);
         let members = tys.push_list(&[word; 64]);
         let tuple = tys.push(PortableTy::Tuple(members));
         let mut body = guard(AirBodyBuilder::new(tys), alloc);
@@ -3432,8 +3438,8 @@ fn wide_tuple_projections_leave_field_directories_empty() {
         body.0.blocks.push(BlockDecl { kind: BlockKind::Normal, stmts: Range { start: 0, end: 1 } });
 
         let mut g = G::new();
-        let u64_ty = g.n(PNode::Uint(UintTy::U64));
-        let ground_types = [g.tuple(&[]), u64_ty, g.tuple(&[u64_ty; 64])];
+        let usize_ty = g.n(PNode::Uint(UintTy::Usize));
+        let ground_types = [g.tuple(&[]), usize_ty, g.tuple(&[usize_ty; 64])];
         let input = StageInput {
             body: match verify_lowering_in(body.0.as_lowering(None), alloc) {
                 Ok(verified) => verified,
@@ -3443,21 +3449,24 @@ fn wide_tuple_projections_leave_field_directories_empty() {
             ground_types: &ground_types, refs: &[], callees: &[],
         };
         let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
-        let facts = World::default();
-        let mut cx = match LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc) {
-            Ok(cx) => cx,
-            Err(err) => panic!("prepare tuple fixture: {err:?}"),
-        };
-        for index in 0..64 {
-            let field = FieldLayout::byte(Some(word), u64::from(index) * 8);
-            let actual = match cx.field_at(tuple, None, index, &body.0.tys) {
-                Ok(actual) => actual,
-                Err(err) => panic!("look up tuple field {index}: {err:?}"),
+        for width in [PtrBytes::B4, PtrBytes::B8] {
+            let facts = World { target_layout: TargetLayout::new(width), ..World::default() };
+            let mut cx = match LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc) {
+                Ok(cx) => cx,
+                Err(err) => panic!("prepare tuple fixture: {err:?}"),
             };
-            assert_eq!(actual, Some(FieldAt { field, container_size: 64 * 8 }));
-            assert!(cx.work.0.fields.is_empty() && cx.work.0.field_types.is_empty());
+            assert_eq!(cx.stage_opts().ptr_bits, width.bits());
+            for index in 0..64 {
+                let field = FieldLayout::byte(Some(word), u64::from(index) * width.bytes_u64());
+                let actual = match cx.field_at(tuple, None, index, &body.0.tys) {
+                    Ok(actual) => actual,
+                    Err(err) => panic!("look up tuple field {index}: {err:?}"),
+                };
+                assert_eq!(actual, Some(FieldAt { field, container_size: 64 * width.bytes_u64() }));
+                assert!(cx.work.0.fields.is_empty() && cx.work.0.field_types.is_empty());
+            }
+            assert!(matches!(cx.field_at(tuple, None, 64, &body.0.tys), Ok(None)));
         }
-        assert!(matches!(cx.field_at(tuple, None, 64, &body.0.tys), Ok(None)));
     }
 }
 

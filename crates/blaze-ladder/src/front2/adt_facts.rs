@@ -73,6 +73,7 @@ struct InRow {
     lang: AdtLang,
     lifetimes: u32,
     generics: u32,
+    declared: (usize, usize),
     /// Its fields in `fields`.
     fields: (usize, usize),
     input: StableHasher,
@@ -111,6 +112,7 @@ enum DeclKind<'s> {
 /// [`AdtFactsInput::refused`].
 pub struct AdtFactsInput<'s, 'a> {
     rows: Covariant<'a, Vec<InRow>>,
+    declared: Covariant<'a, Vec<Solving>>,
     fields: Covariant<'a, Vec<FieldIn<'s>>>,
     decls: Covariant<'a, Vec<Decl<'s>>>,
     laid: Covariant<'a, Vec<LaidNode>>,
@@ -121,6 +123,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         AdtFactsInput {
             rows: Covariant::new(Vec::new(), alloc),
+            declared: Covariant::new(Vec::new(), alloc),
             fields: Covariant::new(Vec::new(), alloc),
             decls: Covariant::new(Vec::new(), alloc),
             laid: Covariant::new(Vec::new(), alloc),
@@ -144,7 +147,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         let refused = (self.rows.len() >= MOST_ADTS).then_some(AdtFactsRefusal::TooMany);
         h.tag(u8::from(refused.is_some()));
         with alloc = self.alloc {
-            self.rows.push(InRow { key, lang, lifetimes, generics, fields: (at, at), input: h, refused, orefused: None });
+            self.rows.push(InRow { key, lang, lifetimes, generics, declared: (0, 0), fields: (at, at), input: h, refused, orefused: None });
         }
     }
 
@@ -157,7 +160,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         hash_refusal(&mut h, why);
         let at = self.fields.len();
         with alloc = self.alloc {
-            self.rows.push(InRow { key, lang: AdtLang::Plain, lifetimes: 0, generics: 0, fields: (at, at), input: h, refused: Some(why), orefused: None });
+            self.rows.push(InRow { key, lang: AdtLang::Plain, lifetimes: 0, generics: 0, declared: (0, 0), fields: (at, at), input: h, refused: Some(why), orefused: None });
         }
     }
 
@@ -269,6 +272,24 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         &mut self, key: tc::ItemKey, row: &super::heads::AdtRow, tys: tc::PTys<'_>,
         arity: &impl Arity, reader: &'s impl tc::region_facts::RegionFacts,
     ) -> &[LaidNode] {
+        if !row.declared_variance.is_empty() && let Some(current) = self.rows.last_mut() {
+            use blaze_zir::TypeParamVariance;
+            let from = self.declared.len();
+            current.input.tag(0xfa);
+            with alloc = self.alloc {
+                for declared in row.declared_variance.iter() {
+                    let constraint = match declared {
+                        TypeParamVariance::Inferred => Solving::Bi,
+                        TypeParamVariance::Covariant => Solving::Co,
+                        TypeParamVariance::Contravariant => Solving::Contra,
+                        TypeParamVariance::Invariant => Solving::In,
+                    };
+                    current.input.tag(constraint.tag());
+                    self.declared.push(constraint);
+                }
+            }
+            current.declared = (from, self.declared.len());
+        }
         let start = self.laid.len();
         for (vi, v) in row.variants.iter().enumerate() {
             let Some(fields) = row.fields.as_slice().get(v.fields.range()) else {
@@ -530,6 +551,11 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                     }
                     let look = Look { rows: &self.rows, table: &*table };
                     let output = next.as_mut_slice().get_mut(from..)?;
+                    // An explicit contract also constrains unused parameters and
+                    // participates in recursive constraints from the first round.
+                    let types = output.get_mut(blaze_own::blaze_int::idx(row.lifetimes)..)?;
+                    let declared = self.declared.as_slice().get(row.declared.0..row.declared.1)?;
+                    types.get_mut(..declared.len())?.copy_from_slice(declared);
                     for f in self.fields.as_slice().get(row.fields.0..row.fields.1)? {
                         let laid = self.laid.as_slice().get(f.laid.0..f.laid.1)?;
                         if let Err(why) = constrain_field(laid, f.col, row.lifetimes, row.generics, &look, ctx, output) {

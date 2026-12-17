@@ -145,10 +145,7 @@ fn named_values_reach_free_and_method_parameters() -> Result<(), blaze_ladder::r
     for body in ["foo(offset: 1, len: 2)", "let s = Slice; s.slice(offset: 1, len: 2)"] {
         assert_eq!(super::jit::execute(BLAZE, ITEMS, body)?, 12, "{body}");
     }
-    // Never execute this as foo(2, 1) until lowering applies the permutation.
-    let result = super::jit::execute(BLAZE, ITEMS, "foo(len: 2, offset: 1)");
-    assert!(matches!(&result, Err(error) if format!("{error:?}").contains("execution of reordered named arguments")),
-        "{result:?}");
+    assert_eq!(super::jit::execute(BLAZE, ITEMS, "foo(len: 2, offset: 1)")?, 12);
     Ok(())
 }
 

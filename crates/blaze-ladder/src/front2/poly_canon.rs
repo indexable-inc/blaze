@@ -8152,7 +8152,8 @@ mod tests {
         assert_eq!(c1.as_slice(), c1_lifted.as_slice());
 
         // 3. Native integration with `blaze_build::layout::Layouts::of` + `canonical_representative_pty`!
-        let mut layouts = Layouts::new_in(alloc);
+        let target = blaze_build::layout::TargetLayout::new(blaze_build::layout::PtrBytes::B8);
+        let mut layouts = Layouts::with_target_layout_in(target, alloc);
         let mut g3 = PortableTys::new_in(alloc);
         let l_u64 = crate::must_ok(g3.intern(PNode::Uint(UintTy::U64)), "intern type");
         let l_f64 = crate::must_ok(g3.intern(PNode::Float(FloatTy::F64)), "intern type");

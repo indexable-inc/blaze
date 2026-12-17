@@ -87,7 +87,24 @@ fn cleanup_segments<T: Copy>(pads: &[(usize, T)]) -> impl Iterator<Item = (T, co
 
 #[cfg(test)]
 mod shim_plan_tests {
-    use super::{BuildError, PTy, cleanup_segments, union_remap};
+    use super::{BuildError, PTy, Prim, ShimCx, Subst, cleanup_segments, second, union_remap};
+
+    #[test]
+    fn shim_builder_and_wide_pointer_offsets_follow_target() -> Result<(), BuildError> {
+        use crate::layout::{PtrBytes, TargetLayout, tests::{G, World}};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut g = G::new();
+        let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
+        for width in [PtrBytes::B4, PtrBytes::B8] {
+            let facts = World { target_layout: TargetLayout::new(width), ..World::default() };
+            let cx = ShimCx::new(&mut subst, &facts, alloc);
+            assert_eq!(cx.b.ptr_bits(), width.bits());
+            assert_eq!(cx.layouts.ptr_bytes(), width.bytes());
+            assert_eq!(second(0, Prim::Ptr, Prim::Ptr, cx.layouts.ptr_bytes())?, i32::from(width.bytes()));
+        }
+        Ok(())
+    }
 
     #[test]
     fn shared_cleanup_emits_each_drop_once_even_for_equal_depths_and_gaps() {
@@ -196,10 +213,10 @@ enum V {
     Mem { ptr: Value, off: i32, lay: LayoutId },
 }
 
-fn second(base: i32, first: Prim, second: Prim) -> Result<i32, BuildError> {
+fn second(base: i32, first: Prim, second: Prim, ptr_bytes: u8) -> Result<i32, BuildError> {
     let invalid = || BuildError::Malformed { what: "a scalar pair with an invalid second offset" };
-    let mask = 1u64.checked_shl(u32::from(second.align())).ok_or_else(invalid)? - 1;
-    let delta = first.size().checked_add(mask).ok_or_else(invalid)? & !mask;
+    let mask = second.size_for(ptr_bytes).and_then(|size| size.checked_sub(1)).ok_or_else(invalid)?;
+    let delta = first.size_for(ptr_bytes).ok_or_else(invalid)?.checked_add(mask).ok_or_else(invalid)? & !mask;
     base.checked_add(i32::try_from(delta).map_err(|_| invalid())?).ok_or_else(invalid)
 }
 
@@ -248,12 +265,13 @@ struct ShimCx<'a, 'g, 't, A: Allocator + Copy> {
 
 impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     fn new(subst: &'a mut Subst<'g, 't>, adts: &'a dyn Adts, alloc: A) -> Self {
+        let target = adts.target_layout();
         Self {
             subst,
             adts,
             alloc,
-            b: Builder::new_in(64, alloc),
-            layouts: Layouts::new_in(alloc),
+            b: Builder::new_in(target.ptr_bits(), alloc),
+            layouts: Layouts::with_target_layout_in(target, alloc),
             panic: adts.panic(),
             refs: Vec::new_in(alloc),
             ref_slots: crate::instance::IndexSlots::new_in(alloc),
@@ -365,12 +383,20 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         Ok(self.b.slot(size, l.align, kind))
     }
 
+    fn prim_align(&self, prim: Prim) -> Result<u8, BuildError> {
+        if prim == Prim::Ptr {
+            return u8::try_from(self.layouts.ptr_bytes().trailing_zeros())
+                .map_err(|_| self.malformed("a pointer alignment past u8"));
+        }
+        Ok(prim.align())
+    }
+
     fn offset_addr(&mut self, ptr: Value, off: i32) -> Value {
         if off == 0 {
             return ptr;
         }
         let bits = u64::from_ne_bytes(i64::from(off).to_ne_bytes());
-        let delta = self.b.iconst(Ty::I64, u128::from(bits));
+        let delta = self.b.iconst(self.b.usize_ty(), u128::from(bits));
         self.b.ptr_add(Flags::NONE, ptr, delta)
     }
 
@@ -386,7 +412,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 Flags::NONE,
                 ptr,
                 off,
-                MemAttrs::aligned(s.prim.align().min(l.align)),
+                MemAttrs::aligned(self.prim_align(s.prim)?.min(l.align)),
             )));
         }
         if let Some((a, b)) = l.pair {
@@ -395,14 +421,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 Flags::NONE,
                 ptr,
                 off,
-                MemAttrs::aligned(a.prim.align().min(l.align)),
+                MemAttrs::aligned(self.prim_align(a.prim)?.min(l.align)),
             );
             let y = self.b.load(
                 lir(b.prim).0,
                 Flags::NONE,
                 ptr,
-                second(off, a.prim, b.prim)?,
-                MemAttrs::aligned(b.prim.align().min(l.align)),
+                second(off, a.prim, b.prim, self.layouts.ptr_bytes())?,
+                MemAttrs::aligned(self.prim_align(b.prim)?.min(l.align)),
             );
             return Ok(V::Two(x, y));
         }
@@ -434,14 +460,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     a,
                     ptr,
                     off,
-                    MemAttrs::aligned(sa.prim.align().min(align)),
+                    MemAttrs::aligned(self.prim_align(sa.prim)?.min(align)),
                 );
                 self.b.store(
                     Flags::NONE,
                     b,
                     ptr,
-                    second(off, sa.prim, sb.prim)?,
-                    MemAttrs::aligned(sb.prim.align().min(align)),
+                    second(off, sa.prim, sb.prim, self.layouts.ptr_bytes())?,
+                    MemAttrs::aligned(self.prim_align(sb.prim)?.min(align)),
                 );
             }
             V::Mem { ptr: from, off: from_off, .. } => {
@@ -1017,7 +1043,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
 
     /// Emits `dyn` trait object drop glue: loads vtable slot 0 and calls it with `data` if non-zero.
     fn emit_dyn_glue(&mut self, data: Value, vt: Value, unwinding: bool) -> Result<Option<blaze_lir::Block>, BuildError> {
-        let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, MemAttrs::aligned(3));
+        let pointer_align = MemAttrs::aligned(self.prim_align(Prim::Ptr)?);
+        let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, pointer_align);
         let zero = self.b.null();
         let set = self.b.icmp(IntCond::Ne, f, zero);
         let yes = self.b.create_block(BlockKind::Normal);
@@ -1051,14 +1078,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let exit = self.b.create_block(BlockKind::Normal);
         self.b.jump((header, &[from]));
         self.b.begin(header);
-        let i = self.b.param(Ty::I64);
+        let i = self.b.param(self.b.usize_ty());
         let more = self.b.icmp(IntCond::Ult, i, len);
         self.b.br(Flags::NONE, more, (body, &[]), (exit, &[]));
         self.b.begin(body);
-        let s = self.b.iconst(Ty::I64, u128::from(stride));
+        let s = self.b.iconst(self.b.usize_ty(), u128::from(stride));
         let off = self.b.binary(Op::Mul, Flags::NONE, i, s);
         let ep = self.b.ptr_add(Flags::NONE, data, off);
-        let one = self.b.iconst(Ty::I64, 1);
+        let one = self.b.iconst(self.b.usize_ty(), 1);
         let next = self.b.binary(Op::Add, Flags::NONE, i, one);
         let pad = self.emit_drop_sized_call(elem, ep, 0, unwinding)?;
         self.b.jump((header, &[next]));
@@ -1072,15 +1099,15 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let exn = self.b.param(Ty::PTR);
             self.b.jump((u_header, &[next, exn]));
             self.b.begin(u_header);
-            let ui = self.b.param(Ty::I64);
+            let ui = self.b.param(self.b.usize_ty());
             let uexn = self.b.param(Ty::PTR);
             let umore = self.b.icmp(IntCond::Ult, ui, len);
             self.b.br(Flags::NONE, umore, (u_body, &[]), (u_exit, &[uexn]));
             self.b.begin(u_body);
-            let us = self.b.iconst(Ty::I64, u128::from(stride));
+            let us = self.b.iconst(self.b.usize_ty(), u128::from(stride));
             let uoff = self.b.binary(Op::Mul, Flags::NONE, ui, us);
             let uep = self.b.ptr_add(Flags::NONE, data, uoff);
-            let uone = self.b.iconst(Ty::I64, 1);
+            let uone = self.b.iconst(self.b.usize_ty(), 1);
             let unext = self.b.binary(Op::Add, Flags::NONE, ui, uone);
             let _ = self.emit_drop_sized_call(elem, uep, 0, true)?;
             self.b.jump((u_header, &[unext, uexn]));
@@ -1114,7 +1141,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
         let elay = self.layout(elem)?;
         let stride = self.layouts.get(elay).size;
-        let zero = self.b.iconst(Ty::I64, 0);
+        let zero = self.b.iconst(self.b.usize_ty(), 0);
         self.emit_elements_loop(elem, data, zero, len, stride, unwinding)
     }
 
@@ -1137,8 +1164,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let pointer_bytes = self.layouts.ptr_bytes();
         let metadata_offset = pointer_offset.checked_add(i32::from(pointer_bytes))
             .ok_or(self.malformed("a `Box` pointer metadata offset past i32"))?;
-        let pointer_align = MemAttrs::aligned(u8::try_from(pointer_bytes.trailing_zeros())
-            .map_err(|_| self.malformed("a pointer alignment past u8"))?);
+        let pointer_align = MemAttrs::aligned(self.prim_align(Prim::Ptr)?);
         let node = self.node(t)?;
         if let PNode::Dynamic(_) = node {
             let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
@@ -1146,7 +1172,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             self.emit_dyn_glue(data, vt, unwinding)
         } else if let PNode::Slice(_) | PNode::Str = node {
             let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
-            let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
+            let len = self.b.load(self.b.usize_ty(), Flags::NONE, p, metadata_offset, pointer_align);
             self.emit_slice_glue(t, data, len, unwinding)
         } else {
             if self.needs_drop_of(t)? {
@@ -1155,8 +1181,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 match self.layouts.get(t_lay).tail {
                     Tail::Sized => self.emit_drop_sized_call(t, data, 0, unwinding),
                     Tail::Slice { .. } => {
-                        let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
-                        self.emit_drop_wide_call(t, data, len, Ty::I64, unwinding)
+                        let len = self.b.load(self.b.usize_ty(), Flags::NONE, p, metadata_offset, pointer_align);
+                        self.emit_drop_wide_call(t, data, len, self.b.usize_ty(), unwinding)
                     }
                     Tail::Dyn => {
                         let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
@@ -1313,8 +1339,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             if count == 0 {
                 return Ok(());
             }
-            let zero = self.b.iconst(Ty::I64, 0);
-            let len = self.b.iconst(Ty::I64, u128::from(count));
+            let zero = self.b.iconst(self.b.usize_ty(), 0);
+            let len = self.b.iconst(self.b.usize_ty(), u128::from(count));
             if let Some(u_exit) =
                 self.emit_elements_loop(elem, p, zero, len, stride, unwinding)?
             {
@@ -2144,7 +2170,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let fp = match which {
                     FnTrait::Fn | FnTrait::FnMut => {
                         let ptr = self.scalar(me)?;
-                        self.b.load(Ty::PTR, Flags::NONE, ptr, 0, MemAttrs::aligned(3))
+                        self.b.load(Ty::PTR, Flags::NONE, ptr, 0, MemAttrs::aligned(self.prim_align(Prim::Ptr)?))
                     }
                     FnTrait::FnOnce => self.scalar(me)?,
                 };
@@ -2597,7 +2623,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.b.iconst(ty, tag.value)
             };
             // A niche can occupy a packed field at an unaligned offset.
-            let align = tag.scalar.prim.align().min(self.field_alignment(lay, at)?);
+            let align = self.prim_align(tag.scalar.prim)?.min(self.field_alignment(lay, at)?);
             self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(align));
         }
         Ok(())
@@ -3347,12 +3373,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let input = self.take_param(in_lay, p_in, &mut params)?;
         let ptr = match input {
             V::One(ptr) if self.b.ty(ptr) == Ty::PTR => ptr,
-            V::Mem { ptr, off, .. } if self.layouts.get(in_lay).size == 8 => self.b.load(
+            V::Mem { ptr, off, .. } if self.layouts.get(in_lay).size == u64::from(self.layouts.ptr_bytes()) => self.b.load(
                 Ty::PTR,
                 Flags::NONE,
                 ptr,
                 off,
-                MemAttrs::aligned(self.layouts.get(in_lay).align.min(3)),
+                MemAttrs::aligned(self.layouts.get(in_lay).align.min(self.prim_align(Prim::Ptr)?)),
             ),
             V::One(_) | V::Mem { .. } | V::None | V::Two(..) => {
                 return Err(BuildError::UnsupportedSig {
@@ -3364,13 +3390,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let value = match out.scalar.map(|scalar| scalar.prim) {
             Some(Prim::Ptr) => V::One(ptr),
             Some(prim @ Prim::Int { .. }) => {
-                let addr = self.b.convert(Op::Expose, Flags::NONE, Ty::I64, ptr);
+                let addr = self.b.convert(Op::Expose, Flags::NONE, self.b.usize_ty(), ptr);
                 V::One(resize_in(&mut self.b, addr, lir(prim).0, false))
             }
-            Some(Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128) | None if out.size == 8 => {
+            Some(Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128) | None if out.size == u64::from(self.layouts.ptr_bytes()) => {
                 let slot = self.new_slot(out_lay, SlotKind::Temp)?;
                 let dst = self.b.slot_addr(slot);
-                self.b.store(Flags::NONE, ptr, dst, 0, MemAttrs::aligned(out.align.min(3)));
+                self.b.store(Flags::NONE, ptr, dst, 0, MemAttrs::aligned(out.align.min(self.prim_align(Prim::Ptr)?)));
                 V::Mem { ptr: dst, off: 0, lay: out_lay }
             }
             Some(Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128) | None => {

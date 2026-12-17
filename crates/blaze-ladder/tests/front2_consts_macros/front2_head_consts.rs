@@ -1449,7 +1449,7 @@ fn main() {}
     let decoded = head_record::decode_with_origins_boxed_inline(&encoded_dk, None, &seeded.tys, alloc, &mut keep_text, &mut |_, _| Ok(()))
         .unwrap_or_else(|e| panic!("decode dk: {e}"));
     seeded
-        .file_heads(Want::Head(cfg), [(HeadAt::Fn(dk), blaze_own::Box::into_inner(decoded))])
+        .file_heads(&names, Want::Head(cfg), [(HeadAt::Fn(dk), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads dk: {e}"));
     seeded.field_defaults.insert(rk, blaze_ladder::Covariant::from_slice_in(&[Some(dk)], alloc)).must("seed field defaults");
     let (mut buckets, mut consts) = (None, Consts::default());
@@ -2952,7 +2952,7 @@ fn main() {}
     let decoded = head_record::decode_with_origins_boxed_inline(&encoded_dk, None, &direct.tys, alloc, &mut keep_text, &mut |_, _| Ok(()))
         .unwrap_or_else(|e| panic!("decode dk_before: {e}"));
     direct
-        .file_heads(Want::Adt(opts_after), [(HeadAt::Fn(dk_before), blaze_own::Box::into_inner(decoded))])
+        .file_heads(&names_after, Want::Adt(opts_after), [(HeadAt::Fn(dk_before), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads: {e}"));
     direct.field_defaults.insert(checker_of(opts_after), blaze_ladder::Covariant::from_slice_in(&[Some(dk_before)], alloc)).must("seed field defaults");
     assert!(

@@ -43,7 +43,7 @@ use blaze_lir::{AtomicRmw, Builder, Flags, IntCond, Op, Ordering, Sink, Ty, Valu
 use blaze_typeck::{AdtKind, ItemKey, Name, PNode, PTy, PTys, RecordSchema};
 
 use crate::layout::{
-    LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, Prim, TagEncoding, Tail, Variants,
+    LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, Prim, PtrPlacement, TagEncoding, Tail, Variants,
 };
 use crate::layout::{TBI_ADDR_MASK, TBI_TAG_SHIFT};
 
@@ -1767,12 +1767,6 @@ impl<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone> B<'_, '_, '_, '_,
         self.b.iconst(self.b.usize_ty(), u128::from(v))
     }
 
-    fn metadata(&mut self, at: Value, ty: Ty) -> Value {
-        let word = self.cx.layouts.ptr_bytes();
-        let align = if word == 4 { 2 } else { 3 };
-        self.b.load(ty, Flags::NONE, at, i32::from(word), MemAttrs::aligned(align))
-    }
-
     /// `v` converted to `to`'s width, zero- or sign-extended.
     fn resize(&mut self, v: Value, to: Ty, signed: bool) -> Value {
         resize_in(self.b, v, to, signed)
@@ -1820,10 +1814,23 @@ pub(crate) fn build_with_runtime_layout<
     runtime: Option<RuntimeLayout>,
 ) -> Result<Out, IntrinsicError> {
     let mut s = B { b, cx, which: c.which };
-    if s.b.ptr_bits() != u32::from(s.cx.layouts.ptr_bytes()) * 8 {
+    let target = s.cx.layouts.layout_target().ok_or_else(|| s.shape("invalid target pointer width"))?;
+    if s.b.ptr_bits() != target.ptr_bits() {
         return Err(s.shape("layout and LIR pointer widths disagree"));
     }
     let word = s.b.usize_ty();
+    let pointer_attrs = MemAttrs::aligned(match target.ptr_bytes {
+        crate::layout::PtrBytes::B4 => 2,
+        crate::layout::PtrBytes::B8 => 3,
+    });
+    let metadata = |b: &mut Builder<LA, S>, at, ty| {
+        b.load(ty, Flags::NONE, at, i32::from(target.ptr_bytes.bytes()), pointer_attrs)
+    };
+    if let Some(layout) = &runtime {
+        if s.b.ty(layout.size) != word || s.b.ty(layout.align) != word {
+            return Err(s.shape("runtime layout size and alignment must be target usize values"));
+        }
+    }
     let t0 = ty_arg(c, 0);
     let scalar = |i: usize| match c.args.get(i) {
         Some(Arg::Scalar(v)) => Some(*v),
@@ -1842,7 +1849,7 @@ pub(crate) fn build_with_runtime_layout<
                 l.align
             } else if l.slice {
                 let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
-                let len = s.metadata(*at, word);
+                let len = metadata(s.b, *at, word);
                 s.b.binary(Op::Mul, Flags::NONE, len, l.size)
             } else {
                 l.size
@@ -1881,7 +1888,7 @@ pub(crate) fn build_with_runtime_layout<
                 // prefix, so its answer is the vtable's words themselves).
                 Tail::Dyn => {
                     let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
-                    let vt = s.metadata(*at, Ty::PTR);
+                    let vt = metadata(s.b, *at, Ty::PTR);
                     let prefix = s.cx.layouts.dyn_chain(id).ok_or(s.shape("a `dyn` tail whose row has no prefix"))?;
                     let (size, align) = crate::dyn_tail::size_and_align(&mut *s.b, prefix, vt);
                     Out::Scalar(if c.which == W::SizeOfVal { size } else { align })
@@ -1891,7 +1898,7 @@ pub(crate) fn build_with_runtime_layout<
                 Tail::Slice { stride } => {
                     // The length is the wide pointer's metadata.
                     let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
-                    let len = s.metadata(*at, word);
+                    let len = metadata(s.b, *at, word);
                     // `l.size` of an unsized row is its tail's offset, unrounded (layout.rs
                     // `univariant`).
                     Out::Scalar(crate::dyn_tail::slice_size(&mut *s.b, l.size, stride, l.align, len))
@@ -1984,7 +1991,8 @@ pub(crate) fn build_with_runtime_layout<
                 // An aggregate: `load volatile`s of the pieces of its bytes, each stored into a
                 // temporary the walk copies out.
                 None => {
-                    let p = Pieces::of(l.size, align, s.cx.layouts.ptr_bytes()).ok_or(IntrinsicError::Unsupported { which: c.which, why: "a volatile load of an aggregate past 512 accesses" })?;
+                    let p = Pieces::volatile(l.size, align, target.ptr_bytes, s.cx.layouts.ptr_placement(l.ty)?)
+                        .ok_or(IntrinsicError::Unsupported { which: c.which, why: "a volatile aggregate load requires at most 512 whole pieces and pointer alignment if it contains pointers" })?;
                     let size = u32::try_from(l.size).map_err(|_| s.shape("volatile load exceeds the slot size limit"))?;
                     let slot = s.b.slot(size, l.align, SlotKind::Temp);
                     let at = s.b.slot_addr(slot);
@@ -2016,7 +2024,8 @@ pub(crate) fn build_with_runtime_layout<
                 // An aggregate: each piece of its bytes loaded from the value's place (aligned
                 // as `T`) and stored `volatile`.
                 Arg::Place(from) if volatile => {
-                    let p = Pieces::of(l.size, align, s.cx.layouts.ptr_bytes()).ok_or(IntrinsicError::Unsupported { which: c.which, why: "a volatile store of an aggregate past 512 accesses" })?;
+                    let p = Pieces::volatile(l.size, align, target.ptr_bytes, s.cx.layouts.ptr_placement(l.ty)?)
+                        .ok_or(IntrinsicError::Unsupported { which: c.which, why: "a volatile aggregate store requires at most 512 whole pieces and pointer alignment if it contains pointers" })?;
                     for off in p.offsets() {
                         let v = s.b.load(p.ty, Flags::NONE, from, off, MemAttrs::aligned(p.align));
                         s.b.store(Flags::VOLATILE, v, ptr, off, MemAttrs::aligned(p.align));
@@ -2301,7 +2310,10 @@ pub(crate) fn build_with_runtime_layout<
             Arg::Scalar(_) | Arg::None => Out::None,
             Arg::Place(at) => {
                 let (ty, _) = s.scalar(c.ret)?;
-                Out::Scalar(s.metadata(at, ty))
+                if ty != word && ty != Ty::PTR {
+                    return Err(s.shape("pointer metadata must be a target usize or a vtable pointer"));
+                }
+                Out::Scalar(metadata(s.b, at, ty))
             }
         },
         // `aggregate_raw_ptr::<P, D, M>(data, meta)`: the data pointer when the metadata is
@@ -2362,8 +2374,7 @@ pub(crate) fn build_with_runtime_layout<
                 return Err(s.shape("`slice_get_unchecked`'s `T` is not the element of its `SlicePtr`"));
             }
             let (Some(Arg::Place(at)), Some(index)) = (c.args.first().copied(), scalar(1)) else { return Err(shape()) };
-            let align = if word == Ty::I32 { 2 } else { 3 };
-            let data = s.b.load(Ty::PTR, Flags::NONE, at, 0, MemAttrs::aligned(align));
+            let data = s.b.load(Ty::PTR, Flags::NONE, at, 0, pointer_attrs);
             let sz = if let Some(ref l) = runtime {
                 l.size
             } else {
@@ -2471,7 +2482,8 @@ pub(crate) fn build_with_runtime_layout<
             let id = s.layout(t0.ok_or_else(need_t)?)?;
             let l = *s.cx.layouts.get(id);
             let (Some(a), Some(b)) = (scalar(0), scalar(1)) else { return Err(shape()) };
-            let eq = match Pieces::of(l.size, l.align, s.cx.layouts.ptr_bytes()) {
+            // Comparing bytes does not copy provenance.
+            let eq = match Pieces::of(l.size, l.align, target.ptr_bytes, false) {
                 _ if l.size == 0 => s.b.iconst(Ty::I8, 1),
                 Some(p) if p.count <= RAW_EQ_PIECES => {
                     let mut differ = None;
@@ -2599,39 +2611,54 @@ pub const MOST_PIECES: u64 = 512;
 const RAW_EQ_PIECES: u64 = 16;
 
 /// The bytes of a value of `size` bytes at alignment `2^align` as `count` pieces of `width`
-/// bytes each. Use the widest aligned access up to eight bytes and one target word
-/// so an over-aligned aggregate never combines adjacent pointers into an integer.
+/// bytes each. Pointer-bearing copies require naturally aligned target words.
+/// Other copies use the widest of 8, 4, 2 and 1 bytes the alignment allows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Pieces {
-    /// Use a pointer for one target word so a pointer keeps its
-    /// provenance through a volatile copy.
+    /// Move pointer-sized pieces as pointers to preserve provenance through a volatile copy.
     pub ty: Ty,
     /// The integer of the piece's width, to compare it by.
     pub int: Ty,
     pub width: u64,
-    /// Log2 of `width`: each access's alignment.
+    /// Log2 of the guaranteed alignment of each access.
     pub align: u8,
     pub count: u64,
 }
 
 impl Pieces {
-    /// `None` for an invalid pointer width, a partial piece or more than [`MOST_PIECES`] pieces.
-    pub fn of(size: u64, align: u8, ptr_bytes: u8) -> Option<Pieces> {
-        let align = align.min(match ptr_bytes {
-            1 => 0,
-            2 => 1,
-            4 => 2,
-            8 | 16 => 3,
-            _ => return None,
-        });
-        let width = 1u64 << align;
+    /// Every pointer must start on a word boundary relative to the aggregate,
+    /// even when a packed field is nested inside an aligned outer type.
+    fn volatile(size: u64, align: u8, ptr_bytes: crate::layout::PtrBytes, placement: PtrPlacement) -> Option<Pieces> {
+        let has_ptrs = match placement {
+            PtrPlacement::Absent => false,
+            PtrPlacement::Offset(0) => true,
+            PtrPlacement::Offset(_) | PtrPlacement::Mixed => return None,
+        };
+        Self::of(size, align, ptr_bytes, has_ptrs)
+    }
+
+    /// Check the access alignment and refuse partial pieces or more than [`MOST_PIECES`] accesses.
+    pub fn of(size: u64, align: u8, ptr_bytes: crate::layout::PtrBytes, has_ptrs: bool) -> Option<Pieces> {
+        let log_width = if has_ptrs {
+            let ptr_align = match ptr_bytes {
+                crate::layout::PtrBytes::B4 => 2,
+                crate::layout::PtrBytes::B8 => 3,
+            };
+            if align < ptr_align {
+                return None;
+            }
+            ptr_align
+        } else {
+            align.min(3)
+        };
+        let width = 1u64 << log_width;
         let count = size / width;
-        if count > MOST_PIECES || size % width != 0 {
+        if size % width != 0 || count > MOST_PIECES {
             return None;
         }
-        let int = *[Ty::I8, Ty::I16, Ty::I32, Ty::I64].get(usize::from(align))?;
-        let ty = if width == u64::from(ptr_bytes) { Ty::PTR } else { int };
-        Some(Pieces { ty, int, width, align, count })
+        let int = *[Ty::I8, Ty::I16, Ty::I32, Ty::I64].get(usize::from(log_width))?;
+        let ty = if width == u64::from(ptr_bytes.bytes()) { Ty::PTR } else { int };
+        Some(Pieces { ty, int, width, align: log_width, count })
     }
 
     /// Each piece's byte offset (below 4 KiB: [`MOST_PIECES`] of at most 8 bytes).
@@ -3008,15 +3035,17 @@ pub(crate) fn caller_location_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocato
             .ok_or_else(|| shape("`Location` without its fields (filename, line, col)"))
     };
     let (f, ln, cl) = (offset(0)?, offset(1)?, offset(2)?);
-    let word = layouts.ptr_bytes();
-    if !matches!(word, 4 | 8) || b.ptr_bits() != u32::from(word) * 8 {
-        return Err(shape("layout and LIR pointer widths disagree"));
+    let width = layouts.ptr_bytes_typed().ok_or_else(|| shape("invalid target pointer width"))?;
+    if width.bits() != b.ptr_bits() {
+        return Err(shape("`Location` layout and LIR pointer widths disagree"));
     }
-    if f.checked_add(u64::from(word) * 2).is_none_or(|end| end > l.size)
-        || ln.checked_add(4).map_or(true, |end| end > l.size)
-        || cl.checked_add(4).map_or(true, |end| end > l.size)
-    {
-        return Err(shape("`Location`'s fields are not a wide pointer and two `u32`s"));
+    let bad_row = || shape("a field outside the location row");
+    let end = |start: u64, bytes| start.checked_add(bytes).filter(|&end| end <= l.size).ok_or_else(bad_row);
+    let file_end = end(f, 2 * width.bytes_u64())?;
+    let line_end = end(ln, 4)?;
+    let col_end = end(cl, 4)?;
+    if (ln < file_end && f < line_end) || (cl < file_end && f < col_end) || (cl < line_end && ln < col_end) {
+        return Err(shape("overlapping `Location` fields"));
     }
     if l.size > 64 {
         return Err(shape("a `Location` past 64 bytes"));
@@ -3034,15 +3063,13 @@ pub(crate) fn caller_location_at<LA: Allocator + Clone, S: Sink<LA>, A: Allocato
         long.as_mut_slice()
     };
     path.get_mut(..at.file.len()).ok_or_else(bad_path)?.copy_from_slice(at.file.as_bytes());
-    let bad_row = || shape("a field outside the location row");
     let size = usize::try_from(l.size).map_err(|_| bad_row())?;
     let start = usize::try_from(f).map_err(|_| bad_row())?;
     let mut row = [0u8; 64];
     let row = row.get_mut(..size).ok_or_else(bad_row)?;
-    let word = usize::from(word);
-    let length = u64::from(len).to_le_bytes();
-    row.get_mut(start..).and_then(|field| field.get_mut(word..2 * word))
-        .ok_or_else(bad_row)?.copy_from_slice(length.get(..word).ok_or_else(bad_row)?);
+    let word = usize::from(width.bytes());
+    let length = row.get_mut(start..).and_then(|field| field.get_mut(word..2 * word)).ok_or_else(bad_row)?;
+    length.copy_from_slice(u64::from(len).to_le_bytes().get(..word).ok_or_else(bad_row)?);
     let offset = u32::try_from(f).map_err(|_| bad_row())?;
     let ln = u32::try_from(ln).map_err(|_| bad_row())?;
     let cl = u32::try_from(cl).map_err(|_| bad_row())?;

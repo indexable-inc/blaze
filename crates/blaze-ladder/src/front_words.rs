@@ -56,15 +56,24 @@ pub fn int_value(text: &str) -> Option<u128> {
         let inner = quoted.strip_suffix('\'')?;
         return parser::unescape::unescape_char(inner).ok().map(|c| u128::from(u32::from(c)));
     }
-    const SUFFIXES: [&str; 12] = ["i128", "isize", "i16", "i32", "i64", "i8", "u128", "usize", "u16", "u32", "u64", "u8"];
-    for s in SUFFIXES {
-        if let Some(d) = text.strip_suffix(s) {
-            if !d.is_empty() {
-                return unsigned_digits(d);
-            }
-        }
-    }
-    unsigned_digits(text)
+    unsigned_digits(integer_suffix(text).map_or(text, |(digits, _)| digits))
+}
+
+/// Use ZIR's token rules for both the literal magnitude and typed constant evaluation.
+pub(crate) fn integer_suffix(text: &str) -> Option<(&str, tc::PNode)> {
+    use blaze_zir::body::form::{IntSuffix, Lit};
+
+    // Neither suffix initial is a digit, even in hexadecimal.
+    let digits = text.get(..text.find(['i', 'u'])?)?;
+    let literal = text.strip_prefix(['-', '!']).unwrap_or(text).trim_start();
+    let Lit::Int(Some(suffix)) = blaze_zir::body::lit::lit_of(parser::SyntaxKind::INT_NUMBER, literal)? else {
+        return None;
+    };
+    let ty = match suffix {
+        IntSuffix::Int(i) => tc::PNode::Int(i),
+        IntSuffix::Uint(u) => tc::PNode::Uint(u),
+    };
+    Some((digits, ty))
 }
 
 /// The radix and digits only. Unlike an expression literal, a repr number
@@ -341,6 +350,15 @@ mod tests {
         assert_eq!(int_value("42"), Some(42));
         assert_eq!(int_value("0x2a"), Some(42));
         assert_eq!(int_value("42u8"), Some(42));
+        assert_eq!(int_value("1u7"), Some(1));
+        assert_eq!(int_value("64i7"), Some(64));
+        assert_eq!(int_value("-64i7"), Some(64));
+        assert_eq!(int_value("0xfa_u127"), Some(250));
+        assert_eq!(int_value("1i1"), Some(1));
+        assert_eq!(int_value("1u128"), Some(1));
+        assert_eq!(int_value("1u0"), None);
+        assert_eq!(int_value("1i07"), None);
+        assert_eq!(int_value("1u129"), None);
         assert_eq!(int_value("1_000i64"), Some(1000));
         assert_eq!(int_value("b'*'"), Some(42));
         assert_eq!(int_value("b'\\n'"), Some(10));

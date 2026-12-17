@@ -146,7 +146,6 @@ impl<'a> Summaries<'a> {
 /// multi-impl and structural composite `DropWith<C>` patterns cleanly.
 struct LinearView<'a, 's> {
     s: &'a Summaries<'a>,
-    regions: Option<super::CallRegions<'a>>,
     using_params: &'a [tc::UsingParam],
     store_tys: tc::PTys<'s>,
     resolution: RefCell<Option<blaze_mem::Frame>>,
@@ -491,7 +490,6 @@ impl LinearFacts for LinearView<'_, '_> {
     }
 
     fn callee(&self, callee: tc::ItemKey) -> Callee {
-        let callee = self.regions.map_or(callee, |regions| regions.original(callee));
         match self.s.callees.binary_search_by_key(&callee, |&(k, _)| k) {
             Ok(i) => self.s.callees.as_slice().get(i).map_or(Callee::Plain, |row| row.1),
             Err(_) => Callee::Plain,
@@ -1451,7 +1449,6 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     };
     let linear_view = LinearView {
         s: &s,
-        regions: Some(lowering.regions),
         using_params: owner.authority.using_params(),
         store_tys: r.store.tys.view(),
         resolution: RefCell::new(resolution.take()),
@@ -1476,7 +1473,7 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
             }
             None
         }
-        Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(lowering.regions.original_refusal(refusal))),
+        Err(NotChecked::Lowering(refusal)) => Some(BorrowRefused::Lower(refusal)),
         // An ADT asked past what was gathered, or reached only behind a reference and not made
         // (`summaries` refuses an owned one before the check), named by its path and where it
         // was met.
@@ -1566,7 +1563,7 @@ mod tests {
             ), "resolve result delegates");
         }
         assert_eq!(!needs.0.is_empty(), direct);
-        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
         let candidate = DropWithCandidate {
             local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
             initialized: true, borrow: BorrowState::Unborrowed,
@@ -1643,7 +1640,7 @@ mod tests {
                 s.nodes.push(Node { key, adt, variants: Some((start, variants)), inert: false });
             }
         }
-        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
         let candidates = [DropWithCandidate {
             local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
             initialized: true, borrow: BorrowState::Unborrowed,
@@ -1693,7 +1690,7 @@ mod tests {
         ];
         let lists = [token, tc::PTy(8)];
         let tys = tc::PTys::flat(&nodes, &lists);
-        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
         let mut stack = guard(Vec::new(), alloc);
         let mut keys = guard(Vec::new(), alloc);
         for i in 2..=10 {
@@ -1754,7 +1751,7 @@ mod tests {
         ];
         let args = [tc::PTy(0); 65];
         let tys = tc::PTys::flat(&nodes, &args);
-        let view = LinearView { s: &s, regions: None, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        let view = LinearView { s: &s, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
         assert!(!view.ty_holds_linear(tys, tc::PTy(0), 16));
         assert!(view.ty_holds_linear(tys, tc::PTy(0), 17));
         for i in 1..=5 {

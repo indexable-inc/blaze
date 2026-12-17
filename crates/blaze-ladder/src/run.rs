@@ -546,6 +546,7 @@ impl TrackedBy {
 /// What the build reads of the checked bodies beyond each one's own: every record (a float
 /// literal's type) and every closure's facts.
 struct Bodies<'a> {
+    target: blaze_build::layout::TargetLayout,
     checked: &'a [Option<Checked<'static>>],
     /// Each constant and const block an instance built so far reads, at its ground arguments,
     /// as the front end evaluated it before that instance's walk (front2/const_at.rs): what
@@ -979,13 +980,14 @@ impl<P: FrontEnd> ConstWorld for FrontConsts<'_, P> {
 /// build reads it: the record's bytes in the build's allocator.
 fn eval_consts<P: FrontEnd>(
     program: &P,
+    target: blaze_build::layout::TargetLayout,
     checked: &[Option<Checked<'static>>],
     ground: &mut PortableTys<'_>,
     static_instances: &mut Map<InstanceKey, Instance>,
     static_vtables: &mut Map<VtableKey, VtableRef>,
 ) -> Result<Vec<(ItemKey, DataRecord<Global>), Global>, RunError> using alloc: Alloc<'static> {
     let mut world = FrontConsts { program, checked, missing: core::cell::Cell::new(None), store: Vec::new_in(Global) };
-    let mut layout = Layouts::new_in(alloc);
+    let mut layout = Layouts::with_target_layout_in(target, alloc);
     let mut codes = Codes::new_in(alloc);
     let mut out = Vec::new_in(Global);
     for i in 0..program.fn_count() {
@@ -1090,6 +1092,20 @@ impl<P: FrontEnd> LayoutFacts for FrontAdts<'_, P> {
 }
 
 impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
+    fn target_layout(&self) -> blaze_build::layout::TargetLayout { self.4.target }
+
+    fn fn_call_sig(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        self.0.fn_call_sig(item)
+    }
+
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        self.0.call_arg_binding(owner, call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+        self.0.fn_param_default(item, slot)
+    }
+
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
         self.0.adt(key)
     }
@@ -1585,6 +1601,20 @@ impl Built {
     }
 }
 
+/// Native layouts follow the emission target, including cross-target record builds.
+fn native_target(isa: Isa) -> blaze_build::layout::TargetLayout {
+    use blaze_build::layout::{PtrBytes, TargetLayout};
+    use blaze_emit::Arch;
+    let width = match isa.arch {
+        Arch::Arm64 | Arch::X86_64 | Arch::Nvptx64 | Arch::Amdgpu => PtrBytes::B8,
+    };
+    TargetLayout::new(width)
+}
+
+fn native_layouts(isa: Isa, alloc: Alloc<'_>) -> Layouts<Alloc<'_>> {
+    Layouts::with_target_layout_in(native_target(isa), alloc)
+}
+
 /// The machine the code is emitted for. Every Apple M-series core implements FEAT_LSE
 /// (Armv8.1); the code runs in this process, so its system is this one's.
 fn isa() -> Isa {
@@ -1976,6 +2006,7 @@ pub fn build_nominal_instance(
         let signature = program.sig(row).ok_or_else(|| missing_row(row))?;
         let langs = BackLangs::of(program)?;
         let bodies = Bodies {
+            target: native_target(isa()),
             checked: &checked,
             closures: ClosureTable::of(program, &checked, alloc)?,
             coroutines: crate::front2::coroutines::Coroutines::of(program, &checked, alloc),
@@ -4063,8 +4094,9 @@ fn build_from<P: FrontEnd>(
         // Validate every published pair before constant evaluation or coroutine
         // discovery can consume the same checked rows.
         let closures = ClosureTable::of(program_ref, &checked, alloc)?;
+        let target = native_target(records.as_ref().map_or_else(isa, |run| run.builder.isa));
         let consts = with alloc = alloc {
-            eval_consts(program_ref, &checked, &mut ground, &mut static_instances.0, &mut eval_vtables.0)
+            eval_consts(program_ref, target, &checked, &mut ground, &mut static_instances.0, &mut eval_vtables.0)
         }?;
         let langs = BackLangs::of(program_ref)?;
         // `Clone::clone` at a tuple, closure, fn item or fn pointer: built (clone_shim.rs).
@@ -4079,6 +4111,7 @@ fn build_from<P: FrontEnd>(
             why: "a compiler_builtins soft-float routine's instance name did not encode (front2/builtins_shim.rs `Bound::new`)",
         })?;
         let checked_bodies = Bodies {
+            target,
             checked: &checked,
             closures,
             coroutines: crate::front2::coroutines::Coroutines::of(program_ref, &checked, alloc),
@@ -4098,7 +4131,7 @@ fn build_from<P: FrontEnd>(
             clones,
             checked_bodies,
             ground,
-            layouts: Layouts::new_in(alloc),
+            layouts: Layouts::with_target_layout_in(target, alloc),
             query_cache: core::cell::RefCell::new(make_one::QueryCache::new_in(alloc)),
             coroutine_stash: Vec::new_in(g),
             reached: Reached::new(fn_count, alloc),
@@ -4452,6 +4485,14 @@ mod missing_record_retry_tests {
     }
 
     impl FrontEnd for LazyMissingFront<'_> {
+        fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+            self.inner.call_arg_binding(owner, call)
+        }
+
+        fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+            self.inner.fn_param_default(item, slot)
+        }
+
         fn fn_count(&self) -> usize { FrontEnd::fn_count(&self.inner) }
         fn function(&self, i: usize) -> Option<FnFacts<'_>> { FrontEnd::function(&self.inner, i) }
         fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Result<blaze_driver::world_hooks::ConstCallDecision, ItemKey> {

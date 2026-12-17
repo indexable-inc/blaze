@@ -1456,6 +1456,7 @@ impl Tables {
     ) -> Option<R> {
         let Self { closures, coroutines, const_at } = slot.take()?;
         let bodies = Bodies {
+            target: super::native_target(work.isa),
             checked, closures, coroutines, const_at, alloc,
             overflow: work.overflow, ub: work.ub, panic: work.panic,
         };
@@ -1948,7 +1949,7 @@ impl MakerState {
             panic,
             langs,
             ground,
-            layouts: Layouts::new_in(alloc),
+            layouts: super::native_layouts(isa, alloc),
             stash: Vec::new_in(Global),
             needs: Needs::new_in(Alloc::global()),
             thread_locals: false,
@@ -3905,6 +3906,20 @@ impl<P: FrontEnd> blaze_build::layout::LayoutFacts for CachedFront<'_, P> {
 }
 
 impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
+    fn target_layout(&self) -> blaze_build::layout::TargetLayout { self.front.target_layout() }
+
+    fn fn_call_sig(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        self.front.fn_call_sig(item)
+    }
+
+    fn call_arg_binding(&self, owner: ItemKey, call: blaze_typeck::ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        self.front.call_arg_binding(owner, call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+        self.front.fn_param_default(item, slot)
+    }
+
     fn adt(&self, key: ItemKey) -> Option<blaze_typeck::Adt<'_>> { self.front.0.adt(key) }
     fn opaque_of(&self, opaque: ItemKey) -> Option<(ItemKey, u32)> { self.front.opaque_of(opaque) }
     fn overflow_checks(&self) -> OverflowChecks { self.front.overflow_checks() }
@@ -5610,7 +5625,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     let mut reach = Reach::new_in(fn_alloc);
     let mut funcs = with alloc = fn_alloc { Covariant::new(CapVec::with_capacity(built.refs.len()), fn_alloc) };
     let mut gaps = RefGaps::new_in(fn_alloc);
-    let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
+    let mut layouts: Layouts<Alloc<'f>> = super::native_layouts(work.isa, fn_alloc);
     let mut round_poly_stats = PolyCanonStats::default();
     // Deterministic mode for callee-side interprocedural polymorphization (Rules 16, 25, 73):
     // - Single-worker non-LIR-capture entry builds (`BuildSink::Entry { lir_capture: None }` with
@@ -7735,7 +7750,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         work.ref_reads.clear();
         let asking = Asking::new(&*program, i, &work.langs, bodies, &work.query_cache, &work.ref_reads);
         let world = asking.world();
-        let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
+        let mut layouts: Layouts<Alloc<'f>> = super::native_layouts(work.isa, fn_alloc);
         let facts = program.function(i).ok_or_else(|| missing_row(i))?;
         let fn_name = || facts.named();
         for ((&ty, &lvl), active) in raw_args.iter().zip(plan.levels.iter()).zip(active_witness.as_mut_slice().iter_mut()) {
@@ -8086,7 +8101,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
     let mut ask_progress = AskProgress::new_in(fn_alloc);
     let (canon_inst, extra_reads) = loop {
         core.work.ref_reads.clear();
-        let mut layouts: Layouts<Alloc<'f>> = Layouts::new_in(fn_alloc);
+        let mut layouts: Layouts<Alloc<'f>> = super::native_layouts(core.work.isa, fn_alloc);
         let round: Result<_, RunError> = core.with_bodies(tabled, fn_alloc, |bodies, work| {
             let asking = Asking::new(&*program, i, &work.langs, bodies, &work.query_cache, &work.ref_reads);
             let world = asking.world();
@@ -10185,7 +10200,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                 let step = core.with_bodies(item, fn_alloc, |bodies, work| {
                     work.reads.clear();
                     let asking = Asking::new(&*program, 0, &work.langs, bodies, &work.query_cache, &work.reads);
-                    let mut layouts: Layouts<Alloc<'_>> = Layouts::new_in(fn_alloc);
+                    let mut layouts: Layouts<Alloc<'_>> = super::native_layouts(work.isa, fn_alloc);
                     let mut res = Ok(());
                     for &(_, want) in resolved.iter() {
                         if let Err(e) = vtable_rows(
@@ -12104,7 +12119,7 @@ fn main() -> i32 { 0 }
     fn real_container_layouts_share_code_until_drop_glue_is_observed() {
         use crate::code_records::{Builder, PolyCanonicalArtifact, Settings, TierName};
         use crate::front2::poly_canon::{OptTier, ParamUse, PolyDedupDecision, PolyOptOutReason, evaluate_poly_dedup};
-        use super::{Asking, Layouts, decode_instance, poly_arg_info};
+        use super::{Asking, decode_instance, poly_arg_info};
 
         const SRC: &str = r#"#![feature(no_core, lang_items)]
 #![no_core]
@@ -12231,7 +12246,7 @@ fn main() -> i32 { 0 }
                     let asking = Asking::new(&program, i, &work.langs, bodies, &work.query_cache, &work.ref_reads);
                     let arg = crate::must_ok(poly_arg_info(
                         ty, (usage[0].level(), true), &program, &asking.world(),
-                        &mut work.ground, &mut Layouts::new_in(alloc), alloc, &|| crate::must_some(program.function(i), "checked function facts").named(),
+                        &mut work.ground, &mut crate::run::native_layouts(TEST_ISA, alloc), alloc, &|| crate::must_some(program.function(i), "checked function facts").named(),
                     ), "concrete drop facts");
                     assert!(arg.needs_drop, "{label}");
                     let decision = crate::must_ok(evaluate_poly_dedup(item, &[arg], &usage, &mut work.ground, alloc, OptTier::Baseline), "drop dedup decision");

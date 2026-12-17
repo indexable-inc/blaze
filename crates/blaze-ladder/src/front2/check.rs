@@ -26,10 +26,10 @@ use super::index::Index;
 use super::keys::{Keys, Origin, checker_of};
 use super::source::NamesSource;
 use super::spell::Spelling;
-use super::consts::{ConstFail, Consts, int_of};
+use super::consts::{ConstFail, Consts, HeadEval};
 use super::types::SelfTy;
 use blaze_scope::body_macros::Prepares;
-use super::world_items::{BodyWorld, Fill, Gap};
+use super::world_items::{BodyWorld, Counted, Fill, Gap};
 pub use super::body_reads::{check_body_asked, check_body_filed};
 
 impl Body<'_> {
@@ -395,6 +395,33 @@ enum RoundCx<'r> {
 /// The checked columns and their plans share the work allocator.
 pub(crate) type CallReport = Option<Covariant<'static, tc::CheckExtrasReport>>;
 
+/// The signature-only part of BodyView::check_with_zir_signature. The body
+/// entry point must also keep the inference context, label plans and target.
+/// A body-mode ZIR view no longer carries the return-type syntax.
+pub(super) fn check_result_signature(
+    signature: &blaze_zir::ZirBodyView<'_>,
+    edition: Option<edition::BlazeEdition>,
+) -> Result<(), super::types::Why> {
+    use blaze_zir::body::{FnResultError, Vis};
+    match signature.fn_result_error()? {
+        FnResultError::Inferred { err, .. } => {
+            if signature.vis() == Vis::Pub && !edition.is_some_and(edition::BlazeEdition::allows_pub_signature_inference) {
+                return Err(super::types::Why::Unsupported(
+                    "public Result error inference in this edition",
+                    signature.site(signature.type_range(err)?)?,
+                ));
+            }
+        }
+        FnResultError::ExplicitUnion { err, .. } => {
+            for literal in signature.union_literal_members(err)? {
+                signature.text_at(literal?.range)?;
+            }
+        }
+        FnResultError::Explicit { .. } | FnResultError::NotResult => {}
+    }
+    Ok(())
+}
+
 impl<'r> RoundCx<'r> {
     fn new(alloc: blaze_own::Alloc<'r>, owner: ItemKey, allow_reuse: bool, slot: &mut Option<tc::infer::FactCache<'static>>) -> Self {
         if let Some(mut reused) = allow_reuse.then(|| slot.take()).flatten() {
@@ -459,6 +486,7 @@ impl<'r> RoundCx<'r> {
         world: &'w W,
         hints: &Needs<'_>,
         specs: &[tc::CallArgSpec],
+        target_ptr_bits: Option<blaze_air::checked_arith::TargetPtrBits>,
         count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
         stalls: super::stalled_goals::Stalls,
         alloc: blaze_own::Alloc<'static>,
@@ -466,32 +494,38 @@ impl<'r> RoundCx<'r> {
         fn run<C: tc::TypeCtx>(
             cx: &mut C, view: &BodyView<'_>, world: &impl tc::World, hints: &Needs<'_>,
             specs: &[tc::CallArgSpec], count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
+            target_ptr_bits: Option<blaze_air::checked_arith::TargetPtrBits>,
             stalls: super::stalled_goals::Stalls, alloc: blaze_own::Alloc<'static>,
         ) -> Result<(Outcome<'static>, CallReport), tc::CheckError> {
-            // World supplies parameter names even for positional calls. Only
-            // live labels require the extras entry point.
-            if specs.is_empty() {
+            let empty_hints = hints.questions.is_empty();
+            // Keep native hash timing whenever no extras are required. An absent
+            // target checks both pointer widths, even on a 64-bit host.
+            if specs.is_empty() && target_ptr_bits.is_none() {
+                if stalls == super::stalled_goals::Stalls::Decide {
+                    return match count {
+                        Some((tally, clock)) => Counted::run(world, tally, *clock, empty_hints, |counted| {
+                            tc::check_deferring(view, counted, cx, hints, alloc)
+                        }),
+                        None => tc::check_deferring(view, world, cx, hints, alloc),
+                    }.map(|outcome| (outcome, None));
+                }
                 return match count {
                     Some((tally, clock)) => tc::check_counted(view, world, cx, hints, tally, *clock, alloc),
-                    None if stalls == super::stalled_goals::Stalls::Decide => tc::check_deferring(view, world, cx, hints, alloc),
                     None => tc::check(view, world, cx, hints, alloc),
                 }.map(|outcome| (outcome, None));
             }
-            // Only the extras entry point accepts labels. It reports a typed gap
-            // for stalled interiors and exposes no per-question timing hook.
-            let start = count.as_ref().map(|(_, clock)| clock.now_ns());
-            let extras = tc::CheckExtras { named_specs: Some(specs), ..tc::CheckExtras::default() };
-            let result = tc::check_with_extras(view, world, cx, hints, extras, alloc);
-            if let (Some((tally, clock)), Some(start)) = (count, start) {
-                tally.checks = tally.checks.saturating_add(1);
-                tally.check_ns = tally.check_ns.saturating_add(clock.now_ns().saturating_sub(start));
-            }
-            let (outcome, report) = result?;
+            let extras = tc::CheckExtras { named_specs: Some(specs), target_ptr_bits, ..tc::CheckExtras::default() };
+            let (outcome, report) = match count {
+                Some((tally, clock)) => Counted::run(world, tally, *clock, empty_hints, |counted| {
+                    tc::check_with_extras(view, counted, cx, hints, extras, alloc)
+                }),
+                None => tc::check_with_extras(view, world, cx, hints, extras, alloc),
+            }?;
             Ok((outcome, Some(Covariant::new(report, alloc))))
         }
         match self {
-            RoundCx::Reused { cx, .. } => run(&mut **cx, view, world, hints, specs, count, stalls, alloc),
-            RoundCx::Fresh { cx } => run(&mut **cx, view, world, hints, specs, count, stalls, alloc),
+            RoundCx::Reused { cx, .. } => run(&mut **cx, view, world, hints, specs, count, target_ptr_bits, stalls, alloc),
+            RoundCx::Fresh { cx } => run(&mut **cx, view, world, hints, specs, count, target_ptr_bits, stalls, alloc),
         }
     }
 
@@ -743,7 +777,7 @@ pub(crate) fn check_rounds_probe<'n, S: NamesSource<'n>>(
     r.store.inline_for_probe = true;
     let out = check_rounds_as(r, body, scope, None, None, super::stalled_goals::Stalls::Gap, None);
     r.store.inline_for_probe = prev;
-    out.map(|(done, _)| done)
+    out.map(|(done, _, _, _)| done)
 }
 
 /// Strict type-checking pass for definition-time checking of `ForFields`-bounded generic
@@ -758,21 +792,45 @@ pub(crate) fn check_rounds_strict<'n, S: NamesSource<'n>>(
     r.store.inline_for_probe = false;
     let out = check_rounds_as(r, body, scope, None, None, super::stalled_goals::Stalls::Gap, None);
     r.store.inline_for_probe = prev;
-    out.map(|(done, _)| done)
+    out.map(|(done, _, _, _)| done)
+}
+
+pub(super) type SemanticFindings<'a> =
+    Covariant<'a, blaze_own::cap::Vec<tc::semantic_lints::SemanticLintFinding>>;
+
+/// The fresh check records the world's additional answers below. Cached
+/// checks recompute findings on this same world with the saved type facts.
+pub(super) fn semantic_lints<'a>(
+    view: &BodyView<'_>, done: &tc::Checked<'_>, world: &impl tc::World, alloc: blaze_own::Alloc<'a>,
+) -> Result<SemanticFindings<'a>, tc::Stop> {
+    let findings = if view.blaze_edition.is_some() && done.diags.is_empty() {
+        // Replay already has projected IDs. Project both fresh columns together
+        // so a ghost tuple containing &T cannot change capability diagnostics.
+        let projected = with alloc = alloc { tc::project_exec(view, done) };
+        let projected = projected?;
+        let (body, checked) = match &projected {
+            Some(exec) => (exec.body(), exec.checked()),
+            None => (*view, done),
+        };
+        tc::semantic_lints::check_body_semantic_lints(&body, checked, world, &[], alloc)?
+    } else {
+        blaze_own::cap::Vec::new()
+    };
+    Ok(Covariant::new(findings, alloc))
 }
 
 enum RoundStep {
-    Done(tc::Checked<'static>, CallReport),
+    Done(tc::Checked<'static>, CallReport, SemanticFindings<'static>),
     DoneDiags(tc::Checked<'static>),
     DoneGaps(tc::Checked<'static>),
     Need { needs: Needs<'static>, fills: Vec<Fill, Global> },
     CheckErr(tc::CheckError),
 }
 
-fn configure_body<'n, S: NamesSource<'n>>(
-    r: &Records<'_, 'n, S>, scope: &BodyScope<'_>, view: &mut BodyView<'_>,
+pub(super) fn configure_body<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>, module: LibKey, view: &mut BodyView<'_>,
 ) {
-    let edition = r.names.crate_of(scope.module).and_then(|krate| r.names.blaze_edition(krate));
+    let edition = r.names.crate_of(module).and_then(|krate| r.names.blaze_edition(krate));
     blaze_driver::edition::UnitDriverConfig::new(edition).configure(view);
 }
 
@@ -785,6 +843,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     allow_diags: bool,
     patched: Option<&super::body_const_gaps::PatchedConsts>,
     specs: &[tc::CallArgSpec],
+    target_ptr_bits: Option<blaze_air::checked_arith::TargetPtrBits>,
     hints: &Needs<'_>,
     count: &mut Option<(&mut tc::Tally, &dyn tc::Clock)>,
     stalls: super::stalled_goals::Stalls,
@@ -802,7 +861,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     }
     .map_err(|error| CheckFail::Check { owner, error })?;
     let mut view: BodyView<'_> = body.typeck.view(tys);
-    configure_body(r, scope, &mut view);
+    configure_body(r, scope.module, &mut view);
     if let Some(p) = patched {
         view.type_lists = &p.type_lists;
     }
@@ -820,11 +879,11 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     if let Some(ask) = capture_trace {
         round_cx.trace_trait_goals(ask);
     }
-    let out = round_cx.run_check(&view, &world, hints, specs, count, stalls, alloc);
+    let out = round_cx.run_check(&view, &world, hints, specs, target_ptr_bits, count, stalls, alloc);
     if round == 0 && meter.is_some() {
         r.store.gate.borrow_mut().freeze(alloc);
     }
-    let (out, report) = match out {
+    let (mut out, report) = match out {
         Ok(out) => out,
         Err(error) => {
             drop(world);
@@ -835,6 +894,46 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
             return Ok(RoundStep::CheckErr(error));
         }
     };
+    let mut findings = Covariant::new(blaze_own::cap::Vec::new(), alloc);
+    let mut lint_reads = None;
+    if let Outcome::Done(done) = &out && !allow_diags && view.blaze_edition.is_some() && done.diags.is_empty() {
+        // start_body reads both owner records through the canonical typeck
+        // recorder. The standalone lint API has private Reads construction
+        // and finish, so intercept only the additional questions it asks.
+        for q in [Question::FnSig(owner), Question::Predicates(owner)] {
+            if !done.reads.holds(&q) {
+                drop(world);
+                round_cx.restore_to(&mut r.store.stretch_facts);
+                return Ok(RoundStep::CheckErr(tc::CheckError::Malformed(tc::Malformed::NoRecord(q))));
+            }
+        }
+        let previous = world.store.lint_reads.replace(Some(super::world_items::LintReads::new(alloc)));
+        let result = semantic_lints(&view, done, &world, alloc);
+        let reads = world.store.lint_reads.replace(previous);
+        match result {
+            Ok(rows) => {
+                let Some(reads) = reads else {
+                    drop(world);
+                    round_cx.restore_to(&mut r.store.stretch_facts);
+                    return Ok(RoundStep::CheckErr(tc::CheckError::Malformed(tc::Malformed::HoleInAnswer)));
+                };
+                lint_reads = Some(reads);
+                findings = rows;
+            }
+            Err(tc::Stop::Need(question)) => {
+                let mut needs = Needs::new_in(alloc);
+                needs.questions.push(question);
+                needs.missing.push(question);
+                needs.first = Some(question);
+                out = Outcome::Need(needs);
+            }
+            Err(tc::Stop::Error(error)) => {
+                drop(world);
+                round_cx.restore_to(&mut r.store.stretch_facts);
+                return Ok(RoundStep::CheckErr(error));
+            }
+        }
+    }
     if let Some((tally, _)) = count.as_mut() {
         round_cx.add_solver_counts(&mut tally.solve);
     }
@@ -873,6 +972,20 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
                     return Err(err);
                 }
             }
+            // Reused and directly recorded ADTs already have canonical answers.
+            if let Some(reads) = lint_reads {
+                let reads = match reads.finish(r.store, &done.reads, round_alloc) {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        round_cx.restore_to(&mut r.store.stretch_facts);
+                        return Ok(RoundStep::CheckErr(error));
+                    }
+                };
+                if let Err(error) = merge_read_rows(&mut done.reads, reads, alloc, |_, _| Ok(())) {
+                    round_cx.restore_to(&mut r.store.stretch_facts);
+                    return Err(error);
+                }
+            }
             if !round_gaps && r.store.inferred_outputs.is_empty() && r.store.provisional_impls.is_empty() {
                 round_cx.mark_commit();
             }
@@ -883,13 +996,21 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
             if !round_gaps {
                 if !allow_diags {
                     if let Some(inferred_out) = done.inferred_output {
-                        let _ = r.store.file_inferred_output(owner, done.types.view(), inferred_out);
+                        if r.store.file_inferred_output(owner, done.types.view(), inferred_out).is_none() {
+                            round_cx.restore_to(&mut r.store.stretch_facts);
+                            return Err(CheckFail::Gap {
+                                owner,
+                                gaps: std::vec![Gap::InferredOutputFailed {
+                                    item: owner, why: "could not copy the finalized return type into the signature table",
+                                }],
+                            });
+                        }
                     }
                 }
                 r.store.goal_hits.clear();
                 r.store.goal_hits.extend_from_slice_in(round_cx.goal_hits());
                 round_cx.restore_to(&mut r.store.stretch_facts);
-                return Ok(RoundStep::Done(done, report));
+                return Ok(RoundStep::Done(done, report, findings));
             }
             round_cx.restore_to(&mut r.store.stretch_facts);
             Ok(RoundStep::DoneGaps(done))
@@ -902,23 +1023,9 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
 }
 
 /// [`check_rounds`] with the check's entry for an auto-trait goal of an async block's future
-/// that fails only on the superset interior named (front2 stalled_goals.rs `Stalls`): only
-/// `ProjectWorld::check_borrows` passes `Stalls::Decide`, and it decides every stalled row.
+/// that fails only on the superset interior. Callers requesting `Stalls::Decide`
+/// must decide the resulting rows against the lowered interiors.
 pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
-    r: &mut Records<'_, 'n, S>,
-    body: &Body<'_>,
-    scope: &BodyScope<'_>,
-    count: Option<(&mut tc::Tally, &dyn tc::Clock)>,
-    asked: Option<&mut super::reads::Asked<'_>>,
-    stalls: super::stalled_goals::Stalls,
-    root_keys: Option<&mut Vec<u64, Global>>,
-) -> Result<(tc::Checked<'static>, CallReport), CheckFail> {
-    check_rounds_with_defaults(r, body, scope, count, asked, stalls, root_keys)
-        .map(|(done, report, _)| (done, report))
-}
-
-/// Filing needs the declaration facts too. Probes above do not file reads.
-pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
     scope: &BodyScope<'_>,
@@ -926,7 +1033,7 @@ pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
     mut asked: Option<&mut super::reads::Asked<'_>>,
     stalls: super::stalled_goals::Stalls,
     mut root_keys: Option<&mut Vec<u64, Global>>,
-) -> Result<(tc::Checked<'static>, CallReport, OwnedVec<'static, super::reads::Read>), CheckFail> {
+) -> Result<(tc::Checked<'static>, CallReport, SemanticFindings<'static>, OwnedVec<'static, super::reads::Read>), CheckFail> {
     let allow_diags = r.store.inline_for_probe;
     let owner = body.typeck.owner;
     // The store's per-body work allocator: the checked body lives for this body check.
@@ -936,6 +1043,18 @@ pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
         specs.push_in(spec);
         Ok(())
     })?;
+    let target = super::optional_target_layout(r.names, scope.module)
+        .map_err(|why| CheckFail::Head { owner, error: HeadError::NotAHead(body.item, why) })?;
+    // check_deferring has no extras argument. Only use its target-independent
+    // check for legacy async bodies without labels. Positional defaults go
+    // through the common signature binder in both entry points.
+    let defer = stalls == super::stalled_goals::Stalls::Decide && specs.is_empty()
+        && r.names.crate_of(scope.module).and_then(|k| r.names.blaze_edition(k)).is_none()
+        && (body.typeck.coroutine.is_some() || body.typeck.exprs.iter().any(|expr| {
+            matches!(expr, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. })
+        }));
+    let stalls = if defer { stalls } else { super::stalled_goals::Stalls::Gap };
+    let target_ptr_bits = if defer { None } else { target.map(super::target_ptr_bits) };
     let mut hints = Needs::new_in(alloc);
     // The records made between rounds, for a refusal past the last ([`rounds_fail`]).
     let mut made = 0u64;
@@ -989,6 +1108,7 @@ pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
                 allow_diags,
                 patched.as_ref(),
                 &specs,
+                target_ptr_bits,
                 &hints,
                 &mut count,
                 stalls,
@@ -1013,6 +1133,7 @@ pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
                     allow_diags,
                     patched.as_ref(),
                     &specs,
+                    target_ptr_bits,
                     &hints,
                     &mut count,
                     stalls,
@@ -1035,10 +1156,10 @@ pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
         // optional question recorder. Discard partial facts on retry.
         let mut read_sites = OwnedVec::new_in(alloc);
         let step = match step {
-            RoundStep::Done(mut done, report) => {
+            RoundStep::Done(mut done, report, findings) => {
                 match check_default_declarations(r, body, &mut done, &mut read_sites, alloc)? {
                     Some((needs, fills)) => RoundStep::Need { needs, fills },
-                    None => RoundStep::Done(done, report),
+                    None => RoundStep::Done(done, report, findings),
                 }
             }
             other => other,
@@ -1056,13 +1177,13 @@ pub(super) fn check_rounds_with_defaults<'n, S: NamesSource<'n>>(
                 }
                 .map_err(|error| CheckFail::Check { owner, error })?;
                 let mut view: BodyView<'_> = body.typeck.view(tys);
-                configure_body(r, scope, &mut view);
+                configure_body(r, scope.module, &mut view);
                 if let Some(p) = &patched {
                     view.type_lists = &p.type_lists;
                 }
                 return Err(collect_done_diags(r, body, scope, &view, owner, done, asked.as_deref_mut(), alloc));
             }
-            RoundStep::Done(done, report) => return Ok((done, report, read_sites)),
+            RoundStep::Done(done, report, findings) => return Ok((done, report, findings, read_sites)),
             RoundStep::DoneGaps(done) => {
                 // A finished check with unresolved BodyConst argument gaps whose callee and
                 // declared const parameter type are now known: evaluate and re-check.
@@ -3445,7 +3566,8 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
             let active_before = r.store.active_consts_len();
             r.store.push_active_const(c);
             let item = checker_of(c);
-            let got = consts.value(r, prepared, item).map(int_of).map(|bits| (bits, consts.body_prim_ty(item)));
+            let got = consts.head_bits(r, prepared, item, None, HeadEval::Standalone)
+                .map(|bits| (bits, consts.body_prim_ty(item)));
             r.store.truncate_active_consts(active_before);
             (got, asked)
         }
@@ -3480,7 +3602,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         let active_before = r.store.active_consts_len();
         r.store.push_active_const(o);
         let item = checker_of(o);
-        let got = consts.value(r, prepared, item).map(int_of);
+        let got = consts.head_bits(r, prepared, item, None, HeadEval::Standalone);
         r.store.truncate_active_consts(active_before);
         match got {
             Ok(Some(bits)) => more.push_in((o, bits, consts.body_prim_ty(item))),

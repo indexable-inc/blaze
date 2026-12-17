@@ -21,6 +21,8 @@ mod named_args;
 mod native;
 #[path = "edition_2026_11/syntax.rs"]
 mod syntax;
+#[path = "edition_2026_11/unified_pl_2040.rs"]
+mod unified_pl_2040;
 #[path = "edition_2026_11/views.rs"]
 mod views;
 

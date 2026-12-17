@@ -66,6 +66,298 @@ fn arms(b: &mut BodyBuf, list: &[(PatId, Option<ExprId>, ExprId)]) -> List {
     List { start, len }
 }
 
+#[test]
+fn is_pattern_boolean_and_condition_chain_lower() {
+    use super::{Val, fixture_ok, one};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case { Value, Chain, While, Isolated }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[PNode::Bool], PNode::Bool);
+    for case in [Case::Value, Case::Chain, Case::While, Case::Isolated] {
+        let mut b = BodyBuf::new();
+        b.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let x = plain(&mut b, "x");
+        with alloc = alloc { b.params.0.push(x); }
+        let input = b.local(x);
+        let pat = b.pat(Pat::Lit(Lit::Bool(true)));
+        let yes = b.e(Expr::Lit(Lit::Bool(true)));
+        let no = b.e(Expr::Lit(Lit::Bool(false)));
+        let (root, isolated) = match case {
+            Case::Value => {
+                // The expression form of `x is true` is a two-arm match.
+                let wild = b.pat(Pat::Wild);
+                let arms = arms(&mut b, &[(pat, None, yes), (wild, None, no)]);
+                let test = b.e(Expr::Match { scrutinee: input, arms });
+                let flag = plain(&mut b, "flag");
+                let get = b.local(flag);
+                let stmt = Stmt::Let { pat: flag, ty: None, init: Some(test), else_: None };
+                (b.block(&[stmt], Some(get)), None)
+            }
+            Case::Chain => {
+                // `(true, x) is (true, v) && v` binds v for the second operand.
+                let v = plain(&mut b, "v");
+                let pair = tuple_pat(&mut b, &[pat, v]);
+                let first = b.e(Expr::Lit(Lit::Bool(true)));
+                let init = b.tuple(&[first, input]);
+                let test = b.e(Expr::Let { pat: pair, init });
+                let value = b.local(v);
+                let cond = b.bin(BinOp::And, test, value);
+                let then = b.block(&[], Some(yes));
+                let else_ = Some(b.block(&[], Some(no)));
+                (b.e(Expr::If { cond, then, else_ }), None)
+            }
+            Case::While => {
+                let cond = b.e(Expr::Let { pat, init: input });
+                let ret = b.e(Expr::Return { value: Some(yes) });
+                let lp = b.while_(cond, &[Stmt::Expr { expr: ret, semi: true }]);
+                (b.block(&[Stmt::Expr { expr: lp, semi: true }], Some(no)), None)
+            }
+            Case::Isolated => {
+                let cond = b.e(Expr::Let { pat, init: input });
+                let then = b.block(&[], Some(yes));
+                let else_ = Some(b.block(&[], Some(no)));
+                (b.e(Expr::If { cond, then, else_ }), Some(cond))
+            }
+        };
+        let mut view = b.view(MAIN, root);
+        let mut infer = super::InferCtx::new_in(alloc);
+        let super::Outcome::Done(checked) = fixture_ok(
+            blaze_typeck::check(&view, &world, &mut infer, &super::Needs::new_in(alloc), alloc),
+            "check is pattern",
+        ) else {
+            panic!("missing facts for {case:?}");
+        };
+        assert!(checked.diags.is_empty(), "{case:?} {:?}", checked.diags);
+        let Some(sig) = world.sig(MAIN) else { panic!("missing fixture signature") };
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = super::Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let mut adts = super::test_adts(&world, &b);
+        if let Some(id) = isolated {
+            // Only the source converter can populate typeck's private origin column.
+            // First ensure an ordinary let cannot escape its condition as a value.
+            view.root = id;
+            assert_eq!(view.is_pattern_expr(id), None);
+            assert!(matches!(
+                crate::build(&view, &checked, &sig, &mut subst, &adts, Global),
+                Err(crate::BuildError::Unsupported { expr, what: "an AIR let expression outside a condition" })
+                    if expr == id
+            ));
+            adts.pattern_boolean = Some(id);
+        }
+        let built = fixture_ok(
+            crate::build(&view, &checked, &sig, &mut subst, &adts, Global),
+            "lower is pattern",
+        );
+        for x in [0, 1] {
+            assert_eq!(one(&built, &[Val::Int(x)]), x, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn guarded_residual_union_wildcard_falls_through_when_false() {
+    use super::{Val, fixture_ok, one};
+
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[PNode::Bool], U32);
+    let mut b = BodyBuf::new();
+    b.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let flag = plain(&mut b, "flag");
+    with alloc = blaze_own::testing::heap().alloc() { b.params.0.push(flag); }
+    let guard = b.local(flag);
+    let word = fixture_ok(b.types.intern(U32), "word");
+    let byte = fixture_ok(b.types.intern(U8), "byte");
+    let boolean = fixture_ok(b.types.intern(PNode::Bool), "bool");
+    let members = fixture_ok(b.types.intern_list(&[word, byte, boolean]), "union members");
+    let union = fixture_ok(b.types.intern(PNode::Union(members)), "union");
+    let input = plain(&mut b, "input");
+    let init = b.int(7, Some(IntSuffix::Uint(UintTy::U8)));
+    let scrutinee = b.local(input);
+    let ann = BindAnn { by_ref: None, mutable: false };
+    let n = b.pat(Pat::Bind { ann, name: Name::of("n"), sub: None, ty: Some(word) });
+    let guarded = b.pat(Pat::Wild);
+    let fallback = b.pat(Pat::Wild);
+    let first = b.int(2, SU32);
+    let yes = b.int(1, SU32);
+    let no = b.int(0, SU32);
+    let arms = arms(&mut b, &[(n, None, first), (guarded, Some(guard), yes), (fallback, None, no)]);
+    let result = b.e(Expr::Match { scrutinee, arms });
+    let stmt = Stmt::Let { pat: input, ty: Some(union), init: Some(init), else_: None };
+    let root = b.block(&[stmt], Some(result));
+    let built = fixture_ok(build(&world, &b, root), "build guarded residual wildcard");
+    for value in [0, 1] {
+        assert_eq!(one(&built, &[Val::Int(value)]), value);
+    }
+}
+
+#[test]
+fn residual_union_narrowing_rejects_borrows_and_guard_reads() {
+    use blaze_typeck::typed_body::{Block, StmtKind, Value};
+    use super::{fixture_ok, guard, idx};
+
+    enum Sub { Bare, Wild, Binding }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    for (borrow, guard_reads_rest, sub, refusal) in [
+        (Some(Mutbl::Not), false, Sub::Bare, Some("borrowed residual union narrowing")),
+        (Some(Mutbl::Mut), false, Sub::Bare, Some("borrowed residual union narrowing")),
+        (None, true, Sub::Bare, Some("guarded residual union narrowing")),
+        (None, false, Sub::Binding, Some("guarded residual union subpattern narrowing")),
+        (None, false, Sub::Bare, None),
+        (None, false, Sub::Wild, None),
+    ] {
+        let mut world = TestWorld::new();
+        let members = [world.ty(U32), world.ty(U8), world.ty(PNode::Bool)];
+        let list = fixture_ok(world.types.intern_list(&members), "union members");
+        let union = PNode::Union(list);
+        let param = match borrow {
+            Some(mutbl) => world.ref_(mutbl, union),
+            None => union,
+        };
+        world.func(MAIN.0, "main", &[param], U32);
+
+        let mut b = BodyBuf::new();
+        b.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let input = plain(&mut b, "input");
+        with alloc = alloc { b.params.0.push(input); }
+        let scrutinee = b.local(input);
+        let word = fixture_ok(b.types.intern(U32), "word");
+        let ann = BindAnn { by_ref: None, mutable: false };
+        let n = b.pat(Pat::Bind { ann, name: Name::of("n"), sub: None, ty: Some(word) });
+        let sub = match sub {
+            Sub::Bare => None,
+            Sub::Wild => Some(b.pat(Pat::Wild)),
+            Sub::Binding => Some(plain(&mut b, "inner")),
+        };
+        let rest = b.pat(Pat::Bind { ann, name: Name::of("rest"), sub, ty: None });
+        let yes = b.int(1, SU32);
+        let no = b.int(0, SU32);
+        let arms = if borrow.is_none() {
+            let condition = b.e(Expr::Lit(Lit::Bool(false)));
+            // Keep the read in the body when testing the subpattern alone.
+            let read = Stmt::Expr { expr: b.local(rest), semi: true };
+            let (guard, body) = if guard_reads_rest {
+                (b.block(&[read], Some(condition)), no)
+            } else {
+                (condition, b.block(&[read], Some(no)))
+            };
+            let fallback = b.pat(Pat::Wild);
+            let other = b.int(2, SU32);
+            arms(&mut b, &[(n, None, yes), (rest, Some(guard), body), (fallback, None, other)])
+        } else {
+            arms(&mut b, &[(n, None, yes), (rest, None, no)])
+        };
+        let root = b.e(Expr::Match { scrutinee, arms });
+
+        let view = b.view(MAIN, root);
+        let mut infer = super::InferCtx::new_in(alloc);
+        let super::Outcome::Done(checked) = fixture_ok(
+            blaze_typeck::check(&view, &world, &mut infer, &super::Needs::new_in(alloc), alloc),
+            "check residual union",
+        ) else {
+            panic!("missing residual union facts");
+        };
+        assert!(checked.diags.is_empty(), "{borrow:?} {guard_reads_rest} {:?}", checked.diags);
+        assert_eq!(checked.union_pat_of(rest), Some(blaze_typeck::UnionPat::Residual));
+        let Some(sig) = world.sig(MAIN) else { panic!("missing fixture signature") };
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = super::Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let adts = super::test_adts(&world, &b);
+        let built = crate::build(&view, &checked, &sig, &mut subst, &adts, Global);
+        if let Some(reason) = refusal {
+            assert!(matches!(
+                built,
+                Err(crate::BuildError::UnsupportedPat { pat, what }) if pat == rest && what == reason
+            ));
+        } else {
+            fixture_ok(built, "lower rest if false with a body-only read");
+            let air = guard(fixture_ok(
+                crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc),
+                "lower guarded residual to AIR",
+            ), alloc);
+            let body = fixture_ok(air.0.body.verify(), "verify guarded residual").view();
+            // Follow the first arm's miss, then the guard's nonzero edge.
+            let switch = |block: Block| {
+                let Some(rows) = body.blocks.get(idx(block.0))
+                    .and_then(|decl| body.statements.get(decl.stmts.range()))
+                else { panic!("missing block {block:?}") };
+                let Some(StmtKind::SwitchInt { cases, otherwise, .. }) = rows.last().map(|s| s.kind)
+                else { panic!("missing switch in {block:?}") };
+                let reads_tag = rows.iter().any(|s| matches!(s.kind,
+                    StmtKind::Assign { value: Value::Discriminant(_), .. }
+                ));
+                let Some(cases) = body.cases.get(cases.range()) else { panic!("missing switch cases") };
+                (cases, reads_tag, otherwise)
+            };
+            let (variants, reads_tag, guard_block) = switch(Block(0));
+            assert_eq!((variants.len(), reads_tag), (1, true));
+            let (cases, reads_tag, otherwise) = switch(guard_block);
+            assert!(!reads_tag);
+            let [case] = cases else { panic!("expected one guard case") };
+            // AIR branches on zero to reject the arm and commits on true.
+            assert_eq!(case.value, 0);
+            let target = |value| if case.value == value { case.target } else { otherwise };
+            let commit = target(1);
+            let (remap, reads_tag, fallthrough) = switch(commit);
+            assert_eq!((remap.len(), reads_tag), (2, true));
+            assert_ne!(target(0), commit);
+            assert_eq!(target(0), fallthrough);
+        }
+    }
+}
+
+/// Removing `u32` changes both surviving tags (1 -> 0 and 2 -> 1) and shrinks
+/// the payload. A second match must read the remapped tag and the new payload.
+#[test]
+fn union_variant_and_residual_bindings_remap_tags_and_payloads() {
+    use super::{fixture_ok, one};
+
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[], U32);
+    for (suffix, value, expected) in [
+        (UintTy::U32, 0x1234_5678, 0x1234_5678),
+        (UintTy::U8, 0xab, 0x1_00ab),
+        (UintTy::U16, 0xcdef, 0xcdef),
+    ] {
+        let mut b = BodyBuf::new();
+        b.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let word = fixture_ok(b.types.intern(U32), "word");
+        let byte = fixture_ok(b.types.intern(U8), "byte");
+        let half = fixture_ok(b.types.intern(PNode::Uint(UintTy::U16)), "half");
+        let members = fixture_ok(b.types.intern_list(&[word, byte, half]), "union members");
+        let union = fixture_ok(b.types.intern(PNode::Union(members)), "union");
+        let input = plain(&mut b, "input");
+        let init = b.int(value, Some(IntSuffix::Uint(suffix)));
+        let ann = BindAnn { by_ref: None, mutable: false };
+        let n = b.pat(Pat::Bind { ann, name: Name::of("n"), sub: None, ty: Some(word) });
+        let rest = plain(&mut b, "rest");
+        let small = b.pat(Pat::Bind { ann, name: Name::of("small"), sub: None, ty: Some(byte) });
+        let last = plain(&mut b, "last");
+        let small_val = b.local(small);
+        let last_val = b.local(last);
+        let widened = b.e(Expr::Cast { operand: small_val, ty: word });
+        let marker = b.int(0x1_0000, SU32);
+        let from_byte = b.bin(BinOp::BitOr, widened, marker);
+        let from_half = b.e(Expr::Cast { operand: last_val, ty: word });
+        let inner = arms(&mut b, &[(small, None, from_byte), (last, None, from_half)]);
+        let narrowed = b.local(rest);
+        let from_rest = b.e(Expr::Match { scrutinee: narrowed, arms: inner });
+        let from_word = b.local(n);
+        let outer = arms(&mut b, &[(n, None, from_word), (rest, None, from_rest)]);
+        let scrutinee = b.local(input);
+        let result = b.e(Expr::Match { scrutinee, arms: outer });
+        let root = b.block(
+            &[Stmt::Let { pat: input, ty: Some(union), init: Some(init), else_: None }],
+            Some(result),
+        );
+        let built = fixture_ok(build(&world, &b, root), "build nested union matches");
+        assert_eq!(one(&built, &[]), expected, "{suffix:?}");
+    }
+}
+
 /// The Reference, "Match expressions": "the first arm whose pattern matches (and whose guard,
 /// if any, is true) is taken"; "Binding modes": "Each time a reference is matched using a
 /// non-reference pattern, it will automatically dereference the value and update the default

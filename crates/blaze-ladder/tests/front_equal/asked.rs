@@ -107,6 +107,34 @@ fn instance(o: &mut impl core::fmt::Write, ground: &PortableTys<'_>, item: ItemK
 }
 
 impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
+    fn fn_call_sig(&self, item: ItemKey) -> Option<FnSig<'_>> {
+        let r = self.inner.fn_call_sig(item);
+        self.note(format_args!("fn_call_sig {item:?}"), |o| {
+            let Some(s) = &r else { return o.write_str("none") };
+            shown::sig(o, s)?;
+            write!(o, " mode {:?} using {:?} empty {} return_region {:?} return_regions {:?} param_regions {:?} views {:?}",
+                s.fn_mode, s.using_params, s.explicit_empty_using, s.return_region, s.return_regions,
+                s.param_regions, s.param_views)
+        });
+        r
+    }
+
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        let r = self.inner.call_arg_binding(owner, call);
+        self.note(format_args!("call_arg_binding {owner:?} {call:?}"), |o| match r {
+            Some(plan) => write!(o, "source_order {:?} param_to_source {:?}",
+                plan.source_order.as_slice(), plan.param_to_source.as_slice()),
+            None => o.write_str("none"),
+        });
+        r
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<blaze_build::ParamDefault> {
+        let r = self.inner.fn_param_default(item, slot);
+        self.note(format_args!("fn_param_default {item:?} {slot}"), |o| write!(o, "{r:?}"));
+        r
+    }
+
     fn fn_count(&self) -> usize {
         self.inner.fn_count()
     }

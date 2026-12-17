@@ -24,7 +24,7 @@
 //!   `ConstValue` only, no node for an unevaluated expression. An expression over a GROUND
 //!   `Self` (`size_of::<Self>()` in `impl u16`) IS taken, filed with that `Self` in scope
 //!   ([`Ask::of_self`]; front2/const_open.rs, where the three states are told apart);
-//! - a type that is not `bool`, `char` or an integer ([`prim_name`]): the item text spells its
+//! - a type that is not `bool`, `char`, a float or an integer ([`written_ty`]): the item text spells its
 //!   type, and only those are spelled the same in every module. A type the caller does not
 //!   know is spelled `_` when the expression's type is its own ([`written_ty`]), and refused
 //!   otherwise (an unsuffixed number would take a type the context never gave it).
@@ -35,6 +35,7 @@
 //! front2/block_traits.rs walk local items' heads only).
 
 use std::alloc::Global;
+use std::borrow::Cow;
 use std::boxed::Box;
 use std::format;
 use std::vec::Vec;
@@ -330,24 +331,26 @@ pub fn prim_name(ty: PNode) -> Option<&'static str> {
 }
 
 /// The type an anonymous constant of type `ty` with the expression `text` is written with:
-/// the name of `bool`, `char` or an integer type ([`prim_name`]), or `_` for a type the
-/// caller does not know (`PNode::Infer`: a const argument whose parameter is not known where
-/// a body is converted, alloy-sol-types' `<U96>::from_be_bytes::<{ U96::BYTES }>(..)`) when
+/// a float for scalar defaults, an arbitrary-width integer, a type named by [`prim_name`],
+/// or `_` when a const argument's parameter type is unknown during body conversion
+/// (`PNode::Infer`, as in alloy-sol-types' `<U96>::from_be_bytes::<{ U96::BYTES }>(..)`) and
 /// the expression's type is its own ([`self_typed`]): the checker infers it from the
 /// expression alone, as for `let n = U96::BYTES;`, and the value is in that type's width.
 /// `None` for every other type, and for an unknown type of an expression that is not
 /// self-typed (`1 << 3` would be an `i32` without the parameter's type: a wrong width).
-pub fn written_ty(ty: PNode, edition: parser::Edition, text: &str) -> Option<&'static str> {
-    if matches!(ty, PNode::Infer) && self_typed(edition, text) {
-        Some("_")
+pub fn written_ty(ty: PNode, edition: parser::Edition, text: &str) -> Option<Cow<'static, str>> {
+    if let PNode::Uint(tc::UintTy::Bits(w)) = ty {
+        Some(Cow::Owned(format!("u{}", w.get())))
+    } else if let PNode::Int(tc::IntTy::Bits(w)) = ty {
+        Some(Cow::Owned(format!("i{}", w.get())))
+    } else if matches!(ty, PNode::Float(_)) {
+        PRIMS.iter().find_map(|&(name, node)| (node == ty).then_some(Cow::Borrowed(name)))
+    } else if matches!(ty, PNode::Infer) && self_typed(edition, text) {
+        Some(Cow::Borrowed("_"))
     } else {
-        prim_name(ty)
+        prim_name(ty).map(Cow::Borrowed)
     }
 }
-
-/// The integer suffixes (the Reference, "Literal expressions", "Integer literal
-/// expressions").
-const INT_SUFFIXES: [&str; 12] = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"];
 
 /// Whether the constant expression `text` has a type that is a function of the expression
 /// alone: it holds no number without an integer suffix and no `_` as a word. The Reference,
@@ -363,7 +366,7 @@ pub fn self_typed(edition: parser::Edition, text: &str) -> bool {
     use super::const_words::Word;
     super::const_words::words(edition, text).all(|w| match w {
         Word::Head(n) | Word::Tail(n) => n != "_",
-        Word::Number(n) => INT_SUFFIXES.iter().any(|s| n.len() > s.len() && n.ends_with(s)),
+        Word::Number(n) => crate::front_words::integer_suffix(n).is_some(),
     })
 }
 

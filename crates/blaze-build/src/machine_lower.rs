@@ -101,7 +101,7 @@ pub(crate) fn prepare<A: Allocator + Copy>(
     let list = subst.ground.intern_list(&arg_types).map_err(BuildError::Erasure)?;
     let tuple = subst.ground.intern(PNode::Tuple(list)).map_err(BuildError::Erasure)?;
     let state_ptr = subst.ground.intern(PNode::Ptr(Mutbl::Mut, tuple)).map_err(BuildError::Erasure)?;
-    let mut layouts = Layouts::new_in(backing);
+    let mut layouts = Layouts::with_target_layout_in(adts.target_layout(), backing);
     let layout = layouts
         .of(
             tuple,

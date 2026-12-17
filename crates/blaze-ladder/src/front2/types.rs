@@ -18,7 +18,7 @@ use blaze_id::ItemKey as LibKey;
 use blaze_zir::body::form as lf;
 use blaze_zir::body::{BodyRange, TextAt, ZirBodyView};
 use blaze_surface::Range;
-use blaze_hash::cap::Set;
+use blaze_hash::cap::{Map, Set};
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_ty::{PtrBytes, TargetLayout};
 use blaze_typeck as tc;
@@ -248,7 +248,7 @@ pub trait Heads {
     fn const_bits(&self, key: LibKey) -> Option<u128> {
         self.const_len(key).map(u128::from)
     }
-    /// The evaluated primitive type (`bool`, `char`, `Int`, `Uint`) of the evaluated constant
+    /// The evaluated primitive type (`bool`, `char`, `Float`, `Int`, `Uint`) of the evaluated constant
     /// `key`, when known.
     fn const_ty(&self, _key: LibKey) -> Option<PNode> {
         None
@@ -713,6 +713,22 @@ impl<T: Copy, const N: usize> core::ops::Deref for SmallPath<T, N> {
     }
 }
 
+/// Information erased by type construction but needed by the region walk.
+enum RegionInputs {
+    Plain,
+    Path(SmallPath<PTy>),
+    /// One origin per flattened source member, including singleton literals.
+    Union(SmallPath<UnionOrigin, 8>),
+}
+
+#[derive(Clone, Copy)]
+enum UnionOrigin {
+    Never,
+    First,
+    /// Provisional until the region walk compares this member to its output slot.
+    Duplicate(usize),
+}
+
 const EMPTY_SEGMENT: lf::Segment = lf::Segment {
     kind: lf::SegKind::Ident,
     name: None,
@@ -890,7 +906,7 @@ fn evaluated_type(text: &str, actual: Option<PNode>, expected: PNode, r: Range) 
 /// `text` of type `want` (the Reference, "Literal expressions"): `true`, `false`, or an integer
 /// literal, `-` before it for a signed type; its bits are the value's in `want`'s width, as
 /// blaze-consteval writes them. `None`: the text is no such literal.
-fn literal_value<'n, S: NamesSource<'n>>(
+pub(super) fn literal_value<'n, S: NamesSource<'n>>(
     tys: &mut PortableTys<'_>,
     text: &str,
     want: PTy,
@@ -899,13 +915,19 @@ fn literal_value<'n, S: NamesSource<'n>>(
     r: Range,
 ) -> Result<Option<PTy>, Why> {
     let node = *tys.view().get(want).ok_or(program(format!("a const parameter's type is past the type table"), r))?;
+    literal_bits(text, node, names, module, r)?.map(|bits| intern(tys, PNode::ConstValue { ty: want, bits })).transpose()
+}
+
+pub(super) fn literal_bits<'n>(
+    text: &str, node: PNode, names: impl NamesSource<'n>, module: LibKey, r: Range,
+) -> Result<Option<u128>, Why> {
     if node == PNode::Bool {
         let b = match text {
             "true" => 1,
             "false" => 0,
             _ => return Ok(None),
         };
-        return Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits: b })?));
+        return Ok(Some(b));
     }
     let (PNode::Int(_) | PNode::Uint(_)) = node else { return Ok(None) };
     let signed = matches!(node, PNode::Int(_));
@@ -925,13 +947,13 @@ fn literal_value<'n, S: NamesSource<'n>>(
         "isize" => {
             let atoms = module_cfg(names, module).map_err(|why| Why::Unsupported(why, r))?;
             if atoms.is_empty() && !neg && i32::try_from(value).is_ok() {
-                return Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits: value })?));
+                return Ok(Some(value));
             }
             layout_from_cfg(atoms).map_err(|why| Why::Unsupported(why, r))?.ptr_bits()
         }
         "usize" => {
             check_usize(names, module, text, value, r)?;
-            return Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits: value })?));
+            return Ok(Some(value));
         }
         "i8" | "u8" => 8,
         "i16" | "u16" => 16,
@@ -947,7 +969,7 @@ fn literal_value<'n, S: NamesSource<'n>>(
         return Err(program(format!("the const argument `{text}` overflows `{name}`"), r));
     }
     let bits = if neg { value.wrapping_neg() & mask } else { value };
-    Ok(Some(intern(tys, PNode::ConstValue { ty: want, bits })?))
+    Ok(Some(bits))
 }
 
 /// Read only a single token, so an expression such as `1usize << 2` reaches
@@ -980,6 +1002,170 @@ fn int_literal(text: &str, r: Range) -> Result<Option<(u128, &str)>, Why> {
             .ok_or_else(|| program(format!("integer literal `{text}` exceeds 128 bits"), r))?;
     }
     Ok(has_digit.then_some((value, "")))
+}
+
+/// ZIR stores only the predicate range. An alias therefore needs `self` or
+/// an explicit closure binder. Never infer a declaration from an operand.
+fn refinement_interval(
+    text: &str, parameter: Option<&str>, r: Range,
+    base: blaze_ty::pat_ty::IdxIntTy, target: Option<blaze_ty::TargetLayout>,
+) -> Result<std::string::String, Why> {
+    use blaze_ty::pat_ty::IdxIntTy;
+    use parser::{Edition, LexedStr, SyntaxKind};
+    // Without a target, discard only halves empty on *both* supported layouts.
+    // PatternDomainCheck still checks that the clipped results agree.
+    let envelope = target.unwrap_or(blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B8));
+    let (min, max) = match base {
+        IdxIntTy::Int(i) => {
+            let (lo, hi) = envelope.int_ty_bounds(i);
+            (lo, hi.unsigned_abs())
+        }
+        IdxIntTy::Uint(u) => (0, envelope.uint_ty_max(u)),
+    };
+    let invalid = || program(format!("unsupported integer refinement predicate `{text}`"), r);
+    let (declared, body) = if let Some(rest) = text.trim().strip_prefix('|') {
+        let (name, body) = rest.split_once('|').ok_or_else(invalid)?;
+        (Some(name.trim()), body.trim())
+    } else {
+        (parameter, text.trim())
+    };
+    let binder = if let Some(name) = declared {
+        // The lexer rejects strict Rust keywords. Only these Blaze keywords
+        // are reserved here among tokens the lexer treats as identifiers.
+        if matches!(name, "is" | "using" | "comptime") || name.starts_with("r#")
+            || !matches!(LexedStr::single_token(Edition::LATEST, name), Some((SyntaxKind::IDENT, None)))
+        {
+            return Err(invalid());
+        }
+        name
+    } else {
+        "self"
+    };
+    let mut lo = None;
+    let mut hi = None;
+    for clause in body.split("&&") {
+        let (left, op, right) = [">=", "<=", "==", "!=", ">", "<"].into_iter()
+            .find_map(|op| clause.split_once(op).map(|(a, b)| (a.trim(), op, b.trim())))
+            .ok_or_else(invalid)?;
+        let (literal, reversed) = if left == binder {
+            (right, false)
+        } else if right == binder {
+            (left, true)
+        } else {
+            return Err(invalid());
+        };
+        let negative = literal.strip_prefix('-');
+        let Some((n, "")) = int_literal(negative.unwrap_or(literal).trim(), r)? else { return Err(invalid()) };
+        let neg = negative.is_some() && n != 0;
+        let at_min = if neg { n >= min.unsigned_abs() } else { min == 0 && n == 0 };
+        let at_max = !neg && n >= max;
+        let value = if neg { format!("-{n}") } else { format!("{n}") };
+        let successor = || {
+            if at_max {
+                Err(invalid())
+            } else if neg {
+                Ok(format!("-{}", n - 1))
+            } else {
+                n.checked_add(1).map(|m| format!("{m}")).ok_or_else(invalid)
+            }
+        };
+        match (op, reversed) {
+            (">=", false) | ("<=", true) if lo.is_none() => lo = Some(value),
+            (">", false) | ("<", true) if lo.is_none() => lo = Some(successor()?),
+            ("<=", false) | (">=", true) if hi.is_none() => hi = Some(format!("={value}")),
+            ("<", false) | (">", true) if hi.is_none() && !at_min => hi = Some(value),
+            ("==", _) if clause == body => return Ok(value),
+            ("!=", _) if clause == body && at_max => return Ok(format!("..{value}")),
+            ("!=", _) if clause == body && at_min => return Ok(format!("{}..", successor()?)),
+            ("!=", _) if clause == body => return Ok(format!("..{value} | {}..", successor()?)),
+            (operator, _) => return Err(program(format!("unsupported `{operator}` constraint in `{text}`"), r)),
+        }
+    }
+    Ok(format!("{}..{}", lo.unwrap_or_default(), hi.unwrap_or_default()))
+}
+
+fn refinement_alias<'n>(
+    tys: &mut PortableTys<'_>, names: impl NamesSource<'n>, module: LibKey,
+    base: PTy, v: &ZirBodyView<'_>, parameter: Option<&str>, at: BodyRange,
+) -> Result<PTy, Why> {
+    use blaze_ty::pat_ty::IdxIntTy;
+    use tc::pattern_domain::{BuiltinDomainKind, PatternDomainCheck, RefinedDomainTy};
+    let text = v.text_at(at)?;
+    let r = v.site(at)?;
+    let node = tys.view().node(base).map_err(|_| table_full())?;
+    let unsupported = || program(format!("unsupported refinement base {node:?}"), r);
+    let base = if let PNode::Int(i) = node {
+        match i {
+            tc::IntTy::I8 => IdxIntTy::I8,
+            tc::IntTy::I16 => IdxIntTy::I16,
+            tc::IntTy::I32 => IdxIntTy::I32,
+            tc::IntTy::I64 => IdxIntTy::I64,
+            tc::IntTy::I128 => IdxIntTy::I128,
+            tc::IntTy::Isize => IdxIntTy::ISIZE,
+            tc::IntTy::Bits(_) => return Err(unsupported()),
+        }
+    } else if let PNode::Uint(u) = node {
+        match u {
+            tc::UintTy::U8 => IdxIntTy::U8,
+            tc::UintTy::U16 => IdxIntTy::U16,
+            tc::UintTy::U32 => IdxIntTy::U32,
+            tc::UintTy::U64 => IdxIntTy::U64,
+            tc::UintTy::U128 => IdxIntTy::U128,
+            tc::UintTy::Usize => IdxIntTy::USIZE,
+            tc::UintTy::Bits(_) => return Err(unsupported()),
+        }
+    } else {
+        return Err(unsupported());
+    };
+    let krate = names.crate_of(module).ok_or(Why::Unsupported("missing refinement crate", r))?;
+    let syntax = names.edition_of(krate).ok_or(Why::Unsupported("missing refinement edition", r))?;
+    let edition = edition::PackageEdition {
+        syntax: super::const_words::parser_edition(syntax), blaze: names.blaze_edition(krate),
+    };
+    let target = super::optional_target_layout(names, module).map_err(|why| Why::Unsupported(why, r))?;
+    let pattern = refinement_interval(text, parameter, r, base, target)?;
+    let predicate = RefinedDomainTy::new(BuiltinDomainKind::IntInterval, &pattern);
+    let alias = PatternDomainCheck::check_refinement_alias_predicate(
+        base, predicate, target.map(super::target_ptr_bits), edition,
+    ).map_err(|why| program(format!("invalid refinement `{text}`: {why:?}"), r))?;
+    alias.lower(tys).map_err(|why| program(format!("cannot lower refinement `{text}`: {why:?}"), r))
+}
+
+fn union_literal(
+    tys: &mut PortableTys<'_>, v: &ZirBodyView<'_>, literal: lf::UnionLiteral, bits: u32,
+) -> Result<PTy, tc::zir::Refused> {
+    use tc::zir::{Refused, parse_pattern_type, pattern_type};
+    let range = v.site(literal.range)?;
+    let text = v.text_at(literal.range)?;
+    let base = match literal.lit {
+        lf::Lit::Int(None) => PNode::Int(tc::IntTy::I32),
+        lf::Lit::Int(Some(lf::IntSuffix::Int(i))) => PNode::Int(i),
+        lf::Lit::Int(Some(lf::IntSuffix::Uint(u))) => PNode::Uint(u),
+        lf::Lit::Char => PNode::Char,
+        lf::Lit::Byte => PNode::Uint(tc::UintTy::U8),
+        lf::Lit::Bool(value) => {
+            let base = tys.intern(PNode::Bool)?;
+            let n = u128::from(value);
+            return Ok(tys.pattern(base, base, 1, &[(n, n)])?);
+        }
+        lf::Lit::Str => {
+            let bytes = crate::front_words::string_bytes(text, tys.alloc())
+                .ok_or(Refused::Form { what: "invalid string literal in union", range })?;
+            let digest = blaze_ty::pat_ty::ConstPatMember::from_bytes(&bytes, text).digest128();
+            let string = tys.intern(PNode::Str)?;
+            let base = tys.intern(PNode::Ref(tc::Mutbl::Not, string))?;
+            return Ok(tys.pattern_const_set(base, &[digest])?);
+        }
+        lf::Lit::Float(_) | lf::Lit::CStr | lf::Lit::ByteStr(_) => {
+            return Err(Refused::Form { what: "unsupported singleton in union", range });
+        }
+    };
+    let base = tys.intern(base)?;
+    let written = format!("_ is {text}");
+    let pattern = parse_pattern_type(&written, range)?;
+    pattern_type(tys, base, &pattern, bits, range, &mut |_| {
+        Err(Refused::Form { what: "expected a singleton literal", range })
+    })
 }
 
 /// Enclosing head-item text coordinates for an [`ExpandedOwner`] when `Builder::owner` holds the
@@ -1170,7 +1356,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     }
     /// The portable type of `t`, by a work list (no recursion).
     pub fn ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<PTy, Why> {
-        self.walk_ty(tys, env, v, t, None)
+        self.walk_ty(tys, env, v, t, None, None)
     }
 
     /// [`Builder::ty`], with the type's region slots pushed into `sink` in the same walk
@@ -1179,22 +1365,34 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// refusal ([`RegionSink::refused`]), never the type's: the erased type is made as by
     /// [`Builder::ty`]. A program error of the lifetimes themselves (E0106) is the type's.
     pub fn ty_regions(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
-        self.walk_ty(tys, env, v, t, Some(sink))
+        self.walk_ty(tys, env, v, t, None, Some(sink))
     }
 
-    fn walk_ty(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, mut sink: Option<&mut RegionSink<'_>>) -> Result<PTy, Why> {
+    pub(super) fn walk_ty(
+        &self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, root: lf::TypeId,
+        parameter: Option<&str>, mut sink: Option<&mut RegionSink<'_>>,
+    ) -> Result<PTy, Why> {
         #[derive(Clone, Copy)]
         enum S {
             Visit(lf::TypeId),
             Make(lf::TypeId, usize),
+            DiscardUnionRegions,
         }
+        // Even an erased-only caller must prove duplicate union members agree.
+        // Keep a temporary region stack just for the outermost union subtree.
+        let mut temporary = None;
         let mut todo: SmallPath<S, 32> = SmallPath::new(S::Visit(lf::TypeId(0)));
         let mut done: SmallPath<PTy, 32> = SmallPath::new(PTy(0));
         let mut kids: SmallPath<lf::TypeId, 16> = SmallPath::new(lf::TypeId(0));
-        todo.push(S::Visit(t));
+        todo.push(S::Visit(root));
         while let Some(step) = todo.pop() {
             match step {
+                S::DiscardUnionRegions => temporary = None,
                 S::Visit(t) => {
+                    if sink.is_none() && temporary.is_none() && matches!(v.ty(t)?, lf::TypeRef::Union(_)) {
+                        temporary = Some(RegionSink::new_in(tys.alloc()));
+                        todo.push(S::DiscardUnionRegions);
+                    }
                     kids.clear();
                     children_into(v, t, &mut |k| kids.push(k))?;
                     todo.push(S::Make(t, kids.len()));
@@ -1206,16 +1404,23 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     let error = Why::Unsupported("a missing type child", Range::new(0, 0));
                     let start = done.len().checked_sub(nkids).ok_or(error)?;
                     let children = done.get(start..).ok_or(Why::Unsupported("an invalid child range", Range::new(0, 0)))?;
-                    let mut args = None;
-                    let made = if matches!(v.ty(t)?, lf::TypeRef::Macro(_)) {
-                        let r = place(v, v.type_range(t))?;
-                        self.macro_ty(tys, env, v, t, r, sink.as_deref_mut())?
-                    } else {
-                        let made = self.make(tys, env, v, t, children, &mut args)?;
-                        if let Some(s) = sink.as_deref_mut() {
-                            self.regions_made(tys, env, v, t, made, children, args.as_deref().unwrap_or(&[]), s)?;
+                    let mut make = |regions: Option<&mut RegionSink<'_>>| -> Result<PTy, Why> {
+                        if matches!(v.ty(t)?, lf::TypeRef::Macro(_)) {
+                            let r = place(v, v.type_range(t))?;
+                            return self.macro_ty(tys, env, v, t, r, regions);
                         }
-                        made
+                        let mut inputs = RegionInputs::Plain;
+                        // A parameter names its complete type, never a nested refinement.
+                        let binder = if t == root { parameter } else { None };
+                        let made = self.make(tys, env, v, (t, binder), children, &mut inputs)?;
+                        if let Some(s) = regions {
+                            self.regions_made(tys, env, v, t, made, children, &inputs, s)?;
+                        }
+                        Ok(made)
+                    };
+                    let made = match sink.as_deref_mut() {
+                        Some(s) => make(Some(s))?,
+                        None => make(temporary.as_mut())?,
                     };
                     done.truncate(start);
                     done.push(made);
@@ -1227,8 +1432,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
 
     /// An array length's value from its written text (not `_`): an integer literal, or a
     /// constant's value at `usize` ([`Builder::end_value`]).
-    pub(super) fn array_len(&self, env: &Env<'_>, text: &str, r: Range) -> Result<u64, Why> {
+    pub(super) fn array_len(&self, env: &Env<'_>, text: &str, r: Range, alloc: Alloc<'_>) -> Result<u64, Why> {
         let bits = self.end_value(env, text, r, Some(PNode::Uint(tc::UintTy::Usize)))?;
+        let bits = super::consts::concrete_length(self.resolver.names, env.module, bits, r, alloc)?;
         Ok(blaze_own::blaze_int::Cast::<u128, u64>::narrow(bits)?)
     }
 
@@ -1276,12 +1482,16 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// machine as a constant item's body. Not evaluated at the head, and refused by name:
     /// an expression naming a generic parameter in scope or `Self` ("a constant expression
     /// over a generic parameter": blaze-typeck's type form has no node for an unevaluated
-    /// expression), and one whose type is unknown or is not `bool`, `char` or an integer
+    /// expression), and one whose type is unknown or is not a primitive scalar
     /// ([`Why::ConstPath`] naming the text).
-    fn const_value_bits(&self, env: &Env<'_>, text: &str, r: Range, ty: Option<PNode>) -> Result<u128, Why> {
+    pub(super) fn const_value_bits(&self, env: &Env<'_>, text: &str, r: Range, ty: Option<PNode>) -> Result<u128, Why> {
         let text = text.trim();
         let (bits, actual) = self.const_value_bits_owned_typed(env, text, text, r, ty, None, None)?;
-        evaluated_type(text, actual, ty.unwrap_or(PNode::Infer), r)?;
+        // Float parameters have a scalar representation, but are still
+        // excluded from inferred const arguments by evaluated_type.
+        if !matches!(ty, Some(PNode::Float(_))) || actual != ty {
+            evaluated_type(text, actual, ty.unwrap_or(PNode::Infer), r)?;
+        }
         Ok(bits)
     }
 
@@ -1879,9 +2089,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         Ok(out)
     }
 
-    /// The type `t` made of its children `kids`; a path's arguments (`path_args`' answer) are
-    /// left in `args` for its region slots ([`Builder::regions_made`]).
-    fn make(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, kids: &[PTy], args: &mut Option<SmallPath<PTy, 8>>) -> Result<PTy, Why> {
+    /// Make `t` from its children, retaining provenance for [`Builder::regions_made`].
+    fn make(
+        &self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>,
+        (t, parameter): (lf::TypeId, Option<&str>), kids: &[PTy], inputs: &mut RegionInputs,
+    ) -> Result<PTy, Why> {
         let r = place(v, v.type_range(t))?;
         let child = || kids.first().copied().ok_or(Why::Unsupported("a missing type child", r));
         match v.ty(t)? {
@@ -2029,21 +2241,58 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 tys.intern_record_with_defaults(schema, l, defaults_tag).map_err(|_| table_full())
             }
             lf::TypeRef::Union(_) => {
+                // Only type members are children of the iterative walk. Interleave
+                // singleton rows by ZIR position before deduplicating source tags.
+                let raw = if v.union_literal_members(t)?.len() == 0 {
+                    None
+                } else {
+                    let layout = super::target_layout(self.resolver.names, env.module)
+                        .map_err(|why| Why::Unsupported(why, r))?;
+                    let mut types = kids.iter().copied();
+                    let union = tys.lower_zir_union(v, t,
+                        |_, id| types.next().ok_or(tc::zir::Refused::Form {
+                            what: "missing union type member", range: v.site(v.type_range(id)?)?,
+                        }),
+                        |tys, literal| union_literal(tys, v, literal, layout.ptr_bits()),
+                    ).map_err(|why| program(format!("cannot lower union: {why:?}"), r))?;
+                    let PNode::Union(list) = tys.view().node(union).map_err(|_| table_full())? else {
+                        return Err(Why::Unsupported("missing union member list", r));
+                    };
+                    Some(list)
+                };
                 let alloc = tys.alloc();
-                let mut flat = Covariant::new(with alloc = alloc { CapVec::with_capacity(kids.len()) }, alloc);
-                for &kid in kids {
-                    if let Some(PNode::Union(inner)) = tys.view().get(kid).copied() {
-                        if let Ok(slice) = tys.view().list(inner) {
-                            for &member in slice {
-                                if !flat.iter().any(|&seen| seen == member) {
-                                    with alloc = alloc { flat.push(member); }
-                                }
+                let view = tys.view();
+                let source = match raw {
+                    Some(list) => view.list(list).map_err(|_| table_full())?,
+                    None => kids,
+                };
+                let mut flat = Covariant::new(with alloc = alloc { CapVec::with_capacity(source.len()) }, alloc);
+                let mut seen = guard(Map::new(), alloc);
+                let mut origins = SmallPath::new(UnionOrigin::Never);
+                for kid in source {
+                    let node = view.node(*kid).map_err(|_| table_full())?;
+                    let members = if let PNode::Union(inner) = node {
+                        view.list(inner).map_err(|_| table_full())?
+                    } else {
+                        core::slice::from_ref(kid)
+                    };
+                    for &member in members {
+                        if view.node(member).map_err(|_| table_full())? == PNode::Never {
+                            origins.push(UnionOrigin::Never);
+                        } else if let Some(&index) = seen.0.get(&member) {
+                            origins.push(UnionOrigin::Duplicate(index));
+                        } else {
+                            origins.push(UnionOrigin::First);
+                            with alloc = alloc {
+                                let _ = seen.0.insert(member, flat.len());
+                                flat.push(member);
                             }
                         }
-                    } else if !flat.iter().any(|&seen| seen == kid) {
-                        with alloc = alloc { flat.push(kid); }
                     }
                 }
+                *inputs = RegionInputs::Union(origins);
+                if flat.is_empty() { return intern(tys, PNode::Never) }
+                if let [only] = flat.as_slice() { return Ok(*only) }
                 let l = intern_list(tys, &flat)?;
                 intern(tys, PNode::Union(l))
             }
@@ -2052,7 +2301,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             lf::TypeRef::Path(p) => {
                 let made_args = self.path_args(tys, env, v, p, kids)?;
                 let made = self.path_ty(tys, env, v, p, &made_args)?;
-                *args = Some(made_args);
+                *inputs = RegionInputs::Path(made_args);
                 Ok(made)
             }
             lf::TypeRef::Dyn(bounds) => self.dyn_ty(tys, env, v, bounds, kids, r),
@@ -2075,6 +2324,9 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                         None => self.const_term(tys, env, text, lr, &|_| Ok(usize_ty))?,
                     },
                 };
+                if let Some(PNode::ConstValue { bits, .. }) = tys.view().get(n).copied() {
+                    super::consts::concrete_length(self.resolver.names, env.module, bits, lr, tys.alloc())?;
+                }
                 intern(tys, PNode::Array(child()?, n))
             }
             // `[unsafe] [extern "abi"] fn(A, B) -> R`: the inputs, then the output (`()` when
@@ -2107,7 +2359,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             lf::TypeRef::Pat { pat, .. } => self.pat_ty(tys, env, v, child()?, pat, r),
             // `for<'a> fn(&'a T)`: the binder's lifetimes are erased ([`super::preds::lifetimes_only`],
             // checked where `children` lists the inner type), so the type is its inner type.
-            lf::TypeRef::For { .. } | lf::TypeRef::InRegion { .. } | lf::TypeRef::Refined { .. } => Ok(child()?),
+            lf::TypeRef::For { .. } | lf::TypeRef::InRegion { .. } => Ok(child()?),
+            lf::TypeRef::Refined { pred, .. } => {
+                let at = v.refinement_pred(pred)?.pred;
+                refinement_alias(tys, self.resolver.names, env.module, child()?, v, parameter, at)
+            }
             lf::TypeRef::Impl(_) => match env.anon.iter().find(|(at, _)| *at == t) {
                 Some(&(_, ty)) => Ok(ty),
                 // Neither in a fn's parameter types nor in its return type nor in a type
@@ -4176,13 +4432,17 @@ fn lifetime_kind(v: &ZirBodyView<'_>, n: Option<lf::NameIdx>, r: Range, s: &mut 
 }
 
 impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
-    /// The region step of the type `t` the walk just made (`made`, of the children `kids`,
-    /// with `args` its path's arguments): its fragment replaces its children's on `s`.
-    #[expect(clippy::too_many_arguments, reason = "one made type: its written form, its children, its path's arguments and the sink")]
-    fn regions_made(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, made: PTy, kids: &[PTy], args: &[PTy], s: &mut RegionSink<'_>) -> Result<(), Why> {
+    /// Replace the children's fragments with the regions of the made type.
+    #[expect(clippy::too_many_arguments, reason = "one made type, its children, provenance and sink")]
+    fn regions_made(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, made: PTy, kids: &[PTy], inputs: &RegionInputs, s: &mut RegionSink<'_>) -> Result<(), Why> {
         let n = kids.len();
         let r = place(v, v.type_range(t))?;
-        let laid = if s.refused.is_some() {
+        let laid = if let Some(reason) = s.refused {
+            if let RegionInputs::Union(origins) = inputs {
+                if origins.iter().any(|o| matches!(o, UnionOrigin::Duplicate(_))) {
+                    return Err(program(format!("cannot compare duplicate union lifetimes: {reason}"), r));
+                }
+            }
             Ok(0)
         } else {
             match v.ty(t)? {
@@ -4193,20 +4453,26 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 lf::TypeRef::Ptr { .. } | lf::TypeRef::Slice(_) | lf::TypeRef::Array { .. } | lf::TypeRef::Pat { .. } | lf::TypeRef::InRegion { .. } | lf::TypeRef::Refined { .. } | lf::TypeRef::Tuple(_) | lf::TypeRef::Never => s.wrap(n, None),
                 lf::TypeRef::Record(fields) => self.record_regions(tys, v, fields, kids, n, s, r)?,
                 lf::TypeRef::Union(_) => {
-                    let raw_count: u64 = kids.iter().map(|&kid| {
-                        if let Some(PNode::Union(inner)) = tys.view().get(kid) { u64::from(inner.len) } else { 1 }
-                    }).sum();
-                    let kept_count = if let Some(PNode::Union(l)) = tys.view().get(made) { u64::from(l.len) } else { raw_count };
-                    let kid_slots: u64 = (0..n).filter_map(|k| s.kid(n, k).map(|f| u64::from(f.len))).sum();
-                    if kid_slots == 0 || raw_count == kept_count {
-                        s.wrap(n, None)
-                    } else {
-                        Err(RegionRefusal::not_laid(NotLaidWhy::OtherForm, r))
+                    let RegionInputs::Union(origins) = inputs else {
+                        return Err(Why::Unsupported("missing union member origins", r));
+                    };
+                    let mut literals = SmallPath::<_, 8>::new((0, false));
+                    for (index, row) in v.union_literal_members(t)?.enumerate() {
+                        let literal = row?;
+                        let pos = usize::try_from(literal.position).map_err(|_| table_full())?;
+                        let before = pos.checked_sub(index).ok_or(Why::Unsupported("invalid union literal position", r))?;
+                        literals.push((before, literal.lit == lf::Lit::Str));
                     }
+                    Ok(self.union_regions(tys.view(), kids, origins, &literals, r, s)?)
                 }
                 lf::TypeRef::FnPtr { ret, .. } => s.fn_ptr(n, ret.is_some(), r)?,
                 lf::TypeRef::For { binder, .. } => s.for_binder(tys.view(), v, binder, made, r)?,
-                lf::TypeRef::Path(p) => self.path_regions(tys, env, v, p, made, args, n, s, r)?,
+                lf::TypeRef::Path(p) => {
+                    let RegionInputs::Path(args) = inputs else {
+                        return Err(Why::Unsupported("missing path region arguments", r));
+                    };
+                    self.path_regions(tys, env, v, p, made, args, n, s, r)?
+                }
                 lf::TypeRef::Dyn(bounds) => self.dyn_regions(tys, env, v, bounds, made, kids, s, r)?,
                 lf::TypeRef::Impl(_) => s.opaque(tys.view(), made, r),
                 lf::TypeRef::Infer => Err(RegionRefusal::not_laid(NotLaidWhy::Infer, r)),
@@ -4223,6 +4489,86 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             }
         }
         Ok(())
+    }
+
+    /// Compare each repeated erased member at the same binder offset as its
+    /// first occurrence. Only committed members contribute slots and binders.
+    fn union_regions(
+        &self, tys: tc::PTys<'_>, kids: &[PTy], origins: &[UnionOrigin],
+        literals: &[(usize, bool)], r: Range, s: &mut RegionSink<'_>,
+    ) -> Result<u32, Why> {
+        s.scratch.clear();
+        let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
+        let mismatch = || Why::Unsupported("union member regions out of step", r);
+        let conflict = || Why::Unsupported("union members with identical erased types have different lifetimes or binders", r);
+        let mut binders = 0u32;
+        let mut origins = origins.iter();
+        let mut first = SmallPath::<_, 8>::new((0usize, 0usize, 0u32, 0u32));
+        let alloc = s.alloc;
+        let base = s.frags.len().checked_sub(kids.len()).ok_or_else(mismatch)?;
+        let fragments = s.frags.as_slice().get(base..).ok_or_else(mismatch)?;
+        let output = &mut s.scratch;
+        let mut append = |slots: &[Slot], prior: u32, count: u32| -> Result<(), Why> {
+            let (start, base, duplicate) = match *origins.next().ok_or_else(mismatch)? {
+                UnionOrigin::Never => return Ok(()),
+                UnionOrigin::First => {
+                    first.push((output.len(), slots.len(), binders, count));
+                    let base = binders;
+                    binders = binders.checked_add(count).ok_or_else(mismatch)?;
+                    (output.len(), base, false)
+                }
+                UnionOrigin::Duplicate(index) => {
+                    let &(start, len, base, expected) = first.get(index).ok_or_else(mismatch)?;
+                    if len != slots.len() || count != expected { return Err(conflict()) }
+                    (start, base, true)
+                }
+            };
+            for (i, &slot) in slots.iter().enumerate() {
+                let mut slot = slot.with_object_default(SlotKind::Static);
+                if let SlotKind::Late { binder, var } = slot.kind {
+                    let local = binder.checked_sub(prior).ok_or_else(mismatch)?;
+                    if local >= count { return Err(mismatch()) }
+                    slot.kind = SlotKind::Late { binder: base.checked_add(local).ok_or_else(mismatch)?, var };
+                }
+                if duplicate {
+                    let index = start.checked_add(i).ok_or_else(mismatch)?;
+                    let saved = output.as_slice().get(index).ok_or_else(mismatch)?;
+                    if saved.counts != slot.counts || !same_region(saved.kind, slot.kind) {
+                        return Err(conflict());
+                    }
+                } else {
+                    with alloc = alloc { output.push(slot); }
+                }
+            }
+            Ok(())
+        };
+        let mut literals = literals.iter().copied().peekable();
+        for k in 0..=kids.len() {
+            while let Some((_, string)) = literals.next_if(|&(before, _)| before == k) {
+                let region = [Slot::quiet(SlotKind::Static)];
+                append(if string { &region } else { &[] }, 0, 0)?;
+            }
+            let Some(kid) = kids.get(k) else { break };
+            let frag = fragments.get(k).ok_or_else(mismatch)?;
+            let slots = slot_slice(&s.slots, frag.start, frag.len, r).map_err(|_| mismatch())?;
+            if let Some(PNode::Union(list)) = tys.get(*kid) {
+                let mut rest = slots;
+                let mut prior = 0u32;
+                for &member in tys.list(*list).map_err(|_| mismatch())? {
+                    let sub = subtree(tys, member, &arity, alloc)
+                        .map_err(|why| program(format!("cannot lay union member regions: {why}"), r))?;
+                    let len = usize::try_from(sub.slots).map_err(|_| mismatch())?;
+                    append(rest.get(..len).ok_or_else(mismatch)?, prior, sub.binders)?;
+                    rest = rest.get(len..).ok_or_else(mismatch)?;
+                    prior = prior.checked_add(sub.binders).ok_or_else(mismatch)?;
+                }
+                if prior != frag.binders || !rest.is_empty() { return Err(mismatch()) }
+            } else {
+                append(slots, 0, frag.binders)?;
+            }
+        }
+        if origins.next().is_some() || literals.next().is_some() { return Err(mismatch()) }
+        Ok(binders)
     }
 
     /// A structural record type's region slots in canonical alphabetical field-name order,
@@ -8155,6 +8501,52 @@ mod const_tests {
     };
     use blaze_ids::ContentId;
 
+    #[test]
+    fn integer_alias_omits_empty_halves_at_domain_edges() {
+        use blaze_ty::pat_ty::IdxIntTy;
+        let r = Range::new(0, 1);
+        let target = Some(blaze_ty::TargetLayout::new(blaze_ty::PtrBytes::B4));
+        for (base, text, expected) in [
+            (IdxIntTy::U8, "self != 0", "1.."),
+            (IdxIntTy::U8, "255 != self", "..255"),
+            (IdxIntTy::I8, "self != -128", "-127.."),
+            (IdxIntTy::USIZE, "self != 4294967295", "..4294967295"),
+        ] {
+            assert_eq!(crate::must_ok(super::refinement_interval(text, None, r, base, target), text), expected);
+        }
+        for text in ["self > 255", "255 < self", "self < 0", "0 > self"] {
+            assert!(super::refinement_interval(text, None, r, IdxIntTy::U8, target).is_err(), "{text}");
+        }
+        let text = "self > 340282366920938463463374607431768211455";
+        assert!(super::refinement_interval(text, None, r, IdxIntTy::U128, target).is_err());
+    }
+
+    #[test]
+    fn integer_alias_comparisons_keep_the_binder_and_direction() {
+        use blaze_ty::pat_ty::IdxIntTy;
+        let r = Range::new(0, 1);
+        let interval = |text: &str| super::refinement_interval(text, None, r, IdxIntTy::I32, None);
+        for (text, expected) in [
+            ("self > 0", "1.."), ("|p| 1 <= p", "1.."), ("|p| p >= 1", "1.."),
+            ("|p| p >= 1 && p <= 65535", "1..=65535"), ("|p| p < 1024", "..1024"),
+            ("|p| p != 0", "..0 | 1.."), ("|p| p > -2", "-1.."),
+        ] {
+            assert_eq!(crate::must_ok(interval(text), text), expected);
+        }
+        for text in ["p > 0", "|p| x > 0", "|p| p >= 1 && q < 10", "|p| p >= 1 || p < 10", "|p| p > n"] {
+            assert!(interval(text).is_err(), "{text}");
+        }
+        for name in ["cfg", "union", "default", "raw", "auto", "out", "inv"] {
+            let predicate = std::format!("|{name}| {name} > 0");
+            assert_eq!(crate::must_ok(interval(&predicate), &predicate), "1..");
+        }
+        for keyword in ["true", "false", "const", "let", "mut", "ref", "in", "using", "comptime", "as", "is",
+            "where", "if", "else", "match", "fn", "type", "struct", "enum"] {
+            let predicate = std::format!("|{keyword}| {keyword} == 1");
+            assert!(interval(&predicate).is_err(), "{predicate}");
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct CfgOnlySource<'n> {
         krate: Option<usize>,
@@ -8274,8 +8666,8 @@ mod const_tests {
             };
             let expr = literal_value(&mut tys, "1usize << 2", usize_ty, names, module, r);
             assert_eq!(crate::must_ok(expr, "an expression is not a literal"), None);
-            assert_eq!(u128::from(crate::must_ok(builder.array_len(&env, &std::format!("{max}usize"), r), "maximum")), max);
-            assert!(matches!(builder.array_len(&env, &std::format!("{}", max + 1), r), Err(Why::Program(..))));
+            assert_eq!(u128::from(crate::must_ok(builder.array_len(&env, &std::format!("{max}usize"), r, alloc), "maximum")), max);
+            assert!(matches!(builder.array_len(&env, &std::format!("{}", max + 1), r, alloc), Err(Why::Program(..))));
             let evaluated = builder.evaluated_term(&mut tys, module, "N", (max + 1, Some(usize_node)), usize_ty, r);
             assert!(matches!(evaluated, Err(Why::Program(..))));
         }
@@ -8318,13 +8710,40 @@ mod const_tests {
             if actual == Some(usize_node) {
                 let term = crate::must_ok(value, "const LEN: usize = 3");
                 assert_eq!(tys.view().get(term), Some(&PNode::ConstValue { ty: usize_ty, bits: 3 }));
-                assert_eq!(crate::must_ok(builder.array_len(&env, name, r), "usize length"), 3);
+                assert_eq!(crate::must_ok(builder.array_len(&env, name, r, alloc), "usize length"), 3);
             } else if matches!(actual, None | Some(PNode::Str)) {
                 assert!(matches!(value, Err(Why::ConstPath(..))));
             } else {
                 assert!(matches!(value, Err(Why::Program(msg, _)) if msg.contains("mismatched types")));
-                assert!(matches!(builder.array_len(&env, name, r), Err(Why::Program(..))));
+                assert!(matches!(builder.array_len(&env, name, r, alloc), Err(Why::Program(..))));
             }
+        }
+    }
+
+    #[test]
+    fn comptime_lengths_and_layouts_share_the_validated_target() {
+        use super::super::{build_layout, consts::concrete_length, target_layout};
+        let alloc = blaze_own::testing::heap().alloc();
+        let module = LibKey(ContentId([9; 32]));
+        let at = Range::new(0, 1);
+        let large = u128::from(u32::MAX) + 1;
+        for (width, expected) in [("32", blaze_ty::PtrBytes::B4), ("64", blaze_ty::PtrBytes::B8)] {
+            let atoms = [("target_pointer_width", Some(width))];
+            let names = CfgOnlySource { krate: Some(0), atoms: Some(&atoms) };
+            let layout = crate::must_ok(target_layout(names, module), "target layout");
+            assert_eq!(layout.ptr_bytes, expected);
+            assert_eq!(build_layout(layout).ptr_bits(), layout.ptr_bits());
+            let length = concrete_length(names, module, large, at, alloc);
+            match expected {
+                blaze_ty::PtrBytes::B4 => assert!(matches!(length, Err(Why::Program(..)))),
+                blaze_ty::PtrBytes::B8 => assert_eq!(crate::must_ok(length, "wide length"), large),
+            }
+        }
+        let invalid = [("target_pointer_width", Some("16"))];
+        let conflicting = [("target_pointer_width", Some("32")), ("target_pointer_width", Some("64"))];
+        for atoms in [invalid.as_slice(), conflicting.as_slice()] {
+            let names = CfgOnlySource { krate: Some(0), atoms: Some(atoms) };
+            assert!(target_layout(names, module).is_err());
         }
     }
 

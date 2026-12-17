@@ -733,6 +733,8 @@ pub struct BorrowFacts<'a> {
 pub struct ReadBy<'f, 'a> {
     pub facts: &'f BorrowFacts<'a>,
     regions: CallRegions<'f>,
+    bindings: &'f [tc::CallArgBinding],
+    specs: &'f [tc::CallArgSpec],
     /// The table `regions`' columns are laid over: the head store's (`Store::tys`, heads.rs
     /// lays each signature there), never the checked record's, whose `PTy`s are a fresh
     /// numbering (blaze-typeck writeback.rs, `PortableTys::new_in`).
@@ -743,7 +745,10 @@ impl<'a> BorrowFacts<'a> {
     /// These facts with `regions`, the head records' region facts, and `tys`, the table their
     /// columns are laid over (`r.store.tys.view()`), as the lowering's [`Facts`].
     pub fn read_by<'f>(&'f self, regions: &'f dyn RegionFacts, tys: tc::PTys<'f>) -> ReadBy<'f, 'a> {
-        ReadBy { facts: self, regions: CallRegions { base: regions, calls: &[], omit_fields: false }, tys }
+        ReadBy {
+            facts: self, regions: CallRegions { base: regions, omit_fields: false },
+            bindings: &[], specs: &[], tys,
+        }
     }
 
     /// The bounds the owner's signature and impl header imply (RFC 1214: a fn assumes its
@@ -874,11 +879,9 @@ fn flag_slice(flags: &[bool], span: Option<(u32, u32)>) -> Option<&[bool]> {
 }
 
 impl<'f> ReadBy<'f, '_> {
-    fn bind_calls(&mut self, calls: Option<&'f BorrowCalls<'f>>, done: &'f tc::Checked<'f>) -> &'f tc::Checked<'f> {
-        let Some(calls) = calls else { return done };
-        self.regions.calls = calls.rows.as_slice();
-        self.tys = calls.tys.view();
-        &calls.checked
+    fn bind_calls(&mut self, calls: &'f CallArguments<'_>) {
+        self.bindings = calls.report.bindings.as_slice();
+        self.specs = calls.specs.as_slice();
     }
 }
 
@@ -895,29 +898,20 @@ impl Facts for ReadBy<'_, '_> {
         self.facts.fn_binders
     }
     fn call_bounds(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> {
-        self.facts.calls.get(self.regions.original(item))
+        self.facts.calls.get(item)
     }
     fn ties(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
-        self.facts.ties.get(self.regions.original(item))
+        self.facts.ties.get(item)
     }
     fn adt(&self, adt: tc::ItemKey) -> Option<AdtFacts> {
         let at = self.facts.adts.binary_search_by_key(&adt.0, |&(k, _)| k).ok()?;
         self.facts.adts.as_slice().get(at).map(|&(_, f)| f)
     }
     fn callee(&self, item: tc::ItemKey) -> Option<CalleeFacts> {
-        let item = self.regions.original(item);
         let at = self.facts.callees.binary_search_by_key(&item.0, |&(k, _)| k).ok()?;
         self.facts.callees.as_slice().get(at).map(|&(_, f)| f)
     }
     fn callee_param_view(&self, callee: tc::ItemKey, param: u16) -> Option<tc::FieldView> {
-        let (callee, param) = match self.regions.call(callee) {
-            Some(call) => {
-                let &formal = call.params.as_slice().get(usize::from(param))?;
-                let Ok(formal) = u16::try_from(formal) else { return None };
-                (call.item, formal)
-            }
-            None => (callee, param),
-        };
         let at = self
             .facts
             .callee_param_views
@@ -1006,7 +1000,6 @@ impl Facts for ReadBy<'_, '_> {
         self.facts.alias_copy.binary_search(&alias.0).is_ok()
     }
     fn shape(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> {
-        let item = self.regions.original(item);
         let at = self.facts.shapes.binary_search_by_key(&item.0, |(k, _)| *k).ok()?;
         self.facts.shapes.as_slice().get(at).map(|(_, s)| s.shape())
     }
@@ -1101,6 +1094,9 @@ impl Facts for ReadBy<'_, '_> {
 }
 
 impl blaze_borrow::lower::LowerFacts for ReadBy<'_, '_> {
+    fn call_arguments(&self) -> (&[tc::CallArgBinding], &[tc::CallArgSpec]) {
+        (self.bindings, self.specs)
+    }
     fn from_trait(&self) -> Option<tc::ItemKey> {
         self.facts.from_trait
     }
@@ -2331,7 +2327,8 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         // The callee reports its own type diagnostics. No narrowing follows from an ill-typed body.
         return Ok(summary);
     }
-    let source = body.typeck.view(r.store.tys.view());
+    let mut source = body.typeck.view(r.store.tys.view());
+    super::check::configure_body(r, body.module, &mut source);
     let projected = with alloc = scratch { tc::project_exec(&source, &done) };
     let Some(exec) = projected.map_err(|error| FactUnread::Table {
         item: Some(item), what: "a method's executable body", error,
@@ -4529,7 +4526,6 @@ fn invalidated_words<A: Allocator>(flow: &Flow<A>, at: Point, loan: Loan, return
 /// Attach the named ADT or callee and its head refusal when the lowering has one.
 fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, lowering: &ReadBy<'_, '_>, refusal: Refusal) -> BorrowRefused {
     use blaze_borrow::lower::Form;
-    let refusal = lowering.regions.original_refusal(refusal);
     let facts = lowering.facts;
     let (start, end) = (refusal.range.start, refusal.range.end);
     if let Form::RegionsUnread { item: callee, why } = refusal.form {
@@ -4603,7 +4599,8 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
     let mut slot = r.store.borrow_scratch.take();
     let result = super::check::with_round_scratch(&mut slot, |scratch| {
         // This path also runs directly from body_reads, before publication.
-        let source = body.typeck.view(tc::PTys::EMPTY);
+        let mut source = body.typeck.view(tc::PTys::EMPTY);
+        super::check::configure_body(r, body.module, &mut source);
         let projected = with alloc = scratch { tc::project_exec(&source, done) };
         let exec = match projected {
             Ok(Some(exec)) => exec,
@@ -4624,12 +4621,12 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
             if let Ok(tys) = body.tys.view(&r.store.tys) {
                 let reader = r.store.regions.reader(scratch);
                 let view = tc::BodyView { types: tys, ..exec.body() };
-                let calls = match borrow_arguments(r, &r.store.tys, body, view, done, |id| exec.expr(id), scratch) {
+                let calls = match call_arguments(r.store, body, view, done, |id| exec.expr(id), scratch) {
                     Ok(calls) => calls,
                     Err(error) => return Decision::Refused(super::project::Refused::Check(error)),
                 };
                 let mut lowering = facts.read_by(&reader, r.store.tys.view());
-                let done = lowering.bind_calls(calls.as_ref(), done);
+                lowering.bind_calls(&calls);
                 let requirements = Requirements::new_in(scratch);
                 interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), scratch);
             }
@@ -4644,83 +4641,21 @@ fn scratch_refusal(owner: tc::ItemKey, error: blaze_mem::MemError) -> Decision<'
     Decision::Refused(super::project::Refused::Check(super::check::CheckFail::Frame { owner, error }))
 }
 
-/// Lowering looks up signatures by item, even when two calls to that item
-/// use different argument orders. Only the scratch Checked uses these keys.
-struct BorrowCall<'a> {
-    item: tc::ItemKey,
-    params: crate::guarded::OwnedVec<'a, usize>,
-    col: tc::regions::RegionCol<Alloc<'a>>,
-}
-
-struct BorrowCalls<'a> {
-    checked: tc::Checked<'a>,
-    tys: tc::PortableTys<'a>,
-    rows: crate::guarded::OwnedVec<'a, BorrowCall<'a>>,
-}
-
 #[derive(Clone, Copy)]
 struct CallRegions<'a> {
     base: &'a dyn RegionFacts,
-    calls: &'a [BorrowCall<'a>],
     omit_fields: bool,
-}
-
-impl CallRegions<'_> {
-    fn call(&self, item: tc::ItemKey) -> Option<&BorrowCall<'_>> {
-        let Ok(index) = usize::try_from(!item.0) else { return None };
-        self.calls.get(index)
-    }
-
-    fn original(&self, item: tc::ItemKey) -> tc::ItemKey {
-        self.call(item).map_or(item, |call| call.item)
-    }
-
-    /// Only call targets in the scratch check are aliased. Restore them before
-    /// looking up diagnostic details or retaining a refusal beyond this body.
-    fn original_refusal(&self, mut refusal: Refusal) -> Refusal {
-        use blaze_borrow::lower::Form;
-        match &mut refusal.form {
-            Form::CallWritesLifetimes { callee, .. }
-            | Form::CallGenericUnaligned { callee, .. }
-            | Form::RegionsUnread { item: callee, .. }
-            | Form::CalleeParamPastArgs { callee, .. }
-            | Form::CallOutlivesUnread { callee, .. }
-            | Form::CallTieUnplaced { callee, .. }
-            | Form::ClosureSigHigherRanked { callee }
-            | Form::OneRule { callee, .. }
-            | Form::AwaitValueUnrelated { callee: Some(callee), .. } => *callee = self.original(*callee),
-            Form::AwaitValueUnrelated { callee: None, .. }
-            | Form::Closure { .. } | Form::ConstBlockBodyUnchecked | Form::ConstBlockResultStatic | Form::AsyncBlock
-            | Form::Await | Form::Coroutine | Form::InlineAsm | Form::AsyncClosure | Form::AwaitOperand
-            | Form::InteriorTable | Form::Union | Form::StaticMut | Form::DestructuringAssign | Form::OrPatternBinding
-            | Form::SlicePatternBinding | Form::PeelUnderAdtField | Form::BindingMode | Form::FieldRegionsUnaligned { .. }
-            | Form::CopyArgsUnaligned { .. } | Form::GuardMovesBinding | Form::CalleeUnknown
-            | Form::CalleeValueUnknown | Form::CapturePlace | Form::ParamOutlivesUnread { .. }
-            | Form::SigUnaligned | Form::SigPositionsUnaligned { .. } | Form::SigColumnRoot
-            | Form::CallOutputUntied { .. } | Form::SigColumnType | Form::AsyncOutputUnread
-            | Form::AsyncFnCapture | Form::RpitCapturesUnread | Form::ElisionAmbiguous | Form::LetOutsideCondition
-            | Form::Missing | Form::UnknownAdt | Form::UnknownLocal | Form::UnknownField | Form::UnknownVariant
-            | Form::BreakTarget | Form::TypeNode | Form::Malformed | Form::Bound | Form::Builder | Form::IdentityTwice
-            | Form::SuperLet | Form::ClosureClauseUnread { .. } | Form::ClosureSigUnaligned { .. }
-            | Form::ClosureCallUnaligned { .. } | Form::ClosureSigErased | Form::ClosureObjectSigUnread
-            | Form::ProjectionUnbound { .. } | Form::Unified { .. } | Form::DropFactUnread { .. }
-            | Form::DropFactUnaligned { .. } => {}
-        }
-        refusal
-    }
 }
 
 impl RegionFacts for CallRegions<'_> {
     fn sig(&self, item: tc::ItemKey) -> Result<tc::region_facts::SigRegions<'_>, tc::region_facts::RegionsUnread> {
-        let Some(call) = self.call(item) else { return self.base.sig(item) };
-        let sig = self.base.sig(call.item)?;
-        Ok(tc::region_facts::SigRegions { col: tc::region_facts::ColView::of(&call.col), ..sig })
+        self.base.sig(item)
     }
     fn clauses(&self, item: tc::ItemKey) -> Result<&[tc::region_facts::ClauseView<'_>], tc::region_facts::RegionsUnread> {
-        self.base.clauses(self.original(item))
+        self.base.clauses(item)
     }
     fn outlives(&self, item: tc::ItemKey) -> Result<&[tc::region_facts::Outlives], tc::region_facts::RegionsUnread> {
-        self.base.outlives(self.original(item))
+        self.base.outlives(item)
     }
     fn field(&self, adt: tc::ItemKey, variant: u32, field: u32) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
         if self.omit_fields {
@@ -4735,25 +4670,93 @@ impl RegionFacts for CallRegions<'_> {
         self.base.opaque_captures(opaque)
     }
     fn lifetime_params(&self, item: tc::ItemKey) -> Result<tc::region_facts::ParamsView<'_>, tc::region_facts::RegionsUnread> {
-        self.base.lifetime_params(self.original(item))
+        self.base.lifetime_params(item)
     }
     fn impl_assoc(&self, impl_: tc::ItemKey, name: tc::Name) -> Result<tc::region_facts::ColView<'_>, tc::region_facts::RegionsUnread> {
         self.base.impl_assoc(impl_, name)
     }
 }
 
-/// Replay the checker binder because persisted checks omit the extras report.
-/// Recover non-identity bindings in the projected body. Plan indices exclude
-/// the method receiver and any implicit trailing inputs.
-pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
-    r: &Records<'_, 'n, S>, body: &Body<'_>, view: tc::BodyView<'_>, done: &tc::Checked<'_>,
-    project: impl Fn(tc::ExprId) -> Option<tc::ExprId>, alloc: Alloc<'_>,
-    mut visit: impl FnMut(tc::ExprId, usize, tc::ItemKey, &tc::ArgBindingPlan) -> Result<(), super::check::CheckFail>,
-) -> Result<(), super::check::CheckFail> {
+/// The report owns every linear plan and releases both of its columns.
+pub(super) struct CallArguments<'a> {
+    report: Covariant<'a, tc::CheckExtrasReport>,
+    specs: Covariant<'a, Vec<tc::CallArgSpec>>,
+}
+
+impl CallArguments<'static> {
+    /// Preserve the checker's actual plans, including positional defaults. A
+    /// projected body with different expression IDs replays only its live calls.
+    pub(super) fn from_report(
+        report: super::check::CallReport, body: &Body<'_>,
+    ) -> Result<Option<blaze_own::Box<Self, Alloc<'static>>>, super::check::CheckFail> {
+        let Some(report) = report.filter(|r| !r.bindings.is_empty()) else { return Ok(None) };
+        let alloc = report.get().1;
+        let mut specs = Covariant::new(Vec::new(), alloc);
+        super::check::visit_labels(body, |_, _, spec, _| {
+            specs.push_in(spec);
+            Ok(())
+        })?;
+        for binding in report.bindings.iter() {
+            for slot in binding.plan.source_order.iter().filter(|slot| !slot.labeled) {
+                specs.push_in(tc::CallArgSpec { expr: slot.expr, label: None, span_start: None });
+            }
+        }
+        specs.sort_unstable_by_key(|spec| spec.expr);
+        Self { report, specs }.boxed(body.owner).map(Some)
+    }
+
+    pub(super) fn boxed(
+        self, owner: tc::ItemKey,
+    ) -> Result<blaze_own::Box<Self, Alloc<'static>>, super::check::CheckFail> {
+        let alloc = self.report.get().1;
+        blaze_own::Box::try_new_in(self, alloc).map_err(|r| {
+            super::check::CheckFail::Check {
+                owner, error: tc::CheckError::Limit(tc::Limit::Allocation(r.why)),
+            }
+        })
+    }
+}
+
+impl CallArguments<'_> {
+    pub(super) fn binding_plan(&self, call: tc::ExprId) -> Option<&tc::ArgBindingPlan> {
+        self.report.binding_plan(call)
+    }
+
+    /// Build queries original ZIR IDs. Borrow lowering uses projected IDs.
+    pub(super) fn into_source_ids(mut self, view: &tc::BodyView<'_>) -> Self {
+        for binding in self.report.bindings.as_mut_slice() {
+            binding.call = view.source_expr(binding.call);
+            for slot in binding.plan.source_order.as_mut_slice() {
+                slot.expr = view.source_expr(slot.expr);
+            }
+        }
+        self.report.bindings.sort_unstable_by_key(|binding| binding.call);
+        for spec in self.specs.as_mut_slice() {
+            spec.expr = view.source_expr(spec.expr);
+        }
+        self.specs.sort_unstable_by_key(|spec| spec.expr);
+        self
+    }
+}
+
+/// A checked record retains the resolved callee but omits the extras report.
+/// Replay the checker binder for labels. Positional omissions need no plan:
+/// both lowerers map the supplied prefix and use the full signature for the tail.
+pub(super) fn call_arguments<'a>(
+    store: &super::heads::Store<'_>, body: &Body<'_>, view: tc::BodyView<'_>, done: &tc::Checked<'_>,
+    project: impl Fn(tc::ExprId) -> Option<tc::ExprId>, alloc: Alloc<'a>,
+) -> Result<CallArguments<'a>, super::check::CheckFail> {
     use super::check::CheckFail;
     use crate::guarded::OwnedVec;
+    use blaze_own::{DropWith, LinearGuard};
+    let mut calls = CallArguments {
+        report: Covariant::new(tc::CheckExtrasReport {
+            named_fixes: Vec::new(), arith_report: tc::CheckedArithReport::new(), bindings: Vec::new(),
+        }, alloc),
+        specs: OwnedVec::new_in(alloc),
+    };
     if !body.lowered.view().has_call_arg_labels() {
-        return Ok(());
+        return Ok(calls);
     }
     let mut labels = OwnedVec::new_in(alloc);
     super::check::visit_labels(body, |call, input, spec, _| {
@@ -4762,12 +4765,11 @@ pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
         }
         Ok(())
     })?;
-    let store = &*r.store;
-    let mut specs = OwnedVec::new_in(alloc);
     for group in labels.as_slice().chunk_by(|a, b| a.0 == b.0) {
         let Some(&(call, _, _)) = group.first() else { continue };
         let fail = |error| CheckFail::Check { owner: body.owner, error };
         let bad = || fail(tc::CheckError::Malformed(tc::Malformed::Expr(call)));
+        let allocation = |cause| fail(tc::CheckError::Limit(tc::Limit::Allocation(cause)));
         let expr = view.exprs.get(call.ix()).ok_or_else(bad)?;
         let (tc::Expr::Call { args, .. } | tc::Expr::MethodCall { args, .. }) = expr else {
             continue; // A verification-only call replaced during erasure.
@@ -4779,20 +4781,20 @@ pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
         let head = store.fns.get(&key).ok_or_else(bad)?;
         let end = head.fn_sig(head.output, store.tys.view()).explicit_input_count();
         let names = head.input_names.as_slice().get(receiver..end).ok_or_else(bad)?;
-        specs.clear();
-        specs.extend_in(ids.iter().map(|&expr| tc::CallArgSpec { expr, label: None, span_start: None }));
+        let start = calls.specs.len();
+        calls.specs.extend_in(ids.iter().map(|&expr| tc::CallArgSpec { expr, label: None, span_start: None }));
+        let specs = calls.specs.as_mut_slice().get_mut(start..).ok_or_else(bad)?;
         for &(_, input, spec) in group {
             let source = input.checked_sub(receiver).ok_or_else(bad)?;
-            let arg = specs.as_mut_slice().get_mut(source).ok_or_else(bad)?;
-            if project(spec.expr) != Some(arg.expr) {
+            let arg = specs.get_mut(source).ok_or_else(bad)?;
+            if project(spec.expr) != Some(arg.expr) || arg.label.is_some() {
                 return Err(bad());
             }
-            arg.label = spec.label;
+            arg.label = Some(spec.label.ok_or_else(bad)?);
+            arg.span_start = spec.span_start;
         }
-        // Replay accepts interior holes but requires its last formal to be bound.
-        // Search the full explicit column, then restore any trailing defaults in
-        // the inverse map so every consumer sees the declaration's full arity.
-        let allocation = |cause| fail(tc::CheckError::Limit(tc::Limit::Allocation(cause)));
+        // The replay binder needs names through the last supplied slot.
+        // Restore trailing default slots afterwards for both lowerers.
         let through = if ids.len() < names.len() {
             let mut written = Covariant::new(Set::new(), alloc);
             for label in specs.iter().filter_map(|spec| spec.label) {
@@ -4804,14 +4806,14 @@ pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
             names.len()
         };
         let params = names.get(..through).ok_or_else(bad)?;
-        let plan = with alloc = alloc { tc::bind_named_call_args(params, specs.as_slice()) }
+        let plan = with alloc = alloc { tc::bind_named_call_args(params, specs) }
             .map_err(|error| match error {
                 tc::ArgBindingError::Alloc(cause) => allocation(cause),
                 tc::ArgBindingError::DuplicateLabel(_) | tc::ArgBindingError::UnknownLabel(_)
                 | tc::ArgBindingError::MissingRequiredParam(_) | tc::ArgBindingError::PositionalAfterNamed(_)
                 | tc::ArgBindingError::ArityMismatch => bad(),
             })?;
-        let mut plan = Covariant::new(plan, alloc);
+        let mut plan = LinearGuard::new(plan, |p| p.drop_with(alloc));
         if ids.len() < names.len() {
             with alloc = alloc { plan.param_to_source.try_resize(names.len(), usize::MAX) }.map_err(allocation)?;
             let defaults = head.param_defaults.as_slice().get(receiver..end).ok_or_else(bad)?;
@@ -4819,98 +4821,24 @@ pub(super) fn visit_reordered_calls<'n, S: NamesSource<'n>>(
                 return Err(bad());
             }
         }
-        if plan.source_order.iter().any(|slot| slot.param_index != slot.source_index) {
-            visit(call, index, key, &plan)?;
-        }
+        let binding = tc::CallArgBinding { call, plan: LinearGuard::dismiss(plan) };
+        with alloc = alloc { calls.report.bindings.try_push(binding) }.map_err(|r| {
+            r.value.drop_with(alloc);
+            allocation(r.why)
+        })?;
     }
-    Ok(())
+    calls.report.bindings.sort_unstable_by_key(|binding| binding.call);
+    calls.specs.sort_unstable_by_key(|spec| spec.expr);
+    Ok(calls)
 }
 
-/// schedule_call evaluates expr_lists in source order. Give call_one the same
-/// order by pairing each formal type with its entire subtree of region slots.
-fn borrow_arguments<'a, 'n, S: NamesSource<'n>>(
-    r: &Records<'_, 'n, S>, base: &'a tc::PortableTys<'a>, body: &Body<'_>, view: tc::BodyView<'_>,
-    done: &tc::Checked<'_>, project: impl Fn(tc::ExprId) -> Option<tc::ExprId>, alloc: Alloc<'a>,
-) -> Result<Option<BorrowCalls<'a>>, super::check::CheckFail> {
-    use super::check::CheckFail;
-    use crate::guarded::OwnedVec;
-    let store = &*r.store;
-    let reader = store.regions.reader(alloc);
-    let arity = ShapeArity {
-        declared: super::types::HeadsArity { heads: &store.maps, opaques: &[], names: r.names },
-        regions: &reader,
-    };
-    let mut calls: Option<BorrowCalls<'a>> = None;
-    visit_reordered_calls(r, body, view, done, project, alloc, |call, index, key, plan| {
-        let fail = |error| CheckFail::Check { owner: body.owner, error };
-        let bad = || fail(tc::CheckError::Malformed(tc::Malformed::Expr(call)));
-        let expr = view.exprs.get(call.ix()).ok_or_else(bad)?;
-        let receiver = usize::from(matches!(expr, tc::Expr::MethodCall { .. }));
-        let end = receiver.checked_add(plan.param_to_source.len()).ok_or_else(bad)?;
-        // call_done prefers a function value's own FnDef over the call row.
-        // Never let that path silently use the unpermuted signature.
-        if let tc::Expr::Call { callee, .. } = expr {
-            let defs = done.expr_defs.column::<0>();
-            let row = defs.partition_point(|id| id < callee);
-            if !matches!(view.exprs.get(callee.ix()), Some(tc::Expr::Path(_)))
-                || defs.get(row) != Some(callee)
-                || !matches!(done.expr_defs.column::<1>().get(row), Some(tc::Def::Fn(_)))
-            {
-                return Err(fail(tc::CheckError::Unported("reordered named arguments through a function value")));
-            }
-        }
-        if calls.is_none() {
-            calls = Some(BorrowCalls {
-                checked: done.copy_in(alloc).map_err(fail)?,
-                tys: tc::PortableTys::over(base, alloc).map_err(fail)?,
-                rows: OwnedVec::new_in(alloc),
-            });
-        }
-        let calls = calls.as_mut().ok_or_else(bad)?;
-        // Reserve descending scratch keys only after excluding real heads.
-        let alias = tc::ItemKey(!u128::try_from(calls.rows.len()).map_err(|_| bad())?);
-        if alias == body.owner || store.fns.get(&alias).is_some() || r.keys.origin(alias).is_some()
-            || store.regions.made(alias).is_some()
-        {
-            return Err(bad());
-        }
-        let sig = reader.sig(key).map_err(|_| bad())?;
-        let heads = base.view();
-        let tc::PNode::FnPtr(io, header) = heads.node(sig.col.ty()).map_err(fail)? else { return Err(bad()) };
-        let formal = heads.list(io).map_err(fail)?;
-        if end >= formal.len() || usize::try_from(sig.col.children()).map_err(|_| bad())? != formal.len() {
-            return Err(bad());
-        }
-        // Keep self, trailing using inputs and the output in place. Borrow
-        // lowering selects the supplied prefix and the trailing capabilities.
-        // Keep omitted inputs between them, each with its original subtree.
-        let mut params = OwnedVec::new_in(alloc);
-        params.extend_in(0..receiver);
-        for slot in plan.source_order.iter() {
-            params.push_in(receiver.checked_add(slot.param_index).ok_or_else(bad)?);
-        }
-        for (slot, &source) in plan.param_to_source.iter().enumerate() {
-            if source == usize::MAX {
-                params.push_in(receiver.checked_add(slot).ok_or_else(bad)?);
-            }
-        }
-        params.extend_in(end..formal.len());
-        let mut types = OwnedVec::new_in(alloc);
-        let mut slots = OwnedVec::new_in(alloc);
-        for &param in params.iter() {
-            types.push_in(*formal.get(param).ok_or_else(bad)?);
-            let child = u32::try_from(param).map_err(|_| bad())?;
-            slots.extend_from_slice_in(sig.col.child(child).ok_or_else(bad)?);
-        }
-        let io = calls.tys.intern_list(types.as_slice()).map_err(fail)?;
-        let ty = calls.tys.intern(tc::PNode::FnPtr(io, header)).map_err(fail)?;
-        let col = tc::regions::RegionCol::lay(&calls.tys.view(), ty, &arity, slots.as_slice(), alloc)
-            .map_err(|_| bad())?;
-        calls.rows.push_in(BorrowCall { item: key, params, col });
-        *calls.checked.callees.column_mut::<1>().get_mut(index).ok_or_else(bad)? = alias;
-        Ok(())
-    })?;
-    Ok(calls)
+/// Receives the call, resolved function, explicit argument plan and scalar defaults.
+pub type CallObserver<'a> = dyn FnMut(tc::ExprId, tc::ItemKey, Option<&tc::ArgBindingPlan>, &[Option<u128>]) + 'a;
+
+enum Inspection<'a, 'v> {
+    None,
+    Flow(&'a mut (dyn core::fmt::Write + 'v)),
+    Calls(&'a mut CallObserver<'v>),
 }
 
 /// The move and borrow check of `body`, whose type check gave `done`: the facts gathered, the
@@ -4922,9 +4850,14 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     done: &tc::Checked<'_>,
     reads: &mut Covariant<'a, Vec<Read>>,
     interiors: &mut AsyncInteriors<'a>,
-    mut show: Option<&mut (dyn core::fmt::Write + '_)>,
+    inspection: Inspection<'_, '_>,
     plant: FactsPlant,
 ) -> BorrowVerdict<'a> using alloc: Alloc<'a> {
+    let (mut show, observe) = match inspection {
+        Inspection::None => (None, None),
+        Inspection::Flow(out) => (Some(out), None),
+        Inspection::Calls(visit) => (None, Some(visit)),
+    };
     let mut verdict = BorrowVerdict::new_in(alloc);
     if !done.diags.is_empty() {
         verdict.refused = Some(BorrowRefused::Untyped(Untyped::TypeErrors));
@@ -4996,24 +4929,38 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
             return verdict;
         }
     };
-    let view = body.typeck.view(tys);
-    let calls = match borrow_arguments(r, &r.store.tys, body, view, done, Some, alloc) {
-        Ok(calls) => calls,
-        Err(error) => {
-            verdict.refused = Some(if let super::check::CheckFail::Check { error, .. } = error {
-                BorrowRefused::TypeTable(error)
-            } else {
-                BorrowRefused::FactUnread(FactUnread::Malformed {
-                    item: body.owner, what: "named call parameter mapping",
-                })
-            });
-            return verdict;
-        }
+    let mut view = body.typeck.view(tys);
+    super::check::configure_body(r, body.module, &mut view);
+    let replay;
+    let calls = if let Some(calls) = body.call_plans.as_deref().filter(|_| view.source_exprs.is_empty()) {
+        calls
+    } else {
+        replay = match call_arguments(r.store, body, view, done, Some, alloc) {
+            Ok(calls) => calls,
+            Err(error) => {
+                verdict.refused = Some(if let super::check::CheckFail::Check { error, .. } = error {
+                    BorrowRefused::TypeTable(error)
+                } else {
+                    BorrowRefused::FactUnread(FactUnread::Malformed {
+                        item: body.owner, what: "named call parameter mapping",
+                    })
+                });
+                return verdict;
+            }
+        };
+        &replay
     };
-    let bound = lowering.bind_calls(calls.as_ref(), done);
+    if let Some(visit) = observe {
+        for (&call, &key) in done.callees.column::<0>().iter().zip(done.callees.column::<1>().iter()) {
+            if let Some(head) = r.store.fns.get(&key) {
+                visit(call, key, calls.binding_plan(call), head.default_scalars.as_slice());
+            }
+        }
+    }
+    lowering.bind_calls(calls);
     if let Some(summary) = linear {
         let mut resolution = r.store.round_scratch.take();
-        linear::check_body(r, &view, bound, lowering, summary, &mut resolution, &mut verdict, show.as_deref_mut(), alloc);
+        linear::check_body(r, &view, done, lowering, summary, &mut resolution, &mut verdict, show.as_deref_mut(), alloc);
         r.store.round_scratch = resolution;
     }
     // Each closure's and nested async block's body first, innermost first (borrows_nested.rs
@@ -5029,7 +4976,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     let mut coarse: Option<(Refusal, FlowOf)> = None;
     // Each async block's exact interior, when a goal stalled, from its witness lowering, before
     // and apart from the borrow lowerings below (stalled_goals.rs `witness_all`).
-    interiors.witness_all(&view, bound, &NestedFacts::with_requirements(lowering, &requirements), alloc);
+    interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), alloc);
     // Finish all requirements before the owner, inline consts and async fn root.
     let mut next = Some(FlowOf::Owner);
     let outer = core::iter::from_fn(|| {
@@ -5046,7 +4993,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         };
         let lowered = {
             let nested = NestedFacts::with_requirements(lowering, &requirements);
-            flow_of(of, closure_usage, &view, bound, &nested, alloc)
+            flow_of(of, closure_usage, &view, done, &nested, alloc)
         };
         let (flow, params, mut externals, flow_coarse) = match lowered {
             Ok(x) => x,
@@ -5095,7 +5042,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         if verdict.findings.iter().any(reads_regions) {
             verdict.findings.retain_mut(|finding| !reads_regions(finding));
             if verdict.refused.is_none() {
-                verdict.refused = Some(BorrowRefused::Stricter(lowering.regions.original_refusal(c)));
+                verdict.refused = Some(BorrowRefused::Stricter(c));
                 verdict.within = nested_range(&view, of);
             }
         }
@@ -5284,20 +5231,20 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// As [`ProjectWorld::check_borrows`], writing each flow the borrow check ran over to `show`
     /// ([`show_flow`]'s form) before its check: a test's view of why a finding was made.
     pub fn check_borrows_shown<'a>(&mut self, body: BodyRef<'n>, show: &mut (dyn core::fmt::Write + '_), alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
-        self.check_borrows_in(body, Some(show), FactsPlant::None, alloc)
+        self.check_borrows_in(body, Inspection::Flow(show), FactsPlant::None, alloc)
     }
 
     /// As [`ProjectWorld::check_borrows`] with one fact provider turned off ([`FactsPlant`]):
     /// a test's control only.
     #[doc(hidden)]
     pub fn check_borrows_planted<'a>(&mut self, body: BodyRef<'n>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
-        self.check_borrows_in(body, None, plant, alloc)
+        self.check_borrows_in(body, Inspection::None, plant, alloc)
     }
 
     /// Checks one body's types ([`ProjectWorld::check`]: its verdict unchanged) and then, when
     /// they were checked clean, its moves and borrows (as [`ProjectWorld::check_borrows_in`]).
     pub fn check_borrows<'a>(&mut self, body: BodyRef<'n>, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
-        self.check_borrows_in(body, None, FactsPlant::None, alloc)
+        self.check_borrows_in(body, Inspection::None, FactsPlant::None, alloc)
     }
 
     /// Checks safety effects, moves and borrows using an already clean, canonical type record.
@@ -5310,10 +5257,30 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// The returned type verdict holds fresh borrow facts, with `reads: None`: canonical
     /// records omit type reads and lint findings, which the caller must retain separately.
     pub fn check_borrows_from_checked<'a>(&mut self, body: BodyRef<'n>, checked: &tc::Checked<'_>, alloc: Alloc<'a>) -> Option<(BodyVerdict<'a>, BorrowVerdict<'a>)> {
+        self.replay_borrows(body, checked, Inspection::None, alloc)
+    }
+
+    /// Inspect resolved function calls as they enter borrow lowering. The plan
+    /// uses executable expression IDs. A missing plan denotes a positional
+    /// prefix. Scalar defaults are indexed by formal slot, including receivers.
+    /// With a saved record the same prerequisites and refusal conditions as
+    /// [`Self::check_borrows_from_checked`] apply.
+    pub fn check_borrows_inspecting_calls<'a>(
+        &mut self, body: BodyRef<'n>, checked: Option<&tc::Checked<'_>>,
+        visit: &mut CallObserver<'_>, alloc: Alloc<'a>,
+    ) -> Option<(BodyVerdict<'a>, BorrowVerdict<'a>)> {
+        let inspection = Inspection::Calls(visit);
+        match checked {
+            Some(done) => self.replay_borrows(body, done, inspection, alloc),
+            None => Some(self.check_borrows_in(body, inspection, FactsPlant::None, alloc)),
+        }
+    }
+
+    fn replay_borrows<'a>(&mut self, body: BodyRef<'n>, checked: &tc::Checked<'_>, inspection: Inspection<'_, '_>, alloc: Alloc<'a>) -> Option<(BodyVerdict<'a>, BorrowVerdict<'a>)> {
         let mut outcome = None;
         let mut reads = Covariant::new(Vec::new(), alloc);
         let verdict = self.check_from_checked_then(body, checked, alloc, |r, lowered, done| {
-            outcome = Some(borrow_and_decide(r, lowered, done, &mut reads, None, FactsPlant::None, alloc));
+            outcome = Some(borrow_and_decide(r, lowered, done, &mut reads, inspection, FactsPlant::None, alloc));
         })?;
         Some(finish_borrows(verdict, outcome, &reads, alloc))
     }
@@ -5322,7 +5289,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     /// they were checked clean, its moves and borrows over the same lowered body and `Checked`
     /// record (nothing lowered or checked twice). A body whose types were not checked clean is
     /// [`BorrowRefused::Untyped`]: not checked, never clean.
-    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    fn check_borrows_in<'a>(&mut self, body: BodyRef<'n>, inspection: Inspection<'_, '_>, plant: FactsPlant, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
         let mut outcome = None;
         let mut reads = Covariant::new(Vec::new(), alloc);
         let mut typed = None;
@@ -5330,7 +5297,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         // interior as a stalled row; the borrow check lowers each async body once, and the
         // rows are decided on the exact interiors of those lowerings (stalled_goals.rs).
         let then = |r: &mut Records<'_, 'n, S>, lowered: &Body<'n>, done: &tc::Checked<'_>| {
-            let (borrows, decided) = borrow_and_decide(r, lowered, done, &mut reads, show, plant, alloc);
+            let (borrows, decided) = borrow_and_decide(r, lowered, done, &mut reads, inspection, plant, alloc);
             // The checked record (D163 R1), encoded once here where the columns are, AFTER the
             // stalled goals are decided (F18): a check whose stalled goals all held on their exact
             // interiors (`Proved`) keeps the record a clean check keeps; any other decision files
@@ -5353,7 +5320,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
 
 fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>, body: &Body<'n>, done: &tc::Checked<'_>, reads: &mut Covariant<'a, Vec<Read>>,
-    show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>,
+    inspection: Inspection<'_, '_>, plant: FactsPlant, alloc: Alloc<'a>,
 ) -> (BorrowVerdict<'a>, Decision<'a>) {
     // Both the fresh and cached check callbacks supply the projected pair
     // for executable owners. Verification owners have no runtime flow.
@@ -5367,7 +5334,7 @@ fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
     let result = super::check::with_round_scratch(&mut slot, |scratch| {
         let mut interiors = AsyncInteriors::new_in(done, scratch);
         let mut rows = Covariant::new(Vec::new(), scratch);
-        let checked = with alloc = scratch { borrows_of(r, body, done, &mut rows, &mut interiors, show, plant) };
+        let checked = with alloc = scratch { borrows_of(r, body, done, &mut rows, &mut interiors, inspection, plant) };
         let decision = if done.stalled.is_empty() || !done.diags.is_empty() {
             Decision::Nothing
         } else if let Some(exec) = tc::CheckedExecBody::from_published(&body.typeck.view(tc::PTys::EMPTY), done) {

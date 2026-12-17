@@ -3,17 +3,91 @@
 //! place's address. Built from a body the checker types, then run natively.
 
 use super::{
-    BinOp, BindAnn, BodyBuf, Expr, ExprId, FieldInit, IntSuffix, ItemKey, List, Mutbl, Name, PNode, Pat, PatId,
+    BinOp, BindAnn, BodyBuf, Expr, ExprId, FieldInit, Global, IntSuffix, ItemKey, List, Mutbl, Name, PNode, Pat, PatId,
     ReprAttrs, ScopeId, Stmt, TestWorld, USIZE, UintTy, build,
 };
 #[cfg(target_arch = "aarch64")]
-use super::{Built, Global, MAIN, host_bounds, run_native_with};
+use super::{Built, MAIN, host_bounds, run_native_with};
 
 const CELL: ItemKey = ItemKey(16);
 
 const WIDGET: ItemKey = ItemKey(10);
 const INDEX_FN: ItemKey = ItemKey(12);
 const U64: PNode = PNode::Uint(UintTy::U64);
+
+#[test]
+fn scoped_unsafe_bounds_requires_a_checked_index_proof() {
+    use blaze_typeck::typed_body::{AssertKind, StmtKind};
+    use blaze_typeck::{InferCtx, Needs, Outcome, PortableTys};
+    use super::{assert_one_bounds_check, fixture_ok, test_adts};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let owner = ItemKey(1);
+    let mut body = BodyBuf::new();
+    body.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+    let xs = body.bind("xs");
+    let i = body.bind("i");
+    with alloc = alloc { body.params.0.extend_from_slice(&[xs, i]); }
+    let base = body.local(xs);
+    let offset = body.local(i);
+    let index = body.index(base, offset);
+    let block = body.block(&[], Some(index));
+    let root = body.block(&[], Some(block));
+    // Hand-built bodies grant all hazards on the marked block alone.
+    let blocks = [block];
+    let mut view = body.view(owner, root);
+    view.unsafe_blocks = &blocks;
+    assert!(view.block_hazards(block).is_some());
+    assert_eq!(view.block_hazards(root), None);
+    assert_eq!(view.block_hazards(index), None);
+    assert_eq!(view.fn_hazards(), None);
+
+    for proven in [false, true] {
+        let mut world = TestWorld::new();
+        let array = world.array(U64, 4);
+        let idx = if proven {
+            // A signature refinement ties i to the first container's symbolic length.
+            let base = world.ty(USIZE);
+            let u32_ty = world.ty(PNode::Uint(UintTy::U32));
+            let len = world.ty(PNode::ConstValue { ty: u32_ty, bits: 0 });
+            PNode::Pat(base, fixture_ok(world.types.intern_list(&[len]), "length refinement"))
+        } else {
+            USIZE
+        };
+        world.func(owner.0, "main", &[array, idx], U64);
+        let bounds = world.bounds_fn();
+        let mut infer = InferCtx::new_in(alloc);
+        let outcome = fixture_ok(
+            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc),
+            "check scoped index",
+        );
+        let Outcome::Done(checked) = outcome else { panic!("missing index facts") };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert_eq!(checked.is_bounds_elided(index), proven);
+        let Some(sig) = world.sig(owner) else { panic!("index signature") };
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = crate::Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let facts = test_adts(&world, &body);
+        let air = fixture_ok(
+            crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc),
+            "lower scoped index",
+        );
+        let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+        let verified = fixture_ok(air.body.verify(), "verify scoped index");
+        let stmts = verified.view().statements;
+        let asserts = stmts.iter().filter(|s| matches!(s.kind, StmtKind::Assert { kind: AssertKind::Bounds, .. }));
+        let assumes = stmts.iter().filter(|s| matches!(s.kind, StmtKind::Assume(_)));
+        assert_eq!((asserts.count(), assumes.count()), (usize::from(!proven), usize::from(proven)));
+
+        let built = fixture_ok(crate::build(&view, &checked, &sig, &mut subst, &facts, Global), "build scoped index");
+        fixture_ok(blaze_lir::verify(built.func.view()), "verify scoped index LIR");
+        if proven {
+            assert!(built.refs.is_empty());
+        } else {
+            assert_one_bounds_check(&built, bounds);
+        }
+    }
+}
 
 /// `<Widget as Index<usize>>::index` on the host: counts the call in `calls` and returns
 /// `&self.data[i]`. The counter stands in for a `Cell<u64>` field: an `Index` impl that counts

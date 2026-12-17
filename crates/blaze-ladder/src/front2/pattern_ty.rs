@@ -21,7 +21,7 @@ use std::vec::Vec;
 use blaze_own::Alloc;
 
 use blaze_zir::body::form as lf;
-use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
+use blaze_typeck::zir::{PatEnd, PatternTypeText, Refused, parse_pattern_type, pattern_type};
 use blaze_zir::body::ZirBodyView;
 use blaze_surface::Range;
 use blaze_typeck::{PTy, PortableTys};
@@ -31,6 +31,26 @@ use super::types::{Builder, Env, Heads, Why};
 
 fn refused(what: String, r: Range) -> Why {
     Why::PatternType(what.into_boxed_str(), r)
+}
+
+fn normalize_char_ranges(
+    text: &mut PatternTypeText<'_>,
+    r: Range,
+    mut eval: impl FnMut(&str) -> Result<u128, Why>,
+) -> Result<(), Why> {
+    for range in text.ranges.iter_mut().flatten().filter(|range| !range.inclusive) {
+        if let Some(PatEnd::Path(path)) = range.end {
+            let scalar = u32::try_from(eval(path)?)
+                .map_err(|_| refused(format!("character bound `{path}` exceeds 32 bits"), r))?;
+            range.end = Some(PatEnd::Char(scalar));
+        }
+        // The checker's integer predecessor of U+E000 is a surrogate.
+        if range.end == Some(PatEnd::Char(0xe000)) {
+            range.end = Some(PatEnd::Char(0xd7ff));
+            range.inclusive = true;
+        }
+    }
+    Ok(())
 }
 
 impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
@@ -106,7 +126,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
             lf::TyPat::Of(p) => format!("_ is {}", v.text_at(v.pat_range(p)?)?),
             lf::TyPat::In(c) => format!("_ is in {}", v.text_at(v.const_range(c)?)?),
         };
-        let text = parse_pattern_type(&written, r).map_err(|e| refused(format!("{e:?}"), r))?;
+        let mut text = parse_pattern_type(&written, r).map_err(|e| refused(format!("{e:?}"), r))?;
         let bits = super::types::target_layout(self.resolver.names, env.module)
             .map_err(|why| refused(String::from(why), r))?
             .ptr_bits();
@@ -116,6 +136,9 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         // An end that is another constant expression (`u32::MAX`, `A - 1`) is an anonymous
         // constant of the BASE type (`Builder::end_value`), needed and evaluated the same way.
         let base_node = tys.view().get(base).copied();
+        if let Some(blaze_typeck::PNode::Char) = base_node {
+            normalize_char_ranges(&mut text, r, |p| self.end_value(env, p, r, base_node))?;
+        }
         let mut need: Option<Why> = None;
         let mut eval = |p: &str| -> Result<u128, Refused> {
             match self.end_value(env, p, r, base_node) {
@@ -133,4 +156,18 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
             (Err(e), None) => Err(refused(format!("{e:?}"), r)),
         }
     }
+}
+
+#[test]
+fn exclusive_char_end_skips_surrogates() {
+    let r = Range::new(0, 1);
+    let mut text = crate::must_ok(parse_pattern_type(r"char is 'a'..'\u{e000}'", r), "char range");
+    crate::must_ok(normalize_char_ranges(&mut text, r, |p| Err(refused(p.into(), r))), "literal bounds");
+    let mut tys = PortableTys::new_in(crate::front2::tables::head_tests::a());
+    let base = crate::must_ok(tys.intern(blaze_typeck::PNode::Char), "char");
+    let actual = crate::must_ok(pattern_type(&mut tys, base, &text, 64, r, &mut |_| {
+        Err(Refused::Form { what: "unexpected path", range: r })
+    }), "char pattern");
+    let expected = crate::must_ok(tys.pattern(base, base, 32, &[(0x61, 0xd7ff)]), "inclusive range");
+    assert_eq!(actual, expected);
 }

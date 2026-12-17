@@ -172,6 +172,10 @@ impl<A: Adts + ?Sized> Adts for ComptimeAdts<'_, A> {
         &self.facts
     }
 
+    fn target_layout(&self) -> crate::layout::TargetLayout {
+        self.inner.target_layout()
+    }
+
     fn symbolic_air(&self) -> bool {
         self.inner.symbolic_air()
     }
@@ -300,6 +304,18 @@ impl<A: Adts + ?Sized> Adts for ComptimeAdts<'_, A> {
 
     fn fn_sig_meta(&self, item: ItemKey) -> FnSigMeta<'_> {
         self.inner.fn_sig_meta(item)
+    }
+
+    fn fn_call_sig(&self, item: ItemKey) -> Option<blaze_typeck::FnSig<'_>> {
+        self.inner.fn_call_sig(item)
+    }
+
+    fn call_arg_binding(&self, owner: ItemKey, call: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        self.inner.call_arg_binding(owner, call)
+    }
+
+    fn fn_param_default(&self, item: ItemKey, slot: usize) -> Option<crate::ParamDefault> {
+        self.inner.fn_param_default(item, slot)
     }
 
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {

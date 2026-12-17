@@ -497,6 +497,8 @@ impl core::fmt::Display for HeadError {
 pub struct TraitHead {
     pub generics: u32,
     pub all_self_defaults: bool,
+    /// Runtime capability bound for the generic-parameter semantic lint.
+    pub capability: bool,
     /// The marks on the principal trait of a trait object's inherent impl.
     pub marks: CoherenceMarks,
     pub defaults: OwnedVec<'static, Option<PTy>>,
@@ -1614,6 +1616,11 @@ fn is_always_sized_tail(v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<bool,
 
 impl AdtRow {
     pub(super) fn validate_variant_keys(&self, owner: ItemKey, alloc: Alloc<'_>) -> Result<(), &'static str> {
+        if !self.declared_variance.is_empty() && (u32::try_from(self.declared_variance.len()) != Ok(self.generics)
+            || self.declared_variance.iter().all(|v| *v == blaze_zir::TypeParamVariance::Inferred))
+        {
+            return Err("invalid ADT variance column");
+        }
         Self::validate_variants(owner, self.kind, &self.variants, &self.variant_non_exhaustive, self.fields.len(), alloc)
     }
 
@@ -1673,6 +1680,8 @@ impl AdtRow {
 
 /// A struct, enum or union: the checker's `Adt` parts.
 pub struct AdtRow {
+    /// Portable slots including consts, empty when every slot is inferred.
+    pub(super) declared_variance: OwnedVec<'static, blaze_zir::TypeParamVariance>,
     pub kind: tc::AdtKind,
     pub generics: u32,
     pub marks: CoherenceMarks,
@@ -2229,12 +2238,14 @@ pub struct FnHead<'n> {
     pub inputs: OwnedVec<'static, PTy>,
     /// Full signature column. Typeck slices off implicit receivers and capabilities.
     pub input_names: OwnedVec<'static, Option<Name>>,
-    /// Declaration slots in the same order as inputs, including the receiver and capabilities.
-    pub param_defaults: OwnedVec<'static, bool>,
-    /// Capture and effect contracts before portable type interning erases their spelling.
-    pub param_callables: OwnedVec<'static, Option<tc::effect_row::Callable>>,
     /// Hashed names alone cannot recover an underscore prefix.
     pub positional_opt_out: OwnedVec<'static, bool>,
+    /// One flag per input, omitted for required-only signatures.
+    pub param_defaults: OwnedVec<'static, bool>,
+    /// Parallel to `param_defaults`. Only validated scalars can be omitted.
+    pub default_scalars: OwnedVec<'static, Option<u128>>,
+    /// Written capture modes and effect variables belong to the slot, not the interned type.
+    pub param_callables: OwnedVec<'static, Option<tc::effect_row::Callable>>,
     pub output: PTy,
     /// Lexical region annotations on the return type (`-> T in r` or `-> (A in r1, B in r2)`),
     /// in left-to-right source order.
@@ -2299,9 +2310,10 @@ impl<'n> FnHead<'n> {
             legacy_const_generics: OwnedVec::new_in(alloc),
             inputs: OwnedVec::new_in(alloc),
             input_names: OwnedVec::new_in(alloc),
-            param_defaults: OwnedVec::new_in(alloc),
-            param_callables: OwnedVec::new_in(alloc),
             positional_opt_out: OwnedVec::new_in(alloc),
+            param_defaults: OwnedVec::new_in(alloc),
+            default_scalars: OwnedVec::new_in(alloc),
+            param_callables: OwnedVec::new_in(alloc),
             return_regions: OwnedVec::new_in(alloc),
             param_regions: OwnedVec::new_in(alloc),
             params: OwnedVec::new_in(alloc),
@@ -2327,7 +2339,30 @@ impl<'n> FnHead<'n> {
     }
 }
 
+/// A populated scalar for these expressions came from a separately checked
+/// constant body. Its path indices and dependencies belong to that body.
+fn checked_default(expr: &str, node: PNode) -> bool {
+    let expr = expr.trim();
+    if !matches!(node, PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_))
+        || matches!(expr, "true" | "false")
+        || super::consts::primitive_bits(expr, node).is_some()
+    {
+        return false;
+    }
+    let literal = expr.strip_prefix('-').unwrap_or(expr).trim_start();
+    !(matches!(node, PNode::Int(_) | PNode::Uint(_))
+        && literal.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && literal.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
 impl FnHead<'_> {
+    /// A thunk requires a registered, callable zero-argument function. An
+    /// anonymous constant is a value dependency, never such a function.
+    /// Non-scalar and parameter-dependent defaults have no lowering representation yet.
+    pub(crate) fn param_default(&self, slot: usize) -> Option<blaze_build::ParamDefault> {
+        self.default_scalars.as_slice().get(slot).copied().flatten().map(blaze_build::ParamDefault::Scalar)
+    }
+
     /// Canonical lowering signature metadata projected from this function head.
     ///
     /// Every `Adts` / `FrontEnd` projection reads signature flags through this single home so
@@ -3977,6 +4012,8 @@ pub struct Store<'n> {
     pub where_const_answers: Rows<(ItemKey, u64), tc::ConstHolds>,
     /// Queued `where const { COND }` condition requests waiting to be evaluated between rounds.
     pub(super) where_const_pending: core::cell::RefCell<OwnedVec<'static, PendingConstHolds>>,
+    /// Installed only for the synchronous semantic pass of one finished body.
+    pub(super) lint_reads: core::cell::RefCell<Option<super::world_items::LintReads>>,
     /// Maps a `PClause::Const` condition key loaded from a frozen `HeadRecord` back to its
     /// owning item (`Want`) so its synthetic `FnHead` can be reconstructed on demand.
     pub(super) where_const_owners: Rows<ItemKey, Want>,
@@ -4515,9 +4552,12 @@ fn type_param_marks(
 /// Its region slots go on `sink` as one fragment (types.rs `Builder::ty_regions`); a missed
 /// type's fragment is empty and the sink refuses the head's regions by its site.
 #[expect(clippy::too_many_arguments, reason = "one signature type: its builder, text, misses and region sink")]
-fn ty_or_miss<'n, S: NamesSource<'n>>(b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, text: &str, misses: &mut OwnedVec<'static, TypeMiss>, sink: &mut RegionSink<'_>) -> Result<PTy, Why> {
+fn ty_or_miss<'n, S: NamesSource<'n>>(
+    b: &Builder<'_, Maps, S>, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>,
+    t: lf::TypeId, parameter: Option<&str>, text: &str, misses: &mut OwnedVec<'static, TypeMiss>, sink: &mut RegionSink<'_>,
+) -> Result<PTy, Why> {
     let mark = sink.mark();
-    match b.ty_regions(tys, env, v, t, sink) {
+    match b.walk_ty(tys, env, v, t, parameter, Some(sink)) {
         Err(Why::Resolve(crate::resolve::ResolveError::Path(e), r)) => match TypeMiss::of(b.resolver.names, text, e, r, tys.alloc()) {
             Some(miss) => {
                 misses.push_in(miss);
@@ -4995,6 +5035,7 @@ impl<'n> Store<'n> {
             maps: Maps::new_in(alloc),
             where_const_answers: Rows::new_in(alloc),
             where_const_pending: core::cell::RefCell::new(OwnedVec::new_in(alloc)),
+            lint_reads: core::cell::RefCell::new(None),
             where_const_owners: Rows::new_in(alloc),
             adts: Rows::new_in(alloc),
             variant_non_exhaustive: Rows::new_in(alloc),
@@ -5083,7 +5124,7 @@ impl<'n> Store<'n> {
             freeze_consts,
             method_views,
             stable_tys_error: _,
-            tys, work, maps, where_const_answers, where_const_pending, where_const_owners,
+            tys, work, maps, where_const_answers, where_const_pending, lint_reads, where_const_owners,
             adts, variant_non_exhaustive, auto_copy_pub, hot_state, adt_declarations, field_defaults,
             impls, provisional_impls, provisional_used, active_consts, fns, parametric,
             regions, region_gaps, container_regions, container_scopes, trait_inherits, trait_inherit_refusals, preds,
@@ -5114,6 +5155,7 @@ impl<'n> Store<'n> {
         maps.clear();
         where_const_answers.clear();
         where_const_pending.get_mut().clear();
+        *lint_reads.get_mut() = None;
         where_const_owners.clear();
         adts.clear();
         variant_non_exhaustive.clear();
@@ -6513,9 +6555,19 @@ impl<'n> Store<'n> {
     /// (made from the text when asked), the job's key origins (the caller files them).
     /// Through `&self`: every table it files into is [`Rows`], so a head imported while a
     /// body's check holds answers from this store moves none of them.
-    pub fn file_heads<I: IntoIterator<Item = (HeadAt, Head<'n>)>>(&self, want: Want, heads: I) -> Result<(), HeadError> {
+    pub fn file_heads<I: IntoIterator<Item = (HeadAt, Head<'n>)>>(&self, names: impl NamesSource<'n>, want: Want, heads: I) -> Result<(), HeadError> {
         self.require_stable_tys(want)?;
         for (at, head) in heads {
+            if let Head::Fn { head, .. } = &head {
+                for (&input, &scalar) in head.inputs.iter().zip(head.default_scalars.iter()) {
+                    if let Some(bits) = scalar {
+                        let scalar = super::head_record::DefaultScalarType::new(self.tys.view(), input)
+                            .map_err(|why| HeadError::filed(want, at, why))?;
+                        super::head_record::validate_default_for_module(names, head.module, scalar, bits)
+                            .map_err(|why| HeadError::filed(want, at, why))?;
+                    }
+                }
+            }
             self.file_one_head(want, at, head).map_err(|why| why.public(want, at))?;
         }
         Ok(())
@@ -7430,9 +7482,11 @@ impl<'n> Store<'n> {
         // the trait's own steps holds (library/core/src/marker.rs: "`Sized` being coinductive,
         // despite having supertraits, is okay as there are no user-written impls").
         let mut coherence = CoherenceMarks::default();
+        let mut capability = false;
         for &n in v.rows(v.list(head::ATTRS))? {
             let path = v.text_at(v.attr(n)?.path)?.trim();
             coherence.attribute(path);
+            capability |= is_blaze_attr(path, "capability");
             if path == "rustc_coinductive" {
                 flags |= tc::TraitFlags::COINDUCTIVE;
             }
@@ -7537,7 +7591,7 @@ impl<'n> Store<'n> {
         let mut linear_type_params = 0u64;
         let mut effect_type_params = OwnedVec::new_in(alloc);
         type_param_marks(v, 1, &mut linear_type_params, &mut effect_type_params)?;
-        self.maps.traits.insert(key, TraitHead { generics: own + 1, all_self_defaults, defaults, assoc, fns, flags: tc::TraitFlags(flags), linear_type_params, effect_type_params, members, marks: coherence, self_outlives_params })?;
+        self.maps.traits.insert(key, TraitHead { generics: own + 1, all_self_defaults, capability, defaults, assoc, fns, flags: tc::TraitFlags(flags), linear_type_params, effect_type_params, members, marks: coherence, self_outlives_params })?;
         self.maps.const_params.insert(key, cs)?;
         Ok(())
     }
@@ -8145,7 +8199,11 @@ impl<'n> Store<'n> {
                 requested.0.push((param, slot, site));
             }
         }
-        let Some(&(_, _, first_site)) = requested.0.first() else { return Ok(None) };
+        let first_site = match requested.0.first() {
+            Some(&(_, _, site)) => site,
+            None if root.declared_variance.is_empty() => return Ok(None),
+            None => v.site(v.row_range(v.list(head::GENERICS).start)?)?,
+        };
         let ck = checker_of(key);
         let reader = self.regions.reader(alloc);
         let arity = HeadsArity { heads: &self.maps, opaques: &[], names };
@@ -8181,6 +8239,43 @@ impl<'n> Store<'n> {
             }
         }
         let table = input.solve_asserted();
+        if !root.declared_variance.is_empty() {
+            use blaze_ty::Variance;
+            let krate = names.crate_of(key).ok_or(Why::Need(key))?;
+            let syntax = names.edition_of(krate).ok_or(Why::Need(key))?;
+            let edition = edition::PackageEdition {
+                syntax: super::const_words::parser_edition(syntax),
+                blaze: names.blaze_edition(krate),
+            };
+            let adt = tc::Adt {
+                kind: root.kind, generics: root.generics, variants: &root.variants,
+                fields: &root.fields, types: self.tys.view(),
+            };
+            // The borrow solver includes lifetime slots. Portable arguments omit them.
+            let nested = |item: ItemKey, slot: u32| {
+                let lifetimes = match tc::regions::Arity::adt_lifetimes(&arity, item) {
+                    tc::regions::Count::Known(n) => Some(n),
+                    tc::regions::Count::NotKnown => self.adt_declarations.get(&item).map(|decl| decl.lifetimes),
+                };
+                let index = lifetimes.and_then(|n| n.checked_add(slot))
+                    .map(blaze_own::blaze_int::idx);
+                match index.and_then(|i| table.variances(item.0)?.get(i)) {
+                    Some(Solving::Bi) => Variance::Bivariant,
+                    Some(Solving::Co) => Variance::Covariant,
+                    Some(Solving::Contra) => Variance::Contravariant,
+                    Some(Solving::In) | None => Variance::Invariant,
+                }
+            };
+            let report = tc::explicit_variance::check_adt_explicit_variance(
+                &adt, &root.declared_variance, edition, &nested, alloc,
+            ).map_err(|cause| Why::Program(format!("explicit variance allocation: {cause:?}").into_boxed_str(), first_site))?;
+            if let Some(error) = report.input_error {
+                return Err(Why::Program(format!("cannot check explicit variance of `{name}`: {error:?}").into_boxed_str(), first_site));
+            }
+            if let Some(error) = report.errors.first() {
+                return Err(Why::Program(format!("invalid explicit variance of `{name}`: {error:?}").into_boxed_str(), first_site));
+            }
+        }
         for &(param, slot, site) in requested.0.iter() {
             let actual = match table.variances(ck.0).and_then(|slots| slots.get(slot)) {
                 Some(Solving::Co | Solving::Bi) => continue,
@@ -8476,7 +8571,29 @@ impl<'n> Store<'n> {
         let mut soa = false;
         let mut non_exhaustive = false;
         let mut hot_state = false;
-        let mut asserted = false;
+        use blaze_zir::TypeParamVariance;
+        let mut declared_variance = OwnedVec::new_in(alloc);
+        let params = v.list(head::GENERICS);
+        let mut slot = 0usize;
+        for (offset, &param) in v.rows(params)?.iter().enumerate() {
+            let variance = match lf::GenericParam::decode(param)? {
+                lf::GenericParam::Lifetime { .. } => continue,
+                lf::GenericParam::Const { .. } => TypeParamVariance::Inferred,
+                lf::GenericParam::Type { .. } => {
+                    let id = head_offset(params.start, offset)?;
+                    v.generic_param_variance(lf::RowIdx(id))
+                        .ok_or(Why::Unsupported("invalid generic variance", v.site(v.row_range(id)?)?))?
+                }
+            };
+            if variance != TypeParamVariance::Inferred || !declared_variance.is_empty() {
+                while declared_variance.len() < slot {
+                    declared_variance.push_in(TypeParamVariance::Inferred);
+                }
+                declared_variance.push_in(variance);
+            }
+            slot += 1;
+        }
+        let mut asserted = !declared_variance.is_empty();
         let mut no_auto_mask = 0u8;
         let mut linear = LinearMarks::default();
         let decl = self.adt_declarations.get(&ck).ok_or(Why::Need(key))?;
@@ -8553,7 +8670,7 @@ impl<'n> Store<'n> {
         self.auto_copy_pub.insert(ck, auto_pub)?;
         self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct)?;
         let field_index = AdtRow::index_fields(&fields, alloc);
-        let row = AdtRow { kind, generics, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks: coherence, always_sized, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, declared_variance, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks: coherence, always_sized, lifetimes, field_regions };
         Ok((row, asserted, self_ty))
     }
 
@@ -9630,6 +9747,16 @@ impl<'n> Store<'n> {
         let mut param_views: OwnedVec<'static, (u16, tc::FieldView)> = OwnedVec::new_in(alloc);
         let effect_edition = config.effect_edition();
         let mut fn_ptr_effects = OwnedVec::new_in(alloc);
+        let mut param_defaults = OwnedVec::new_in(alloc);
+        let mut default_scalars = OwnedVec::new_in(alloc);
+        let mut param_callables = OwnedVec::new_in(alloc);
+        // Keep malformed rows on the existing declaration diagnostic path.
+        let mut pointer_error = if matches!(detail, ItemDetail::Fn { .. }) {
+            super::check::check_result_signature(v, krate.and_then(|index| names.blaze_edition(index)))?;
+            pointer_row_error(v, effect_edition)?
+        } else {
+            None
+        };
         // The signature's written types that name nothing (E0412): each the error type here.
         let mut misses: OwnedVec<'static, TypeMiss> = OwnedVec::new_in(alloc);
         let mut view_misses: OwnedVec<'static, HeadMiss> = OwnedVec::new_in(alloc);
@@ -9658,21 +9785,14 @@ impl<'n> Store<'n> {
         let positional_opt_out = with alloc = alloc { tc::extract_param_positional_opt_out_from_zir(v) }
             .map_err(|why| Why::Program(format!("cannot read positional opt-outs: {why:?}").into_boxed_str(), Range::new(0, 0)))?;
         let positional_opt_out = Covariant::new(positional_opt_out, alloc);
-        let mut param_defaults = OwnedVec::with_capacity_in(input_names.len(), alloc);
-        let mut param_callables = OwnedVec::with_capacity_in(input_names.len(), alloc);
-        let mut pointer_error = if matches!(detail, ItemDetail::Fn { .. }) {
-            pointer_row_error(v, effect_edition)?
-        } else {
-            None
-        };
         for (k, &n) in param_rows.iter().enumerate() {
             let prm = lf::Param::decode(n)?;
             // `...` (last, blaze-zir's grammar): no input; `c_variadic` below records it.
             if prm.variadic {
                 continue;
             }
-            let r = v.site(v.row_range(head_offset(list.start, k)?)?)?;
-            param_defaults.push_in(prm.flags.contains(lf::ParamFlags::HAS_DEFAULT));
+            let row = lf::RowIdx(head_offset(list.start, k)?);
+            let r = v.site(v.row_range(row.0)?)?;
             sink.set_part(SigPart::Input(head_offset(0, inputs.len())?));
             if has_body {
                 if prm.self_kind == lf::SelfKind::No && !prm.is_using && prm.pat.is_none() {
@@ -9693,7 +9813,18 @@ impl<'n> Store<'n> {
             }
             let input_ix = inputs.len();
             let mut ty = match (prm.self_kind, self_ty) {
-                (lf::SelfKind::No | lf::SelfKind::Typed, _) => ty_or_miss(&b, &mut self.tys, &env, v, prm.ty.ok_or(Why::Unsupported("a parameter with no type", r))?, text, &mut misses, &mut sink)?,
+                (lf::SelfKind::No | lf::SelfKind::Typed, _) => {
+                    let t = prm.ty.ok_or(Why::Unsupported("a parameter with no type", r))?;
+                    let parameter = if matches!(v.ty(t)?, lf::TypeRef::Refined { .. })
+                        && let Some(pat) = prm.pat
+                        && let lf::Pat::Bind { name, ann: lf::BindAnn { by_ref: None, .. }, sub: None, .. } = v.pat(pat)?
+                    {
+                        Some(v.name_text(name)?)
+                    } else {
+                        None
+                    };
+                    ty_or_miss(&b, &mut self.tys, &env, v, t, parameter, text, &mut misses, &mut sink)?
+                }
                 (lf::SelfKind::Value, Some(s)) => {
                     push_self_slots(&mut sink, &env, None, self_given, self_binders, alloc);
                     s
@@ -9708,9 +9839,8 @@ impl<'n> Store<'n> {
                     let mut eff_m = m;
                     if let Some(vr) = prm.view {
                         if let Some(view) = self.resolve_param_view(names, keys, v, s, m, vr, &mut view_misses)? {
-                            if let Ok(ix16) = u16::try_from(input_ix) {
-                                param_views.push_in((ix16, view));
-                            }
+                            let slot = u16::try_from(input_ix).map_err(|_| Why::Unsupported("parameter view slot overflow", r))?;
+                            param_views.push_in((slot, view));
                             if view.has_writable() {
                                 eff_m = tc::Mutbl::Mut;
                             }
@@ -9726,9 +9856,8 @@ impl<'n> Store<'n> {
                     if let Ok(lf::TypeRef::Ref { mutbl: outer_m, view: Some(vr), .. }) = v.ty(ty_id) {
                         if let Ok(PNode::Ref(_, pointee)) = self.tys.view().node(ty) {
                             if let Some(view) = self.resolve_param_view(names, keys, v, pointee, outer_m, vr, &mut view_misses)? {
-                                if let Ok(ix16) = u16::try_from(input_ix) {
-                                    param_views.push_in((ix16, view));
-                                }
+                                let slot = u16::try_from(input_ix).map_err(|_| Why::Unsupported("parameter view slot overflow", r))?;
+                                param_views.push_in((slot, view));
                                 if view.has_writable() && outer_m != tc::Mutbl::Mut {
                                     ty = intern(&mut self.tys, PNode::Ref(tc::Mutbl::Mut, pointee))?;
                                 }
@@ -9738,6 +9867,48 @@ impl<'n> Store<'n> {
                 }
             }
             self_param |= k == 0 && prm.self_kind != lf::SelfKind::No;
+            if prm.flags.contains(lf::ParamFlags::HAS_DEFAULT) {
+                let range = v.param_default(row).ok_or(Why::Unsupported("invalid parameter default", r))?;
+                let expr = v.text_at(range)?.trim();
+                let scalar = super::head_record::DefaultScalarType::new(self.tys.view(), ty)
+                    .map_err(|why| Why::Unsupported(why, r))?;
+                let node = scalar.node;
+                // The same bounded evaluator as array lengths recursively evaluates
+                // compound expressions under Limits::DEFAULT. NeedConst suspends
+                // this head until the typed value and its reads have been filed.
+                let at = v.site(range)?;
+                let bits = if matches!(node, PNode::Adt(..)) {
+                    // Aggregate expressions need the default's own lexical scope.
+                    // They have no scalar payload for call lowering.
+                    None
+                } else if let Some(bits) = super::consts::primitive_bits(expr, node) {
+                    Some(bits)
+                } else if matches!(expr, "true" | "false")
+                    && matches!(node, PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Char)
+                {
+                    if has_body {
+                        let code = tc::DiagCode::Mismatch.code();
+                        let message = format!("{code}: mismatched types for parameter default, expected {node:?}, found bool");
+                        return Err(Why::Program(message.into_boxed_str(), at));
+                    }
+                    // Required methods report this at the declaration from the caller.
+                    None
+                } else if checked_default(expr, node) {
+                    Some(b.const_value_bits(&env, expr, at, Some(node))?)
+                } else if let Some(bits) = super::types::literal_bits(expr, node, names, env.module, at)? {
+                    Some(bits)
+                } else {
+                    return Err(Why::Unsupported("non-scalar parameter default expression", at));
+                };
+                if let Some(bits) = bits {
+                    super::head_record::validate_default_for_module(names, env.module, scalar, bits)
+                        .map_err(|why| Why::Unsupported(why, at))?;
+                }
+                param_defaults.resize_in(input_ix, false);
+                param_defaults.push_in(true);
+                default_scalars.resize_in(input_ix, None);
+                default_scalars.push_in(bits);
+            }
             if input_ix < 64 {
                 for &an in v.rows(prm.attrs)? {
                     let a = v.attr(an)?;
@@ -9795,7 +9966,10 @@ impl<'n> Store<'n> {
                     Err(error) => return Err(Why::Program(format!("invalid callable parameter: {error:?}").into_boxed_str(), r)),
                 },
             };
-            param_callables.push_in(callable);
+            if let Some(contract) = callable {
+                param_callables.resize_in(input_ix, None);
+                param_callables.push_in(Some(contract));
+            }
             if let Some(tid) = prm.ty {
                 let mut regs = [Name(0); 8];
                 let n = blaze_typeck::zir::collect_type_regions(v, tid, &mut regs)?;
@@ -9804,6 +9978,13 @@ impl<'n> Store<'n> {
                 }
             }
             inputs.push_in(ty);
+        }
+        if !default_scalars.is_empty() {
+            param_defaults.resize_in(inputs.len(), false);
+            default_scalars.resize_in(inputs.len(), None);
+        }
+        if !param_callables.is_empty() {
+            param_callables.resize_in(inputs.len(), None);
         }
         // A check across the inputs and the container (below) is the signature's as a whole.
         sink.set_part(SigPart::Whole);
@@ -9937,7 +10118,7 @@ impl<'n> Store<'n> {
         let written = match ret {
             // An expanded return type's ranges are in its expansion's text, not the fn's: a
             // miss there stays the refusal it was.
-            Some(t) if expanded.is_none() => ty_or_miss(&rb, &mut self.tys, &ret_env, &rv, t, text, &mut misses, &mut sink)?,
+            Some(t) if expanded.is_none() => ty_or_miss(&rb, &mut self.tys, &ret_env, &rv, t, None, text, &mut misses, &mut sink)?,
             Some(t) => rb.ty_regions(&mut self.tys, &ret_env, &rv, t, &mut sink)?,
             None => {
                 sink.push(&[], 0);
@@ -10367,9 +10548,10 @@ impl<'n> Store<'n> {
                 legacy_const_generics,
                 inputs,
                 input_names,
-                param_defaults,
-                param_callables,
                 positional_opt_out,
+                param_defaults,
+                default_scalars,
+                param_callables,
                 output,
                 return_regions,
                 param_regions,
@@ -11263,7 +11445,7 @@ pub trait Deserializer<'de> {
         let mut keys = Keys::new_in(a());
         let opened = head_record::decode(&bytes, None, &store.tys, a()).unwrap_or_else(|e| panic!("decode: {e}"));
         assert!(matches!(opened, Head::Trait { .. }), "`Visitor`'s record is not a trait's");
-        store.file_heads(Want::Head(visitor), [(HeadAt::Trait(visitor), opened)]).unwrap_or_else(|e| panic!("file `Visitor`'s head: {e:?}"));
+        store.file_heads(names, Want::Head(visitor), [(HeadAt::Trait(visitor), opened)]).unwrap_or_else(|e| panic!("file `Visitor`'s head: {e:?}"));
         assert!(store.maps.trait_lifetimes.get(&checker_of(visitor)).is_none(), "ORACLE: filing `Visitor`'s record filed a count for the walk (D155: the names hold it)");
         store.ensure(names, &mut keys, Want::Members(deserializer)).unwrap_or_else(|e| panic!("ensure the members over `Visitor`'s record: {e:?}"));
         let restored = laid(&store).unwrap_or_else(|e| panic!("ORACLE: `Visitor` filed from its record, `deserialize_seq`'s regions: {e}"));
@@ -11486,7 +11668,7 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
         // ORACLE: restored, the head is filed and its regions are the fresh ones.
         let restored = Store::new(sized, frame, a());
         let opened = open(&restored);
-        restored.file_heads(Want::Impl(lib), [(HeadAt::Impl(ck), opened)]).unwrap_or_else(|e| panic!("ORACLE: the impl's record failed its head: {e:?}"));
+        restored.file_heads(names, Want::Impl(lib), [(HeadAt::Impl(ck), opened)]).unwrap_or_else(|e| panic!("ORACLE: the impl's record failed its head: {e:?}"));
         assert!(restored.impls.contains_key(&ck), "ORACLE: the impl's head was not filed");
         let back = restored.regions.made(ck).unwrap_or_else(|| panic!("ORACLE: restored, the impl's regions: {}", restored.regions.unread(ck)));
         assert_eq!(back.regions().params.count(), made.regions().params.count(), "ORACLE: the impl's group made fresh and restored differ");
@@ -11501,7 +11683,7 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
         if let Head::Impl { life: Some(Ok(l)), .. } = &mut opened {
             l.lifetimes += 4;
         }
-        planted.file_heads(Want::Impl(lib), [(HeadAt::Impl(ck), opened)]).unwrap_or_else(|e| panic!("CONTROL: a regions disagreement failed the head: {e:?}"));
+        planted.file_heads(names, Want::Impl(lib), [(HeadAt::Impl(ck), opened)]).unwrap_or_else(|e| panic!("CONTROL: a regions disagreement failed the head: {e:?}"));
         assert!(planted.impls.contains_key(&ck), "CONTROL: the planted impl's head was not filed");
         let gap = crate::must_some(planted.region_gaps.get(&ck), "retained restore disagreement");
         assert!(matches!(gap, super::RegionGap::Restore(super::RegionsRefusal::Disagree { .. })));
@@ -11606,7 +11788,7 @@ impl<T: AsULE> AsRef2<ZeroSlice<T>> for &[T::ULE] {}
         let key = item(names, "S");
         let store = Store::new(sized, frame, a());
         let why = OwnedVec::from_slice_in(&[b'a', 0xff], a());
-        let failed = store.file_heads(Want::Head(key), [(HeadAt::Alias(key), Head::AliasRefused { key, why })]);
+        let failed = store.file_heads(names, Want::Head(key), [(HeadAt::Alias(key), Head::AliasRefused { key, why })]);
         let error = crate::must_some(failed.err(), "invalid UTF-8");
         let recovered = crate::must_some(crate::front2::consts::head_infra_error(&error), "filing failure");
         assert!(matches!(recovered, super::HeadError::Item(_, why)

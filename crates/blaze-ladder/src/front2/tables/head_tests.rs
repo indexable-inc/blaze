@@ -165,6 +165,194 @@ pub(crate) fn a() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+/// Corrupt the same field in a live head and in a valid record. Compare the
+/// exact shape error so a truncated record cannot accidentally pass the test.
+#[test]
+fn signature_columns_have_one_canonical_shape() {
+    use blaze_driver::world_hooks::{FnAuthority, UsingParams};
+    use blaze_ty::{CallableCapture, effect_ty::{EffectRowSet, EffectSet}};
+    use blaze_typeck::{FieldView, FloatTy, FnPtrHeader, IntTy, ItemKey, Mutbl, Name, PNode, UintTy, UsingParam};
+    use crate::front2::head_record::{HeadRecordError, HeadRef};
+    use crate::front2::heads::FnHead;
+    use crate::guarded::OwnedVec;
+
+    let tys = crate::must_ok(crate::front2::rows::stable_tys(a()), "stable signature table");
+    let b = crate::must_ok(tys.intern_shared(PNode::Bool), "bool");
+    let r = crate::must_ok(tys.intern_shared(PNode::Ref(Mutbl::Not, b)), "reference");
+    let io = crate::must_ok(tys.intern_list_shared(&[b]), "callable output");
+    let f = crate::must_ok(tys.intern_shared(PNode::FnPtr(io, FnPtrHeader::RUST)), "callable");
+    let lib = LibKey(ContentId([0x51; 32]));
+    let text = "fn test(&self, x: &bool, f: fn() -> bool) using fs: bool {}";
+    let mut head = FnHead::inline_const(lib, text, lib, b, a());
+    head.self_param = true;
+    head.inputs = OwnedVec::from_slice_in(&[r, r, f, b], a());
+    head.input_names = OwnedVec::from_slice_in(&[None; 4], a());
+    head.positional_opt_out = OwnedVec::from_slice_in(&[true, false, true, true], a());
+    head.authority = FnAuthority::from_head(blaze_effects::ItemRow::Unmarked, None,
+        UsingParams::from_slice_in(&[UsingParam { name: Name::of("fs"), mutbl: Mutbl::Not, param_index: 3 }], a()), false);
+    let contract = |base| Some((CallableCapture::Move, EffectRowSet::concrete(base)));
+    let callables = [None, None, contract(EffectSet::PURE), None];
+    head.param_callables = OwnedVec::from_slice_in(&callables, a());
+    let shared = FieldView::WHOLE_SHARED;
+    head.param_views = OwnedVec::from_slice_in(&[(0, shared), (1, FieldView::EMPTY)], a());
+    let encode = |head: &FnHead<'_>| head_record::encode(HeadRef::Fn {
+        key: ItemKey(17), head, preds: None, static_: None, regions: None, misses: &[],
+    }, tys.view(), a());
+    let bytes = crate::must_ok(encode(&head), "encode signature");
+    let decoded = crate::must_ok(head_record::decode(&bytes, Some(text), &tys, a()), "decode signature");
+    assert_eq!(crate::must_ok(head_record::encode(decoded.as_ref(), tys.view(), a()), "re-encode signature").as_slice(), bytes.as_slice());
+    let check_decode = |bytes: &[u8], before: &[u8], after: &[u8], why: &str| {
+        let mut positions = bytes.windows(before.len()).enumerate().filter(|(_, slice)| *slice == before);
+        let (at, _) = crate::must_some(positions.next(), "signature marker");
+        assert!(positions.next().is_none(), "ambiguous marker for {why}");
+        let mut corrupt = bytes.to_vec();
+        corrupt.splice(at..at + before.len(), after.iter().copied());
+        assert!(matches!(head_record::decode(&corrupt, Some(text), &tys, a()),
+            Err(HeadRecordError::Shape { what }) if what == why), "read {why}");
+    };
+    let check_corruption = |bytes: &[u8], bad: &FnHead<'_>, before: &[u8], after: &[u8], why: &str| {
+        assert!(matches!(encode(bad), Err(HeadRecordError::Shape { what }) if what == why), "write {why}");
+        check_decode(bytes, before, after, why);
+    };
+    let refused = |bad: &FnHead<'_>, before: &[u8], after: &[u8], why: &str| {
+        check_corruption(&bytes, bad, before, after, why);
+    };
+
+    // Positional opt-outs, absent defaults, callable flag and first contracts.
+    let required = [1, 0, 1, 1, 0, 1, 0, 0, 1, 3];
+    let tags = |scalars: [Option<u128>; 4]| {
+        let mut marker = [1u8, 0, 1, 1, 1].to_vec();
+        for scalar in scalars {
+            match scalar {
+                None => marker.push(0),
+                Some(bits) => {
+                    marker.push(2);
+                    marker.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        marker.extend_from_slice(&[1, 0, 0, 1, 3]);
+        marker
+    };
+    for (scalars, why) in [
+        ([Some(0), None, None, None], "a receiver or capability default"),
+        ([None, None, None, Some(0)], "a receiver or capability default"),
+        ([None; 4], "an empty parameter default column"),
+    ] {
+        let flags = scalars.map(|scalar| scalar.is_some());
+        head.param_defaults = OwnedVec::from_slice_in(&flags, a());
+        head.default_scalars = OwnedVec::from_slice_in(&scalars, a());
+        refused(&head, &required, &tags(scalars), why);
+    }
+    // Old records could advertise a default with tag 1 and no scalar payload.
+    check_decode(&bytes, &required, &[1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 3],
+        "a parameter default without scalar bits");
+    check_decode(&bytes, &required, &[1, 0, 1, 1, 1, 0, 3, 0, 0, 1, 0, 0, 1, 3],
+        "inconsistent parameter default columns");
+    let defaults = [false, true, false, false];
+    head.param_defaults = OwnedVec::from_slice_in(&defaults, a());
+    head.default_scalars = OwnedVec::new_in(a());
+    assert!(matches!(encode(&head), Err(HeadRecordError::Shape { what: "inconsistent parameter default columns" })));
+    head.default_scalars = OwnedVec::from_slice_in(&[None, None, Some(1), None], a());
+    assert!(matches!(encode(&head), Err(HeadRecordError::Shape { what: "inconsistent parameter default columns" })));
+    head.param_defaults = OwnedVec::new_in(a());
+    assert!(matches!(encode(&head), Err(HeadRecordError::Shape { what: "inconsistent parameter default columns" })));
+    let port = crate::must_ok(tys.intern_shared(PNode::Uint(UintTy::U16)), "port base");
+    let bounds = [1, 65535].map(|bits| crate::must_ok(tys.intern_shared(PNode::ConstValue { ty: port, bits }), "port bound"));
+    let range = crate::must_ok(tys.intern_list_shared(&bounds), "port range");
+    let [one, three, seven, nine] = [1, 3, 7, 9].map(|bits| {
+        crate::must_ok(tys.intern_shared(PNode::ConstValue { ty: port, bits }), "disjoint bound")
+    });
+    let disjoint = crate::must_ok(tys.intern_list_shared(&[one, three, seven, nine]), "disjoint ranges");
+    let ch = crate::must_ok(tys.intern_shared(PNode::Char), "char base");
+    let char_ranges = |lo, hi| {
+        let bounds = [0x41, 0x5a, 0x3b1, 0x3c9, lo, hi].map(|bits| {
+            crate::must_ok(tys.intern_shared(PNode::ConstValue { ty: ch, bits }), "char bound")
+        });
+        PNode::Pat(ch, crate::must_ok(tys.intern_list_shared(&bounds), "char ranges"))
+    };
+    let chars = char_ranges(0xd7ff, 0xe000);
+    let signed = crate::must_ok(tys.intern_shared(PNode::Int(IntTy::Isize)), "isize");
+    let negative_bounds = [u128::MAX - 1, u128::MAX].map(|bits| {
+        crate::must_ok(tys.intern_shared(PNode::ConstValue { ty: signed, bits }), "negative isize bound")
+    });
+    let negative = PNode::Pat(signed, crate::must_ok(tys.intern_list_shared(&negative_bounds), "negative isize range"));
+    assert_eq!(crate::front2::consts::primitive_bits("'λ'", PNode::Char), Some(0x3bb));
+    for (node, valid, invalid) in [
+        (chars, Some(0x41), 0x61),
+        (chars, Some(0x3bb), 0xd800),
+        (chars, Some(0xe000), (1 << 32) + 0x41),
+        // 'A' matches the first range, but every later endpoint and pair must be valid.
+        (char_ranges(0xd800, 0xe000), None, 0x41),
+        (char_ranges(0xd7ff, 0xd800), None, 0x41),
+        (char_ranges(u128::from(b'z'), u128::from(b'a')), None, 0x41),
+        (PNode::Pat(port, range), Some(443), 0),
+        (PNode::Pat(port, disjoint), Some(3), 4),
+        (PNode::Pat(port, disjoint), Some(8), 6),
+        (PNode::Uint(UintTy::U8), Some(255), 256u128),
+        (PNode::Int(IntTy::I8), Some(255), 256),
+        // B4 `isize is -2..=-1 = -1` has positive default bits under B8.
+        (negative, Some(0xffff_ffff), 0),
+        (PNode::Uint(UintTy::Usize), Some(u128::from(u64::MAX)), 1 << 64),
+        (PNode::Bool, Some(1), 2),
+        (PNode::Char, Some(0x10ffff), 0xd800),
+        (PNode::Float(FloatTy::F32), Some(u128::from(u32::MAX)), 1 << 32),
+        (PNode::Ref(Mutbl::Not, b), None, 0),
+    ] {
+        let input = crate::must_ok(tys.intern_shared(node), "default parameter");
+        head.inputs = OwnedVec::from_slice_in(&[r, input, f, b], a());
+        head.param_defaults = OwnedVec::new_in(a());
+        head.default_scalars = OwnedVec::new_in(a());
+        let baseline = crate::must_ok(encode(&head), "required parameter");
+        let scalars = [None, Some(invalid), None, None];
+        head.param_defaults = OwnedVec::from_slice_in(&defaults, a());
+        head.default_scalars = OwnedVec::from_slice_in(&scalars, a());
+        check_corruption(&baseline, &head, &required, &tags(scalars), "a scalar default outside its parameter type");
+        if valid.is_some() {
+            head.default_scalars = OwnedVec::from_slice_in(&[None, valid, None, None], a());
+            let good = crate::must_ok(encode(&head), "scalar default");
+            let decoded = crate::must_ok(head_record::decode(&good, Some(text), &tys, a()), "read scalar default");
+            assert!(matches!(decoded.as_ref(), HeadRef::Fn { head, .. }
+                if head.default_scalars.as_slice() == [None, valid, None, None]));
+        }
+    }
+    // A match in the first range must not hide malformed later bounds.
+    let wrong = crate::must_ok(tys.intern_shared(PNode::ConstValue { ty: b, bits: 1 }), "bool bound");
+    head.param_defaults = OwnedVec::from_slice_in(&defaults, a());
+    head.default_scalars = OwnedVec::from_slice_in(&[None, Some(2), None, None], a());
+    let malformed: [&[_]; 4] = [&[], &[one, three, seven], &[one, three, seven, b], &[one, three, seven, wrong]];
+    for bounds in malformed {
+        let ranges = crate::must_ok(tys.intern_list_shared(bounds), "malformed ranges");
+        let input = crate::must_ok(tys.intern_shared(PNode::Pat(port, ranges)), "malformed refinement");
+        head.inputs = OwnedVec::from_slice_in(&[r, input, f, b], a());
+        assert!(matches!(encode(&head), Err(HeadRecordError::Shape { .. })));
+    }
+    head.inputs = OwnedVec::from_slice_in(&[r, r, f, b], a());
+    head.param_defaults = OwnedVec::new_in(a());
+    head.default_scalars = OwnedVec::new_in(a());
+
+    // Callable flag, two absent contracts, one move contract and a final absence.
+    let row = [1, 0, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0];
+    head.param_callables = OwnedVec::from_slice_in(&[None; 4], a());
+    refused(&head, &row, &[1, 0, 0, 0, 0], "an empty callable column");
+    head.param_callables = OwnedVec::from_slice_in(&[None, None, contract(EffectSet::FS), None], a());
+    let mut legacy = row;
+    crate::must_some(legacy.get_mut(5..7), "base effects").copy_from_slice(&EffectSet::FS.bits().to_le_bytes());
+    refused(&head, &row, &legacy, "callable effect row");
+    head.param_callables = OwnedVec::from_slice_in(&callables, a());
+
+    let views = |first: u16, second: u16| {
+        let mut marker = first.to_le_bytes().to_vec();
+        marker.extend_from_slice(&shared.to_bytes());
+        marker.extend_from_slice(&second.to_le_bytes());
+        marker
+    };
+    for (first, second) in [(0, 0), (1, 0), (0, 4)] {
+        head.param_views = OwnedVec::from_slice_in(&[(first, shared), (second, FieldView::EMPTY)], a());
+        refused(&head, &views(0, 1), &views(first, second), "a parameter view's input slot");
+    }
+}
+
 fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)]) -> CrateInput<'static> {
     CrateInput {
         name,
@@ -178,6 +366,174 @@ fn input(name: &'static str, root: &'static str, deps: &'static [(&'static str, 
         cfg: &[("target_pointer_width", Some("64")), ("target_arch", Some("aarch64"))],
         script: None,
     }
+}
+
+#[test]
+fn fresh_nested_variance_skips_the_lifetime_slot() {
+    const APP: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#[lang = "sized"] trait Sized {}
+struct Inner<'a, T> { marker: &'a u8, consume: fn(T) }
+struct Outer<'a, in T> { inner: Inner<'a, T> }
+"#;
+    let edition = edition::BlazeEdition::Blaze2026_11;
+    let mut krate = input("app", "/app/lib.rs", &[]);
+    krate.implicit = Implicit { std: StdIs::Bstd(edition), prelude: Prelude::Blaze(edition), proc_macro: false, entry: false };
+    let names = crate::must_ok(
+        resolve_crates(&[krate], Sysroot::default(), &Texts { app: APP, core: CORE }, &Serial, blaze_own::testing::bump()),
+        "resolve nested variance",
+    );
+    let item = |name: &str| {
+        let mut found = None;
+        assert!(NamesSource::each_item(&names, APP_AT, &mut |key, _| {
+            if NamesSource::name_of(&names, key) == Some(name) {
+                found = Some(key);
+            }
+        }));
+        crate::must_some(found, name)
+    };
+    let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+    let mut store = Store::new(Some(item("Sized")), &frame, a());
+    crate::must_ok(store.ensure(&names, &mut Keys::new_in(a()), Want::Adt(item("Outer"))), "contravariant T");
+    let inner = checker_of(item("Inner"));
+    assert_eq!(store.maps.adt_lifetimes.get(&inner), None);
+    assert_eq!(store.adt_declarations.get(&inner).map(|decl| decl.lifetimes), Some(1));
+}
+
+#[test]
+fn pointer_defaults_without_a_width_must_agree_on_both_targets() {
+    use blaze_typeck::{IntTy, PNode, UintTy};
+
+    let tys = crate::must_ok(crate::front2::rows::stable_tys(a()), "default type table");
+    let unsigned = crate::must_ok(tys.intern_shared(PNode::Uint(UintTy::Usize)), "usize");
+    let signed = crate::must_ok(tys.intern_shared(PNode::Int(IntTy::Isize)), "isize");
+    let validate = |input_ty, cfg: &'static [(&'static str, Option<&'static str>)], bits| {
+        let mut krate = input("app", "/app/lib.rs", &[]);
+        krate.cfg = cfg;
+        let texts = Texts { app: "#![feature(no_core)] #![no_core]", core: CORE };
+        let names = crate::must_ok(
+            resolve_crates(&[krate], Sysroot::default(), &texts, &Serial, blaze_own::testing::bump()),
+            "resolve cfg",
+        );
+        let module = crate::must_some(names.try_root(APP_AT), "app root");
+        let scalar = crate::must_ok(head_record::DefaultScalarType::new(tys.view(), input_ty), "pointer scalar");
+        head_record::validate_default_for_module(&names, module, scalar, bits)
+    };
+    let outside = Err("a scalar default outside its defining target's pointer width");
+    assert_eq!(validate(unsigned, &[], 1), Ok(()));
+    assert_eq!(validate(unsigned, &[], 0xffff_ffff), Ok(()));
+    assert_eq!(validate(unsigned, &[], 0x1_0000_0000), outside);
+    assert_eq!(validate(unsigned, &[("target_pointer_width", Some("16"))], 1), Err("invalid or unsupported `target_pointer_width` in crate cfg"));
+    assert_eq!(validate(unsigned, &[("target_pointer_width", Some("64"))], 0x1_0000_0000), Ok(()));
+    assert_eq!(validate(signed, &[], 1), Ok(()));
+    assert_eq!(validate(signed, &[], 0x7fff_ffff), Ok(()));
+    assert_eq!(validate(signed, &[], 0x8000_0000), outside);
+    assert_eq!(validate(signed, &[], 0xffff_ffff), outside);
+    assert_eq!(validate(signed, &[("target_pointer_width", Some("32"))], 0xffff_ffff), Ok(()));
+    assert_eq!(validate(signed, &[("target_pointer_width", Some("64"))], 0xffff_ffff), Ok(()));
+
+    let refined = |ty, lo, hi| {
+        let bounds = [lo, hi].map(|bits| crate::must_ok(tys.intern_shared(PNode::ConstValue { ty, bits }), "pointer bound"));
+        let ranges = crate::must_ok(tys.intern_list_shared(&bounds), "pointer range");
+        crate::must_ok(tys.intern_shared(PNode::Pat(ty, ranges)), "refined pointer integer")
+    };
+    let negative = refined(signed, u128::MAX - 1, u128::MAX);
+    let narrow = &[("target_pointer_width", Some("32"))];
+    let wide = &[("target_pointer_width", Some("64"))];
+    assert_eq!(validate(negative, narrow, u128::from(u32::MAX)), Ok(()));
+    assert_eq!(validate(negative, wide, u128::from(u32::MAX)), outside);
+    assert_eq!(validate(negative, wide, u128::from(u64::MAX)), Ok(()));
+    assert_eq!(validate(negative, narrow, 0), outside);
+    assert_eq!(validate(refined(signed, u128::MAX, 1), &[], 0), Ok(()));
+    assert_eq!(validate(refined(signed, u128::from(u32::MAX), u128::MAX - 1), &[], 0), outside);
+    let masked = u128::from(u32::MAX);
+    assert_eq!(validate(refined(signed, masked, masked), narrow, masked), Ok(()));
+    // All high bits set with a clear sign bit, or only some high bits set.
+    assert_eq!(validate(refined(signed, !masked, 1), narrow, 0), outside);
+    assert_eq!(validate(refined(signed, u128::from(u64::MAX), 1), narrow, 0), outside);
+    assert_eq!(validate(refined(unsigned, u128::MAX, 1), narrow, 0), outside);
+}
+
+#[test]
+fn anonymous_integer_expressions_require_suffixes_on_every_operand() {
+    use crate::front2::anon::self_typed;
+
+    let edition = parser::Edition::CURRENT;
+    assert!(self_typed(edition, "1u7 + 2u7 + 3u7"));
+    assert!(self_typed(edition, "1i7 + 2i7"));
+    assert!(!self_typed(edition, "1u7 + 2 + 3u7"));
+}
+
+#[test]
+fn compound_defaults_without_a_width_must_agree_on_both_targets() {
+    use crate::front2::project::{BodyRef, ProjectWorld};
+    use crate::refusal::SourceFile;
+
+    const APP: &str = r#"#![feature(no_core, lang_items)]
+#![no_core]
+#[lang = "sized"] trait Sized {}
+#[lang = "copy"] trait Copy {}
+impl Copy for usize {}
+impl Copy for isize {}
+impl Copy for u7 {}
+impl Copy for u8 {}
+impl Copy for i8 {}
+impl Copy for bool {}
+fn sum(n: usize = 1usize + 2usize) -> usize { n }
+fn sum_seven(x: u7 = 1u7 + 2u7 + 3u7) -> u7 { x }
+fn shift(n: usize = 1usize >> 32) -> usize { n }
+fn masked(n: usize = 4294967296usize & 0usize) -> usize { n }
+fn signed(n: isize = 2147483648isize & 0isize) -> isize { n }
+fn byte(n: u8 = 256u8 & 0u8) -> u8 { n }
+fn signed_byte(n: i8 = 128i8 & 0i8) -> i8 { n }
+fn minimum(n: i8 = (-128i8 & 0i8) + 0i8) -> i8 { n }
+fn masked_min(n: i8 = (-(128i8) & 0i8) + 0i8) -> i8 { n }
+fn paren_min(n: i8 = -(128i8)) -> i8 { n }
+fn nested_min(n: i8 = -((128i8)) & 0i8) -> i8 { n }
+fn paren_over(n: i8 = -(128i8 & 0i8)) -> i8 { n }
+fn seven(n: u8 = match 1u7 { 1u7 => 1, _rest => 0 }) -> u8 { n }
+fn seven_over(n: u8 = match 128u7 { 0u7 => 1, _rest => 0 }) -> u8 { n }
+fn pattern(n: u8 = match 0u8 { 256u8 => 1, _rest => 0 }) -> u8 { n }
+fn negative(n: u8 = match 0i8 { -129i8 => 1, _rest => 0 }) -> u8 { n }
+fn bounds(n: u8 = match 0i8 { -128i8..=127i8 => 1, _rest => 0 }) -> u8 { n }
+fn low(n: u8 = match 0i8 { -129..=0 => 1, _rest => 0 }) -> u8 { n }
+fn high(n: u8 = match 0u7 { 0..=128u7 => 1, _rest => 0 }) -> u8 { n }
+fn pointer_pat(n: u8 = match 0usize { 4294967296usize => 1, _rest => 0 }) -> u8 { n }
+fn nested(n: usize = (1usize + 2usize) + 3usize) -> usize { n }
+fn differs(b: bool = !0usize == 0xffff_ffffusize) -> bool { b }
+"#;
+    let edition = edition::BlazeEdition::Blaze2026_11;
+    let check = |cfg: &'static [(&'static str, Option<&'static str>)], wide, differs| {
+        let mut krate = input("app", "/app/lib.rs", &[]);
+        krate.implicit = Implicit { std: StdIs::Bstd(edition), prelude: Prelude::Blaze(edition), proc_macro: false, entry: false };
+        krate.cfg = cfg;
+        let names = crate::must_ok(
+            resolve_crates(&[krate], Sysroot::default(), &Texts { app: APP, core: CORE }, &Serial, blaze_own::testing::bump()),
+            "resolve defaults",
+        );
+        let frame = crate::must_ok(blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer), "checker frame");
+        let file = crate::must_some(names.try_krate(APP_AT).and_then(|app| app.files.first()), "app source");
+        let files = [SourceFile { path: file.shown, text: APP }];
+        let mut world = crate::must_ok(ProjectWorld::new(&names, &frame, &files, a()), "front2");
+        let bodies = world.bodies(a());
+        for (name, valid) in [
+            ("sum", true), ("sum_seven", true), ("nested", true), ("shift", wide), ("differs", differs),
+            ("masked", wide), ("signed", wide), ("byte", false), ("signed_byte", false), ("minimum", true),
+            ("masked_min", true), ("paren_min", true), ("nested_min", true), ("paren_over", false),
+            ("seven", true), ("seven_over", false), ("pattern", false), ("negative", false),
+            ("bounds", true), ("low", false), ("high", false), ("pointer_pat", wide),
+        ] {
+            let body = bodies.iter().find_map(|&(body, _)| {
+                let BodyRef::Free(key) = body else { return None };
+                (names.item_text(key)?.name == Some(name)).then_some(body)
+            });
+            let verdict = world.check(crate::must_some(body, name), a());
+            assert_eq!(verdict.is_clean(), valid, "{name} {cfg:?}: {verdict:?}");
+        }
+    };
+    check(&[], false, false);
+    check(&[("target_pointer_width", Some("32")), ("target_arch", Some("arm"))], false, true);
+    check(&[("target_pointer_width", Some("64")), ("target_arch", Some("aarch64"))], true, true);
 }
 
 /// The names source a body job reads: each crate's records.
@@ -1327,7 +1683,7 @@ pub fn unmade(x: &u8) -> &u8 { x }
             if let HeadAt::Fn(_) = at { names.seeded_text_of(lib).map(|t| t.text) } else { None }
         };
         let heads = import_with_opaque_origins(names, &Keys::new_in(a()), &old, &frozen, &mut text_of, a(), a()).unwrap_or_else(|e| panic!("import `{name}`: {e}"));
-        old.file_heads(w, heads.into_items()).unwrap_or_else(|e| panic!("file `{name}`'s heads alone: {e:?}"));
+        old.file_heads(names, w, heads.into_items()).unwrap_or_else(|e| panic!("file `{name}`'s heads alone: {e:?}"));
         assert_eq!(old.regions.unread(k).why, UnreadWhy::NoHead, "CONTROL: the heads alone already carried `{name}`'s refusal, so the recorded regions were not the cause");
     }
 }

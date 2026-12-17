@@ -751,6 +751,8 @@ pub struct Body<'n> {
     /// The body's lowering: its view spells the body's names ([`Spelling::of`]).
     pub lowered: ZirBody<'static, 'n>,
     pub typeck: blaze_typeck::zir::Guarded<'static, TypeckBody>,
+    /// Original expression IDs for checked calls and executable call lookups.
+    pub(super) call_plans: Option<blaze_own::Box<super::borrows::CallArguments<'static>, Alloc<'static>>>,
     /// The body's own types (closures, futures, holes, written types the records' table
     /// lacked), numbered after the records' table (`Store::tys`) as it stood when the body was
     /// lowered: read with it, `tys.view(&store.tys)`. A record is answered from `Store::tys`
@@ -1058,7 +1060,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         let at = view.expr_range(len)?;
         let range = view.site(at)?;
         let text = view.text_at(at)?.trim();
-        self.builder.array_len(&self.scope_env(), text, range).map_err(|why| {
+        self.builder.array_len(&self.scope_env(), text, range, self.mark_alloc).map_err(|why| {
             self.failed = Some(why);
             Refused::Form { what: "an array repeat length", range }
         })
@@ -3119,7 +3121,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     }
 
     drop(view);
-    Ok(Body { item, owner, module, lowered, typeck, tys, params, self_, traits, blocks, type_misses, expanded_text: None, param_subst: None })
+    Ok(Body { item, owner, module, lowered, typeck, call_plans: None, tys, params, self_, traits, blocks, type_misses, expanded_text: None, param_subst: None })
 }
 
 /// Records the field name spellings of every structural record literal and record pattern in
