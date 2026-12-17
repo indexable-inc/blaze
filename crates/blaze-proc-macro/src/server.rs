@@ -1486,7 +1486,7 @@ mod tests {
         assert_eq!(server.sym_text(sym), "e\u{301}");
         assert_eq!(server.sym_text(suffix), "é");
         for (span, expected) in [(ident, "r#cafe\u{301}"), (literal, "\"e\u{301}\"e\u{301}")] {
-            let mut request = GuardedVec::from_slice_in(&[Method::SpanSourceText as u8], Alloc::global());
+            let mut request = GuardedVec::from_slice_in(&[Method::SpanSourceText.tag()], Alloc::global());
             Writer { out: &mut request }.handle(span);
             let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).unwrap();
@@ -1495,7 +1495,7 @@ mod tests {
             assert!(r.some().unwrap());
             assert_eq!(r.str().unwrap(), expected);
         }
-        let mut request = GuardedVec::from_slice_in(&[Method::LiteralFromStr as u8], Alloc::global());
+        let mut request = GuardedVec::from_slice_in(&[Method::LiteralFromStr.tag()], Alloc::global());
         Writer { out: &mut request }.str("\"e\u{301}\"e\u{301}");
         let mut reply = GuardedVec::new_in(Alloc::global());
         server.dispatch(&request, &mut reply).unwrap();
@@ -1515,7 +1515,7 @@ mod tests {
 
         let (mut server, _) = start_server("", ProcKind::FnLike);
         for (src, expected) in [("cafe\u{301}", "café"), ("각", "각"), ("a\u{305}\u{301}", "a\u{305}\u{301}")] {
-            let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent as u8], Alloc::global());
+            let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent.tag()], Alloc::global());
             Writer { out: &mut request }.str(src);
             let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).unwrap();
@@ -1526,7 +1526,7 @@ mod tests {
             assert!(r.is_empty());
         }
         for invalid in ["", "\u{301}e", "a b", "r#é", "x🦀"] {
-            let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent as u8], Alloc::global());
+            let mut request = GuardedVec::from_slice_in(&[Method::SymbolNormalizeAndValidateIdent.tag()], Alloc::global());
             Writer { out: &mut request }.str(invalid);
             let mut reply = GuardedVec::new_in(Alloc::global());
             server.dispatch(&request, &mut reply).unwrap();
@@ -1540,7 +1540,7 @@ mod tests {
         use crate::wire::{Malformed, Writer};
 
         let (mut server, _) = start_server("", ProcKind::FnLike);
-        let mut request = GuardedVec::from_slice_in(&[Method::TsFromTokenTree as u8], Alloc::global());
+        let mut request = GuardedVec::from_slice_in(&[Method::TsFromTokenTree.tag()], Alloc::global());
         let mut w = Writer { out: &mut request };
         w.u8(2);
         w.str("gen");
@@ -1551,7 +1551,7 @@ mod tests {
             Err(super::ServerError::Malformed { method: Some(Method::TsFromTokenTree), what: Malformed::Tag(_, 2) })
         ));
         for tag in [0, 1] {
-            let mut request = GuardedVec::from_slice_in(&[Method::TsFromTokenTree as u8], Alloc::global());
+            let mut request = GuardedVec::from_slice_in(&[Method::TsFromTokenTree.tag()], Alloc::global());
             let mut w = Writer { out: &mut request };
             w.u8(2);
             w.str("k#gen");
@@ -1583,7 +1583,7 @@ mod tests {
         let copy = server.input.clone();
         assert!(server.hold(copy).is_err());
         assert_eq!(server.tokens, 1);
-        let mut request = GuardedVec::from_slice_in(&[Method::TsExpandExpr as u8], Alloc::global());
+        let mut request = GuardedVec::from_slice_in(&[Method::TsExpandExpr.tag()], Alloc::global());
         crate::wire::Writer { out: &mut request }.handle(2);
         assert!(matches!(server.dispatch(&request, &mut GuardedVec::new_in(Alloc::global())), Err(super::ServerError::NoSuchStream { handle: 2, .. })));
     }
@@ -1635,12 +1635,12 @@ mod tests {
         use super::{Place, Side, Source};
 
         let depth = 2000u32;
-        let src = format!("{}x{}", "(".repeat(depth as usize), ")".repeat(depth as usize));
+        let src = format!("{}x{}", "(".repeat(crate::wide(depth)), ")".repeat(crate::wide(depth)));
         let (server, _) = start_server(&src, ProcKind::FnLike);
-        let place = |id: SpanId| server.spans[id as usize - 1].place;
+        let place = |id: SpanId| server.spans[crate::wide(id) - 1].place;
         for lo in 0..depth {
             let hi = 2 * depth - lo;
-            let Tok::Open { open, close, entire, .. } = server.input[lo as usize] else {
+            let Tok::Open { open, close, entire, .. } = server.input[crate::wide(lo)] else {
                 panic!("missing opener at {lo}");
             };
             assert_eq!(place(open), Place::token(Source::Input, lo));
@@ -1655,7 +1655,7 @@ mod tests {
         use crate::wire::{Reader, Writer};
 
         fn ask(server: &mut Server, method: Method, spans: &[SpanId]) -> GuardedVec<'static, u8> {
-            let mut request = GuardedVec::from_slice_in(&[method as u8], Alloc::global());
+            let mut request = GuardedVec::from_slice_in(&[method.tag()], Alloc::global());
             for &span in spans {
                 Writer { out: &mut request }.handle(span);
             }
@@ -1692,7 +1692,7 @@ mod tests {
             assert_eq!(Reader::new(&reply[1..]).str().unwrap(), "src/lib.rs");
         }
         let joined = handle(&mut server, Method::SpanJoin, &[end, start]);
-        assert_eq!(server.spans[joined as usize - 1], server.spans[resolved as usize - 1]);
+        assert_eq!(server.spans[crate::wide(joined) - 1], server.spans[crate::wide(resolved) - 1]);
         assert_eq!(source_text(&mut server, joined), "(α)");
         let left = handle(&mut server, Method::SpanEnd, &[open]);
         let right = handle(&mut server, Method::SpanStart, &[close]);
@@ -1703,7 +1703,7 @@ mod tests {
     fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {
         let (mut server, alloc) = start_server("input", ProcKind::FnLike);
         let sym = server.sym(text).expect("the literal text fits");
-        let span = server.spans.len() as SpanId;
+        let span = SpanId::try_from(server.spans.len()).expect("span count fits a handle");
         let stream = GuardedVec::from_slice_in(&[Tok::Literal { kind, sym, suffix: None, span }], alloc);
         let handle = server.hold(stream).expect("the output stream is held");
         server.produce(Some(handle), None, Reads::new_in(alloc), alloc).expect("the output is produced").tokens
@@ -1733,7 +1733,7 @@ mod tests {
         let call = ProcCall { kind, input, attr_args: None, file, call_path };
         let mut run_input = GuardedVec::new_in(Alloc::global());
         let mut server = Server::new(Edition::E2021, ServerLimits::STANDARD, &call, Alloc::global(), &mut run_input).expect("the server starts");
-        let mut request = GuardedVec::from_slice_in(&[method as u8], Alloc::global());
+        let mut request = GuardedVec::from_slice_in(&[method.tag()], Alloc::global());
         crate::wire::Writer { out: &mut request }.handle(pick(&server));
         let mut reply = GuardedVec::new_in(Alloc::global());
         let answered = server.dispatch(&request, &mut reply).map(|()| {

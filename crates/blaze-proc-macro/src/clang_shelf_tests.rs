@@ -248,7 +248,7 @@ fn sha256_mismatch_rejects_before_unpack_and_leaves_no_partial_dir() {
                 expected_size,
                 got_size,
                 ..
-            } if expected_size == expected_archive.len() as u64 && got_size == tampered.len() as u64
+            } if expected_size == u64::try_from(expected_archive.len()).expect("archive length") && got_size == u64::try_from(tampered.len()).expect("archive length")
         ),
         "unexpected error: {err}"
     );
@@ -490,7 +490,7 @@ fn real_tar_xz_fetch_verify_atomic_unpack_and_idempotent_second_call() {
 
     assert_eq!(
         outcome,
-        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: archive_bytes.len() as u64 }
+        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).expect("archive length") }
     );
     assert_eq!(fetcher.calls, 1);
     assert_eq!(shelf_complete(Path::new(&paths.dir), Sysroot::MacosSdk), Ok(()));
@@ -808,7 +808,7 @@ fn linux_tar_xz_extracts_versioned_libclang_symlink_chain_cleanly() {
 
         assert_eq!(
             outcome,
-            EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: archive_bytes.len() as u64 }
+            EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).expect("archive length") }
         );
         let shelf_dir = Path::new(&paths.dir);
         assert_eq!(shelf_complete(shelf_dir, Sysroot::LinuxHost), Ok(()));
@@ -903,7 +903,7 @@ fn literal_unpacker_resolves_multihop_libclang_symlink_chain() {
 
     assert_eq!(
         outcome,
-        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: archive_bytes.len() as u64 }
+        EnsureOutcome::Fetched { shelf_dir: paths.dir.clone(), bytes: u64::try_from(archive_bytes.len()).expect("archive length") }
     );
     // Initial extract + 2 symlink hops (`libclang.so.23.1`, then `libclang.so.23.1.4`).
     assert_eq!(unpacker.calls, 3, "expected 1 initial unpack + 2 symlink resolution hops");

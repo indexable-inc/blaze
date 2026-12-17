@@ -129,7 +129,7 @@ fn record(source: [u8; 20], files: &[(&str, Mode, &[u8])]) -> Vec<u8> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut digest = [0u8; 32];
     digest[..20].copy_from_slice(&source);
-    let total: u64 = files.iter().map(|(_, _, bytes)| bytes.len() as u64).sum();
+    let total: u64 = files.iter().map(|(_, _, bytes)| u64::try_from(bytes.len()).expect("file length")).sum();
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
     let mut builder = Builder::new(Kind::Git, digest, limits, total, alloc).expect("a builder");
     for &(path, mode, bytes) in files {

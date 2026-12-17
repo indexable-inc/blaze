@@ -183,54 +183,37 @@ const fn attr_export(name: &'static str, helpers: &'static [&'static str]) -> Pa
 }
 
 struct PatchCatalog {
+    names: &'static [&'static str],
     exports: &'static [PatchedExport],
     unpatched_derives: &'static [&'static str],
     unpatched_attrs: &'static [&'static str],
 }
 
-macro_rules! patch_catalog {
-    ($($first:literal $(| $alias:literal)* => ($exports:expr, $unpatched:expr $(, $attrs:expr)?)),* $(,)?) => {
-        /// Canonical names shipped in the comptime patch registry.
-        pub const SUPPORTED_CRATES: &[&str] = &[$($first, $($alias,)*)*];
-
-        fn catalog(normalized: &str) -> Option<&'static PatchCatalog> {
-            let registered = registry_entry(PatchKind::ProcMacro, normalized)?;
-            if registered.crate_name == IDENTITY_CRATE && normalized != IDENTITY_CRATE {
-                return None;
-            }
-            match registered.crate_name {
-                $($first $(| $alias)* => {
-                    const ENTRY: PatchCatalog = PatchCatalog {
-                        exports: $exports,
-                        unpatched_derives: $unpatched,
-                        unpatched_attrs: patch_catalog!(@attrs $($attrs)?),
-                    };
-                    Some(&ENTRY)
-                },)*
-                _ => None,
-            }
-        }
-    };
-    (@attrs) => { &[] };
-    (@attrs $attrs:expr) => { $attrs };
+const fn patch(
+    names: &'static [&'static str],
+    exports: &'static [PatchedExport],
+    unpatched_derives: &'static [&'static str],
+    unpatched_attrs: &'static [&'static str],
+) -> PatchCatalog {
+    PatchCatalog { names, exports, unpatched_derives, unpatched_attrs }
 }
 
-patch_catalog! {
-    "serde_derive" => (&[
+const CATALOGS: &[PatchCatalog] = &[
+    patch(&["serde_derive"], &[
         derive_export("Serialize", &["serde"]),
         derive_export("Deserialize", &["serde"]),
-    ], &[]),
-    "thiserror-impl" | "thiserror_impl" => (&[
+    ], &[], &[]),
+    patch(&["thiserror-impl", "thiserror_impl"], &[
         derive_export("Error", &["error", "from", "source", "backtrace"]),
-    ], &[]),
-    "bytemuck_derive" => (&[
+    ], &[], &[]),
+    patch(&["bytemuck_derive"], &[
         derive_export("Zeroable", &["bytemuck"]),
         derive_export("Pod", &["bytemuck"]),
         derive_export("NoUninit", &["bytemuck"]),
         derive_export("AnyBitPattern", &["bytemuck"]),
         derive_export("TransparentWrapper", &["bytemuck"]),
-    ], &["CheckedBitPattern", "Contiguous", "ByteEq", "ByteHash"]),
-    "derive_more" | "derive_more_impl" => (&[
+    ], &["CheckedBitPattern", "Contiguous", "ByteEq", "ByteHash"], &[]),
+    patch(&["derive_more", "derive_more_impl"], &[
         derive_export("From", &["from"]),
         derive_export("Into", &["into"]),
         derive_export("Deref", &["deref"]),
@@ -249,8 +232,8 @@ patch_catalog! {
         "Error", "FromStr", "Index", "IndexMut", "IntoIterator", "Mul", "Div", "Rem",
         "Shr", "Shl", "MulAssign", "DivAssign", "RemAssign", "ShrAssign", "ShlAssign",
         "Not", "Neg", "Sum", "Product", "TryFrom", "TryInto", "TryUnwrap", "Unwrap",
-    ]),
-    "strum_macros" => (&[
+    ], &[]),
+    patch(&["strum_macros"], &[
         derive_export("AsRefStr", &["strum"]),
         derive_export("IntoStaticStr", &["strum"]),
         derive_export("EnumCount", &["strum"]),
@@ -263,36 +246,67 @@ patch_catalog! {
         "EnumVariantNames", "EnumMessage", "EnumProperty",
         "EnumDiscriminants", "VariantArray", "AsStaticStr",
         "ToString", "EnumIs", "EnumTryAs", "EnumTable",
-    ]),
-    "clap_derive" => (&[
+    ], &[]),
+    patch(&["clap_derive"], &[
         derive_export("ValueEnum", &["value", "clap"]),
         derive_export("Parser", &["command", "arg", "group", "clap", "structopt"]),
         derive_export("Subcommand", &["command", "arg", "group", "clap"]),
         derive_export("Args", &["command", "arg", "group", "clap"]),
-    ], &[]),
-    "tokio-macros" | "tokio_macros" => (&[
+    ], &[], &[]),
+    patch(&["tokio-macros", "tokio_macros"], &[
         attr_export("main", &[]), attr_export("test", &[]),
         attr_export("main_rt", &[]), attr_export("test_rt", &[]),
     ], &[], &["main_fail", "test_fail", "select_priv_declare_output_enum", "select_priv_clean_pattern"]),
-    "zerocopy-derive" | "zerocopy_derive" => (&[
+    patch(&["zerocopy-derive", "zerocopy_derive"], &[
         derive_export("FromBytes", &["zerocopy"]),
         derive_export("IntoBytes", &["zerocopy"]),
         derive_export("Immutable", &["zerocopy"]),
         derive_export("KnownLayout", &["zerocopy"]),
         derive_export("Unaligned", &["zerocopy"]),
-    ], &["TryFromBytes", "FromZeros", "ByteEq", "ByteHash", "SplitAt"]),
-    "num_enum_derive" => (&[
+    ], &["TryFromBytes", "FromZeros", "ByteEq", "ByteHash", "SplitAt"], &[]),
+    patch(&["num_enum_derive"], &[
         derive_export("TryFromPrimitive", &["num_enum"]),
         derive_export("IntoPrimitive", &["num_enum"]),
         derive_export("FromPrimitive", &["num_enum", "default"]),
-    ], &["UnsafeFromPrimitive", "Default"]),
-    "multiversion_no_op" => (&[attr_export("multiversion", &[])], &[]),
-    "tracing-attributes" | "tracing_attributes" => (&[attr_export("instrument", &[])], &[]),
-    "async-trait" | "async_trait" => (&[attr_export("async_trait", &[])], &[]),
-    "pin-project-internal" | "pin_project_internal" => (
+    ], &["UnsafeFromPrimitive", "Default"], &[]),
+    patch(&[IDENTITY_CRATE], &[attr_export("multiversion", &[])], &[], &[]),
+    patch(&["tracing-attributes", "tracing_attributes"], &[attr_export("instrument", &[])], &[], &[]),
+    patch(&["async-trait", "async_trait"], &[attr_export("async_trait", &[])], &[], &[]),
+    patch(&["pin-project-internal", "pin_project_internal"],
         &[attr_export("pin_project", &["pin"])], &[], &["pinned_drop"]
     ),
-    "paste" => (&[PatchedExport { kind: ProcKind::FnLike, name: "paste", helpers: &[] }], &[]),
+    patch(&["paste"], &[PatchedExport { kind: ProcKind::FnLike, name: "paste", helpers: &[] }], &[], &[]),
+];
+
+/// Canonical names and aliases in catalog order.
+pub const SUPPORTED_CRATES: &[&str] = &{
+    const COUNT: usize = {
+        let mut count = 0;
+        let mut entries = CATALOGS;
+        while let [entry, rest @ ..] = entries {
+            count += entry.names.len();
+            entries = rest;
+        }
+        count
+    };
+    let mut names = [""; COUNT];
+    let mut remaining: &mut [&str] = &mut names;
+    let mut entries = CATALOGS;
+    while let [entry, rest @ ..] = entries {
+        let (group, tail) = remaining.split_at_mut(entry.names.len());
+        group.copy_from_slice(entry.names);
+        remaining = tail;
+        entries = rest;
+    }
+    names
+};
+
+fn catalog(normalized: &str) -> Option<&'static PatchCatalog> {
+    let registered = registry_entry(PatchKind::ProcMacro, normalized)?;
+    if registered.crate_name == IDENTITY_CRATE && normalized != IDENTITY_CRATE {
+        return None;
+    }
+    CATALOGS.iter().find(|entry| entry.names.contains(&registered.crate_name))
 }
 
 /// Exports implemented by the canonical patch registry.

@@ -48,7 +48,7 @@ fn list(k: u32) -> Vec<u8> {
         n => {
             let subject = if n == 1 { "env:ONE" } else { "env:OTHER" };
             out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&(subject.len() as u32).to_le_bytes());
+            out.extend_from_slice(&u32::try_from(subject.len()).expect("subject length").to_le_bytes());
             out.extend_from_slice(subject.as_bytes());
             out.push(0);
         }
@@ -58,7 +58,8 @@ fn list(k: u32) -> Vec<u8> {
 
 /// Key `k`'s one answer (rule 21): from empty to past two sectors, so a cut can tear a table.
 fn answer(k: u32) -> Vec<u8> {
-    loose((0..(k as usize * 131) % 1400).map(|i| (k as usize * 7 + i * 13 + 1) as u8).collect())
+    let k = usize::try_from(k).expect("test key fits usize");
+    loose((0..(k * 131) % 1400).map(|i| (k * 7 + i * 13 + 1).to_le_bytes()[0]).collect())
 }
 
 /// A loose answer ([`super::answer_into`]'s form) that holds `payload`: no token, no
@@ -67,7 +68,7 @@ fn loose(payload: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 12);
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(payload.len()).expect("payload length").to_le_bytes());
     out.extend_from_slice(&payload);
     out
 }
@@ -119,7 +120,7 @@ fn program(io: &Io, plant: RecordPlant, cuts: bool) -> Result<(), RecordError> {
     assert!(third.keep(&store, &[])? == Kept::Nothing, "table oracle: a keep with no new row wrote");
     let fourth = opened(&store, cuts)?;
     // Oracle (2). A power cut does not return here: the program is killed and started again.
-    assert!(fourth.table().len() == KEYS as usize, "table oracle: a kept table holds {} of {KEYS} rows", fourth.table().len());
+    assert!(fourth.table().len() == usize::try_from(KEYS).expect("key count"), "table oracle: a kept table holds {} of {KEYS} rows", fourth.table().len());
     Ok(())
 }
 
@@ -199,7 +200,8 @@ fn store_on_disk(name: &str, plant: RecordPlant) -> (std::path::PathBuf, DirStor
 
 /// Row `k` of the large table: 1.6 MB that no other row holds.
 fn large_answer(k: u32) -> Vec<u8> {
-    loose((0..LARGE_ANSWER).map(|i| (i as u32).wrapping_mul(2_654_435_761).wrapping_add(k.wrapping_mul(40_503)).to_le_bytes()[1]).collect())
+    let len = u32::try_from(LARGE_ANSWER).expect("large answer length");
+    loose((0..len).map(|i| i.wrapping_mul(2_654_435_761).wrapping_add(k.wrapping_mul(40_503)).to_le_bytes()[1]).collect())
 }
 
 const LARGE_ROWS: u32 = 72;
@@ -233,7 +235,7 @@ fn large_table(name: &str, plant: RecordPlant) -> Result<(usize, usize), RecordE
 #[test]
 fn a_table_of_a_hundred_megabytes_is_kept_and_read_back() {
     let (bytes, rows) = large_table("large", RecordPlant::None).unwrap_or_else(|error| panic!("{error}"));
-    assert!(bytes > 100 << 20 && rows == LARGE_ROWS as usize, "{bytes} bytes, {rows} rows");
+    assert!(bytes > 100 << 20 && rows == usize::try_from(LARGE_ROWS).expect("row count"), "{bytes} bytes, {rows} rows");
     std::println!("large table: {rows} rows, {bytes} bytes kept and read back");
 }
 
@@ -255,7 +257,7 @@ fn a_table_is_a_function_of_its_rows_and_finds_each_by_its_key() {
     let bytes = body(&forward);
     assert!(bytes == body(&backward), "two orders of arrival wrote two tables");
     let table = Table::of(Whole { body: bytes.clone() }).unwrap_or_else(|what| panic!("its own body is no table: {what}"));
-    assert_eq!(table.len(), KEYS as usize);
+    assert_eq!(table.len(), usize::try_from(KEYS).expect("key count"));
     assert_eq!(table.lists, 3, "the keys' three distinct read lists, each once");
     for k in 0..KEYS {
         let found = table.rows_of(&key(k));

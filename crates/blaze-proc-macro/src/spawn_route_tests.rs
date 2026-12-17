@@ -33,15 +33,15 @@ const LIMITS: RunLimits = RunLimits { fuel: 1 << 26, memory: 16 << 20, out_dir_b
 pub(crate) fn shim(argv: &[&str], env_clear: bool, env_ops: &[(bool, &str, &str)], cwd: Option<&str>, stdin: &[u8], modes: [u8; 2]) -> Vec<u8> {
     let mut out = Vec::new();
     let put = |out: &mut Vec<u8>, bytes: &[u8]| {
-        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(bytes.len()).expect("shim field length").to_le_bytes());
         out.extend_from_slice(bytes);
     };
-    out.extend_from_slice(&(argv.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(argv.len()).expect("shim argument count").to_le_bytes());
     for arg in argv {
         put(&mut out, arg.as_bytes());
     }
     out.push(u8::from(env_clear));
-    out.extend_from_slice(&(env_ops.len() as u32).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(env_ops.len()).expect("shim environment operation count").to_le_bytes());
     for (set, name, value) in env_ops {
         out.push(u8::from(*set));
         put(&mut out, name.as_bytes());

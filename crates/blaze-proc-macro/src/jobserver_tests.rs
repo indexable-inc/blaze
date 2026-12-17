@@ -20,7 +20,7 @@ fn work(name: &str) -> std::string::String {
 
 /// A client as the `jobserver` crate opens `fifo:PATH`: read and write.
 fn client(path: &str) -> std::fs::File {
-    let nonblock = blaze_sys::posix::io::OpenFlags::NONBLOCK.bits() as core::ffi::c_int;
+    let nonblock = i32::try_from(blaze_sys::posix::io::OpenFlags::NONBLOCK.bits()).expect("O_NONBLOCK fits c_int");
     OpenOptions::new().read(true).write(true).custom_flags(nonblock).open(path).expect("the fifo opens as a client")
 }
 

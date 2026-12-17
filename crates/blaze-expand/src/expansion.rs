@@ -504,7 +504,8 @@ pub enum ProcLevel {
 }
 
 impl ProcLevel {
-    pub(crate) fn byte(self) -> u8 {
+    /// The diagnostic tag shared by expansion records and the proc-macro bridge.
+    pub fn byte(self) -> u8 {
         match self {
             ProcLevel::Error => 0,
             ProcLevel::Warning => 1,
@@ -513,7 +514,7 @@ impl ProcLevel {
         }
     }
 
-    pub(crate) fn from_byte(byte: u8) -> Option<ProcLevel> {
+    pub fn from_byte(byte: u8) -> Option<ProcLevel> {
         Some(match byte {
             0 => ProcLevel::Error,
             1 => ProcLevel::Warning,

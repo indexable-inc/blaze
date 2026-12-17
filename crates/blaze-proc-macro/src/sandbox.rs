@@ -1308,9 +1308,8 @@ impl System for Sandbox {
 
 #[cfg(test)]
 mod seen_tests {
-    use super::{Arc, Files, ListedBytes, Package, Path, PathBuf, Sandbox};
+    use super::{Arc, Files, ListedBytes, Package, Path, PathBuf, Sandbox, ScriptRoot};
     use crate::package_env::PackageEnv;
-    use crate::script_sandbox::ScriptRoot;
 
     fn wrap(pkg: Package) -> Sandbox {
         Sandbox::new(Arc::new(pkg))
@@ -1460,9 +1459,8 @@ mod dir_fd_tests {
 
     #[cfg(unix)]
     use super::{OsStr, OsStrExt};
-    use super::{Arc, Files, ListedBytes, Package, PathBuf, RIGHT_PATH_FILESTAT_GET, RIGHT_PATH_OPEN, Sandbox, answer_now, fs};
+    use super::{Arc, Files, ListedBytes, Package, PathBuf, RIGHT_PATH_FILESTAT_GET, RIGHT_PATH_OPEN, Sandbox, ScriptRoot, answer_now, fs};
     use crate::package_env::PackageEnv;
-    use crate::script_sandbox::ScriptRoot;
 
     const RIGHT_FD_READ: u64 = 1 << 1;
     const RIGHT_FD_READDIR: u64 = 1 << 14;
@@ -1671,7 +1669,7 @@ mod dir_fd_tests {
         // Child file: path_stat + open relative to dir_fd
         let a_stat = sandbox.path_stat(dir_fd, b"a.rs", false).expect("not stopped").expect("a.rs stat");
         assert_eq!(a_stat.filetype, Filetype::RegularFile);
-        assert_eq!(a_stat.size, b"pub fn a() {}\n".len() as u64);
+        assert_eq!(a_stat.size, u64::try_from(b"pub fn a() {}\n".len()).expect("file length"));
         let a_fd = sandbox.open(dir_fd, b"a.rs", READ_ONLY).expect("not stopped").expect("a.rs open");
         assert_eq!(read_all(&mut sandbox, a_fd).as_slice(), b"pub fn a() {}\n");
 
@@ -1688,7 +1686,7 @@ mod dir_fd_tests {
         let deep_fd = sandbox.open(sub_fd, b"deep", READ_ONLY).expect("not stopped").expect("deep open");
         let c_stat = sandbox.path_stat(deep_fd, b"c.rs", true).expect("not stopped").expect("c.rs stat");
         assert_eq!(c_stat.filetype, Filetype::RegularFile);
-        assert_eq!(c_stat.size, b"pub fn c() {}\n".len() as u64);
+        assert_eq!(c_stat.size, u64::try_from(b"pub fn c() {}\n".len()).expect("file length"));
         let c_fd = sandbox.open(deep_fd, b"c.rs", READ_ONLY).expect("not stopped").expect("c.rs open");
         assert_eq!(read_all(&mut sandbox, c_fd).as_slice(), b"pub fn c() {}\n");
 
@@ -1885,7 +1883,7 @@ mod dir_fd_tests {
             let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
             let lstat = sandbox.path_stat(dir_fd, b"escape", false).expect("lstat does not dereference target").expect("symlink exists");
             assert_eq!(lstat.filetype, Filetype::SymbolicLink);
-            assert_eq!(lstat.size, b"../../../../outside/secret.txt".len() as u64, "WASI lstat size is target pathname byte length");
+            assert_eq!(lstat.size, u64::try_from(b"../../../../outside/secret.txt".len()).expect("target length"), "WASI lstat size is target pathname byte length");
 
             let (_pkg, mut sandbox) = member_sandbox(&tree);
             let dir_fd = sandbox.open(ROOT_FD, b"/workspace/crates/m/parts", READ_ONLY).expect("not stopped").expect("dir");
@@ -2266,7 +2264,7 @@ mod dir_fd_tests {
 
         let st1 = sandbox.path_stat(dir_fd, b"var_link", false).expect("not stopped").expect("lstat short");
         assert_eq!(st1.filetype, Filetype::SymbolicLink);
-        assert_eq!(st1.size, b"sub".len() as u64);
+        assert_eq!(st1.size, u64::try_from(b"sub".len()).expect("target length"));
 
         let read = sandbox.reads.iter().find(|r| r.subject == "lstat:crates/m/parts/var_link").expect("lstat read").clone();
         assert_eq!(answer_now(&pkg, &read.subject), Ok(read.digest));
@@ -2276,7 +2274,7 @@ mod dir_fd_tests {
         symlink("sub/deep", parts.join("var_link")).expect("longer symlink");
         let st2 = sandbox.path_stat(dir_fd, b"var_link", false).expect("not stopped").expect("lstat long");
         assert_eq!(st2.filetype, Filetype::SymbolicLink);
-        assert_eq!(st2.size, b"sub/deep".len() as u64);
+        assert_eq!(st2.size, u64::try_from(b"sub/deep".len()).expect("target length"));
         assert_ne!(answer_now(&pkg, &read.subject), Ok(read.digest), "lstat digest must change when symlink target length changes");
     }
 
@@ -2522,7 +2520,7 @@ mod dir_fd_tests {
         let st_a = sb_a.path_stat(fd_a, b"abs_link", false).expect("not stopped").expect("lstat a");
         let st_b = sb_b.path_stat(fd_b, b"abs_link", false).expect("not stopped").expect("lstat b");
         assert_eq!(st_a.filetype, Filetype::SymbolicLink);
-        assert_eq!(st_a.size, b"/workspace/crates/m/parts/sub".len() as u64);
+        assert_eq!(st_a.size, u64::try_from(b"/workspace/crates/m/parts/sub".len()).expect("target length"));
         assert_eq!(st_a.size, st_b.size, "virtualized symlink size must be identical across checkout paths");
 
         let read_a = sb_a.reads.iter().find(|r| r.subject == "lstat:crates/m/parts/abs_link").expect("lstat a");

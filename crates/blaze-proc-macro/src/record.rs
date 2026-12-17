@@ -883,25 +883,30 @@ fn kind_byte(kind: ProcKind) -> u8 {
     }
 }
 
-// Keep both directions of the record and pinned bridge tags in lockstep.
-macro_rules! byte_codec {
-    ($ty:ident, $encode:ident, $decode:ident, $($variant:ident = $tag:literal),+ $(,)?) => {
-        pub(crate) fn $encode(value: $ty) -> u8 {
-            match value { $($ty::$variant => $tag),+ }
-        }
-
-        pub(crate) fn $decode(tag: u8) -> Option<$ty> {
-            match tag {
-                $($tag => Some($ty::$variant),)+
-                _ => None,
-            }
-        }
-    };
+// The pinned bridge and expansion records share blaze-expand's token tags.
+pub(crate) fn delim_byte(value: Delim) -> u8 {
+    value.byte()
 }
 
-byte_codec!(Delim, delim_byte, delim_of, Paren = 0, Brace = 1, Bracket = 2, Invisible = 3);
-byte_codec!(Spacing, spacing_byte, spacing_of, Alone = 0, Joint = 1, JointHidden = 2);
-byte_codec!(ProcLevel, level_byte, level_of, Error = 0, Warning = 1, Note = 2, Help = 3);
+pub(crate) fn delim_of(tag: u8) -> Option<Delim> {
+    Delim::from_byte(tag)
+}
+
+pub(crate) fn spacing_byte(value: Spacing) -> u8 {
+    value.byte()
+}
+
+pub(crate) fn spacing_of(tag: u8) -> Option<Spacing> {
+    Spacing::from_byte(tag)
+}
+
+pub(crate) fn level_byte(value: ProcLevel) -> u8 {
+    value.byte()
+}
+
+pub(crate) fn level_of(tag: u8) -> Option<ProcLevel> {
+    ProcLevel::from_byte(tag)
+}
 
 pub(crate) fn lit_bytes(kind: LitKind) -> [u8; 2] {
     match kind {

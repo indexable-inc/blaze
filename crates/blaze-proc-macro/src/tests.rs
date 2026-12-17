@@ -109,7 +109,7 @@ unsafe extern "C-unwind" fn mock_ts_from_str_expand(
     let mut req = Vec::with_capacity(1 + 8 + text.len());
     // Tag 8 = `Method::TsFromStr`.
     req.push(8u8);
-    req.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    req.extend_from_slice(&u64::try_from(text.len()).expect("text length").to_le_bytes());
     req.extend_from_slice(text);
     // SAFETY: Host passes a valid `BlazePmHostCallbacks` pointer for the call's duration.
     let reply_len = unsafe { ((*cb).dispatch)((*cb).ctx, req.as_ptr(), req.len()) };
@@ -165,7 +165,7 @@ unsafe extern "C-unwind" fn mock_env_and_cwd_expand(
     let src = format!("const V: &str = {:?};", core::str::from_utf8(&foo_buf).expect("utf8"));
     let mut req = Vec::with_capacity(1 + 8 + src.len());
     req.push(8u8); // Method::TsFromStr
-    req.extend_from_slice(&(src.len() as u64).to_le_bytes());
+    req.extend_from_slice(&u64::try_from(src.len()).expect("source length").to_le_bytes());
     req.extend_from_slice(src.as_bytes());
     // SAFETY: Valid host callback table and `req` slice.
     let reply_len = unsafe { ((*cb).dispatch)((*cb).ctx, req.as_ptr(), req.len()) };
@@ -283,7 +283,7 @@ unsafe extern "C-unwind" fn mock_panic_frame_expand(
     let msg = b"macro exploded cleanly";
     let mut out = Vec::with_capacity(10 + msg.len());
     out.extend_from_slice(&[1u8, 0u8]);
-    out.extend_from_slice(&(msg.len() as u64).to_le_bytes());
+    out.extend_from_slice(&u64::try_from(msg.len()).expect("message length").to_le_bytes());
     out.extend_from_slice(msg);
     // SAFETY: The live host copies the initialized output slice before returning.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
@@ -891,7 +891,7 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     assert_eq!(exports[0].name, "Serialize");
     assert_eq!(exports[1].name, "Deserialize");
     for (index, export) in exports.iter().enumerate() {
-        assert_eq!(export.index as usize, index);
+        assert_eq!(usize::try_from(export.index).expect("export index"), index);
         assert_eq!(export.kind, ProcKind::Derive);
         assert_eq!(export.helpers.as_slice(), ["serde"]);
     }

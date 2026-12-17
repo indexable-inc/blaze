@@ -1603,7 +1603,7 @@ mod header_tests {
             for (path, bytes) in &expected_entries {
                 wire.extend_from_slice(path.as_bytes());
                 wire.push(0);
-                wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(bytes.len()).expect("fixture byte count").to_le_bytes());
                 wire.extend_from_slice(bytes);
             }
             wire
@@ -1651,7 +1651,7 @@ mod header_tests {
             for (rel, bytes) in [(&b"bad_\xfe.rs"[..], &b"fe-bytes"[..]), (&b"bad_\xff.rs"[..], &b"ff-bytes"[..])] {
                 wire.extend_from_slice(rel);
                 wire.push(0);
-                wire.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                wire.extend_from_slice(&u64::try_from(bytes.len()).expect("fixture byte count").to_le_bytes());
                 wire.extend_from_slice(bytes);
             }
             wire
@@ -1672,30 +1672,31 @@ mod header_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let payload = with alloc = alloc {
             let mut payload = crate::guarded::Scratch::with_capacity(200_000);
-            payload.extend_from_iter((0..200_000usize).map(|i| (i.wrapping_mul(31) & 0xff) as u8));
+            payload.extend_from_iter((0..200_000usize).map(|i| i.wrapping_mul(31).to_le_bytes()[0]));
             payload
         };
+        let payload_len = u64::try_from(payload.len()).expect("fixture byte count");
         let mut expected = FilesHasher::new();
         expected.update_file_bytes(b"assets/large.bin", payload.as_slice());
 
         let mut streamed = FilesHasher::new();
         let mut small_chunk = [0u8; 4096];
         let mut cursor = payload.as_slice();
-        stream_file_into_hasher(&mut streamed, b"assets/large.bin", &mut cursor, payload.len() as u64, &mut small_chunk)
+        stream_file_into_hasher(&mut streamed, b"assets/large.bin", &mut cursor, payload_len, &mut small_chunk)
             .expect("chunked streaming must succeed when observed length matches expected_len");
         assert_eq!(streamed.finish(), expected.finish(), "chunked streaming digest must match update_file_bytes bit-for-bit");
 
         // Negative control 1: file grew beyond declared metadata length.
         let mut grew = FilesHasher::new();
         let mut cur_grew = payload.as_slice();
-        let err_grew = stream_file_into_hasher(&mut grew, b"assets/large.bin", &mut cur_grew, (payload.len() - 1) as u64, &mut small_chunk)
+        let err_grew = stream_file_into_hasher(&mut grew, b"assets/large.bin", &mut cur_grew, payload_len - 1, &mut small_chunk)
             .expect_err("file growth beyond expected_len must fail");
         assert_eq!(err_grew.kind(), ErrorKind::InvalidData);
 
         // Negative control 2: file shrank below declared metadata length.
         let mut shrank = FilesHasher::new();
         let mut cur_shrank = payload.as_slice();
-        let err_shrank = stream_file_into_hasher(&mut shrank, b"assets/large.bin", &mut cur_shrank, (payload.len() + 1) as u64, &mut small_chunk)
+        let err_shrank = stream_file_into_hasher(&mut shrank, b"assets/large.bin", &mut cur_shrank, payload_len + 1, &mut small_chunk)
             .expect_err("file shrink below expected_len must fail");
         assert_eq!(err_shrank.kind(), ErrorKind::UnexpectedEof);
     }

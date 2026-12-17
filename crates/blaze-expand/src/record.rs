@@ -198,23 +198,6 @@ fn size64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn spacing_bits(spacing: Spacing) -> u32 {
-    match spacing {
-        Spacing::Alone => 0,
-        Spacing::Joint => 1,
-        Spacing::JointHidden => 2,
-    }
-}
-
-fn delim_bits(delim: Delim) -> u32 {
-    match delim {
-        Delim::Paren => 0,
-        Delim::Brace => 1,
-        Delim::Bracket => 2,
-        Delim::Invisible => 3,
-    }
-}
-
 fn lit_bits(kind: LitKind) -> (u32, u8) {
     match kind {
         LitKind::Byte => (0, 0),
@@ -238,15 +221,15 @@ fn lit_bits(kind: LitKind) -> (u32, u8) {
 pub fn token_word(kind: TokenKind) -> u32 {
     match kind {
         TokenKind::Ident { raw, spacing } => {
-            spacing_bits(spacing) << 3 | u32::from(raw == Raw::Yes) << 5
+            u32::from(spacing.byte()) << 3 | u32::from(raw == Raw::Yes) << 5
         }
-        TokenKind::Punct { char, spacing } => 1 | spacing_bits(spacing) << 3 | u32::from(char) << 8,
+        TokenKind::Punct { char, spacing } => 1 | u32::from(spacing.byte()) << 3 | u32::from(char) << 8,
         TokenKind::Literal { kind, spacing, .. } => {
             let (tag, hashes) = lit_bits(kind);
-            2 | spacing_bits(spacing) << 3 | tag << 5 | u32::from(hashes) << 9
+            2 | u32::from(spacing.byte()) << 3 | tag << 5 | u32::from(hashes) << 9
         }
-        TokenKind::Open(delim) => 3 | delim_bits(delim) << 5,
-        TokenKind::Close(delim) => 4 | delim_bits(delim) << 5,
+        TokenKind::Open(delim) => 3 | u32::from(delim.byte()) << 5,
+        TokenKind::Close(delim) => 4 | u32::from(delim.byte()) << 5,
     }
 }
 
@@ -715,14 +698,6 @@ impl<'b> Col<'b> {
     }
 }
 
-fn spacing_of(bits: u32) -> Option<Spacing> {
-    [Spacing::Alone, Spacing::Joint, Spacing::JointHidden].get(wide(bits)).copied()
-}
-
-fn delim_of(bits: u32) -> Option<Delim> {
-    [Delim::Paren, Delim::Brace, Delim::Bracket, Delim::Invisible].get(wide(bits)).copied()
-}
-
 fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
     Some(match tag {
         0 => LitKind::Byte,
@@ -744,7 +719,8 @@ fn lit_of(tag: u32, hashes: u8) -> Option<LitKind> {
 /// The kind a token entry is, its suffix length still 0; `None` for an entry [`token_word`]
 /// does not write (an unknown kind, a bit no field uses, a character that is not one).
 pub fn token_of(word: u32) -> Option<TokenKind> {
-    let spacing = spacing_of(word >> 3 & 0b11)?;
+    let [low, ..] = word.to_le_bytes();
+    let spacing = Spacing::from_byte(low >> 3 & 0b11)?;
     let kind = match word & 0b111 {
         0 => {
             let raw = if word >> 5 & 1 == 1 { Raw::Yes } else { Raw::No };
@@ -755,8 +731,8 @@ pub fn token_of(word: u32) -> Option<TokenKind> {
             let hashes = u8::try_from(word >> 9 & 0xff).ok()?;
             TokenKind::Literal { kind: lit_of(word >> 5 & 0b1111, hashes)?, suffix_len: 0, spacing }
         }
-        3 => TokenKind::Open(delim_of(word >> 5 & 0b11)?),
-        4 => TokenKind::Close(delim_of(word >> 5 & 0b11)?),
+        3 => TokenKind::Open(Delim::from_byte(low >> 5 & 0b11)?),
+        4 => TokenKind::Close(Delim::from_byte(low >> 5 & 0b11)?),
         _ => return None,
     };
     (token_word(kind) == word).then_some(kind)

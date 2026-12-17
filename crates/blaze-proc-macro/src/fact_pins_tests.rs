@@ -36,7 +36,10 @@ fn setting(product_version: &str, build_version: &str, darwin_release: &str) -> 
 
 /// The reply the shim reads back: code, stdout, stderr.
 fn reply(bytes: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
-    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes")) as usize;
+    let word = |at: usize| {
+        let value = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+        usize::try_from(value).expect("word fits usize")
+    };
     let code = i32::from_le_bytes(bytes[0..4].try_into().expect("four bytes"));
     let out_len = word(4);
     let stdout = bytes[8..8 + out_len].to_vec();

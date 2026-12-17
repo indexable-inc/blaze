@@ -14,6 +14,7 @@ extern crate std;
 
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
+use crate::atoms::wide;
 use crate::guarded::{Guarded, guard};
 
 use crate::literal::Buf;
@@ -49,20 +50,21 @@ fn render<'a>(tokens: &[(&str, TextOrigin)], alloc: Alloc<'a>) -> (Buf<'a>, Guar
 /// The byte range of the first `needle` in `text`, as u32s.
 fn range_of(text: &str, needle: &str) -> (u32, u32) {
     let start = text.find(needle).expect("the needle is in the text");
-    (start as u32, (start + needle.len()) as u32)
+    (u32::try_from(start).expect("range start"), u32::try_from(start + needle.len()).expect("range end"))
 }
 
 /// The input tokens' bytes in `input` for a mapped range.
 fn input_bytes(input: &str, shape: InputShape, mapped: Mapped, alloc: Alloc<'_>) -> (usize, usize) {
     let Mapped::Input { first, last } = mapped else { panic!("mapped to the call: {mapped:?}") };
     let places = input_places(input, shape, Edition::E2021, alloc).expect("the input lexes");
-    (places[first as usize].0 as usize, places[last as usize].1 as usize)
+    (wide(places[wide(first)].0), wide(places[wide(last)].1))
 }
 
 /// The index of the token `token` in `input` lexed as `shape`.
 fn index_of(input: &str, shape: InputShape, token: &str, alloc: Alloc<'_>) -> u32 {
     let places = input_places(input, shape, Edition::E2021, alloc).expect("the input lexes");
-    places.iter().position(|&(s, e)| &input[s as usize..e as usize] == token).expect("the token is lexed") as u32
+    let position = places.iter().position(|&(s, e)| &input[wide(s)..wide(e)] == token).expect("the token is lexed");
+    u32::try_from(position).expect("token index")
 }
 
 const MAIN: &str = "fn main(cx: &Cx, io: Io) {}";
@@ -217,12 +219,16 @@ fn shared_places_are_one_row_each() {
     assert!(read.len() < places.len(), "tokens share places: {} rows for {} tokens", read.len(), places.len());
     for (needle, from) in [("/// Doc.", 0), ("'a", text.find("n:").expect("the field")), ("#[derive(Show)]", 0)] {
         let at = from + text[from..].find(needle).expect("the needle");
-        let (s, e) = input_bytes(text, InputShape::Whole, map_range(read, at as u32, (at + needle.len()) as u32), alloc);
+        let start = u32::try_from(at).expect("range start");
+        let end = u32::try_from(at + needle.len()).expect("range end");
+        let (s, e) = input_bytes(text, InputShape::Whole, map_range(read, start, end), alloc);
         assert_eq!(&text[s..e], needle, "`{needle}` maps to its own bytes");
     }
     // Control: a row a token.
     let mut per_token = OriginColumn::new_in(alloc);
-    let refused = places.iter().enumerate().try_for_each(|(i, &(s, e))| per_token.push(s as usize, e as usize, TextOrigin::Input(i as u32), None));
+    let refused = places.iter().enumerate().try_for_each(|(i, &(s, e))| {
+        per_token.push(wide(s), wide(e), TextOrigin::Input(u32::try_from(i).expect("token index")), None)
+    });
     assert_eq!(refused, Err(ColumnError::Unsorted { row: 1, start: 0, end: 8, previous_start: 0, previous_end: 8 }));
     std::println!("origin shared: {} rows for {} tokens; a row a token refused", read.len(), places.len());
 }

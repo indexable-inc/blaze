@@ -468,13 +468,16 @@ mod edition_policy_tests {
 
     use crate::{
         BlazeEdition, BuiltinDerive, BuiltinFn, Call, CallSite, DefAt, DefSite, DeriveFacts,
-        Edition, ExpandCx, ExpandError, Expanded, Export, ForbiddenMacroKind, GuardedString,
-        GuardedVec, HostError, IncludeAs, Included, LocalInner, MacroDefinition, Place, PlaceOf,
-        ProcCall, ProcKind, Produced, Reads, TokenOrigin, TokenStream, Transparency, expand,
-        expand_prepared, lex, prepare_for_edition,
+        Edition, ExpandCx, ExpandError, Expanded, Expansion, Export, ForbiddenMacroKind, GuardedString,
+        GuardedVec, HostError, IncludeAs, Included, LitKind, LocalInner, MacroDefinition, NestedKind,
+        Place, PlaceOf, ProcCall, ProcKind, Produced, Reads, Spacing, TokenKind, TokenOrigin,
+        TokenStream, Transparency, expand, expand_prepared, lex, prepare_for_edition,
     };
 
     const SITE: CallSite = CallSite::root(Edition::E2024);
+    const EDITIONS: [BlazeEdition; 2] = [BlazeEdition::Blaze2026_11, BlazeEdition::Blaze2027];
+    const SYNTAX: &str = "comptime fn id(comptime T: type) -> type { T } \
+        fn f(x: u32) -> u32 { let y = x |> inc; y.match { v => v } }";
 
     fn at() -> DefAt {
         DefAt {
@@ -502,6 +505,8 @@ mod edition_policy_tests {
             Ok(match path {
                 "rules.rs" => Included::Bytes(b"macro_rules! hidden { () => {} }"),
                 "macro.rs" => Included::Bytes(b"macro hidden() {}"),
+                "syntax.rs" => Included::Bytes(SYNTAX.as_bytes()),
+                "call.rs" => Included::Bytes(b"make!(x);"),
                 _ => Included::Missing,
             })
         }
@@ -558,7 +563,7 @@ mod edition_policy_tests {
             clean(expand(&def, call, &legacy, alloc));
             assert_eq!(legacy.ran.get(), matches!(kind, ProcMacro(_)));
 
-            for edition in [BlazeEdition::Blaze2026_11, BlazeEdition::Blaze2027] {
+            for edition in EDITIONS {
                 let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
                 let expected = ExpandError::MacrosForbiddenInBlazeEdition { edition, kind };
                 assert_eq!(prepare_for_edition(&def, Some(edition)).err(), Some(expected));
@@ -577,25 +582,91 @@ mod edition_policy_tests {
         }
     }
 
+    fn builtin<'a>(which: BuiltinFn, args: &TokenStream<'_>, cx: &Cx, alloc: Alloc<'a>) -> Expansion<'a> {
+        let def = MacroDefinition::builtin_fn(which, at(), alloc);
+        let call = Call::fn_like(args, SITE);
+        let Expanded::Expansion(exp) = expand(&def, &call, cx, alloc).expect("allowed builtin") else {
+            panic!("unexpected eager input");
+        };
+        assert!(exp.diagnostics.is_empty());
+        exp
+    }
+
+    #[test]
+    fn blaze_include_and_stringify_preserve_type_functions_pipes_and_postfix_match() {
+        let alloc = heap().alloc();
+        let path = lex(r#""syntax.rs""#, SITE.edition, alloc).expect("path");
+        let source = lex(SYNTAX, SITE.edition, alloc).expect("Blaze syntax");
+        for edition in EDITIONS {
+            let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
+            let included = builtin(BuiltinFn::Include, &path, &cx, alloc);
+            assert!(included.nested.is_empty());
+            let tokens = &included.tokens;
+            assert_eq!(tokens.tokens(), source.tokens());
+            assert_eq!(tokens.text_table(), source.text_table());
+            // The parser glues the pipe from two punctuations. The dot touches an identifier.
+            assert!(tokens.tokens().windows(2).any(|pair| matches!(
+                (pair[0].kind, pair[1].kind),
+                (TokenKind::Punct { char: '|', spacing: Spacing::Joint }, TokenKind::Punct { char: '>', .. })
+            )));
+            assert!(tokens.tokens().windows(2).any(|pair| {
+                matches!(pair[0].kind, TokenKind::Punct { char: '.', spacing: Spacing::JointHidden })
+                    && tokens.text_of(&pair[1]) == "match"
+            }));
+            let printed = builtin(BuiltinFn::Stringify, tokens, &cx, alloc);
+            assert_eq!(printed.tokens.len(), 1);
+            assert!(matches!(printed.tokens.tokens()[0].kind, TokenKind::Literal { kind: LitKind::Str, .. }));
+            assert_eq!(printed.tokens.text_at(0), SYNTAX);
+        }
+    }
+
+    #[test]
+    fn included_call_is_refused_when_resolved_to_a_prepared_proc_macro() {
+        let alloc = heap().alloc();
+        let path = lex(r#""call.rs""#, SITE.edition, alloc).expect("path");
+        let kind = ProcKind::FnLike;
+        let def = MacroDefinition::proc_macro(at().site.krate, kind, "make", &[], at(), alloc).expect("proc");
+        let prepared = prepare_for_edition(&def, None).expect("Rust 2024");
+        for edition in EDITIONS {
+            let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
+            let included = builtin(BuiltinFn::Include, &path, &cx, alloc);
+            let [nested] = included.nested.as_slice() else { panic!("expected one nested call") };
+            assert_eq!(nested.kind, NestedKind::FnLike);
+            assert_eq!(included.tokens.text_at(nested.path.to_usize().start), "make");
+            let input = included.tokens.copy_in(nested.inner().to_usize(), alloc).expect("arguments");
+            assert_eq!(input.text_at(0), "x");
+            let call = Call::fn_like(&input, SITE);
+            assert_eq!(
+                expand_prepared(&prepared, &call, &cx, alloc).err(),
+                Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind: ForbiddenMacroKind::ProcMacro(kind) }),
+            );
+            assert!(!cx.ran.get());
+        }
+    }
+
     #[test]
     fn blaze_keeps_compiler_functions_and_derives() {
         let alloc = heap().alloc();
-        let cx = Cx { edition: Some(BlazeEdition::Blaze2026_11), ran: Cell::new(false) };
-        for which in [BuiltinFn::Stringify, BuiltinFn::Concat] {
-            let def = MacroDefinition::builtin_fn(which, at(), alloc);
-            let args = lex(r#""a", "b""#, SITE.edition, alloc).expect("literals");
-            clean(expand(&def, &Call::fn_like(&args, SITE), &cx, alloc));
-        }
+        let args = lex(r#""a", "b""#, SITE.edition, alloc).expect("literals");
+        let predicate = lex("unix", SITE.edition, alloc).expect("cfg atom");
         let copy = MacroDefinition::builtin_derive(BuiltinDerive::Copy, at(), alloc);
         let item = lex("struct Value;", SITE.edition, alloc).expect("item");
-        clean(expand(&copy, &Call::derive(&item, DeriveFacts::PLAIN, SITE), &cx, alloc));
+        for edition in EDITIONS {
+            let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
+            for which in [BuiltinFn::Stringify, BuiltinFn::Concat] {
+                assert!(!builtin(which, &args, &cx, alloc).tokens.is_empty());
+            }
+            let cfg = builtin(BuiltinFn::Cfg, &predicate, &cx, alloc);
+            assert_eq!(cfg.tokens.len(), 1);
+            assert_eq!(cfg.tokens.text_at(0), "false");
+            clean(expand(&copy, &Call::derive(&item, DeriveFacts::PLAIN, SITE), &cx, alloc));
+            assert!(!cx.ran.get());
+        }
     }
 
     #[test]
     fn include_cannot_introduce_declarative_macros_in_blaze() {
         let alloc = heap().alloc();
-        let edition = BlazeEdition::Blaze2026_11;
-        let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
         let def = MacroDefinition::builtin_fn(BuiltinFn::Include, at(), alloc);
         for (path, expression, kind) in [
             (r#""rules.rs""#, r#"concat!("rules", ".rs")"#, ForbiddenMacroKind::MacroRules),
@@ -604,22 +675,20 @@ mod edition_policy_tests {
             let input = lex(path, SITE.edition, alloc).expect("path");
             let call = Call::fn_like(&input, SITE);
             clean(expand(&def, &call, &Cx { edition: None, ran: Cell::new(false) }, alloc));
-            assert_eq!(
-                expand(&def, &call, &cx, alloc).err(),
-                Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind }),
-            );
             let nested = lex(expression, SITE.edition, alloc).expect("nested call");
-            let mut eager = Call::fn_like(&nested, SITE);
-            assert!(matches!(
-                expand(&def, &eager, &cx, alloc),
-                Ok(Expanded::NeedsExpanded(calls)) if calls.len() == 1
-            ));
             let answers = [&input];
-            eager.eager.answers = &answers;
-            assert_eq!(
-                expand(&def, &eager, &cx, alloc).err(),
-                Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind }),
-            );
+            for edition in EDITIONS {
+                let cx = Cx { edition: Some(edition), ran: Cell::new(false) };
+                let expected = Some(ExpandError::MacrosForbiddenInBlazeEdition { edition, kind });
+                assert_eq!(expand(&def, &call, &cx, alloc).err(), expected);
+                let mut eager = Call::fn_like(&nested, SITE);
+                assert!(matches!(
+                    expand(&def, &eager, &cx, alloc),
+                    Ok(Expanded::NeedsExpanded(calls)) if calls.len() == 1
+                ));
+                eager.eager.answers = &answers;
+                assert_eq!(expand(&def, &eager, &cx, alloc).err(), expected);
+            }
         }
     }
 }

@@ -98,7 +98,8 @@ mod tests {
             let mut slots = guard(Vec::<Option<T>>::with_capacity(n), alloc);
             slots.0.extend_from_iter((0..n).map(|_| None));
             for remaining in (1..=n).rev() {
-                let selected = self.0.below(remaining as u64, "next worker index") as usize;
+                let bound = u64::try_from(remaining).expect("worker count");
+                let selected = usize::try_from(self.0.below(bound, "next worker index")).expect("index below worker count");
                 order.0.swap(selected, remaining - 1);
                 let index = order.0[remaining - 1];
                 slots.0[index] = Some(f(index));

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-expand",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 4042,
@@ -265,6 +266,23 @@
         "crates/blaze-expand/src/origin_column.rs",
         "crates/blaze-expand/src/record.rs"
       ]
+    },
+    {
+      "lane": "H452",
+      "severity": "P2",
+      "summary": "Share bridge tags and cover both Blaze editions in expansion tests",
+      "mechanism": "Removed 26 numeric test casts and shared delimiter, spacing and diagnostic tags with blaze-proc-macro. Added include! and stringify! coverage for comptime type functions, |> and .match, plus an included call resolved to a prepared proc macro. Extended cfg!, builtin derive and direct and eager include! checks to Blaze 2026.11 and 2027.",
+      "files": [
+        "crates/blaze-expand/src/batch.rs",
+        "crates/blaze-expand/src/expand.rs",
+        "crates/blaze-expand/src/expansion.rs",
+        "crates/blaze-expand/src/extent_tests.rs",
+        "crates/blaze-expand/src/origin_column_tests.rs",
+        "crates/blaze-expand/src/record.rs",
+        "crates/blaze-expand/src/rules/dispatch.rs",
+        "crates/blaze-expand/src/rules/input.rs",
+        "crates/blaze-expand/src/tokens.rs"
+      ]
     }
   ],
   "open": [
@@ -275,14 +293,23 @@
         "crates/blaze-bootstrap/src/lower.rs:2188 (TypeHost)",
         "crates/blaze-bootstrap/src/scope.rs:385 (BodyHost)",
         "crates/blaze-build-script/src/cx.rs:21 (ScriptCx — wrapper forwarding inner)",
-        "crates/blaze-ladder/src/front2/body.rs:533 (NoHost)",
+        "crates/blaze-ladder/src/front2/body.rs:534 (NoHost)",
         "crates/blaze-ladder/src/front2/body_host.rs:477 (BodyHost)",
         "crates/blaze-scope/src/refused.rs:88 (Watched — wrapper forwarding inner)",
-        "crates/blaze-scope/src/resolve.rs:5192 (ParHost)",
-        "crates/blaze-scope/src/resolve.rs:6174 (Host)",
+        "crates/blaze-scope/src/resolve.rs:5190 (ParHost)",
+        "crates/blaze-scope/src/resolve.rs:6172 (Host)",
         "crates/blaze-zir/src/body/by_name.rs:1036 (BodyCx — wrapper forwarding inner)"
       ],
-      "blocked_by": "These implementations are outside H416 file ownership. The default returns None and leaves Rust macros enabled."
+      "blocked_by": "H452 rechecked these external implementations. The default returns None and leaves Rust macros enabled."
+    },
+    {
+      "severity": "P2",
+      "summary": "The manifest inherits Rust 2024. Extent tests still use std::vec::Vec and std::string::String.",
+      "files": [
+        "crates/blaze-expand/src/extent_tests.rs:31",
+        "crates/blaze-expand/src/extent_tests.rs:141"
+      ],
+      "blocked_by": "Legacy containers and the nine missing edition providers prevent declaring readiness."
     }
   ],
   "placement": {
@@ -294,6 +321,8 @@
     "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876).",
     "All 8 Wave-2 P0/P1 macro_rules, derive(Eq), lex_inside, Unicode canonical identifier, unbounded cfg(version), linear concat_bytes!, and cfg-attr removal bugs are fixed (#3882).",
     "Cargo.lock already lists blaze-unicode for blaze-expand. H131 covers semantic names, lifetime spacing, stream origins, parser projection integrity and partial attribute rewrites. Regression cases await integration testing.",
-    "H207 closed remaining Stage-0, finite-enum wildcard, unchecked alignment/cast, allocation/expansion-size DoS, and reachable panic paths across 32 production files; #![forbid(unsafe_code)] remains blocked by external unsafe trait Portable (32 impls) and Checked::atoms."
+    "H207 closed remaining Stage-0, finite-enum wildcard, unchecked alignment/cast, allocation/expansion-size DoS, and reachable panic paths across 32 production files; #![forbid(unsafe_code)] remains blocked by external unsafe trait Portable (32 impls) and Checked::atoms.",
+    "H452 reviewed all 59 files in #4284 and external callers statically. No confirmed new regression or stale external call was found. No builds or tests ran.",
+    "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins."
   ]
 }

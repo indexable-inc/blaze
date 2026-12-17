@@ -47,9 +47,10 @@ const LONGEST: usize = 1400;
 
 /// Key `k`'s one value (rule 21), written into `into`: from empty to past two sectors.
 fn payload(k: u32, into: &mut [u8; LONGEST]) -> &[u8] {
-    let len = (k as usize * 131) % LONGEST;
+    let k = usize::try_from(k).expect("test key fits usize");
+    let len = (k * 131) % LONGEST;
     for (i, byte) in into[..len].iter_mut().enumerate() {
-        *byte = (k as usize * 7 + i * 13 + 1) as u8;
+        *byte = (k * 7 + i * 13 + 1).to_le_bytes()[0];
     }
     &into[..len]
 }
@@ -114,6 +115,7 @@ fn the_oracle_catches_a_read_that_skips_the_seal() {
 /// Durable-state DST for `DirStore::{get_c_probe, put_c_probe}`: verifies crash/failure
 /// whole-or-absent invariant, atomic compare-and-publish conflict detection (`OtherBytes`),
 /// and oversized-record replacement across seeded fault schedules.
+#[cfg(feature = "runtime")]
 fn c_probe_program(io: &Io, plant: RecordPlant) -> Result<(), FilesError> {
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, plant);
@@ -154,6 +156,7 @@ fn c_probe_program(io: &Io, plant: RecordPlant) -> Result<(), FilesError> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_compare_and_publish_survives_crashes_and_rejects_conflicts() {
     match seeded(
         "blaze-proc-macro",
@@ -172,6 +175,7 @@ fn c_probe_compare_and_publish_survives_crashes_and_rejects_conflicts() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_dst_catches_planted_blind_overwrite() {
     match seeded(
         "blaze-proc-macro",
@@ -192,6 +196,7 @@ fn c_probe_dst_catches_planted_blind_overwrite() {
 /// Concurrent corrupted-record repair interleaving: places a corrupted file at `c-probe/<k>`,
 /// races two workers repairing it with conflicting answers (`want_a` vs `want_b`) on a shared
 /// store, and asserts exact-one-winner + `OtherBytes` on the loser + winner intact on disk.
+#[cfg(feature = "runtime")]
 fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
     let dir_path = std::env::temp_dir().join(std::format!(
         "blaze-cprobe-repair-{}-{:?}",
@@ -279,11 +284,13 @@ fn run_concurrent_repair_trial(plant: RecordPlant) -> Result<(), &'static str> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_concurrent_repair_serializes_and_rejects_conflicts() {
     run_concurrent_repair_trial(RecordPlant::None).expect("serialized repair must reject conflict");
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_concurrent_repair_catches_unserialized_repair() {
     let err = run_concurrent_repair_trial(RecordPlant::UnserializedRepair)
         .expect_err("planted UnserializedRepair must be caught");
@@ -294,6 +301,7 @@ fn c_probe_concurrent_repair_catches_unserialized_repair() {
 /// records under `bstd::test::seeded`, drives `put_c_probe` repair (`Effect::Lock` -> protected
 /// bounded re-read -> `publish` -> `Effect::Unlock`) across power cuts and I/O failures, and
 /// exercises the interleaved conflicting repairer after a committed repair.
+#[cfg(feature = "runtime")]
 fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesError> {
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, plant);
@@ -352,6 +360,7 @@ fn c_probe_repair_sim_program(io: &Io, plant: RecordPlant) -> Result<(), FilesEr
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_repair_lock_survives_crashes_and_failures_in_sim() {
     match seeded(
         "blaze-proc-macro",
@@ -370,6 +379,7 @@ fn c_probe_repair_lock_survives_crashes_and_failures_in_sim() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_repair_lock_sim_catches_unserialized_repair() {
     match seeded(
         "blaze-proc-macro",
@@ -391,6 +401,7 @@ fn c_probe_repair_lock_sim_catches_unserialized_repair() {
 /// `Sim::short_reads`: forces repeated short positional reads (`one_in = 1`) on `c-probe/` and
 /// verifies that a valid sealed record is read whole without triggering false corruption repair,
 /// while a conflicting `put_c_probe` is rejected with `OtherBytes`.
+#[cfg(feature = "runtime")]
 fn run_c_probe_short_reads_dst(plant: RecordPlant) -> Result<(), &'static str> {
     let alloc = blaze_own::testing::heap().alloc();
     for seed in 0..32u32 {
@@ -424,11 +435,13 @@ fn run_c_probe_short_reads_dst(plant: RecordPlant) -> Result<(), &'static str> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_short_reads_dst_preserves_valid_records_without_repair() {
     run_c_probe_short_reads_dst(RecordPlant::None).expect("short-read loop must preserve valid records");
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_short_reads_dst_catches_planted_single_read() {
     let err = run_c_probe_short_reads_dst(RecordPlant::SingleReadCProbe)
         .expect_err("planted SingleReadCProbe must be caught under Sim::short_reads");
@@ -441,6 +454,7 @@ fn c_probe_short_reads_dst_catches_planted_single_read() {
 /// `put_c_probe` writes on the same missing key across 32 rounds. Proves sibling temporary
 /// filenames include a per-world nonce so independent processes never collide on `.<key>.0.bstd-new`
 /// or corrupt the winning sealed record.
+#[cfg(feature = "runtime")]
 fn run_cross_world_publish_race() -> Result<(), &'static str> {
     let dir_path = std::env::temp_dir().join(std::format!("blaze-cprobe-cross-world-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir_path);
@@ -508,6 +522,7 @@ fn run_cross_world_publish_race() -> Result<(), &'static str> {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_publish_if_absent_isolates_temp_files() {
     run_cross_world_publish_race().expect("independent native worlds must never collide on sibling temp files");
 }
@@ -523,6 +538,7 @@ fn c_probe_cross_world_publish_if_absent_isolates_temp_files() {
 ///
 /// With `planted_shared_temp == true`, both peers omit the per-world nonce (`None`), reproducing
 /// the pre-fix `.<leaf>.0.bstd-new` collision bug so the oracle must catch it deterministically.
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result<(), FilesError> {
     let dir = io.need_fs().map_err(|_| FilesError::NoTree)?.root();
     let store = DirStore::on(OnDir { cx: io.spawner(), boot: io.boot().ok(), dir }, RecordPlant::None);
@@ -629,6 +645,7 @@ fn c_probe_cross_world_sim_program(io: &Io, planted_shared_temp: bool) -> Result
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_dst_survives_crashes_and_isolates_peers() {
     match seeded(
         "blaze-proc-macro",
@@ -647,6 +664,7 @@ fn c_probe_cross_world_dst_survives_crashes_and_isolates_peers() {
 }
 
 #[test]
+#[cfg(feature = "runtime")]
 fn c_probe_cross_world_dst_catches_planted_shared_temp_collision() {
     match seeded(
         "blaze-proc-macro",
@@ -821,8 +839,7 @@ fn zero_production_native_world_or_io_native_in_proc_macro_src() {
 /// caller-provided `Sim` `Io` capability with zero real OS/io_uring worlds opened.
 #[test]
 fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
-    use blaze_own::Share as _;
-    use bstd::{fs::Durable, mem::TASK_FRAME, path::Path as BPath};
+    use bstd::mem::TASK_FRAME;
 
     let sim_io = Io::sim(42);
     let fs = sim_io.need_fs().expect("sim fs");
@@ -841,6 +858,9 @@ fn proc_macro_reuses_caller_sim_io_without_opening_native_worlds() {
 
     #[cfg(feature = "runtime")]
     {
+        use blaze_own::Share as _;
+        use bstd::{fs::Durable, path::Path as BPath};
+
         let alloc = blaze_own::testing::heap().alloc();
         let work_dir = super::subdir_for_abs(&fs_root, "/work").expect("subdir_for_abs /work");
         assert!(work_dir.world().shares_world(&sim_io));

@@ -1,5 +1,6 @@
 {
   "crate": "blaze-proc-macro",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 4,
   "last_pr": 4042,
@@ -445,9 +446,50 @@
         "crates/blaze-proc-macro/src/vfs.rs",
         "crates/blaze-proc-macro/src/wire.rs"
       ]
+    },
+    {
+      "lane": "H452",
+      "severity": "P2",
+      "summary": "Remove five macro_rules definitions and fix pre-existing feature and teardown gaps",
+      "mechanism": "Replaced 135 numeric test casts, including SpanId and c_int. Used explicit guards, shared byte codecs, bridge and worker enums and a constant patch catalog. Added frame tag and registry checks. Imported ScriptRoot from sandbox in both test modules and gated C-probe tests and imports on runtime. Guarded the Linux HermeticRun through revalidation and decoding, and delayed scratch directory creation until setup and jobserver lending succeed.",
+      "files": [
+        "crates/blaze-proc-macro/src/clang_shelf_tests.rs",
+        "crates/blaze-proc-macro/src/comptime_patch.rs",
+        "crates/blaze-proc-macro/src/comptime_script_tests.rs",
+        "crates/blaze-proc-macro/src/confined_worker.rs",
+        "crates/blaze-proc-macro/src/fact_pins_tests.rs",
+        "crates/blaze-proc-macro/src/guarded.rs",
+        "crates/blaze-proc-macro/src/jobserver_tests.rs",
+        "crates/blaze-proc-macro/src/module.rs",
+        "crates/blaze-proc-macro/src/native_script.rs",
+        "crates/blaze-proc-macro/src/patches/tests.rs",
+        "crates/blaze-proc-macro/src/probe_clang.rs",
+        "crates/blaze-proc-macro/src/protocol.rs",
+        "crates/blaze-proc-macro/src/record.rs",
+        "crates/blaze-proc-macro/src/record_tests.rs",
+        "crates/blaze-proc-macro/src/sandbox.rs",
+        "crates/blaze-proc-macro/src/script_probes_tests.rs",
+        "crates/blaze-proc-macro/src/script_sandbox/repo_root_tests.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs",
+        "crates/blaze-proc-macro/src/server.rs",
+        "crates/blaze-proc-macro/src/spawn_route_tests.rs",
+        "crates/blaze-proc-macro/src/table_tests.rs",
+        "crates/blaze-proc-macro/src/tests.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "The manifest inherits Rust 2024. Production sandbox and record storage still use standard collections, including BTreeMap and Vec.",
+      "files": [
+        "crates/blaze-proc-macro/src/sandbox.rs",
+        "crates/blaze-proc-macro/src/record.rs",
+        "crates/blaze-proc-macro/src/table.rs"
+      ],
+      "blocked_by": "Legacy containers remain. ProcCx forwards the edition, but nine external ExpandCx implementations still default to None. See the blaze-expand ledger."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
@@ -459,6 +501,8 @@
     "script.rs, native_*, clang_shelf, probe_clang, comptime_patch, and patches/* enforce complete cache/SDK/sysroot keys, validated paths/deletions, and sound derive/patch guards (#3881, #3926).",
     "Compile-time include_str!/include_bytes!/include! read sets are canonically captured, digested, published as optional BZIR01 sidecars, and re-verified on module/script load without breaking legacy signatures; bridge NFC normalization, empty span endpoints, join hygiene, forced-keyword refusal, canonical token/origin decoding (HOST_VERSION=10), and 7-crate token/syntax/unicode seams are verified (#3963).",
     "H131 records direct workspace inputs, checks installed native artifacts and rejects invalid callback replies. New regression cases await integration testing. Unstamped user SDKs without a receipt retain their live tree identity even in the default location. Managed sysroots installed before the external receipt was introduced require reinstallation. The archive pin authenticates the download and the local receipt records the extracted tree digest. The bridge host version is 11.",
-    "H207 closed remaining Stage-0 slicing traps, finite-enum wildcards, narrowing casts, pre-allocation/amplification DoS bounds, and reachable panics across 30 production files."
+    "H207 closed remaining Stage-0 slicing traps, finite-enum wildcards, narrowing casts, pre-allocation/amplification DoS bounds, and reachable panics across 30 production files.",
+    "H452 reviewed all 59 files in #4284 and external callers statically. No confirmed new regression or stale external call was found. No builds or tests ran.",
+    "H452 found no remaining macro_rules definitions, allow attributes or numeric as casts in this crate. The derives in source are compiler builtins."
   ]
 }

@@ -81,9 +81,11 @@ fn spawn(script: &Arc<Script>, argv: &[&str], stdin: &[u8]) -> Result<(i32, Stri
         Ok(()) => {
             let reply = &sandbox.reply;
             let code = i32::from_le_bytes(reply[..4].try_into().expect("the reply's code"));
-            let out_len = u32::from_le_bytes(reply[4..8].try_into().expect("stdout's length")) as usize;
+            let out_len = usize::try_from(u32::from_le_bytes(reply[4..8].try_into().expect("stdout's length")))
+                .expect("stdout length fits usize");
             let err_at = 8 + out_len;
-            let err_len = u32::from_le_bytes(reply[err_at..err_at + 4].try_into().expect("stderr's length")) as usize;
+            let err_len = usize::try_from(u32::from_le_bytes(reply[err_at..err_at + 4].try_into().expect("stderr's length")))
+                .expect("stderr length fits usize");
             Ok((code, String::from_utf8_lossy(&reply[err_at + 4..err_at + 4 + err_len]).into_owned()))
         }
         Err(stop) => Err((stop.0, sandbox.refused.take())),
