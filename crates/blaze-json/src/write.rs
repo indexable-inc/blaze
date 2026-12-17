@@ -9,9 +9,11 @@ use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Order, Value, Visit, Walk};
 use blaze_own::{
-    String,
+    Alloc, DropWith, Erased, LinearGuard, String, cap,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
+use blaze_text::{Put, Writes};
 
 use crate::{Event, JsonPlant, Str, stack::Stack};
 
@@ -70,16 +72,30 @@ pub enum Unwritable {
 
 /// A value JSON cannot say: the path to it (`a.b[3]`, empty for the root) and what.
 pub struct WriteError<A: Allocator> {
-    pub path: String<A>,
+    path: cap::String,
+    storage: A,
     pub what: Unwritable,
+}
+
+impl<A: Allocator> WriteError<A> {
+    /// The offending value's path, empty for the root.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+}
+
+impl<A: Allocator> Drop for WriteError<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.storage);
+        replace_linear(&mut self.path, cap::String::new()).drop_with(storage.handle());
+    }
 }
 
 impl<A: Allocator> blaze_text::Show for WriteError<A> {
     fn show<P: blaze_text::Put + ?Sized>(&self, out: &mut P) {
-        use blaze_text::Writes;
         let path = match self.path.is_empty() {
             true => "the value",
-            false => self.path.as_str(),
+            false => self.path(),
         };
         match self.what {
             Unwritable::Bytes => out.str(path).str(": bytes have no JSON form; choose an encoding"),
@@ -124,15 +140,46 @@ pub fn write_into<A: Allocator, B: Allocator + Clone>(
     out: &mut String<B>,
     options: WriteOptions,
 ) -> Result<(), WriteError<B>> {
-    write_into_planted(value, out, options, NoPlant)
+    let scratch = out.allocator().clone();
+    write_value(value, out, options, scratch, NoPlant)
 }
 
-/// [`write_into`] with a planted bug from `plant`: the seam the round trip's control drives.
-/// Shipped callers pass `NoPlant` (through [`write_into`]), and the writer is the code as it is.
-pub fn write_into_planted<A: Allocator, B: Allocator + Clone>(
+/// A borrowed buffer for JSON tokens and the walker's formatted error paths.
+struct Output<'o, 'a> {
+    text: &'o mut cap::String,
+    alloc: Alloc<'a>,
+}
+
+impl Put for Output<'_, '_> {
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.alloc { self.text.push_str(text) };
+    }
+}
+
+impl fmt::Write for Output<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.put_str(text);
+        Ok(())
+    }
+}
+
+/// Encode with a selectable round-trip control. Release the returned text with
+/// the same capability. The guard releases any partial text on a refused value.
+pub fn to_string_planted<'a, A: Allocator>(
     value: &Value<A>,
-    out: &mut String<B>,
     options: WriteOptions,
+    plant: impl Planted<JsonPlant>,
+) -> Result<cap::String, WriteError<Alloc<'a>>> using alloc: Alloc<'a> {
+    let mut text = LinearGuard::new(cap::String::new(), |s: cap::String| s.drop_with(alloc));
+    write_value(value, &mut Output { text: &mut *text, alloc }, options, alloc, plant)?;
+    Ok(LinearGuard::dismiss(text))
+}
+
+fn write_value<A: Allocator, B: Allocator + Clone>(
+    value: &Value<A>,
+    out: &mut impl Put,
+    options: WriteOptions,
+    scratch: B,
     plant: impl Planted<JsonPlant>,
 ) -> Result<(), WriteError<B>> {
     let quote = match plant.has(JsonPlant::QuoteUnescaped) {
@@ -144,81 +191,86 @@ pub fn write_into_planted<A: Allocator, B: Allocator + Clone>(
         KeyOrder::Insertion => Order::Insertion,
     };
     let pretty = matches!(options.style, Style::Pretty { .. });
-    let mut walk = Walk::new_in(value, order, out.allocator().clone());
+    let mut walk = Walk::new_in(value, order, &scratch);
     while let Some(visit) = walk.next() {
         match visit {
-            Visit::Leaf(Value::Null) => out.push_str("null"),
-            Visit::Leaf(Value::Bool(true)) => out.push_str("true"),
-            Visit::Leaf(Value::Bool(false)) => out.push_str("false"),
-            Visit::Leaf(Value::Int(n)) => blaze_own::format_into!(out, "{n}"),
-            Visit::Leaf(Value::Float(x)) => float(*x, out).map_err(|what| fail(out, &walk, what))?,
+            Visit::Leaf(Value::Null) => out.put_str("null"),
+            Visit::Leaf(Value::Bool(true)) => out.put_str("true"),
+            Visit::Leaf(Value::Bool(false)) => out.put_str("false"),
+            Visit::Leaf(Value::Int(n)) => {
+                out.int(n.as_i128());
+            }
+            Visit::Leaf(Value::Float(x)) => float(*x, out).map_err(|what| fail(&scratch, &walk, what))?,
             Visit::Leaf(Value::Text(text)) => escape(text.as_str(), out, quote),
             Visit::Leaf(Value::Bytes(bytes)) => {
-                bytes_into(bytes.as_slice(), out, options.bytes, quote).map_err(|what| fail(out, &walk, what))?;
+                bytes_into(bytes.as_slice(), out, options.bytes, quote).map_err(|what| fail(&scratch, &walk, what))?;
             }
-            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.push('['),
-            Visit::StartMap(_) | Visit::Leaf(Value::Map(_)) => out.push('{'),
+            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.put_byte(b'['),
+            Visit::StartMap(_) | Visit::Leaf(Value::Map(_)) => out.put_byte(b'{'),
             Visit::Item(i) => {
                 if i > 0 {
-                    out.push(',');
+                    out.put_byte(b',');
                 }
                 newline(out, options.style, walk.depth());
             }
             Visit::Key(i, key) => {
                 if i > 0 {
-                    out.push(',');
+                    out.put_byte(b',');
                 }
                 newline(out, options.style, walk.depth());
                 escape(key, out, quote);
-                out.push(':');
+                out.put_byte(b':');
                 if pretty {
-                    out.push(' ');
+                    out.put_byte(b' ');
                 }
             }
             Visit::EndList(len) | Visit::EndMap(len) => {
                 if len > 0 {
                     newline(out, options.style, walk.depth());
                 }
-                out.push(if matches!(visit, Visit::EndMap(_)) { '}' } else { ']' });
+                out.put_byte(if matches!(visit, Visit::EndMap(_)) { b'}' } else { b']' });
             }
         }
     }
     Ok(())
 }
 
-fn fail<A: Allocator, B: Allocator + Clone>(out: &String<B>, walk: &Walk<'_, A, B>, what: Unwritable) -> WriteError<B> {
-    let mut path = String::new_in(out.allocator().clone());
-    if walk.path_into(&mut path).is_err() {
-        path.push_str("<path formatting failed>");
+fn fail<A: Allocator, B: Allocator + Clone>(scratch: &B, walk: &Walk<'_, A, &B>, what: Unwritable) -> WriteError<B> {
+    let mut error = WriteError { path: cap::String::new(), storage: scratch.clone(), what };
+    let storage = Erased::new(&error.storage);
+    let mut out = Output { text: &mut error.path, alloc: storage.handle() };
+    if walk.path_into(&mut out).is_err() {
+        out.text.clear();
+        out.put_str("<path formatting failed>");
     }
-    WriteError { path, what }
+    error
 }
 
-fn newline<B: Allocator>(out: &mut String<B>, style: Style, depth: usize) {
+fn newline(out: &mut impl Put, style: Style, depth: usize) {
     if let Style::Pretty { indent } = style {
-        out.push('\n');
+        out.put_byte(b'\n');
         const SPACES: &str = "                                ";
         let mut remaining = depth.saturating_mul(usize::from(indent));
         while remaining >= SPACES.len() {
-            out.push_str(SPACES);
+            out.put_str(SPACES);
             remaining -= SPACES.len();
         }
         if let Some(tail) = SPACES.get(..remaining) {
-            out.push_str(tail);
+            out.put_str(tail);
         }
     }
 }
 
-fn bytes_into<B: Allocator>(
+fn bytes_into(
     bytes: &[u8],
-    out: &mut String<B>,
+    out: &mut impl Put,
     bytes_as: BytesAs,
     quote: Quote,
 ) -> Result<(), Unwritable> {
     let BytesAs::Base64(engine) = bytes_as else {
         return Err(Unwritable::Bytes);
     };
-    out.push('"');
+    out.put_byte(b'"');
     // Base64 alphabets are ASCII but can include quotes, backslashes and controls.
     // Each full chunk is 16 triples, so only the last can have padding.
     let mut buf = [0u8; 64];
@@ -232,16 +284,16 @@ fn bytes_into<B: Allocator>(
         };
         escape_content(text, out, quote);
     }
-    out.push('"');
+    out.put_byte(b'"');
     Ok(())
 }
 
 /// The shortest text that reads back as `x`; non-finite floats have none.
-fn float<B: Allocator>(x: f64, out: &mut String<B>) -> Result<(), Unwritable> {
+fn float(x: f64, out: &mut impl Put) -> Result<(), Unwritable> {
     if !x.is_finite() {
         return Err(Unwritable::NonFinite(x));
     }
-    blaze_own::format_into!(out, "{x:?}");
+    out.float_debug(x);
     Ok(())
 }
 
@@ -253,13 +305,13 @@ enum Quote {
 }
 
 /// `text` as a JSON string.
-fn escape<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
-    out.push('"');
+fn escape(text: &str, out: &mut impl Put, quote: Quote) {
+    out.put_byte(b'"');
     escape_content(text, out, quote);
-    out.push('"');
+    out.put_byte(b'"');
 }
 
-fn escape_content<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
+fn escape_content(text: &str, out: &mut impl Put, quote: Quote) {
     for run in text.split_inclusive(|ch: char| {
         ch <= '\u{1f}' || ch == '\\' || (ch == '"' && quote == Quote::Escaped)
     }) {
@@ -276,14 +328,15 @@ fn escape_content<B: Allocator>(text: &str, out: &mut String<B>, quote: Quote) {
             '\u{c}' => "\\f",
             '\0'..='\u{1f}' => "",
             _ => {
-                out.push_str(run);
+                out.put_str(run);
                 continue;
             }
         };
-        out.push_str(chars.as_str());
-        match short.is_empty() {
-            true => blaze_own::format_into!(out, "\\u{b:04x}"),
-            false => out.push_str(short),
+        out.put_str(chars.as_str());
+        if short.is_empty() {
+            out.str("\\u").hex_fixed(b, 4);
+        } else {
+            out.put_str(short);
         }
     }
 }
@@ -409,12 +462,12 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
             }
             Event::Int(n) => {
                 self.before(false)?;
-                blaze_own::format_into!(self.out, "{n}");
+                self.out.int(n.as_i128());
                 self.after_value();
             }
             Event::Float(x) => {
                 self.before(false)?;
-                blaze_own::format_into!(self.out, "{x:?}");
+                self.out.float_debug(x);
                 self.after_value();
             }
             Event::Text(text) => {
@@ -436,12 +489,12 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
     }
 }
 
-fn string<B: Allocator>(text: Str<'_>, out: &mut String<B>) {
+fn string(text: Str<'_>, out: &mut impl Put) {
     match text.has_escapes() {
         true => {
-            out.push('"');
-            out.push_str(text.raw());
-            out.push('"');
+            out.put_byte(b'"');
+            out.put_str(text.raw());
+            out.put_byte(b'"');
         }
         false => escape(text.raw(), out, Quote::Escaped),
     }

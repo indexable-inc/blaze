@@ -22,7 +22,7 @@ use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
 use blaze_machine::{DoStep, DoWorkflow, Request};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::String as OwnString;
+use blaze_own::{Erased, cap};
 
 use crate::StateError;
 use crate::diff::{AutoPlan, MigrationPlan, diff_schemas};
@@ -131,6 +131,7 @@ pub enum VfsTxPhase {
 }
 
 /// Sans-IO effects emitted by [`VfsTxGate`] to its `bgit` driver.
+/// The driver owns any prompt or source buffer and must release it with the gate allocator.
 pub enum VfsTxEffect<A: Allocator> {
     /// Run `blaze check` against the immutable staged tree `tx_root_b3`.
     RunBlazeCheck { tx_root_b3: ContentId },
@@ -139,9 +140,9 @@ pub enum VfsTxEffect<A: Allocator> {
     /// Dry-run `migrate_auto` on a cloned snapshot of live V1 state.
     DryRunAutoMigration { plan: AutoPlan<A> },
     /// Ask the agent/LLM to synthesize `fn migrate(V1) -> Result<V2, StateError>`.
-    RequestLlmMigration { prompt_tab: OwnString<A>, v1: SchemaHash, v2: SchemaHash },
+    RequestLlmMigration { prompt_tab: cap::String, v1: SchemaHash, v2: SchemaHash },
     /// JIT-compile and verify synthesized migration source via `verify_synthesized_migration`.
-    CompileAndVerifyMigration { source_rust: OwnString<A>, v1: SchemaHash, v2: SchemaHash },
+    CompileAndVerifyMigration { source_rust: cap::String, v1: SchemaHash, v2: SchemaHash },
     /// Atomic producer commit: write real `B3Commit` + SHA-1 `Oid`, advance branch ref, and
     /// CAS-flip `vfs.bgws` superblock — ONLY emitted once BOTH `blaze check` AND migration
     /// verification succeed.
@@ -207,7 +208,7 @@ impl<A: Allocator> fmt::Debug for VfsTxEffect<A> {
 }
 
 /// Incoming driver completions delivered to [`VfsTxGate::step`].
-pub enum VfsTxEvent<A: Allocator> {
+pub enum VfsTxEvent<'s, A: Allocator> {
     /// Start verifying the staged transaction (`bgit tx commit --verify`).
     BeginVerify,
     /// Result of `blaze check` against `tx_root_b3`.
@@ -217,7 +218,7 @@ pub enum VfsTxEvent<A: Allocator> {
     /// Result of dry-running `migrate_auto` (returns verified V2 snapshot digest).
     AutoDryRunDone { result: Result<ContentId, StateError> },
     /// LLM returned synthesized Rust migration source code.
-    SynthesizedSourceReady { source_rust: OwnString<A> },
+    SynthesizedSourceReady { source_rust: &'s str },
     /// Result of JIT-compiling and verifying synthesized migration (returns code/snapshot digest).
     SynthesizedVerifyDone { result: Result<ContentId, StateError> },
     /// Result of `bgit` writing the real Git commit + flipping `vfs.bgws`.
@@ -226,7 +227,7 @@ pub enum VfsTxEvent<A: Allocator> {
     Cancel { reason: StateError },
 }
 
-impl<A: Allocator> fmt::Debug for VfsTxEvent<A> {
+impl<A: Allocator> fmt::Debug for VfsTxEvent<'_, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VfsTxEvent::BeginVerify => f.write_str("BeginVerify"),
@@ -257,7 +258,7 @@ impl<A: Allocator> fmt::Debug for VfsTxEvent<A> {
 }
 
 impl<A: Allocator> Request for VfsTxEffect<A> {
-    type Answer<'s> = VfsTxEvent<A>;
+    type Answer<'s> = VfsTxEvent<'s, A>;
 }
 
 // Driver-provided schemas can be discarded before validation, including on a
@@ -407,14 +408,14 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
     }
 
     /// Advance the sans-IO transaction verification gate by one event.
-    pub fn step(&mut self, event: VfsTxEvent<A>) -> Result<Option<VfsTxEffect<A>>, StateError> {
+    pub fn step(&mut self, event: VfsTxEvent<'_, A>) -> Result<Option<VfsTxEffect<A>>, StateError> {
         self.step_planted(event, NoPlant)
     }
 
     /// [`Self::step`] with a planted-bug control seam (rule 43 `dst-not-review`).
     pub fn step_planted(
         &mut self,
-        event: VfsTxEvent<A>,
+        event: VfsTxEvent<'_, A>,
         plant: impl Planted<StatePlant>,
     ) -> Result<Option<VfsTxEffect<A>>, StateError> {
         match event {
@@ -502,12 +503,16 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                         Ok(Some(VfsTxEffect::DryRunAutoMigration { plan: auto_plan }))
                     }
                     MigrationPlan::NeedsSynthesizedMigration { prompt_spec, .. } => {
-                        let prompt_tab = match build_migration_prompt_tab(
-                            &prompt_spec,
-                            &self.live_sample,
-                            self.max_sample_rows,
-                            self.alloc,
-                        ) {
+                        let erased = Erased::new(self.alloc);
+                        let prompt = with alloc = erased.handle() {
+                            build_migration_prompt_tab(
+                                &prompt_spec,
+                                &self.live_sample,
+                                self.max_sample_rows,
+                                self.alloc,
+                            )
+                        };
+                        let prompt_tab = match prompt {
                             Ok(t) => t,
                             Err(reason) => return Ok(Some(self.emit_abort_effect(reason)?)),
                         };
@@ -555,6 +560,14 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 let v2_hash = self.target_schema_hash.ok_or_else(|| {
                     StateError::invalid_phase("missing target schema hash for synthesized migration")
                 })?;
+                // A request survives suspension, but the driver's answer is only borrowed
+                // for this step. Allocate after checking the phase and before publication.
+                let erased = Erased::new(self.alloc);
+                let source = with alloc = erased.handle() { cap::String::try_from_str(source_rust) };
+                let source_rust = match source {
+                    Ok(text) => text,
+                    Err(why) => return Ok(Some(self.emit_abort_effect(StateError::Alloc(why))?)),
+                };
                 self.phase = VfsTxPhase::VerifyingSynthesizedMigration;
                 Ok(Some(VfsTxEffect::CompileAndVerifyMigration {
                     source_rust,
@@ -637,7 +650,7 @@ impl<A: Allocator + Copy> DoWorkflow for VfsTxGate<A> {
 
     fn step(
         &mut self,
-        answer: Option<VfsTxEvent<A>>,
+        answer: Option<VfsTxEvent<'_, A>>,
         _cx: &mut (),
     ) -> DoStep<Self::Req, Self::Out> {
         // AbortTx transfers the lease to the driver. Its acknowledgement must not

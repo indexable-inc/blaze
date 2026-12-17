@@ -70,6 +70,11 @@
         "crates/blaze-sqlite/src/lib.rs",
         "crates/blaze-sqlite/src/tests/refine.rs"
       ]
+    },
+    {
+      "lane": "H410",
+      "summary": "Text::push_str now returns Result<(), TryReserveError>. Propagate failures through fmt::Write and Connection::create, and reserve the full NUL-terminated buffer fallibly before copying bytes. Error::Buffer retains the reservation failure and operation for direct appends and C buffers.",
+      "files": ["crates/blaze-sqlite/src/lib.rs"]
     }
   ],
   "open": [],
@@ -85,6 +90,7 @@
     "H234 static audit found no listed Stage-0 constructs or workspace signature mismatches. Text reads validate UTF-8, NaN binds fail explicitly, and SQLite receives infinities, signed zero and i64::MIN directly.",
     "H260 static review only. Bound text remains length-delimited. Added regressions for pragma side effects and nested savepoints surviving a failed schema creation. No builds or tests ran.",
     "H288 static Stage-0 sweep found no remaining listed traps.",
-    "H330 static audit of all six rules. SQLite FFI retains explicit NUL termination and length checks. No builds or tests ran."
+    "H330 static audit of all six rules. SQLite FFI retains explicit NUL termination and length checks. No builds or tests ran.",
+    "H410 static audit found no external SQLite caller, macro_rules!, production panic!, unwrap(), expect(), unchecked input indexing or legacy blaze_own containers. Text, Statement, Error::Rollback and heap helpers use std strings, vectors and boxes. The manifest has no blaze-own dependency and was outside this lane. Test push_str calls use std::String."
   ]
 }

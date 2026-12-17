@@ -56,6 +56,16 @@
       "files": [
         "crates/blaze-semver/src/ident.rs"
       ]
+    },
+    {
+      "lane": "H410",
+      "severity": "P2",
+      "summary": "Move long SemVer identifiers from String<A> to cap::String.",
+      "mechanism": "The heap variant retains the owner needed by Ident<A> for independent clones and automatic Drop. Ident releases its text with replace_linear and DropWith on success and on later parse errors. Added clone, clone_in and malformed build suffix cases.",
+      "files": [
+        "crates/blaze-semver/src/ident.rs",
+        "crates/blaze-semver/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,6 +81,8 @@
     "Wave 4 H234 static audit. SemVer parses UTF-8 strings with ASCII identifiers. Stage-0 and workspace signature review found no changes needed.",
     "H260 source review covered version grammar, precedence and requirement matching. No builds or tests ran.",
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 static review. Numeric comparisons retain the significant digit ranges."
+    "H330 static review. Numeric comparisons retain the significant digit ranges.",
+    "H410 retains VersionReq<A>::comparators: blaze_own::Vec<Comparator<A>, A>. Direct field readers are crates/blaze-audit/src/version.rs:99,125 (within and fix), crates/blaze-audit/src/tests.rs:173 and crates/blaze-unit-graph/src/resolve.rs:266,285 (required). star_in, parse_in and Clone construct that field directly.",
+    "H410 static audit found no production panic!, unwrap(), expect(), unchecked input indexing or macro_rules! definitions. Allocation failures still follow the allocator's failure path. crates/blaze-manifest/src/layout/mod.rs:688 exhaustively matches What. No builds or tests ran."
   ]
 }

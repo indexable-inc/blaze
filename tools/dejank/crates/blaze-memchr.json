@@ -73,6 +73,10 @@
     },
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. Search bounds are checked and SIMD dispatch is unchanged.",
-    "H376 static review. Test vectors use alloc. No blaze-own or blaze-std dependency."
+    "H376 static review. Test vectors use alloc. No blaze-own or blaze-std dependency.",
+    {
+      "lane": "H410",
+      "summary": "Static audit found no stored-allocator containers, panicking production APIs or macro_rules definitions to migrate. Two-Way search checks windows, SIMD loads require full prefixes and reverse scans bound both slice lengths before splitting. The chunk_parity expectations and alloc::vec::Vec uses are test-only. No external callers block a migration."
+    }
   ]
 }

@@ -50,7 +50,7 @@
 //!    errors ([`ReadError`], [`WriteError`]) naming byte offset, `line:col`, and path.
 //! 5. **Typed [`FromValue`](blaze_data::FromValue) / [`ToValue`](blaze_data::ToValue) API**:
 //!    [`read`], [`read_typed`], [`write`], [`write_pretty`], [`write_typed`], and
-//!    [`write_typed_pretty`], all taking explicit [`Alloc`](blaze_own::Alloc) with zero third-party
+//!    [`write_typed_pretty`], using [`Alloc`](blaze_own::Alloc) with zero third-party
 //!    dependencies (`#![no_std]`, `#![blaze::sans_io]`).
 
 #![no_std]
@@ -320,7 +320,7 @@ pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
 }
 
 // Both keys (including quoted empty keys) and indices append nonempty text.
-fn append_path_step<A: Allocator>(out: &mut String<A>, step: Step<'_>) {
+fn append_path_step(out: &mut impl write::Output, step: Step<'_>) {
     let before = !out.is_empty();
     if write_step(out, step, before).is_err() {
         // Preserve the original diagnostic even if path formatting ever becomes fallible.

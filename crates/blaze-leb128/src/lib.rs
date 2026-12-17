@@ -164,16 +164,12 @@ pub const fn encode_i64(value: i64) -> ([u8; MAX_LEN], usize) {
     (encode(u64::from_ne_bytes(value.to_ne_bytes()), len, true), len)
 }
 
-/// Appends the first `len` of `bytes`: one 8-byte store when the vector has room for 8, so a
-/// vector sized exactly never grows for it.
+/// One word when the spare capacity allows it. The writer commits only the
+/// encoded prefix, so an exactly sized destination never grows for padding.
 #[inline]
-fn append<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8; MAX_LEN], len: usize) {
-    let start = out.len();
-    let store = if len < 8 && out.capacity() - start >= 8 { 8 } else { len };
-    out.extend_from_slice(bytes.get(..store).unwrap_or(bytes));
-    if store > len {
-        out.truncate(start + len);
-    }
+fn store_bytes(bytes: &[u8; MAX_LEN], len: usize, spare: usize) -> &[u8] {
+    let store = if len < 8 && spare >= 8 { 8 } else { len };
+    bytes.get(..store).unwrap_or(bytes)
 }
 
 /// Appends `value` unsigned to `out`, a vector in the caller's allocator.
@@ -183,7 +179,10 @@ pub fn write_u64_in<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
         Ok(byte) if byte < 0x80 => out.push(byte),
         Ok(_) | Err(_) => {
             let (bytes, len) = encode_u64(value);
-            append(out, &bytes, len);
+            let start = out.len();
+            let stored = store_bytes(&bytes, len, out.capacity() - start);
+            out.extend_from_slice(stored);
+            out.truncate(start + len);
         }
     }
 }
@@ -197,7 +196,10 @@ pub fn write_i64_in<A: Allocator>(out: &mut Vec<u8, A>, value: i64) {
         }
         Ok(_) | Err(_) => {
             let (bytes, len) = encode_i64(value);
-            append(out, &bytes, len);
+            let start = out.len();
+            let stored = store_bytes(&bytes, len, out.capacity() - start);
+            out.extend_from_slice(stored);
+            out.truncate(start + len);
         }
     }
 }

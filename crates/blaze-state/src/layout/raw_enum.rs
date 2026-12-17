@@ -245,14 +245,16 @@ impl RawEnumLayout {
 
     /// Borrow the name of `variant`.
     #[inline]
-    pub fn variant_name(&self, variant: &RawVariantLayout) -> &str {
-        self.variant_names.as_str().get(variant.name_start..variant.name_end).unwrap_or("")
+    pub fn variant_name(&self, variant: &RawVariantLayout) -> Result<&str, HotReloadRefused> {
+        self.variant_names.as_str().get(variant.name_start..variant.name_end)
+            .ok_or_else(|| HotReloadRefused::bound_exceeded("invalid variant name range", self.variant_names.len()))
     }
 
     /// Borrow the payload fields of `variant`.
     #[inline]
-    pub fn variant_fields(&self, variant: &RawVariantLayout) -> &[ReflectedFieldInfo] {
-        self.variant_fields.as_slice().get(variant.fields_start..variant.fields_end).unwrap_or(&[])
+    pub fn variant_fields(&self, variant: &RawVariantLayout) -> Result<&[ReflectedFieldInfo], HotReloadRefused> {
+        self.variant_fields.as_slice().get(variant.fields_start..variant.fields_end)
+            .ok_or_else(|| HotReloadRefused::bound_exceeded("invalid variant fields range", self.variant_fields.len()))
     }
 
     /// Free all backing buffers via the active `using alloc: Alloc<'_>` capability.

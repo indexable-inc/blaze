@@ -4,7 +4,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, BTreeSet, DropWith, Erased, LinearGuard, String, Vec, cap};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec, cap, replace_linear};
 
 use super::{RegexError, RegexErrorKind, RegexLimits, RegexPlant};
 
@@ -75,9 +75,9 @@ pub enum AnchorKind {
 pub struct NamedCapture {
     /// 1-based capturing group index.
     pub group: u32,
-    /// Start byte offset in [`Ast::capture_names`].
+    /// Start byte offset in the AST's capture name buffer.
     pub name_start: u32,
-    /// Length in bytes in [`Ast::capture_names`].
+    /// Length in bytes in the AST's capture name buffer.
     pub name_len: u32,
 }
 
@@ -125,10 +125,18 @@ pub struct Ast<A: Allocator> {
     pub children: Vec<NodeId, A>,
     pub ranges: Vec<CharRange, A>,
     pub named_captures: Vec<NamedCapture, A>,
-    pub capture_names: String<A>,
+    pub(super) capture_names: cap::String,
+    storage: A,
     pub root: NodeId,
     /// Total number of capturing groups including group `0`.
     pub num_groups: usize,
+}
+
+impl<A: Allocator> Drop for Ast<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.storage);
+        replace_linear(&mut self.capture_names, cap::String::new()).drop_with(erased.handle());
+    }
 }
 
 impl<A: Allocator> Ast<A> {
@@ -261,8 +269,8 @@ fn parse_with_stacks<A: Allocator + Copy>(
     let mut children: Vec<NodeId, A> = Vec::new_in(storage);
     let mut ranges: Vec<CharRange, A> = Vec::new_in(storage);
     let mut named_captures: Vec<NamedCapture, A> = Vec::new_in(storage);
-    let mut declarations = BTreeSet::new_in(storage);
-    let mut capture_names: String<A> = String::new_in(storage);
+    let mut declarations = LinearGuard::new(cap::BTreeSet::<&str>::new(), move |v| v.drop_with(alloc));
+    let mut capture_names = LinearGuard::new(cap::String::new(), move |v| v.drop_with(alloc));
 
     let mut frames = LinearGuard::new(cap::Vec::<GroupFrame>::new(), move |v| v.drop_with(alloc));
     let mut seq_stack = LinearGuard::new(cap::Vec::<NodeId>::new(), move |v| v.drop_with(alloc));
@@ -554,7 +562,8 @@ fn parse_with_stacks<A: Allocator + Copy>(
         children,
         ranges,
         named_captures,
-        capture_names,
+        capture_names: LinearGuard::dismiss(capture_names),
+        storage,
         root,
         num_groups: explicit_captures.saturating_add(1),
     })
@@ -580,10 +589,10 @@ fn parse_capture_name<'p, A: Allocator>(
     cursor: &mut Cursor<'p>,
     open_offset: usize,
     group: u32,
-    declarations: &mut BTreeSet<&'p str, A>,
+    declarations: &mut cap::BTreeSet<&'p str>,
     named_captures: &mut Vec<NamedCapture, A>,
-    capture_names: &mut String<A>,
-) -> Result<(), RegexError> {
+    capture_names: &mut cap::String,
+) -> Result<(), RegexError> using alloc: Alloc<'_> {
     let start_pos = cursor.pos;
     let mut len = 0usize;
     let mut closed = false;

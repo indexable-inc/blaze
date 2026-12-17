@@ -11,7 +11,10 @@ use blaze_data::pointer::{self, PathLimits};
 use blaze_data::{Cursor, Int, Map, Shape, Step, Value};
 use blaze_format_core::SchemaHash;
 use blaze_ids::ContentId;
-use blaze_own::{Erased, String as OwnString, TextHead, Vec as OwnVec};
+use blaze_own::{
+    Alloc, DropWith, Erased, LinearGuard, String as OwnString, TextHead, Vec as OwnVec, cap,
+    replace_linear,
+};
 
 use crate::{StateError, push_scratch, scratch};
 use crate::schema::{SchemaDesc, StateSchema};
@@ -25,14 +28,16 @@ mod snapshot_tests {
     use super::*;
     use blaze_own::testing::heap;
 
-    struct Sample {
-        ratio: f32,
-    }
+    use crate::tests::Sample;
 
-    crate::state_schema! {
-        for Sample, version = 1 {
-            ratio: f32 = 0.1,
-        }
+    #[test]
+    fn diff_path_escapes_keys_and_formats_indices() {
+        let alloc = heap().alloc();
+        let path = with alloc = alloc {
+            diff_pointer::<Alloc<'_>>(&[], Step::Key("a/~é"), Step::Index(42))
+        }.expect("diff pointer");
+        assert_eq!(path.as_str(), "/a~1~0é/42");
+        path.drop_with(alloc);
     }
 
     #[test]
@@ -58,7 +63,7 @@ mod snapshot_tests {
         );
         let snap = root.snapshot_cbor(CborLimits::SHIPPED).expect("snapshot");
         let restored = StateRoot::<Sample, _>::restore_cbor_verified(
-            snap.cbor.as_slice(), snap.digest, CborLimits::SHIPPED, alloc,
+            snap.cbor(), snap.digest, CborLimits::SHIPPED, alloc,
         ).expect("restore");
         assert_eq!(&snap.preserved_unknown, restored.preserved_unknown());
         assert_ne!(&snap.preserved_unknown, root.preserved_unknown());
@@ -100,7 +105,7 @@ mod snapshot_tests {
             Sample::SCHEMA_HASH, 1, None, value, &Map::new_in(alloc), CborLimits::SHIPPED, alloc,
         ).expect("snapshot");
         assert!(matches!(
-            StateRoot::<Reader, _>::restore_cbor(snap.cbor.as_slice(), CborLimits::SHIPPED, alloc),
+            StateRoot::<Reader, _>::restore_cbor(snap.cbor(), CborLimits::SHIPPED, alloc),
             Err(StateError::Shape { .. })
         ));
     }
@@ -112,21 +117,23 @@ pub struct StateSnapshot<A: Allocator> {
     pub committed: Option<CommittedGen>,
     pub schema_hash: SchemaHash,
     pub generation: u64,
-    pub cbor: OwnVec<u8, A>,
+    pub(crate) cbor: cap::Vec<u8>,
+    pub(crate) alloc: A,
     pub digest: ContentId,
     pub preserved_unknown: Map<A>,
 }
 
-impl<A: Allocator + Clone> Clone for StateSnapshot<A> {
-    fn clone(&self) -> Self {
-        Self {
-            committed: self.committed,
-            schema_hash: self.schema_hash,
-            generation: self.generation,
-            cbor: self.cbor.clone(),
-            digest: self.digest,
-            preserved_unknown: self.preserved_unknown.clone(),
-        }
+impl<A: Allocator> StateSnapshot<A> {
+    /// Canonical envelope bytes covered by the snapshot digest.
+    pub fn cbor(&self) -> &[u8] {
+        self.cbor.as_slice()
+    }
+}
+
+impl<A: Allocator> Drop for StateSnapshot<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.cbor, cap::Vec::new()).drop_with(erased.handle());
     }
 }
 
@@ -276,11 +283,16 @@ pub(crate) fn encode_snapshot_envelope<A: Allocator + Copy>(
         archive
     };
 
+    // The external CBOR writer only accepts an allocator-owning Vec. Transfer
+    // validated bytes once, after the last fallible envelope operation.
+    let erased = Erased::new(alloc);
+    let bytes = with alloc = erased.handle() { cap::Vec::try_from_slice(cbor.as_slice()) }?;
     Ok(StateSnapshot {
         committed,
         schema_hash,
         generation,
-        cbor,
+        cbor: bytes,
+        alloc,
         digest,
         preserved_unknown,
     })
@@ -501,9 +513,9 @@ impl<S: StateSchema, A: Allocator + Copy> StateRoot<S, A> {
 
     /// Execute a live [`StateQuery`] and render the result as compact LLM-friendly `blaze-tab`
     /// text (40-60% fewer tokens than JSON).
-    pub fn query_tab(&self, q: StateQuery<'_>) -> Result<OwnString<A>, StateError> {
+    pub fn query_tab(&self, q: StateQuery<'_>) -> Result<cap::String, StateError> using alloc: Alloc<'_> {
         let value = self.query(q)?;
-        render_value_tab(&value, self.alloc)
+        render_value_tab(&value, blaze_tab::WriteOptions::COMPACT)
     }
 
     /// Capture a deterministic canonical CBOR [`StateSnapshot`] (`(schema_hash, generation,
@@ -575,25 +587,15 @@ impl<S: StateSchema + fmt::Debug, A: Allocator + Copy> fmt::Debug for StateRoot<
     }
 }
 
-/// Format any [`Value`] into compact `blaze-tab` text in `alloc`.
-pub(crate) fn render_value_tab<A: Allocator + Copy>(
+/// Write directly to the caller's buffer and release partial output on error.
+pub(crate) fn render_value_tab<A: Allocator>(
     value: &Value<A>,
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let erased = Erased::new(alloc);
-    let tab = blaze_tab::write(value, erased.handle()).map_err(|e| StateError::from_tab_write(&e))?;
-    Ok(OwnString::try_from_str_in(tab.as_str(), alloc)?)
-}
-
-/// Format any [`Value`] into pretty-indented `blaze-tab` text in `alloc`.
-pub(crate) fn render_value_tab_pretty<A: Allocator + Copy>(
-    value: &Value<A>,
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let erased = Erased::new(alloc);
-    let tab = blaze_tab::write_pretty(value, erased.handle())
-        .map_err(|e| StateError::from_tab_write(&e))?;
-    Ok(OwnString::try_from_str_in(tab.as_str(), alloc)?)
+    options: blaze_tab::WriteOptions,
+) -> Result<cap::String, StateError> using alloc: Alloc<'_> {
+    let storage = alloc;
+    let mut out = LinearGuard::new(cap::String::new(), move |s| s.drop_with(storage));
+    blaze_tab::write_into(value, &mut out, options).map_err(|e| StateError::from_tab_write(&e))?;
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Kind of structural difference between two live state [`Value`]s.
@@ -616,21 +618,18 @@ impl ValueDiffKind {
 }
 
 /// One difference entry emitted by [`diff_state_values`].
+#[blaze::linear]
 pub struct ValueDiffEntry<A: Allocator> {
-    pub path: OwnString<A>,
+    pub path: cap::String,
     pub kind: ValueDiffKind,
     pub before: Option<Value<A>>,
     pub after: Option<Value<A>>,
 }
 
-impl<A: Allocator + Clone> Clone for ValueDiffEntry<A> {
-    fn clone(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            kind: self.kind,
-            before: self.before.clone(),
-            after: self.after.clone(),
-        }
+impl<'a, A: Allocator> DropWith<Alloc<'a>> for ValueDiffEntry<A> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.path.drop_with(alloc);
     }
 }
 
@@ -687,47 +686,61 @@ fn diff_pointer<'a, A: Allocator + Copy>(
     parents: &[DiffFrame<'a, A>],
     current: Step<'a>,
     suffix: Step<'a>,
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let mut path = OwnString::new_in(alloc);
-    for step in parents.iter().map(|parent| parent.step).chain([current, suffix]) {
-        match step {
-            Step::Root => {}
-            Step::Key(key) => {
-                path.try_push('/')?;
-                // Preflight exactly what the infallible fmt writer will append.
-                let escapes = key.bytes().filter(|&b| b == b'~' || b == b'/').count();
-                path.try_reserve(key.len() + escapes)?;
-                let Ok(()) = pointer::escape_token_into(key, &mut path) else {
-                    return Err(StateError::Shape {
-                        path: TextHead::of(path.as_str()),
-                        shape: Shape::Invalid { ty: "pointer" },
-                        note: TextHead::of("failed to escape key"),
-                    });
-                };
-            }
-            Step::Index(index) => {
-                path.try_push('/')?;
-                // A byte contributes fewer than three decimal digits.
-                path.try_reserve(core::mem::size_of::<usize>() * 3)?;
-                blaze_own::format_into!(&mut path, "{index}");
-            }
+) -> Result<cap::String, StateError> using alloc: Alloc<'_> {
+    struct Sink<'s, 'cx> {
+        path: &'s mut cap::String,
+        storage: Alloc<'cx>,
+        error: Option<blaze_own::AllocFailure>,
+    }
+
+    impl fmt::Write for Sink<'_, '_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            with alloc = self.storage { self.path.try_push_str(text) }.map_err(|why| {
+                self.error = Some(why);
+                fmt::Error
+            })
         }
     }
-    Ok(path)
+
+    let storage = alloc;
+    let mut path = LinearGuard::new(cap::String::new(), move |s| s.drop_with(storage));
+    for step in parents.iter().map(|parent| parent.step).chain([current, suffix]) {
+        let mut sink = Sink { path: &mut path, storage, error: None };
+        let written = match step {
+            Step::Root => continue,
+            Step::Key(key) => {
+                sink.path.try_push('/')?;
+                pointer::escape_token_into(key, &mut sink)
+            }
+            Step::Index(index) => fmt::write(&mut sink, format_args!("/{index}")),
+        };
+        if written.is_err() {
+            if let Some(why) = sink.error {
+                return Err(StateError::Alloc(why));
+            }
+            return Err(StateError::Shape {
+                path: TextHead::of(sink.path.as_str()),
+                shape: Shape::Invalid { ty: "pointer" },
+                note: TextHead::of("failed to format pointer"),
+            });
+        }
+    }
+    Ok(LinearGuard::dismiss(path))
 }
 
 /// Iteratively compute the structural diff between two state snapshot [`Value`]s, bounded by
 /// `max_entries` (zero recursion, deterministic sorted-key order).
+/// Release the returned vector and its paths with `drop_with_alloc_elems(alloc)`.
 pub fn diff_state_values<A: Allocator + Copy>(
     before: &Value<A>,
     after: &Value<A>,
     max_entries: usize,
-    alloc: A,
-) -> Result<OwnVec<ValueDiffEntry<A>, A>, StateError> {
-    let mut out = OwnVec::new_in(alloc);
-    let erased = Erased::new(alloc);
-    let storage = erased.handle();
+    data_alloc: A,
+) -> Result<cap::Vec<ValueDiffEntry<A>>, StateError> using alloc: Alloc<'_> {
+    let storage = alloc;
+    let mut out = LinearGuard::new(cap::Vec::<ValueDiffEntry<A>>::new(), move |v| {
+        v.drop_with_alloc_elems(storage)
+    });
     let mut stack = scratch(storage);
     let mut frame = DiffFrame { step: Step::Root, before, after, next: 0, next_after: 0 };
 
@@ -737,12 +750,15 @@ pub fn diff_state_values<A: Allocator + Copy>(
                 return Err(StateError::DiffLimitExceeded { limit: max_entries });
             }
             let entry = ValueDiffEntry {
-                path: diff_pointer(stack.as_slice(), frame.step, suffix, alloc)?,
                 kind,
-                before: old.map(|value| value.copy_in(alloc)),
-                after: new.map(|value| value.copy_in(alloc)),
+                before: old.map(|value| value.copy_in(data_alloc)),
+                after: new.map(|value| value.copy_in(data_alloc)),
+                path: with alloc = storage { diff_pointer(stack.as_slice(), frame.step, suffix) }?,
             };
-            out.try_push(entry).map_err(|r| StateError::Alloc(r.why))
+            with alloc = storage { out.try_push(entry) }.map_err(|refused| {
+                refused.value.drop_with(storage);
+                StateError::Alloc(refused.why)
+            })
         };
 
         // Emit removals and additions once, then descend into common children in order.
@@ -816,7 +832,7 @@ pub fn diff_state_values<A: Allocator + Copy>(
         } else if let Some(parent) = stack.pop() {
             frame = parent;
         } else {
-            return Ok(out);
+            return Ok(LinearGuard::dismiss(out));
         }
     }
 }
@@ -824,27 +840,27 @@ pub fn diff_state_values<A: Allocator + Copy>(
 /// Render [`diff_state_values`] entries as a compact `blaze-tab` table (`[[after before kind path]; ...]`).
 pub fn diff_state_values_tab<A: Allocator + Copy>(
     entries: &[ValueDiffEntry<A>],
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let mut rows = OwnVec::try_with_capacity_in(entries.len().min(256), alloc)?;
+    data_alloc: A,
+) -> Result<cap::String, StateError> using alloc: Alloc<'_> {
+    let mut rows = OwnVec::try_with_capacity_in(entries.len().min(256), data_alloc)?;
     for entry in entries {
-        let mut row = Map::new_in(alloc);
+        let mut row = Map::new_in(data_alloc);
         let _ = row.insert(
-            OwnString::try_from_str_in("path", alloc)?,
-            Value::Text(OwnString::try_from_str_in(entry.path.as_str(), alloc)?),
+            OwnString::try_from_str_in("path", data_alloc)?,
+            Value::Text(OwnString::try_from_str_in(entry.path.as_str(), data_alloc)?),
         );
         let _ = row.insert(
-            OwnString::try_from_str_in("kind", alloc)?,
-            Value::Text(OwnString::try_from_str_in(entry.kind.name(), alloc)?),
+            OwnString::try_from_str_in("kind", data_alloc)?,
+            Value::Text(OwnString::try_from_str_in(entry.kind.name(), data_alloc)?),
         );
         if let Some(b) = &entry.before {
-            let _ = row.insert(OwnString::try_from_str_in("before", alloc)?, b.copy_in(alloc));
+            let _ = row.insert(OwnString::try_from_str_in("before", data_alloc)?, b.copy_in(data_alloc));
         }
         if let Some(a) = &entry.after {
-            let _ = row.insert(OwnString::try_from_str_in("after", alloc)?, a.copy_in(alloc));
+            let _ = row.insert(OwnString::try_from_str_in("after", data_alloc)?, a.copy_in(data_alloc));
         }
         rows.try_push(Value::Map(row)).map_err(|r| StateError::Alloc(r.why))?;
     }
     let val = Value::List(rows);
-    render_value_tab(&val, alloc)
+    render_value_tab(&val, blaze_tab::WriteOptions::COMPACT)
 }

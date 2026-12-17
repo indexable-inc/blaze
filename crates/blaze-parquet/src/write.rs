@@ -16,11 +16,12 @@ use core::{alloc::Allocator, ops::Range};
 use blaze_columns::{Batch, Column, Field, Scalar, Type, Values};
 use blaze_int::Int;
 use blaze_kit::Dict;
-use blaze_own::{Alloc, AllocFailure, Erased, String, Vec, cap, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, String, Vec, cap, replace_linear};
 
 use crate::{
     Compression, MAGIC, ParquetError, column_name, delta,
     levels::{self, Refused},
+    thrift::ByteSink,
     meta::{
         self, ColumnChunk, ColumnMeta, FileMeta, KeyValue, Logical, PageHeader, RowGroup, SchemaElement,
         Statistics, converted, encoding, page, physical, repetition,
@@ -183,62 +184,67 @@ impl Plan {
 }
 
 /// The schema elements of `fields`, depth first under the root `schema`.
-fn schema<A: Allocator + Copy>(fields: &[Field<A>], alloc: A) -> Result<Vec<SchemaElement<A>, A>, ParquetError> {
-    let element = |name: &str| SchemaElement {
-        ty: None,
-        type_length: None,
-        repetition: None,
-        name: String::from_str_in(name, alloc),
-        num_children: None,
-        converted: None,
-        scale: None,
-        precision: None,
-        field_id: None,
-        logical: None,
+fn schema<A: Allocator + Copy>(fields: &[Field<A>], alloc: A) -> Result<cap::Vec<SchemaElement<A>>, ParquetError> {
+    let storage = Erased::new(&alloc);
+    let element = |name: &str| -> Result<SchemaElement<A>, ParquetError> {
+        let name = with alloc = storage.handle() { cap::String::try_from_str(name) };
+        Ok(SchemaElement {
+            ty: None,
+            type_length: None,
+            repetition: None,
+            alloc,
+            name: name.map_err(refused_alloc)?,
+            num_children: None,
+            converted: None,
+            scale: None,
+            precision: None,
+            field_id: None,
+            logical: None,
+        })
     };
-    let mut out = Vec::with_capacity_in(fields.len().min(1024), alloc);
-    let mut root = element("schema");
+    let mut out = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+    let mut root = element("schema")?;
     root.num_children = Some(checked_size(fields.len(), "too many schema fields")?);
-    out.push(root);
+    with alloc = storage.handle() { out.try_push(root).map_err(|r| refused_alloc(r.why))?; }
     for field in fields {
         let leaf = Leaf::of(field.ty, field.nullable);
         let rep = if field.nullable { repetition::OPTIONAL } else { repetition::REQUIRED };
         let (converted, logical) = leaf.annotations();
-        let mut value = element(if leaf.list { "element" } else { field.name() });
+        let mut value = element(if leaf.list { "element" } else { field.name() })?;
         value.ty = Some(leaf.physical());
         value.converted = converted;
         value.logical = logical;
         if leaf.list {
-            let mut list = element(field.name());
+            let mut list = element(field.name())?;
             list.repetition = Some(rep);
             list.num_children = Some(1);
             list.converted = Some(converted::LIST);
             list.logical = Some(Logical::List);
-            out.push(list);
-            let mut repeated = element("list");
+            with alloc = storage.handle() { out.try_push(list).map_err(|r| refused_alloc(r.why))?; }
+            let mut repeated = element("list")?;
             repeated.repetition = Some(repetition::REPEATED);
             repeated.num_children = Some(1);
-            out.push(repeated);
+            with alloc = storage.handle() { out.try_push(repeated).map_err(|r| refused_alloc(r.why))?; }
             value.repetition = Some(repetition::REQUIRED);
         } else {
             value.repetition = Some(rep);
         }
-        out.push(value);
+        with alloc = storage.handle() { out.try_push(value).map_err(|r| refused_alloc(r.why))?; }
     }
-    Ok(out)
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// A column chunk's statistics as they are gathered.
-struct Stats<A: Allocator> {
+struct Stats {
     nulls: i64,
     int: Option<(i128, i128)>,
     float: Option<(f64, f64)>,
     boolean: Option<(bool, bool)>,
-    text: Option<(Vec<u8, A>, Vec<u8, A>)>,
+    text: Option<(cap::Vec<u8>, cap::Vec<u8>)>,
 }
 
-impl<A: Allocator + Copy> Stats<A> {
-    fn new() -> Stats<A> {
+impl Stats {
+    fn new() -> Stats {
         Stats { nulls: 0, int: None, float: None, boolean: None, text: None }
     }
 
@@ -266,69 +272,81 @@ impl<A: Allocator + Copy> Stats<A> {
         });
     }
 
-    fn text(&mut self, value: &[u8], alloc: A) {
+    fn text(&mut self, value: &[u8]) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         match &mut self.text {
             Some((low, high)) => {
                 if value < low.as_slice() {
                     low.clear();
-                    low.extend_from_slice(value);
+                    low.try_extend_from_slice(value).map_err(refused_alloc)?;
                 }
                 if value > high.as_slice() {
                     high.clear();
-                    high.extend_from_slice(value);
+                    high.try_extend_from_slice(value).map_err(refused_alloc)?;
                 }
             }
             None => {
-                self.text = Some((Vec::from_slice_in(value, alloc), Vec::from_slice_in(value, alloc)));
+                let low = LinearGuard::new(cap::Vec::try_from_slice(value).map_err(refused_alloc)?, move |v| v.drop_with(alloc));
+                let high = cap::Vec::try_from_slice(value).map_err(refused_alloc)?;
+                self.text = Some((LinearGuard::dismiss(low), high));
             }
+        }
+        Ok(())
+    }
+
+    fn clear_text(&mut self, storage: Alloc<'_>) {
+        if let Some((low, high)) = replace_linear(&mut self.text, None) {
+            low.drop_with(storage);
+            high.drop_with(storage);
         }
     }
 
     /// The chunk's statistics in the leaf's plain encoding.
-    fn finish(&mut self, leaf: Leaf, alloc: A) -> Statistics<A> {
-        let bytes = |raw: &[u8]| Some(Vec::from_slice_in(raw, alloc));
-        let (min, max) = match leaf.physical() {
-            physical::INT32 => match self.int {
-                Some((low, high)) => {
-                    (bytes(&low.truncate_to::<i32>().to_le_bytes()), bytes(&high.truncate_to::<i32>().to_le_bytes()))
+    fn finish<A: Allocator + Copy>(&mut self, leaf: Leaf, alloc: A) -> Result<Statistics<A>, ParquetError> {
+        let storage = Erased::new(&alloc);
+        let mut out = Statistics::new(alloc);
+        out.null_count = Some(self.nulls);
+        let mut bounds = |low: &[u8], high: &[u8]| -> Result<(), ParquetError> {
+            meta::copy_statistic(low, &mut out.min_value, alloc)?;
+            meta::copy_statistic(high, &mut out.max_value, alloc)
+        };
+        match leaf.physical() {
+            physical::INT32 => {
+                if let Some((low, high)) = self.int {
+                    bounds(&low.truncate_to::<i32>().to_le_bytes(), &high.truncate_to::<i32>().to_le_bytes())?;
                 }
-                None => (None, None),
-            },
-            physical::INT64 => match self.int {
-                Some((low, high)) => {
-                    (bytes(&low.truncate_to::<i64>().to_le_bytes()), bytes(&high.truncate_to::<i64>().to_le_bytes()))
+            }
+            physical::INT64 => {
+                if let Some((low, high)) = self.int {
+                    bounds(&low.truncate_to::<i64>().to_le_bytes(), &high.truncate_to::<i64>().to_le_bytes())?;
                 }
-                None => (None, None),
-            },
-            physical::DOUBLE => match self.float {
-                // A zero bound is written as the zero that holds both: -0.0 below, +0.0 above,
-                // as the format asks.
-                Some((low, high)) => {
+            }
+            physical::DOUBLE => {
+                if let Some((low, high)) = self.float {
                     let low = if low == 0.0 { -0.0f64 } else { low };
                     let high = if high == 0.0 { 0.0f64 } else { high };
-                    (bytes(&low.to_le_bytes()), bytes(&high.to_le_bytes()))
+                    bounds(&low.to_le_bytes(), &high.to_le_bytes())?;
                 }
-                None => (None, None),
-            },
-            physical::BOOLEAN => match self.boolean {
-                Some((low, high)) => (bytes(&[u8::from(low)]), bytes(&[u8::from(high)])),
-                None => (None, None),
-            },
-            _ => match self.text.take() {
-                Some((low, high)) if low.len() <= STAT_BYTES && high.len() <= STAT_BYTES => (Some(low), Some(high)),
-                Some(_) | None => (None, None),
-            },
-        };
-        let out = Statistics {
-            max: None,
-            min: None,
-            null_count: Some(self.nulls),
-            distinct_count: None,
-            max_value: max,
-            min_value: min,
-        };
+            }
+            physical::BOOLEAN => {
+                if let Some((low, high)) = self.boolean {
+                    bounds(&[u8::from(low)], &[u8::from(high)])?;
+                }
+            }
+            _ => {
+                if let Some((low, high)) = replace_linear(&mut self.text, None) {
+                    if low.len() <= STAT_BYTES && high.len() <= STAT_BYTES {
+                        out.min_value = Some(low);
+                        out.max_value = Some(high);
+                    } else {
+                        low.drop_with(storage.handle());
+                        high.drop_with(storage.handle());
+                    }
+                }
+            }
+        }
+        self.clear_text(storage.handle());
         *self = Stats::new();
-        out
+        Ok(out)
     }
 }
 
@@ -374,7 +392,7 @@ struct Chunk<A: Allocator + Copy> {
     chunk_values: i64,
     chunk_text_bytes: usize,
     uncompressed: usize,
-    stats: Stats<A>,
+    stats: Stats,
     /// How the chunk's pages are encoded, once its first page with values has said; and what
     /// takes over from a dictionary grown past its bound.
     plan: Option<Plan>,
@@ -395,6 +413,8 @@ struct Chunk<A: Allocator + Copy> {
 
 impl<A: Allocator + Copy> Drop for Chunk<A> {
     fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        self.stats.clear_text(storage.handle());
         replace_linear(&mut self.pages, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
         replace_linear(&mut self.ints, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
         replace_linear(&mut self.bools, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
@@ -443,32 +463,32 @@ impl<A: Allocator + Copy> Chunk<A> {
         match values {
             Values::Bool(it) => {
                 let value = it.get(at).copied().ok_or_else(missing)?;
-                self.bools.push(u8::from(value));
+                self.bools.try_push(u8::from(value)).map_err(|r| refused_alloc(r.why))?;
                 if stats {
                     self.stats.boolean(value);
                 }
             }
-            Values::I32(it) => self.int(it.get(at).copied().ok_or_else(missing)?.into(), stats),
-            Values::U16(it) => self.int(it.get(at).copied().ok_or_else(missing)?.into(), stats),
+            Values::I32(it) => self.int(it.get(at).copied().ok_or_else(missing)?.into(), stats)?,
+            Values::U16(it) => self.int(it.get(at).copied().ok_or_else(missing)?.into(), stats)?,
             Values::U32(it) => {
                 let value = it.get(at).copied().ok_or_else(missing)?;
                 // DELTA_BINARY_PACKED uses signed INT32 even for a UINT_32 annotation.
-                self.ints.push(i64::from(i32::from_ne_bytes(value.to_ne_bytes())));
+                self.ints.try_push(i64::from(i32::from_ne_bytes(value.to_ne_bytes()))).map_err(|r| refused_alloc(r.why))?;
                 if stats {
                     self.stats.int(value.into());
                 }
             }
-            Values::I64(it) => self.int(it.get(at).copied().ok_or_else(missing)?.into(), stats),
+            Values::I64(it) => self.int(it.get(at).copied().ok_or_else(missing)?.into(), stats)?,
             Values::U64(it) => {
                 let value = it.get(at).copied().ok_or_else(missing)?;
-                self.ints.push(i64::from_ne_bytes(value.to_ne_bytes()));
+                self.ints.try_push(i64::from_ne_bytes(value.to_ne_bytes())).map_err(|r| refused_alloc(r.why))?;
                 if stats {
                     self.stats.int(value.into());
                 }
             }
             Values::F64(it) => {
                 let value = it.get(at).copied().ok_or_else(missing)?;
-                self.ints.push(i64::from_ne_bytes(value.to_bits().to_ne_bytes()));
+                self.ints.try_push(i64::from_ne_bytes(value.to_bits().to_ne_bytes())).map_err(|r| refused_alloc(r.why))?;
                 if stats {
                     self.stats.float(value);
                 }
@@ -490,20 +510,21 @@ impl<A: Allocator + Copy> Chunk<A> {
         Ok(())
     }
 
-    fn int(&mut self, value: i64, stats: bool) using alloc: Alloc<'_> {
-        self.ints.push(value);
+    fn int(&mut self, value: i64, stats: bool) -> Result<(), ParquetError> using alloc: Alloc<'_> {
+        self.ints.try_push(value).map_err(|r| refused_alloc(r.why))?;
         if stats {
             self.stats.int(value.into());
         }
+        Ok(())
     }
 
     fn text(&mut self, text: &str, stats: bool) -> Result<(), ParquetError> using alloc: Alloc<'_> {
         let end = self.text.len().checked_add(text.len()).ok_or_else(|| too_large("text offset overflow"))?;
         let end: i32 = checked_size(end, "page text past 2 GiB")?;
-        self.text.extend_from_slice(text.as_bytes());
-        self.ends.push(u32::from_ne_bytes(end.to_ne_bytes()));
+        self.text.try_extend_from_slice(text.as_bytes()).map_err(refused_alloc)?;
+        self.ends.try_push(u32::from_ne_bytes(end.to_ne_bytes())).map_err(|r| refused_alloc(r.why))?;
         if stats {
-            self.stats.text(text.as_bytes(), self.alloc);
+            self.stats.text(text.as_bytes())?;
         }
         Ok(())
     }
@@ -524,7 +545,7 @@ impl<A: Allocator + Copy> Chunk<A> {
                 for row in rows {
                     let present = present_at(row)?;
                     if self.leaf.nullable {
-                        self.defs.push(u8::from(present));
+                        self.defs.try_push(u8::from(present)).map_err(|r| refused_alloc(r.why))?;
                     }
                     if present {
                         self.put(values, row)?;
@@ -538,8 +559,8 @@ impl<A: Allocator + Copy> Chunk<A> {
             Some(offsets) => {
                 for row in rows {
                     if !present_at(row)? {
-                        self.defs.push(0);
-                        self.reps.push(0);
+                        self.defs.try_push(0).map_err(|r| refused_alloc(r.why))?;
+                        self.reps.try_push(0).map_err(|r| refused_alloc(r.why))?;
                         self.page_values += 1;
                         self.stats.nulls += 1;
                     } else {
@@ -553,13 +574,13 @@ impl<A: Allocator + Copy> Chunk<A> {
                             self.end_page(options)?;
                         }
                         if elements.is_empty() {
-                            self.defs.push(max_def - 1);
-                            self.reps.push(0);
+                            self.defs.try_push(max_def - 1).map_err(|r| refused_alloc(r.why))?;
+                            self.reps.try_push(0).map_err(|r| refused_alloc(r.why))?;
                             self.page_values += 1;
                         }
                         for at in elements.start..elements.end {
-                            self.defs.push(max_def);
-                            self.reps.push(u8::from(at != elements.start));
+                            self.defs.try_push(max_def).map_err(|r| refused_alloc(r.why))?;
+                            self.reps.try_push(u8::from(at != elements.start)).map_err(|r| refused_alloc(r.why))?;
                             self.put(values, at)?;
                             self.page_values += 1;
                         }
@@ -714,25 +735,25 @@ impl<A: Allocator + Copy> Chunk<A> {
             (Plan::Plain, Kind::Bool) => {
                 for group in self.bools.chunks(8) {
                     let byte = group.iter().enumerate().fold(0u8, |byte, (bit, value)| byte | (value << bit));
-                    body.push(byte);
+                    body.try_push(byte).map_err(|r| refused_alloc(r.why))?;
                 }
             }
             (Plan::Plain, Kind::Text) => {
                 for i in 0..n {
                     let bytes = Chunk::<A>::text_at(&self.text, &self.ends, i).ok_or_else(|| too_large("invalid page text offsets"))?;
                     let len: i32 = checked_size(bytes.len(), "text past 2 GiB")?;
-                    body.extend_from_slice(&len.to_le_bytes());
-                    body.extend_from_slice(bytes);
+                    body.try_extend_from_slice(&len.to_le_bytes()).map_err(refused_alloc)?;
+                    body.try_extend_from_slice(bytes).map_err(refused_alloc)?;
                 }
             }
             (Plan::Plain, Kind::Int | Kind::Float) => {
                 for value in self.ints.iter() {
-                    body.extend_from_slice(value.to_le_bytes().get(..width).ok_or_else(|| too_large("invalid physical width"))?);
+                    body.try_extend_from_slice(value.to_le_bytes().get(..width).ok_or_else(|| too_large("invalid physical width"))?).map_err(refused_alloc)?;
                 }
             }
             (Plan::Rle, Kind::Bool) => {
                 let at = body.len();
-                body.extend_from_slice(&[0; 4]);
+                body.try_extend_from_slice(&[0; 4]).map_err(refused_alloc)?;
                 let bools = &self.bools;
                 levels::try_encode(body, n, 1, |i| bools.get(i).copied().map(u32::from)).map_err(refused)?;
                 let len: i32 = checked_size(body.len() - at - 4, "RLE body past 2 GiB")?;
@@ -744,7 +765,7 @@ impl<A: Allocator + Copy> Chunk<A> {
                 self.dict_used = true;
                 let last = checked_size(self.dict_distinct().saturating_sub(1), "too many dictionary entries")?;
                 let width = levels::bit_width(last);
-                body.push(width);
+                body.try_push(width).map_err(|r| refused_alloc(r.why))?;
                 let codes = self.dict_codes().get(before..).filter(|it| it.len() == n)
                     .ok_or_else(|| ParquetError::Field { column: column_name(""), why: "wrong number of dictionary codes" })?;
                 levels::try_encode(body, n, width, |i| codes.get(i).copied()).map_err(refused)?;
@@ -786,13 +807,13 @@ impl<A: Allocator + Copy> Chunk<A> {
         header.uncompressed_page_size = size;
         header.compressed_page_size = checked_size(stored.len(), "compressed page past 2 GiB")?;
         head.clear();
-        meta::write_page_header(head, &header, None);
+        meta::write_page_header(head, &header)?;
         self.uncompressed = self.uncompressed.checked_add(head.len())
             .and_then(|size| size.checked_add(body_len)).ok_or_else(|| too_large("chunk size overflow"))?;
         let storage = Erased::new(&self.alloc);
         with alloc = storage.handle() {
-            self.pages.extend_from_slice(head);
-            self.pages.extend_from_slice(stored);
+            self.pages.try_extend_from_slice(head).map_err(refused_alloc)?;
+            self.pages.try_extend_from_slice(stored).map_err(refused_alloc)?;
         }
         Ok(())
     }
@@ -829,7 +850,7 @@ impl<A: Allocator + Copy> Chunk<A> {
         let code = plan.code(self.leaf.kind());
         if !self.encodings.contains(&code) {
             let storage = Erased::new(&self.alloc);
-            with alloc = storage.handle() { self.encodings.push(code); }
+            with alloc = storage.handle() { self.encodings.try_push(code).map_err(|r| refused_alloc(r.why))?; }
         }
         let header = PageHeader {
             ty: page::DATA_PAGE,
@@ -862,7 +883,7 @@ impl<A: Allocator + Copy> Chunk<A> {
 
     /// The chunk's dictionary page (PLAIN values), when a page used the dictionary, appended to
     /// `out`; and its bytes before compression.
-    fn dictionary_page(&mut self, options: &Options, out: &mut Vec<u8, A>) -> Result<usize, ParquetError> {
+    fn dictionary_page(&mut self, options: &Options, out: &mut impl ByteSink) -> Result<usize, ParquetError> {
         if !self.dict_used {
             return Ok(0);
         }
@@ -874,13 +895,13 @@ impl<A: Allocator + Copy> Chunk<A> {
         if self.leaf.kind() == Kind::Text {
             for value in self.text_dict.values() {
                 let len: i32 = checked_size(value.len(), "text past 2 GiB")?;
-                self.body.extend_from_slice(&len.to_le_bytes());
-                self.body.extend_from_slice(value);
+                self.body.try_extend_from_slice(&len.to_le_bytes()).map_err(refused_alloc)?;
+                self.body.try_extend_from_slice(value).map_err(refused_alloc)?;
             }
         } else {
             let width = self.leaf.width();
             for value in self.ints_dict.values() {
-                self.body.extend_from_slice(value.to_le_bytes().get(..width).ok_or_else(|| too_large("invalid physical width"))?);
+                self.body.try_extend_from_slice(value.to_le_bytes().get(..width).ok_or_else(|| too_large("invalid physical width"))?).map_err(refused_alloc)?;
             }
         }
         let Ok(size) = self.body.len().narrow::<i32>() else {
@@ -896,10 +917,10 @@ impl<A: Allocator + Copy> Chunk<A> {
             data: None,
             dictionary: Some((count, encoding::PLAIN)),
         };
-        let at = out.len();
-        meta::write_page_header(out, &header, None);
-        let head = out.len() - at;
-        out.extend_from_slice(stored);
+        let at = out.byte_len();
+        meta::write_page_header(out, &header)?;
+        let head = out.byte_len() - at;
+        out.append_bytes(stored).map_err(refused_alloc)?;
         Ok(head + self.body.len())
     }
 
@@ -920,7 +941,7 @@ impl<A: Allocator + Copy> Chunk<A> {
 /// has them.
 fn prefixed<A: Allocator>(out: &mut Vec<u8, A>, values: &[u8], width: u8) -> Result<(), ParquetError> {
     let at = out.len();
-    out.extend_from_slice(&[0; 4]);
+    out.try_extend_from_slice(&[0; 4]).map_err(refused_alloc)?;
     levels::try_encode(out, values.len(), width, |i| values.get(i).copied().map(u32::from)).map_err(refused)?;
     let Ok(len) = (out.len() - at - 4).narrow::<u32>() else {
         return Err(ParquetError::TooLarge { column: column_name("a page's levels"), what: "levels past 4 GiB" });
@@ -931,30 +952,78 @@ fn prefixed<A: Allocator>(out: &mut Vec<u8, A>, values: &[u8], width: u8) -> Res
 
 /// A Parquet file being written: batches in, row groups cut at [`Options::row_group_rows`].
 pub struct Writer<A: Allocator + Copy> {
+    state: WriteState<A>,
+    out: cap::Vec<u8>,
+    failure: Option<ParquetError>,
+}
+
+impl<A: Allocator + Copy> Drop for Writer<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.out, cap::Vec::new()).drop_with_fn(&self.state.alloc, drop);
+    }
+}
+
+impl<A: Allocator + Copy> Writer<A> {
+    pub fn new(fields: &[Field<A>], options: Options, alloc: A) -> Result<Self, ParquetError> {
+        let state = WriteState::new(fields, options, alloc)?;
+        let storage = Erased::new(&alloc);
+        let out = with alloc = storage.handle() { cap::Vec::try_from_slice(&MAGIC) };
+        let out = out.map_err(refused_alloc)?;
+        Ok(Self { state, out, failure: None })
+    }
+
+    /// A failed append may leave a partially written group. Subsequent calls
+    /// and finish report the original error instead of publishing that group.
+    pub fn write(&mut self, batch: &Batch<A>) -> Result<(), ParquetError> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let alloc = self.state.alloc;
+        let storage = Erased::new(&alloc);
+        let result = self.state.write(batch, &mut (&mut self.out, storage.handle()));
+        if let Err(error) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+
+    /// Finish the file and transfer its bytes with their teardown obligation.
+    pub fn finish(mut self, metadata: &[(&str, &str)]) -> Result<LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>)>, ParquetError> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        let alloc = self.state.alloc;
+        let storage = Erased::new(&alloc);
+        self.state.finish(metadata, &mut (&mut self.out, storage.handle()))?;
+        let out = replace_linear(&mut self.out, cap::Vec::new());
+        Ok(LinearGuard::new(out, move |bytes| bytes.drop_with_fn(&alloc, drop)))
+    }
+}
+
+// Both entry points emit directly into the final output buffer.
+struct WriteState<A: Allocator + Copy> {
     alloc: A,
     options: Options,
     fields: cap::Vec<Field<A>>,
     chunks: cap::Vec<Chunk<A>>,
-    out: Vec<u8, A>,
     groups: Vec<RowGroup<A>, A>,
     group_rows: usize,
     rows: i64,
 }
 
-impl<A: Allocator + Copy> Drop for Writer<A> {
+impl<A: Allocator + Copy> Drop for WriteState<A> {
     fn drop(&mut self) {
         replace_linear(&mut self.fields, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
         replace_linear(&mut self.chunks, cap::Vec::new()).drop_with_fn(&self.alloc, drop);
     }
 }
 
-impl<A: Allocator + Copy> Writer<A> {
+impl<A: Allocator + Copy> WriteState<A> {
     /// A file of `fields`.
-    pub fn new(fields: &[Field<A>], options: Options, alloc: A) -> Writer<A> {
-        let mut writer = Writer {
+    fn new(fields: &[Field<A>], options: Options, alloc: A) -> Result<Self, ParquetError> {
+        let mut writer = WriteState {
             fields: cap::Vec::new(),
             chunks: cap::Vec::new(),
-            out: Vec::from_slice_in(&MAGIC, alloc),
             groups: Vec::new_in(alloc),
             group_rows: 0,
             rows: 0,
@@ -963,17 +1032,20 @@ impl<A: Allocator + Copy> Writer<A> {
         };
         let storage = Erased::new(&writer.alloc);
         with alloc = storage.handle() {
-            writer.chunks.reserve(fields.len().min(1024));
+            writer.chunks.try_reserve(fields.len().min(1024)).map_err(refused_alloc)?;
+            writer.fields.try_reserve(fields.len().min(1024)).map_err(refused_alloc)?;
             for field in fields {
-                writer.chunks.push(Chunk::new(Leaf::of(field.ty, field.nullable), writer.alloc));
+                writer.fields.try_push(crate::read::copy_field(field, writer.alloc)?)
+                    .map_err(|r| refused_alloc(r.why))?;
+                writer.chunks.try_push(Chunk::new(Leaf::of(field.ty, field.nullable), writer.alloc))
+                    .map_err(|r| refused_alloc(r.why))?;
             }
-            writer.fields.extend_from_iter(fields.iter().cloned());
         }
-        writer
+        Ok(writer)
     }
 
     /// `batch`'s rows appended: refused unless its fields are the file's.
-    pub fn write(&mut self, batch: &Batch<A>) -> Result<(), ParquetError> {
+    fn write(&mut self, batch: &Batch<A>, out: &mut impl ByteSink) -> Result<(), ParquetError> {
         if batch.fields().len() != self.fields.len() {
             return Err(ParquetError::Field { column: column_name(""), why: "a batch of another number of columns" });
         }
@@ -998,18 +1070,18 @@ impl<A: Allocator + Copy> Writer<A> {
             self.group_rows += take;
             start += take;
             if self.group_rows >= self.options.row_group_rows.max(1) {
-                self.end_group()?;
+                self.end_group(out)?;
             }
         }
         Ok(())
     }
 
-    fn end_group(&mut self) -> Result<(), ParquetError> {
+    fn end_group(&mut self, out: &mut impl ByteSink) -> Result<(), ParquetError> {
         if self.group_rows == 0 {
             return Ok(());
         }
-        let mut columns = Vec::with_capacity_in(self.chunks.len().min(1024), self.alloc);
-        let group_start = self.out.len();
+        let mut columns = Vec::try_with_capacity_in(self.chunks.len().min(1024), self.alloc).map_err(refused_alloc)?;
+        let group_start = out.byte_len();
         let mut group_uncompressed = 0i64;
         for (chunk, field) in self.chunks.iter_mut().zip(self.fields.iter()) {
             chunk.end_page(&self.options)?;
@@ -1018,37 +1090,43 @@ impl<A: Allocator + Copy> Writer<A> {
             };
             let room = crate::read::decoded_room(field.name(), chunk.leaf.scalar, entries, self.group_rows, chunk.leaf.list)?;
             crate::read::text_room(room, chunk.chunk_text_bytes, field.name())?;
-            let offset = self.out.len();
-            let dictionary = chunk.dictionary_page(&self.options, &mut self.out)?;
-            let data_offset = self.out.len();
-            self.out.extend_from_slice(&chunk.pages);
+            let offset = out.byte_len();
+            let dictionary = chunk.dictionary_page(&self.options, out)?;
+            let data_offset = out.byte_len();
+            out.append_bytes(&chunk.pages).map_err(refused_alloc)?;
             chunk.pages.clear();
-            let size = i64::from_ne_bytes((self.out.len() - offset).widen_to::<u64>().to_ne_bytes());
+            let size = i64::from_ne_bytes((out.byte_len() - offset).widen_to::<u64>().to_ne_bytes());
             let uncompressed = checked_size::<i64>(chunk.uncompressed, "chunk size overflow")?
                 .checked_add(i64::from_ne_bytes(dictionary.widen_to::<u64>().to_ne_bytes())).ok_or_else(|| too_large("chunk size overflow"))?;
             group_uncompressed = group_uncompressed.checked_add(uncompressed).ok_or_else(|| too_large("group size overflow"))?;
             let leaf = chunk.leaf;
-            let statistics = chunk.stats.finish(leaf, self.alloc);
+            let statistics = chunk.stats.finish(leaf, self.alloc)?;
             let mut path = Vec::new_in(self.alloc);
-            path.push(String::from_str_in(field.name(), self.alloc));
+            path.try_push(String::try_from_str_in(field.name(), self.alloc).map_err(refused_alloc)?).map_err(|r| refused_alloc(r.why))?;
             if leaf.list {
-                path.push(String::from_str_in("list", self.alloc));
-                path.push(String::from_str_in("element", self.alloc));
+                path.try_push(String::try_from_str_in("list", self.alloc).map_err(refused_alloc)?).map_err(|r| refused_alloc(r.why))?;
+                path.try_push(String::try_from_str_in("element", self.alloc).map_err(refused_alloc)?).map_err(|r| refused_alloc(r.why))?;
             }
-            let mut encodings = Vec::new_in(self.alloc);
-            encodings.push(encoding::RLE);
-            if chunk.dict_used {
-                encodings.push(encoding::PLAIN);
-            }
-            for &code in chunk.encodings.iter() {
-                if !encodings.contains(&code) {
-                    encodings.push(code);
+            let storage = Erased::new(&self.alloc);
+            let encodings = with alloc = storage.handle() {
+                let mut encodings = cap::Vec::try_with_capacity(chunk.encodings.len().saturating_add(2))
+                    .map_err(refused_alloc)?;
+                encodings.push(encoding::RLE);
+                if chunk.dict_used {
+                    encodings.push(encoding::PLAIN);
                 }
-            }
-            columns.push(ColumnChunk {
+                for &code in chunk.encodings.iter() {
+                    if !encodings.contains(&code) {
+                        encodings.push(code);
+                    }
+                }
+                encodings
+            };
+            columns.try_push(ColumnChunk {
                 file_path: None,
                 file_offset: i64::from_ne_bytes(offset.widen_to::<u64>().to_ne_bytes()),
                 meta: Some(ColumnMeta {
+                    alloc: self.alloc,
                     ty: leaf.physical(),
                     encodings,
                     path,
@@ -1061,53 +1139,57 @@ impl<A: Allocator + Copy> Writer<A> {
                     dictionary_page_offset: chunk.dict_used.then(|| i64::from_ne_bytes(offset.widen_to::<u64>().to_ne_bytes())),
                     statistics: (!leaf.list).then_some(statistics),
                 }),
-            });
+            }).map_err(|r| refused_alloc(r.why))?;
             chunk.reset();
         }
-        let size = i64::from_ne_bytes((self.out.len() - group_start).widen_to::<u64>().to_ne_bytes());
+        let size = i64::from_ne_bytes((out.byte_len() - group_start).widen_to::<u64>().to_ne_bytes());
         // The optional ordinal is omitted for groups beyond the signed i16 range.
         let ordinal = (self.groups.len() <= 32767).then(|| self.groups.len().truncate_to::<i16>());
         let rows = checked_size(self.group_rows, "row count overflow")?;
         self.rows = self.rows.checked_add(rows).ok_or_else(|| too_large("row count overflow"))?;
-        self.groups.push(RowGroup {
+        self.groups.try_push(RowGroup {
             columns,
             total_byte_size: group_uncompressed,
             num_rows: rows,
             file_offset: Some(i64::from_ne_bytes(group_start.widen_to::<u64>().to_ne_bytes())),
             total_compressed_size: Some(size),
             ordinal,
-        });
+        }).map_err(|r| refused_alloc(r.why))?;
         self.group_rows = 0;
         Ok(())
     }
 
     /// The file's bytes: its last row group, the footer with `metadata` as its key-value
     /// metadata, the footer's length and `PAR1`.
-    pub fn finish(mut self, metadata: &[(&str, &str)]) -> Result<Vec<u8, A>, ParquetError> {
-        self.end_group()?;
+    fn finish(&mut self, metadata: &[(&str, &str)], out: &mut impl ByteSink) -> Result<(), ParquetError> {
+        self.end_group(out)?;
         let alloc = self.alloc;
-        let mut key_value = Vec::with_capacity_in(metadata.len().min(1024), alloc);
+        let mut key_value = Vec::try_with_capacity_in(metadata.len().min(1024), alloc).map_err(refused_alloc)?;
         for (key, value) in metadata {
-            key_value.push(KeyValue {
-                key: String::from_str_in(key, alloc),
-                value: Some(String::from_str_in(value, alloc)),
-            });
+            key_value.try_push(KeyValue {
+                key: String::try_from_str_in(key, alloc).map_err(refused_alloc)?,
+                value: Some(String::try_from_str_in(value, alloc).map_err(refused_alloc)?),
+            }).map_err(|r| refused_alloc(r.why))?;
         }
-        let footer = FileMeta {
+        let storage = Erased::new(&alloc);
+        let mut footer = FileMeta {
+            alloc,
             version: 1,
             schema: schema(&self.fields, alloc)?,
             num_rows: self.rows,
             row_groups: core::mem::replace(&mut self.groups, Vec::new_in(alloc)),
             key_value,
-            created_by: Some(String::from_str_in(self.options.created_by, alloc)),
+            created_by: None,
             column_orders: self.fields.len(),
         };
-        let start = self.out.len();
-        meta::write_file_meta(&mut self.out, &footer);
-        let len: u32 = checked_size(self.out.len() - start, "a footer past 4 GiB")?;
-        self.out.extend_from_slice(&len.to_le_bytes());
-        self.out.extend_from_slice(&MAGIC);
-        Ok(core::mem::replace(&mut self.out, Vec::new_in(alloc)))
+        let creator = with alloc = storage.handle() { cap::String::try_from_str(self.options.created_by) };
+        footer.created_by = Some(creator.map_err(refused_alloc)?);
+        let start = out.byte_len();
+        meta::write_file_meta(out, &footer)?;
+        let len: u32 = checked_size(out.byte_len() - start, "a footer past 4 GiB")?;
+        out.append_bytes(&len.to_le_bytes()).map_err(refused_alloc)?;
+        out.append_bytes(&MAGIC).map_err(refused_alloc)?;
+        Ok(())
     }
 }
 
@@ -1119,9 +1201,12 @@ pub fn write<A: Allocator + Copy>(
     options: Options,
     alloc: A,
 ) -> Result<Vec<u8, A>, ParquetError> {
-    let mut writer = Writer::new(fields, options, alloc);
+    let mut writer = WriteState::new(fields, options, alloc)?;
+    let mut out = Vec::new_in(alloc);
+    out.append_bytes(&MAGIC).map_err(refused_alloc)?;
     for batch in batches {
-        writer.write(batch)?;
+        writer.write(batch, &mut out)?;
     }
-    writer.finish(metadata)
+    writer.finish(metadata, &mut out)?;
+    Ok(out)
 }

@@ -11,7 +11,7 @@ use alloc::{
 };
 
 use blaze_columns::{Batch, Column, Field, Scalar, Texts, Type};
-use blaze_own::{Vec, testing::TestHeap};
+use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap, testing::TestHeap};
 
 use blaze_columns::Values;
 use blaze_int::Int;
@@ -22,17 +22,23 @@ use crate::{
     write,
 };
 
-fn bytes(f: impl FnOnce(&mut Struct<'_, TestHeap>)) -> alloc::vec::Vec<u8> {
+fn bytes(f: impl FnOnce(&mut Struct<'_, Vec<u8, TestHeap>>)) -> alloc::vec::Vec<u8> {
     let mut out = Vec::new_in(TestHeap);
     let mut s = Struct::new(&mut out);
     f(&mut s);
-    s.end();
+    s.end().unwrap();
     out.as_slice().to_vec()
 }
 
 #[test]
 fn compact_sizes_and_skipped_values_are_checked() {
     use crate::thrift::{I16, I32, LIST, MAP};
+    let mut out = Vec::<u8, _>::new_in(TestHeap);
+    let mut writer = Struct::new(&mut out);
+    let mut visits = 0;
+    writer.repeated(1, usize::MAX, |_| visits += 1);
+    assert!(matches!(writer.end(), Err(ParquetError::TooLarge { .. })));
+    assert_eq!(visits, 0);
     let oversized = [0x80, 0x80, 0x80, 0x80, 8];
     assert!(matches!(In::new(&oversized).binary(), Err(ParquetError::Thrift { .. })));
     assert!(In::new(&[0x80, 0x80, 4]).skip(I16).is_err());
@@ -380,6 +386,31 @@ fn three(dict: bool) -> Batch<TestHeap> {
 }
 
 #[test]
+fn streaming_output_and_named_projection_match_the_whole_file() {
+    let options = Options { row_group_rows: 2, ..Options::DEFAULT };
+    let expected = write(&fields(), &[three(true)], &[], options, TestHeap).unwrap();
+    let mut writer = crate::Writer::new(&fields(), options, TestHeap).unwrap();
+    writer.write(&three(true)).unwrap();
+    let bytes = writer.finish(&[]).unwrap();
+    assert_eq!(bytes.as_slice(), expected.as_slice());
+    let file = File::open(bytes.as_slice(), TestHeap).unwrap();
+    let storage = Erased::new(TestHeap);
+    let projection = with alloc = storage.handle() { file.read_named(&["build_id"]).unwrap() };
+    let projection = LinearGuard::new(projection, |v| v.drop_with(storage.handle()));
+    assert_eq!(projection.len(), 2);
+    assert!(projection.iter().all(|batch| batch.columns().len() == 1));
+
+    let inputs = [Input::open(bytes.as_slice(), &TestHeap).unwrap()];
+    let mut merge = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap();
+    let mut pieces = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+    while let Some(piece) = merge.next().unwrap() {
+        with alloc = storage.handle() { pieces.extend_from_slice(piece); }
+    }
+    let merged = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
+    assert_eq!(pieces.as_slice(), merged.as_slice());
+}
+
+#[test]
 fn a_file_reads_back_as_it_was_written() {
     let options = Options { row_group_rows: 2, page_rows: 1, ..Options::DEFAULT };
     let file = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, TestHeap).unwrap();
@@ -434,20 +465,20 @@ fn external_chunk_offsets_are_never_read_or_copied_locally() {
     for path in ["", "other.parquet"] {
         footer.row_groups[0].columns[0].file_path = Some(blaze_own::String::from_str_in(path, TestHeap));
         let mut file = Vec::from_slice_in(&data[..end], TestHeap);
-        crate::meta::write_file_meta(&mut file, &footer);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
         let size = u32::try_from(file.len() - end).unwrap();
         file.extend_from_slice(&size.to_le_bytes());
         file.extend_from_slice(&crate::MAGIC);
 
         let read = File::open(&file, TestHeap).unwrap().read_group(0, &[0]);
-        let inputs = Vec::from_iter_in([Input::open(file.as_slice(), &TestHeap).unwrap()], TestHeap);
-        let merged = Concat::new(inputs, "rows", 1, Compression::None, TestHeap).unwrap().all();
+        let inputs = [Input::open(file.as_slice(), &TestHeap).unwrap()];
+        let merged = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all();
         if path.is_empty() {
             assert!(read.is_ok());
             assert!(merged.is_ok());
         } else {
             assert!(matches!(read, Err(ParquetError::Unsupported { .. })));
-            assert!(matches!(merged.unwrap_err().error, ParquetError::Corrupt { .. }));
+            assert!(matches!(merged.err().unwrap().error, ParquetError::Corrupt { .. }));
         }
     }
 }
@@ -460,7 +491,7 @@ fn huge_row_counts_do_not_reserve_the_claimed_capacity() {
     footer.row_groups[0].num_rows = i64::MAX;
     footer.row_groups[0].columns[0].meta.as_mut().unwrap().num_values = i64::MAX;
     let mut bad = Vec::from_slice_in(&data[..end], TestHeap);
-    crate::meta::write_file_meta(&mut bad, &footer);
+    crate::meta::write_file_meta(&mut bad, &footer).unwrap();
     let size = u32::try_from(bad.len() - end).unwrap();
     bad.extend_from_slice(&size.to_le_bytes());
     bad.extend_from_slice(&crate::MAGIC);
@@ -511,7 +542,7 @@ fn only_index_pages_may_follow_the_last_chunk_value() {
         let mut file = Vec::from_slice_in(&data[..end], TestHeap);
         file.extend_from_slice(&extra);
         let start = file.len();
-        crate::meta::write_file_meta(&mut file, &footer);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
         let size = u32::try_from(file.len() - start).unwrap();
         file.extend_from_slice(&size.to_le_bytes());
         file.extend_from_slice(&crate::MAGIC);
@@ -556,7 +587,7 @@ fn v2_levels_only_page_checks_rows_nulls_and_sizes() {
         let end = file.len();
         chunk.total_compressed_size = i64::try_from(end - at).unwrap();
         chunk.total_uncompressed_size = i64::try_from(header.len()).unwrap() + i64::from(size);
-        crate::meta::write_file_meta(&mut file, &footer);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
         let footer_len = u32::try_from(file.len() - end).unwrap();
         file.extend_from_slice(&footer_len.to_le_bytes());
         file.extend_from_slice(&crate::MAGIC);
@@ -611,12 +642,12 @@ fn tiny_runs_cannot_expand_into_oversized_levels_indices_or_values() {
         page.compressed_page_size = i32::try_from(body.len()).unwrap();
         page.uncompressed_page_size = page.compressed_page_size;
         let mut file = Vec::from_slice_in(&data[..at], TestHeap);
-        crate::meta::write_page_header(&mut file, &page, None);
+        crate::meta::write_page_header(&mut file, &page).unwrap();
         file.extend_from_slice(body);
         let end = file.len();
         chunk.total_compressed_size = i64::try_from(end).unwrap() - chunk.start();
         chunk.total_uncompressed_size = chunk.total_compressed_size;
-        crate::meta::write_file_meta(&mut file, &footer);
+        crate::meta::write_file_meta(&mut file, &footer).unwrap();
         let size = u32::try_from(file.len() - end).unwrap();
         file.extend_from_slice(&size.to_le_bytes());
         file.extend_from_slice(&crate::MAGIC);
@@ -646,7 +677,7 @@ fn hybrid_and_delta_sections_reject_trailing_runs() {
         let mut bad = Vec::from_slice_in(&data[..at], TestHeap);
         page.compressed_page_size += 2;
         page.uncompressed_page_size += 2;
-        crate::meta::write_page_header(&mut bad, &page, None);
+        crate::meta::write_page_header(&mut bad, &page).unwrap();
         assert_eq!(bad.len(), at + len);
         let body = at + len;
         let insert = if section_length {
@@ -672,7 +703,7 @@ fn hybrid_and_delta_sections_reject_trailing_runs() {
             }
         }
         let footer_start = bad.len();
-        crate::meta::write_file_meta(&mut bad, &footer);
+        crate::meta::write_file_meta(&mut bad, &footer).unwrap();
         let size = u32::try_from(bad.len() - footer_start).unwrap();
         bad.extend_from_slice(&size.to_le_bytes());
         bad.extend_from_slice(&crate::MAGIC);
@@ -701,7 +732,7 @@ fn page_counts_sizes_and_list_continuations_are_checked() {
             changed.uncompressed_page_size += 1;
         }
         let mut page = Vec::new_in(TestHeap);
-        crate::meta::write_page_header(&mut page, &changed, None);
+        crate::meta::write_page_header(&mut page, &changed).unwrap();
         assert_eq!(page.len(), len);
         let mut bad = data.as_slice().to_vec();
         bad[at..at + len].copy_from_slice(&page);
@@ -737,11 +768,8 @@ fn a_merge_holds_every_input_row_and_counts_them() {
     let options = Options { row_group_rows: 2, ..Options::DEFAULT };
     let a = write(&fields(), &[three(true)], &[("blaze.schema", "5"), ("rows", "9")], options, TestHeap).unwrap();
     let b = write(&fields(), &[three(true)], &[("blaze.schema", "5")], options, TestHeap).unwrap();
-    let inputs = Vec::from_iter_in(
-        [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
-        TestHeap,
-    );
-    let merged = Concat::new(inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
+    let inputs = [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()];
+    let merged = Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().unwrap();
     let read = File::open(&merged, TestHeap).unwrap();
     assert_eq!((read.num_rows(), read.row_groups()), (6, 4));
     assert_eq!(read.value("rows"), Some("6"));
@@ -761,11 +789,8 @@ fn a_merge_recompresses_chunks_of_another_codec() {
             let options = Options { row_group_rows: 1000, page_rows: 300, compression: from, ..Options::DEFAULT };
             let a = write(&fields(), &[many(3000)], &[], options, TestHeap).unwrap();
             let b = write(&fields(), &[many(3000)], &[], Options { compression: to, ..options }, TestHeap).unwrap();
-            let inputs = Vec::from_iter_in(
-                [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
-                TestHeap,
-            );
-            let merged = Concat::new(inputs, "rows", 1 << 16, to, TestHeap).unwrap().all().unwrap();
+            let inputs = [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()];
+            let merged = Concat::new(&inputs, "rows", 1 << 16, to, TestHeap).unwrap().all().unwrap();
             let read = File::open(&merged, TestHeap).unwrap();
             for group in read.meta().row_groups.iter() {
                 let sum: i64 = group.columns.iter().map(|it| it.meta.as_ref().unwrap().total_compressed_size).sum();
@@ -782,12 +807,20 @@ fn a_merge_of_another_schema_is_refused() {
     let a = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
     let other = [Field::new("flag", Type::One(Scalar::Bool), true)];
     let b = write(&other, &[], &[], Options::DEFAULT, TestHeap).unwrap();
-    let inputs = Vec::from_iter_in(
-        [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()],
-        TestHeap,
-    );
-    let err = Concat::new(inputs, "rows", 1 << 20, Compression::None, TestHeap).unwrap().all().unwrap_err();
+    let inputs = [Input::open(a.as_slice(), &TestHeap).unwrap(), Input::open(b.as_slice(), &TestHeap).unwrap()];
+    let mut merge = Concat::new(&inputs, "rows", 1 << 20, Compression::None, TestHeap).unwrap();
+    let err = merge.next().unwrap_err();
+    assert_eq!(merge.next().unwrap_err(), err);
+    assert_eq!(merge.all().err().unwrap(), err);
     assert_eq!((err.input, err.error), (Some(1), ParquetError::SchemaDiffers));
+}
+
+#[test]
+fn failed_writer_never_publishes_partial_output() {
+    let mut writer = crate::Writer::new(&[], Options::DEFAULT, TestHeap).unwrap();
+    let err = writer.write(&three(true)).unwrap_err();
+    assert_eq!(writer.write(&three(false)).unwrap_err(), err);
+    assert_eq!(writer.finish(&[]).err().unwrap(), err);
 }
 
 #[test]
@@ -888,9 +921,10 @@ fn lz4_round_trips_and_refuses_what_lies() {
             })
             .collect(),
     );
+    let storage = Erased::new(TestHeap);
     for case in &cases {
-        let mut packed = Vec::new_in(TestHeap);
-        lz4::compress(case, &mut packed);
+        let mut packed = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+        with alloc = storage.handle() { lz4::compress(case, &mut packed).unwrap(); }
         assert!(packed.len() <= lz4::bound(case.len()));
         let mut back = vec![0; case.len()];
         lz4::decompress(&packed, &mut back).unwrap();
@@ -901,8 +935,8 @@ fn lz4_round_trips_and_refuses_what_lies() {
             assert!(lz4::decompress(&packed[..packed.len() / 2], &mut back).is_err());
         }
     }
-    let mut repeat = Vec::new_in(TestHeap);
-    lz4::compress(&[7; 100_000], &mut repeat);
+    let mut repeat = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+    with alloc = storage.handle() { lz4::compress(&[7; 100_000], &mut repeat).unwrap(); }
     assert!(repeat.len() < 500, "{} bytes for 100 000 sevens", repeat.len());
     // An offset before the start.
     assert!(lz4::decompress(&[0x10, b'a', 0x05, 0x00], &mut [0; 5]).is_err());
@@ -1032,19 +1066,19 @@ fn unsigned_delta_first_value_preserves_unsigned_statistics() {
 #[test]
 fn merge_piece_is_a_threshold_and_offsets_must_fit_the_chunk() {
     let bytes = write(&fields(), &[three(true)], &[], Options::DEFAULT, TestHeap).unwrap();
-    let inputs = Vec::from_iter_in([Input::open(bytes.as_slice(), &TestHeap).unwrap()], TestHeap);
-    let merged = Concat::new(inputs, "rows", usize::MAX, Compression::None, TestHeap).unwrap().all().unwrap();
+    let inputs = [Input::open(bytes.as_slice(), &TestHeap).unwrap()];
+    let merged = Concat::new(&inputs, "rows", usize::MAX, Compression::None, TestHeap).unwrap().all().unwrap();
     assert_eq!(File::open(&merged, TestHeap).unwrap().num_rows(), 3);
 
     let (mut meta, end) = crate::read::footer(bytes.as_slice(), TestHeap).unwrap();
     meta.row_groups[0].columns[0].meta.as_mut().unwrap().index_page_offset = Some(i64::MAX);
     let mut bad = Vec::from_slice_in(&bytes[..end], TestHeap);
-    crate::meta::write_file_meta(&mut bad, &meta);
+    crate::meta::write_file_meta(&mut bad, &meta).unwrap();
     let len = u32::try_from(bad.len() - end).unwrap();
     bad.extend_from_slice(&len.to_le_bytes());
     bad.extend_from_slice(&crate::MAGIC);
-    let inputs = Vec::from_iter_in([Input::open(bad.as_slice(), &TestHeap).unwrap()], TestHeap);
-    assert!(Concat::new(inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().is_err());
+    let inputs = [Input::open(bad.as_slice(), &TestHeap).unwrap()];
+    assert!(Concat::new(&inputs, "rows", 1, Compression::None, TestHeap).unwrap().all().is_err());
 }
 
 #[test]

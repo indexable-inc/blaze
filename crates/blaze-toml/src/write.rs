@@ -10,7 +10,7 @@
 use core::{alloc::Allocator, fmt};
 
 use blaze_data::{Map, Order, Step, Value, Visit, Walk, write_step};
-use blaze_own::{Alloc, Erased, LinearGuard, String, cap::Vec};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String, cap, cap::Vec, replace_linear};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// How [`write_document`] lays a document out.
@@ -37,8 +37,23 @@ pub enum Unwritable {
 
 /// A value TOML cannot say: the path to it (`a.b[3]`, empty for the root) and what.
 pub struct WriteError<A: Allocator> {
-    pub path: String<A>,
+    path: cap::String,
+    owner: A,
     pub what: Unwritable,
+}
+
+impl<A: Allocator> WriteError<A> {
+    /// Path to the offending value, empty for the root.
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+}
+
+impl<A: Allocator> Drop for WriteError<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.owner);
+        replace_linear(&mut self.path, cap::String::new()).drop_with(erased.handle());
+    }
 }
 
 /// `a.b[3]: null has no TOML form`.
@@ -46,7 +61,7 @@ impl<A: Allocator> Show for WriteError<A> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let path = match self.path.is_empty() {
             true => "the value",
-            false => self.path.as_str(),
+            false => self.path(),
         };
         out.str(path).str(": ");
         match self.what {
@@ -82,20 +97,40 @@ impl<A: Allocator> core::error::Error for WriteError<A> {}
 /// The error for `what` at the steps `prefix` (a document's table path) and then where `walk`
 /// stands (inside an inline value).
 fn fail<A: Allocator, B: Allocator + Clone>(
-    out: &String<B>,
+    owner: B,
     prefix: &[Step<'_>],
     walk: &Walk<'_, A, B>,
     what: Unwritable,
 ) -> WriteError<B> {
-    let mut path = String::new_in(out.allocator().clone());
-    let written = prefix
-        .iter()
-        .try_fold(false, |before, step| write_step(&mut path, *step, before))
-        .and_then(|before| walk.path_after(&mut path, before));
-    if written.is_err() {
-        path.push_str("<path formatting failed>");
+    let mut error = WriteError { path: cap::String::new(), owner, what };
+    {
+        let erased = Erased::new(&error.owner);
+        let mut path = TextSink(&mut error.path, erased.handle());
+        let written = prefix
+            .iter()
+            .try_fold(false, |before, step| write_step(&mut path, *step, before))
+            .and_then(|before| walk.path_after(&mut path, before));
+        if written.is_err() {
+            path.put_str("<path formatting failed>");
+        }
     }
-    WriteError { path, what }
+    error
+}
+
+/// A capability borrowed only for the duration of one append.
+pub(super) struct TextSink<'s, 'a>(pub(super) &'s mut cap::String, pub(super) Alloc<'a>);
+
+impl Put for TextSink<'_, '_> {
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.1 { self.0.push_str(text) }
+    }
+}
+
+impl fmt::Write for TextSink<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.put_str(text);
+        Ok(())
+    }
 }
 
 fn bare_key(key: &str) -> bool {
@@ -190,17 +225,18 @@ pub fn write_string<B: Allocator>(text: &str, out: &mut String<B>) {
 
 /// `text` as a TOML string in `form`; refused, with nothing written, when the form cannot
 /// hold it ([`StringForm::holds`]).
-pub fn write_string_in_form<B: Allocator>(text: &str, form: StringForm, out: &mut String<B>) -> Result<(), StringForm> {
+pub fn write_string_in_form(text: &str, form: StringForm, out: &mut cap::String) -> Result<(), StringForm>
+    using alloc: Alloc<'_> {
     match form.holds(text) {
         true => {
-            write_string_as(text, form, out);
+            write_string_as(text, form, &mut TextSink(out, alloc));
             Ok(())
         }
         false => Err(form),
     }
 }
 
-fn write_string_as<B: Allocator>(text: &str, form: StringForm, out: &mut String<B>) {
+fn write_string_as(text: &str, form: StringForm, out: &mut impl Put) {
     let delimiter = match form {
         StringForm::Literal => "'",
         StringForm::Basic => "\"",
@@ -208,22 +244,22 @@ fn write_string_as<B: Allocator>(text: &str, form: StringForm, out: &mut String<
         StringForm::MultiLineBasic => "\"\"\"",
     };
     let multi_line = matches!(form, StringForm::MultiLineLiteral | StringForm::MultiLineBasic);
-    out.push_str(delimiter);
+    out.put_str(delimiter);
     // A newline just after the opening delimiter is trimmed when read, so a text that has
     // newlines starts on the next line, as cargo writes it.
     if multi_line && text.contains('\n') {
-        out.push('\n');
+        out.put_byte(b'\n');
     }
     match form {
-        StringForm::Literal | StringForm::MultiLineLiteral => out.push_str(text),
+        StringForm::Literal | StringForm::MultiLineLiteral => out.put_str(text),
         StringForm::Basic | StringForm::MultiLineBasic => escape(text, multi_line, out),
     }
-    out.push_str(delimiter);
+    out.put_str(delimiter);
 }
 
 /// `text` in a basic string: `"` escaped past the run a multi-line string allows, the short
 /// escapes, `\uXXXX` for the other control characters, a newline as itself in a multi-line one.
-fn escape<B: Allocator>(text: &str, multi_line: bool, out: &mut String<B>) {
+fn escape(text: &str, multi_line: bool, out: &mut impl Put) {
     let most_quotes = if multi_line { 2 } else { 0 };
     let mut quotes = 0;
     let mut run = 0;
@@ -251,24 +287,30 @@ fn escape<B: Allocator>(text: &str, multi_line: bool, out: &mut String<B>) {
             _ => continue,
         };
         if let Some(prefix) = text.get(run..i) {
-            out.push_str(prefix);
+            out.put_str(prefix);
         }
         match short.is_empty() {
-            true => blaze_own::format_into!(out, "\\u{b:04X}"),
-            false => out.push_str(short),
+            true => {
+                out.str("\\u").hex_upper_fixed(b, 4);
+            }
+            false => out.put_str(short),
         }
         run = i + 1;
     }
     if let Some(tail) = text.get(run..) {
-        out.push_str(tail);
+        out.put_str(tail);
     }
 }
 
 /// `key` as a TOML key, as cargo writes it: bare when it can be, else a basic string when it
 /// needs no escape, else a literal one, else a basic string with escapes.
 pub fn write_key<B: Allocator>(key: &str, out: &mut String<B>) {
+    key_to(key, out);
+}
+
+pub(super) fn key_to(key: &str, out: &mut impl Put) {
     if bare_key(key) {
-        out.push_str(key);
+        out.put_str(key);
         return;
     }
     let (mut single, mut double, mut backslash, mut codes) = (false, false, false, false);
@@ -291,74 +333,77 @@ pub fn write_key<B: Allocator>(key: &str, out: &mut String<B>) {
 }
 
 /// A dotted key, `a.b."c d"`: each part as [`write_key`] writes it, joined by `.`.
-pub fn write_dotted_key<B: Allocator, K: AsRef<str>>(parts: &[K], out: &mut String<B>) {
+pub fn write_dotted_key<K: AsRef<str>>(parts: &[K], out: &mut cap::String) using alloc: Alloc<'_> {
+    let out = &mut TextSink(out, alloc);
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
-            out.push('.');
+            out.put_byte(b'.');
         }
-        write_key(part.as_ref(), out);
+        key_to(part.as_ref(), out);
     }
 }
 
 /// `value` as an inline TOML value (`1`, `"x"`, `[1, 2]`, `{ a = 1 }`) appended to `out`,
-/// walked with its stack in `out`'s allocator, so no depth recurses.
-pub fn write_inline<A: Allocator, B: Allocator + Clone>(value: &Value<A>, out: &mut String<B>) -> Result<(), WriteError<B>> {
-    inline(value, out, &[])
+/// walked with a stack in the same capability as the output.
+pub fn write_inline<'a, A: Allocator>(value: &Value<A>, out: &mut cap::String) -> Result<(), WriteError<Alloc<'a>>>
+    using alloc: Alloc<'a> {
+    inline(value, &mut TextSink(out, alloc), &[], alloc)
 }
 
 /// [`write_inline`] for the value at the steps `prefix`, which an error's path starts with.
-fn inline<A: Allocator, B: Allocator + Clone>(
+pub(super) fn inline<A: Allocator, B: Allocator + Clone>(
     value: &Value<A>,
-    out: &mut String<B>,
+    out: &mut impl Put,
     prefix: &[Step<'_>],
+    owner: B,
 ) -> Result<(), WriteError<B>> {
-    let mut walk = Walk::new_in(value, Order::Insertion, out.allocator().clone());
+    let mut walk = Walk::new_in(value, Order::Insertion, owner.clone());
     while let Some(visit) = walk.next() {
         match visit {
-            Visit::Leaf(Value::Null) => return Err(fail(out, prefix, &walk, Unwritable::Null)),
-            Visit::Leaf(Value::Bytes(_)) => return Err(fail(out, prefix, &walk, Unwritable::Bytes)),
-            Visit::Leaf(Value::Bool(true)) => out.push_str("true"),
-            Visit::Leaf(Value::Bool(false)) => out.push_str("false"),
+            Visit::Leaf(Value::Null) => return Err(fail(owner, prefix, &walk, Unwritable::Null)),
+            Visit::Leaf(Value::Bytes(_)) => return Err(fail(owner, prefix, &walk, Unwritable::Bytes)),
+            Visit::Leaf(Value::Bool(true)) => out.put_str("true"),
+            Visit::Leaf(Value::Bool(false)) => out.put_str("false"),
             Visit::Leaf(Value::Int(n)) => {
                 if let Some(unsigned) = n.as_u64() {
                     if i64::try_from(unsigned).is_err() {
-                        return Err(fail(out, prefix, &walk, Unwritable::Integer(unsigned)));
+                        return Err(fail(owner, prefix, &walk, Unwritable::Integer(unsigned)));
                     }
                 }
-                blaze_own::format_into!(out, "{n}");
+                out.int(n.as_i128());
             }
             Visit::Leaf(Value::Float(x)) => float(*x, out),
-            Visit::Leaf(Value::Text(text)) => write_string(text.as_str(), out),
-            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.push('['),
+            Visit::Leaf(Value::Text(text)) => write_string_as(text.as_str(), StringForm::of(text.as_str()), out),
+            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.put_byte(b'['),
             Visit::Item(i) => {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.put_str(", ");
                 }
             }
-            Visit::EndList(_) => out.push(']'),
-            Visit::StartMap(map) => out.push_str(if map.is_empty() { "{" } else { "{ " }),
-            Visit::Leaf(Value::Map(map)) => out.push_str(if map.is_empty() { "{" } else { "{ " }),
+            Visit::EndList(_) => out.put_byte(b']'),
+            Visit::StartMap(map) => out.put_str(if map.is_empty() { "{" } else { "{ " }),
+            Visit::Leaf(Value::Map(map)) => out.put_str(if map.is_empty() { "{" } else { "{ " }),
             Visit::Key(i, key) => {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.put_str(", ");
                 }
-                write_key(key, out);
-                out.push_str(" = ");
+                key_to(key, out);
+                out.put_str(" = ");
             }
-            Visit::EndMap(len) => out.push_str(if len == 0 { "}" } else { " }" }),
+            Visit::EndMap(len) => out.put_str(if len == 0 { "}" } else { " }" }),
         }
     }
     Ok(())
 }
 
-fn float<B: Allocator>(x: f64, out: &mut String<B>) {
+fn float(x: f64, out: &mut impl Put) {
     if x.is_nan() {
-        out.push_str(if x.is_sign_negative() { "-nan" } else { "nan" });
+        out.put_str(if x.is_sign_negative() { "-nan" } else { "nan" });
     } else if x.is_infinite() {
-        out.push_str(if x < 0.0 { "-inf" } else { "inf" });
+        out.put_str(if x < 0.0 { "-inf" } else { "inf" });
     } else {
         // Debug is the shortest text that reads back as `x`, always with a `.` or an `e`.
-        blaze_own::format_into!(out, "{x:?}");
+        out.float_debug(x);
     }
 }
 
@@ -513,7 +558,8 @@ fn plain<'v, A: Allocator, B: Allocator + Clone>(
             write_key(key, out);
             out.push_str(" = ");
             steps.push(Step::Key(key));
-            let written = inline(value, out, steps.as_slice());
+            let owner = out.allocator().clone();
+            let written = inline(value, out, steps.as_slice(), owner);
             steps.pop();
             written?;
             out.push('\n');

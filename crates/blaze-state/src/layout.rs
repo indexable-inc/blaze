@@ -14,7 +14,7 @@ use core::mem::{align_of, needs_drop, size_of};
 use blaze_format_core::{Part, SchemaHash, schema_of};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{AllocFailure, String as OwnString, TextHead, Vec as OwnVec};
+use blaze_own::{AllocFailure, DropWith, Erased, LinearGuard, TextHead, cap, replace_linear};
 
 use crate::StateError;
 use crate::patch::{AssetId, FnSigHash, GenEpoch, PageId, SlotId, StateId};
@@ -603,8 +603,9 @@ impl ReflectedFieldInfo {
 
 /// One field inside a [`RawStructLayout`], with exact in-memory byte offset, size, alignment,
 /// deterministic [`TypeLayoutId`], and safety [`FieldFlags`].
-pub struct LayoutFieldDesc<A: Allocator> {
-    pub name: OwnString<A>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LayoutFieldDesc {
+    pub name: &'static str,
     pub type_id: TypeLayoutId,
     pub offset: usize,
     pub size: usize,
@@ -612,42 +613,16 @@ pub struct LayoutFieldDesc<A: Allocator> {
     pub flags: FieldFlags,
 }
 
-impl<A: Allocator + Clone> Clone for LayoutFieldDesc<A> {
-    fn clone(&self) -> Self {
+impl From<ReflectedFieldInfo> for LayoutFieldDesc {
+    fn from(field: ReflectedFieldInfo) -> Self {
         Self {
-            name: self.name.clone(),
-            type_id: self.type_id,
-            offset: self.offset,
-            size: self.size,
-            align: self.align,
-            flags: self.flags,
+            name: field.name,
+            type_id: field.type_id,
+            offset: field.offset,
+            size: field.size,
+            align: field.align,
+            flags: field.flags,
         }
-    }
-}
-
-impl<A: Allocator> PartialEq for LayoutFieldDesc<A> {
-    fn eq(&self, other: &Self) -> bool {
-        self.name.as_str() == other.name.as_str()
-            && self.type_id == other.type_id
-            && self.offset == other.offset
-            && self.size == other.size
-            && self.align == other.align
-            && self.flags == other.flags
-    }
-}
-
-impl<A: Allocator> Eq for LayoutFieldDesc<A> {}
-
-impl<A: Allocator> fmt::Debug for LayoutFieldDesc<A> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LayoutFieldDesc")
-            .field("name", &self.name)
-            .field("type_id", &self.type_id)
-            .field("offset", &self.offset)
-            .field("size", &self.size)
-            .field("align", &self.align)
-            .field("flags", &self.flags)
-            .finish()
     }
 }
 
@@ -657,24 +632,30 @@ impl<A: Allocator> fmt::Debug for LayoutFieldDesc<A> {
 /// once up front (rule 74 `verify-once`), and computes a deterministic item-relative
 /// [`TypeLayoutId`].
 pub struct RawStructLayout<A: Allocator> {
-    pub name: OwnString<A>,
+    alloc: A,
+    name: cap::String,
     pub size: usize,
     pub align: usize,
     pub flags: LayoutFlags,
-    pub fields: OwnVec<LayoutFieldDesc<A>, A>,
+    fields: cap::Vec<LayoutFieldDesc>,
     pub layout_id: TypeLayoutId,
 }
 
-impl<A: Allocator + Clone> Clone for RawStructLayout<A> {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name.clone(),
-            size: self.size,
-            align: self.align,
-            flags: self.flags,
-            fields: self.fields.clone(),
-            layout_id: self.layout_id,
-        }
+impl<A: Allocator> Drop for RawStructLayout<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.fields, cap::Vec::new()).drop_with(erased.handle());
+        replace_linear(&mut self.name, cap::String::new()).drop_with(erased.handle());
+    }
+}
+
+impl<A: Allocator> RawStructLayout<A> {
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn fields(&self) -> &[LayoutFieldDesc] {
+        self.fields.as_slice()
     }
 }
 
@@ -694,11 +675,11 @@ impl<A: Allocator> Eq for RawStructLayout<A> {}
 impl<A: Allocator> fmt::Debug for RawStructLayout<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawStructLayout")
-            .field("name", &self.name)
+            .field("name", &self.name())
             .field("size", &self.size)
             .field("align", &self.align)
             .field("flags", &self.flags)
-            .field("fields", &self.fields)
+            .field("fields", &self.fields())
             .field("layout_id", &self.layout_id)
             .finish()
     }
@@ -707,19 +688,65 @@ impl<A: Allocator> fmt::Debug for RawStructLayout<A> {
 impl<A: Allocator + Copy> RawStructLayout<A> {
     /// Validate and construct a [`RawStructLayout`], computing its deterministic [`TypeLayoutId`].
     pub fn try_new(
-        name: OwnString<A>,
+        name: &str,
         size: usize,
         align: usize,
         flags: LayoutFlags,
-        fields: OwnVec<LayoutFieldDesc<A>, A>,
+        fields: &[LayoutFieldDesc],
+        alloc: A,
     ) -> Result<Self, HotReloadRefused> {
-        validate_struct_layout(name.as_str(), size, align, fields.as_slice())?;
-        let layout_id = compute_raw_layout_id(name.as_str(), size, align, flags, fields.as_slice());
-        Ok(Self { name, size, align, flags, fields, layout_id })
+        Self::from_fields(name, size, align, flags, fields.iter().copied(), alloc)
     }
 
-    /// Build a verified [`RawStructLayout`] directly from comptime reflected fields
-    /// (e.g., emitted by `inline for f in bstd::reflect::fields_of::<T>()`).
+    /// Copy a validated update into the patch session without recomputing its layout ID.
+    pub(crate) fn try_clone_in(&self, alloc: A) -> Result<Self, HotReloadRefused> {
+        let erased = Erased::new(alloc);
+        let storage = erased.handle();
+        let fields = LinearGuard::new(
+            with alloc = storage { self.fields.try_clone_in() }?,
+            move |fields| fields.drop_with(storage),
+        );
+        let name = with alloc = storage { cap::String::try_from_str(self.name()) }?;
+        Ok(Self {
+            alloc,
+            name,
+            size: self.size,
+            align: self.align,
+            flags: self.flags,
+            fields: LinearGuard::dismiss(fields),
+            layout_id: self.layout_id,
+        })
+    }
+
+    fn from_fields(
+        name: &str,
+        size: usize,
+        align: usize,
+        flags: LayoutFlags,
+        source: impl ExactSizeIterator<Item = LayoutFieldDesc>,
+        alloc: A,
+    ) -> Result<Self, HotReloadRefused> {
+        if source.len() > MAX_LAYOUT_FIELDS {
+            return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
+        }
+        let erased = Erased::new(alloc);
+        let mut fields = crate::scratch(erased.handle());
+        with alloc = erased.handle() { fields.try_extend_from_iter(source) }?;
+        validate_struct_layout(name, size, align, fields.as_slice())?;
+        let layout_id = compute_raw_layout_id(name, size, align, flags, fields.as_slice());
+        let owned = with alloc = erased.handle() { cap::String::try_from_str(name) }?;
+        Ok(Self {
+            alloc,
+            name: owned,
+            size,
+            align,
+            flags,
+            fields: LinearGuard::dismiss(fields),
+            layout_id,
+        })
+    }
+
+    /// Build a verified [`RawStructLayout`] directly from comptime reflected fields.
     pub fn from_reflected_fields(
         name: &str,
         size: usize,
@@ -728,59 +755,21 @@ impl<A: Allocator + Copy> RawStructLayout<A> {
         reflected: &[ReflectedFieldInfo],
         alloc: A,
     ) -> Result<Self, HotReloadRefused> {
-        if reflected.len() > MAX_LAYOUT_FIELDS {
-            return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
-        }
-        let mut fields = OwnVec::try_with_capacity_in(reflected.len(), alloc)?;
-        for rf in reflected {
-            let fname = OwnString::try_from_str_in(rf.name, alloc)?;
-            fields
-                .try_push(LayoutFieldDesc {
-                    name: fname,
-                    type_id: rf.type_id,
-                    offset: rf.offset,
-                    size: rf.size,
-                    align: rf.align,
-                    flags: rf.flags,
-                })
-                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
-        }
-        Self::try_new(OwnString::try_from_str_in(name, alloc)?, size, align, flags, fields)
+        let fields = reflected.iter().copied().map(LayoutFieldDesc::from);
+        Self::from_fields(name, size, align, flags, fields, alloc)
     }
 
-    /// Derive a verified [`RawStructLayout`] directly from a single-home
-    /// [`blaze_data::TypeReflect`] descriptor for zero-copy V1 -> V2 schema migration.
+    /// Derive a verified [`RawStructLayout`] directly from a [`blaze_data::TypeReflect`] descriptor.
     pub fn from_type_reflect(
         reflect: &blaze_data::TypeReflect,
         flags: LayoutFlags,
         field_flags: FieldFlags,
         alloc: A,
     ) -> Result<Self, HotReloadRefused> {
-        if reflect.fields.len() > MAX_LAYOUT_FIELDS {
-            return Err(HotReloadRefused::bound_exceeded("layout fields", MAX_LAYOUT_FIELDS));
-        }
-        let mut fields = OwnVec::try_with_capacity_in(reflect.fields.len(), alloc)?;
-        for &desc in reflect.fields {
-            let rf = ReflectedFieldInfo::from_field_desc(desc, field_flags);
-            let fname = OwnString::try_from_str_in(rf.name, alloc)?;
-            fields
-                .try_push(LayoutFieldDesc {
-                    name: fname,
-                    type_id: rf.type_id,
-                    offset: rf.offset,
-                    size: rf.size,
-                    align: rf.align,
-                    flags: rf.flags,
-                })
-                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
-        }
-        Self::try_new(
-            OwnString::try_from_str_in(reflect.name, alloc)?,
-            reflect.size,
-            reflect.align,
-            flags,
-            fields,
-        )
+        let fields = reflect.fields.iter().map(|&desc| {
+            LayoutFieldDesc::from(ReflectedFieldInfo::from_field_desc(desc, field_flags))
+        });
+        Self::from_fields(reflect.name, reflect.size, reflect.align, flags, fields, alloc)
     }
 
     /// Return the first immovable field name if this struct or any of its fields is `IMMOVABLE`.
@@ -790,7 +779,7 @@ impl<A: Allocator + Copy> RawStructLayout<A> {
         }
         for f in self.fields.as_slice() {
             if f.flags.is_immovable() {
-                return Some(f.name.as_str());
+                return Some(f.name);
             }
         }
         None
@@ -804,14 +793,14 @@ pub use raw_enum::{RawEnumLayout, RawVariantLayout, RawVariantSpec};
 
 // Keep declaration order intact for hashing and migration. The scratch indices also
 // serve as the old-field lookup table when planning a migration.
-fn validate_struct_layout<A: Allocator>(
+fn validate_struct_layout(
     type_name: &str,
     size: usize,
     align: usize,
-    fields: &[LayoutFieldDesc<A>],
+    fields: &[LayoutFieldDesc],
 ) -> Result<[usize; MAX_LAYOUT_FIELDS], HotReloadRefused> {
     validate_layout_fields(type_name, size, align, fields, |f| {
-        (f.name.as_str(), f.offset, f.size, f.align)
+        (f.name, f.offset, f.size, f.align)
     })
 }
 
@@ -902,12 +891,12 @@ fn validate_layout_fields<'a, T>(
 }
 
 /// Deterministic item-relative [`TypeLayoutId`] computation over a [`RawStructLayout`].
-pub fn compute_raw_layout_id<A: Allocator>(
+pub fn compute_raw_layout_id(
     name: &str,
     size: usize,
     align: usize,
     flags: LayoutFlags,
-    fields: &[LayoutFieldDesc<A>],
+    fields: &[LayoutFieldDesc],
 ) -> TypeLayoutId {
     let mut h = Hasher::new(TYPE_LAYOUT_DOMAIN);
     h.part(b"raw_struct")
@@ -921,7 +910,7 @@ pub fn compute_raw_layout_id<A: Allocator>(
     TypeLayoutId::from_content_id(h.finish())
 }
 
-fn hash_layout_field<A: Allocator>(h: &mut Hasher, f: &LayoutFieldDesc<A>) {
+fn hash_layout_field(h: &mut Hasher, f: &LayoutFieldDesc) {
     h.part(f.name.as_bytes())
         .part(&f.type_id.0.to_le_bytes())
         .part(&usize_to_u64(f.offset).to_le_bytes())
@@ -1112,13 +1101,12 @@ impl ConverterRegistry for ConverterSlice<'_> {
 }
 
 /// One deterministic field-level raw-byte migration operation produced by [`diff_raw_layout`].
-/// Zero stored allocator bytes: `name_start..name_end` indexes into [`RawMigrationPlan::op_names`].
+/// Each operation borrows the static field name supplied by reflection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RawFieldOp {
     /// Surviving field with identical `(name, type_id, size, align)`: byte-copy across offsets.
     Copy {
-        name_start: usize,
-        name_end: usize,
+        name: &'static str,
         src_offset: usize,
         dst_offset: usize,
         size: usize,
@@ -1126,8 +1114,7 @@ pub enum RawFieldOp {
     },
     /// Surviving field whose type changed, handled by an explicitly registered converter hook.
     Convert {
-        name_start: usize,
-        name_end: usize,
+        name: &'static str,
         src_offset: usize,
         src_size: usize,
         dst_offset: usize,
@@ -1139,8 +1126,7 @@ pub enum RawFieldOp {
     },
     /// Added field with `HAS_DEFAULT`: initialized via [`RawMigrationHooks::default_init`].
     DefaultInit {
-        name_start: usize,
-        name_end: usize,
+        name: &'static str,
         dst_offset: usize,
         dst_size: usize,
         init_idx: u32,
@@ -1148,15 +1134,13 @@ pub enum RawFieldOp {
     },
     /// Added `POD` or `ZEROABLE` field without custom default: zero-filled deterministically.
     ZeroInit {
-        name_start: usize,
-        name_end: usize,
+        name: &'static str,
         dst_offset: usize,
         dst_size: usize,
     },
     /// Removed `NEEDS_DROP` field: dropped ONLY after all copies, conversions, and inits commit.
     DropRemoved {
-        name_start: usize,
-        name_end: usize,
+        name: &'static str,
         src_offset: usize,
         src_size: usize,
         drop_idx: u32,
@@ -1164,15 +1148,15 @@ pub enum RawFieldOp {
 }
 
 impl RawFieldOp {
-    /// Byte range of this op's field name inside [`RawMigrationPlan::op_names`].
+    /// Reflected name of the field this operation migrates.
     #[inline]
-    pub const fn name_range(&self) -> (usize, usize) {
+    pub const fn name(&self) -> &'static str {
         match *self {
-            RawFieldOp::Copy { name_start, name_end, .. }
-            | RawFieldOp::Convert { name_start, name_end, .. }
-            | RawFieldOp::DefaultInit { name_start, name_end, .. }
-            | RawFieldOp::ZeroInit { name_start, name_end, .. }
-            | RawFieldOp::DropRemoved { name_start, name_end, .. } => (name_start, name_end),
+            RawFieldOp::Copy { name, .. }
+            | RawFieldOp::Convert { name, .. }
+            | RawFieldOp::DefaultInit { name, .. }
+            | RawFieldOp::ZeroInit { name, .. }
+            | RawFieldOp::DropRemoved { name, .. } => name,
         }
     }
 }
@@ -1182,7 +1166,8 @@ impl RawFieldOp {
 /// Only constructible via [`diff_raw_layout`], proving both layouts were validated up front
 /// (rule 74 `verify-once`) and every operation is sound.
 pub struct RawMigrationPlan<A: Allocator> {
-    pub type_name: OwnString<A>,
+    alloc: A,
+    type_name: cap::String,
     pub old_layout_id: TypeLayoutId,
     pub new_layout_id: TypeLayoutId,
     pub old_size: usize,
@@ -1191,8 +1176,7 @@ pub struct RawMigrationPlan<A: Allocator> {
     pub new_align: usize,
     /// True when `old` and `new` have byte-identical layouts (zero relocation needed).
     pub is_noop: bool,
-    pub ops: OwnVec<RawFieldOp, A>,
-    op_names: OwnString<A>,
+    ops: cap::Vec<RawFieldOp>,
     pub discarded_pod_fields: usize,
     pub plan_digest: ContentId,
     sealed_digest: ContentId,
@@ -1200,32 +1184,20 @@ pub struct RawMigrationPlan<A: Allocator> {
 }
 
 impl<A: Allocator> RawMigrationPlan<A> {
-    /// Borrow the field name referenced by `op`.
-    #[inline]
-    pub fn op_field_name(&self, op: &RawFieldOp) -> &str {
-        let (start, end) = op.name_range();
-        self.op_names.as_str().get(start..end).unwrap_or("")
+    pub fn type_name(&self) -> &str {
+        self.type_name.as_str()
+    }
+
+    pub fn ops(&self) -> &[RawFieldOp] {
+        self.ops.as_slice()
     }
 }
 
-impl<A: Allocator + Clone> Clone for RawMigrationPlan<A> {
-    fn clone(&self) -> Self {
-        Self {
-            type_name: self.type_name.clone(),
-            old_layout_id: self.old_layout_id,
-            new_layout_id: self.new_layout_id,
-            old_size: self.old_size,
-            old_align: self.old_align,
-            new_size: self.new_size,
-            new_align: self.new_align,
-            is_noop: self.is_noop,
-            ops: self.ops.clone(),
-            op_names: self.op_names.clone(),
-            discarded_pod_fields: self.discarded_pod_fields,
-            plan_digest: self.plan_digest,
-            sealed_digest: self.sealed_digest,
-            immovable: self.immovable,
-        }
+impl<A: Allocator> Drop for RawMigrationPlan<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.ops, cap::Vec::new()).drop_with(erased.handle());
+        replace_linear(&mut self.type_name, cap::String::new()).drop_with(erased.handle());
     }
 }
 
@@ -1244,7 +1216,6 @@ impl<A: Allocator> PartialEq for RawMigrationPlan<A> {
             && self.sealed_digest == other.sealed_digest
             && self.immovable == other.immovable
             && self.ops.as_slice() == other.ops.as_slice()
-            && self.op_names.as_str() == other.op_names.as_str()
     }
 }
 
@@ -1253,7 +1224,7 @@ impl<A: Allocator> Eq for RawMigrationPlan<A> {}
 impl<A: Allocator> fmt::Debug for RawMigrationPlan<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RawMigrationPlan")
-            .field("type_name", &self.type_name)
+            .field("type_name", &self.type_name())
             .field("old_layout_id", &self.old_layout_id)
             .field("new_layout_id", &self.new_layout_id)
             .field("old_size", &self.old_size)
@@ -1314,15 +1285,18 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
         && old.align == new.align
         && old.fields.as_slice() == new.fields.as_slice();
 
+    let erased = Erased::new(alloc);
+    let storage = erased.handle();
     if identical {
         let digest = raw_plan_digest(
             type_name,
             (old.layout_id, old.size, old.align),
             (new.layout_id, new.size, new.align),
-            true, 0, &[], "",
-        )?;
+            true, 0, &[],
+        );
         return Ok(RawMigrationPlan {
-            type_name: OwnString::try_from_str_in(type_name, alloc)?,
+            alloc,
+            type_name: with alloc = storage { cap::String::try_from_str(type_name) }?,
             old_layout_id: old.layout_id,
             new_layout_id: new.layout_id,
             old_size: old.size,
@@ -1330,8 +1304,7 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
             new_size: new.size,
             new_align: new.align,
             is_noop: true,
-            ops: OwnVec::new_in(alloc),
-            op_names: OwnString::new_in(alloc),
+            ops: cap::Vec::new(),
             discarded_pod_fields: 0,
             plan_digest: digest,
             sealed_digest: digest,
@@ -1349,8 +1322,10 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
         }
     }
 
-    let mut ops: OwnVec<RawFieldOp, A> = OwnVec::new_in(alloc);
-    let mut op_names = OwnString::new_in(alloc);
+    let mut ops = crate::scratch(storage);
+    let mut append = |op| {
+        with alloc = storage { ops.try_push(op) }.map_err(|r| HotReloadRefused::Alloc(r.why))
+    };
     let mut next_init_idx = 0u32;
     let mut next_drop_idx = 0u32;
     let mut discarded_pod_fields = 0usize;
@@ -1367,11 +1342,11 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
     // 1. Classify every field in `new`: surviving Copy, explicit Convert, DefaultInit, or ZeroInit.
     for nf in new.fields.as_slice() {
         let matched = match old_order.binary_search_by(|&i| {
-            old.fields.get(i).map(|f| f.name.as_str()).cmp(&Some(nf.name.as_str()))
+            old.fields().get(i).map(|f| f.name).cmp(&Some(nf.name))
         }) {
             Ok(pos) => {
                 let &i = old_order.get(pos).ok_or_else(invalid_index)?;
-                Some((i, old.fields.get(i).ok_or_else(invalid_index)?))
+                Some((i, old.fields().get(i).ok_or_else(invalid_index)?))
             }
             Err(_) => None,
         };
@@ -1383,28 +1358,19 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
                     && of.flags.needs_drop() == nf.flags.needs_drop()
                 {
                     *uses.get_mut(i).ok_or_else(invalid_index)? = SourceUse::Moved;
-                    let name_start = op_names.len();
-                    op_names.try_push_str(nf.name.as_str())?;
-                    let name_end = op_names.len();
-                    ops.try_push(RawFieldOp::Copy {
-                        name_start,
-                        name_end,
+                    append(RawFieldOp::Copy {
+                        name: nf.name,
                         src_offset: of.offset,
                         dst_offset: nf.offset,
                         size: nf.size,
                         align: nf.align,
-                    })
-                    .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+                    })?;
                 } else if let Some(converter_idx) =
-                    converters.lookup(nf.name.as_str(), of.type_id, nf.type_id)
+                    converters.lookup(nf.name, of.type_id, nf.type_id)
                 {
                     *uses.get_mut(i).ok_or_else(invalid_index)? = SourceUse::Converted;
-                    let name_start = op_names.len();
-                    op_names.try_push_str(nf.name.as_str())?;
-                    let name_end = op_names.len();
-                    ops.try_push(RawFieldOp::Convert {
-                        name_start,
-                        name_end,
+                    append(RawFieldOp::Convert {
+                        name: nf.name,
                         src_offset: of.offset,
                         src_size: of.size,
                         dst_offset: nf.offset,
@@ -1413,12 +1379,11 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
                         new_type: nf.type_id,
                         converter_idx,
                         dst_needs_drop: nf.flags.needs_drop(),
-                    })
-                    .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+                    })?;
                 } else {
                     return Err(HotReloadRefused::field_type_changed(
                         type_name,
-                        nf.name.as_str(),
+                        nf.name,
                         of.type_id,
                         nf.type_id,
                     ));
@@ -1428,36 +1393,26 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
                 if nf.flags.has_default() {
                     let init_idx = next_init_idx;
                     next_init_idx = next_init_idx.saturating_add(1);
-                    let name_start = op_names.len();
-                    op_names.try_push_str(nf.name.as_str())?;
-                    let name_end = op_names.len();
-                    ops.try_push(RawFieldOp::DefaultInit {
-                        name_start,
-                        name_end,
+                    append(RawFieldOp::DefaultInit {
+                        name: nf.name,
                         dst_offset: nf.offset,
                         dst_size: nf.size,
                         init_idx,
                         needs_drop: nf.flags.needs_drop(),
-                    })
-                    .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+                    })?;
                 } else if !nf.flags.needs_drop()
                     && (nf.flags.is_zeroable() || plant.has(HotPatchPlant::ZeroInitNonZeroable))
                 {
                     // ZeroInit has no rollback hook. Owning fields must use DefaultInit.
-                    let name_start = op_names.len();
-                    op_names.try_push_str(nf.name.as_str())?;
-                    let name_end = op_names.len();
-                    ops.try_push(RawFieldOp::ZeroInit {
-                        name_start,
-                        name_end,
+                    append(RawFieldOp::ZeroInit {
+                        name: nf.name,
                         dst_offset: nf.offset,
                         dst_size: nf.size,
-                    })
-                    .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+                    })?;
                 } else {
                     return Err(HotReloadRefused::added_field_needs_default(
                         type_name,
-                        nf.name.as_str(),
+                        nf.name,
                     ));
                 }
             }
@@ -1469,17 +1424,12 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
             if of.flags.needs_drop() {
                 let drop_idx = next_drop_idx;
                 next_drop_idx = next_drop_idx.saturating_add(1);
-                let name_start = op_names.len();
-                op_names.try_push_str(of.name.as_str())?;
-                let name_end = op_names.len();
-                ops.try_push(RawFieldOp::DropRemoved {
-                    name_start,
-                    name_end,
+                append(RawFieldOp::DropRemoved {
+                    name: of.name,
                     src_offset: of.offset,
                     src_size: of.size,
                     drop_idx,
-                })
-                .map_err(|r| HotReloadRefused::Alloc(r.why))?;
+                })?;
             } else if matches!(usage, SourceUse::Removed) {
                 discarded_pod_fields += 1;
             }
@@ -1493,10 +1443,10 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
         false,
         discarded_pod_fields,
         ops.as_slice(),
-        op_names.as_str(),
-    )?;
+    );
     Ok(RawMigrationPlan {
-        type_name: OwnString::try_from_str_in(type_name, alloc)?,
+        alloc,
+        type_name: with alloc = storage { cap::String::try_from_str(type_name) }?,
         old_layout_id: old.layout_id,
         new_layout_id: new.layout_id,
         old_size: old.size,
@@ -1504,8 +1454,7 @@ pub fn diff_raw_layout_planted<A: Allocator + Copy>(
         new_size: new.size,
         new_align: new.align,
         is_noop: false,
-        ops,
-        op_names,
+        ops: LinearGuard::dismiss(ops),
         discarded_pod_fields,
         plan_digest: digest,
         sealed_digest: digest,
@@ -1520,8 +1469,7 @@ fn raw_plan_digest(
     is_noop: bool,
     discarded: usize,
     ops: &[RawFieldOp],
-    op_names: &str,
-) -> Result<ContentId, HotReloadRefused> {
+) -> ContentId {
     let mut h = Hasher::new(RAW_PLAN_DOMAIN);
     h.part(b"plan")
         .part(type_name.as_bytes())
@@ -1534,10 +1482,7 @@ fn raw_plan_digest(
         .part(&[u8::from(is_noop)])
         .part(&usize_to_u64(discarded).to_le_bytes());
     for op in ops {
-        let (ns, ne) = op.name_range();
-        let field_name = op_names.get(ns..ne).ok_or_else(|| {
-            StateError::invalid_phase("invalid raw migration field name range")
-        })?;
+        let field_name = op.name();
         match op {
             RawFieldOp::Copy { src_offset, dst_offset, size, align, .. } => {
                 h.part(b"copy")
@@ -1593,7 +1538,7 @@ fn raw_plan_digest(
         }
     }
 
-    Ok(h.finish())
+    h.finish()
 }
 
 /// Whether raw-byte migration enforces pointer alignment on source and destination byte buffers.
@@ -1931,7 +1876,7 @@ fn validate_migration<A: Allocator>(
     plan: &RawMigrationPlan<A>,
     hooks: &impl RawMigrationHooks,
 ) -> Result<(), HotReloadRefused> {
-    // The public operations and digest can both be replaced after planning. Check the private
+    // The public metadata and digest can both be replaced after planning. Check the private
     // commitment before touching either buffer or invoking even the first irreversible drop.
     if plan.ops.len() > 2 * MAX_LAYOUT_FIELDS {
         return Err(HotReloadRefused::bound_exceeded("raw migration ops", 2 * MAX_LAYOUT_FIELDS));
@@ -1943,8 +1888,7 @@ fn validate_migration<A: Allocator>(
         plan.is_noop,
         plan.discarded_pod_fields,
         plan.ops.as_slice(),
-        plan.op_names.as_str(),
-    )?;
+    );
     if plan.plan_digest != plan.sealed_digest || digest != plan.sealed_digest {
         return Err(StateError::invalid_phase("raw migration plan modified after validation").into());
     }
@@ -1964,7 +1908,7 @@ fn validate_migration<A: Allocator>(
             ) {
                 return Err(HotReloadRefused::init_hook_failed(
                     plan.type_name.as_str(),
-                    plan.op_field_name(op),
+                    op.name(),
                     "migration requires drop hooks",
                 ));
             }
@@ -1995,7 +1939,7 @@ fn validate_migration<A: Allocator>(
             if end > limit {
                 return Err(HotReloadRefused::FieldOutOfBounds {
                     type_name: TextHead::of(plan.type_name.as_str()),
-                    field_name: TextHead::of(plan.op_field_name(op)),
+                    field_name: TextHead::of(op.name()),
                     end,
                     struct_size: limit,
                 });
@@ -2041,7 +1985,7 @@ fn construct_fields<A: Allocator>(
     new.fill(0);
     let mut completed = 0;
     let result = plan.ops.as_slice().iter().try_for_each(|op| {
-        let name = plan.op_field_name(op);
+        let name = op.name();
         let invalid_range = || StateError::invariant("invalid validated migration field range");
         match *op {
             RawFieldOp::Copy { src_offset, dst_offset, size, .. } => {
@@ -2094,7 +2038,7 @@ fn rollback_constructed<A: Allocator>(
             | RawFieldOp::Convert { dst_needs_drop: true, dst_offset, dst_size, .. } => {
                 let dst = new.get_mut(dst_offset..).and_then(|s| s.get_mut(..dst_size))
                     .ok_or_else(|| StateError::invariant("invalid rollback field range"))?;
-                hooks.rollback_new_field(plan.op_field_name(op), dst);
+                hooks.rollback_new_field(op.name(), dst);
             }
             RawFieldOp::DefaultInit { needs_drop: false, .. }
             | RawFieldOp::Convert { dst_needs_drop: false, .. }
@@ -2117,7 +2061,7 @@ fn drop_removed_fields<A: Allocator>(
         if let RawFieldOp::DropRemoved { src_offset, src_size, drop_idx, .. } = *op {
             let src = old.get(src_offset..).and_then(|s| s.get(..src_size))
                 .ok_or_else(|| StateError::invariant("invalid removed field range"))?;
-            hooks.drop_removed(drop_idx, plan.op_field_name(op), src);
+            hooks.drop_removed(drop_idx, op.name(), src);
             count += 1;
         }
     }

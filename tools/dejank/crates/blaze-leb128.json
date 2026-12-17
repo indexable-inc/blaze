@@ -51,6 +51,14 @@
       "files": [
         "crates/blaze-leb128/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H410",
+      "summary": "Remove the private append helper's stored-allocator Vec argument.",
+      "mechanism": "Select the encoded byte slice using spare capacity alone. Keep the one-word store and exact-length commit at the two externally used writer boundaries without introducing a temporary allocation.",
+      "files": [
+        "crates/blaze-leb128/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -67,6 +75,7 @@
     "H260 static review confirmed shortest-form readers reject redundant groups before advancing the cursor. Ordinary readers intentionally accept bounded padding for relocations.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. Signed payloads retain their bit patterns. Const casts widen 32-bit inputs or convert byte counts of at most ten to usize.",
-    "H376 static review. The append helper and all nine test buffers use the public writers' Vec<u8, A> contract. No blaze-std dependency."
+    "H376 static review. The append helper and all nine test buffers use the public writers' Vec<u8, A> contract. No blaze-std dependency.",
+    "H410 preserved write_u64_in<A: Allocator>(&mut Vec<u8, A>, u64) for crates/blaze-format/src/cursor.rs:647,676 and write_i64_in<A: Allocator>(&mut Vec<u8, A>, i64) for crates/blaze-format/src/cursor.rs:652. The test buffers exercise those exact destinations. blaze-format-core defines separate writers. No production panic!, unwrap(), expect(), unchecked user indexing or macro_rules! definitions. Static review only."
   ]
 }

@@ -31,10 +31,10 @@ use blaze_ids::ContentId;
 use blaze_machine::{DoStep, DoWorkflow, Request};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::cap::VecDeque;
-use blaze_own::{Arc, DropWith, Erased, Vec as OwnVec, replace_linear};
+use blaze_own::{Arc, DropWith, Erased, cap, replace_linear, swap_linear};
 
 use crate::StateError;
-use crate::diff::{AutoOp, BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan};
+use crate::diff::{BreakingDelta, MAX_SCHEMA_WALK, MigrationPlan};
 use crate::plant::StatePlant;
 use crate::root::{StateSnapshot, decode_snapshot_envelope, encode_snapshot_envelope};
 use crate::schema::{SchemaDesc, compute_type_hash};
@@ -46,48 +46,23 @@ struct ReceivedPlan<A: Allocator + Copy>(MigrationPlan<A>);
 
 impl<A: Allocator + Copy> Drop for ReceivedPlan<A> {
     fn drop(&mut self) {
-        let ops = match &mut self.0 {
-            MigrationPlan::Trivial { .. } => return,
-            MigrationPlan::AutoMigratable(auto) => &mut auto.ops,
-            MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec } => {
-                prompt_spec.from_schema.clear_iteratively();
-                prompt_spec.to_schema.clear_iteratively();
-                for delta in report.breaking.as_mut_slice().iter_mut()
-                    .chain(prompt_spec.breaking.as_mut_slice().iter_mut())
-                {
-                    match delta {
-                        BreakingDelta::AddedRequiredFieldNoDefault { ty, .. } => ty.clear_iteratively(),
-                        BreakingDelta::IncompatibleTypeChange { old_ty, new_ty, .. } => {
-                            old_ty.clear_iteratively();
-                            new_ty.clear_iteratively();
-                        }
-                        BreakingDelta::NarrowingConversion { .. }
-                        | BreakingDelta::RemovedEnumVariant { .. }
-                        | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
+        if let MigrationPlan::NeedsSynthesizedMigration { report, prompt_spec } = &mut self.0 {
+            prompt_spec.from_schema.clear_iteratively();
+            prompt_spec.to_schema.clear_iteratively();
+            for delta in report.breaking.as_mut_slice().iter_mut()
+                .chain(prompt_spec.breaking.as_mut_slice().iter_mut())
+            {
+                match delta {
+                    BreakingDelta::AddedRequiredFieldNoDefault { ty, .. } => ty.clear_iteratively(),
+                    BreakingDelta::IncompatibleTypeChange { old_ty, new_ty, .. } => {
+                        old_ty.clear_iteratively();
+                        new_ty.clear_iteratively();
                     }
-                }
-                &mut report.auto_ops
-            }
-        };
-        // Use the vacated child vectors as back links. Only empty variant lists
-        // reach ordinary drop, even when the allocator refused an earlier request.
-        let mut parents = OwnVec::new_in(*ops.allocator());
-        loop {
-            if let Some(AutoOp::EnumPreserve { variant_ops, .. }) = ops.last_mut() {
-                if !variant_ops.is_empty() {
-                    core::mem::swap(variant_ops, &mut parents);
-                    core::mem::swap(ops, &mut parents);
-                    continue;
+                    BreakingDelta::NarrowingConversion { .. }
+                    | BreakingDelta::RemovedEnumVariant { .. }
+                    | BreakingDelta::AmbiguousRenameOrSplit { .. } => {}
                 }
             }
-            if ops.is_empty() {
-                let Some(AutoOp::EnumPreserve { variant_ops, .. }) = parents.last_mut() else {
-                    return;
-                };
-                core::mem::swap(variant_ops, ops);
-                core::mem::swap(ops, &mut parents);
-            }
-            drop(ops.pop());
         }
     }
 }
@@ -379,10 +354,12 @@ impl<E, A: Allocator> ReloadEffect<E, A> {
 }
 
 fn push_effect<E, A: Allocator>(
-    out: &mut OwnVec<ReloadEffect<E, A>, A>,
+    out: &mut ReloadBatch<E, A>,
     #[blaze::consumes] effect: ReloadEffect<E, A>,
 ) -> Result<(), StateError> {
-    match out.try_push(effect) {
+    let storage = Erased::new(&out.alloc);
+    let result = with alloc = storage.handle() { out.effects.try_push_back(effect) };
+    match result {
         Ok(()) => Ok(()),
         Err(refused) => {
             let why = refused.why;
@@ -427,8 +404,50 @@ impl<E: fmt::Debug, A: Allocator> fmt::Debug for ReloadEffect<E, A> {
 
 /// Batch of [`ReloadEffect`]s emitted by one [`ReloadHost`] transition, implementing
 /// [`blaze_machine::Request`] for direct [`DoWorkflow`] / `Machine` composition.
+/// Consume effects in FIFO order. Dropping a partial batch discards its remaining
+/// permits and tokens, so only abandon a batch when tearing down the host.
 pub struct ReloadBatch<E, A: Allocator> {
-    pub effects: OwnVec<ReloadEffect<E, A>, A>,
+    effects: VecDeque<ReloadEffect<E, A>>,
+    alloc: A,
+}
+
+impl<E, A: Allocator> ReloadBatch<E, A> {
+    fn new(alloc: A) -> Self {
+        Self { effects: VecDeque::new(), alloc }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.effects.is_empty()
+    }
+
+    pub fn first(&self) -> Option<&ReloadEffect<E, A>> {
+        self.effects.front()
+    }
+}
+
+impl<E, A: Allocator> Iterator for ReloadBatch<E, A> {
+    type Item = ReloadEffect<E, A>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.effects.pop_front()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.effects.len();
+        (len, Some(len))
+    }
+}
+
+impl<E, A: Allocator> core::iter::ExactSizeIterator for ReloadBatch<E, A> {}
+
+impl<E, A: Allocator> Drop for ReloadBatch<E, A> {
+    fn drop(&mut self) {
+        while let Some(effect) = self.effects.pop_front() {
+            effect.discard();
+        }
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.effects, VecDeque::new()).drop_with(storage.handle());
+    }
 }
 
 impl<E, A: Allocator> Request for ReloadBatch<E, A> {
@@ -468,8 +487,8 @@ pub struct ReloadHost<E, A: Allocator + Copy> {
     owner: Option<Arc<(), A>>,
     queued: VecDeque<(E, Arc<(), A>)>,
     // Reserve both post-stage batches before handing the transaction to the driver.
-    migration: OwnVec<ReloadEffect<E, A>, A>,
-    completion: OwnVec<ReloadEffect<E, A>, A>,
+    migration: VecDeque<ReloadEffect<E, A>>,
+    completion: VecDeque<ReloadEffect<E, A>>,
     alloc: A,
 }
 
@@ -477,6 +496,8 @@ impl<E, A: Allocator + Copy> Drop for ReloadHost<E, A> {
     fn drop(&mut self) {
         let storage = Erased::new(self.alloc);
         replace_linear(&mut self.queued, VecDeque::new()).drop_with(storage.handle());
+        replace_linear(&mut self.migration, VecDeque::new()).drop_with(storage.handle());
+        replace_linear(&mut self.completion, VecDeque::new()).drop_with(storage.handle());
     }
 }
 
@@ -499,8 +520,8 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
             state: HostState::Running,
             owner: None,
             queued: VecDeque::new(),
-            migration: OwnVec::new_in(alloc),
-            completion: OwnVec::new_in(alloc),
+            migration: VecDeque::new(),
+            completion: VecDeque::new(),
             alloc,
         }
     }
@@ -596,7 +617,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
 
     fn drain_queued_turns(
         &mut self,
-        out: &mut OwnVec<ReloadEffect<E, A>, A>,
+        out: &mut ReloadBatch<E, A>,
         drop_one_bug: bool,
     ) -> Result<(), StateError> {
         if drop_one_bug {
@@ -614,7 +635,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
     pub fn step(
         &mut self,
         event: ReloadEvent<E, A>,
-    ) -> Result<OwnVec<ReloadEffect<E, A>, A>, ReloadError<A>>
+    ) -> Result<ReloadBatch<E, A>, ReloadError<A>>
     where
         Arc<(), A>: Clone,
     {
@@ -626,17 +647,18 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
         &mut self,
         event: ReloadEvent<E, A>,
         plant: impl Planted<StatePlant>,
-    ) -> Result<OwnVec<ReloadEffect<E, A>, A>, ReloadError<A>>
+    ) -> Result<ReloadBatch<E, A>, ReloadError<A>>
     where
         Arc<(), A>: Clone,
     {
-        let mut out: OwnVec<ReloadEffect<E, A>, A> = OwnVec::new_in(self.alloc);
+        let storage = Erased::new(self.alloc);
+        let mut out = ReloadBatch::new(self.alloc);
 
         match event {
             ReloadEvent::AppEvent(ev) => match &self.state {
                 HostState::Running | HostState::ReloadPending { .. } => {
                     self.check_turn_capacity(1)?;
-                    out.try_reserve(1)?;
+                    with alloc = storage.handle() { out.effects.try_reserve(1) }?;
                     let owner = self.turn_owner()?;
                     let eff = self.issue_turn(ev, owner);
                     push_effect(&mut out, eff)?;
@@ -652,9 +674,8 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                     self.check_turn_capacity(pending)?;
                     let batch = pending.checked_add(1)
                         .ok_or_else(|| StateError::invariant("reload batch too large"))?;
-                    self.completion.try_reserve(batch)?;
+                    with alloc = storage.handle() { self.completion.try_reserve(batch) }?;
                     let owner = self.turn_owner()?;
-                    let storage = Erased::new(self.alloc);
                     with alloc = storage.handle() { self.queued.try_push_back((ev, owner)) }
                         .map_err(|r| StateError::Alloc(r.why))?;
                 }
@@ -670,7 +691,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                 if self.in_flight == 0 && matches!(self.state, HostState::Quiescing { .. }) {
                     let prev = core::mem::replace(&mut self.state, HostState::Running);
                     if let HostState::Quiescing { target, target_schema, txn_id, plan, .. } = prev {
-                        core::mem::swap(&mut out, &mut self.migration);
+                        swap_linear(&mut out.effects, &mut self.migration);
                         self.state = HostState::Migrating { target, target_schema, txn_id };
                         push_effect(
                             &mut out,
@@ -733,15 +754,6 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         {
                             return Err(StateError::WalkLimitExceeded { limit }.into());
                         }
-                        for op in report.auto_ops.as_slice() {
-                            if let AutoOp::EnumPreserve { path, variant_ops } = op {
-                                if !variant_ops.is_empty() {
-                                    return Err(StateError::migration_failed(
-                                        path.as_str(), "missing variant selector",
-                                    ).into());
-                                }
-                            }
-                        }
                         let report_limit = |err| {
                             if matches!(err, StateError::WalkLimitExceeded { limit: MAX_SCHEMA_WALK }) {
                                 StateError::WalkLimitExceeded { limit }
@@ -794,8 +806,10 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         wanted: new_schema.0.hash,
                     }));
                 }
-                self.migration.try_reserve(1)?;
-                self.completion.try_reserve(1)?;
+                with alloc = storage.handle() {
+                    self.migration.try_reserve(1)?;
+                    self.completion.try_reserve(1)?;
+                }
                 push_effect(&mut out, ReloadEffect::StageJit { target, synthesized_code })?;
                 self.state = HostState::ReloadPending {
                     target,
@@ -818,7 +832,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                 let enter_migrating_now =
                     self.in_flight == 0 || plant.has(StatePlant::SwapBeforeQuiesce);
                 if enter_migrating_now {
-                    core::mem::swap(&mut out, &mut self.migration);
+                    swap_linear(&mut out.effects, &mut self.migration);
                     self.state = HostState::Migrating { target, target_schema, txn_id };
                     push_effect(
                         &mut out,
@@ -845,7 +859,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         "JitStageFailed requires ReloadPending phase",
                     )));
                 }
-                core::mem::swap(&mut out, &mut self.completion);
+                swap_linear(&mut out.effects, &mut self.completion);
                 self.state = HostState::Running;
                 push_effect(
                     &mut out,
@@ -872,7 +886,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                     | HostState::Migrating { .. } => None,
                 };
                 if let Some(elapsed_ns) = timed_out {
-                    core::mem::swap(&mut out, &mut self.completion);
+                    swap_linear(&mut out.effects, &mut self.completion);
                     let prev = core::mem::replace(&mut self.state, HostState::Running);
                     if let HostState::Quiescing { target, txn_id, .. } = prev {
                         let reason = StateError::QuiesceTimeout {
@@ -909,7 +923,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                     return Err(StateError::invalid_phase("expected Migrating").into());
                 };
 
-                core::mem::swap(&mut out, &mut self.completion);
+                swap_linear(&mut out.effects, &mut self.completion);
                 // Provenance is part of the hashed CBOR. Rebuild it before publishing
                 // either state or code, routing every failure through the same rollback.
                 let validated = result.and_then(|snap| {
@@ -925,7 +939,7 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                         ..blaze_cbor::Limits::SHIPPED
                     };
                     let env = decode_snapshot_envelope(
-                        snap.cbor.as_slice(),
+                        snap.cbor(),
                         Some(snap.digest),
                         limits,
                         self.alloc,
@@ -1007,7 +1021,8 @@ impl<E, A: Allocator + Copy> ReloadHost<E, A> {
                                 committed: Some(target),
                                 schema_hash: target_schema,
                                 generation: target.generation,
-                                cbor: OwnVec::new_in(self.alloc),
+                                cbor: cap::Vec::new(),
+                                alloc: self.alloc,
                                 digest: ContentId::default(),
                                 preserved_unknown: Map::new_in(self.alloc),
                             };
@@ -1056,7 +1071,7 @@ where
         let Some(event) = answer else {
             // Initial yield: empty effect batch waiting for the first incoming ReloadEvent.
             return DoStep::Ask {
-                request: ReloadBatch { effects: OwnVec::new_in(self.alloc) },
+                request: ReloadBatch::new(self.alloc),
                 point: 0,
             };
         };
@@ -1068,7 +1083,7 @@ where
                     HostState::Quiescing { .. } => 3,
                     HostState::Migrating { .. } => 4,
                 };
-                DoStep::Ask { request: ReloadBatch { effects }, point }
+                DoStep::Ask { request: effects, point }
             }
             Err(err) => DoStep::Done(Err(err)),
         }

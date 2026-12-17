@@ -12,14 +12,14 @@ use blaze_cbor::Limits as CborLimits;
 use blaze_data::{Int, Map, Value};
 use blaze_ids::ContentId;
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec, cap};
 
 use crate::{StateError, push_scratch, scratch};
 use crate::diff::{AutoOp, AutoPlan, BreakingDelta, MigrationPromptSpec, WideningCast};
 use crate::plant::StatePlant;
 use crate::root::{
     StateRoot, StateSnapshot, decode_snapshot_envelope, encode_snapshot_envelope,
-    render_value_tab_pretty,
+    render_value_tab,
 };
 use crate::schema::{PrimTy, StateSchema, StateValueCodec, format_type_desc_iterative};
 
@@ -28,16 +28,6 @@ pub struct MigratedSnapshot<A: Allocator> {
     pub snapshot: StateSnapshot<A>,
     pub applied_ops: usize,
     pub preserved_unknown_count: usize,
-}
-
-impl<A: Allocator + Clone> Clone for MigratedSnapshot<A> {
-    fn clone(&self) -> Self {
-        Self {
-            snapshot: self.snapshot.clone(),
-            applied_ops: self.applied_ops,
-            preserved_unknown_count: self.preserved_unknown_count,
-        }
-    }
 }
 
 impl<A: Allocator> PartialEq for MigratedSnapshot<A> {
@@ -94,7 +84,7 @@ pub fn migrate_auto_planted<A: Allocator + Copy>(
     let mut applied_ops = 0usize;
     let mut preserved_unknown_count = 0usize;
 
-    for op in plan.ops.as_slice() {
+    for op in plan.ops() {
         apply_auto_op(
             &mut env.value,
             &mut env.preserved_unknown,
@@ -434,116 +424,116 @@ pub fn build_migration_prompt_tab<A: Allocator + Copy>(
     spec: &MigrationPromptSpec<A>,
     live_sample: &Value<A>,
     max_sample_rows: usize,
-    alloc: A,
-) -> Result<OwnString<A>, StateError> {
-    let mut doc = Map::new_in(alloc);
+    data_alloc: A,
+) -> Result<cap::String, StateError> using alloc: Alloc<'_> {
+    let mut doc = Map::new_in(data_alloc);
 
     let _ = doc.insert(
-        OwnString::try_from_str_in("target_signature", alloc)?,
+        OwnString::try_from_str_in("target_signature", data_alloc)?,
         Value::Text(OwnString::try_from_str_in(
             "#[blaze::pure] fn migrate(old: V1) -> Result<V2, StateError>",
-            alloc,
+            data_alloc,
         )?),
     );
     let _ = doc.insert(
-        OwnString::try_from_str_in("auto_ops_count", alloc)?,
+        OwnString::try_from_str_in("auto_ops_count", data_alloc)?,
         Value::Int(Int::from_u64(u64::try_from(spec.auto_ops_count).unwrap_or(u64::MAX))),
     );
     let _ = doc.insert(
-        OwnString::try_from_str_in("from_schema", alloc)?,
-        spec.from_schema.to_value(alloc)?,
+        OwnString::try_from_str_in("from_schema", data_alloc)?,
+        spec.from_schema.to_value(data_alloc)?,
     );
     let _ = doc.insert(
-        OwnString::try_from_str_in("to_schema", alloc)?,
-        spec.to_schema.to_value(alloc)?,
+        OwnString::try_from_str_in("to_schema", data_alloc)?,
+        spec.to_schema.to_value(data_alloc)?,
     );
 
     let mut steps = 0usize;
-    let mut breaking_rows = OwnVec::try_with_capacity_in(spec.breaking.len().min(64), alloc)?;
-    for delta in spec.breaking.as_slice() {
-        let mut row = Map::new_in(alloc);
+    let mut breaking_rows = OwnVec::try_with_capacity_in(spec.breaking().len().min(64), data_alloc)?;
+    for delta in spec.breaking() {
+        let mut row = Map::new_in(data_alloc);
         match delta {
             BreakingDelta::AddedRequiredFieldNoDefault { path, ty } => {
                 let _ = row.insert(
-                    OwnString::try_from_str_in("kind", alloc)?,
-                    Value::Text(OwnString::try_from_str_in("added_required_no_default", alloc)?),
+                    OwnString::try_from_str_in("kind", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in("added_required_no_default", data_alloc)?),
                 );
                 let _ = row.insert(
-                    OwnString::try_from_str_in("path", alloc)?,
-                    Value::Text(OwnString::try_from_str_in(path.as_str(), alloc)?),
+                    OwnString::try_from_str_in("path", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in(path.as_str(), data_alloc)?),
                 );
-                let detail = format_type_desc_iterative(ty, &mut steps, alloc)?;
-                let _ = row.insert(OwnString::try_from_str_in("detail", alloc)?, Value::Text(detail));
+                let mut detail = OwnString::new_in(data_alloc);
+                format_type_desc_iterative(ty, &mut steps, |part| detail.try_push_str(part))?;
+                let _ = row.insert(OwnString::try_from_str_in("detail", data_alloc)?, Value::Text(detail));
             }
             BreakingDelta::IncompatibleTypeChange { path, old_ty, new_ty } => {
                 let _ = row.insert(
-                    OwnString::try_from_str_in("kind", alloc)?,
-                    Value::Text(OwnString::try_from_str_in("incompatible_type", alloc)?),
+                    OwnString::try_from_str_in("kind", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in("incompatible_type", data_alloc)?),
                 );
                 let _ = row.insert(
-                    OwnString::try_from_str_in("path", alloc)?,
-                    Value::Text(OwnString::try_from_str_in(path.as_str(), alloc)?),
+                    OwnString::try_from_str_in("path", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in(path.as_str(), data_alloc)?),
                 );
-                let old_s = format_type_desc_iterative(old_ty, &mut steps, alloc)?;
-                let new_s = format_type_desc_iterative(new_ty, &mut steps, alloc)?;
-                let mut detail = OwnString::try_from_str_in(old_s.as_str(), alloc)?;
+                let mut detail = OwnString::new_in(data_alloc);
+                format_type_desc_iterative(old_ty, &mut steps, |part| detail.try_push_str(part))?;
                 detail.try_push_str(" -> ")?;
-                detail.try_push_str(new_s.as_str())?;
-                let _ = row.insert(OwnString::try_from_str_in("detail", alloc)?, Value::Text(detail));
+                format_type_desc_iterative(new_ty, &mut steps, |part| detail.try_push_str(part))?;
+                let _ = row.insert(OwnString::try_from_str_in("detail", data_alloc)?, Value::Text(detail));
             }
             BreakingDelta::NarrowingConversion { path, old_prim, new_prim } => {
                 let _ = row.insert(
-                    OwnString::try_from_str_in("kind", alloc)?,
-                    Value::Text(OwnString::try_from_str_in("narrowing_conversion", alloc)?),
+                    OwnString::try_from_str_in("kind", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in("narrowing_conversion", data_alloc)?),
                 );
                 let _ = row.insert(
-                    OwnString::try_from_str_in("path", alloc)?,
-                    Value::Text(OwnString::try_from_str_in(path.as_str(), alloc)?),
+                    OwnString::try_from_str_in("path", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in(path.as_str(), data_alloc)?),
                 );
-                let mut detail = OwnString::try_from_str_in(old_prim.name(), alloc)?;
+                let mut detail = OwnString::try_from_str_in(old_prim.name(), data_alloc)?;
                 detail.try_push_str(" -> ")?;
                 detail.try_push_str(new_prim.name())?;
-                let _ = row.insert(OwnString::try_from_str_in("detail", alloc)?, Value::Text(detail));
+                let _ = row.insert(OwnString::try_from_str_in("detail", data_alloc)?, Value::Text(detail));
             }
             BreakingDelta::RemovedEnumVariant { path, variant } => {
                 let _ = row.insert(
-                    OwnString::try_from_str_in("kind", alloc)?,
-                    Value::Text(OwnString::try_from_str_in("removed_enum_variant", alloc)?),
+                    OwnString::try_from_str_in("kind", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in("removed_enum_variant", data_alloc)?),
                 );
                 let _ = row.insert(
-                    OwnString::try_from_str_in("path", alloc)?,
-                    Value::Text(OwnString::try_from_str_in(path.as_str(), alloc)?),
+                    OwnString::try_from_str_in("path", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in(path.as_str(), data_alloc)?),
                 );
                 let _ = row.insert(
-                    OwnString::try_from_str_in("detail", alloc)?,
-                    Value::Text(OwnString::try_from_str_in(variant.as_str(), alloc)?),
+                    OwnString::try_from_str_in("detail", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in(variant.as_str(), data_alloc)?),
                 );
             }
-            BreakingDelta::AmbiguousRenameOrSplit { path, removed, added } => {
+            BreakingDelta::AmbiguousRenameOrSplit { conflict } => {
                 let _ = row.insert(
-                    OwnString::try_from_str_in("kind", alloc)?,
-                    Value::Text(OwnString::try_from_str_in("ambiguous_rename_or_split", alloc)?),
+                    OwnString::try_from_str_in("kind", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in("ambiguous_rename_or_split", data_alloc)?),
                 );
                 let _ = row.insert(
-                    OwnString::try_from_str_in("path", alloc)?,
-                    Value::Text(OwnString::try_from_str_in(path.as_str(), alloc)?),
+                    OwnString::try_from_str_in("path", data_alloc)?,
+                    Value::Text(OwnString::try_from_str_in(conflict.path(), data_alloc)?),
                 );
-                let mut detail = OwnString::try_from_str_in("removed:[", alloc)?;
-                for (i, r) in removed.as_slice().iter().enumerate() {
+                let mut detail = OwnString::try_from_str_in("removed:[", data_alloc)?;
+                for (i, r) in conflict.removed().iter().enumerate() {
                     if i > 0 {
                         detail.try_push(',')?;
                     }
                     detail.try_push_str(r.as_str())?;
                 }
                 detail.try_push_str("] added:[")?;
-                for (i, a) in added.as_slice().iter().enumerate() {
+                for (i, a) in conflict.added().iter().enumerate() {
                     if i > 0 {
                         detail.try_push(',')?;
                     }
                     detail.try_push_str(a.as_str())?;
                 }
                 detail.try_push(']')?;
-                let _ = row.insert(OwnString::try_from_str_in("detail", alloc)?, Value::Text(detail));
+                let _ = row.insert(OwnString::try_from_str_in("detail", data_alloc)?, Value::Text(detail));
             }
         }
         breaking_rows
@@ -551,14 +541,14 @@ pub fn build_migration_prompt_tab<A: Allocator + Copy>(
             .map_err(|r| StateError::Alloc(r.why))?;
     }
     let _ = doc.insert(
-        OwnString::try_from_str_in("breaking_deltas", alloc)?,
+        OwnString::try_from_str_in("breaking_deltas", data_alloc)?,
         Value::List(breaking_rows),
     );
 
-    let sampled = truncate_sample_value(live_sample, max_sample_rows, alloc)?;
-    let _ = doc.insert(OwnString::try_from_str_in("sample_state", alloc)?, sampled);
+    let sampled = truncate_sample_value(live_sample, max_sample_rows, data_alloc)?;
+    let _ = doc.insert(OwnString::try_from_str_in("sample_state", data_alloc)?, sampled);
 
-    render_value_tab_pretty(&Value::Map(doc), alloc)
+    render_value_tab(&Value::Map(doc), blaze_tab::WriteOptions::PRETTY)
 }
 
 enum SampleFrame<'a, A: Allocator> {
@@ -686,7 +676,7 @@ impl<V2: StateSchema + fmt::Debug, A: Allocator> fmt::Debug for VerifiedMigratio
 ///    [`StateError::NonDeterministicMigration`].
 pub fn verify_synthesized_migration<V2: StateSchema, A: Allocator + Copy>(
     v1_cbor: &[u8],
-    migrate_fn: impl FnMut(&[u8], A) -> Result<OwnVec<u8, A>, StateError>,
+    migrate_fn: impl FnMut(&[u8], A) -> Result<StateSnapshot<A>, StateError>,
     limits: CborLimits,
     alloc: A,
 ) -> Result<VerifiedMigration<V2, A>, StateError> {
@@ -696,7 +686,7 @@ pub fn verify_synthesized_migration<V2: StateSchema, A: Allocator + Copy>(
 /// [`verify_synthesized_migration`] with a planted-bug control seam (rule 43 `dst-not-review`).
 pub fn verify_synthesized_migration_planted<V2: StateSchema, A: Allocator + Copy>(
     v1_cbor: &[u8],
-    mut migrate_fn: impl FnMut(&[u8], A) -> Result<OwnVec<u8, A>, StateError>,
+    mut migrate_fn: impl FnMut(&[u8], A) -> Result<StateSnapshot<A>, StateError>,
     limits: CborLimits,
     alloc: A,
     plant: impl Planted<StatePlant>,
@@ -705,15 +695,15 @@ pub fn verify_synthesized_migration_planted<V2: StateSchema, A: Allocator + Copy
     // same immutable bytes, so a callback cannot mutate the source snapshot.
     let source = decode_snapshot_envelope(v1_cbor, None, limits, alloc)?;
     let out_run1 = migrate_fn(v1_cbor, alloc)?;
-    if out_run1.len() > limits.most_bytes {
+    if out_run1.cbor().len() > limits.most_bytes {
         return Err(StateError::SnapshotTooLarge {
-            len: out_run1.len(),
+            len: out_run1.cbor().len(),
             limit: limits.most_bytes,
         });
     }
 
     // Strict V2 decode + schema hash verification + V2::check_invariants().
-    let root_v2 = StateRoot::<V2, A>::restore_cbor(out_run1.as_slice(), limits, alloc)?;
+    let root_v2 = StateRoot::<V2, A>::restore_cbor(out_run1.cbor(), limits, alloc)?;
     if root_v2.generation() != source.generation || root_v2.committed() != source.committed {
         return Err(StateError::migration_failed("", "migration changed snapshot provenance"));
     }
@@ -727,7 +717,7 @@ pub fn verify_synthesized_migration_planted<V2: StateSchema, A: Allocator + Copy
     if !plant.has(StatePlant::SkipCborDeterminismCheck) {
         // Second independent execution must match byte-for-byte.
         let out_run2 = migrate_fn(v1_cbor, alloc)?;
-        if out_run1.as_slice() != out_run2.as_slice() {
+        if out_run1.cbor() != out_run2.cbor() {
             return Err(StateError::non_deterministic(
                 "synthesized migration produced different bytes across two runs",
             ));
@@ -735,9 +725,7 @@ pub fn verify_synthesized_migration_planted<V2: StateSchema, A: Allocator + Copy
 
         // Canonical CBOR double-encode must match both itself and the emitted migration output.
         let snap2 = root_v2.snapshot_cbor(limits)?;
-        if snap1.cbor.as_slice() != snap2.cbor.as_slice()
-            || out_run1.as_slice() != snap1.cbor.as_slice()
-        {
+        if snap1.cbor() != snap2.cbor() || out_run1.cbor() != snap1.cbor() {
             return Err(StateError::non_deterministic(
                 "synthesized migration output is not canonical deterministic CBOR",
             ));

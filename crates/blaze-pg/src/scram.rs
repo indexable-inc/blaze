@@ -131,19 +131,21 @@ pub fn unprintable(password: &[u8]) -> Option<usize> {
 /// Writes the client-first-message, `n,,n=<user>,r=<nonce>`, with `=` and `,` in the user
 /// escaped (`=3D`, `=2C`). Its bare part (after `n,,`) is what [`client_final`] takes.
 #[blaze::pure]
-#[blaze::noalloc]
 #[blaze::nonblocking]
-pub fn client_first<A: Allocator>(user: &[u8], nonce: &[u8], out: &mut Vec<u8, A>) {
-    out.extend_from_slice(b"n,,");
-    put_bare(user, nonce, out);
-}
-
-/// The client-first-message-bare: `n=<user>,r=<nonce>`.
-#[blaze::pure]
-#[blaze::noalloc]
-#[blaze::nonblocking]
-pub fn put_bare<A: Allocator>(user: &[u8], nonce: &[u8], out: &mut Vec<u8, A>) {
-    out.extend_from_slice(b"n=");
+pub fn client_first<A: Allocator>(
+    user: &[u8],
+    nonce: &[u8],
+    out: &mut Vec<u8, A>,
+) -> Result<(), AuthError> {
+    let head = b"n,,n=";
+    let separator = b",r=";
+    let escapes = user.iter().filter(|&&b| b == b'=' || b == b',').count();
+    let additional = (head.len() + separator.len())
+        .saturating_add(user.len())
+        .saturating_add(escapes.saturating_mul(2))
+        .saturating_add(nonce.len());
+    out.try_reserve(additional).map_err(|_| AuthError::OutputCapacity { additional })?;
+    out.extend_from_slice(head);
     for &byte in user {
         match byte {
             b'=' => out.extend_from_slice(b"=3D"),
@@ -151,8 +153,9 @@ pub fn put_bare<A: Allocator>(user: &[u8], nonce: &[u8], out: &mut Vec<u8, A>) {
             byte => out.push(byte),
         }
     }
-    out.extend_from_slice(b",r=");
+    out.extend_from_slice(separator);
     out.extend_from_slice(nonce);
+    Ok(())
 }
 
 /// What the server-first-message says.
@@ -256,9 +259,13 @@ pub fn client_final<A: Allocator>(
     if !matches!(STANDARD.encode_into(&proof, &mut proof_text), Ok(44)) {
         return Err(AuthError::ServerFirst { what: "could not be answered with a SCRAM proof" });
     }
+    let separator = b",p=";
+    let additional = (head.len() + separator.len() + proof_text.len())
+        .saturating_add(first.nonce.len());
+    out.try_reserve(additional).map_err(|_| AuthError::OutputCapacity { additional })?;
     out.extend_from_slice(head);
     out.extend_from_slice(first.nonce);
-    out.extend_from_slice(b",p=");
+    out.extend_from_slice(separator);
     out.extend_from_slice(&proof_text);
     Ok(server_signature)
 }

@@ -42,7 +42,11 @@ impl Compression {
         match self {
             Compression::None => Ok(false),
             Compression::Lz4 => {
-                lz4::compress(body, out);
+                let start = out.len();
+                if out.try_reserve(lz4::bound(body.len())).is_err() || lz4::encode(body, out).is_err() {
+                    out.truncate(start);
+                    return Err(ParquetError::TooLarge { column: column_name("a page"), what: "an LZ4 page allocation refused" });
+                }
                 Ok(true)
             }
             Compression::Zstd { level } => {

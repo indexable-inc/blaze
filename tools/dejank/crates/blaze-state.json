@@ -5,6 +5,24 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H410",
+      "summary": "Retired state_schema!, __state_schema_parse! and the expansion-only __private module. Five test roots implement StateSchema with reflected fields, independently framed constant hashes, typed defaults, invariant checks and strict cursor decoding. Guarded partial schema clones during unwinding, kept allocator-dependent comparisons in explicit loops and handled discarded mock VFS requests by freeing buffers or aborting leases. Raw enum name and payload lookups reject invalid ranges instead of returning empty values.",
+      "mechanism": "Migrated schema field, enum, component, nested type and descriptor storage to cap::String, cap::Vec and cap::Box. Constructors take borrowed names and iterators. Migrated AutoOp, BreakingDelta, RenameConflict, diff tasks, AutoPlan, SchemaDiffReport and MigrationPromptSpec with guarded cap collections, read-only views and explicit nested teardown. Removed the unused enum child operation list while retaining its zero digest word. Converted StateSnapshot.cbor, ValueDiffEntry.path, diff_state_values, query_tab, diff_state_values_tab, build_migration_prompt_tab, migration callbacks and VFS transaction text. ReloadHost returns FIFO ReloadBatch with cap::VecDeque reserves. RawStructLayout and RawMigrationPlan use capability storage and reflected static field names. ReloadDelta, HotPatchBatch, session pools, indexes and edited sets use cap collections. Replaced infallible layout cloning with try_clone_in and invalid patch, slot, asset name and callee range lookups with Result<_, HotReloadRefused>. Updated all in-tree callers and tests.",
+      "files": [
+        "crates/blaze-state/src/diff.rs",
+        "crates/blaze-state/src/layout.rs",
+        "crates/blaze-state/src/layout/raw_enum.rs",
+        "crates/blaze-state/src/lib.rs",
+        "crates/blaze-state/src/migrate.rs",
+        "crates/blaze-state/src/patch.rs",
+        "crates/blaze-state/src/reload.rs",
+        "crates/blaze-state/src/root.rs",
+        "crates/blaze-state/src/schema.rs",
+        "crates/blaze-state/src/tests.rs",
+        "crates/blaze-state/src/vfs_tx.rs"
+      ]
+    },
+    {
       "pr": 3909,
       "lane": "H49",
       "severity": "P0",
@@ -114,6 +132,7 @@
     "notes": "Cohesive no_std, forbid(unsafe_code), sans-IO state-root, schema-diff, migration, reload-host, and VfsTxGate crate; single-crate and (blaze-state, blaze-data) tuple audits complete (#3909, #3935)."
   },
   "conclusions": [
+    "H410 static audit supersedes H376's macro conclusion. No external invocations or Rust consumers found. crates/blaze-build/src/hot_schema.rs only documents matching FieldId::const_from_name and SchemaDesc semantics. Legacy buffers at blaze_data::Value::{Text,Bytes,List}, Map keys and blaze_cbor::to_vec_in remain required by those external APIs. Snapshot conversion copies the validated CBOR slice into owned capability storage. No builds or tests ran.",
     "All ReloadEvent::MigrationDone callers live strictly inside crates/blaze-state; MigrationDone now carries txn_id: u64 and rejects stale/mismatched completions (both Ok and Err) before consuming migration state, assuming drivers do not reuse IDs while earlier attempts remain outstanding (#3935).",
     "Schema-hash construction, field identity, reflection metadata, digest and provenance validation, migration narrowing, unknown-field preservation, strict nested restore decoding, and patch ownership/epoch checks verified across (blaze-state, blaze-data) (#3909, #3935).",
     "Wave-3 H188 audit bounded schema/migration depth, eliminated quadratic scans, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066).",

@@ -1382,7 +1382,10 @@ impl<A: AllocatorClone + Copy> Connection<A> {
                 put_cstr(out, b"SCRAM-SHA-256");
                 let length_at = out.len();
                 put_i32(out, 0);
-                scram::client_first(b"", &self.nonce, out);
+                if let Err(error) = scram::client_first(b"", &self.nonce, out) {
+                    out.truncate(mark);
+                    return Err(Fail::Fatal(StoredFatal::Auth(error)));
+                }
                 // A few dozen bytes, so this refuses nothing.
                 let len = out.len().saturating_sub(length_at + INT32_BYTES);
                 let Ok(field) = i32::try_from(len) else {
@@ -1904,6 +1907,7 @@ impl<A: AllocatorClone + Copy> Connection<A> {
             StoredFatal::Protocol(error) => Fatal::Protocol(error),
             StoredFatal::Auth(
                 error @ (AuthError::Method { .. }
+                | AuthError::OutputCapacity { .. }
                 | AuthError::UnknownMethod { .. }
                 | AuthError::NoScram
                 | AuthError::ChannelBindingOnly
@@ -2016,8 +2020,7 @@ fn write_query<A: Allocator>(
     for (index, (&param, &value)) in params.iter().zip(values).enumerate() {
         let written = match (param, value) {
             (ParamType::Scalar(..) | ParamType::Array(..), Bound::Value(ValueRef::Null)) => {
-                put_i32(out, -1);
-                Ok(())
+                codec::encode(ValueRef::Null, out)
             }
             (
                 ParamType::Scalar(

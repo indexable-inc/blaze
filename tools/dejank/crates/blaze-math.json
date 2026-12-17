@@ -95,6 +95,10 @@
       "summary": "Static review covered Stage-0 syntax, signed zero, NaNs, subnormals, overflow and rounding. No builds or tests run."
     },
     "H288 static Stage-0 sweep found no listed traps.",
-    "H330 Static review covered scalar and SIMD conversions, Payne-Hanek reduction and geometry. Invalid matrix indices return all-NaN vectors."
+    "H330 Static review covered scalar and SIMD conversions, Payne-Hanek reduction and geometry. Invalid matrix indices return all-NaN vectors.",
+    {
+      "lane": "H410",
+      "summary": "Static audit found no stored-allocator containers, panicking production APIs or macro_rules definitions to migrate. Vec3 is a fixed geometry value. Mat3::row and column destructure fixed arrays and handle every index. Argument reduction uses checked limb lookup. The precise arithmetic oracle is test-only. No external callers block a migration."
+    }
   ]
 }

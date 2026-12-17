@@ -317,6 +317,8 @@ impl fmt::Display for ProtocolError {
 /// Why authentication cannot go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthError {
+    /// The output buffer cannot grow by the bytes needed for the SCRAM message.
+    OutputCapacity { additional: usize },
     /// A method this client refuses by name: MD5 (a broken hash), Kerberos V5, GSSAPI, SSPI,
     /// SCM credentials.
     Method { method: &'static str },
@@ -346,6 +348,9 @@ pub enum AuthError {
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            AuthError::OutputCapacity { additional } => {
+                write!(f, "cannot reserve {additional} bytes for a SCRAM message")
+            }
             AuthError::Method { method } => write!(
                 f,
                 "the server asks for {method} authentication, which this client refuses: it speaks \
@@ -452,6 +457,7 @@ impl fmt::Display for Refused {
                 index,
                 why:
                     why @ (EncodeError::TooLong { .. }
+                    | EncodeError::OutputCapacity { .. }
                     | EncodeError::TextHasNul { .. }
                     | EncodeError::ElementStorage { .. }),
             } => write!(f, "parameter ${}: {why}", index.saturating_add(1)),
@@ -678,6 +684,7 @@ impl fmt::Display for Fatal<'_> {
             Fatal::Protocol(error) => write!(f, "{error}"),
             Fatal::Auth(
                 error @ (AuthError::Method { .. }
+                | AuthError::OutputCapacity { .. }
                 | AuthError::UnknownMethod { .. }
                 | AuthError::NoScram
                 | AuthError::ChannelBindingOnly

@@ -10,7 +10,7 @@ use core::fmt;
 use std::{format, string::String as StdString, string::ToString, vec::Vec as StdVec};
 
 use blaze_data::{Int, Map, Value, value};
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, String, cap};
 use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape};
 
 use crate::{
@@ -377,8 +377,8 @@ fn dotted_keys_multiply_inline_depth_without_recursing() {
         with_doc(&text, |doc| {
             assert_eq!(doc.len(), 2 + limits.most_depth * limits.most_key_parts);
             let value = doc.to_value_in(heap());
-            let mut out = String::new_in(heap());
-            write_inline(value.get("a").unwrap(), &mut out).unwrap();
+            let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+            (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
             assert_eq!(out.as_str().matches("{ ").count(), limits.most_depth * limits.most_key_parts);
         });
     });
@@ -391,14 +391,14 @@ fn deep_nesting_reads_lowers_writes_and_drops_in_a_small_stack() {
             let inner = nested_toml(n);
             let text = format!("a = {inner}\n");
             let value = Document::with_parsed(&text, limits, heap(), |doc| doc.to_value_in(heap())).unwrap();
-            let mut out = String::new_in(heap());
-            write_inline(value.get("a").unwrap(), &mut out).unwrap();
+            let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+            (with alloc = heap() { write_inline(value.get("a").unwrap(), &mut out) }).unwrap();
             assert_eq!(out.as_str(), inner, "write(lower(read(text))) is the text");
             let mut document = String::new_in(heap());
             write_document(value.as_map().unwrap(), &mut document, DocumentOptions::CARGO).unwrap();
             let again = Document::with_parsed(document.as_str(), limits, heap(), |doc| doc.to_map_in(heap())).unwrap();
-            let mut out = String::new_in(heap());
-            write_inline(again.get("a").unwrap(), &mut out).unwrap();
+            let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+            (with alloc = heap() { write_inline(again.get("a").unwrap(), &mut out) }).unwrap();
             assert_eq!(out.as_str(), inner, "the document written reads back the same");
             let past = format!("a = {}\n", nested_toml(n + 1));
             assert_eq!(refused_in(&past, limits).what, What::TooDeep { most: n });
@@ -569,15 +569,16 @@ fn strings_and_keys_are_spelled_as_cargo_spells_them() {
     assert_eq!(spelled("'''\"\"\"\n"), "\"\"\"\n'''\"\"\\\"\n\"\"\"");
     assert_eq!(spelled("\"\"\"'''\\"), "\"\\\"\\\"\\\"'''\\\\\"");
     assert_eq!(StringForm::of("a'b"), StringForm::Basic);
-    let mut out = String::new_in(heap());
-    assert_eq!(write_string_in_form("a'b", StringForm::Literal, &mut out), Err(StringForm::Literal));
+    let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+    let refused = with alloc = heap() { write_string_in_form("a'b", StringForm::Literal, &mut out) };
+    assert_eq!(refused, Err(StringForm::Literal));
     assert!(out.is_empty());
-    write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out).unwrap();
+    with alloc = heap() { write_string_in_form("a\nb", StringForm::MultiLineLiteral, &mut out).unwrap(); }
     assert_eq!(out.as_str(), "'''\na\nb'''");
 
     let key = |parts: &[&str]| {
-        let mut out = String::new_in(heap());
-        write_dotted_key(parts, &mut out);
+        let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+        with alloc = heap() { write_dotted_key(parts, &mut out); }
         let line = format!("{} = 1", out.as_str());
         let mut v = lower(&line);
         for part in parts {
@@ -688,8 +689,8 @@ fn the_writer_writes_cargo_layout() {
     let mut out = String::new_in(heap());
     write_document(value!(in heap(); {"a": {"b": {"c": 1}}, "t": "\u{1}\"\\\u{7f}"}).as_map().unwrap(), &mut out, deep).unwrap();
     assert_eq!(out.as_str(), "t = \"\\u0001\\\"\\\\\\u007F\"\n\n[a.b]\nc = 1\n");
-    let mut out = String::new_in(heap());
-    write_inline(&value!(in heap(); [1.0, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY]), &mut out).unwrap();
+    let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+    (with alloc = heap() { write_inline(&value!(in heap(); [1.0, -0.0, 1e300, f64::NAN, f64::NEG_INFINITY]), &mut out) }).unwrap();
     assert_eq!(out.as_str(), "[1.0, -0.0, 1e300, nan, -inf]");
 }
 
@@ -697,11 +698,11 @@ fn the_writer_writes_cargo_layout() {
 fn the_writer_refuses_by_path() {
     let mut out = String::new_in(heap());
     let error = write_document(value!(in heap(); {"a": {"b": [1, null]}}).as_map().unwrap(), &mut out, DocumentOptions::CARGO).unwrap_err();
-    assert_eq!((error.path.as_str(), error.what), ("a.b[1]", Unwritable::Null));
+    assert_eq!((error.path(), error.what), ("a.b[1]", Unwritable::Null));
     assert_eq!(error.to_string(), "a.b[1]: null has no TOML form");
-    let mut out = String::new_in(heap());
-    let error = write_inline(&value!(in heap(); u64::MAX), &mut out).unwrap_err();
-    assert_eq!((error.path.as_str(), error.what), ("", Unwritable::Integer(u64::MAX)));
+    let mut out = LinearGuard::new(cap::String::new(), |s| s.drop_with(heap()));
+    let error = (with alloc = heap() { write_inline(&value!(in heap(); u64::MAX), &mut out) }).unwrap_err();
+    assert_eq!((error.path(), error.what), ("", Unwritable::Integer(u64::MAX)));
     let mut bytes = blaze_own::Vec::new_in(heap());
     bytes.push(1u8);
     let mut map = Map::new_in(heap());

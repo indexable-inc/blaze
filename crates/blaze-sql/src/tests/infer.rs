@@ -1016,6 +1016,10 @@ fn a_list_parameter_is_a_placeholder_per_entry_or_an_array() {
 #[test]
 fn a_list_parameter_is_used_once_on_sqlite_and_its_lengths_match() {
     let text = "select name from person where id in $ids or id in $ids";
+    assert!(matches!(
+        rendered(text, Backend::Sqlite, &[0]),
+        Err(RenderError::ListUsedTwice { .. })
+    ));
     let error = rendered(text, Backend::Sqlite, &[2]).unwrap_err();
     assert!(matches!(&error, RenderError::ListUsedTwice { param, .. } if param.as_str() == "ids"));
     assert!(format!("{error}").contains("$ids"));
@@ -1027,6 +1031,24 @@ fn a_list_parameter_is_used_once_on_sqlite_and_its_lengths_match() {
     assert_eq!(slots, [Slot::Array { param: 0 }]);
     let error = rendered(text, Backend::Sqlite, &[]).unwrap_err();
     assert!(matches!(error, RenderError::ListLens { expected: 1, found: 0 }));
+}
+
+#[test]
+fn a_shared_name_prefix_keeps_independent_list_lengths_and_numbers() {
+    let text = "select name from person where id in $ids and age > $id and id in $ids2 and age < $id";
+    let (_, slots) = text_of(text, Backend::Sqlite, &[0, 2]);
+    assert_eq!(
+        slots,
+        [
+            Slot::Scalar { param: 1 },
+            Slot::ListItem { param: 2, index: 0 },
+            Slot::ListItem { param: 2, index: 1 },
+        ]
+    );
+    assert!(matches!(
+        rendered(text, Backend::Sqlite, &[]),
+        Err(RenderError::ListLens { expected: 2, found: 0 })
+    ));
 }
 
 #[test]

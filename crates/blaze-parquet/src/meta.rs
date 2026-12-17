@@ -5,11 +5,11 @@
 use core::alloc::Allocator;
 
 use blaze_int::Int;
-use blaze_own::{String, Vec};
+use blaze_own::{DropWith, Erased, String, Vec, cap, replace_linear};
 
 use crate::{
     ParquetError,
-    thrift::{BINARY, BYTE, I16, I32, I64, In, LIST, STRUCT, Struct},
+    thrift::{BINARY, BYTE, ByteSink, I16, I32, I64, In, LIST, STRUCT, Struct},
 };
 
 /// `Type`: a leaf's physical type.
@@ -112,13 +112,21 @@ pub struct SchemaElement<A: Allocator> {
     pub ty: Option<i32>,
     pub type_length: Option<i32>,
     pub repetition: Option<i32>,
-    pub name: String<A>,
+    pub(crate) alloc: A,
+    pub(crate) name: cap::String,
     pub num_children: Option<i32>,
     pub converted: Option<i32>,
     pub scale: Option<i32>,
     pub precision: Option<i32>,
     pub field_id: Option<i32>,
     pub logical: Option<Logical>,
+}
+
+impl<A: Allocator> Drop for SchemaElement<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.name, cap::String::new()).drop_with(storage.handle());
+    }
 }
 
 impl<A: Allocator> PartialEq for SchemaElement<A> {
@@ -138,18 +146,30 @@ impl<A: Allocator> PartialEq for SchemaElement<A> {
 
 /// `Statistics`.
 pub struct Statistics<A: Allocator> {
-    pub max: Option<Vec<u8, A>>,
-    pub min: Option<Vec<u8, A>>,
+    pub(crate) alloc: A,
+    pub(crate) max: Option<cap::Vec<u8>>,
+    pub(crate) min: Option<cap::Vec<u8>>,
     pub null_count: Option<i64>,
     pub distinct_count: Option<i64>,
-    pub max_value: Option<Vec<u8, A>>,
-    pub min_value: Option<Vec<u8, A>>,
+    pub(crate) max_value: Option<cap::Vec<u8>>,
+    pub(crate) min_value: Option<cap::Vec<u8>>,
+}
+
+impl<A: Allocator> Drop for Statistics<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.max, None).drop_with(storage.handle());
+        replace_linear(&mut self.min, None).drop_with(storage.handle());
+        replace_linear(&mut self.max_value, None).drop_with(storage.handle());
+        replace_linear(&mut self.min_value, None).drop_with(storage.handle());
+    }
 }
 
 /// `ColumnMetaData`.
 pub struct ColumnMeta<A: Allocator> {
     pub ty: i32,
-    pub encodings: Vec<i32, A>,
+    pub(crate) alloc: A,
+    pub(crate) encodings: cap::Vec<i32>,
     pub path: Vec<String<A>, A>,
     pub codec: i32,
     pub num_values: i64,
@@ -159,6 +179,13 @@ pub struct ColumnMeta<A: Allocator> {
     pub index_page_offset: Option<i64>,
     pub dictionary_page_offset: Option<i64>,
     pub statistics: Option<Statistics<A>>,
+}
+
+impl<A: Allocator> Drop for ColumnMeta<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.encodings, cap::Vec::new()).drop_with(storage.handle());
+    }
 }
 
 impl<A: Allocator> ColumnMeta<A> {
@@ -207,15 +234,24 @@ pub struct KeyValue<A: Allocator> {
 
 /// `FileMetaData`: the footer.
 pub struct FileMeta<A: Allocator> {
+    pub(crate) alloc: A,
     pub version: i32,
-    pub schema: Vec<SchemaElement<A>, A>,
+    pub(crate) schema: cap::Vec<SchemaElement<A>>,
     pub num_rows: i64,
     pub row_groups: Vec<RowGroup<A>, A>,
     pub key_value: Vec<KeyValue<A>, A>,
-    pub created_by: Option<String<A>>,
+    pub(crate) created_by: Option<cap::String>,
     /// How many `TypeDefinedOrder` column orders it gives (one a leaf when written): min and
     /// max are by the logical type's order.
     pub column_orders: usize,
+}
+
+impl<A: Allocator> Drop for FileMeta<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(&self.alloc);
+        replace_linear(&mut self.schema, cap::Vec::new()).drop_with(storage.handle());
+        replace_linear(&mut self.created_by, None).drop_with(storage.handle());
+    }
 }
 
 impl<A: Allocator> FileMeta<A> {
@@ -226,24 +262,45 @@ impl<A: Allocator> FileMeta<A> {
 }
 
 impl<A: Allocator + Copy> Statistics<A> {
-    pub(crate) fn clone_in(&self, alloc: A) -> Statistics<A> {
-        Statistics {
-            max: self.max.as_ref().map(|v| v.clone_in(alloc)),
-            min: self.min.as_ref().map(|v| v.clone_in(alloc)),
-            null_count: self.null_count,
-            distinct_count: self.distinct_count,
-            max_value: self.max_value.as_ref().map(|v| v.clone_in(alloc)),
-            min_value: self.min_value.as_ref().map(|v| v.clone_in(alloc)),
+    pub(crate) fn new(alloc: A) -> Self {
+        Self {
+            alloc, max: None, min: None, null_count: None, distinct_count: None, max_value: None, min_value: None,
         }
+    }
+
+    fn try_clone_in(&self, alloc: A) -> Result<Self, ParquetError> {
+        let mut out = Self::new(alloc);
+        out.null_count = self.null_count;
+        out.distinct_count = self.distinct_count;
+        for (src, dest) in [
+            (&self.max, &mut out.max),
+            (&self.min, &mut out.min),
+            (&self.max_value, &mut out.max_value),
+            (&self.min_value, &mut out.min_value),
+        ] {
+            if let Some(bytes) = src {
+                copy_statistic(bytes, dest, alloc)?;
+            }
+        }
+        Ok(out)
     }
 }
 
 impl<A: Allocator + Copy> ColumnMeta<A> {
-    pub(crate) fn clone_in(&self, alloc: A) -> ColumnMeta<A> {
-        ColumnMeta {
+    pub(crate) fn try_clone_in(&self, alloc: A) -> Result<Self, ParquetError> {
+        let path = self.path.try_clone_in(alloc).map_err(|_| ParquetError::TooLarge {
+            column: crate::column_name(""), what: "column path copy allocation refused",
+        })?;
+        let statistics = self.statistics.as_ref().map(|s| s.try_clone_in(alloc)).transpose()?;
+        let storage = Erased::new(&alloc);
+        let encodings = with alloc = storage.handle() { self.encodings.try_clone_in() };
+        Ok(ColumnMeta {
+            alloc,
             ty: self.ty,
-            encodings: self.encodings.clone_in(alloc),
-            path: self.path.clone_in(alloc),
+            encodings: encodings.map_err(|_| ParquetError::TooLarge {
+                column: crate::column_name(""), what: "column encoding copy allocation refused",
+            })?,
+            path,
             codec: self.codec,
             num_values: self.num_values,
             total_uncompressed_size: self.total_uncompressed_size,
@@ -251,57 +308,39 @@ impl<A: Allocator + Copy> ColumnMeta<A> {
             data_page_offset: self.data_page_offset,
             index_page_offset: self.index_page_offset,
             dictionary_page_offset: self.dictionary_page_offset,
-            statistics: self.statistics.as_ref().map(|s| s.clone_in(alloc)),
-        }
+            statistics,
+        })
     }
 }
 
 impl<A: Allocator + Copy> KeyValue<A> {
-    pub(crate) fn clone_in(&self, alloc: A) -> KeyValue<A> {
-        KeyValue { key: self.key.clone_in(alloc), value: self.value.as_ref().map(|v| v.clone_in(alloc)) }
+    pub(crate) fn try_clone_in(&self, alloc: A) -> Result<Self, ParquetError> {
+        Ok(KeyValue {
+            key: owned(self.key.as_str(), alloc)?,
+            value: self.value.as_ref().map(|v| owned(v.as_str(), alloc)).transpose()?,
+        })
     }
 }
 
-impl<A: Allocator + Copy> Clone for SchemaElement<A> {
-    fn clone(&self) -> SchemaElement<A> {
-        let alloc = *self.name.allocator();
-        SchemaElement {
+impl<A: Allocator + Copy> SchemaElement<A> {
+    pub(crate) fn try_clone_in(&self, alloc: A) -> Result<Self, ParquetError> {
+        let storage = Erased::new(&alloc);
+        let name = with alloc = storage.handle() { cap::String::try_from_str(self.name.as_str()) };
+        Ok(SchemaElement {
+            alloc,
             ty: self.ty,
             type_length: self.type_length,
             repetition: self.repetition,
-            name: self.name.clone_in(alloc),
+            name: name.map_err(|_| ParquetError::TooLarge {
+                column: crate::column_name(""), what: "schema name copy allocation refused",
+            })?,
             num_children: self.num_children,
             converted: self.converted,
             scale: self.scale,
             precision: self.precision,
             field_id: self.field_id,
             logical: self.logical,
-        }
-    }
-}
-
-impl<A: Allocator + Copy> Clone for Statistics<A> {
-    fn clone(&self) -> Statistics<A> {
-        Statistics {
-            max: self.max.as_ref().map(|v| v.clone_in(*v.allocator())),
-            min: self.min.as_ref().map(|v| v.clone_in(*v.allocator())),
-            null_count: self.null_count,
-            distinct_count: self.distinct_count,
-            max_value: self.max_value.as_ref().map(|v| v.clone_in(*v.allocator())),
-            min_value: self.min_value.as_ref().map(|v| v.clone_in(*v.allocator())),
-        }
-    }
-}
-
-impl<A: Allocator + Copy> Clone for ColumnMeta<A> {
-    fn clone(&self) -> ColumnMeta<A> {
-        self.clone_in(*self.encodings.allocator())
-    }
-}
-
-impl<A: Allocator + Copy> Clone for KeyValue<A> {
-    fn clone(&self) -> KeyValue<A> {
-        self.clone_in(*self.key.allocator())
+        })
     }
 }
 
@@ -332,8 +371,8 @@ pub struct PageHeader {
 
 // --- writing ---
 
-pub(crate) fn write_logical<A: Allocator>(s: &mut Struct<'_, A>, logical: Logical) {
-    let unit = |s: &mut Struct<'_, A>, unit: TimeUnit| {
+fn write_logical<S: ByteSink>(s: &mut Struct<'_, S>, logical: Logical) {
+    let unit = |s: &mut Struct<'_, S>, unit: TimeUnit| {
         let id = match unit {
             TimeUnit::Millis => 1,
             TimeUnit::Micros => 2,
@@ -372,7 +411,7 @@ pub(crate) fn write_logical<A: Allocator>(s: &mut Struct<'_, A>, logical: Logica
     }
 }
 
-pub(crate) fn write_schema_element<A: Allocator>(s: &mut Struct<'_, A>, it: &SchemaElement<A>) {
+fn write_schema_element<S: ByteSink, A: Allocator>(s: &mut Struct<'_, S>, it: &SchemaElement<A>) {
     if let Some(v) = it.ty {
         s.i32(1, v);
     }
@@ -403,7 +442,7 @@ pub(crate) fn write_schema_element<A: Allocator>(s: &mut Struct<'_, A>, it: &Sch
     }
 }
 
-pub(crate) fn write_statistics<A: Allocator>(s: &mut Struct<'_, A>, it: &Statistics<A>) {
+fn write_statistics<S: ByteSink, A: Allocator>(s: &mut Struct<'_, S>, it: &Statistics<A>) {
     if let Some(v) = &it.max {
         s.binary(1, v);
     }
@@ -424,7 +463,7 @@ pub(crate) fn write_statistics<A: Allocator>(s: &mut Struct<'_, A>, it: &Statist
     }
 }
 
-pub(crate) fn write_column_meta<A: Allocator>(s: &mut Struct<'_, A>, it: &ColumnMeta<A>) {
+fn write_column_meta<S: ByteSink, A: Allocator>(s: &mut Struct<'_, S>, it: &ColumnMeta<A>) {
     s.i32(1, it.ty);
     s.i32s(2, it.encodings.iter().copied());
     s.binaries(3, it.path.iter().map(|it| it.as_bytes()));
@@ -444,7 +483,7 @@ pub(crate) fn write_column_meta<A: Allocator>(s: &mut Struct<'_, A>, it: &Column
     }
 }
 
-pub(crate) fn write_file_meta<A: Allocator>(out: &mut Vec<u8, A>, it: &FileMeta<A>) {
+pub(crate) fn write_file_meta<S: ByteSink, A: Allocator>(out: &mut S, it: &FileMeta<A>) -> Result<(), ParquetError> {
     let mut s = Struct::new(out);
     s.i32(1, it.version);
     s.structs(2, it.schema.as_slice(), write_schema_element);
@@ -486,11 +525,11 @@ pub(crate) fn write_file_meta<A: Allocator>(out: &mut Vec<u8, A>, it: &FileMeta<
         // Each leaf's order is the union's one arm, `TYPE_ORDER` (an empty `TypeDefinedOrder`).
         s.repeated(7, it.column_orders, |s| s.empty(1));
     }
-    s.end();
+    s.end()
 }
 
 /// The page header `header` describes, encoded.
-pub(crate) fn write_page_header<A: Allocator>(out: &mut Vec<u8, A>, header: &PageHeader, statistics: Option<&Statistics<A>>) {
+pub(crate) fn write_page_header<S: ByteSink>(out: &mut S, header: &PageHeader) -> Result<(), ParquetError> {
     let mut s = Struct::new(out);
     s.i32(1, header.ty);
     s.i32(2, header.uncompressed_page_size);
@@ -501,9 +540,6 @@ pub(crate) fn write_page_header<A: Allocator>(out: &mut Vec<u8, A>, header: &Pag
             s.i32(2, data.encoding);
             s.i32(3, data.definition_level_encoding);
             s.i32(4, data.repetition_level_encoding);
-            if let Some(stats) = statistics {
-                s.strukt(5, |s| write_statistics(s, stats));
-            }
         });
     }
     if let Some((num_values, encoding)) = header.dictionary {
@@ -512,13 +548,15 @@ pub(crate) fn write_page_header<A: Allocator>(out: &mut Vec<u8, A>, header: &Pag
             s.i32(2, encoding);
         });
     }
-    s.end();
+    s.end()
 }
 
 // --- reading ---
 
-fn owned<A: Allocator>(text: &str, alloc: A) -> String<A> {
-    String::from_str_in(text, alloc)
+fn owned<A: Allocator>(text: &str, alloc: A) -> Result<String<A>, ParquetError> {
+    String::try_from_str_in(text, alloc).map_err(|_| ParquetError::TooLarge {
+        column: crate::column_name(""), what: "metadata string allocation refused",
+    })
 }
 
 fn read_unit(input: &mut In<'_>) -> Result<TimeUnit, ParquetError> {
@@ -620,11 +658,13 @@ fn i64_field(input: &mut In<'_>, ty: u8, what: &'static str) -> Result<i64, Parq
 }
 
 fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<SchemaElement<A>, ParquetError> {
+    let storage = Erased::new(&alloc);
     let mut it = SchemaElement {
+        alloc,
         ty: None,
         type_length: None,
         repetition: None,
-        name: String::new_in(alloc),
+        name: cap::String::new(),
         num_children: None,
         converted: None,
         scale: None,
@@ -640,7 +680,12 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
             3 => it.repetition = Some(i32_field(input, ty, "a schema element's repetition is not an i32")?),
             4 => {
                 input.require_type(ty, BINARY, "a schema element's name is not a string")?;
-                it.name = owned(input.string()?, alloc);
+                let text = input.string()?;
+                let name = with alloc = storage.handle() { cap::String::try_from_str(text) };
+                let name = name.map_err(|_| ParquetError::TooLarge {
+                    column: crate::column_name(""), what: "schema name allocation refused",
+                })?;
+                replace_linear(&mut it.name, name).drop_with(storage.handle());
                 named = true;
             }
             5 => it.num_children = Some(i32_field(input, ty, "a schema element's children is not an i32")?),
@@ -665,21 +710,35 @@ fn read_schema_element<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Res
     Ok(it)
 }
 
-fn read_bytes<A: Allocator + Copy>(input: &mut In<'_>, ty: u8, alloc: A) -> Result<Vec<u8, A>, ParquetError> {
+fn read_bytes<A: Allocator>(
+    input: &mut In<'_>, ty: u8, slot: &mut Option<cap::Vec<u8>>, alloc: A,
+) -> Result<(), ParquetError> {
     input.require_type(ty, BINARY, "a statistic is not binary")?;
-    Ok(Vec::from_slice_in(input.binary()?, alloc))
+    copy_statistic(input.binary()?, slot, alloc)
+}
+
+pub(crate) fn copy_statistic<A: Allocator>(
+    bytes: &[u8], slot: &mut Option<cap::Vec<u8>>, alloc: A,
+) -> Result<(), ParquetError> {
+    let storage = Erased::new(&alloc);
+    let value = with alloc = storage.handle() { cap::Vec::try_from_slice(bytes) };
+    let value = value.map_err(|_| ParquetError::TooLarge {
+        column: crate::column_name(""), what: "statistic allocation refused",
+    })?;
+    replace_linear(slot, Some(value)).drop_with(storage.handle());
+    Ok(())
 }
 
 fn read_statistics<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<Statistics<A>, ParquetError> {
-    let mut it = Statistics { max: None, min: None, null_count: None, distinct_count: None, max_value: None, min_value: None };
+    let mut it = Statistics::new(alloc);
     input.strukt(|input, id, ty| {
         match id {
-            1 => it.max = Some(read_bytes(input, ty, alloc)?),
-            2 => it.min = Some(read_bytes(input, ty, alloc)?),
+            1 => read_bytes(input, ty, &mut it.max, alloc)?,
+            2 => read_bytes(input, ty, &mut it.min, alloc)?,
             3 => it.null_count = Some(i64_field(input, ty, "a null count is not an i64")?),
             4 => it.distinct_count = Some(i64_field(input, ty, "a distinct count is not an i64")?),
-            5 => it.max_value = Some(read_bytes(input, ty, alloc)?),
-            6 => it.min_value = Some(read_bytes(input, ty, alloc)?),
+            5 => read_bytes(input, ty, &mut it.max_value, alloc)?,
+            6 => read_bytes(input, ty, &mut it.min_value, alloc)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -688,9 +747,11 @@ fn read_statistics<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<
 }
 
 fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<ColumnMeta<A>, ParquetError> {
+    let storage = Erased::new(&alloc);
     let mut it = ColumnMeta {
+        alloc,
         ty: -1,
-        encodings: Vec::new_in(alloc),
+        encodings: cap::Vec::new(),
         path: Vec::new_in(alloc),
         codec: -1,
         num_values: -1,
@@ -707,15 +768,19 @@ fn read_column_meta<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result
             2 => {
                 input.require_type(ty, LIST, "a column's encodings are not a list")?;
                 input.list(I32, "a column's encodings are not i32s", |input| {
-                    it.encodings.push(input.i32()?);
-                    Ok(())
+                    let encoding = input.i32()?;
+                    let pushed = with alloc = storage.handle() { it.encodings.try_push(encoding) };
+                    pushed.map_err(|_| ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "column encoding allocation refused",
+                    })
                 })?;
             }
             3 => {
                 input.require_type(ty, LIST, "a column's path is not a list")?;
                 input.list(BINARY, "a column's path is not strings", |input| {
-                    it.path.push(owned(input.string()?, alloc));
-                    Ok(())
+                    it.path.try_push(owned(input.string()?, alloc)?).map_err(|_| ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "column path allocation refused",
+                    })
                 })?;
             }
             4 => it.codec = i32_field(input, ty, "a column's codec is not an i32")?,
@@ -764,7 +829,7 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
                         match id {
                             1 => {
                                 input.require_type(ty, BINARY, "a column chunk's path is not a string")?;
-                                chunk.file_path = Some(owned(input.string()?, alloc));
+                                chunk.file_path = Some(owned(input.string()?, alloc)?);
                             }
                             2 => chunk.file_offset = i64_field(input, ty, "a column chunk's offset is not an i64")?,
                             3 => {
@@ -778,8 +843,9 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
                     if chunk.file_offset < 0 {
                         return Err(ParquetError::Thrift { what: "a missing or negative chunk offset", at: input.read() });
                     }
-                    it.columns.push(chunk);
-                    Ok(())
+                    it.columns.try_push(chunk).map_err(|_| ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "column chunk allocation refused",
+                    })
                 })?;
             }
             2 => it.total_byte_size = i64_field(input, ty, "a row group's size is not an i64")?,
@@ -805,10 +871,12 @@ fn read_row_group<A: Allocator + Copy>(input: &mut In<'_>, alloc: A) -> Result<R
 /// The footer of `bytes` (a `FileMetaData`, the bytes between the file's last data and its
 /// length word).
 pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Result<FileMeta<A>, ParquetError> {
+    let storage = Erased::new(&alloc);
     let mut input = In::new(bytes);
     let mut it = FileMeta {
+        alloc,
         version: 0,
-        schema: Vec::new_in(alloc),
+        schema: cap::Vec::new(),
         num_rows: -1,
         row_groups: Vec::new_in(alloc),
         key_value: Vec::new_in(alloc),
@@ -822,8 +890,10 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                 input.require_type(ty, LIST, "the footer's schema is not a list")?;
                 input.list(STRUCT, "the footer's schema is not structs", |input| {
                     let element = read_schema_element(input, alloc)?;
-                    it.schema.push(element);
-                    Ok(())
+                    let pushed = with alloc = storage.handle() { it.schema.try_push(element) };
+                    pushed.map_err(|_| ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "schema allocation refused",
+                    })
                 })?;
             }
             3 => it.num_rows = i64_field(input, ty, "the footer's rows are not an i64")?,
@@ -831,8 +901,9 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                 input.require_type(ty, LIST, "the footer's row groups are not a list")?;
                 input.list(STRUCT, "the footer's row groups are not structs", |input| {
                     let group = read_row_group(input, alloc)?;
-                    it.row_groups.push(group);
-                    Ok(())
+                    it.row_groups.try_push(group).map_err(|_| ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "row group allocation refused",
+                    })
                 })?;
             }
             5 => {
@@ -843,23 +914,29 @@ pub(crate) fn read_file_meta<A: Allocator + Copy>(bytes: &[u8], alloc: A) -> Res
                         match id {
                             1 => {
                                 input.require_type(ty, BINARY, "a key is not a string")?;
-                                kv.key = owned(input.string()?, alloc);
+                                kv.key = owned(input.string()?, alloc)?;
                             }
                             2 => {
                                 input.require_type(ty, BINARY, "a value is not a string")?;
-                                kv.value = Some(owned(input.string()?, alloc));
+                                kv.value = Some(owned(input.string()?, alloc)?);
                             }
                             _ => return Ok(false),
                         }
                         Ok(true)
                     })?;
-                    it.key_value.push(kv);
-                    Ok(())
+                    it.key_value.try_push(kv).map_err(|_| ParquetError::TooLarge {
+                        column: crate::column_name(""), what: "key-value metadata allocation refused",
+                    })
                 })?;
             }
             6 => {
                 input.require_type(ty, BINARY, "the footer's writer is not a string")?;
-                it.created_by = Some(owned(input.string()?, alloc));
+                let text = input.string()?;
+                let writer = with alloc = storage.handle() { cap::String::try_from_str(text) };
+                let writer = writer.map_err(|_| ParquetError::TooLarge {
+                    column: crate::column_name(""), what: "writer name allocation refused",
+                })?;
+                replace_linear(&mut it.created_by, Some(writer)).drop_with(storage.handle());
             }
             7 => {
                 input.require_type(ty, LIST, "the footer's column orders are not a list")?;

@@ -11,7 +11,7 @@
 use core::alloc::Allocator;
 
 use blaze_int::Int;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, Vec, cap};
 
 use crate::ParquetError;
 
@@ -36,31 +36,93 @@ pub(crate) const DEPTH: u32 = 32;
 /// widens to.
 pub(crate) use blaze_kit::codec::zigzag;
 
-/// `value` as LEB128 (blaze-leb128, the one home), panicking on a refused allocation as
-/// `Vec::push` does.
-pub(crate) fn varint<A: Allocator>(out: &mut Vec<u8, A>, value: u64) {
-    blaze_leb128::write_u64_in(out, value);
+/// Thrift writes to either the caller's file buffer or a merge's capability buffer.
+pub(crate) trait ByteSink {
+    fn byte_len(&self) -> usize;
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), AllocFailure>;
 }
 
-/// A struct being written: its fields' headers say each id's delta from the last.
-pub(crate) struct Struct<'a, A: Allocator> {
-    out: &'a mut Vec<u8, A>,
+impl<A: Allocator> ByteSink for Vec<u8, A> {
+    fn byte_len(&self) -> usize { self.len() }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        self.try_extend_from_slice(bytes)
+    }
+}
+
+impl ByteSink for (&mut cap::Vec<u8>, Alloc<'_>) {
+    fn byte_len(&self) -> usize { self.0.len() }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        with alloc = self.1 { self.0.try_extend_from_slice(bytes) }
+    }
+}
+
+pub(crate) fn varint(out: &mut impl ByteSink, value: u64) -> Result<(), crate::levels::Refused> {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    let data = bytes.get(..len).ok_or(crate::levels::Refused)?;
+    if out.append_bytes(data).is_err() {
+        return Err(crate::levels::Refused);
+    }
+    Ok(())
+}
+
+/// The first failed write stops all further appends, including nested fields.
+/// The outermost end reports it to the caller.
+pub(crate) struct Struct<'a, S: ByteSink> {
+    out: &'a mut S,
     last: i16,
+    error: Option<ParquetError>,
 }
 
-impl<'a, A: Allocator> Struct<'a, A> {
-    /// A struct written at the end of `out` (a top-level one: a footer, a page header).
-    pub(crate) fn new(out: &'a mut Vec<u8, A>) -> Struct<'a, A> {
-        Struct { out, last: 0 }
+impl<'a, S: ByteSink> Struct<'a, S> {
+    pub(crate) fn new(out: &'a mut S) -> Struct<'a, S> {
+        Struct { out, last: 0, error: None }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        if self.error.is_none() && self.out.append_bytes(bytes).is_err() {
+            self.error = Some(ParquetError::TooLarge { column: crate::column_name(""), what: "Thrift output allocation refused" });
+        }
+    }
+
+    fn byte(&mut self, byte: u8) {
+        self.bytes(&[byte]);
+    }
+
+    fn number(&mut self, value: u64) {
+        if self.error.is_none() && varint(self.out, value).is_err() {
+            self.error = Some(ParquetError::TooLarge { column: crate::column_name(""), what: "Thrift integer allocation refused" });
+        }
+    }
+
+    // Compact sizes use an unsigned varint but must fit the reader's signed i32.
+    fn size(&mut self, len: usize) {
+        if self.error.is_some() {
+            return;
+        }
+        if i32::try_from(len).is_err() {
+            self.error = Some(ParquetError::TooLarge { column: crate::column_name(""), what: "Thrift size past i32" });
+            return;
+        }
+        self.number(len.widen_to::<u64>());
+    }
+
+    fn nested(&mut self, fields: impl FnOnce(&mut Struct<'_, S>)) {
+        let last = self.last;
+        self.last = 0;
+        fields(self);
+        self.byte(0);
+        self.last = last;
     }
 
     fn header(&mut self, id: i16, ty: u8) {
         let delta = i32::from(id) - i32::from(self.last);
         if (1..=15).contains(&delta) {
-            self.out.push(u32::from_ne_bytes(delta.to_ne_bytes()).truncate_to::<u8>() << 4 | ty);
+            self.byte(u32::from_ne_bytes(delta.to_ne_bytes()).truncate_to::<u8>() << 4 | ty);
         } else {
-            self.out.push(ty);
-            varint(self.out, zigzag(i64::from(id)));
+            self.byte(ty);
+            self.number(zigzag(i64::from(id)));
         }
         self.last = id;
     }
@@ -71,36 +133,34 @@ impl<'a, A: Allocator> Struct<'a, A> {
 
     pub(crate) fn i8(&mut self, id: i16, value: i8) {
         self.header(id, BYTE);
-        self.out.push(u8::from_ne_bytes(value.to_ne_bytes()));
+        self.byte(u8::from_ne_bytes(value.to_ne_bytes()));
     }
 
     pub(crate) fn i16(&mut self, id: i16, value: i16) {
         self.header(id, I16);
-        varint(self.out, zigzag(i64::from(value)));
+        self.number(zigzag(i64::from(value)));
     }
 
     pub(crate) fn i32(&mut self, id: i16, value: i32) {
         self.header(id, I32);
-        varint(self.out, zigzag(i64::from(value)));
+        self.number(zigzag(i64::from(value)));
     }
 
     pub(crate) fn i64(&mut self, id: i16, value: i64) {
         self.header(id, I64);
-        varint(self.out, zigzag(value));
+        self.number(zigzag(value));
     }
 
     pub(crate) fn binary(&mut self, id: i16, value: &[u8]) {
         self.header(id, BINARY);
-        varint(self.out, value.len().widen_to::<u64>());
-        self.out.extend_from_slice(value);
+        self.size(value.len());
+        self.bytes(value);
     }
 
     /// A field of a struct, written by `fields`.
-    pub(crate) fn strukt(&mut self, id: i16, fields: impl FnOnce(&mut Struct<'_, A>)) {
+    pub(crate) fn strukt(&mut self, id: i16, fields: impl FnOnce(&mut Struct<'_, S>)) {
         self.header(id, STRUCT);
-        let mut inner = Struct { out: &mut *self.out, last: 0 };
-        fields(&mut inner);
-        inner.end();
+        self.nested(fields);
     }
 
     /// A field of an empty struct: a union's arm of no value (`STRING`, `LIST`, `NANOS`).
@@ -113,55 +173,67 @@ impl<'a, A: Allocator> Struct<'a, A> {
         &mut self,
         id: i16,
         items: &[T],
-        mut each: impl FnMut(&mut Struct<'_, A>, &T),
+        mut each: impl FnMut(&mut Struct<'_, S>, &T),
     ) {
         self.list_head(id, STRUCT, items.len());
         for item in items {
-            let mut inner = Struct { out: &mut *self.out, last: 0 };
-            each(&mut inner, item);
-            inner.end();
+            if self.error.is_some() {
+                break;
+            }
+            self.nested(|s| each(s, item));
         }
     }
 
     /// A field of a list of `len` structs, each written by `each` alike.
-    pub(crate) fn repeated(&mut self, id: i16, len: usize, mut each: impl FnMut(&mut Struct<'_, A>)) {
+    pub(crate) fn repeated(&mut self, id: i16, len: usize, mut each: impl FnMut(&mut Struct<'_, S>)) {
         self.list_head(id, STRUCT, len);
         for _ in 0..len {
-            let mut inner = Struct { out: &mut *self.out, last: 0 };
-            each(&mut inner);
-            inner.end();
+            if self.error.is_some() {
+                break;
+            }
+            self.nested(&mut each);
         }
     }
 
     pub(crate) fn i32s(&mut self, id: i16, items: impl ExactSizeIterator<Item = i32>) {
         self.list_head(id, I32, items.len());
         for item in items {
-            varint(self.out, zigzag(i64::from(item)));
+            if self.error.is_some() {
+                break;
+            }
+            self.number(zigzag(i64::from(item)));
         }
     }
 
     pub(crate) fn binaries<'b>(&mut self, id: i16, items: impl ExactSizeIterator<Item = &'b [u8]>) {
         self.list_head(id, BINARY, items.len());
         for item in items {
-            varint(self.out, item.len().widen_to::<u64>());
-            self.out.extend_from_slice(item);
+            if self.error.is_some() {
+                break;
+            }
+            self.size(item.len());
+            self.bytes(item);
         }
     }
 
     fn list_head(&mut self, id: i16, ty: u8, len: usize) {
         self.header(id, LIST);
         match u8::try_from(len) {
-            Ok(short @ 0..15) => self.out.push(short << 4 | ty),
+            Ok(short @ 0..15) => self.byte(short << 4 | ty),
             Ok(15..=u8::MAX) | Err(_) => {
-                self.out.push(0xF0 | ty);
-                varint(self.out, len.widen_to::<u64>());
+                self.byte(0xF0 | ty);
+                self.size(len);
             }
         }
     }
 
     /// The struct's end (a stop byte).
-    pub(crate) fn end(self) {
-        self.out.push(0);
+    pub(crate) fn end(mut self) -> Result<(), ParquetError> {
+        self.byte(0);
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 

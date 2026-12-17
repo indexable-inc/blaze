@@ -9,10 +9,10 @@
 //! sequence is literals only, at least five of them, and the last match starts at least twelve
 //! bytes before the end.
 
-use core::alloc::Allocator;
-
 use blaze_int::Int;
-use blaze_own::Vec;
+use blaze_own::{Alloc, AllocFailure, cap};
+
+use crate::thrift::ByteSink;
 
 /// The least bytes past a match's start before the end: LZ4's MFLIMIT.
 const MATCH_ROOM: usize = 12;
@@ -36,35 +36,40 @@ fn hash(word: u32) -> usize {
 }
 
 /// A length past 15, as LZ4 writes it after a token: 255s, then the rest.
-fn length<A: Allocator>(out: &mut Vec<u8, A>, mut rest: usize) {
+fn length(out: &mut impl ByteSink, mut rest: usize) -> Result<(), AllocFailure> {
     while rest >= 255 {
-        out.push(255);
+        out.append_bytes(&[255])?;
         rest -= 255;
     }
-    out.push(rest.truncate_to::<u8>());
+    out.append_bytes(&[rest.truncate_to::<u8>()])
 }
 
 /// One sequence: `literals`, then a match of `len` bytes `offset` back (none in the last).
-fn sequence<A: Allocator>(out: &mut Vec<u8, A>, literals: &[u8], matched: Option<(usize, usize)>) {
+fn sequence(out: &mut impl ByteSink, literals: &[u8], matched: Option<(usize, usize)>) -> Result<(), AllocFailure> {
     let lit = literals.len();
     let extra = matched.map_or(0, |(_, len)| len - 4);
-    out.push((lit.min(15).truncate_to::<u8>() << 4) | extra.min(15).truncate_to::<u8>());
+    out.append_bytes(&[(lit.min(15).truncate_to::<u8>() << 4) | extra.min(15).truncate_to::<u8>()])?;
     if lit >= 15 {
-        length(out, lit - 15);
+        length(out, lit - 15)?;
     }
-    out.extend_from_slice(literals);
+    out.append_bytes(literals)?;
     if let Some((offset, _)) = matched {
-        out.extend_from_slice(&offset.truncate_to::<u16>().to_le_bytes());
+        out.append_bytes(&offset.truncate_to::<u16>().to_le_bytes())?;
         if extra >= 15 {
-            length(out, extra - 15);
+            length(out, extra - 15)?;
         }
     }
+    Ok(())
 }
 
-/// `input` as one LZ4 block, appended to `out`.
-pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
+/// Append one LZ4 block. A refused reservation leaves the original prefix intact.
+pub fn compress(input: &[u8], out: &mut cap::Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    out.try_reserve(bound(input.len()))?;
+    encode(input, &mut (out, alloc))
+}
+
+pub(crate) fn encode(input: &[u8], out: &mut impl ByteSink) -> Result<(), AllocFailure> {
     let n = input.len();
-    out.reserve(bound(n));
     let mut anchor = 0;
     let mut pending = input;
     if n > MATCH_ROOM {
@@ -89,7 +94,7 @@ pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
                 }
                 let Some(literals) = pending.get(..i - anchor) else { break };
                 let Some(rest) = input.get(i + len..) else { break };
-                sequence(out, literals, Some((i - from, len)));
+                sequence(out, literals, Some((i - from, len)))?;
                 pending = rest;
                 i += len;
                 anchor = i;
@@ -99,7 +104,7 @@ pub fn compress<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) {
             }
         }
     }
-    sequence(out, pending, None);
+    sequence(out, pending, None)
 }
 
 /// Why an LZ4 block could not be read.

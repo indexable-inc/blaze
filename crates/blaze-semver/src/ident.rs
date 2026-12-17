@@ -10,8 +10,9 @@ use core::{
 };
 
 use blaze_own::{
-    FixedString, String,
+    DropWith, Erased, FixedString, cap,
     planted::{NoPlant, Planted},
+    replace_linear,
 };
 
 use crate::SemverPlant;
@@ -27,19 +28,32 @@ pub struct Ident<A: Allocator> {
 
 enum Repr<A: Allocator> {
     Inline(FixedString<INLINE>),
-    Heap(String<A>),
+    Heap { text: cap::String, storage: A },
+}
+
+impl<A: Allocator> Drop for Ident<A> {
+    fn drop(&mut self) {
+        if let Repr::Heap { text, storage } = &mut self.repr {
+            let erased = Erased::new(&*storage);
+            replace_linear(text, cap::String::new()).drop_with(erased.handle());
+        }
+    }
 }
 
 impl<A: Allocator> Ident<A> {
     /// No identifiers; allocates nothing.
     pub const EMPTY: Ident<A> = Ident { repr: Repr::Inline(FixedString::new()) };
 
-    /// `text`, already validated: in place when it fits, else copied into `alloc`.
-    pub(crate) fn from_valid(text: &str, alloc: A) -> Ident<A> {
+    /// Keep validated text in place when it fits and copy longer text into `storage`.
+    pub(crate) fn from_valid(text: &str, storage: A) -> Ident<A> {
         let mut inline = FixedString::new();
         match inline.try_push_str(text) {
             Ok(()) => Ident { repr: Repr::Inline(inline) },
-            Err(full) => Ident { repr: Repr::Heap(String::from_str_in(full.value, alloc)) },
+            Err(full) => {
+                let erased = Erased::new(&storage);
+                let text = with alloc = erased.handle() { cap::String::from_str(full.value) };
+                Ident { repr: Repr::Heap { text, storage } }
+            }
         }
     }
 
@@ -47,7 +61,7 @@ impl<A: Allocator> Ident<A> {
     pub fn as_str(&self) -> &str {
         match &self.repr {
             Repr::Inline(text) => text.as_str(),
-            Repr::Heap(text) => text.as_str(),
+            Repr::Heap { text, .. } => text.as_str(),
         }
     }
 
@@ -57,7 +71,7 @@ impl<A: Allocator> Ident<A> {
 
     /// Whether the text lives in the allocator, not in place.
     pub fn is_heap(&self) -> bool {
-        matches!(self.repr, Repr::Heap(_))
+        matches!(&self.repr, Repr::Heap { .. })
     }
 }
 
@@ -65,7 +79,7 @@ impl<A: Allocator + Clone> Clone for Ident<A> {
     fn clone(&self) -> Ident<A> {
         match &self.repr {
             Repr::Inline(text) => Ident { repr: Repr::Inline(*text) },
-            Repr::Heap(text) => Ident { repr: Repr::Heap(text.clone()) },
+            Repr::Heap { text, storage } => Ident::from_valid(text.as_str(), storage.clone()),
         }
     }
 }

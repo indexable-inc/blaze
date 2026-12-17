@@ -51,7 +51,7 @@ enum Inst {
 
 /// Compiled Thompson NFA.
 pub(crate) struct Nfa<A: Allocator> {
-    storage: A,
+    pub(super) storage: A,
     states: Vec<Inst>,
     ranges: Vec<CharRange>,
     start: StateId,

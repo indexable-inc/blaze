@@ -141,6 +141,12 @@ fn versions_print_as_parsed() {
     let long = "1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     assert!(v(long).pre.0.is_heap(), "past {INLINE} bytes the text is in the allocator");
     assert_eq!(v(long).to_string(), long);
+    let both = format!("{long}+{}", "b".repeat(INLINE + 1));
+    let cloned = v(&both).clone();
+    let copied = cloned.clone_in(heap());
+    drop(cloned);
+    assert_eq!(copied.to_string(), both);
+    assert_eq!(version_err(&format!("{long}+")).part, Part::Build);
     let fits = format!("1.0.0-{}", "a".repeat(INLINE));
     assert!(!v(&fits).pre.0.is_heap(), "{INLINE} bytes stay in place");
     assert_eq!(v("1.2.3"), V::new(1, 2, 3));

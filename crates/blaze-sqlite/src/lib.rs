@@ -59,7 +59,7 @@ use core::ops::Deref;
 use core::ptr::{self, NonNull};
 use core::str::Utf8Error;
 use std::alloc::Global;
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
 use std::ffi::CString;
 
 use blaze_int::{Int, idx};
@@ -146,9 +146,11 @@ impl Text {
         Text::of(self.as_str())
     }
 
-    /// Appends `text`.
-    pub fn push_str(&mut self, text: &str) {
+    /// Appends `text`, leaving the original unchanged if the combined length cannot fit.
+    pub fn push_str(&mut self, text: &str) -> Result<(), TryReserveError> {
+        self.text.try_reserve(text.len())?;
         self.text.push_str(text);
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {
@@ -184,8 +186,7 @@ impl PartialEq<&str> for Text {
 
 impl fmt::Write for Text {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.push_str(text);
-        Ok(())
+        self.push_str(text).map_err(|_| fmt::Error)
     }
 }
 
@@ -346,6 +347,8 @@ pub enum Error {
     Render(Text),
     /// Writing `create table` text for `table` failed.
     Ddl { table: Text, source: fmt::Error },
+    /// A script or C string could not grow to fit the input and its terminator.
+    Buffer { what: &'static str, source: TryReserveError },
     /// `create` failed (`create`), and so did rolling its transaction back (`rollback`).
     Rollback { create: Box<Error, Global>, rollback: Box<Error, Global> },
     /// What SQLite prepared differs from the description.
@@ -904,9 +907,15 @@ impl Connection {
         for table in schema.tables {
             ddl::create_table(table, Backend::Sqlite, &mut script)
                 .map_err(|source| Error::Ddl { table: Text::of(table.name), source })?;
-            script.push_str(";\n");
+            script.push_str(";\n").map_err(|source| Error::Buffer {
+                what: "the CREATE TABLE separator",
+                source,
+            })?;
         }
-        script.push_str("commit;");
+        script.push_str("commit;").map_err(|source| Error::Buffer {
+            what: "the COMMIT statement",
+            source,
+        })?;
         // Only a successful BEGIN gives us a transaction to roll back. A nested
         // BEGIN fails while leaving the caller's transaction open.
         self.execute_script("begin;")?;
@@ -1818,7 +1827,8 @@ fn nul_terminated(bytes: &[u8], what: &'static str, shown: &str) -> Result<CStri
         value: capacity.widen_to::<i128>(),
         source,
     })?;
-    let mut text = heap::list(capacity);
+    let mut text = heap::list(0);
+    text.try_reserve_exact(capacity).map_err(|source| Error::Buffer { what, source })?;
     text.extend_from_slice(bytes);
     CString::new(text).map_err(|error| Error::Nul {
         what,
@@ -1877,9 +1887,8 @@ fn is_placeholder(name: &[u8], k: usize) -> bool {
 /// `value` written out as a [`Text`].
 fn display(value: &dyn fmt::Display) -> Text {
     let mut text = Text::empty();
-    // Text accepts every write, but a Display implementation can still fail.
     if fmt::Write::write_fmt(&mut text, format_args!("{value}")).is_err() {
-        text.push_str("(SQLite diagnostic formatting failed)");
+        return Text::of("(SQLite diagnostic formatting failed)");
     }
     text
 }
@@ -2151,6 +2160,11 @@ impl fmt::Debug for DebugError<'_> {
                 .field("source", source)
                 .finish(),
             Error::Render(value) => f.debug_tuple("Render").field(value).finish(),
+            Error::Buffer { what, source } => f
+                .debug_struct("Buffer")
+                .field("what", what)
+                .field("source", source)
+                .finish(),
             Error::Prepare(value) => f.debug_tuple("Prepare").field(value).finish(),
             Error::Schema(value) => f.debug_tuple("Schema").field(value).finish(),
             Error::ColumnType(value) => f.debug_tuple("ColumnType").field(value).finish(),
@@ -2192,6 +2206,7 @@ impl Error {
                 write!(f, "{what} holds a NUL byte at {at}, which a C string cannot: `{text}`")
             }
             Error::Render(message) => write!(f, "no SQLite text for the statement: {message}"),
+            Error::Buffer { what, source } => write!(f, "cannot reserve space for {what}: {source}"),
             Error::Ddl { table, source } => {
                 write!(f, "writing `create table` for `{table}` failed: {source}")
             }

@@ -22,6 +22,14 @@
       "files": [
         "crates/blaze-paths/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H410",
+      "summary": "Move relative path validation into fallible const constructors.",
+      "mechanism": "ConstPath::try_new and try_join return Result<Self, ConstPathError>. The private byte validator reports individual component errors. Only the externally required new and join reject invalid literals by panicking. Inline cases cover each refusal and the separator at the length boundary.",
+      "files": [
+        "crates/blaze-paths/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +52,8 @@
     },
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. ConstPath::new and join still panic on invalid input to enforce path validation.",
-    "H376 static review. No dependencies, allocator containers, macros to migrate, production casts, allow attributes, lossy error mappings or ignored results."
+    "H376 static review. No dependencies, allocator containers, macros to migrate, production casts, allow attributes, lossy error mappings or ignored results.",
+    "H410 static audit found no legacy containers or macro_rules! definitions. ConstPath::new(raw: &str) -> Self remains const for tools/mblaze/tests/25_wavej_live_paths_spin_data_semver_queue.rs:65, crates/blaze-cli/src/store/forms_tests.rs:38 and crates/blaze-cli/src/clean_tests.rs:64,76,712.",
+    "H410 retained const ConstPath::join(&self, seg: &str) -> Self for tools/mblaze/tests/25_wavej_live_paths_spin_data_semver_queue.rs:65, crates/blaze-proc-macro/src/native_setting.rs:41, crates/blaze-build-script/src/git_tests.rs:1154 and crates/blaze-cli/src/{layout.rs:122-132,run_package.rs:2082,test_drive.rs:121,tests/journal_ask_tests.rs:18-19,store/forms_tests.rs:39-49,clean_tests.rs:65-74,77-105,674-676,709-714}. No builds or tests run."
   ]
 }
