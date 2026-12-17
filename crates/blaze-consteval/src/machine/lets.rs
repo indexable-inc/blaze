@@ -220,7 +220,7 @@ mod tests {
         );
         w.konst("M", "usize", "ilog10(255) as usize + 1");
         w.konst("ONE", "usize", "ilog10(9) as usize + 1");
-        w.build();
+        w.assert_build();
         assert_eq!(eval_int(&mut w, "L"), Ok(3), "`if let` whose pattern matches takes the consequent");
         assert_eq!(eval_int(&mut w, "N"), Ok(5), "`if let` whose pattern fails takes the `else`");
         assert_eq!(eval_int(&mut w, "CH"), Ok(34), "a chain whose links all hold, bindings in scope");

@@ -557,17 +557,17 @@ fn do_suspension_lowers_to_lir_suspend_and_splits_with_zero_pin_proven() {
     let mut subst2 = Subst { args: &[], ground: &mut ground2, scratch: alloc };
     let split = split_do_machine_body(&view, &checked, &sig, &mut subst2, &adts, 2, alloc)
         .unwrap_or_else(|e| panic!("split_do_machine_body failed: {e}"));
-    assert!(split.graph.zero_pin_proven, "`.do` machine must prove zero_pin_proven");
-    assert_eq!(split.graph.points, 2);
+    assert!(split.graph().zero_pin_proven, "`.do` machine must prove zero_pin_proven");
+    assert_eq!(split.graph().points, 2);
     assert!(
-        split.layout.fields.iter().all(|f| matches!(f.what, Saved::Value(_))),
+        split.layout().fields.iter().all(|f| matches!(f.what, Saved::Value(_))),
         "zero-Pin machine must not pin stack slots in state: {:?}",
-        split.layout.fields
+        split.layout().fields
     );
-    if let Err(err) = blaze_lir::verify_in(split.step.view(), alloc) {
+    if let Err(err) = blaze_lir::verify_in(split.step().view(), alloc) {
         panic!("split step function must verify: {err:?}");
     }
-    if let Err(err) = blaze_lir::verify_in(split.on_cancel.view(), alloc) {
+    if let Err(err) = blaze_lir::verify_in(split.on_cancel().view(), alloc) {
         panic!("split on_cancel function must verify: {err:?}");
     }
     let expected_edges = [
@@ -578,7 +578,7 @@ fn do_suspension_lowers_to_lir_suspend_and_splits_with_zero_pin_proven() {
         MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Return },
         MachineEdge { from_point: Some(1), to_point: None, kind: MachineEdgeKind::Cancel },
     ];
-    assert_eq!(split.graph.edges.as_slice(), &expected_edges);
+    assert_eq!(split.graph().edges.as_slice(), &expected_edges);
 }
 
 /// A non-ZST aggregate request temporary `AskNum { tag: x }.do` copies its request into `out` and
@@ -607,12 +607,12 @@ fn do_suspension_with_aggregate_request_kills_temp_slot_for_zero_pin() {
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let split = split_do_machine_body(&view, &checked, &sig, &mut subst, &adts, 1, alloc)
         .unwrap_or_else(|e| panic!("aggregate `.do` machine split failed: {e}"));
-    assert!(split.graph.zero_pin_proven, "aggregate request temporary must be killed before suspend");
-    assert_eq!(split.graph.points, 1);
-    if let Err(err) = blaze_lir::verify_in(split.step.view(), alloc) {
+    assert!(split.graph().zero_pin_proven, "aggregate request temporary must be killed before suspend");
+    assert_eq!(split.graph().points, 1);
+    if let Err(err) = blaze_lir::verify_in(split.step().view(), alloc) {
         panic!("step must verify: {err:?}");
     }
-    if let Err(err) = blaze_lir::verify_in(split.on_cancel.view(), alloc) {
+    if let Err(err) = blaze_lir::verify_in(split.on_cancel().view(), alloc) {
         panic!("on_cancel must verify: {err:?}");
     }
 }

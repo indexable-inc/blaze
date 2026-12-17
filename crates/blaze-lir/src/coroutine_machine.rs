@@ -24,12 +24,12 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_own::{Alloc, Erased, Vec, cap};
+use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
 use crate::{GuardedVec, guard_vec};
 
 use crate::{
     Block, Func, Op, Scalar, Ty, Value, View,
-    coroutine::{CoroutineError, Panics, Plant, Saved, Shape, StateLayout, SuspendPointId, index_word, reach, successors, try_filled, try_scratch_vec},
+    coroutine::{CoroutineError, OwnedLayout, Panics, Plant, Saved, Shape, Split, StateLayout, SuspendPointId, index_word, reach, successors, try_filled, try_scratch_vec},
     func::{NONE, SlotId},
 };
 
@@ -134,17 +134,19 @@ impl core::error::Error for DurableViolation {}
 
 /// Verifies that `layout` contains zero pinned stack slots, zero raw/ephemeral pointer SSA
 /// values, and unique deterministic [`SuspendPointId`] stamps for every reachable suspend point.
-pub fn check_durable_frame<A: Allocator>(
-    layout: &StateLayout<A>,
+pub fn check_durable_frame(
+    layout: &StateLayout,
+    alloc: Alloc<'_>,
 ) -> Result<DurableFrameProof, DurableViolation> {
-    check_durable_frame_with_handles(layout, 0)
+    check_durable_frame_with_handles(layout, 0, alloc)
 }
 
 /// [`check_durable_frame`] additionally enforcing that `ephemeral_handles_across_suspend == 0`
 /// (from front-end `Handle<'io, K>` liveness analysis).
-pub fn check_durable_frame_with_handles<A: Allocator>(
-    layout: &StateLayout<A>,
+pub fn check_durable_frame_with_handles(
+    layout: &StateLayout,
     ephemeral_handles_across_suspend: u32,
+    alloc: Alloc<'_>,
 ) -> Result<DurableFrameProof, DurableViolation> {
     if ephemeral_handles_across_suspend != 0 {
         return Err(DurableViolation::EphemeralHandleAcrossSuspend {
@@ -184,8 +186,6 @@ pub fn check_durable_frame_with_handles<A: Allocator>(
     let points = crate::index(layout.points);
     let stamped = ids.get(..points)
         .ok_or(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) })?;
-    let arena = Erased::new(ids.allocator());
-    let alloc = arena.handle();
     let mut stamps = guard_vec(cap::Vec::new(), alloc);
     stamps.try_reserve_exact(stamped.len()).map_err(DurableViolation::StampAllocation)?;
     for (index, &id) in stamped.iter().enumerate() {
@@ -328,16 +328,23 @@ pub struct MachineEdge {
 }
 
 /// Exact CFG/transition summary of the lowered zero-`Pin` machine states.
-#[derive(Clone, Debug)]
-pub struct MachineGraphSummary<A: Allocator> {
+#[derive(Debug)]
+pub struct MachineGraphSummary {
     pub points: u32,
     pub state_size: u32,
     pub state_align: u8,
     pub zero_pin_proven: bool,
-    pub edges: Vec<MachineEdge, A>,
+    pub edges: cap::Vec<MachineEdge>,
 }
 
-impl<A: Allocator> MachineGraphSummary<A> {
+impl DropWith<Alloc<'_>> for MachineGraphSummary {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.edges.drop_with(alloc);
+    }
+}
+
+impl MachineGraphSummary {
     /// Returns `true` if suspend point `point` has a reachable `Cancel` transition edge.
     pub fn has_cancel_edge(&self, point: u32) -> bool {
         self.edges
@@ -353,12 +360,54 @@ impl<A: Allocator> MachineGraphSummary<A> {
 
 /// Lowered zero-`Pin` machine: its `step` and `on_cancel` functions, state layout, and graph
 /// summary.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct MachineSplit<A: Allocator> {
-    pub step: Func<A>,
-    pub on_cancel: Func<A>,
-    pub layout: StateLayout<A>,
-    pub graph: MachineGraphSummary<A>,
+    split: Split<A>,
+    graph: MachineGraphSummary,
+}
+
+impl<A: Allocator> MachineSplit<A> {
+    pub fn step(&self) -> &Func<A> {
+        self.split.poll()
+    }
+
+    pub fn on_cancel(&self) -> &Func<A> {
+        self.split.drop_fn()
+    }
+
+    pub fn layout(&self) -> &StateLayout {
+        self.split.layout()
+    }
+
+    pub fn graph(&self) -> &MachineGraphSummary {
+        &self.graph
+    }
+
+    pub fn into_parts(mut self) -> (Func<A>, Func<A>, OwnedLayout<A>)
+    where
+        A: Copy,
+    {
+        self.free_graph();
+        self.split.take_parts()
+    }
+
+    fn free_graph(&mut self) {
+        let arena = Erased::new(self.split.poll().allocator());
+        let empty = MachineGraphSummary {
+            points: self.graph.points,
+            state_size: self.graph.state_size,
+            state_align: self.graph.state_align,
+            zero_pin_proven: self.graph.zero_pin_proven,
+            edges: cap::Vec::new(),
+        };
+        replace_linear(&mut self.graph, empty).drop_with(arena.handle());
+    }
+}
+
+impl<A: Allocator> Drop for MachineSplit<A> {
+    fn drop(&mut self) {
+        self.free_graph();
+    }
 }
 
 /// Lowers `body` into a verified zero-`Pin` sans-IO machine (`step`, `on_cancel`, `layout`, and
@@ -384,9 +433,9 @@ pub fn split_machine_bounded<A: Allocator + Copy>(
     let Some(max) = budget.max_state_bytes else {
         return Ok(split);
     };
-    if split.layout.size > max && plant != MachinePlant::SkipStateSizeCheck {
+    if split.layout().size > max && plant != MachinePlant::SkipStateSizeCheck {
         let largest_field_size = split
-            .layout
+            .layout()
             .fields
             .iter()
             .map(|f| f.size)
@@ -394,7 +443,7 @@ pub fn split_machine_bounded<A: Allocator + Copy>(
             .unwrap_or(0)
             .max(shape.prefix_size);
         return Err(MachineError::StateSizeExceeded {
-            actual: split.layout.size,
+            actual: split.layout().size,
             max,
             largest_field_size,
         });
@@ -413,7 +462,7 @@ pub fn split_machine_stamped<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<MachineSplit<A>, MachineError> {
     let mut split = split_machine_bounded(body, shape, budget, plant, alloc)?;
-    split.layout.stamp_suspend_point_ids(fn_identity)?;
+    split.split.restamp(fn_identity)?;
     Ok(split)
 }
 
@@ -478,21 +527,17 @@ pub fn split_machine_with_plant<A: Allocator + Copy>(
     }
 
     // 4. Extract exact state-to-state transition graph via bounded iterative CFG walks.
-    let edges = extract_edges(&body, shape, &suspends, scratch, alloc)?;
+    let graph_arena = Erased::new(split.poll().allocator());
+    let edges = extract_edges(&body, shape, &suspends, graph_arena.handle())?;
     let graph = MachineGraphSummary {
-        points: split.layout.points,
-        state_size: split.layout.size,
-        state_align: split.layout.align,
+        points: split.layout().points,
+        state_size: split.layout().size,
+        state_align: split.layout().align,
         zero_pin_proven: plant != MachinePlant::AllowEscapedSlotAddr,
         edges,
     };
 
-    Ok(MachineSplit {
-        step: split.poll,
-        on_cancel: split.drop,
-        layout: split.layout,
-        graph,
-    })
+    Ok(MachineSplit { split, graph })
 }
 
 #[inline]
@@ -827,17 +872,16 @@ fn check_no_slot_addr_ssa_crossing<'s>(
 
 /// Extracts all reachable state-to-state edges (`Suspend`, `Return`, `Cancel`) from entry (`None`)
 /// and every suspend point (`Some(k)`) using a bounded iterative worklist (zero recursion).
-fn extract_edges<A: Allocator>(
+fn extract_edges(
     view: &View<'_>,
     shape: MachineShape,
     suspends: &[SuspendAt],
     scratch: Alloc<'_>,
-    out_alloc: A,
-) -> Result<Vec<MachineEdge, A>, CoroutineError> {
+) -> Result<cap::Vec<MachineEdge>, CoroutineError> {
     let blocks = view.blocks();
     let mut seen = try_filled(blocks, false, scratch)?;
     let mut work = try_scratch_vec(blocks, scratch)?;
-    let mut edges = Vec::new_in(out_alloc);
+    let mut edges = guard_vec(cap::Vec::new(), scratch);
 
     // A suspend's point number is its rank in the sorted list. Resolve it once per block,
     // including when several states can step to the same suspension.
@@ -858,7 +902,7 @@ fn extract_edges<A: Allocator>(
 
     edges.sort_unstable();
     edges.dedup();
-    Ok(edges)
+    Ok(edges.into_inner())
 }
 
 #[derive(Clone, Copy)]
@@ -867,14 +911,14 @@ enum Path<'a> {
     Cancel,
 }
 
-fn walk_edges<A: Allocator>(
+fn walk_edges(
     view: &View<'_>,
     start_block: u32,
     from_point: Option<u32>,
     path: Path<'_>,
     seen: &mut [bool],
     work: &mut GuardedVec<'_, u32>,
-    edges: &mut Vec<MachineEdge, A>,
+    edges: &mut GuardedVec<'_, MachineEdge>,
 ) -> Result<(), CoroutineError> {
     // All roots and successors have already passed verification. Keep the visited
     // blocks in the queue so reset work is proportional to this state's walk.

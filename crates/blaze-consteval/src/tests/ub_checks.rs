@@ -28,7 +28,7 @@ fn ub_checks_is_true_in_every_constant() {
     w.konst("C1", "u8", "f()");
     w.konst("C2", "u8", "f()");
     w.konst("D", "bool", "ub_checks()");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "C1"), Ok(1), "the first root compiles `f` and runs it");
     assert_eq!(eval_int(&mut w, "C2"), Ok(1), "the second root runs `f`'s kept code");
     assert_eq!(eval_int(&mut w, "D"), Ok(1), "`ub_checks()` itself is `true`");
@@ -50,7 +50,7 @@ fn overflow_checks_is_true_in_every_constant() {
     w.konst("CAP1", "usize", "f() + 1");
     w.konst("CAP2", "usize", "f() + 1");
     w.konst("O", "bool", "overflow_checks()");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "CAP1"), Ok(8), "the first root compiles `f` and runs it");
     assert_eq!(eval_int(&mut w, "CAP2"), Ok(8), "the second root runs `f`'s kept code");
     assert_eq!(eval_int(&mut w, "O"), Ok(1), "`overflow_checks()` itself is `true`");
@@ -69,7 +69,7 @@ fn an_unknown_intrinsic_is_named_in_every_root() {
     w.const_fn("g", &[], "u8", "{ if an_intrinsic_not_in_the_table() { 1 } else { 2 } }");
     w.konst("E1", "u8", "g()");
     w.konst("E2", "u8", "g()");
-    w.build();
+    w.assert_build();
     let item = w.key("an_intrinsic_not_in_the_table");
     let want = alloc::format!("{:?}", Refusal::UnknownIntrinsic { item });
     assert_eq!(refusal(&mut w, "E1"), want, "the first root");
@@ -85,7 +85,7 @@ fn copied_constants_cannot_publish_writable_temporaries() -> Result<(), crate::C
     w.konst("CELL", "&Wrapper", "&Wrapper { cell: UnsafeCell { value: 1 } }");
     w.konst("MUTABLE", "&mut u8", "&mut 1u8");
     w.konst("EMPTY", "&mut ()", "&mut ()");
-    w.build();
+    w.assert_build();
     for name in ["CELL", "MUTABLE"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::WriteToImmutable), "{name}");
     }

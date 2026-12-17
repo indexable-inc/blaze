@@ -224,7 +224,7 @@ fn sequential_awaits(hold: bool) -> (Func<TestHeap>, Shape, [SlotId; 2], SlotId)
 /// The byte range a kept slot takes in `split`'s state.
 fn range_of(split: &Split<TestHeap>, slot: SlotId) -> (u32, u32) {
     let field = split
-        .layout
+        .layout()
         .fields
         .iter()
         .find(|field| field.what == Saved::Slot(slot))
@@ -241,7 +241,7 @@ fn range_of(split: &Split<TestHeap>, slot: SlotId) -> (u32, u32) {
 fn two_awaits_in_sequence_share_bytes() {
     let (func, shape, futures, _) = sequential_awaits(false);
     let split = must_ok_msg(split(func.view(), shape, TestHeap), "the body splits");
-    let size = split.layout.size;
+    let size = split.layout().size;
     assert!(size <= 72, "state of two sequential 64-byte awaits must be at most 72 bytes, was {size}");
     assert_eq!(range_of(&split, futures[0]), range_of(&split, futures[1]), "the two futures' bytes are one range");
     if let Err(broke) = agree(func.view(), shape, &split, [5, 9]) {
@@ -249,7 +249,7 @@ fn two_awaits_in_sequence_share_bytes() {
     }
     // The control: overlap off, the same body's state is the sum.
     let planted = must_ok_msg(split_planted(func.view(), shape, Plant::NoOverlap, TestHeap), "the body splits");
-    assert_eq!(planted.layout.size, 136, "with overlap off the state is 64 + 64 + the tag, aligned to 8");
+    assert_eq!(planted.layout().size, 136, "with overlap off the state is 64 + 64 + the tag, aligned to 8");
 }
 
 /// A slot live across both awaits (its address taken before the first, read after the last)
@@ -269,7 +269,7 @@ fn a_slot_borrowed_across_both_awaits_does_not_share() {
         );
     }
     assert_eq!(range_of(&split, futures[0]), range_of(&split, futures[1]), "the two futures' bytes are one range");
-    assert_eq!(split.layout.size, 80, "64 for the futures, 8 for the held slot, the `i8` tag, aligned to 8");
+    assert_eq!(split.layout().size, 80, "64 for the futures, 8 for the held slot, the `i8` tag, aligned to 8");
     if let Err(broke) = agree(func.view(), shape, &split, [5, 9]) {
         panic!("{broke}");
     }

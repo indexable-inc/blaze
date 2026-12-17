@@ -36,7 +36,7 @@ fn a_closure_that_captures_nothing_is_a_fn_pointer() {
     // does not declare (the check's `MissingLangItem` at `x + 1`, run of 2026-11-17).
     w.konst("A", "fn(u32) -> u32", "|x| x");
     w.konst("B", "fn(u32) -> u32", "|_| 2");
-    w.build();
+    w.assert_build();
     let a = fn_target(&mut w, "A");
     let b = fn_target(&mut w, "B");
     assert_ne!(a, b, "two closures are two `call_once` instances: the closure is in the key");
@@ -47,7 +47,7 @@ fn a_closure_that_captures_nothing_is_a_fn_pointer() {
 fn no_call_once_is_refused_by_name() {
     let mut w = world();
     w.konst("A", "fn(u32) -> u32", "|x| x");
-    w.build();
+    w.assert_build();
     assert_eq!(
         refusal(&mut w, "A"),
         alloc::format!(
@@ -66,7 +66,7 @@ fn pending_call_once_names_the_trait_and_resolves_when_loaded() -> Result<(), cr
     let output = w.ty("u32");
     let call_once = w.fx.trait_fn(trait_, "call_once", true, &[self_ty, args], output);
     w.konst("A", "fn(u32) -> u32", "|x| x");
-    w.build();
+    w.assert_build();
 
     w.fn_once = FnTraitMethod::Pending { trait_ };
     let Err(e) = w.eval("A") else { panic!("the trait's members are pending") };

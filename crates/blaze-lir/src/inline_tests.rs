@@ -5,7 +5,7 @@
 //! is spliced, a 17-instruction one is not (and a 16-instruction one is), a cycle ends, and
 //! `read` is exactly the spliced bodies, sorted.
 
-use blaze_own::testing::TestHeap;
+use blaze_own::{DropWith, LinearGuard, testing::TestHeap};
 
 use blaze_sim::{Broke, Config, Tape, control};
 
@@ -477,6 +477,32 @@ fn fn_summary_and_guided_pgo_priority_and_external_refs() {
 }
 
 #[test]
+fn tarjan_distinguishes_empty_graph_from_invalid_partial_traversal() {
+    use blaze_own::{Erased, testing::Counting};
+    use crate::lto::tarjan_sccs;
+
+    let counting = Counting::new(TestHeap);
+    let arena = Erased::new(&counting);
+    let alloc = arena.handle();
+    {
+        let empty = LinearGuard::new(tarjan_sccs(0, &[0], &[], alloc), |s| s.drop_with(alloc));
+        assert!(empty.nodes.is_empty());
+        assert_eq!(empty.offsets.as_slice(), &[0]);
+    }
+    must_ok(counting.check());
+    {
+        // Node 0 completes before node 1 reaches an out-of-range successor.
+        let invalid = LinearGuard::new(
+            tarjan_sccs(2, &[0, 0, 1], &[2], alloc),
+            |s| s.drop_with(alloc),
+        );
+        assert!(invalid.nodes.is_empty());
+        assert!(invalid.offsets.is_empty());
+    }
+    must_ok(counting.check());
+}
+
+#[test]
 fn lto_bottom_up_scc_and_jit_tier_up() {
     use blaze_own::Vec as OwnVec;
     use crate::{
@@ -488,11 +514,16 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     // 1. Tarjan SCC: 0 -> 1 -> {2 <-> 3}. Callee SCC {2, 3} comes first, then {1}, then {0}.
     let adj_offsets = [0u32, 1, 2, 3, 4];
     let adj = [1u32, 2, 3, 2];
-    let sccs = tarjan_sccs(4, &adj_offsets, &adj, TestHeap);
+    let alloc = blaze_own::testing::heap().alloc();
+    let sccs = LinearGuard::new(
+        tarjan_sccs(4, &adj_offsets, &adj, alloc),
+        |order| order.drop_with(alloc),
+    );
     assert_eq!(sccs.len(), 3);
     assert_eq!(sccs.component(0), &[2, 3]);
     assert_eq!(sccs.component(1), &[1]);
     assert_eq!(sccs.component(2), &[0]);
+    drop(sccs);
 
     // 2. End-to-end 3-function chain `main (id 1) -> mid (id 2) -> leaf (id 3)` with PGO weights:
     // leaf(x, y) = (x + y) * 3; mid(x, y) = leaf(x, y) + 7; main(x, y) = mid(x, y) ^ y.
@@ -591,7 +622,6 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
 
     // 3. JIT tier-up planner: `hot_loop` (weight 300 * 4x loop boost = 1200) ranks above `main` (500)
     // and `mid` (500 via call-site sum), while `leaf` (weight 5 < threshold 100) is excluded.
-    let alloc = blaze_own::testing::heap().alloc();
     let tier_up = crate::guard_vec(must_ok(advise_jit_tier_up(&lto.bodies, &pgo, 100, alloc)), alloc);
     assert_eq!(tier_up.len(), 3);
     assert_eq!(tier_up[0].body, id(4));

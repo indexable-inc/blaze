@@ -152,7 +152,7 @@ fn control_no_poison_on_unwind() {
 
 /// One poll of `split`'s `poll` with context `cx`, its frame ended after.
 fn poll_once(world: &mut World, split: &Split<TestHeap>, cx: u64) -> Result<Stop, Fault> {
-    let poll = split.poll.view();
+    let poll = split.poll().view();
     let mut frame = world.frame(poll);
     frame.values[crate::index(STATE)] = Some(Val::Ptr { region: 0, at: 0 });
     frame.values[CX] = Some(Val::Int(cx));
@@ -162,7 +162,7 @@ fn poll_once(world: &mut World, split: &Split<TestHeap>, cx: u64) -> Result<Stop
 }
 
 fn tag_of(world: &mut World, split: &Split<TestHeap>) -> u64 {
-    let layout = &split.layout;
+    let layout = split.layout();
     let offset = must_ok_msg(i32::try_from(layout.tag_offset), "tag offset");
     let loaded = world.load(Val::Ptr { region: 0, at: 0 }, offset, layout.tag_ty);
     let Ok(Val::Int(tag)) = loaded else {
@@ -238,8 +238,8 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
     let (func, shape, panics) = unwinding_by_hand();
     let view = func.view();
     let run_to_unwind = |split: &Split<TestHeap>| -> (World, u64) {
-        let mut world = World::new(crate::index(split.layout.size), [5, 9]);
-        let layout = &split.layout;
+        let mut world = World::new(crate::index(split.layout().size), [5, 9]);
+        let layout = split.layout();
         must_ok_msg(
             world.store(Val::Int(0), layout.tag_ty, Val::Ptr { region: 0, at: 0 }, must_ok_msg(i32::try_from(layout.tag_offset), "tag offset")),
             "the tag is stored",
@@ -260,7 +260,7 @@ fn a_poll_that_unwinds_drops_its_live_slots_and_poisons() {
     assert_eq!(tag, PANICKED_TAG, "after an unwind the tag must be PANICKED (2), found {tag}");
     assert!(matches!(poll_once(&mut world, &split, 3), Ok(Stop::Trapped(RESUMED_AFTER_PANICKING))), "poll 3 does not take the panicked block");
     // The drop of a `Panicked` state returns at once: nothing more is observed.
-    let glue = split.drop.view();
+    let glue = split.drop_fn().view();
     let mut frame = world.frame(glue);
     frame.values[0] = Some(Val::Ptr { region: 0, at: 0 });
     let stop = must_ok_msg(run(&mut world, glue, &mut frame, Block(0)), "the drop runs");

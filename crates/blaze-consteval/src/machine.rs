@@ -473,7 +473,7 @@ fn discriminant_requires_an_enum_variant() {
     let mut world = crate::fixture::World::new();
     let s = world.strukt("S", &[("x", "u8")]);
     let e = world.enum_("E", None, &[("A", &[], None)]);
-    world.build();
+    world.assert_build();
     for (adt, variant) in [(s, 0), (e, 1)] {
         assert!(matches!(eval_discriminant(&world, &layouts, adt, variant, alloc),
             Err(ConstError { refusal: Refusal::Malformed { .. }, .. })));
@@ -6204,7 +6204,7 @@ fn record_readers_reject_invalid_masks_layout_and_metadata_order() -> Result<(),
     assert!(matches!(word(&[0x34, 0x12, 0, 0, 1, 2, 3, 4], 0, 4), Ok(0x1234)));
     let mut world = crate::fixture::World::new();
     let item = world.konst("LEN", "usize", "42");
-    world.build();
+    world.assert_build();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layout = crate::Layouts::new_in(alloc);

@@ -667,7 +667,7 @@ impl TenantProofCheck {
     /// invariants hold.
     pub fn certify<A: Allocator + Copy>(
         view: View<'_>,
-        layout: &StateLayout<A>,
+        layout: &StateLayout,
         attestation: TenantAttestation,
         policy: TenantPolicy,
         alloc: A,
@@ -713,9 +713,13 @@ impl TenantProofCheck {
         }
 
         // 5. bounded_state (`state_bytes <= max_state_bytes` + durable zero-pointer frame proof).
-        let frame_proof =
-            check_durable_frame_with_handles(layout, attestation.ephemeral_handles_across_suspend)
-                .map_err(TenantViolation::DurableFrame)?;
+        let arena = Erased::new(alloc);
+        let frame_proof = check_durable_frame_with_handles(
+            layout,
+            attestation.ephemeral_handles_across_suspend,
+            arena.handle(),
+        )
+        .map_err(TenantViolation::DurableFrame)?;
         if frame_proof.state_bytes() > policy.max_state_bytes {
             return Err(TenantViolation::StateSizeExceeded {
                 actual: frame_proof.state_bytes(),
@@ -1903,7 +1907,7 @@ fn read_field<const N: usize>(bytes: &[u8], off: usize) -> Result<[u8; N], CertD
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap, testing::TestHeap};
 
     use super::{
         ContentId, DurableViolation, Erased, Flags, Func, IntCond, Op, SpectrePolicy,
@@ -1921,25 +1925,30 @@ mod tests {
         func::{BlockKind, Conv, SlotId},
     };
 
-    fn clean_layout(alloc: TestHeap) -> StateLayout<TestHeap> {
-        let mut layout = StateLayout {
+    fn clean_layout<'a>(
+        scratch: Alloc<'a>,
+    ) -> LinearGuard<StateLayout, impl FnOnce(StateLayout) + 'a> {
+        let layout = StateLayout {
             size: 32,
             align: 3,
             tag_offset: 24,
             tag_ty: Ty::I8,
             points: 2,
-            fields: alloc::vec::Vec::new_in(alloc),
-            suspend_point_ids: alloc::vec::Vec::new_in(alloc),
+            fields: cap::Vec::new(),
+            suspend_point_ids: cap::Vec::new(),
         };
-        layout.fields.push(StateField {
-            what: Saved::Value(Value(2)),
-            offset: 16,
-            size: 8,
-            align: 3,
-            ty: Ty::I64,
-        });
+        let mut layout = LinearGuard::new(layout, move |layout: StateLayout| layout.drop_with(scratch));
+        with alloc = scratch {
+            layout.fields.push(StateField {
+                what: Saved::Value(Value(2)),
+                offset: 16,
+                size: 8,
+                align: 3,
+                ty: Ty::I64,
+            });
+        }
         must_ok_msg(
-            layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf")),
+            layout.stamp_suspend_point_ids(ContentId::of("test item", b"tenant::wf"), scratch),
             "stamp test layout",
         );
         layout
@@ -2003,7 +2012,8 @@ mod tests {
             "instrument fuel",
         );
 
-        let layout = clean_layout(alloc);
+        let owner = Erased::new(alloc);
+        let layout = clean_layout(owner.handle());
         let att = clean_attestation();
         let policy = TenantPolicy::strict(64);
 
@@ -2026,7 +2036,6 @@ mod tests {
 
         // Deterministic canonical wire encoding round-trips identically.
         let bytes_a = cert.encode_fixed();
-        let owner = Erased::new(TestHeap);
         let mut bytes_b = crate::scratch_vec(0, owner.handle());
         let encoded = with alloc = owner.handle() { cert.encode_into(&mut bytes_b) };
         must_ok_msg(encoded, "append certificate");
@@ -2210,7 +2219,8 @@ mod tests {
         let slh_proof = must_ok_msg(verify_slh_coverage(func.view(), alloc), "SLH verified");
         assert_eq!(slh_proof.guarded_dynamic_loads(), 1);
 
-        let layout = clean_layout(alloc);
+        let owner = Erased::new(alloc);
+        let layout = clean_layout(owner.handle());
         let verified = must_ok_msg(
             TenantProofCheck::certify(
                 func.view(),
@@ -2232,7 +2242,8 @@ mod tests {
             instrument_fuel(&mut func, FuelPolicy::Enabled(FuelConfig::trap_on_param(0))),
             "instrument fuel",
         );
-        let layout = clean_layout(alloc);
+        let owner = Erased::new(alloc);
+        let layout = clean_layout(owner.handle());
         let policy = TenantPolicy::strict(64);
 
         // 1. forbid_unsafe == false
@@ -2272,14 +2283,16 @@ mod tests {
         );
 
         // 5. pinned slot in state layout
-        let mut pinned = clean_layout(alloc);
-        pinned.fields.push(StateField {
-            what: Saved::Slot(SlotId(0)),
-            offset: 0,
-            size: 8,
-            align: 3,
-            ty: Ty::NONE,
-        });
+        let mut pinned = clean_layout(owner.handle());
+        with alloc = owner.handle() {
+            pinned.fields.push(StateField {
+                what: Saved::Slot(SlotId(0)),
+                offset: 0,
+                size: 8,
+                align: 3,
+                ty: Ty::NONE,
+            });
+        }
         assert!(matches!(
             TenantProofCheck::certify(func.view(), &pinned, clean_attestation(), policy, alloc),
             Err(TenantViolation::DurableFrame(DurableViolation::PinnedSlotInState { .. }))
@@ -2392,7 +2405,8 @@ mod tests {
         assert_eq!(slh_proof.guarded_dynamic_loads(), 1);
 
         // 3. Certify under SpectrePolicy::Strict and verify SpectrePolicy round-trips in TenantCert.
-        let layout = clean_layout(alloc);
+        let owner = Erased::new(alloc);
+        let layout = clean_layout(owner.handle());
         let verified = must_ok_msg(
             TenantProofCheck::certify(
                 func.view(),

@@ -30,8 +30,6 @@ use crate::{ConstError, Refusal, ConstWorld, FnKind, FnTraitMethod, IntRepr, Int
 use blaze_build::instance_key;
 use blaze_typeck::PTys;
 
-/// The fixture's owning types, in the test heap (it is test code: `blaze_own::testing`).
-type Vec<T> = blaze_own::Vec<T, Alloc<'static>>;
 type String = blaze_own::String<Alloc<'static>>;
 
 #[cfg(test)]
@@ -47,6 +45,54 @@ pub enum ReadBackFailure {
 /// The test heap every table of the fixture lives in.
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
+}
+
+/// Owned fixture rows in declaration order, independent of the world that produced them.
+pub struct FixtureIter<T>(cap::Vec<T>);
+
+impl<T> FixtureIter<T> {
+    fn new(#[blaze::consumes] mut rows: cap::Vec<T>) -> Self {
+        rows.reverse();
+        Self(rows)
+    }
+}
+
+impl<T> Iterator for FixtureIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        self.0.pop()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.0.len();
+        (remaining, Some(remaining))
+    }
+}
+
+impl<T> Drop for FixtureIter<T> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.0, cap::Vec::new()).drop_with(heap());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fixture_iterator_drops_only_unconsumed_rows() {
+    use alloc::rc::Rc;
+
+    let token = Rc::new(());
+    let mut rows = cap::Vec::new();
+    with alloc = heap() {
+        rows.push(Rc::clone(&token));
+        rows.push(Rc::clone(&token));
+    }
+    let mut iter = FixtureIter::new(rows);
+    let first = iter.next();
+    drop(iter);
+    assert_eq!(Rc::strong_count(&token), 2);
+    drop(first);
+    assert_eq!(Rc::strong_count(&token), 1);
 }
 
 /// No where-clauses: the clause list `Fx::func` takes (blaze-typeck's fixture holds std's
@@ -323,11 +369,30 @@ struct Body {
 
 #[cfg(test)]
 #[test]
+fn build_retains_failures_until_taken() {
+    let mut world = World::new();
+    world.konst("GOOD", "u32", "7");
+    world.invalid_declaration(Skip::Duplicate);
+    world.invalid_declaration(Skip::Generic);
+    assert!(matches!(world.build(), Err((ItemKey(0), Skip::Duplicate))));
+    assert!(matches!(world.eval("GOOD"), Err(ConstError {
+        refusal: Refusal::Malformed { what: "fixture declarations failed" }, ..
+    })));
+
+    let mut failed = world.try_build();
+    assert!(matches!(failed.next(), Some((ItemKey(0), Skip::Duplicate))));
+    assert!(matches!(failed.next(), Some((ItemKey(0), Skip::Generic))));
+    assert!(failed.next().is_none());
+    assert!(world.eval("GOOD").is_ok());
+}
+
+#[cfg(test)]
+#[test]
 fn constant_range_bound_requests_its_checked_instance() -> Result<(), alloc::string::String> {
     let mut world = World::new();
     let bound = world.konst("LIMIT", "u32", "7");
     let item = world.konst("MATCH", "u32", "match 3u32 { 0..=LIMIT => 1, _ => 0 }");
-    world.build();
+    world.build().map_err(|(key, why)| alloc::format!("body {:#x}: {why:?}", key.0))?;
     // The fixture declares free constants. Supply the row an inherent constant
     // on a generic impl would have, then inspect the request before settlement.
     let checked = &mut world.tables.bodies.iter_mut().find(|b| b.key == item).ok_or("missing MATCH body")?.checked;
@@ -470,6 +535,7 @@ struct WorldTables {
     allow_const_fn_unstable: cap::Vec<(ItemKey, Name)>,
     /// Crate-level `#![feature(..)]` names enabled in this world.
     crate_features: cap::Vec<Name>,
+    failures: cap::Vec<(ItemKey, Skip)>,
 }
 
 impl Drop for WorldTables {
@@ -495,6 +561,7 @@ impl Drop for WorldTables {
         replace_linear(&mut self.const_unstable, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.allow_const_fn_unstable, cap::Vec::new()).drop_with(alloc);
         replace_linear(&mut self.crate_features, cap::Vec::new()).drop_with(alloc);
+        replace_linear(&mut self.failures, cap::Vec::new()).drop_with(alloc);
     }
 }
 
@@ -509,7 +576,6 @@ pub struct World {
     pub requires: Option<(ItemKey, ExprId, ItemKey)>,
     tables: WorldTables,
     pub limits: Limits,
-    failures: Vec<(ItemKey, Skip)>,
     #[cfg(test)]
     pub(crate) record_lookups: core::cell::Cell<usize>,
     /// The ADT standing for core's `ManuallyDrop` ([`World::manually_drop_is`]).
@@ -599,9 +665,9 @@ impl World {
                 const_unstable: cap::Vec::new(),
                 allow_const_fn_unstable: cap::Vec::new(),
                 crate_features: cap::Vec::new(),
+                failures: cap::Vec::new(),
             },
             limits: Limits::DEFAULT,
-            failures: Vec::new_in(heap()),
             #[cfg(test)]
             record_lookups: core::cell::Cell::new(0),
             manually_drop: None,
@@ -734,7 +800,7 @@ impl World {
     // Hand-written fixture builders retain their infallible signatures. Invalid declarations
     // become checker error nodes and prevent evaluation, with the cause retained for build().
     fn invalid_declaration(&mut self, why: Skip) -> ItemKey {
-        self.failures.push((ItemKey(0), why));
+        with alloc = heap() { self.tables.failures.push((ItemKey(0), why)); }
         ItemKey(0)
     }
 
@@ -1000,36 +1066,47 @@ impl World {
         Ok(k)
     }
 
-    /// Require every declaration to succeed. Use [`World::try_build`] to inspect failures.
-    pub fn build(&mut self) {
-        self.failures = self.try_build();
-        if let Some((key, why)) = self.failures.first() {
+    /// Check all declarations. Retain failures to block evaluation and report the first.
+    pub fn build(&mut self) -> Result<(), &(ItemKey, Skip)> {
+        self.check_declarations();
+        match self.tables.failures.first() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn assert_build(&mut self) {
+        if let Err((key, why)) = self.build() {
             panic!("body {:#x}: {why:?}", key.0);
         }
     }
 
-    /// Converts and checks every body declared or attached: the bodies that failed, each with
-    /// its cause; the rest join the world.
-    pub fn try_build(&mut self) -> Vec<(ItemKey, Skip)> {
+    /// Check pending bodies and take all failures, leaving successful bodies available for evaluation.
+    pub fn try_build(&mut self) -> FixtureIter<(ItemKey, Skip)> {
+        self.check_declarations();
+        FixtureIter::new(replace_linear(&mut self.tables.failures, cap::Vec::new()))
+    }
+
+    fn check_declarations(&mut self) {
         self.fx.finish();
         let alloc = heap();
-        let mut failed = core::mem::replace(&mut self.failures, Vec::new_in(alloc));
         self.tables.texts.reverse();
         while let Some((key, text)) = self.tables.texts.pop() {
             let checked = lower_body(&text, Edition::E2024, &mut NoCfg, &mut blaze_zir::body::NoModule, alloc)
                 .map_err(|_| Skip::Open)
                 .and_then(|lowered| self.check_body(key, &lowered.view()));
             if let Err(why) = checked {
-                failed.push((key, why));
+                with alloc = alloc { self.tables.failures.push((key, why)); }
             }
         }
         self.tables.lowered.reverse();
         while let Some((key, pending)) = self.tables.lowered.pop() {
             if let Err(why) = pending.and_then(|body| self.check_pending(key, body)) {
-                failed.push((key, why));
+                with alloc = alloc { self.tables.failures.push((key, why)); }
             }
         }
-        failed
     }
 
     fn check_body(&mut self, key: ItemKey, view: &View<'_>) -> Result<(), Skip> {
@@ -1152,7 +1229,7 @@ impl World {
     /// Declares the struct or enum whose lowered signature is `sig`: for an enum, each
     /// explicit discriminant's range in the item's text and the constant declared for it, whose
     /// value is attached later.
-    pub fn declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<Vec<(ZirRange, ItemKey)>, Skip> {
+    pub fn declare_adt(&mut self, name: &str, is_enum: bool, sig: &View<'_>) -> Result<FixtureIter<(ZirRange, ItemKey)>, Skip> {
         if sig.list(head::GENERICS).len != 0 {
             return Err(Skip::Generic);
         }
@@ -1172,7 +1249,7 @@ impl World {
             let mut fields = scratch_vec(heap());
             with alloc = heap() { fields.extend_from_iter(fs.iter().map(|(n, t)| (n.as_str(), *t))); }
             self.strukt_typed(name, &fields)?;
-            return Ok(Vec::new_in(heap()));
+            return Ok(FixtureIter::new(cap::Vec::new()));
         }
         let repr = match sig.head_opt(head::REPR) {
             None => None,
@@ -1204,7 +1281,7 @@ impl World {
             IntRepr::Signed(i) => PNode::Int(i),
             IntRepr::Unsigned(u) => PNode::Uint(u),
         };
-        let mut out = Vec::new_in(heap());
+        let mut out = scratch_vec(heap());
         for (i, d) in discs.iter_mut().enumerate() {
             let d = d.take();
             let Some(r) = d else { continue };
@@ -1213,9 +1290,9 @@ impl World {
             let r = sig.item_relative(r.map_err(bad)?).ok_or(Skip::Signature("a discriminant made by a macro expansion"))?;
             let dk = self.declare_anon(disc_ty);
             with alloc = heap() { self.tables.discs.push(((k, u32::from_usize(i).ok_or(Skip::Open)?), dk)); }
-            out.push((r, dk));
+            with alloc = heap() { out.push((r, dk)); }
         }
-        Ok(out)
+        Ok(FixtureIter::new(blaze_own::LinearGuard::dismiss(out)))
     }
 
     /// Converts the ZIR body and owns its text and literals as `key`'s value, checked
@@ -1247,7 +1324,7 @@ impl World {
         let malformed = |what: &'static str| ConstError {
             constant: item, at: None, refusal: Refusal::Malformed { what },
         };
-        if !self.failures.is_empty() {
+        if !self.tables.failures.is_empty() {
             return Err(malformed("fixture declarations failed"));
         }
         if item == ItemKey(0) {

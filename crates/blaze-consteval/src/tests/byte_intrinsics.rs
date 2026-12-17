@@ -25,7 +25,7 @@ fn blaze_int_cast_is_as() {
     w.konst("TRUNC", "u8", "blaze_int_cast::<u32, u8>(0x1234)");
     w.konst("SEXT", "u32", "blaze_int_cast::<i8, u32>(-2)");
     w.konst("ZEXT", "i64", "blaze_int_cast::<u8, i64>(200)");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "TRUNC"), Ok(0x34));
     assert_eq!(eval_int(&mut w, "SEXT"), Ok(0xffff_fffe), "extended by `S`'s sign");
     assert_eq!(eval_int(&mut w, "ZEXT"), Ok(200));
@@ -42,7 +42,7 @@ fn raw_eq_compares_the_bytes() {
     w.intrinsic("raw_eq", 1, &[r, r], b, Intrinsic::RawEq);
     w.konst("SAME", "bool", "raw_eq::<[u8; 3]>(&[1, 2, 3], &[1, 2, 3])");
     w.konst("DIFFER", "bool", "raw_eq::<[u16; 2]>(&[1, 2], &[1, 3])");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "SAME"), Ok(1));
     assert_eq!(eval_int(&mut w, "DIFFER"), Ok(0));
 }
@@ -63,7 +63,7 @@ fn compare_bytes_orders_unsigned_bytes() {
     w.konst("GREATER", "i32", "cmp(&[0x80, 0, 0], &[0x7f, 9, 9], 3)");
     w.konst("EQUAL", "i32", "cmp(&[5, 6, 7], &[5, 6, 8], 2)");
     w.konst("PAST", "i32", "cmp(&[5, 6, 7], &[5, 6, 7], 4)");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "LESS"), Ok(0xffff_ffff), "negative: 2 < 0xff");
     assert_eq!(eval_int(&mut w, "GREATER"), Ok(1), "unsigned: 0x80 > 0x7f");
     assert_eq!(eval_int(&mut w, "EQUAL"), Ok(0), "the first two bytes only");
@@ -92,7 +92,7 @@ fn wrapping_offset_preserves_provenance_but_does_not_grant_access() {
         let past = arith_offset(&raw const a, 2isize);
         unsafe { *offset(past, -2isize) }
     }");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "BACK"), Ok(11));
     for name in ["OUTSIDE", "CHECKED"] {
         assert!(refusal(&mut w, name).contains("OutOfBounds"));

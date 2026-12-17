@@ -962,7 +962,7 @@ fn run_sroa_thread_cleanup<'a>(st: &mut Staged<'_, 'a>, alloc: Alloc<'a>) -> Res
     // `None`: the blocks are already in reverse post-order (always true for <= 2 reached blocks).
     if st.view().blocks() > 2 || st.plants(MidendPass::ReorderBlocksRpo) {
         if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
-            st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+            st.take(MidendPass::ReorderBlocksRpo, rpo.into_func())?;
         }
     }
     Ok(())
@@ -998,7 +998,7 @@ fn run_post_fixpoint_thread_cleanup<'a>(
     }
     if st.view().blocks() > 2 || st.plants(MidendPass::ReorderBlocksRpo) {
         if let Some(rpo) = st.ran(MidendPass::ReorderBlocksRpo, reorder_blocks_rpo(st.view(), alloc))? {
-            st.take(MidendPass::ReorderBlocksRpo, rpo.func)?;
+            st.take(MidendPass::ReorderBlocksRpo, rpo.into_func())?;
         }
     }
     Ok(())

@@ -36,7 +36,7 @@ const FUEL: u64 = 100_000;
 
 /// A random program and the arguments of its run; valid by construction, so a refusal is the
 /// generator's bug.
-fn program(tape: &Tape) -> Result<(Func<TestHeap>, blaze_own::Vec<Val, TestHeap>), BuildError> {
+fn program(tape: &Tape) -> Result<random::FlatProgram<TestHeap>, BuildError> {
     random::flat(tape, &random::FULL, TestHeap)
 }
 
@@ -132,10 +132,11 @@ fn a_value_made_by_a_terminator_stays_in_its_block() {
 
 /// Every tier runs a random program as the evaluator runs the built function.
 fn tiers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let (func, args) = program(tape)
+    let generated = program(tape)
         .map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
-    let view = func.view();
-    let reference = eval::run_in(view, &args, FUEL, TestHeap)
+    let view = generated.func().view();
+    let args = generated.args();
+    let reference = eval::run_in(view, args, FUEL, TestHeap)
         .map_err(|why: EvalError| Broke::Harness(format!("the evaluator refused a generated program: {why}")))?;
     if let Outcome::Undefined { .. } = reference {
         return Err(Broke::Harness(format!("a generated program is undefined: {reference:?}")));
@@ -146,7 +147,7 @@ fn tiers_agree(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     };
     let tiers: [&dyn Tier; 2] = [&Record, &Text];
     for tier in tiers.iter().chain(planted) {
-        let outcome = tier.run(view, &args).map_err(|why| Broke::Harness(format!("{}: {why}", tier.name())))?;
+        let outcome = tier.run(view, args).map_err(|why| Broke::Harness(format!("{}: {why}", tier.name())))?;
         if outcome != reference {
             return Err(Broke::Oracle(format!(
                 "{} differs from the reference: {outcome:?} against {reference:?}\n{}",

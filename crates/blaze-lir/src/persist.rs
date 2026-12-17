@@ -500,6 +500,7 @@ pub enum SectionWriteError {
     BufferLength { expected: usize, actual: usize },
     Incomplete { completed: usize, required: usize },
     InvalidFrame(SectionTableError),
+    Payload { index: usize },
 }
 
 /// In-place builder for an `N`-section 16-byte-aligned container header.
@@ -517,19 +518,7 @@ enum SectionCursor {
 }
 
 impl<const N: usize> SectionTableWriter<N> {
-    /// Reserves the 16-byte-aligned header (`magic + count + flags + N descriptors`) in `out`.
-    pub fn begin<A: core::alloc::Allocator>(out: &mut blaze_own::Vec<u8, A>, magic: &[u8; 8]) -> Option<Self> {
-        match Self::begin_with(out.len(), out, magic, |out, end| {
-            out.try_reserve_exact(end - out.len())?;
-            out.resize(end, 0);
-            Ok(out.as_mut_slice())
-        }) {
-            Ok(writer) => Some(writer),
-            Err(_) => None,
-        }
-    }
-
-    /// Like [`Self::begin`], preserving the reason for allocation or framing failure.
+    /// Reserves the zero-filled header and writes its magic and section count.
     pub fn try_begin(
         out: &mut blaze_own::cap::Vec<u8>,
         magic: &[u8; 8],
@@ -541,7 +530,9 @@ impl<const N: usize> SectionTableWriter<N> {
         })
     }
 
-    fn begin_with<B>(
+    /// Starts a container at the current buffer length `base`. The callback extends
+    /// the buffer with zeros to the requested absolute length and lends the full slice.
+    pub fn begin_with<B>(
         base: usize,
         buffer: &mut B,
         magic: &[u8; 8],
@@ -563,19 +554,6 @@ impl<const N: usize> SectionTableWriter<N> {
         })
     }
 
-    /// Pads `out` (relative to `begin`) to a 16-byte boundary and records section `index`'s start.
-    #[inline]
-    pub fn start_section<A: core::alloc::Allocator>(&mut self, out: &mut blaze_own::Vec<u8, A>, index: usize) -> Option<usize> {
-        match self.start_with(out.len(), index, |start| {
-            out.try_reserve_exact(start - out.len())?;
-            out.resize(start, 0);
-            Ok(())
-        }) {
-            Ok(start) => Some(start),
-            Err(_) => None,
-        }
-    }
-
     /// Opens exactly the next section, reserving its alignment padding before changing state.
     pub fn try_start_section(
         &mut self,
@@ -588,7 +566,9 @@ impl<const N: usize> SectionTableWriter<N> {
         })
     }
 
-    fn start_with(
+    /// Opens the next section at buffer length `len`. The callback must zero-pad
+    /// to the requested absolute length. A failed growth leaves the cursor unchanged.
+    pub fn start_with(
         &mut self,
         len: usize,
         index: usize,
@@ -615,15 +595,6 @@ impl<const N: usize> SectionTableWriter<N> {
         Ok(start)
     }
 
-    /// Records section `index`'s exact byte length after writing its payload.
-    #[inline]
-    pub fn end_section(&mut self, out: &[u8], index: usize) -> Option<()> {
-        match self.try_end_section(out, index) {
-            Ok(()) => Some(()),
-            Err(_) => None,
-        }
-    }
-
     /// Closes the active section, including a valid zero-length payload.
     pub fn try_end_section(
         &mut self,
@@ -644,15 +615,6 @@ impl<const N: usize> SectionTableWriter<N> {
         Ok(())
     }
 
-    /// Patches the `(offset, len)` descriptors into the header reserved at `begin`.
-    /// On failure discard the unfinished container. Use [`Self::try_finish`] for diagnostics.
-    pub fn finish<A: core::alloc::Allocator>(self, out: &mut blaze_own::Vec<u8, A>) {
-        let base = self.base;
-        if self.try_finish(out).is_err() {
-            out.truncate(base);
-        }
-    }
-
     /// Checks completion, exact payload extent, header and padding before returning success.
     pub fn try_finish(
         self,
@@ -666,7 +628,7 @@ impl<const N: usize> SectionTableWriter<N> {
         if out.len() != end {
             return Err(SectionWriteError::BufferLength { expected: end, actual: out.len() });
         }
-        // begin reserved the entire header and every subsequent end is at least that large.
+        // begin_with reserved the entire header and every subsequent end is at least that large.
         let container = out.get_mut(self.base..).ok_or(SectionWriteError::Overflow)?;
         SectionTableView::<N>::open_with(container, &self.magic, |i, _| self.ranges.get(i).copied())
             .map_err(SectionWriteError::InvalidFrame)?;
@@ -690,6 +652,28 @@ mod tests {
     use crate::tests::{must_err, must_ok, must_some};
     use crate::{BlockKind, Builder, Full, builder::Variadic, func::Conv};
     use blaze_own::testing::TestHeap;
+
+    #[test]
+    fn section_growth_errors_preserve_cause_and_cursor() {
+        let failure = blaze_own::AllocFailure::Refused {
+            what: "section bytes",
+            layout: core::alloc::Layout::new::<u8>(),
+        };
+        let mut bytes = [0u8; 64];
+        let magic = b"sections";
+        let refused = SectionTableWriter::<2>::begin_with(0, &mut bytes, magic, |_, _| Err(failure));
+        assert_eq!(must_err(refused), SectionWriteError::Allocation(failure));
+        let mut writer = must_ok(SectionTableWriter::<2>::begin_with(0, &mut bytes, magic, |buf, end| {
+            assert_eq!(end, 48);
+            Ok(must_some(buf.get_mut(..end)))
+        }));
+        must_ok(writer.start_with(48, 0, |_| Ok(())));
+        must_ok(writer.try_end_section(must_some(bytes.get(..49)), 0));
+        assert_eq!(writer.start_with(49, 1, |_| Err(failure)), Err(SectionWriteError::Allocation(failure)));
+        assert_eq!(writer.start_with(49, 1, |_| Ok(())), Ok(64));
+        must_ok(writer.try_end_section(&bytes, 1));
+        must_ok(writer.try_finish(&mut bytes));
+    }
 
     #[test]
     fn section_writer_requires_ordered_complete_sections() {

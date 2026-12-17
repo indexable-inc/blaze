@@ -25,7 +25,7 @@
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Set, SetOpts};
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 use crate::{GuardedVec, guard_filled, scratch_vec};
 
 use crate::{
@@ -275,7 +275,7 @@ pub fn defunctionalize_auto<A: Allocator + Copy>(
             }
         }
     }
-    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), alloc, grant)?;
+    let index = TraceIndex::new(&view, &calls, to_idx(max_targets.max(1)), grant)?;
     let mut sites = scratch_vec(calls.len(), grant);
     for &(call_inst, sig, fp) in calls.iter() {
         let candidates = index.targets(fp).ok_or(SimplifyError::Refused {
@@ -324,11 +324,10 @@ impl<'s> TraceIndex<'s> {
         self.refs.get(self.ranges.get(to_idx(node))?.clone())
     }
 
-    fn new<A: Allocator + Copy>(
+    fn new(
         view: &View<'_>,
         calls: &[(u32, SigId, u32)],
         cap: usize,
-        alloc: A,
         grant: Alloc<'s>,
     ) -> Result<Self, SimplifyError> {
         let invalid = || SimplifyError::Refused { inst: 0, what: "invalid defunc trace graph" };
@@ -388,7 +387,10 @@ impl<'s> TraceIndex<'s> {
             let end = to_idx(*offsets.get(n.checked_add(1)?)?);
             edges.get(start..end)
         };
-        let order = crate::lto::tarjan_sccs(values.len(), &offsets, &edges, alloc);
+        let order = LinearGuard::new(
+            crate::lto::tarjan_sccs(values.len(), &offsets, &edges, grant),
+            |order| order.drop_with(grant),
+        );
         let mut component = guard_filled(values.len(), NONE, grant);
         let mut seen = guard_filled(view.refs.len(), NONE, grant);
         ranges.resize(values.len(), 0..0);

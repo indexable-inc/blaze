@@ -20,6 +20,7 @@ use blaze_lir::{
     func::{FnAttrs, Inline, ParamKind, SigId, SigRec},
     inline::InlinePolicy,
     op::{Word, walk},
+    persist::{SectionTableWriter, SectionWriteError},
     pgo::{PgoRecordError, PgoSiteTable},
     simplify::SimplifyError,
     verify_in,
@@ -1099,14 +1100,70 @@ pub(super) fn encode_built_lir_checked_into<'d, A: Allocator, B: Allocator>(
     })
 }
 
+// ByteSink callbacks cannot return errors. Keep the first failed growth and
+// check it before closing the section, even if the codec also refused a row.
+struct SectionPayload<'a, B: Allocator> {
+    out: &'a mut Vec<u8, B>,
+    status: Result<(), blaze_own::AllocFailure>,
+}
+
+impl<B: Allocator> codec::ByteSink for SectionPayload<'_, B> {
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if self.status.is_ok() {
+            self.status = self.out.try_extend_from_slice(bytes);
+        }
+    }
+}
+
+fn write_section<B: Allocator>(
+    writer: &mut SectionTableWriter<BUILT_LIR_SECTIONS>,
+    out: &mut Vec<u8, B>,
+    index: usize,
+    write: impl FnOnce(&mut SectionPayload<'_, B>) -> Option<()>,
+) -> Result<(), SectionWriteError> {
+    writer.start_with(out.len(), index, |start| {
+        out.try_reserve_exact(start - out.len())?;
+        out.resize(start, 0);
+        Ok(())
+    })?;
+    let mut payload = SectionPayload { out: &mut *out, status: Ok(()) };
+    let encoded = write(&mut payload);
+    payload.status.map_err(SectionWriteError::Allocation)?;
+    encoded.ok_or(SectionWriteError::Payload { index })?;
+    writer.try_end_section(out, index)
+}
+
 fn encode_built_lir_sections<A: Allocator, B: Allocator>(
     built: &BuiltLir<A>,
     declared_len: usize,
     scratch: Alloc<'_>,
     out: &mut Vec<u8, B>,
-    write_declared: impl FnOnce(&mut Vec<u8, B>) -> Option<()>,
+    write_declared: impl FnOnce(&mut SectionPayload<'_, B>) -> Option<()>,
 ) -> Option<()> {
     out.clear();
+    // The CLI-facing callbacks expose only success or failure.
+    match try_encode_built_lir_sections(built, declared_len, scratch, out, write_declared) {
+        Ok(()) => Some(()),
+        Err(_) => {
+            out.clear();
+            None
+        }
+    }
+}
+
+fn try_encode_built_lir_sections<A: Allocator, B: Allocator>(
+    built: &BuiltLir<A>,
+    declared_len: usize,
+    scratch: Alloc<'_>,
+    out: &mut Vec<u8, B>,
+    write_declared: impl FnOnce(&mut SectionPayload<'_, B>) -> Option<()>,
+) -> Result<(), SectionWriteError> {
+    use codec::ByteSink;
+
     let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
     let est = blaze_lir::persist::section_header_len(BUILT_LIR_SECTIONS)
         .saturating_add(160)
@@ -1119,65 +1176,42 @@ fn encode_built_lir_sections<A: Allocator, B: Allocator>(
         .saturating_add(built.traps.len().saturating_mul(112))
         .saturating_add(built.c_text.len())
         .saturating_add(declared_len.saturating_mul(48));
-    out.reserve(est);
+    out.try_reserve(est).map_err(SectionWriteError::Allocation)?;
 
-    let mut w = blaze_lir::persist::SectionTableWriter::<BUILT_LIR_SECTIONS>::begin(
+    let mut w = SectionTableWriter::<BUILT_LIR_SECTIONS>::begin_with(
+        out.len(),
         out,
         BUILT_LIR_CACHE_MAGIC,
+        |out, end| {
+            out.try_reserve_exact(end - out.len())?;
+            out.resize(end, 0);
+            Ok(out.as_mut_slice())
+        },
     )?;
 
-    // Section 0: persisted LIR function (`blaze_lir::persist` — 16B aligned).
-    w.start_section(out, SEC_FUNC)?;
-    out.extend_from_slice(func_bytes.as_slice());
-    w.end_section(out, SEC_FUNC)?;
-
-    // Section 1: funcs table.
-    w.start_section(out, SEC_FUNCS)?;
-    codec::put_funcs(out, built.funcs.as_slice())?;
-    w.end_section(out, SEC_FUNCS)?;
-
-    // Section 2: statics table.
-    w.start_section(out, SEC_STATICS)?;
-    codec::put_items(out, built.statics.as_slice())?;
-    w.end_section(out, SEC_STATICS)?;
-
-    // Section 3: c_statics table.
-    w.start_section(out, SEC_C_STATICS)?;
-    codec::put_c_statics(out, built.c_statics.as_slice())?;
-    w.end_section(out, SEC_C_STATICS)?;
-
-    // Section 4: vtables table.
-    w.start_section(out, SEC_VTABLES)?;
-    codec::put_symbols(out, built.vtables.as_slice())?;
-    w.end_section(out, SEC_VTABLES)?;
-
-    // Section 5: vtable_data table.
-    w.start_section(out, SEC_VTABLE_DATA)?;
-    codec::put_vtable_data(out, built.vtable_data.as_slice())?;
-    w.end_section(out, SEC_VTABLE_DATA)?;
-
-    // Section 6: tls table.
-    w.start_section(out, SEC_TLS)?;
-    codec::put_items(out, built.tls.as_slice())?;
-    w.end_section(out, SEC_TLS)?;
-
-    // Section 7: traps table.
-    w.start_section(out, SEC_TRAPS)?;
-    write_traps(built.traps.as_slice(), |bytes| out.extend_from_slice(bytes))?;
-    w.end_section(out, SEC_TRAPS)?;
-
-    // Section 8: c_text raw bytes (no extra length prefix; section descriptor carries exact len).
-    w.start_section(out, SEC_C_TEXT)?;
-    out.extend_from_slice(built.c_text.as_slice());
-    w.end_section(out, SEC_C_TEXT)?;
-
-    // Section 9: declared rows.
-    w.start_section(out, SEC_DECLARED)?;
-    write_declared(out)?;
-    w.end_section(out, SEC_DECLARED)?;
-
-    w.finish(out);
-    Some(())
+    write_section(&mut w, out, SEC_FUNC, |bytes| {
+        bytes.extend_from_slice(func_bytes.as_slice());
+        Some(())
+    })?;
+    write_section(&mut w, out, SEC_FUNCS, |bytes| codec::put_funcs(bytes, built.funcs.as_slice()))?;
+    write_section(&mut w, out, SEC_STATICS, |bytes| codec::put_items(bytes, built.statics.as_slice()))?;
+    write_section(&mut w, out, SEC_C_STATICS, |bytes| {
+        codec::put_c_statics(bytes, built.c_statics.as_slice())
+    })?;
+    write_section(&mut w, out, SEC_VTABLES, |bytes| codec::put_symbols(bytes, built.vtables.as_slice()))?;
+    write_section(&mut w, out, SEC_VTABLE_DATA, |bytes| {
+        codec::put_vtable_data(bytes, built.vtable_data.as_slice())
+    })?;
+    write_section(&mut w, out, SEC_TLS, |bytes| codec::put_items(bytes, built.tls.as_slice()))?;
+    write_section(&mut w, out, SEC_TRAPS, |bytes| {
+        write_traps(built.traps.as_slice(), |chunk| bytes.extend_from_slice(chunk))
+    })?;
+    write_section(&mut w, out, SEC_C_TEXT, |bytes| {
+        bytes.extend_from_slice(built.c_text.as_slice());
+        Some(())
+    })?;
+    write_section(&mut w, out, SEC_DECLARED, write_declared)?;
+    w.try_finish(out)
 }
 
 pub fn encode_built_lir(
@@ -2493,6 +2527,12 @@ mod tests {
         let mut declared: Vec<DeclaredRow, SharedAlloc<'static>> = Vec::new_in(shared);
         declared.push((ItemKey(0x5566_7788), decl_name));
         let encoded = crate::must_some(encode_built_lir(&built, declared.as_slice(), shared), "encode_built_lir succeeds");
+        let mut partial = Vec::new_in(shared);
+        assert_eq!(
+            super::encode_built_lir_checked_into(&built, 1, |_| None, alloc, &mut partial),
+            None,
+        );
+        assert!(partial.is_empty());
         // Exercise every metadata section, including C names, weak statics and trap subjects.
         let symbol = Symbol::of_name("callee_a");
         let memory = crate::must_some(hash_built_lir_for_dedup(&built, symbol, true, false, &[], None, alloc), "hash in-memory body");

@@ -963,16 +963,17 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
     let skipped = core::cell::Cell::new(0u32);
 
     blaze_sim::check(Config::cases(300), |tape: &Tape| {
-        let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, alloc)
+        let program = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, alloc)
             .map_err(|why| Broke::Harness(format!("build: {why:?}")))?;
-        let view = func.view();
+        let view = program.func().view();
+        let args = program.args();
         let v = verify(view).map_err(|why| Broke::Harness(format!("verify: {why:?}")))?;
-        let Ok(Outcome::Returned(vals)) = eval::run_in(view, &args, FUEL, alloc) else { return Ok(()) };
+        let Ok(Outcome::Returned(vals)) = eval::run_in(view, args, FUEL, alloc) else { return Ok(()) };
         let [Val::Int(n)] = vals.as_slice() else { return Ok(()) };
         let want = low_u64(*n);
         let garbage = tape.next_u64("garbage above arg widths");
         let mut regs = [0u64; 4];
-        for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
+        for (at, (inst, arg)) in view.params(Block(0)).zip(args).enumerate() {
             let Val::Int(bits) = *arg else { return Ok(()) };
             let inst_u32 = must_ok_msg(u32::try_from(inst), "inst fits u32");
             let width = view.ty(Value(inst_u32)).bits(64);

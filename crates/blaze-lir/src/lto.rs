@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::alloc::Allocator;
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
-use blaze_own::{Alloc, Erased, SharedAlloc, Vec as OwnVec, cap};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, SharedAlloc, Vec as OwnVec, cap};
 use crate::{GuardedVec, guard_vec, guard_filled, scratch_vec};
 
 use crate::{
@@ -168,14 +168,22 @@ pub struct TierUpCandidate {
 }
 
 /// Compressed strongly connected components in reverse topological (callees-first) order.
-pub struct SccOrder<A: Allocator> {
+pub struct SccOrder {
     /// Flat node indices (`0..n`), grouped by SCC.
-    pub nodes: OwnVec<u32, A>,
+    pub nodes: cap::Vec<u32>,
     /// CSR offsets into `nodes`: SCC `k` is `nodes[offsets[k]..offsets[k + 1]]`.
-    pub offsets: OwnVec<u32, A>,
+    pub offsets: cap::Vec<u32>,
 }
 
-impl<A: Allocator> SccOrder<A> {
+impl DropWith<Alloc<'_>> for SccOrder {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.nodes.drop_with(alloc);
+        self.offsets.drop_with(alloc);
+    }
+}
+
+impl SccOrder {
     #[inline]
     pub fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
@@ -200,24 +208,25 @@ impl<A: Allocator> SccOrder<A> {
 /// Emits components in **reverse topological order** (sink/leaf SCCs first, root callers last),
 /// with nodes inside each SCC sorted ascending by node index. Invalid CSR input returns
 /// an empty order with no offsets (a valid empty graph has a single zero offset).
-pub fn tarjan_sccs<A: Allocator + Copy>(
+/// Release both columns with `order.drop_with(alloc)` before the allocator expires.
+pub fn tarjan_sccs(
     node_count: usize,
     adj_offsets: &[u32],
     adj: &[u32],
-    alloc: A,
-) -> SccOrder<A> {
+    alloc: Alloc<'_>,
+) -> SccOrder {
     checked_sccs(node_count, adj_offsets, adj, alloc).unwrap_or_else(|| SccOrder {
-        nodes: OwnVec::new_in(alloc),
-        offsets: OwnVec::new_in(alloc),
+        nodes: cap::Vec::new(),
+        offsets: cap::Vec::new(),
     })
 }
 
-fn checked_sccs<A: Allocator + Copy>(
+fn checked_sccs(
     node_count: usize,
     adj_offsets: &[u32],
     adj: &[u32],
-    alloc: A,
-) -> Option<SccOrder<A>> {
+    scratch: Alloc<'_>,
+) -> Option<SccOrder> {
     const UNVISITED: u32 = u32::MAX;
     u32::try_from(node_count).ok()?;
     if adj_offsets.len() != node_count.checked_add(1)?
@@ -227,8 +236,6 @@ fn checked_sccs<A: Allocator + Copy>(
         return None;
     }
     core::alloc::Layout::array::<Frame>(node_count).ok()?;
-    let arena = Erased::new(alloc);
-    let scratch = arena.handle();
     let mut index = scratch_vec(node_count, scratch);
     index.resize(node_count, UNVISITED);
     let mut lowlink = scratch_vec(node_count, scratch);
@@ -243,8 +250,8 @@ fn checked_sccs<A: Allocator + Copy>(
     }
     let mut dfs: GuardedVec<'_, Frame> = scratch_vec(node_count, scratch);
 
-    let mut out_nodes: OwnVec<u32, A> = OwnVec::with_capacity_in(node_count, alloc);
-    let mut out_offsets: OwnVec<u32, A> = OwnVec::with_capacity_in(adj_offsets.len(), alloc);
+    let mut out_nodes = scratch_vec(node_count, scratch);
+    let mut out_offsets = scratch_vec(adj_offsets.len(), scratch);
     out_offsets.push(0);
 
     let mut next_index = 0u32;
@@ -308,7 +315,7 @@ fn checked_sccs<A: Allocator + Copy>(
         }
     }
 
-    Some(SccOrder { nodes: out_nodes, offsets: out_offsets })
+    Some(SccOrder { nodes: out_nodes.into_inner(), offsets: out_offsets.into_inner() })
 }
 
 /// Internal `Bodies` overlay that serves the module's latest optimized `Func`s for intra-module
@@ -1026,8 +1033,9 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
     let (adj_offsets, adj) = build_module_call_graph(module, &id_to_index, external, alloc, scratch)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
-    let sccs = checked_sccs(n, &adj_offsets, &adj, alloc)
+    let sccs = checked_sccs(n, &adj_offsets, &adj, scratch)
         .ok_or(SimplifyError::Refused { inst: 0, what: "invalid LTO call graph" })?;
+    let sccs = LinearGuard::new(sccs, move |order| order.drop_with(scratch));
     let mut node_scc: GuardedVec<'_, u32> = guard_filled(n, 0u32, scratch);
     for scc_idx in 0..sccs.len() {
         let scc_u32 = u32_of(scc_idx);
@@ -1521,24 +1529,24 @@ impl<A: Allocator> Bodies for SelfImpModuleBodies<'_, A> {
 
 /// Deterministic `#![no_std]` binary max-heap for Kahn DAG ready queues (`(priority, Reverse(id))`),
 /// shared across `blaze-lir`, `blaze-ladder`, and `blaze-cli` (Rule 30: one-concept-one-home).
-pub struct DagReadyHeap<A: Allocator> {
+/// Use the same backing allocator for construction, every push, and teardown.
+pub struct DagReadyHeap {
     entries: cap::Vec<(u64, u32)>,
-    arena: Erased<A>,
 }
 
-impl<A: Allocator> Drop for DagReadyHeap<A> {
-    fn drop(&mut self) {
-        with alloc = self.arena.handle() { self.entries.clear_and_free() }
+impl DropWith<Alloc<'_>> for DagReadyHeap {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.entries.drop_with(alloc);
     }
 }
 
-impl<A: Allocator> DagReadyHeap<A> {
-    pub fn with_capacity_in(cap: usize, alloc: A) -> Self {
+impl DagReadyHeap {
+    pub fn with_capacity(cap: usize, alloc: Alloc<'_>) -> Self {
         // A caller's capacity hint alone must not trigger a huge allocation.
         let initial = cap.min(65536 / core::mem::size_of::<(u64, u32)>());
-        let arena = Erased::new(alloc);
-        let entries = with alloc = arena.handle() { cap::Vec::with_capacity(initial) };
-        Self { entries, arena }
+        let entries = with alloc = alloc { cap::Vec::with_capacity(initial) };
+        Self { entries }
     }
 
     #[inline]
@@ -1561,9 +1569,9 @@ impl<A: Allocator> DagReadyHeap<A> {
         a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
     }
 
-    pub fn push(&mut self, priority: u64, id: u32) {
+    pub fn push(&mut self, priority: u64, id: u32, alloc: Alloc<'_>) {
         let mut idx = self.entries.len();
-        with alloc = self.arena.handle() { self.entries.push((priority, id)) }
+        with alloc = alloc { self.entries.push((priority, id)) }
         while idx > 0 {
             let parent = (idx - 1) / 2;
             if self.entries.get(parent).is_some_and(|&p| Self::higher((priority, id), p)) {
@@ -1675,11 +1683,14 @@ where
     if remaining.as_slice() != deps_count {
         return Err(SimplifyError::Refused { inst: 0, what: "inconsistent LTO DAG dependency counts" });
     }
-    let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+    let mut ready = LinearGuard::new(
+        DagReadyHeap::with_capacity(node_count, scratch),
+        move |heap| heap.drop_with(scratch),
+    );
     for (u, &deg) in deps_count.iter().enumerate() {
         if deg == 0 {
             let prio = priorities.get(u).copied().unwrap_or(0);
-            ready.push(prio, u32_of(u));
+            ready.push(prio, u32_of(u), scratch);
         }
     }
     let mut slots: GuardedVec<'_, Option<T>> = scratch_vec(node_count, scratch);
@@ -1706,7 +1717,7 @@ where
             *rem = rem.checked_sub(1).ok_or_else(invalid)?;
             if *rem == 0 {
                 let prio = *priorities.get(v).ok_or_else(invalid)?;
-                ready.push(prio, v_u32);
+                ready.push(prio, v_u32, scratch);
             }
         }
     }
@@ -1964,7 +1975,7 @@ pub fn lto_optimize_module_par<R: LtoRunner>(
 /// worker execution for live worker-utilization telemetry (Rule 16).
 #[expect(clippy::too_many_arguments, reason = "parallel Kahn-DAG ThinLTO over module, external bodies, PGO weights, policy, allocator, runner, and progress watch")]
 pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
-    module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    mut module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
     external: &(dyn Bodies + Sync),
     weights: &(dyn SiteWeights + Sync),
     policy: InlinePolicy,
@@ -1973,7 +1984,7 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
     watch: &dyn LtoNodeWatch,
 ) -> Result<ModuleLto<SharedAlloc<'static>>, SimplifyError> {
     lto_optimize_module_par_with_budget_and_watch(
-        module,
+        &mut module,
         external,
         weights,
         policy,
@@ -1987,9 +1998,10 @@ pub fn lto_optimize_module_par_with_watch<R: LtoRunner>(
 /// Same as [`lto_optimize_module_par_with_watch`], parameterized by target [`RegBudget`] so
 /// loop-bearing callers apply [`plan_reg_pressure_inline`] bit-identically with
 /// [`lto_optimize_module_with_budget`].
+/// The input is scratch storage. Functions transferred to the result leave empty placeholders.
 #[expect(clippy::too_many_arguments, reason = "parallel Kahn-DAG ThinLTO over module, external bodies, PGO weights, policy, reg budget, allocator, runner, and progress watch")]
 pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
-    mut module: OwnVec<ModuleBody<SharedAlloc<'static>>, SharedAlloc<'static>>,
+    module: &mut [ModuleBody<SharedAlloc<'static>>],
     external: &(dyn Bodies + Sync),
     weights: &(dyn SiteWeights + Sync),
     policy: InlinePolicy,
@@ -2008,23 +2020,24 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             simplify_stats: LtoSimplifyStats::default(),
         });
     }
-    let id_to_index = index_module(module.as_slice(), alloc)?;
+    let id_to_index = index_module(module, alloc)?;
 
     let arena = Erased::new(alloc);
     let scratch = arena.handle();
     // Build intra-module call graph (including transitive external callback edges) in CSR form.
-    let (adj_offsets, adj) = build_module_call_graph(module.as_slice(), &id_to_index, external, alloc, scratch)?;
+    let (adj_offsets, adj) = build_module_call_graph(module, &id_to_index, external, alloc, scratch)?;
 
     // Condense call graph into reverse-topological SCCs (callees before callers).
-    let sccs = checked_sccs(n, &adj_offsets, &adj, alloc)
+    let sccs = checked_sccs(n, &adj_offsets, &adj, scratch)
         .ok_or(SimplifyError::Refused { inst: 0, what: "invalid LTO call graph" })?;
+    let sccs = LinearGuard::new(sccs, move |order| order.drop_with(scratch));
     let scc_count = sccs.len();
 
     // Phase 0 + Phase 1 (100% intra-procedural): compute initial summary, run pre-inline
     // `simplify_body_counted` in worker scratch, and refresh summary across all `n` bodies in
     // parallel. If `simplify_body_counted` left the IR identical to input, keep `mb.func` without
     // allocating a duplicate `Func` in `SharedAlloc`.
-    let module_ref = module.as_slice();
+    let module_ref = &*module;
     let pre_results = runner.par_map(
         n,
         alloc,
@@ -2216,7 +2229,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
 
     // Phase 2: dynamic Kahn ready-queue DAG execution across all workers (zero level barriers,
     // full intra-SCC parallelism for giant mutual-recursion SCCs).
-    let module_ref = module.as_slice();
+    let module_ref = &*module;
     let node_scc_ref = node_scc.as_slice();
     let phase1_ref = phase1_summaries.as_slice();
     let unchanged = unchanged.as_slice();
@@ -2408,12 +2421,8 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
 
     let mut total_inlined_bodies = 0usize;
     let mut out_bodies: OwnVec<OptimizedBody<SharedAlloc<'static>>, SharedAlloc<'static>> = OwnVec::with_capacity_in(n, alloc);
-    let mut mod_iter = module.into_iter();
     let mut dag_iter = dag_results.into_iter();
-    for idx in 0..n {
-        let Some(mb) = mod_iter.next() else {
-            return Err(SimplifyError::Refused { inst: 0, what: "module length mismatch" });
-        };
+    for (idx, mb) in module.iter_mut().enumerate() {
         let Some(task_res) = dag_iter.next() else {
             return Err(SimplifyError::Refused { inst: 0, what: "DAG output length mismatch" });
         };
@@ -2422,7 +2431,10 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
         };
         simplify_stats.add_assign(done.stats);
         total_inlined_bodies += done.read.len();
-        let final_func = done.func.unwrap_or(mb.func);
+        let final_func = done.func.unwrap_or_else(|| {
+            let empty = Func::new_in(mb.func.head, alloc);
+            core::mem::replace(&mut mb.func, empty)
+        });
         let prev_summary = prev_summaries.get(idx).copied().ok_or(SimplifyError::Refused {
             inst: 0, what: "missing LTO phase summary",
         })?;
@@ -4768,6 +4780,7 @@ pub(crate) fn for_eval<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Func<A>
 
 #[cfg(test)]
 mod tests {
+    use blaze_own::{DropWith, LinearGuard};
     use super::{
         Alloc, AllocRole, Bodies, BodyId, DagOutputs, DagReadyHeap, FixedState, FnAttrs, FnSummary,
         Func, HeapFwdCallRole, HeapSymbol, IndirectSiteEntry, InlinePolicy, LtoRunner, Map, MapOpts,
@@ -6122,11 +6135,15 @@ mod tests {
     #[test]
     fn dag_ready_heap_and_run_dag_sequential_respect_priority_and_detect_cycles() {
         let shared = blaze_own::testing::heap().shared();
-        let mut heap = DagReadyHeap::with_capacity_in(8, shared);
-        heap.push(10, 3);
-        heap.push(50, 1);
-        heap.push(50, 0);
-        heap.push(25, 2);
+        let scratch = shared.local();
+        let mut heap = LinearGuard::new(
+            DagReadyHeap::with_capacity(1, scratch),
+            move |heap| heap.drop_with(scratch),
+        );
+        heap.push(10, 3, scratch);
+        heap.push(50, 1, scratch);
+        heap.push(50, 0, scratch);
+        heap.push(25, 2, scratch);
         assert_eq!(heap.pop(), Some((50, 0)));
         assert_eq!(heap.pop(), Some((50, 1)));
         assert_eq!(heap.pop(), Some((25, 2)));
@@ -6342,10 +6359,13 @@ mod tests {
             {
                 let scratch = out_alloc.local();
                 let mut remaining = guard_vec(with alloc = scratch { cap::Vec::from_slice(deps_count) }, scratch);
-                let mut ready = DagReadyHeap::with_capacity_in(node_count, out_alloc);
+                let mut ready = LinearGuard::new(
+                    DagReadyHeap::with_capacity(node_count, scratch),
+                    move |heap| heap.drop_with(scratch),
+                );
                 for (u, &deg) in deps_count.iter().enumerate() {
                     if deg == 0 {
-                        ready.push(priorities[u], u32_of(u));
+                        ready.push(priorities[u], u32_of(u), scratch);
                     }
                 }
                 let mut slots = scratch_vec(node_count, scratch);
@@ -6367,7 +6387,7 @@ mod tests {
                         let v = to_idx(v_u32);
                         remaining[v] -= 1;
                         if remaining[v] == 0 {
-                            ready.push(priorities[v], v_u32);
+                            ready.push(priorities[v], v_u32, scratch);
                         }
                     }
                 }

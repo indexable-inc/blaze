@@ -36,7 +36,7 @@ fn transmute_unchecked_reads_by_layout() {
     w.konst("ARR", "u32", "transmute_unchecked::<[u8; 4], u32>([1, 2, 3, 4])");
     w.konst("ARR_CONTROL", "u32", "transmute::<[u8; 4], u32>([1, 2, 3, 4])");
     w.konst("BITS", "u32", "bits(1.0)");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "ARR"), Ok(0x0403_0201), "the bytes read back as the target type");
     assert_eq!(eval_int(&mut w, "ARR_CONTROL"), Ok(0x0403_0201), "the control: `transmute` gives the same");
     assert_eq!(eval_int(&mut w, "BITS"), Ok(u128::from(1f32.to_bits())), "through a `const fn`");
@@ -50,7 +50,7 @@ fn nan_bits_are_deterministic_after_arithmetic_and_conversion() {
     w.konst("SUM", "u32", "transmute::<f32, u32>(N + 1.0f32)");
     w.konst("WIDE", "u64", "transmute::<f64, u64>(N as f64)");
     w.konst("DIV", "u64", "transmute::<f64, u64>(0.0f64 / 0.0f64)");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "SAME"), Ok(0xffc0_0123));
     assert_eq!(eval_int(&mut w, "SUM"), Ok(0x7fc0_0000));
     for name in ["WIDE", "DIV"] {
@@ -65,7 +65,7 @@ fn transmute_unchecked_checks_as_transmute() {
     let mut w = world_unchecked();
     w.konst("TS", "u16", "transmute_unchecked::<u8, u16>(1)");
     w.konst("IB", "bool", "transmute_unchecked::<u8, bool>(2)");
-    w.build();
+    w.assert_build();
     assert_eq!(refusal(&mut w, "TS"), alloc::format!("{:?}", Refusal::TransmuteSize { from: 1, to: 2 }));
     assert_eq!(refusal(&mut w, "IB"), alloc::format!("{:?}", Refusal::InvalidBool { value: 2 }));
 }
@@ -79,7 +79,7 @@ fn transmute_checks_aggregate_fields_before_returning() -> Result<(), crate::Con
     w.konst("FALSE", "[bool; 1]", "transmute::<[u8; 1], [bool; 1]>([0])");
     w.konst("TRUE", "[bool; 1]", "transmute::<[u8; 1], [bool; 1]>([1])");
     w.konst("PAIR", "(bool, u8)", "transmute_unchecked::<(u8, u8), (bool, u8)>((1, 42))");
-    w.build();
+    w.assert_build();
 
     for name in ["BAD_ARRAY", "BAD_PAIR"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
@@ -100,7 +100,7 @@ fn transmute_skips_padding_but_checks_struct_fields() -> Result<(), crate::Const
     w.konst("BAD", "Target", "transmute::<Source, Target>(Source { a: 2, b: 42 })");
     w.konst("SURROGATE", "Letter", "transmute::<u32, Letter>(0xd800)");
     w.konst("BYTES", "[u8; 4]", "transmute::<Source, [u8; 4]>(Source { a: 1, b: 42 })");
-    w.build();
+    w.assert_build();
 
     assert_eq!(&w.eval("PAD")?.data.allocs[0].bytes[..3], &[42, 0, 1]);
     assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
@@ -116,7 +116,7 @@ fn transmute_checks_explicit_tags_and_only_the_active_payload() -> Result<(), cr
     w.konst("BAD_TAG", "E", "transmute::<[u8; 2], E>([0, 1])");
     w.konst("BAD_PAYLOAD", "E", "transmute::<[u8; 2], E>([5, 2])");
     w.konst("GOOD", "E", "transmute::<[u8; 2], E>([6, 2])");
-    w.build();
+    w.assert_build();
 
     assert_eq!(w.eval("BAD_TAG").err().map(|e| e.refusal), Some(Refusal::InvalidTag { bits: 0 }));
     assert_eq!(w.eval("BAD_PAYLOAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
@@ -136,7 +136,7 @@ fn niche_tags_select_the_payload_before_validating_it() -> Result<(), crate::Con
     w.konst("BAD", "MaybeFlag", "transmute::<u8, MaybeFlag>(3)");
     w.konst("EMPTY", "MaybeRef", "transmute::<usize, MaybeRef>(0)");
     w.konst("BORROWED", "MaybeRef", "transmute::<&u8, MaybeRef>(&1u8)");
-    w.build();
+    w.assert_build();
 
     assert_eq!(eval_int(&mut w, "ABSENT"), Ok(2));
     assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 3 }));
@@ -155,7 +155,7 @@ fn transmute_checks_pointer_data_and_metadata_separately() -> Result<(), crate::
     w.konst("BAD_LEN", "&[u8]", "transmute::<(&u8, &u8), &[u8]>((&1u8, &2u8))");
     w.konst("BAD_RAW_LEN", "*const [u8]", "transmute::<(&u8, &u8), *const [u8]>((&1u8, &2u8))");
     w.konst("WIDE", "&[u8]", r#"transmute::<&str, &[u8]>("ok")"#);
-    w.build();
+    w.assert_build();
 
     for name in ["NULL", "NULL_FN", "NULL_WIDE"] {
         assert!(matches!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidRange { value: 0, .. })), "{name}");
@@ -185,7 +185,7 @@ fn function_pointers_require_function_provenance() -> Result<(), crate::ConstErr
         let _f = unsafe { *(&raw const ptr as *const fn()) };
         7
     }");
-    w.build();
+    w.assert_build();
 
     for name in ["INTEGER", "LOAD_INTEGER"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::IntAsPointer), "{name}");
@@ -206,7 +206,7 @@ fn mutual_static_field_addresses_need_no_initializer_reads() -> Result<(), crate
     let a = w.stat("A", "S", "S { n: 1, p: &B.n }");
     let b = w.stat("B", "S", "S { n: 2, p: &A.n }");
     w.konst("BAD", "&bool", "transmute::<&u8, &bool>(&B.n)");
-    w.build();
+    w.assert_build();
 
     for (name, target) in [("A", b), ("B", a)] {
         let root = &w.eval(name)?.data.allocs[0];
@@ -228,7 +228,7 @@ fn reading_an_immutable_static_does_not_force_revalidation_on_reborrow() -> Resu
     w.strukt("Buffer", &[("data", "[u8; 4096]"), ("cell", "UnsafeCell")]);
     w.stat("BUFFER", "Buffer", "Buffer { data: [1u8; 4096], cell: UnsafeCell { value: 0 } }");
     w.konst("RECHECK", "&Buffer", "{ let _x = BUFFER.data[0]; &BUFFER }");
-    w.build();
+    w.assert_build();
     let key = w.eval("BIG")?.key;
     assert!(w.eval("BUFFER")?.data.allocs[0].mutable);
     // Enough for the read and borrow, too little to validate every element again.
@@ -250,7 +250,7 @@ fn safe_references_validate_the_referent_even_when_discarded() {
     w.konst("CHAR", "u8", "{ let _r = transmute::<&u32, &char>(&0xd800u32); 7 }");
     w.konst("GOOD", "u8", "{ let _r = transmute::<&u8, &bool>(&1u8); 7 }");
     w.konst("RAW", "u8", "{ let _p = transmute::<&u8, *const bool>(&2u8); 7 }");
-    w.build();
+    w.assert_build();
 
     for name in ["BAD", "FIELD"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
@@ -273,7 +273,7 @@ fn aliases_of_one_address_are_checked_at_each_type_and_length() {
         let _pair = transmute::<((&[u8; 2], usize), (&[u8; 2], usize)), (&[bool], &[bool])>(((&a, 1), (&a, 2)));
         7
     }");
-    w.build();
+    w.assert_build();
 
     for name in ["TYPES", "LENGTHS"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
@@ -295,7 +295,7 @@ fn shared_borrows_stop_at_unsafe_cell_but_mutable_borrows_and_values_do_not() {
         7
     }");
     w.konst("DIRECT", "UnsafeCell", "transmute::<u8, UnsafeCell>(2)");
-    w.build();
+    w.assert_build();
 
     assert_eq!(eval_int(&mut w, "SHARED"), Ok(7));
     for name in ["SIBLING", "MUT", "BOTH", "DIRECT"] {
@@ -316,7 +316,7 @@ fn wide_references_validate_elements_and_utf8_through_dst_tails() -> Result<(), 
     w.konst("PTR", "&str", "transmute::<(& &u8, usize), &str>((& &1u8, 8))");
     w.konst("UNINIT", "u8", "{ let mut b: u8; let _s = transmute::<(*mut u8, usize), &str>((&raw mut b, 1)); 7 }");
     w.konst("VALID", "&str", "transmute::<(&[u8; 2], usize), &str>((&[195u8, 169], 2))");
-    w.build();
+    w.assert_build();
 
     for name in ["SLICE", "FLAGS", "TUPLE"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }), "{name}");
@@ -339,7 +339,7 @@ fn integer_addresses_do_not_make_uninhabited_zero_sized_referents_valid() -> Res
     w.konst("EMPTY", "&[bool]", "transmute::<(usize, usize), &[bool]>((1, 0))");
     w.konst("ARRAY", "&[bool; 0]", "transmute::<usize, &[bool; 0]>(1)");
     w.konst("UNIT", "&()", "transmute::<usize, &()>(1)");
-    w.build();
+    w.assert_build();
 
     for name in ["NEVER", "ONE", "SLICE"] {
         assert_eq!(w.eval(name).err().map(|e| e.refusal), Some(Refusal::Unreachable), "{name}");
@@ -356,7 +356,7 @@ fn zero_sized_arrays_need_a_valid_element_only_when_nonempty() -> Result<(), cra
     w.konst("EMPTY", "[!; 0]", "transmute::<(), [!; 0]>(())");
     w.konst("ONE", "[!; 1]", "transmute::<(), [!; 1]>(())");
     w.konst("MANY", "[(); 1000000]", "transmute::<(), [(); 1000000]>(())");
-    w.build();
+    w.assert_build();
 
     w.eval("EMPTY")?;
     assert_eq!(w.eval("ONE").err().map(|e| e.refusal), Some(Refusal::Unreachable));
@@ -370,7 +370,7 @@ fn publishing_an_aggregate_checks_the_copied_bytes() -> Result<(), crate::ConstE
     let mut w = world();
     w.konst("BAD", "[bool; 2]", "{ let a = [1u8, 2]; unsafe { *(&raw const a as *const [bool; 2]) } }");
     w.konst("GOOD", "[bool; 2]", "{ let a = [1u8, 0]; unsafe { *(&raw const a as *const [bool; 2]) } }");
-    w.build();
+    w.assert_build();
 
     assert_eq!(w.eval("BAD").err().map(|e| e.refusal), Some(Refusal::InvalidBool { value: 2 }));
     assert_eq!(w.records(), 0, "no record published");
@@ -476,7 +476,7 @@ fn raw_union_bytes_are_unrestricted_but_scalar_wrappers_are_checked() -> Result<
     let pointer = w.konst("PTR", "NonNull", r#"transmute::<&str, NonNull>("ok")"#);
     let unknown = w.konst("UNKNOWN", "Bounded", "transmute::<&u8, Bounded>(&1u8)");
     let past = w.konst("PAST", "Bounded", "transmute::<usize, Bounded>(43)");
-    w.build();
+    w.assert_build();
     let alloc = blaze_own::testing::heap().alloc();
     let mut ground = PortableTys::new_in(alloc);
     let mut layouts = Layouts::new_in(alloc);

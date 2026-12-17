@@ -26,7 +26,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Alloc, Erased, Vec, cap};
+use blaze_own::{Alloc, Erased, cap};
 use crate::{GuardedVec, guard_vec};
 use blaze_sim::Tape;
 
@@ -507,11 +507,47 @@ const OVERFLOW: [Op; 6] = [
     Op::SmulOverflow,
 ];
 
+/// A generated function paired with arguments allocated by the same allocator.
+pub struct FlatProgram<A: Allocator> {
+    func: Func<A>,
+    args: cap::Vec<Val>,
+}
+
+impl<A: Allocator> FlatProgram<A> {
+    pub fn func(&self) -> &Func<A> {
+        &self.func
+    }
+
+    pub fn args(&self) -> &[Val] {
+        self.args.as_slice()
+    }
+
+    /// Release the arguments and keep the generated function.
+    pub fn into_func(mut self) -> Func<A>
+    where
+        A: Copy,
+    {
+        {
+            let arena = Erased::new(self.func.allocator());
+            with alloc = arena.handle() { self.args.clear_and_free() }
+        }
+        let empty = Func::new_in(self.func.head, *self.func.allocator());
+        core::mem::replace(&mut self.func, empty)
+    }
+}
+
+impl<A: Allocator> Drop for FlatProgram<A> {
+    fn drop(&mut self) {
+        let arena = Erased::new(self.func.allocator());
+        with alloc = arena.handle() { self.args.clear_and_free() }
+    }
+}
+
 /// A random program of `vocab` and the arguments of its run, each its parameter's bits; valid
 /// by construction, so a refusal is the generator's bug. Up to 6 blocks of up to 12
 /// operations, forward edges plus counted self-loops (a counter in a stack slot, run at most 6
 /// times), every value mixed into an accumulator slot the last block returns.
-pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result<(Func<A>, Vec<Val, A>), BuildError> {
+pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result<FlatProgram<A>, BuildError> {
     // Switch terminators draw from stored even in a vocabulary without loads or stores.
     if vocab.ints.is_empty() || vocab.stored.is_empty() || vocab.draws.is_empty()
         || (vocab.draws.contains(&Draw::Binary) && vocab.binary.is_empty())
@@ -568,7 +604,7 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     for at in 0..n {
         loops.push(at > 0 && at + 1 < n && tape.bool("loops"));
     }
-    let mut args: Vec<Val, A> = Vec::with_capacity_in(params.len(), alloc);
+    let mut args = crate::scratch_vec(params.len(), scratch);
     for ty in params.iter() {
         let bits = ty.bits(64);
         let value = tape.u128("argument");
@@ -626,7 +662,18 @@ pub fn flat<A: Allocator + Copy>(tape: &Tape, vocab: &Vocab, alloc: A) -> Result
     if !g.reached.iter().all(|&it| it) {
         return Err(generation_error("a block no edge reaches"));
     }
-    Ok((g.b.finish_checked()?, args))
+    let func = g.b.finish_checked()?;
+    let args = {
+        let out_arena = Erased::new(func.allocator());
+        with alloc = out_arena.handle() {
+            cap::Vec::try_from_slice(args.as_slice()).map_err(|cause| BuildError::Allocation {
+                inst: func.view().len(),
+                table: "flat program arguments",
+                cause,
+            })?
+        }
+    };
+    Ok(FlatProgram { func, args })
 }
 
 // ---------------------------------------------------------------------------------------------

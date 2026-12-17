@@ -27,7 +27,7 @@ fn a_borrowed_unsized_tail_keeps_its_length() {
     w.konst("LEN", "usize", "len(&view(&A).tail)");
     w.konst("LAST", "u8", "{ let r = view(&A); let t = &r.tail; t[2] }");
     w.konst("HEAD", "u16", "{ let s = S { head: 9, next: 1 }; let h = &s.head; *h }");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "LEN"), Ok(3));
     assert_eq!(eval_int(&mut w, "LAST"), Ok(7));
     assert_eq!(eval_int(&mut w, "HEAD"), Ok(9));

@@ -10,7 +10,7 @@ use blaze_typeck::typed_body::{
 };
 use blaze_format::SpanRef;
 use blaze_lir::builder::{FuncSink, LirSink, MemAttrs, Param, Sink, To, Variadic};
-use blaze_lir::coroutine::{self, Panics, Region, Shape, SlotName, StateLayout};
+use blaze_lir::coroutine::{self, OwnedLayout, Panics, Region, Shape, SlotName, StateLayout};
 use blaze_lir::coroutine_machine::{self, MachineShape};
 use blaze_lir::func::{Conv, Ext, FnAttrs, LirTablesView, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind};
 use blaze_lir::{
@@ -1100,7 +1100,7 @@ impl core::error::Error for StageBError {
 /// A sealed machine-level function and, for a coroutine, its drop glue and state layout.
 pub struct VerifiedStageB<A: Allocator> {
     func: VerifiedFunc<A>,
-    coroutine: Option<(VerifiedFunc<A>, StateLayout<A>)>,
+    coroutine: Option<(VerifiedFunc<A>, OwnedLayout<A>)>,
     stats: StageBStats,
 }
 
@@ -1118,18 +1118,19 @@ impl<A: Allocator> VerifiedStageB<A> {
         self.coroutine.as_ref().map(|(glue, _)| glue.verified())
     }
 
-    pub fn state_layout(&self) -> Option<&StateLayout<A>> {
-        self.coroutine.as_ref().map(|(_, layout)| layout)
+    pub fn state_layout(&self) -> Option<&StateLayout> {
+        self.coroutine.as_ref().map(|(_, layout)| layout.layout())
     }
 
     pub fn stats(&self) -> StageBStats {
         self.stats
     }
 
-    pub fn into_parts(self) -> (VerifiedFunc<A>, Option<(VerifiedFunc<A>, StateLayout<A>)>) {
+    /// Extract the functions and release any state layout after its last borrow.
+    pub fn into_parts(self) -> (VerifiedFunc<A>, Option<VerifiedFunc<A>>) {
         // Keep `A` concrete under bootstrap compilers that do not propagate transitive Drop through `VerifiedStageB<A>`.
         let _ = core::any::type_name::<A>();
-        (self.func, self.coroutine)
+        (self.func, self.coroutine.map(|(glue, _)| glue))
     }
 }
 
@@ -1772,7 +1773,7 @@ pub fn lower_lowering_to_b_with_allocator<A: Allocator + Copy>(
                 unresumed: shape.unresumed,
                 grace_max_steps: machine.grace_max_steps,
             }, output).map_err(StageBError::Machine)?;
-            (machine.step, machine.on_cancel, machine.layout)
+            machine.into_parts()
         } else if let Some(region) = plan.region {
             let region = Region {
                 start: region.start,
@@ -1790,14 +1791,15 @@ pub fn lower_lowering_to_b_with_allocator<A: Allocator + Copy>(
                 slot_names.as_slice(),
                 output,
             ).map_err(StageBError::Coroutine)?;
-            (split.poll, split.drop, split.layout)
+            split.into_parts()
         } else {
             let split = coroutine::split_with(func.view(), shape, panics, output)
                 .map_err(StageBError::Coroutine)?;
-            (split.poll, split.drop, split.layout)
+            split.into_parts()
         };
         if let Some((offset, ty)) = plan.expected_tag {
-            if layout.tag_offset != offset || layout.tag_ty != ty {
+            let state = layout.layout();
+            if state.tag_offset != offset || state.tag_ty != ty {
                 return Err(StageBError::CoroutineLayout);
             }
         }

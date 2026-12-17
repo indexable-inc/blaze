@@ -37,7 +37,7 @@ fn needs_drop_follows_the_destructor_rule() {
     w.konst("MD", "bool", "needs_drop::<Md>()");
     w.konst("ARR2", "bool", "needs_drop::<[D; 2]>()");
     w.konst("ARR0", "bool", "needs_drop::<[D; 0]>()");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "U8"), Ok(0), "`u8` has no destructor");
     assert_eq!(eval_int(&mut w, "DD"), Ok(1), "`D: Drop`");
     assert_eq!(eval_int(&mut w, "PAIR"), Ok(1), "a tuple drops each element: `D` needs drop");

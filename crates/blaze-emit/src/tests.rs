@@ -1392,10 +1392,12 @@ fn traps_stop_with_sigtrap() {
 fn machine_agrees(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
     use blaze_sim::Broke;
 
-    let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, Global).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
-    let view = func.view();
+    let program = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, Global)
+        .map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
+    let view = program.func().view();
+    let args = program.args();
     blaze_lir::verify(view).map_err(|why| Broke::Harness(format!("a generated program does not verify: {why}")))?;
-    let reference = eval::run_in(view, &args, FUEL, Global)
+    let reference = eval::run_in(view, args, FUEL, Global)
         .map_err(|why| Broke::Harness(format!("the evaluator refused a generated program: {why}")))?;
     let code = emitted(view, &[])
         .map_err(|why| Broke::Oracle(format!("the emitter refused a program of its subset: {why}\n{}", blaze_lir::print(view))))?;
@@ -1411,7 +1413,7 @@ fn machine_agrees(tape: &blaze_sim::Tape) -> Result<(), blaze_sim::Broke> {
     };
     let garbage = tape.next_u64("garbage above the arguments' widths");
     let mut machine = [0u64; 4];
-    for (at, (inst, arg)) in view.params(Block(0)).zip(&args).enumerate() {
+    for (at, (inst, arg)) in view.params(Block(0)).zip(args).enumerate() {
         let Val::Int(bits) = *arg else { return Err(Broke::Harness("a pointer argument".to_owned())) };
         let width = view.ty(Value(must_ok(u32::try_from(inst)))).bits(64);
         machine[at] = low_u64(bits) | (garbage & !mask(width));

@@ -522,7 +522,7 @@ fn null_niche_uses_one_target_word() -> Result<(), alloc::string::String> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut world = crate::fixture::World::new();
     let key = world.enum_("Option", None, &[("None", &[], None), ("Some", &["&u8"], None)]);
-    world.build();
+    world.assert_build();
     let mut ground = PortableTys::new_in(alloc);
     let type_error = |e: blaze_typeck::CheckError| alloc::format!("{e:?}");
     let ty = ground.intern(PNode::Adt(key, List::EMPTY)).map_err(type_error)?;

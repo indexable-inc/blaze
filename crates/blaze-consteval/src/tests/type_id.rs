@@ -48,7 +48,7 @@ fn type_id_is_the_one_hash_in_a_constant() -> Result<(), alloc::string::String> 
     w.konst("U32", "u128", "transmute::<Tid, u128>(type_id::<u32>())");
     w.konst("PAIR", "u128", "transmute::<Tid, u128>(type_id::<(u8, u32)>())");
     w.konst("SWAPPED", "u128", "transmute::<Tid, u128>(type_id::<(u32, u8)>())");
-    w.build();
+    w.assert_build();
     let [u8_, u32_, pair] = expected()?;
     assert_eq!(eval_int(&mut w, "U8"), Ok(u8_), "the one function's value");
     assert_eq!(eval_int(&mut w, "U8_AGAIN"), Ok(u8_), "one type asked twice");
@@ -97,7 +97,7 @@ fn field_and_variant_names_come_from_the_world() {
         w.konst("NOT_ENUM", "&str", "type_id_variant_name(type_id::<Pair>(), 0)");
         w.konst("PAIR_NAME", "&str", "blaze_type_name_of(type_id::<Pair>())");
         w.konst("B_OFF", "usize", "offset_of::<Pair>(0, 1)");
-        w.build();
+        w.assert_build();
         w
     };
     let text = |w: &mut World, name: &str| -> alloc::vec::Vec<u8> {
@@ -151,7 +151,7 @@ fn a_fn_pointer_type_is_described() {
     w.konst("UNSAFE_C_INPUTS", "usize", "match type_id_function_ptr(type_id::<unsafe extern \"C\" fn(u8, u16) -> u32>()) { OptFnPtr::Some(f) => if f.is_unsafe { match f.abi { Abi::ExternC => match f.inputs { [_, _] => 2, _ => 400 }, Abi::Named(_) | Abi::ExternRust => 100 } } else { 200 }, OptFnPtr::None => 300 }");
     w.konst("RUST_SAFE", "usize", "match type_id_function_ptr(type_id::<fn() -> u8>()) { OptFnPtr::Some(f) => match f.abi { Abi::ExternRust => if f.is_unsafe { 1 } else { 0 }, Abi::Named(_) | Abi::ExternC => 100 }, OptFnPtr::None => 300 }");
     w.konst("LEAF", "usize", "match type_id_function_ptr(type_id::<u64>()) { OptFnPtr::Some(_) => 1, OptFnPtr::None => 0 }");
-    w.build();
+    w.assert_build();
     assert_eq!(eval_int(&mut w, "UNSAFE_C_INPUTS"), Ok(2));
     assert_eq!(eval_int(&mut w, "RUST_SAFE"), Ok(0));
     assert_eq!(eval_int(&mut w, "LEAF"), Ok(0), "not a fn pointer: `None`");
@@ -190,7 +190,7 @@ fn a_type_id_made_by_one_evaluation_is_reflected_on_in_another() -> Result<(), a
     w.konst("U32_SIZE", "usize", "match type_id_size_of(TID_U32) { OptUsize::Some(n) => n, OptUsize::None => 0 }");
     w.konst("F1_OFF", "usize", "field_representing_type_offset(F1)");
     w.konst("FORGED", "usize", "match type_id_size_of(transmute::<u128, Tid>(0x1234)) { OptUsize::Some(n) => n, OptUsize::None => 0 }");
-    w.build();
+    w.assert_build();
     let [_, u32_bits, _] = expected()?;
 
     let held = w.eval("TID_U32").map_err(|e| alloc::format!("{e:?}"))?;
@@ -286,7 +286,7 @@ fn type_id_reflection_intrinsics_and_write_bytes_evaluate() {
     );
     w.konst("INHAB_OK", "u32", "{ assert_inhabited::<Pair>(); assert_zero_valid::<u32>(); 42 }");
     w.konst("INHAB_BAD", "u32", "{ assert_inhabited::<Empty>(); 1 }");
-    w.build();
+    w.assert_build();
 
     assert_eq!(eval_int(&mut w, "PAIR_IS_STRUCT"), Ok(1));
     assert_eq!(eval_int(&mut w, "E_VARIANTS"), Ok(2));

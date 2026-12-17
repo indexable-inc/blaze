@@ -13,7 +13,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec;
+use blaze_own::cap;
 
 use super::{
     SimplifyError,
@@ -43,10 +43,38 @@ pub struct ColdSplitOutput<A: Allocator> {
 /// Output of [`reorder_blocks_rpo`] when the input CFG was not already dominator-ordered.
 #[derive(Debug)]
 pub struct RpoOrderOutput<A: Allocator> {
-    pub func: Func<A>,
-    /// Maps each instruction index in `func` back to its original instruction index in the input
-    /// view (useful for remapping per-callsite tables such as IPRA `call_clobbers`).
-    pub old_inst_of_new: Vec<usize, A>,
+    func: Func<A>,
+    old_inst_of_new: cap::Vec<usize>,
+}
+
+impl<A: Allocator> RpoOrderOutput<A> {
+    pub fn func(&self) -> &Func<A> {
+        &self.func
+    }
+
+    /// Maps each reordered instruction to its index in the input view.
+    pub fn old_inst_of_new(&self) -> &[usize] {
+        self.old_inst_of_new.as_slice()
+    }
+
+    pub fn into_func(mut self) -> Func<A>
+    where
+        A: Copy,
+    {
+        {
+            let arena = blaze_own::Erased::new(self.func.allocator());
+            with alloc = arena.handle() { self.old_inst_of_new.clear_and_free() }
+        }
+        let empty = Func::new_in(self.func.head, *self.func.allocator());
+        core::mem::replace(&mut self.func, empty)
+    }
+}
+
+impl<A: Allocator> Drop for RpoOrderOutput<A> {
+    fn drop(&mut self) {
+        let arena = blaze_own::Erased::new(self.func.allocator());
+        with alloc = arena.handle() { self.old_inst_of_new.clear_and_free() }
+    }
 }
 
 #[inline]
@@ -423,13 +451,11 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     let order = compute_hot_first_rpo(&cfg, &is_cold, wave_alloc);
     let mut new_block = super::scratch_filled(blocks, NONE, wave_alloc);
     let mut new_inst = super::scratch_filled(len, NONE, wave_alloc);
-    let mut old_inst_of_new: Vec<usize, A> = Vec::with_capacity_in(len, alloc);
     let mut next_inst = 0u32;
     for (new_b, &old_b) in order.iter().enumerate() {
         set_at(&mut new_block, old_b, u32_of(new_b));
         for inst in view.block(Block(u32_of(old_b))) {
             set_at(&mut new_inst, inst, next_inst);
-            old_inst_of_new.push(inst);
             next_inst += 1;
         }
     }
@@ -458,6 +484,16 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
         return Err(SimplifyError::Refused { inst: 0, what: "an output past LIR's columns" });
     }
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
+    let old_inst_of_new = {
+        let out_arena = blaze_own::Erased::new(func.allocator());
+        let mut old_inst_of_new = crate::scratch_vec(len, out_arena.handle());
+        for &old_b in order.iter() {
+            for inst in view.block(Block(u32_of(old_b))) {
+                old_inst_of_new.push(inst);
+            }
+        }
+        old_inst_of_new.into_inner()
+    };
     Ok(Some(RpoOrderOutput { func, old_inst_of_new }))
 }
 
@@ -769,12 +805,12 @@ block4 normal:
             panic!("non-RPO CFG must be reordered");
         };
         assert!(matches!(
-            must_ok(eval::run_in(reordered.func.view(), &[], 10_000, TestHeap)),
+            must_ok(eval::run_in(reordered.func().view(), &[], 10_000, TestHeap)),
             Outcome::Returned(ref v) if v.as_slice() == [Val::Int(3)]
         ));
         // Once canonicalized into RPO, a second call fast-paths to `Ok(None)`.
         assert!(
-            must_ok(reorder_blocks_rpo(reordered.func.view(), TestHeap)).is_none(),
+            must_ok(reorder_blocks_rpo(reordered.func().view(), TestHeap)).is_none(),
             "already dominator-ordered CFG must fast-path to Ok(None)"
         );
         // Also verify `partition_cold_blocks` on the non-RPO input produces dominator-ordered output.
