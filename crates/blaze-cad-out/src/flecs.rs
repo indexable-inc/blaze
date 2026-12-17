@@ -15,13 +15,13 @@
 
 #![blaze::sans_io]
 
-use blaze_int::idx;
+use blaze_int::{Int, idx};
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::{Put, Writes};
 
 use crate::plant::FlecsPlant;
-use crate::scene::{Collider, Matrix, Scene, Transform, Up, turn, turn_extent, turn_rotation, turn_tensor};
+use crate::scene::{Children, Collider, Matrix, Scene, Transform, Up, turn, turn_extent, turn_rotation, turn_tensor};
 use crate::sink::Bytes;
 
 /// Options for [`flecs_prefab`].
@@ -99,7 +99,7 @@ fn write_prefab<'a>(
     for (i, part) in scene.parts.iter().enumerate() {
         if let Some(p) = part.parent {
             if idx(p) >= i {
-                return Err(FlecsError::ParentOrder { part: i as u32, parent: p });
+                return Err(FlecsError::ParentOrder { part: u32::try_from(i).map_err(|_| FlecsError::IndexOverflow)?, parent: p });
             }
         }
     }
@@ -132,39 +132,7 @@ fn write_prefab<'a>(
         next_mesh = next_mesh.checked_add(count).ok_or(FlecsError::IndexOverflow)?;
     }
 
-    // Build parent -> children CSR adjacency (same deterministic scene-order forest as `glb.rs`).
-    let mut count: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
-    for _ in 0..n {
-        count.try_push(0).map_err(|r| r.why)?;
-    }
-    for part in scene.parts {
-        if let Some(p) = part.parent {
-            count[idx(p)] += 1;
-        }
-    }
-    let mut start: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n + 1, opts.scratch)?;
-    let mut cur = 0u32;
-    for &c in count.iter() {
-        start.try_push(cur).map_err(|r| r.why)?;
-        cur += c;
-    }
-    start.try_push(cur).map_err(|r| r.why)?;
-    let mut fill: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n, opts.scratch)?;
-    for i in 0..n {
-        fill.try_push(start[i]).map_err(|r| r.why)?;
-    }
-    let mut kids: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(idx(cur), opts.scratch)?;
-    for _ in 0..idx(cur) {
-        kids.try_push(0).map_err(|r| r.why)?;
-    }
-    for (i, part) in scene.parts.iter().enumerate() {
-        if let Some(p) = part.parent {
-            let slot = idx(fill[idx(p)]);
-            kids[slot] = i as u32;
-            fill[idx(p)] += 1;
-        }
-    }
-
+    let children = Children::new(scene.parts, opts.scratch, FlecsError::IndexOverflow)?;
     let meshes = MeshIndices { main: &main_mesh_idx, lod: &lod_first_idx, hull: &hull_ranges };
     let mut out = Bytes::new(opts.alloc);
     {
@@ -197,14 +165,15 @@ fn write_prefab<'a>(
                 w.u(u64::from(slot));
                 w.s(", cc0_pack: ");
                 w.quoted(mat.cc0_pack.unwrap_or(""));
+                let [red, green, blue, alpha] = mat.base_colour;
                 w.s(", base_r: ");
-                w.f(mat.base_colour[0]);
+                w.f(red);
                 w.s(", base_g: ");
-                w.f(mat.base_colour[1]);
+                w.f(green);
                 w.s(", base_b: ");
-                w.f(mat.base_colour[2]);
+                w.f(blue);
                 w.s(", base_a: ");
-                w.f(mat.base_colour[3]);
+                w.f(alpha);
                 w.s(", metallic: ");
                 w.f(mat.metallic);
                 w.s(", roughness: ");
@@ -238,8 +207,8 @@ fn write_prefab<'a>(
 
         // Emit root parts and recursively (iteratively via explicit stack — rule 18) their subtrees.
         let mut stack: Vec<(usize, usize, bool), Alloc<'_>> = Vec::new_in(opts.scratch);
-        for i in (0..n).rev() {
-            if scene.parts[i].parent.is_none() {
+        for (i, part) in scene.parts.iter().enumerate().rev() {
+            if part.parent.is_none() {
                 stack.try_push((i, 1, false)).map_err(|r| r.why)?;
             }
         }
@@ -251,7 +220,7 @@ fn write_prefab<'a>(
                 w.line("}");
                 continue;
             }
-            let part = &scene.parts[part_idx];
+            let part = scene.parts.get(part_idx).ok_or(FlecsError::IndexOverflow)?;
             w.indent(depth);
             w.ident(part.name);
             w.line(" {");
@@ -260,9 +229,7 @@ fn write_prefab<'a>(
 
             // Push closing brace before children so children emit inside this scope.
             stack.try_push((part_idx, depth, true)).map_err(|r| r.why)?;
-            let k_start = idx(start[part_idx]);
-            let k_end = idx(start[part_idx + 1]);
-            for &kid in kids[k_start..k_end].iter().rev() {
+            for &kid in children.get(part_idx).ok_or(FlecsError::IndexOverflow)?.iter().rev() {
                 stack.try_push((idx(kid), depth + 1, false)).map_err(|r| r.why)?;
             }
         }
@@ -293,14 +260,14 @@ fn write_part_components<P: Planted<FlecsPlant>>(
     meshes: &MeshIndices<'_>,
     plant: &P,
 ) -> Result<(), FlecsError> {
-    let part = &scene.parts[index];
+    let part = scene.parts.get(index).ok_or(FlecsError::IndexOverflow)?;
     // The shared turn functions take the source frame for a Y-up destination.
     // Flecs takes the destination frame for a Z-up CAD source instead.
     let up = match opts.up {
         Up::Y => Up::Z,
         Up::Z => Up::Y,
     };
-    let main_mesh = meshes.main[index];
+    let main_mesh = *meshes.main.get(index).ok_or(FlecsError::IndexOverflow)?;
     w.transform(part.transform, up, depth);
 
     // MeshRef & Material relationship
@@ -325,22 +292,22 @@ fn write_part_components<P: Planted<FlecsPlant>>(
 
     // Mass
     if let Some(mass) = part.mass {
-        let c = turn(mass.centre, up);
+        let [cx, cy, cz] = turn(mass.centre, up);
         w.indent(depth);
         w.s("cad.Mass: { kg: ");
         w.f(mass.mass);
         w.s(", cx: ");
-        w.f(c[0]);
+        w.f(cx);
         w.s(", cy: ");
-        w.f(c[1]);
+        w.f(cy);
         w.s(", cz: ");
-        w.f(c[2]);
+        w.f(cz);
         w.line(" }");
     }
 
     // Joint
     if let Some(joint) = part.joint {
-        let ax = turn(joint.axis, up);
+        let [ax, ay, az] = turn(joint.axis, up);
         let (has_limits, lo, hi) = match joint.limits {
             Some([l, h]) => (true, l, h),
             None => (false, 0.0, 0.0),
@@ -351,11 +318,11 @@ fn write_part_components<P: Planted<FlecsPlant>>(
         w.s(", kind: ");
         w.quoted(joint.kind.name());
         w.s(", ax: ");
-        w.f(ax[0]);
+        w.f(ax);
         w.s(", ay: ");
-        w.f(ax[1]);
+        w.f(ay);
         w.s(", az: ");
-        w.f(ax[2]);
+        w.f(az);
         w.s(", lower: ");
         w.f(lo);
         w.s(", upper: ");
@@ -366,35 +333,35 @@ fn write_part_components<P: Planted<FlecsPlant>>(
     }
 
     // Collider
-    let (first_hull, hull_count) = meshes.hull[index];
+    let (first_hull, hull_count) = *meshes.hull.get(index).ok_or(FlecsError::IndexOverflow)?;
     if let Some(collider) = part.collider {
         w.indent(depth);
         match collider {
             Collider::Box { centre, half } => {
-                let c = turn(centre, up);
-                let h = turn_extent(half, up);
+                let [cx, cy, cz] = turn(centre, up);
+                let [hx, hy, hz] = turn_extent(half, up);
                 w.s("cad.ColliderBox: { cx: ");
-                w.f(c[0]);
+                w.f(cx);
                 w.s(", cy: ");
-                w.f(c[1]);
+                w.f(cy);
                 w.s(", cz: ");
-                w.f(c[2]);
+                w.f(cz);
                 w.s(", hx: ");
-                w.f(h[0]);
+                w.f(hx);
                 w.s(", hy: ");
-                w.f(h[1]);
+                w.f(hy);
                 w.s(", hz: ");
-                w.f(h[2]);
+                w.f(hz);
                 w.line(" }");
             }
             Collider::Sphere { centre, radius } => {
-                let c = turn(centre, up);
+                let [cx, cy, cz] = turn(centre, up);
                 w.s("cad.ColliderSphere: { cx: ");
-                w.f(c[0]);
+                w.f(cx);
                 w.s(", cy: ");
-                w.f(c[1]);
+                w.f(cy);
                 w.s(", cz: ");
-                w.f(c[2]);
+                w.f(cz);
                 w.s(", radius: ");
                 w.f(radius);
                 w.line(" }");
@@ -416,11 +383,11 @@ fn write_part_components<P: Planted<FlecsPlant>>(
     for (k, lod) in part.lods.iter().enumerate() {
         w.indent(depth);
         w.s("lod_");
-        w.u((k + 1) as u64);
+        w.u(k.widen_to::<u64>() + 1);
         w.s(" { cad.LodLevel: { level: ");
-        w.u((k + 1) as u64);
+        w.u(k.widen_to::<u64>() + 1);
         w.s(", mesh_index: ");
-        w.u(u64::from(meshes.lod[index]) + k as u64);
+        w.u(u64::from(*meshes.lod.get(index).ok_or(FlecsError::IndexOverflow)?) + k.widen_to::<u64>());
         w.s(", error_m: ");
         w.f(lod.error.as_m());
         w.s(", switch_distance_m: ");
@@ -499,30 +466,30 @@ impl Writer<'_, '_> {
     fn transform(&mut self, transform: Transform, up: Up, depth: usize) {
         match transform {
             Transform::Trs(t) => {
-                let tr = turn(t.translation, up);
-                let rot = turn_rotation(t.rotation, up);
-                let sc = turn_extent(t.scale, up);
+                let [tx, ty, tz] = turn(t.translation, up);
+                let [rotx, roty, rotz, rotw] = turn_rotation(t.rotation, up);
+                let [scx, scy, scz] = turn_extent(t.scale, up);
                 self.indent(depth);
                 self.s("cad.Transform: { tx: ");
-                self.f(tr[0]);
+                self.f(tx);
                 self.s(", ty: ");
-                self.f(tr[1]);
+                self.f(ty);
                 self.s(", tz: ");
-                self.f(tr[2]);
+                self.f(tz);
                 self.s(", rx: ");
-                self.f(rot[0]);
+                self.f(rotx);
                 self.s(", ry: ");
-                self.f(rot[1]);
+                self.f(roty);
                 self.s(", rz: ");
-                self.f(rot[2]);
+                self.f(rotz);
                 self.s(", rw: ");
-                self.f(rot[3]);
+                self.f(rotw);
                 self.s(", sx: ");
-                self.f(sc[0]);
+                self.f(scx);
                 self.s(", sy: ");
-                self.f(sc[1]);
+                self.f(scy);
                 self.s(", sz: ");
-                self.f(sc[2]);
+                self.f(scz);
                 self.line(" }");
             }
             Transform::Matrix(m) => {

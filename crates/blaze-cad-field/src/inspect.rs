@@ -230,42 +230,48 @@ struct Cand {
 
 fn heap_push(h: &mut Vec<Cand>, c: Cand) using alloc: Alloc<'_> {
     h.push(c);
-    let mut i = h.len() - 1;
+    let mut i = h.len().saturating_sub(1);
     while i > 0 {
         let p = (i - 1) / 2;
-        if h[p].lb <= h[i].lb {
+        let Some(parent) = h.get(p).copied().filter(|v| v.lb.total_cmp(&c.lb).is_gt()) else {
             break;
+        };
+        if let Some(slot) = h.get_mut(i) {
+            *slot = parent;
         }
-        h.swap(p, i);
         i = p;
+    }
+    if let Some(slot) = h.get_mut(i) {
+        *slot = c;
     }
 }
 
 fn heap_pop(h: &mut Vec<Cand>) -> Option<Cand> {
-    let n = h.len();
-    if n == 0 {
-        return None;
-    }
-    h.swap(0, n - 1);
-    let top = h.pop();
+    let last = h.pop()?;
+    let Some(first) = h.first_mut() else { return Some(last) };
+    let top = core::mem::replace(first, last);
     let n = h.len();
     let mut i = 0;
     while i < n / 2 {
         let (l, r) = (2 * i + 1, 2 * i + 2);
         let mut m = i;
-        if l < n && h[l].lb < h[m].lb {
+        let mut best = last;
+        if let Some(left) = h.get(l).filter(|v| v.lb.total_cmp(&best.lb).is_lt()) {
             m = l;
+            best = *left;
         }
-        if r < n && h[r].lb < h[m].lb {
+        if let Some(right) = h.get(r).filter(|v| v.lb.total_cmp(&best.lb).is_lt()) {
             m = r;
+            best = *right;
         }
         if m == i {
             break;
         }
-        h.swap(i, m);
+        *h.get_mut(i)? = best;
         i = m;
     }
-    top
+    *h.get_mut(i)? = last;
+    Some(top)
 }
 
 /// The distance between the solids of `a` and `b` (zero when they meet), best first over the
@@ -364,17 +370,13 @@ pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts
 /// distance in space), its box the world box carried back. Evaluate at `w = 0` for the section.
 pub fn section<'a>(t: &Tape<'_>, frame: &Placement, alloc: Alloc<'a>) -> Result<Tape<'a>, CompileError> {
     let m = frame.linear();
-    let sh = frame.shift_m().to_array();
-    let rows = [
-        [m.rows[0][0], m.rows[0][1], m.rows[0][2], sh[0]],
-        [m.rows[1][0], m.rows[1][1], m.rows[1][2], sh[1]],
-        [m.rows[2][0], m.rows[2][1], m.rows[2][2], sh[2]],
-    ];
+    let [x, y, z] = frame.shift_m().to_array();
+    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = m.rows;
     let aabb = frame.to_affine().apply_inverse_box(&t.aabb());
     let rewrite = |_: u32, i: &crate::tape::Instr| match i.op {
-        Op::X => Rw::Row(rows[0]),
-        Op::Y => Rw::Row(rows[1]),
-        Op::Z => Rw::Row(rows[2]),
+        Op::X => Rw::Row([xx, xy, xz, x]),
+        Op::Y => Rw::Row([yx, yy, yz, y]),
+        Op::Z => Rw::Row([zx, zy, zz, z]),
         Op::Const | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
         | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2 | Op::PowConst
         | Op::Select | Op::Row | Op::BoxBound | Op::Path2 | Op::Grid3 => Rw::Keep,
@@ -418,27 +420,27 @@ fn clip_ray_aabb(origin: Vec3, dir: Vec3, max_t: f64, b: &Aabb3) -> Option<(f64,
     let lo = b.lo.to_array();
     let hi = b.hi.to_array();
     let (mut t_lo, mut t_hi) = (0.0f64, max_t);
-    for i in 0..3 {
-        if d[i] == 0.0 {
-            if o[i] < lo[i] || o[i] > hi[i] {
+    for ((o, d), (lo, hi)) in o.into_iter().zip(d).zip(lo.into_iter().zip(hi)) {
+        if d == 0.0 {
+            if o < lo || o > hi {
                 return None;
             }
             continue;
         }
         // Even a tiny component can cross a nearby face. Only treat a crossing
         // beyond the finite ray parameter range as an infinite endpoint.
-        let reach = f64::MAX * d[i].abs().min(1.0);
+        let reach = f64::MAX * d.abs().min(1.0);
         let crossing = |face: f64| {
-            let delta = face - o[i];
+            let delta = face - o;
             if delta.abs() <= reach {
-                delta / d[i]
-            } else if (delta < 0.0) == (d[i] < 0.0) {
+                delta / d
+            } else if (delta < 0.0) == (d < 0.0) {
                 f64::INFINITY
             } else {
                 f64::NEG_INFINITY
             }
         };
-        let (t0, t1) = (crossing(lo[i]), crossing(hi[i]));
+        let (t0, t1) = (crossing(lo), crossing(hi));
         let (mut s_lo, mut s_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
         if s_lo.is_finite() {
             s_lo = next_down(next_down(s_lo));

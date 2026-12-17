@@ -39,6 +39,7 @@ use blaze_units::{Angle, Length};
 
 use crate::ModelError;
 use crate::region::{checked_m, checked_point};
+use crate::surface::{to_v3, triangle_values};
 
 /// Grazing-silhouette cosine threshold (`|n · v| < 0.25`, ~75.5° from view vector).
 const GRAZING_SILHOUETTE_COS: f64 = 0.25;
@@ -292,7 +293,8 @@ impl CameraFrame {
         let cam = Camera::new(v)?;
         let eye = metres_to_v3(v.eye);
         let forward = (metres_to_v3(v.target) - eye).normalized().ok_or(ModelError::Picture(PictureError::EyeAtTarget))?;
-        let hint = Vec3::new(v.up[0], v.up[1], v.up[2]);
+        let [x, y, z] = v.up;
+        let hint = Vec3::new(x, y, z);
         let right = forward.cross(hint).normalized().ok_or(ModelError::Picture(PictureError::UpAlongView { up: v.up }))?;
         let up = right.cross(forward);
         let (half, perspective) = match v.projection {
@@ -365,16 +367,14 @@ struct PosKey([u32; 3]);
 #[inline]
 fn pos_key(p: [f32; 3]) -> PosKey {
     let bits = |x: f32| if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() };
-    PosKey([bits(p[0]), bits(p[1]), bits(p[2])])
+    PosKey(p.map(bits))
 }
 
 #[derive(Clone, Copy)]
 struct HalfEdge {
     lo: PosKey,
     hi: PosKey,
-    tri: u32,
-    v0: u32,
-    v1: u32,
+    tri: usize,
 }
 
 fn table_len<T>(rows: usize, columns: usize, what: &'static str) -> Result<usize, ModelError> {
@@ -573,6 +573,9 @@ pub fn check_camera_fidelity_planted<'a>(
         .try_reserve(total_seam_slots)
         .map_err(|_| ModelError::Alloc { what: "camera fidelity seam triangle counts" })?;
     let seam_index = crate::check::spatial_index(o.seams.iter().map(|seam| seam.region.aabb()), s)?;
+    let invalid_seam = ModelError::Argument {
+        function: "check_camera_fidelity", arg: "seam index", accepted: "an existing seam for this LOD",
+    };
     for mesh in lod_meshes {
         crate::fidelity::check_fidelity_mesh(mesh)?;
         let pos = mesh.positions();
@@ -583,18 +586,18 @@ pub fn check_camera_fidelity_planted<'a>(
                 seam_tri_counts.try_push(0)
                     .map_err(|_| ModelError::Alloc { what: "camera fidelity seam triangle counts" })?;
             }
-            for tri in tris {
-                let a = p3_to_v3(pos[tri[0] as usize]);
-                let b = p3_to_v3(pos[tri[1] as usize]);
-                let c = p3_to_v3(pos[tri[2] as usize]);
+            let counts = seam_tri_counts.get_mut(base..).ok_or(invalid_seam)?;
+            for &tri in tris {
+                let [a, b, c] = triangle_values(pos, tri)?.map(to_v3);
                 if (b - a).cross(c - a).length() == 0.0 {
                     continue;
                 }
                 let mut radius = 0.0;
                 let bounds = crate::fidelity::tri_aabb(a, b, c);
                 crate::check::visit_parts(&seam_index, &bounds, &mut radius, &mut |si, _| {
-                    if o.seams[si].region.intersects_triangle(a, b, c) {
-                        seam_tri_counts[base + si] += 1;
+                    if o.seams.get(si).ok_or(invalid_seam)?.region.intersects_triangle(a, b, c) {
+                        let count = counts.get_mut(si).ok_or(invalid_seam)?;
+                        *count = count.checked_add(1).ok_or(invalid_seam)?;
                     }
                     Ok(())
                 })?;
@@ -625,10 +628,9 @@ pub fn check_camera_fidelity_planted<'a>(
                     .try_reserve(tris.len().saturating_mul(3))
                     .map_err(|_| ModelError::Alloc { what: "camera fidelity edge adjacency" })?;
 
-                for (ti, tri) in tris.iter().enumerate() {
-                    let a = p3_to_v3(pos[tri[0] as usize]);
-                    let b = p3_to_v3(pos[tri[1] as usize]);
-                    let c = p3_to_v3(pos[tri[2] as usize]);
+                for (ti, &tri) in tris.iter().enumerate() {
+                    let points = triangle_values(pos, tri)?;
+                    let [a, b, c] = points.map(to_v3);
                     let local_n = (b - a).cross(c - a).normalized();
                     // Orthogonal placement (rotation or mirror) transforms outward normals via `lin`.
                     let world_n = local_n.and_then(|n| lin.apply(n).normalized());
@@ -638,35 +640,32 @@ pub fn check_camera_fidelity_planted<'a>(
                     if world_n.is_none() {
                         continue;
                     }
-                    let ti_u32 = ti as u32;
-                    let pairs = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
-                    for (u, v) in pairs {
-                        let ku = pos_key(pos[u as usize]);
-                        let kv = pos_key(pos[v as usize]);
+                    let [ka, kb, kc] = points.map(pos_key);
+                    for (ku, kv) in [(ka, kb), (kb, kc), (kc, ka)] {
                         if ku == kv {
                             continue;
                         }
-                        let (lo, hi, v0, v1) = if ku < kv { (ku, kv, u, v) } else { (kv, ku, v, u) };
+                        let (lo, hi) = if ku < kv { (ku, kv) } else { (kv, ku) };
                         half_edges
-                            .try_push(HalfEdge { lo, hi, tri: ti_u32, v0, v1 })
+                            .try_push(HalfEdge { lo, hi, tri: ti })
                             .map_err(|_| ModelError::Alloc { what: "camera fidelity edge adjacency" })?;
                     }
                 }
 
                 half_edges.sort_unstable_by(|a, b| (a.lo, a.hi, a.tri).cmp(&(b.lo, b.hi, b.tri)));
 
-                let mut i = 0usize;
-                while i < half_edges.len() {
-                    let first = half_edges[i];
-                    let mut j = i + 1;
-                    while j < half_edges.len() && half_edges[j].lo == first.lo && half_edges[j].hi == first.hi {
-                        j += 1;
-                    }
-                    let run = &half_edges[i..j];
-                    i = j;
+                let invalid_edge = ModelError::Argument {
+                    function: "check_camera_fidelity", arg: "edge adjacency", accepted: "an edge of an existing triangle",
+                };
+                let mut remaining = half_edges.as_slice();
+                while let Some(first) = remaining.first() {
+                    let len = remaining.iter().take_while(|e| e.lo == first.lo && e.hi == first.hi).count();
+                    let run = remaining.get(..len).ok_or(invalid_edge)?;
+                    remaining = remaining.get(len..).ok_or(invalid_edge)?;
 
-                    let local_v0 = p3_to_v3(pos[first.v0 as usize]);
-                    let local_v1 = p3_to_v3(pos[first.v1 as usize]);
+                    // Keys store the exact coordinates, with signed zero canonicalized.
+                    let local_v0 = to_v3(first.lo.0.map(f32::from_bits));
+                    let local_v1 = to_v3(first.hi.0.map(f32::from_bits));
                     let local_mid = (local_v0 + local_v1) * 0.5;
                     let world_mid = placement.apply(local_mid);
                     let Some(vdir) = frame.view_dir_from(world_mid) else {
@@ -674,7 +673,7 @@ pub fn check_camera_fidelity_planted<'a>(
                     };
 
                     let is_silhouette = if run.len() == 1 {
-                        let Some(n0) = tri_normals[run[0].tri as usize] else {
+                        let Some(n0) = *tri_normals.get(first.tri).ok_or(invalid_edge)? else {
                             continue;
                         };
                         // Visible or grazing open boundary edge.
@@ -683,17 +682,17 @@ pub fn check_camera_fidelity_planted<'a>(
                         let mut min_dot = f64::INFINITY;
                         let mut max_dot = f64::NEG_INFINITY;
                         let mut min_abs = f64::INFINITY;
-                        let mut valid = 0u32;
+                        let mut valid = false;
                         for he in run {
-                            if let Some(n) = tri_normals[he.tri as usize] {
+                            if let Some(n) = *tri_normals.get(he.tri).ok_or(invalid_edge)? {
                                 let d = n.dot(vdir);
                                 min_dot = min_dot.min(d);
                                 max_dot = max_dot.max(d);
                                 min_abs = min_abs.min(d.abs());
-                                valid += 1;
+                                valid = true;
                             }
                         }
-                        valid > 0 && (min_dot * max_dot <= 0.0 || min_abs < GRAZING_SILHOUETTE_COS)
+                        valid && (min_dot * max_dot <= 0.0 || min_abs < GRAZING_SILHOUETTE_COS)
                     };
                     if !is_silhouette {
                         continue;
@@ -756,15 +755,20 @@ pub fn check_camera_fidelity_planted<'a>(
 
             // 2. Seam visibility across this camera & LOD.
             let mut seams_lost = 0u32;
-            let seam_base = lod_idx * o.seams.len();
-            for (si, seam) in o.seams.iter().enumerate() {
-                let world_c = seam_world_centers[si];
+            let seam_base = lod_idx.checked_mul(o.seams.len()).ok_or(invalid_seam)?;
+            let counts = seam_tri_counts.get(seam_base..).ok_or(invalid_seam)?;
+            for (si, (seam, &world_c)) in o.seams.iter().zip(seam_world_centers.iter()).enumerate() {
                 let Some((_, _, depth)) = frame.project_screen(world_c) else {
                     continue;
                 };
                 let px_size = frame.pixel_size_at(depth);
                 let projected_width_px = seam.width.as_m() / px_size;
-                let resolved_triangles = seam_tri_counts[seam_base + si];
+                if !projected_width_px.is_finite() {
+                    return Err(ModelError::Argument {
+                        function: "check_camera_fidelity", arg: "seams", accepted: "finite projected seam width",
+                    });
+                }
+                let resolved_triangles = *counts.get(si).ok_or(invalid_seam)?;
                 let visible = if ignore_seam {
                     true
                 } else {
@@ -787,8 +791,7 @@ pub fn check_camera_fidelity_planted<'a>(
 
             // 3. Decal & marking legibility across this camera & LOD.
             let mut decals_broken = 0u32;
-            for (di, decal) in o.decals.iter().enumerate() {
-                let (world_c, world_n) = decal_world[di];
+            for (decal, &(world_c, world_n)) in o.decals.iter().zip(decal_world.iter()) {
                 let Some(vdir) = frame.view_dir_from(world_c) else {
                     continue;
                 };
@@ -1101,9 +1104,10 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
         let matrix = match part.parent {
             None => local,
             Some(index) => {
-                let parent = worlds.get(index as usize).ok_or(ModelError::Argument {
+                let invalid_parent = ModelError::Argument {
                     function: "build_scene_bindings", arg: "parent", accepted: "a preceding scene node",
-                })?;
+                };
+                let parent = worlds.get(usize::try_from(index).map_err(|_| invalid_parent)?).ok_or(invalid_parent)?;
                 parent.compose(local)
             }
         };
@@ -1137,11 +1141,14 @@ fn build_scene_bindings<'m, 's>(source: &'m GlbWithMaterials<'_>, scratch: Alloc
         let img = loaded.image(index).ok_or(ModelError::Argument {
             function: "build_scene_bindings", arg: "texture", accepted: "an existing decoded image",
         })?;
-        let bytes = (img.width as usize).checked_mul(img.height as usize).and_then(|n| n.checked_mul(4));
-        if img.width == 0 || img.height == 0 || bytes != Some(img.rgba.len()) {
-            return Err(ModelError::Argument {
-                function: "build_scene_bindings", arg: "texture", accepted: "a nonempty RGBA8 image matching its dimensions",
-            });
+        let invalid_texture = ModelError::Argument {
+            function: "build_scene_bindings", arg: "texture", accepted: "a nonempty RGBA8 image matching its dimensions",
+        };
+        let width = usize::try_from(img.width).map_err(|_| invalid_texture)?;
+        let height = usize::try_from(img.height).map_err(|_| invalid_texture)?;
+        let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4));
+        if width == 0 || height == 0 || bytes != Some(img.rgba.len()) {
+            return Err(invalid_texture);
         }
         Ok(Some(TextureMap { width: img.width, height: img.height, rgba: &img.rgba }))
     };
@@ -1348,12 +1355,8 @@ pub fn compare_glb_revisions<'a>(
 
 #[inline]
 fn metres_to_v3(p: [Length; 3]) -> Vec3 {
-    Vec3::new(p[0].as_m(), p[1].as_m(), p[2].as_m())
-}
-
-#[inline]
-fn p3_to_v3(p: [f32; 3]) -> Vec3 {
-    Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    let [x, y, z] = p;
+    Vec3::new(x.as_m(), y.as_m(), z.as_m())
 }
 
 #[inline]
@@ -1471,16 +1474,16 @@ fn map_glb_read_err(function: &'static str, err: GlbReadError) -> ModelError {
     }
 }
 
-fn put_fixed<P: Put + ?Sized>(out: &mut P, value: f64, places: u32) {
+fn put_fixed<P: Put + ?Sized>(out: &mut P, value: f64, places: u8) {
     if !value.is_finite() {
         out.put_str("nan");
         return;
     }
     let places = places.min(6);
-    let scale = 10u64.pow(places);
+    let scale = 10u32.pow(u32::from(places));
     let neg = value < 0.0;
-    let scaled = core::f64::math::round(value.abs() * (scale as f64));
-    let q = if !scaled.is_finite() || scaled >= (u64::MAX as f64) { u64::MAX } else { scaled as u64 };
+    let q = crate::trunc_u64(blaze_math::round(value.abs() * f64::from(scale)));
+    let scale = u64::from(scale);
     if neg && q != 0 {
         out.put_byte(b'-');
     }
@@ -1489,6 +1492,6 @@ fn put_fixed<P: Put + ?Sized>(out: &mut P, value: f64, places: u32) {
     out.int(whole);
     if places > 0 {
         out.put_byte(b'.');
-        out.int_zeros(frac, places as usize);
+        out.int_zeros(frac, usize::from(places));
     }
 }

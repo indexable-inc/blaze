@@ -1,11 +1,72 @@
-//! Pure `#![no_std]` IEEE-754 binary16 (FP16) conversion helpers.
+//! Pure `#![no_std]` IEEE-754 conversions for GPU data and host measurements.
 //!
-//! Uses round-to-nearest-even semantics and handles signed zero, subnormals, normals,
+//! Binary16 uses round-to-nearest-even and handles signed zero, subnormals, normals,
 //! infinities, NaNs (quieted with payload preserved), and overflow to infinity.
 
 use bstd::int::Int;
 
 use crate::error::{ErrorMsg, SiliconError};
+
+/// Convert both halves exactly and round once, when adding them.
+pub(crate) fn counter_f64(value: u64) -> f64 {
+    let hi = (value >> 32).truncate_to::<u32>();
+    let lo = value.truncate_to::<u32>();
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+/// Reject out-of-range values before dropping the fractional part.
+pub(crate) fn trunc_u32(value: f64) -> Option<u32> {
+    if !(0.0..=f64::from(u32::MAX)).contains(&value) {
+        return None;
+    }
+    if value < 1.0 {
+        return Some(0);
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023; // 0..=31
+    let significand = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    Some((significand >> (52 - exponent)).saturate::<u32>())
+}
+
+/// Round to binary32 with ties to even, rejecting non-finite or overflowing inputs.
+#[cfg(target_os = "macos")]
+pub(crate) fn finite_f32(value: f64) -> Option<f32> {
+    if !(f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(&value) {
+        return None;
+    }
+    Some(round_f32(value))
+}
+
+/// Preserve the side of a binary32 midpoint even beyond binary64's exact integers.
+pub(crate) fn counter_f32(value: u64) -> f32 {
+    // Above 2^53 every binary32 midpoint is a multiple of 2^29 or more.
+    // Keep 53 bits and fold discarded bits into the low bit before rounding.
+    let exact = if value < (1_u64 << 53) {
+        value
+    } else {
+        let mask = (1_u64 << 11) - 1;
+        (value & !mask) | (u64::from(value & mask != 0) << 11)
+    };
+    round_f32(counter_f64(exact))
+}
+
+/// Input must be finite and within the binary32 range.
+fn round_f32(value: f64) -> f32 {
+    let sign = if value.is_sign_negative() { 1_u32 << 31 } else { 0 };
+    let magnitude = value.to_bits() & (u64::MAX >> 1);
+    let bits = if magnitude < f64::from(f32::MIN_POSITIVE).to_bits() {
+        // At 2^-97 the binary64 unit in the last place is exactly the
+        // binary32 subnormal step (2^-149). Addition rounds once to that step.
+        let bias = f64::from_bits((1023_u64 - 97) << 52);
+        (bias + f64::from_bits(magnitude)).to_bits() - bias.to_bits()
+    } else {
+        // Rebase the exponent and discard 29 fraction bits. A carry into
+        // the next exponent is part of the same rounding operation.
+        let rebased = magnitude - ((1023_u64 - 127) << 52);
+        (rebased + ((1_u64 << 28) - 1) + ((rebased >> 29) & 1)) >> 29
+    };
+    f32::from_bits(sign | bits.saturate::<u32>())
+}
 
 /// Converts an IEEE-754 `f32` to IEEE-754 binary16 (`u16` bit pattern) using
 /// round-to-nearest-even.

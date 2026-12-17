@@ -12,6 +12,19 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, radiance};
 
+pub(crate) fn frame_size(width: u32, height: u32, available: usize) -> Result<(usize, usize, usize), AllocFailure> {
+    let dimension = |value| {
+        usize::try_from(value).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "HDR dimension",
+            len: 0,
+            additional: usize::MAX,
+        })
+    };
+    let w = dimension(width)?;
+    let h = dimension(height)?;
+    Ok((w, h, frame_len(w, h, available)?))
+}
+
 /// Validate the entire read footprint before allocating scratch or slicing any row.
 pub(crate) fn frame_len(w: usize, h: usize, available: usize) -> Result<usize, AllocFailure> {
     let n = w.checked_mul(h).ok_or(AllocFailure::CapacityOverflow {
@@ -79,20 +92,23 @@ pub fn post_process_hdr<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
-    let w = width as usize;
-    let h = height as usize;
-    let n = frame_len(w, h, hdr.len())?;
+    let (w, h, n) = frame_size(width, height, hdr.len())?;
     // n pixels already fit in a slice of 24-byte elements, so n * 4 fits too.
     let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, alloc)?;
     if n == 0 {
         return Ok(out);
     }
-    let hdr = &hdr[..n];
+    let short = || AllocFailure::CapacityOverflow {
+        what: "HDR frame or bloom buffer too short",
+        len: hdr.len(),
+        additional: n.saturating_sub(hdr.len()),
+    };
+    let hdr = hdr.get(..n).ok_or_else(short)?;
 
     // Optional dual-radius separable Gaussian bloom on half-res downsampled bright pass (fast + wide halo!).
     let strength = radiance(opts.bloom_strength);
     let vignette = radiance(opts.vignette);
-    if strength > 1e-4 && w >= 4 && h >= 4 {
+    let bloom = if strength > 1e-4 && w >= 4 && h >= 4 {
         let bw = w / 2;
         let bh = h / 2;
         let bn = bw * bh;
@@ -105,10 +121,14 @@ pub fn post_process_hdr<'a>(
         while let (Some(row0), Some(row1)) = (rows.next(), rows.next()) {
             for (top, bot) in core::iter::zip(row0.chunks_exact(2), row1.chunks_exact(2)) {
                 if let (&[c00, c01], &[c10, c11]) = (top, bot) {
-                    let avg: [f64; 3] = core::array::from_fn(|c| {
-                        [c00[c], c01[c], c10[c], c11[c]].into_iter().fold(0.0, |acc, v| acc + radiance(v) * 0.25)
-                    });
-                    let luma = 0.2126 * avg[0] + 0.7152 * avg[1] + 0.0722 * avg[2];
+                    let mut avg = [0.0; 3];
+                    for pixel in [c00, c01, c10, c11] {
+                        for (acc, v) in core::iter::zip(&mut avg, pixel) {
+                            *acc += radiance(v) * 0.25;
+                        }
+                    }
+                    let [red, green, blue] = avg;
+                    let luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
                     // Soft quadratic knee around `thresh` prevents harsh threshold pops.
                     let soft = (luma - thresh + knee).clamp(0.0, 2.0 * knee);
                     let contrib =
@@ -134,63 +154,52 @@ pub fn post_process_hdr<'a>(
 
         let mut bloom_full = tight;
         for (pixel, &wi) in core::iter::zip(bloom_full.iter_mut(), wide.iter()) {
-            let t = *pixel;
-            *pixel = core::array::from_fn(|c| t[c] * 0.65 + wi[c] * 0.55);
-        }
-
-        let inv_w = 1.0 / (w as f64);
-        let inv_h = 1.0 / (h as f64);
-        for (y, hdr_row) in hdr.chunks_exact(w).enumerate() {
-            let ny = (y as f64 + 0.5) * inv_h * 2.0 - 1.0;
-            let (by0, by1, ty) = bloom_taps(y, bh);
-            let brow0 = &bloom_full[by0 * bw..(by0 + 1) * bw];
-            let brow1 = &bloom_full[by1 * bw..(by1 + 1) * bw];
-            for (x, &src_col) in hdr_row.iter().enumerate() {
-                let nx = (x as f64 + 0.5) * inv_w * 2.0 - 1.0;
-                let (bx0, bx1, tx) = bloom_taps(x, bw);
-
-                let b00 = brow0[bx0];
-                let b10 = brow0[bx1];
-                let b01 = brow1[bx0];
-                let b11 = brow1[bx1];
-
-                let mut col: [f64; 3] = core::array::from_fn(|c| {
-                    let top = b00[c] + (b10[c] - b00[c]) * tx;
-                    let bot = b01[c] + (b11[c] - b01[c]) * tx;
-                    radiance(src_col[c]) + (top + (bot - top) * ty) * strength
-                });
-                if vignette > 0.0 {
-                    let r2 = (nx * nx + ny * ny) * 0.5;
-                    let vig = (1.0 - vignette * r2).clamp(0.55, 1.0);
-                    col = col.map(|v| v * vig);
-                }
-                let mapped = apply_tonemap(col, opts.exposure, opts.tonemap);
-                out.try_push(quantize_u8(linear_to_srgb(mapped[0]))).map_err(|r| r.why)?;
-                out.try_push(quantize_u8(linear_to_srgb(mapped[1]))).map_err(|r| r.why)?;
-                out.try_push(quantize_u8(linear_to_srgb(mapped[2]))).map_err(|r| r.why)?;
-                out.try_push(255).map_err(|r| r.why)?;
+            for (channel, halo) in core::iter::zip(pixel, wi) {
+                *channel = *channel * 0.65 + halo * 0.55;
             }
         }
-        return Ok(out);
-    }
+        Some((bloom_full, bw, bh))
+    } else {
+        None
+    };
 
-    // No-bloom fast path.
-    let inv_w = 1.0 / (w as f64);
-    let inv_h = 1.0 / (h as f64);
-    for (y, hdr_row) in hdr.chunks_exact(w).enumerate() {
-        let ny = (y as f64 + 0.5) * inv_h * 2.0 - 1.0;
-        for (x, &src_col) in hdr_row.iter().enumerate() {
-            let nx = (x as f64 + 0.5) * inv_w * 2.0 - 1.0;
+    let inv_w = 1.0 / f64::from(width);
+    let inv_h = 1.0 / f64::from(height);
+    for ((y, hdr_row), py) in hdr.chunks_exact(w).enumerate().zip(0..height) {
+        let ny = (f64::from(py) + 0.5) * inv_h * 2.0 - 1.0;
+        let rows = if let Some((pixels, bw, bh)) = &bloom {
+            let bw = *bw;
+            let (by0, by1, ty) = bloom_taps(y, *bh);
+            let row = |by: usize| pixels.get(by * bw..(by + 1) * bw).ok_or_else(short);
+            Some((row(by0)?, row(by1)?, bw, ty))
+        } else {
+            None
+        };
+        for ((x, &src_col), px) in hdr_row.iter().enumerate().zip(0..width) {
+            let nx = (f64::from(px) + 0.5) * inv_w * 2.0 - 1.0;
             let mut col = src_col.map(radiance);
+            if let Some((row0, row1, bw, ty)) = rows {
+                let (bx0, bx1, tx) = bloom_taps(x, bw);
+                let interpolate = |row: &[[f64; 3]]| -> Result<[f64; 3], AllocFailure> {
+                    let mut left = *row.get(bx0).ok_or_else(short)?;
+                    let right = *row.get(bx1).ok_or_else(short)?;
+                    for (v, r) in core::iter::zip(&mut left, right) {
+                        *v += (r - *v) * tx;
+                    }
+                    Ok(left)
+                };
+                for (v, (top, bot)) in core::iter::zip(&mut col, core::iter::zip(interpolate(row0)?, interpolate(row1)?)) {
+                    *v += (top + (bot - top) * ty) * strength;
+                }
+            }
             if vignette > 0.0 {
                 let r2 = (nx * nx + ny * ny) * 0.5;
                 let vig = (1.0 - vignette * r2).clamp(0.55, 1.0);
                 col = col.map(|v| v * vig);
             }
-            let mapped = apply_tonemap(col, opts.exposure, opts.tonemap);
-            out.try_push(quantize_u8(linear_to_srgb(mapped[0]))).map_err(|r| r.why)?;
-            out.try_push(quantize_u8(linear_to_srgb(mapped[1]))).map_err(|r| r.why)?;
-            out.try_push(quantize_u8(linear_to_srgb(mapped[2]))).map_err(|r| r.why)?;
+            for channel in apply_tonemap(col, opts.exposure, opts.tonemap) {
+                out.try_push(quantize_u8(linear_to_srgb(channel))).map_err(|r| r.why)?;
+            }
             out.try_push(255).map_err(|r| r.why)?;
         }
     }
@@ -205,61 +214,75 @@ fn blur_separable(src: &[[f64; 3]], tmp: &mut [[f64; 3]], dst: &mut [[f64; 3]], 
         return;
     }
     let r_usize = radius.clamp(1, 16);
-    let r = r_usize as isize;
+    let r = match i16::try_from(r_usize) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
     let klen = 2 * r_usize + 1;
-    let sigma = (r as f64) * 0.48;
+    let sigma = f64::from(r) * 0.48;
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     let mut weights = [0.0f64; 33];
-    let kernel = &mut weights[..klen];
+    let kernel = match weights.get_mut(..klen) {
+        Some(kernel) => kernel,
+        None => return,
+    };
     for (slot, k) in core::iter::zip(kernel.iter_mut(), -r..=r) {
-        *slot = blaze_math::exp(-((k * k) as f64) * inv_2s2);
+        *slot = blaze_math::exp(-f64::from(k * k) * inv_2s2);
     }
     let wsum: f64 = kernel.iter().copied().sum();
     for wt in kernel.iter_mut() {
         *wt /= wsum;
     }
     let kernel: &[f64] = kernel;
+    let accumulate = |acc: &mut [f64; 3], p: [f64; 3], wt: f64| {
+        for (a, v) in core::iter::zip(acc, p) {
+            *a += v * wt;
+        }
+    };
 
-    // Horizontal pass: interior uses zero-bounds-check `windows(klen)`, borders clamp.
+    // Horizontal pass: clamp the two borders and slide complete windows across the interior.
     let left_end = r_usize.min(w);
     let right_start = w.saturating_sub(r_usize).max(left_end);
-    let max_x = (w - 1) as isize;
     for (src_row, tmp_row) in core::iter::zip(src.chunks_exact(w), tmp.chunks_exact_mut(w)) {
-        for (x, out_px) in tmp_row[..left_end].iter_mut().enumerate() {
-            *out_px = core::iter::zip(kernel, -r..=r).fold([0.0; 3], |acc, (&wt, k)| {
-                let sx = (x as isize + k).clamp(0, max_x) as usize;
-                let p = src_row[sx];
-                [acc[0] + p[0] * wt, acc[1] + p[1] * wt, acc[2] + p[2] * wt]
-            });
-        }
-        if left_end < right_start {
-            for (out_px, win) in core::iter::zip(&mut tmp_row[left_end..right_start], src_row.windows(klen)) {
-                *out_px = core::iter::zip(win, kernel).fold([0.0; 3], |acc, (&p, &wt)| {
-                    [acc[0] + p[0] * wt, acc[1] + p[1] * wt, acc[2] + p[2] * wt]
-                });
+        let mut outputs = tmp_row.iter_mut().enumerate();
+        let border = |x: usize, out_px: &mut [f64; 3]| {
+            *out_px = [0.0; 3];
+            for (&wt, k) in core::iter::zip(kernel, -r..=r) {
+                let sx = x.saturating_add_signed(isize::from(k)).min(w - 1);
+                let &pixel = src_row.get(sx)?;
+                accumulate(out_px, pixel, wt);
+            }
+            Some(())
+        };
+        for (x, pixel) in outputs.by_ref().take(left_end) {
+            if border(x, pixel).is_none() {
+                return;
             }
         }
-        for (ox, out_px) in tmp_row[right_start..].iter_mut().enumerate() {
-            let x = right_start + ox;
-            *out_px = core::iter::zip(kernel, -r..=r).fold([0.0; 3], |acc, (&wt, k)| {
-                let sx = (x as isize + k).clamp(0, max_x) as usize;
-                let p = src_row[sx];
-                [acc[0] + p[0] * wt, acc[1] + p[1] * wt, acc[2] + p[2] * wt]
-            });
+        for ((_, pixel), win) in outputs.by_ref().take(right_start - left_end).zip(src_row.windows(klen)) {
+            *pixel = [0.0; 3];
+            for (&p, &wt) in core::iter::zip(win, kernel) {
+                accumulate(pixel, p, wt);
+            }
+        }
+        for (x, pixel) in outputs {
+            if border(x, pixel).is_none() {
+                return;
+            }
         }
     }
 
     // Vertical pass: accumulate contiguous rows per kernel tap for cache locality & auto-vectorization.
-    let max_y = (h - 1) as isize;
     for (y, dst_row) in dst.chunks_exact_mut(w).enumerate() {
         dst_row.fill([0.0; 3]);
         for (&wt, k) in core::iter::zip(kernel, -r..=r) {
-            let sy = (y as isize + k).clamp(0, max_y) as usize;
-            let src_row = &tmp[sy * w..(sy + 1) * w];
+            let sy = y.saturating_add_signed(isize::from(k)).min(h - 1);
+            let src_row = match tmp.get(sy * w..(sy + 1) * w) {
+                Some(row) => row,
+                None => return,
+            };
             for (acc, &p) in core::iter::zip(dst_row.iter_mut(), src_row.iter()) {
-                acc[0] += p[0] * wt;
-                acc[1] += p[1] * wt;
-                acc[2] += p[2] * wt;
+                accumulate(acc, p, wt);
             }
         }
     }

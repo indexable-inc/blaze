@@ -16,11 +16,12 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Length;
 
-use crate::geom::{D3, sub, tri_normal, unit, wide};
-use crate::ids::{TriId, VertexId, VertexPair};
+use crate::geom::{D3, narrow_f32, sub, tri_normal, unit, wide};
+use crate::ids::TriId;
+use crate::{item, slot};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
 use crate::plant::UvProjectPlant;
-use crate::vecs::{V, at, filled, len32, push};
+use crate::vecs::{V, at, filled, len32, push, rows3};
 
 /// A principal local axis of a part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -158,9 +159,10 @@ pub fn project_uvs_planted<'a>(
     let bounds = crate::measure::surface_bounds(view);
     let center = bounds.centre();
     let ext = bounds.extent().map(|d| d.max(1e-9));
-    let longest_axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
+    let [dx, dy, dz] = ext;
+    let longest_axis = if dx >= dy && dx >= dz {
         UvAxis::X
-    } else if ext[1] >= ext[2] {
+    } else if dy >= dz {
         UvAxis::Y
     } else {
         UvAxis::Z
@@ -172,6 +174,7 @@ pub fn project_uvs_planted<'a>(
     let mut corner_uv: V<'_, [f32; 2]> = Vec::try_with_capacity_in(corner_count, s)?;
 
     // Track per-chart 2D bounds for BoxAtlas packing.
+    let bad_chart = ProjectUvError::InvalidParameter { arg: "chart index" };
     let mut chart_min = [[f64::INFINITY; 2]; 6];
     let mut chart_max = [[f64::NEG_INFINITY; 2]; 6];
     let mut raw_atlas_uv: V<'_, [f64; 2]> = Vec::new_in(s);
@@ -185,12 +188,11 @@ pub fn project_uvs_planted<'a>(
         if !(u.abs() <= limit && v.abs() <= limit) {
             return Err(ProjectUvError::InvalidParameter { arg: "tile_size" });
         }
-        Ok([u as f32, v as f32])
+        Ok([narrow_f32(u), narrow_f32(v)])
     };
     for (ti, tri) in tris.iter().enumerate() {
-        let p0 = wide(positions[at(tri[0])]);
-        let p1 = wide(positions[at(tri[1])]);
-        let p2 = wide(positions[at(tri[2])]);
+        let points = rows3(positions, *tri)?.map(wide);
+        let [p0, p1, p2] = points;
         let fnrm = tri_normal(p0, p1, p2);
         let Some(n) = unit(fnrm) else {
             return Err(ProjectUvError::ZeroArea { tri: TriId(len32(ti)) });
@@ -204,8 +206,7 @@ pub fn project_uvs_planted<'a>(
                     UvGrainAxis::Axis(ax) => ax,
                 };
                 let chart = if plant.has(UvProjectPlant::SkipSeamSplit) { 0u8 } else { dominant_box_chart(n) };
-                for &vi in tri {
-                    let pw = wide(positions[at(vi)]);
+                for pw in points {
                     let [u, v] = box_chart_uv(chart, pw, pref);
                     push(&mut corner_chart, chart)?;
                     push(&mut corner_uv, metric_uv(u * inv_tile, v * inv_tile)?)?;
@@ -214,13 +215,15 @@ pub fn project_uvs_planted<'a>(
             UvMode::BoxAtlas { .. } => {
                 let chart = if plant.has(UvProjectPlant::SkipSeamSplit) { 0u8 } else { dominant_box_chart(n) };
                 let ci = usize::from(chart);
-                for &vi in tri {
-                    let pw = wide(positions[at(vi)]);
+                for pw in points {
                     let uv = box_chart_uv(chart, pw, longest_axis);
-                    chart_min[ci][0] = chart_min[ci][0].min(uv[0]);
-                    chart_min[ci][1] = chart_min[ci][1].min(uv[1]);
-                    chart_max[ci][0] = chart_max[ci][0].max(uv[0]);
-                    chart_max[ci][1] = chart_max[ci][1].max(uv[1]);
+                    let [u, v] = uv;
+                    let [low_u, low_v] = chart_min.get_mut(ci).ok_or(bad_chart)?;
+                    let [high_u, high_v] = chart_max.get_mut(ci).ok_or(bad_chart)?;
+                    *low_u = low_u.min(u);
+                    *low_v = low_v.min(v);
+                    *high_u = high_u.max(u);
+                    *high_v = high_v.max(v);
                     push(&mut corner_chart, chart)?;
                     push(&mut raw_atlas_uv, uv)?;
                 }
@@ -232,8 +235,7 @@ pub fn project_uvs_planted<'a>(
                     UvAxis::Y => 2u8,
                     UvAxis::Z => 4u8,
                 };
-                for &vi in tri {
-                    let pw = wide(positions[at(vi)]);
+                for pw in points {
                     let [u, v] = box_chart_uv(chart, pw, longest_axis);
                     push(&mut corner_chart, 0)?;
                     push(&mut corner_uv, metric_uv(u * inv_tile, v * inv_tile)?)?;
@@ -244,31 +246,31 @@ pub fn project_uvs_planted<'a>(
                 let r_m = radius.as_m();
                 let mut angs = [0.0f64; 3];
                 let mut hs = [0.0f64; 3];
-                for (k, &vi) in tri.iter().enumerate() {
-                    let pw = sub(wide(positions[at(vi)]), center);
+                for ((ang, height), point) in angs.iter_mut().zip(hs.iter_mut()).zip(points) {
+                    let [x, y, z] = sub(point, center);
                     let (rx, ry, h) = match axis {
-                        UvAxis::X => (pw[1], pw[2], pw[0]),
-                        UvAxis::Y => (pw[2], pw[0], pw[1]),
-                        UvAxis::Z => (pw[0], pw[1], pw[2]),
+                        UvAxis::X => (y, z, x),
+                        UvAxis::Y => (z, x, y),
+                        UvAxis::Z => (x, y, z),
                     };
                     // Map angle from [-pi, pi] to [0, 2*pi).
                     let a = atan2(ry, rx);
-                    angs[k] = if a < 0.0 { a + core::f64::consts::TAU } else { a };
-                    hs[k] = h;
+                    *ang = if a < 0.0 { a + core::f64::consts::TAU } else { a };
+                    *height = h;
                 }
                 // Unwrap seam-crossing triangles so edges never stretch backward across 0/2pi.
-                let min_a = angs[0].min(angs[1]).min(angs[2]);
-                let max_a = angs[0].max(angs[1]).max(angs[2]);
+                let [a, b, c] = angs;
+                let min_a = a.min(b).min(c);
+                let max_a = a.max(b).max(c);
                 let wraps = !plant.has(UvProjectPlant::SkipSeamSplit) && (max_a - min_a) > core::f64::consts::PI;
-                for k in 0..3 {
-                    let mut a = angs[k];
+                for (mut a, h) in angs.into_iter().zip(hs) {
                     let mut chart = 0u8;
                     if wraps && a < core::f64::consts::PI {
                         a += core::f64::consts::TAU;
                         chart = 1u8;
                     }
                     let u = a * r_m * inv_tile;
-                    let v = hs[k] * inv_tile;
+                    let v = h * inv_tile;
                     push(&mut corner_chart, chart)?;
                     push(&mut corner_uv, metric_uv(u, v)?)?;
                 }
@@ -281,52 +283,37 @@ pub fn project_uvs_planted<'a>(
     // elongated CAD parts pack tightly instead of wasting grid cells.
     if let UvMode::BoxAtlas { resolution, gutter_px } = opts.mode {
         let pad = f64::from(gutter_px) / f64::from(resolution);
-        let mut rot = [false; 6];
-        let mut cw = [0.0f64; 6];
-        let mut ch = [0.0f64; 6];
-        let mut order = [0usize; 6];
+        // Each active chart carries its index and dimensions through sorting.
+        let mut order = [(0usize, 0.0f64, 0.0f64); 6];
+        let mut rotated_width = [None; 6];
         let mut count = 0usize;
         let mut max_dim = 1e-9f64;
-        for ci in 0..6 {
-            if chart_min[ci][0].is_finite() {
-                let du = (chart_max[ci][0] - chart_min[ci][0]).max(1e-9);
-                let dv = (chart_max[ci][1] - chart_min[ci][1]).max(1e-9);
+        for (ci, (&[min_u, min_v], &[max_u, max_v])) in chart_min.iter().zip(&chart_max).enumerate() {
+            if min_u.is_finite() {
+                let du = (max_u - min_u).max(1e-9);
+                let dv = (max_v - min_v).max(1e-9);
                 if dv > du {
-                    rot[ci] = true;
-                    cw[ci] = dv;
-                    ch[ci] = du;
-                } else {
-                    cw[ci] = du;
-                    ch[ci] = dv;
+                    *rotated_width.get_mut(ci).ok_or(bad_chart)? = Some(du);
                 }
-                max_dim = max_dim.max(cw[ci]).max(ch[ci]);
-                order[count] = ci;
+                let w = du.max(dv);
+                let h = du.min(dv);
+                max_dim = max_dim.max(w);
+                *order.get_mut(count).ok_or(bad_chart)? = (ci, w, h);
                 count += 1;
             }
         }
-        // Sort active charts deterministically by descending height, then descending width, then id.
-        for i in 1..count {
-            for j in (1..=i).rev() {
-                let a = order[j - 1];
-                let b = order[j];
-                let swap = ch[b] > ch[a]
-                    || (ch[b] == ch[a] && cw[b] > cw[a])
-                    || (ch[b] == ch[a] && cw[b] == cw[a] && b < a);
-                if swap {
-                    order.swap(j - 1, j);
-                } else {
-                    break;
-                }
-            }
-        }
+        let active = order.get_mut(..count).ok_or(bad_chart)?;
+        active.sort_unstable_by(|a, b| {
+            b.2.total_cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
+        });
 
         let try_pack = |scale: f64, pos: &mut [[f64; 2]; 6]| -> bool {
             let mut cx = 0.0f64;
             let mut cy = 0.0f64;
             let mut shelf_h = 0.0f64;
-            for &ci in &order[..count] {
-                let rw = cw[ci] * scale + 2.0 * pad;
-                let rh = ch[ci] * scale + 2.0 * pad;
+            for &(ci, w, h) in active.iter() {
+                let rw = w * scale + 2.0 * pad;
+                let rh = h * scale + 2.0 * pad;
                 if rw > 1.0 + 1e-12 || rh > 1.0 + 1e-12 {
                     return false;
                 }
@@ -338,7 +325,8 @@ pub fn project_uvs_planted<'a>(
                 if cy + rh > 1.0 + 1e-12 {
                     return false;
                 }
-                pos[ci] = [cx + pad, cy + pad];
+                let Some(slot) = pos.get_mut(ci) else { return false };
+                *slot = [cx + pad, cy + pad];
                 cx += rw;
                 shelf_h = shelf_h.max(rh);
             }
@@ -361,15 +349,20 @@ pub fn project_uvs_planted<'a>(
         }
         let scale = lo;
 
-        for idx_c in 0..corner_count {
-            let ci = usize::from(corner_chart[idx_c]);
-            let du = raw_atlas_uv[idx_c][0] - chart_min[ci][0];
-            let dv = raw_atlas_uv[idx_c][1] - chart_min[ci][1];
+        for (&chart, &[raw_u, raw_v]) in corner_chart.iter().zip(raw_atlas_uv.iter()) {
+            let ci = usize::from(chart);
+            let &[min_u, min_v] = chart_min.get(ci).ok_or(bad_chart)?;
+            let du = raw_u - min_u;
+            let dv = raw_v - min_v;
             // Rotate without reflecting the chart's tangent frame.
-            let (lu, lv) = if rot[ci] { (dv, ch[ci] - du) } else { (du, dv) };
-            let u = best_pos[ci][0] + lu * scale;
-            let v = best_pos[ci][1] + lv * scale;
-            push(&mut corner_uv, [u as f32, v as f32])?;
+            let (lu, lv) = match *rotated_width.get(ci).ok_or(bad_chart)? {
+                Some(width) => (dv, width - du),
+                None => (du, dv),
+            };
+            let &[x, y] = best_pos.get(ci).ok_or(bad_chart)?;
+            let u = x + lu * scale;
+            let v = y + lv * scale;
+            push(&mut corner_uv, [narrow_f32(u), narrow_f32(v)])?;
         }
     }
 
@@ -379,7 +372,7 @@ pub fn project_uvs_planted<'a>(
     for (ti, tri) in tris.iter().enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             let c = len32(ti * 3 + k);
-            push(&mut keys, (v, corner_chart[at(c)], c))?;
+            push(&mut keys, (v, item(&corner_chart, at(c))?, c))?;
         }
     }
     keys.sort_unstable();
@@ -391,42 +384,17 @@ pub fn project_uvs_planted<'a>(
         if last != Some((v, chart)) {
             last = Some((v, chart));
             let vi = at(v);
-            push(&mut out.positions, positions[vi])?;
-            push(&mut out.normals, view.normals()[vi])?;
-            push(&mut out.uvs, corner_uv[at(corner)])?;
+            push(&mut out.positions, item(positions, vi)?)?;
+            push(&mut out.normals, item(view.normals(), vi)?)?;
+            push(&mut out.uvs, item(&corner_uv, at(corner))?)?;
             if let Some(col) = view.colours() {
-                push(&mut out.colours, col[vi])?;
+                push(&mut out.colours, item(col, vi)?)?;
             }
         }
-        new_index[at(corner)] = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(corner))? = len32(out.positions.len()) - 1;
     }
 
-    for ti in 0..tris.len() {
-        let c = ti * 3;
-        push(&mut out.triangles, [new_index[c], new_index[c + 1], new_index[c + 2]])?;
-    }
-    crate::vecs::extend(&mut out.parts, view.parts())?;
-    crate::vecs::extend(&mut out.roles, view.roles())?;
-
-    // Map any existing crease marks onto every split vertex pair of each triangle edge.
-    if !view.creases().is_empty() {
-        let orig_creases = view.creases();
-        for (ti, tri) in tris.iter().enumerate() {
-            let c = ti * 3;
-            for &(ka, kb) in &[(0usize, 1usize), (1, 2), (2, 0)] {
-                let orig_edge = VertexPair::new(VertexId(tri[ka]), VertexId(tri[kb]));
-                if orig_creases.binary_search(&orig_edge).is_ok() {
-                    let na = new_index[c + ka];
-                    let nb = new_index[c + kb];
-                    if na != nb {
-                        push(&mut out.creases, VertexPair::new(VertexId(na), VertexId(nb)))?;
-                    }
-                }
-            }
-        }
-        out.creases.sort_unstable();
-        out.creases.dedup();
-    }
+    crate::uv::remap_uv_faces(view, &new_index, &mut out)?;
 
     // A tangent is relative to the UV parameterization. Reprojecting an
     // already-tangented mesh invalidates its old frame even away from seams.
@@ -462,8 +430,8 @@ pub fn attach_tangents_planted<'a>(
     let mut tangents = crate::uv::compute_tangents(view, opts.alloc, opts.scratch)
         .map_err(ProjectUvError::Tangents)?;
     if plant.has(UvProjectPlant::FlipHandedness) {
-        for tangent in tangents.iter_mut() {
-            tangent[3] = -tangent[3];
+        for [_, _, _, w] in tangents.iter_mut() {
+            *w = -*w;
         }
     }
     let mut out = crate::mesh::vecs_of(view, opts.alloc)?;
@@ -476,14 +444,13 @@ pub fn attach_tangents_planted<'a>(
 /// Ties break deterministically (`Z > Y > X`, positive > negative).
 #[inline]
 fn dominant_box_chart(n: D3) -> u8 {
-    let ax = n[0].abs();
-    let ay = n[1].abs();
-    let az = n[2].abs();
+    let [x, y, z] = n;
+    let [ax, ay, az] = n.map(f64::abs);
     if az >= ax && az >= ay {
-        if n[2] >= 0.0 { 4 } else { 5 }
+        if z >= 0.0 { 4 } else { 5 }
     } else if ay >= ax {
-        if n[1] >= 0.0 { 2 } else { 3 }
-    } else if n[0] >= 0.0 {
+        if y >= 0.0 { 2 } else { 3 }
+    } else if x >= 0.0 {
         0
     } else {
         1
@@ -494,13 +461,14 @@ fn dominant_box_chart(n: D3) -> u8 {
 #[inline]
 fn box_chart_uv(chart: u8, p: D3, grain: UvAxis) -> [f64; 2] {
     // Base right-handed (u, v) per signed face so tangent cross bitangent aligns with outward normal.
+    let [x, y, z] = p;
     let (u, v, u_axis, v_axis) = match chart {
-        0 => (p[1], p[2], UvAxis::Y, UvAxis::Z),   // +X
-        1 => (-p[1], p[2], UvAxis::Y, UvAxis::Z),  // -X
-        2 => (-p[0], p[2], UvAxis::X, UvAxis::Z),  // +Y
-        3 => (p[0], p[2], UvAxis::X, UvAxis::Z),   // -Y
-        4 => (p[0], p[1], UvAxis::X, UvAxis::Y),   // +Z
-        _ => (p[0], -p[1], UvAxis::X, UvAxis::Y),  // -Z
+        0 => (y, z, UvAxis::Y, UvAxis::Z),   // +X
+        1 => (-y, z, UvAxis::Y, UvAxis::Z),  // -X
+        2 => (-x, z, UvAxis::X, UvAxis::Z),  // +Y
+        3 => (x, z, UvAxis::X, UvAxis::Z),   // -Y
+        4 => (x, y, UvAxis::X, UvAxis::Y),   // +Z
+        _ => (x, -y, UvAxis::X, UvAxis::Y),  // -Z
     };
     // Rotate 90° in-plane when the caller's preferred grain axis is `v_axis` (keeping handedness!).
     if grain == v_axis && grain != u_axis {

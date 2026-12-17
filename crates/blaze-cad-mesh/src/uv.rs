@@ -19,20 +19,14 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Angle;
 
-use crate::MeshLimits;
-use crate::geom::{D3, add, cross, dot, length, narrow, plus_zero, scale, sqrt, sub, tri_normal, unit, wide};
+use crate::{MeshLimits, item, slot};
+use crate::geom::{D3, add, cross, dot, length, narrow, narrow_f32, plus_zero, scale, sqrt, sub, tri_normal, unit, wide};
 use crate::ids::{TriId, VertexId, VertexPair};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
 use crate::plant::UvPlant;
-use crate::vecs::{V, at, counting, edge_runs, extend, filled, halves, len32, push, spots};
+use crate::vecs::{V, at, counting, edge_runs, extend, filled, halves, len32, push, rows3, spots};
 
 const NONE: u32 = u32::MAX;
-
-/// Exact turn unit matching [`Angle::PER_TURN`] for deterministic `sin_cos_turns`.
-const ANGLE_UNIT: TurnUnit = match TurnUnit::new(Angle::<blaze_units::Plain>::PER_TURN) {
-    Ok(u) => u,
-    Err(_) => unreachable!(),
-};
 
 /// Minimum dot product between a triangle normal and its chart's projection axis so no triangle in
 /// a chart can fold backward in UV space (~75.5°).
@@ -90,12 +84,10 @@ struct Chart {
 }
 
 /// Deterministic unit vector perpendicular to unit normal `n`, choosing the canonical coordinate
-/// axis with smallest `|n[k]|` so the tangent basis never flips.
+/// axis with the smallest absolute component so the tangent basis never flips.
 #[inline]
 fn canonical_tangent(n: D3) -> D3 {
-    let ax = n[0].abs();
-    let ay = n[1].abs();
-    let az = n[2].abs();
+    let [ax, ay, az] = n.map(f64::abs);
     let ref_axis = if ax <= ay && ax <= az {
         [1.0, 0.0, 0.0]
     } else if ay <= az {
@@ -113,13 +105,13 @@ fn canonical_tangent(n: D3) -> D3 {
 #[inline]
 fn add_nbr(row: &mut [u32; 3], len: &mut u8, nbr: u32) {
     let count = usize::from(*len);
-    for &existing in &row[..count] {
+    for &existing in row.iter().take(count) {
         if existing == nbr {
             return;
         }
     }
-    if count < 3 {
-        row[count] = nbr;
+    if let Some(slot) = row.get_mut(count) {
+        *slot = nbr;
         *len += 1;
     }
 }
@@ -138,9 +130,9 @@ fn pack_shelves(
     let mut cur_y = 0.0f64;
     let mut shelf_h = 0.0f64;
     for &idx in order {
-        let c = &charts[at(idx)];
-        let box_w = core::f64::math::ceil(c.w * scale).max(1.0) + gutter;
-        let box_h = core::f64::math::ceil(c.h * scale).max(1.0) + gutter;
+        let Some(c) = charts.get(at(idx)) else { return false };
+        let box_w = blaze_math::ceil(c.w * scale).max(1.0) + gutter;
+        let box_h = blaze_math::ceil(c.h * scale).max(1.0) + gutter;
         if !box_w.is_finite() || !box_h.is_finite() || box_w > atlas || box_h > atlas {
             return false;
         }
@@ -153,7 +145,8 @@ fn pack_shelves(
             return false;
         }
         if let Some(pos) = out_pos.as_deref_mut() {
-            pos[at(idx)] = (cur_x, cur_y);
+            let Some(slot) = pos.get_mut(at(idx)) else { return false };
+            *slot = (cur_x, cur_y);
         }
         cur_x += box_w;
         if box_h > shelf_h {
@@ -192,15 +185,19 @@ pub fn unwrap_uvs_planted<'a>(
 
     let s = opts.scratch;
     let tri_count = view.triangle_count();
-    let (_, raw_cos) =
-        sin_cos_turns(opts.max_chart_angle.as_microarcsec().clamp(0, Angle::<blaze_units::Plain>::PER_TURN / 2), ANGLE_UNIT);
+    let per_turn = Angle::<blaze_units::Plain>::PER_TURN;
+    let raw_cos = match TurnUnit::new(per_turn) {
+        Ok(unit) => sin_cos_turns(opts.max_chart_angle.as_microarcsec().clamp(0, per_turn / 2), unit).1,
+        // A future non-quarterable angle unit still has a metric conversion.
+        Err(_) => blaze_math::cos(opts.max_chart_angle.as_radians().clamp(0.0, core::f64::consts::PI)),
+    };
     let cos_max = raw_cos.max(MIN_CHART_DOT);
 
     // 1. Per-triangle geometric unit normals, areas, and deterministic edge->triangle adjacency.
     let mut tri_unit_n: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
     let mut tri_area: V<'_, f64> = Vec::try_with_capacity_in(tris.len(), s)?;
-    for (t, c) in (0..tri_count).zip(view.iter_corners()) {
-        let n_raw = tri_normal(wide(c[0]), wide(c[1]), wide(c[2]));
+    for (t, [a, b, c]) in (0..tri_count).zip(view.iter_corners()) {
+        let n_raw = tri_normal(wide(a), wide(b), wide(c));
         let len = length(n_raw);
         if len > 0.0 && len.is_finite() {
             push(&mut tri_unit_n, scale(n_raw, 1.0 / len))?;
@@ -216,7 +213,7 @@ pub fn unwrap_uvs_planted<'a>(
     let spot = &vspots.of_vertex;
     let mut marked_creases: V<'_, (u32, u32)> = Vec::try_with_capacity_in(view.creases().len(), s)?;
     for edge in view.creases() {
-        let (a, b) = (spot[edge.lo().index()], spot[edge.hi().index()]);
+        let (a, b) = (item(spot, edge.lo().index())?, item(spot, edge.hi().index())?);
         push(&mut marked_creases, if a <= b { (a, b) } else { (b, a) })?;
     }
     marked_creases.sort_unstable();
@@ -224,34 +221,36 @@ pub fn unwrap_uvs_planted<'a>(
 
     let mut nbrs = filled(tris.len(), [NONE; 3], s)?;
     let mut nbr_len = filled(tris.len(), 0u8, s)?;
-    let creases = view.creases();
     let roles = view.roles();
     let parts = view.parts();
     for (start, end) in edge_runs(&half_edges) {
         if end - start != 2 {
             continue;
         }
-        let (h1, h2) = (half_edges[start], half_edges[start + 1]);
+        let (h1, h2) = (item(&half_edges, start)?, item(&half_edges, start + 1)?);
         let (t1, t2) = (h1.tri, h2.tri);
         if t1 != t2
-            && roles[at(t1)] == roles[at(t2)]
-            && parts[at(t1)] == parts[at(t2)]
+            && item(roles, at(t1))? == item(roles, at(t2))?
+            && item(parts, at(t1))? == item(parts, at(t2))?
             && marked_creases.binary_search(&(h1.lo, h1.hi)).is_err()
         {
-            add_nbr(&mut nbrs[at(t1)], &mut nbr_len[at(t1)], t2);
-            add_nbr(&mut nbrs[at(t2)], &mut nbr_len[at(t2)], t1);
+            add_nbr(slot(&mut nbrs, at(t1))?, slot(&mut nbr_len, at(t1))?, t2);
+            add_nbr(slot(&mut nbrs, at(t2))?, slot(&mut nbr_len, at(t2))?, t1);
         }
     }
-    for t in 0..tris.len() {
-        let k = usize::from(nbr_len[t]);
-        nbrs[t][..k].sort_unstable();
+    for row in nbrs.iter_mut() {
+        // NONE sorts after every triangle identifier.
+        row.sort_unstable();
     }
 
     // 2. Chart segmentation by deterministic largest-area-first BFS flood-fill, plus Step 3 planar
     // projection per chart. Seeding large faces first prevents small bevel/corner slivers from
     // fragmenting smooth curved shells into thousands of tiny charts.
     let mut seed_order = counting(tri_count, s)?;
-    seed_order.sort_unstable_by(|&a, &b| tri_area[at(b)].total_cmp(&tri_area[at(a)]).then_with(|| a.cmp(&b)));
+    seed_order.sort_unstable_by(|&a, &b| {
+        let area = |id| tri_area.get(at(id)).copied().unwrap_or(0.0);
+        area(b).total_cmp(&area(a)).then_with(|| a.cmp(&b))
+    });
 
     let mut chart_of = filled(tris.len(), NONE, s)?;
     let mut queue: V<'_, u32> = Vec::try_with_capacity_in(tris.len(), s)?;
@@ -260,16 +259,16 @@ pub fn unwrap_uvs_planted<'a>(
     let mut raw_size: V<'_, u32> = Vec::new_in(s);
 
     for &seed in seed_order.iter() {
-        if chart_of[at(seed)] != NONE {
+        if item(&chart_of, at(seed))? != NONE {
             continue;
         }
         let chart_id = len32(raw_proj_n.len());
         let tri_start = queue.len();
-        chart_of[at(seed)] = chart_id;
+        *slot(&mut chart_of, at(seed))? = chart_id;
         push(&mut queue, seed)?;
 
-        let seed_n = tri_unit_n[at(seed)];
-        let mut chart_n_sum = scale(seed_n, tri_area[at(seed)].max(1e-18));
+        let seed_n = item(&tri_unit_n, at(seed))?;
+        let mut chart_n_sum = scale(seed_n, item(&tri_area, at(seed))?.max(1e-18));
         let mut chart_n_unit = seed_n;
 
         // Each triangle is marked before enqueueing, so it can enter the queue only once.
@@ -277,20 +276,19 @@ pub fn unwrap_uvs_planted<'a>(
             if head == queue.len() {
                 break;
             }
-            let t1 = queue[head];
-            let n1 = tri_unit_n[at(t1)];
-            let count = usize::from(nbr_len[at(t1)]);
-            for ni in 0..count {
-                let t2 = nbrs[at(t1)][ni];
-                if chart_of[at(t2)] != NONE {
+            let t1 = item(&queue, head)?;
+            let n1 = item(&tri_unit_n, at(t1))?;
+            let count = usize::from(item(&nbr_len, at(t1))?);
+            for t2 in item(&nbrs, at(t1))?.into_iter().take(count) {
+                if item(&chart_of, at(t2))? != NONE {
                     continue;
                 }
-                let n2 = tri_unit_n[at(t2)];
+                let n2 = item(&tri_unit_n, at(t2))?;
                 if dot(n2, seed_n) >= cos_max && dot(n2, n1) >= cos_max && dot(n2, chart_n_unit) > MIN_CHART_DOT {
-                    let next_sum = add(chart_n_sum, scale(n2, tri_area[at(t2)]));
+                    let next_sum = add(chart_n_sum, scale(n2, item(&tri_area, at(t2))?));
                     if let Some(next_unit) = unit(next_sum) {
                         if dot(seed_n, next_unit) > MIN_CHART_DOT && dot(n2, next_unit) > MIN_CHART_DOT {
-                            chart_of[at(t2)] = chart_id;
+                            *slot(&mut chart_of, at(t2))? = chart_id;
                             chart_n_sum = next_sum;
                             chart_n_unit = next_unit;
                             push(&mut queue, t2)?;
@@ -304,8 +302,8 @@ pub fn unwrap_uvs_planted<'a>(
         // otherwise project along `seed_n` (which every chart triangle already satisfies `>= cos_max`).
         let tri_end = queue.len();
         let mut proj_n = chart_n_unit;
-        for &t in &queue[tri_start..tri_end] {
-            if dot(tri_unit_n[at(t)], proj_n) <= MIN_CHART_DOT {
+        for &t in queue.iter().skip(tri_start) {
+            if dot(item(&tri_unit_n, at(t))?, proj_n) <= MIN_CHART_DOT {
                 proj_n = seed_n;
                 break;
             }
@@ -326,14 +324,14 @@ pub fn unwrap_uvs_planted<'a>(
     for _pass in 0..2 {
         let mut merged_any = false;
         for cid in 0..raw_count {
-            if chart_parent[cid] != len32(cid) {
+            if item(&chart_parent, cid)? != len32(cid) {
                 continue;
             }
-            let sz = raw_size[cid];
+            let sz = item(&raw_size, cid)?;
             if sz == 0 || sz > MAX_ABSORB_TRIS {
                 continue;
             }
-            let (s_idx, e_idx) = raw_ranges[cid];
+            let (s_idx, e_idx) = item(&raw_ranges, cid)?;
             // A destination's original range excludes its absorbed triangles. Keep
             // that projection fixed so every member retains its facing guarantee.
             // Thus a destination can never be absorbed and parents are always roots.
@@ -343,27 +341,29 @@ pub fn unwrap_uvs_planted<'a>(
             let mut best_dst = NONE;
             let mut best_sz = sz;
             let mut best_dot = -2.0f64;
-            for &t in &queue[s_idx..e_idx] {
-                let nt = tri_unit_n[at(t)];
-                let cnt = usize::from(nbr_len[at(t)]);
-                for ni in 0..cnt {
-                    let t2 = nbrs[at(t)][ni];
-                    let raw_dst = chart_of[at(t2)];
+            let members = queue.get(s_idx..e_idx).ok_or(UvError::Shape(ShapeError::Length {
+                column: crate::Column::Triangles, len: queue.len(), want: e_idx,
+            }))?;
+            for &t in members {
+                let nt = item(&tri_unit_n, at(t))?;
+                let cnt = usize::from(item(&nbr_len, at(t))?);
+                for t2 in item(&nbrs, at(t))?.into_iter().take(cnt) {
+                    let raw_dst = item(&chart_of, at(t2))?;
                     if raw_dst == NONE {
                         continue;
                     }
-                    let dst = chart_parent[at(raw_dst)];
-                    if at(dst) == cid || raw_size[at(dst)] <= sz {
+                    let dst = item(&chart_parent, at(raw_dst))?;
+                    if at(dst) == cid || item(&raw_size, at(dst))? <= sz {
                         continue;
                     }
-                    if dot(nt, tri_unit_n[at(t2)]) < ABSORB_EDGE_DOT.max(cos_max) {
+                    if dot(nt, item(&tri_unit_n, at(t2))?) < ABSORB_EDGE_DOT.max(cos_max) {
                         continue;
                     }
-                    let dst_n = raw_proj_n[at(dst)];
+                    let dst_n = item(&raw_proj_n, at(dst))?;
                     let mut min_d = 1.0f64;
                     let mut ok = true;
-                    for &tk in &queue[s_idx..e_idx] {
-                        let d = dot(tri_unit_n[at(tk)], dst_n);
+                    for &tk in members {
+                        let d = dot(item(&tri_unit_n, at(tk))?, dst_n);
                         if d < ABSORB_PROJ_DOT.max(cos_max) {
                             ok = false;
                             break;
@@ -375,7 +375,7 @@ pub fn unwrap_uvs_planted<'a>(
                     if !ok {
                         continue;
                     }
-                    let dsz = raw_size[at(dst)];
+                    let dsz = item(&raw_size, at(dst))?;
                     if best_dst == NONE
                         || dsz > best_sz
                         || (dsz == best_sz && (min_d > best_dot || (min_d == best_dot && dst < best_dst)))
@@ -387,9 +387,9 @@ pub fn unwrap_uvs_planted<'a>(
                 }
             }
             if best_dst != NONE {
-                chart_parent[cid] = best_dst;
-                raw_size[at(best_dst)] += sz;
-                raw_size[cid] = 0;
+                *slot(&mut chart_parent, cid)? = best_dst;
+                *slot(&mut raw_size, at(best_dst))? += sz;
+                *slot(&mut raw_size, cid)? = 0;
                 merged_any = true;
             }
         }
@@ -402,12 +402,12 @@ pub fn unwrap_uvs_planted<'a>(
     let mut remap = filled(raw_count, NONE, s)?;
     let mut charts: V<'_, Chart> = Vec::new_in(s);
     for cid in 0..raw_count {
-        if raw_size[cid] == 0 {
+        if item(&raw_size, cid)? == 0 {
             continue;
         }
         let new_id = len32(charts.len());
-        remap[cid] = new_id;
-        let proj_n = raw_proj_n[cid];
+        *slot(&mut remap, cid)? = new_id;
+        let proj_n = item(&raw_proj_n, cid)?;
         let u_axis = canonical_tangent(proj_n);
         let raw_v = cross(proj_n, u_axis);
         // The projection normal and canonical tangent are perpendicular
@@ -426,13 +426,13 @@ pub fn unwrap_uvs_planted<'a>(
             },
         )?;
     }
-    for t in 0..tris.len() {
-        let root_cid = chart_parent[at(chart_of[t])];
-        let cid = remap[at(root_cid)];
-        chart_of[t] = cid;
-        let c = &mut charts[at(cid)];
-        for &v in &tris[t] {
-            let p = wide(positions[at(v)]);
+    for (chart, tri) in chart_of.iter_mut().zip(tris) {
+        let root_cid = item(&chart_parent, at(*chart))?;
+        let cid = item(&remap, at(root_cid))?;
+        *chart = cid;
+        let c = slot(&mut charts, at(cid))?;
+        for &v in tri {
+            let p = wide(item(positions, at(v))?);
             let u = dot(p, c.u_axis);
             let vc = dot(p, c.v_axis);
             if u < c.min_u {
@@ -459,8 +459,9 @@ pub fn unwrap_uvs_planted<'a>(
     let chart_count = len32(charts.len());
     let mut order = counting(chart_count, s)?;
     order.sort_unstable_by(|&ia, &ib| {
-        let a = &charts[at(ia)];
-        let b = &charts[at(ib)];
+        let (Some(a), Some(b)) = (charts.get(at(ia)), charts.get(at(ib))) else {
+            return charts.get(at(ia)).is_none().cmp(&charts.get(at(ib)).is_none()).then(ia.cmp(&ib));
+        };
         b.h.total_cmp(&a.h).then_with(|| b.w.total_cmp(&a.w)).then_with(|| a.id.cmp(&b.id))
     });
 
@@ -525,8 +526,7 @@ pub fn unwrap_uvs_planted<'a>(
     // 5. Seam vertex splitting & crease remapping.
     let corners = tris.len() * 3;
     let mut keys: V<'_, (u32, u32, u32)> = Vec::try_with_capacity_in(corners, s)?;
-    for (t, tri) in tris.iter().enumerate() {
-        let cid = chart_of[t];
+    for (t, (tri, &cid)) in tris.iter().zip(chart_of.iter()).enumerate() {
         for (k, &v) in tri.iter().enumerate() {
             push(&mut keys, (v, cid, len32(t * 3 + k)))?;
         }
@@ -546,64 +546,31 @@ pub fn unwrap_uvs_planted<'a>(
                     most: opts.limits.most_vertices,
                 });
             }
-            let p_raw = positions[at(orig_v)];
+            let p_raw = item(positions, at(orig_v))?;
             let p = wide(p_raw);
-            let c = &charts[at(cid)];
+            let c = item(&charts, at(cid))?;
             let lu = (dot(p, c.u_axis) - c.min_u).max(0.0);
             let lv = (dot(p, c.v_axis) - c.min_v).max(0.0);
-            let (px, py) = if overlap_plant { (0.0, 0.0) } else { pack_pos[at(cid)] };
-            let u_f32 = ((px + margin + lu * best_scale) / atlas).clamp(0.0, 1.0) as f32;
-            let v_f32 = ((py + margin + lv * best_scale) / atlas).clamp(0.0, 1.0) as f32;
+            let (px, py) = if overlap_plant { (0.0, 0.0) } else { item(&pack_pos, at(cid))? };
+            let u_f32 = narrow_f32(((px + margin + lu * best_scale) / atlas).clamp(0.0, 1.0));
+            let v_f32 = narrow_f32(((py + margin + lv * best_scale) / atlas).clamp(0.0, 1.0));
             push(&mut out.positions, p_raw)?;
-            push(&mut out.normals, view.normals()[at(orig_v)])?;
+            push(&mut out.normals, item(view.normals(), at(orig_v))?)?;
             push(&mut out.uvs, [plus_zero(u_f32), plus_zero(v_f32)])?;
             if let Some(colours) = view.colours() {
-                push(&mut out.colours, colours[at(orig_v)])?;
+                push(&mut out.colours, item(colours, at(orig_v))?)?;
             }
         }
-        new_index[at(corner)] = len32(out.positions.len()) - 1;
+        *slot(&mut new_index, at(corner))? = len32(out.positions.len()) - 1;
     }
 
-    for t in 0..tris.len() {
-        let base = t * 3;
-        push(&mut out.triangles, [new_index[base], new_index[base + 1], new_index[base + 2]])?;
-    }
-    extend(&mut out.parts, parts)?;
-    extend(&mut out.roles, roles)?;
-
-    // Remap marked creases onto every split copy of each marked edge.
-    if !creases.is_empty() {
-        for (t, tri) in tris.iter().enumerate() {
-            let base = t * 3;
-            for k in 0..3 {
-                let a = tri[k];
-                let b = tri[(k + 1) % 3];
-                if a == b {
-                    continue;
-                }
-                let orig_edge = VertexPair::new(VertexId(a), VertexId(b));
-                if creases.binary_search(&orig_edge).is_ok() {
-                    let na = new_index[base + k];
-                    let nb = new_index[base + (k + 1) % 3];
-                    if na != nb {
-                        push(&mut out.creases, VertexPair::new(VertexId(na), VertexId(nb)))?;
-                    }
-                }
-            }
-        }
-        out.creases.sort_unstable();
-        out.creases.dedup();
-    }
+    remap_uv_faces(view, &new_index, &mut out)?;
 
     let mut uv_area = 0.0f64;
-    for tri in out.triangles.iter() {
-        let uv0 = out.uvs[at(tri[0])];
-        let uv1 = out.uvs[at(tri[1])];
-        let uv2 = out.uvs[at(tri[2])];
-        let du1 = f64::from(uv1[0]) - f64::from(uv0[0]);
-        let dv1 = f64::from(uv1[1]) - f64::from(uv0[1]);
-        let du2 = f64::from(uv2[0]) - f64::from(uv0[0]);
-        let dv2 = f64::from(uv2[1]) - f64::from(uv0[1]);
+    for &tri in out.triangles.iter() {
+        let [[u0, v0], [u1, v1], [u2, v2]] = rows3(&out.uvs, tri)?.map(|uv| uv.map(f64::from));
+        let (du1, dv1) = (u1 - u0, v1 - v0);
+        let (du2, dv2) = (u2 - u0, v2 - v0);
         uv_area += 0.5 * (du1 * dv2 - du2 * dv1).abs();
     }
 
@@ -620,6 +587,34 @@ pub fn unwrap_uvs_planted<'a>(
         chart_count,
         atlas_utilization: uv_area,
     })
+}
+
+/// Rebuild the projected faces in input order and mark each split copy of a crease.
+pub(crate) fn remap_uv_faces(
+    view: &MeshView<'_>,
+    indices: &[u32],
+    out: &mut MeshVecs<'_>,
+) -> Result<(), AllocFailure> {
+    let creases = view.creases();
+    for (t, &[a, b, c]) in view.triangles().iter().enumerate() {
+        // MeshView limits triangle counts to u32::MAX / 3.
+        let base = t * 3;
+        let x = item(indices, base)?;
+        let y = item(indices, base + 1)?;
+        let z = item(indices, base + 2)?;
+        push(&mut out.triangles, [x, y, z])?;
+        if !creases.is_empty() {
+            for (i, j, u, v) in [(a, b, x, y), (b, c, y, z), (c, a, z, x)] {
+                if i != j && u != v && creases.binary_search(&VertexPair::new(VertexId(i), VertexId(j))).is_ok() {
+                    push(&mut out.creases, VertexPair::new(VertexId(u), VertexId(v)))?;
+                }
+            }
+        }
+    }
+    out.creases.sort_unstable();
+    out.creases.dedup();
+    extend(&mut out.parts, view.parts())?;
+    extend(&mut out.roles, view.roles())
 }
 
 /// Compute MikkTSpace-compatible orthonormal vertex tangents `[Tx, Ty, Tz, w]` for `view`,
@@ -653,25 +648,16 @@ pub fn compute_tangents_planted<'a>(
     let mut tan2: V<'_, D3> = filled(n_verts, [0.0f64; 3], scratch)?;
 
     for (t, tri) in tris.iter().enumerate() {
-        let i0 = at(tri[0]);
-        let i1 = at(tri[1]);
-        let i2 = at(tri[2]);
-        let p0 = wide(positions[i0]);
-        let p1 = wide(positions[i1]);
-        let p2 = wide(positions[i2]);
+        let [p0, p1, p2] = rows3(positions, *tri)?.map(wide);
         let dp1 = sub(p1, p0);
         let dp2 = sub(p2, p0);
         let area = 0.5 * length(cross(dp1, dp2));
         if area == 0.0 {
             return Err(UvError::ZeroArea { tri: TriId(len32(t)) });
         }
-        let uv0 = uvs[i0];
-        let uv1 = uvs[i1];
-        let uv2 = uvs[i2];
-        let du1 = f64::from(uv1[0]) - f64::from(uv0[0]);
-        let dv1 = f64::from(uv1[1]) - f64::from(uv0[1]);
-        let du2 = f64::from(uv2[0]) - f64::from(uv0[0]);
-        let dv2 = f64::from(uv2[1]) - f64::from(uv0[1]);
+        let [[u0, v0], [u1, v1], [u2, v2]] = rows3(uvs, *tri)?.map(|uv| uv.map(f64::from));
+        let (du1, dv1) = (u1 - u0, v1 - v0);
+        let (du2, dv2) = (u2 - u0, v2 - v0);
         let det = du1 * dv2 - du2 * dv1;
         // Finite f32 differences are multiples of 2^-149, hence every nonzero
         // determinant is at least 2^-298 in magnitude. Its reciprocal, the
@@ -682,9 +668,11 @@ pub fn compute_tangents_planted<'a>(
             let b_dir = scale(sub(scale(dp2, du1), scale(dp1, du2)), inv_det);
             let wt = scale(t_dir, area);
             let wb = scale(b_dir, area);
-            for i in [i0, i1, i2] {
-                tan1[i] = add(tan1[i], wt);
-                tan2[i] = add(tan2[i], wb);
+            for i in tri.map(at) {
+                let a = slot(&mut tan1, i)?;
+                let b = slot(&mut tan2, i)?;
+                *a = add(*a, wt);
+                *b = add(*b, wb);
             }
         }
     }
@@ -692,27 +680,26 @@ pub fn compute_tangents_planted<'a>(
     let skip_ortho = plant.has(UvPlant::SkipTangentOrtho);
     let normals = view.normals();
     let mut out: Vec<[f32; 4], Alloc<'a>> = Vec::try_with_capacity_in(n_verts, alloc)?;
-    for v in 0..n_verts {
-        let n = unit(wide(normals[v])).ok_or(UvError::NoNormal { vertex: VertexId(len32(v)) })?;
-        let t1 = tan1[v];
-        let t2 = tan2[v];
+    for (v, ((&normal, &t1), &t2)) in normals.iter().zip(tan1.iter()).zip(tan2.iter()).enumerate() {
+        let n = unit(wide(normal)).ok_or(UvError::NoNormal { vertex: VertexId(len32(v)) })?;
         if skip_ortho {
             // Planted bug: skip Gram-Schmidt orthogonalization/normalization and invert handedness.
             let raw = if length(t1) > 0.0 { t1 } else { canonical_tangent(n) };
             let w = if dot(cross(n, raw), t2) < 0.0 { 1.0f32 } else { -1.0f32 };
-            let rn = narrow(raw);
-            push(&mut out, [plus_zero(rn[0]), plus_zero(rn[1]), plus_zero(rn[2]), w])?;
+            let [x, y, z] = narrow(raw);
+            push(&mut out, [plus_zero(x), plus_zero(y), plus_zero(z), w])?;
             continue;
         }
         // Normalize before projection. Area-weighted derivatives can be finite
         // even when their squared lengths overflow f64.
-        let largest = t1[0].abs().max(t1[1].abs()).max(t1[2].abs());
-        let t = if largest > 0.0 { [t1[0] / largest, t1[1] / largest, t1[2] / largest] } else { t1 };
+        let [ax, ay, az] = t1.map(f64::abs);
+        let largest = ax.max(ay).max(az);
+        let t = if largest > 0.0 { t1.map(|d| d / largest) } else { t1 };
         let ortho = cross(cross(n, t), n);
         let t_unit = unit(ortho).unwrap_or_else(|| canonical_tangent(n));
         let w = if dot(cross(n, t_unit), t2) < 0.0 { -1.0f32 } else { 1.0f32 };
-        let tn = narrow(t_unit);
-        push(&mut out, [plus_zero(tn[0]), plus_zero(tn[1]), plus_zero(tn[2]), w])?;
+        let [x, y, z] = narrow(t_unit);
+        push(&mut out, [plus_zero(x), plus_zero(y), plus_zero(z), w])?;
     }
 
     Ok(out)

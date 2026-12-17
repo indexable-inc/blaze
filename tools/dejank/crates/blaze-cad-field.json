@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-field",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -103,6 +103,7 @@
     "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; fixed higher-order Bezier tangent recovery in nurbs.rs (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace eight div_ceil calls in field sizing. Round grid and block dimensions with a usize quotient and remainder flag. Add the parity bit to the halved layer length for graph capacity. Reviewed eval.rs, graph.rs, tape.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 In graph.rs, affine multiplies by (1.0 / LINEAR_GRID) in f64 to preserve the original reciprocal rounding. In tests.rs, the helical thread test converts degrees with f64 PI / 180.0. Static review only. No builds or tests ran."
+    "H279 In graph.rs, affine multiplies by (1.0 / LINEAR_GRID) in f64 to preserve the original reciprocal rounding. In tests.rs, the helical thread test converts degrees with f64 PI / 180.0. Static review only. No builds or tests ran.",
+    "H326 (#4160) Checked graph, profile, spline, grid and tape accesses, bounded reservations and wire counts, replaced narrowing casts and made heap ordering total. Invalid node reads yield documented empty values. Six-rule static audit only. No builds or tests ran."
   ]
 }

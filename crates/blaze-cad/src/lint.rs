@@ -241,14 +241,8 @@ fn probe_thin_wall(
     ];
 
     for (axis, sign) in faces {
-        let (u_ax, v_ax) = match axis {
-            0 => (1usize, 2usize),
-            1 => (0usize, 2usize),
-            _ => (0usize, 1usize),
-        };
-        let lo_a = bounds.lo.to_array();
-        let hi_a = bounds.hi.to_array();
-        let ext_a = ext.to_array();
+        let lo = bounds.lo;
+        let face = |low, high| if sign > 0.0 { high + margin } else { low - margin };
         let dir = match axis {
             0 => Vec3::new(-sign, 0.0, 0.0),
             1 => Vec3::new(0.0, -sign, 0.0),
@@ -257,11 +251,11 @@ fn probe_thin_wall(
 
         for &fu in &fracs {
             for &fv in &fracs {
-                let mut o_arr = [0.0f64; 3];
-                o_arr[axis] = if sign > 0.0 { hi_a[axis] + margin } else { lo_a[axis] - margin };
-                o_arr[u_ax] = lo_a[u_ax] + ext_a[u_ax] * fu;
-                o_arr[v_ax] = lo_a[v_ax] + ext_a[v_ax] * fv;
-                let origin = Vec3::from_array(o_arr);
+                let origin = match axis {
+                    0 => Vec3::new(face(lo.x, bounds.hi.x), lo.y + ext.y * fu, lo.z + ext.z * fv),
+                    1 => Vec3::new(lo.x + ext.x * fu, face(lo.y, bounds.hi.y), lo.z + ext.z * fv),
+                    _ => Vec3::new(lo.x + ext.x * fu, lo.y + ext.y * fv, face(lo.z, bounds.hi.z)),
+                };
                 let Some(hit) = ray(
                     tape,
                     RayOpts { origin, dir, max_t, min_step, most_steps: 4096 },
@@ -378,10 +372,8 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     }
 
     let mut sc = Scratch::new(scratch);
-    let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)
-        .map_err(|_| ModelError::Alloc { what: "lint tapes" })?;
-    let mut bounds_list: Vec<blaze_math::Aabb3, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)
-        .map_err(|_| ModelError::Alloc { what: "lint bounds" })?;
+    let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::new_in(scratch);
+    let mut bounds_list: Vec<blaze_math::Aabb3, Alloc<'_>> = Vec::new_in(scratch);
 
     for part in parts {
         let tape = placed_tape(g, part, Detail::Shape, scratch)?;
@@ -461,19 +453,26 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
     }
     let mut pair = |a: usize, b: usize| {
         let (i, j) = (a.min(b), a.max(b));
-        let ids = [
-            u32::try_from(i).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?,
-            u32::try_from(j).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?,
-        ];
-        contact_pair(&parts[i], &parts[j], &tapes[i], &tapes[j], ids, opts, &mut sc)
+        let first = u32::try_from(i).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
+        let second = u32::try_from(j).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
+        contact_pair(
+            parts.get(i).ok_or(ModelError::NoPart { id: first })?,
+            parts.get(j).ok_or(ModelError::NoPart { id: second })?,
+            tapes.get(i).ok_or(ModelError::NoPart { id: first })?,
+            tapes.get(j).ok_or(ModelError::NoPart { id: second })?,
+            [first, second], opts, &mut sc,
+        )
     };
     // Round outwards by one grid unit because contact distances are reported in nm.
     let limit = o.max_float_gap.as_m() + 1e-9;
     let mut candidates = Vec::new_in(scratch);
-    for i in 0..n {
+    let invalid_index = || ModelError::Argument {
+        function: "lint_model", arg: "parts", accepted: "valid contact component indices",
+    };
+    for (i, tape) in tapes.iter().enumerate() {
         candidates.clear();
         let mut radius = limit;
-        visit_parts(&tree, &tapes[i].aabb(), &mut radius, &mut |j, _| {
+        visit_parts(&tree, &tape.aabb(), &mut radius, &mut |j, _| {
             if j > i {
                 candidates.try_push(j).map_err(|_| ModelError::Alloc { what: "lint contact candidates" })?;
             }
@@ -483,18 +482,21 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         for &j in candidates.as_slice() {
             let cp = pair(i, j)?;
             let d = cp.distance.as_m();
-            nearest[i] = nearest[i].min(d);
-            nearest[j] = nearest[j].min(d);
+            for index in [i, j] {
+                let distance = nearest.get_mut(index).ok_or_else(invalid_index)?;
+                *distance = (*distance).min(d);
+            }
             if cp.distance <= o.max_float_gap {
-                let a = uf_find(&mut comp, i);
-                let b = uf_find(&mut comp, j);
-                comp[a.max(b)] = a.min(b);
+                let a = uf_find(&mut comp, i)?;
+                let b = uf_find(&mut comp, j)?;
+                *comp.get_mut(a.max(b)).ok_or_else(invalid_index)? = a.min(b);
             }
             if cp.kind == ContactKind::Intersecting && !plant.has(LintPlant::SkipSelfOverlap) {
+                let [part, other] = cp.names;
                 report.push(LintFinding {
                     kind: LintKind::SelfOverlap,
-                    part: cp.names[0],
-                    other: Some(cp.names[1]),
+                    part,
+                    other: Some(other),
                     at: cp.closest_a,
                     measured: 0.0,
                     limit: o.overlap_tol.as_mm(),
@@ -503,15 +505,16 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
         }
     }
     if !plant.has(LintPlant::SkipFloatingShell) {
-        let root = uf_find(&mut comp, 0);
+        let root = uf_find(&mut comp, 0)?;
         for (i, part) in parts.iter().enumerate() {
-            if uf_find(&mut comp, i) == root {
+            if uf_find(&mut comp, i)? == root {
                 continue;
             }
-            let mut best = nearest[i];
+            let mut best = *nearest.get(i).ok_or_else(invalid_index)?;
             if best > o.max_float_gap.as_m() {
                 let mut radius = best + 1e-9;
-                visit_parts(&tree, &tapes[i].aabb(), &mut radius, &mut |j, bound| {
+                let tape = tapes.get(i).ok_or_else(invalid_index)?;
+                visit_parts(&tree, &tape.aabb(), &mut radius, &mut |j, bound| {
                     if j != i {
                         best = best.min(pair(i, j)?.distance.as_m());
                         *bound = best + 1e-9;
@@ -523,7 +526,7 @@ pub fn lint_model_planted<P: Planted<CadPlant>>(
                 kind: LintKind::FloatingShell,
                 part: part.name,
                 other: None,
-                at: checked_point(bounds_list[i].center())?,
+                at: checked_point(bounds_list.get(i).ok_or_else(invalid_index)?.center())?,
                 measured: best * 1_000.0,
                 limit: o.max_float_gap.as_mm(),
             });

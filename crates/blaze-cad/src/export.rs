@@ -10,9 +10,10 @@ use blaze_cad_field::{
     CadPlant, CompileOpts, Detail, Ex, Graph, InspectError, Lanes, Placement, Points, Scratch, Solid, compile, eval_box, eval_points,
     section, simplify,
 };
+use blaze_cad_mesh::geom::{add, narrow, tri_normal, wide};
 use blaze_cad_mesh::{
     COS_32_DEGREES, CacheOpts, DecimateOpts, Decimated, DecomposeOpts, FetchOpts, Hull, HullOpts, LodOpts, MaterialRole, Mesh,
-    MeshLimits, MeshVecs, MeshView, Meshed, PieceCache, Projection as MeshProjection, Source, Target, Verified, convex_hull, decimate,
+    MeshError, MeshLimits, MeshVecs, MeshView, Meshed, PieceCache, Projection as MeshProjection, Source, Target, Verified, convex_hull, decimate,
     decompose, lod_chain, optimize_vertex_cache, optimize_vertex_fetch,
 };
 use blaze_cad_out::{
@@ -133,7 +134,7 @@ pub struct Exported<'a> {
 impl Exported<'_> {
     /// The triangles written, all parts together.
     pub fn triangles(&self) -> u64 {
-        self.counts.iter().map(|c| u64::from(c.written)).sum()
+        self.counts.iter().fold(0u64, |total, c| total.saturating_add(u64::from(c.written)))
     }
 }
 
@@ -154,7 +155,8 @@ pub(super) fn node_transform<T>(
     let Some(id) = parent else {
         return Ok(transform_of(&world));
     };
-    let frame = placement(earlier.get(id.0 as usize).ok_or(ModelError::NoPart { id: id.0 })?);
+    let index = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
+    let frame = placement(earlier.get(index).ok_or(ModelError::NoPart { id: id.0 })?);
     let inverse = frame.linear().inverse().ok_or(ModelError::Argument {
         function: "node_transform", arg: "parent", accepted: "an invertible parent placement",
     })?;
@@ -229,35 +231,23 @@ fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, Model
     for _ in 0..n_pts {
         accum.try_push([0.0; 3]).map_err(|_| ModelError::Alloc { what: "collider hull normals" })?;
     }
-    for tri in hull.triangles.iter() {
-        if tri.iter().any(|&idx| idx as usize >= n_pts) {
-            return Err(ModelError::Argument { function: "hull_to_mesh", arg: "triangle", accepted: "indices within hull points" });
-        }
-        let a = hull.points[tri[0] as usize];
-        let b = hull.points[tri[1] as usize];
-        let c = hull.points[tri[2] as usize];
-        let ux = f64::from(b[0]) - f64::from(a[0]);
-        let uy = f64::from(b[1]) - f64::from(a[1]);
-        let uz = f64::from(b[2]) - f64::from(a[2]);
-        let vx = f64::from(c[0]) - f64::from(a[0]);
-        let vy = f64::from(c[1]) - f64::from(a[1]);
-        let vz = f64::from(c[2]) - f64::from(a[2]);
-        let nx = uy * vz - uz * vy;
-        let ny = uz * vx - ux * vz;
-        let nz = ux * vy - uy * vx;
-        for &idx in tri {
-            let acc = &mut accum[idx as usize];
-            acc[0] += nx;
-            acc[1] += ny;
-            acc[2] += nz;
+    let bad_index = ModelError::Argument { function: "hull_to_mesh", arg: "triangle", accepted: "indices within hull points" };
+    for &[i, j, k] in hull.triangles.iter() {
+        let index = |id: u32| usize::try_from(id).map_err(|_| bad_index);
+        let [a, b, c] = [index(i)?, index(j)?, index(k)?];
+        let point = |id: usize| hull.points.get(id).copied().map(wide).ok_or(bad_index);
+        let normal = tri_normal(point(a)?, point(b)?, point(c)?);
+        for id in [a, b, c] {
+            let acc = accum.get_mut(id).ok_or(bad_index)?;
+            *acc = add(*acc, normal);
         }
     }
     let mut normals = Vec::new_in(alloc);
     normals.try_reserve(n_pts).map_err(|_| ModelError::Alloc { what: "collider hull normals" })?;
-    for acc in accum.iter() {
-        let len = blaze_math::sqrt(acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]);
+    for &[x, y, z] in accum.iter() {
+        let len = blaze_math::sqrt(x * x + y * y + z * z);
         let n = if len > 0.0 && len.is_finite() {
-            [(acc[0] / len) as f32, (acc[1] / len) as f32, (acc[2] / len) as f32]
+            narrow([x / len, y / len, z / len])
         } else {
             return Err(ModelError::Argument { function: "hull_to_mesh", arg: "normal", accepted: "a finite, nonzero hull normal" });
         };
@@ -404,7 +394,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
     mut cache: Option<&mut PieceCache<'_>>,
 ) -> Result<Exported<'a>, ModelError> {
     let s = o.scratch;
-    if parts.len() > o.limits.most_parts as usize {
+    if u32::try_from(parts.len()).map_or(true, |n| n > o.limits.most_parts) {
         return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts { parts: parts.len(), most: o.limits.most_parts }));
     }
     if (o.decimate || o.lods.is_some()) && !(-1.0..=1.0).contains(&o.cos_crease) {
@@ -503,26 +493,29 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
     let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
     nodes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's nodes" })?;
     for (n, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
-        let view = ready_meshes[n].view();
-        let (ls, le) = lod_ranges[n];
-        let (hs, he) = hull_ranges[n];
+        let view = ready_meshes.get(n).ok_or(MeshError::OutOfRange)?.view();
+        let (ls, le) = *lod_ranges.get(n).ok_or(MeshError::OutOfRange)?;
+        let (hs, he) = *hull_ranges.get(n).ok_or(MeshError::OutOfRange)?;
         let mass = if let Some(d) = o.density {
             let mp = crate::part::checked_mass_properties(&verified_meshed(m)?, d)?;
             Some(MassFacts {
                 mass: mp.mass.as_kg(),
-                centre: [mp.centre[0].as_m(), mp.centre[1].as_m(), mp.centre[2].as_m()],
+                centre: mp.centre.map(Length::as_m),
                 inertia: mp.inertia,
             })
         } else {
             None
         };
-        let collider = if hs < he { Some(Collider::Hulls(&hull_views[hs..he])) } else { None };
+        let hulls = hull_views.get(hs..he).ok_or(MeshError::OutOfRange)?;
+        let collider = (!hulls.is_empty()).then_some(Collider::Hulls(hulls));
         let node = blaze_cad_out::Part {
             name: part.name.as_str(),
             parent: part.parent.map(|p| p.0),
-            transform: node_transform(part.placement, part.parent, &parts[..n], |p| p.placement)?,
+            transform: node_transform(
+                part.placement, part.parent, parts.get(..n).ok_or(MeshError::OutOfRange)?, |p| p.placement,
+            )?,
             mesh: Some(view),
-            lods: &lod_views[ls..le],
+            lods: lod_views.get(ls..le).ok_or(MeshError::OutOfRange)?,
             mass,
             joint: None,
             collider,
@@ -676,14 +669,15 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     if !(cells_u_f.is_finite() && cells_v_f.is_finite() && cells_u_f < f64::from(u32::MAX) && cells_v_f < f64::from(u32::MAX)) {
         return Err(ModelError::Svg(SvgError::TooManyCells { cells: u64::MAX, most }));
     }
-    let cells_u = cells_u_f.max(1.0) as u64;
-    let cells_v = cells_v_f.max(1.0) as u64;
+    let cells_u = crate::trunc_u64(cells_u_f.max(1.0));
+    let cells_v = crate::trunc_u64(cells_v_f.max(1.0));
     let total_cells = cells_u * cells_v;
     if total_cells > most {
         return Err(ModelError::Svg(SvgError::TooManyCells { cells: total_cells, most }));
     }
-    let nx = (cells_u + 1) as u32;
-    let ny = (cells_v + 1) as u32;
+    let too_large = ModelError::Svg(SvgError::TooManyCells { cells: total_cells, most });
+    let nx = u32::try_from(cells_u + 1).map_err(|_| too_large)?;
+    let ny = u32::try_from(cells_v + 1).map_err(|_| too_large)?;
     let nx_us = usize::try_from(nx).map_err(|_| ModelError::Alloc { what: "section grid width" })?;
     let ny_us = usize::try_from(ny).map_err(|_| ModelError::Alloc { what: "section grid height" })?;
     let total_samples = nx_us.checked_mul(ny_us).ok_or(ModelError::Alloc { what: "the section's sample grid" })?;
@@ -805,7 +799,10 @@ pub fn picture_exported_scene<'a>(
         let local = p.transform.to_matrix();
         let matrix = match p.parent {
             None => local,
-            Some(id) => world.get(id as usize).ok_or(ModelError::NoPart { id })?.compose(local),
+            Some(id) => {
+                let index = usize::try_from(id).map_err(|_| ModelError::NoPart { id })?;
+                world.get(index).ok_or(ModelError::NoPart { id })?.compose(local)
+            }
         };
         let det = matrix.det();
         if !det.is_finite() || det == 0.0 || !matrix.column_major().iter().all(|x| x.is_finite()) {

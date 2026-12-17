@@ -60,7 +60,7 @@ use blaze_cad_field::{
 };
 use blaze_math::{Aabb3, Mat3, Vec3};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::{Alloc, Vec, Xxh64};
+use blaze_own::{Alloc, FixedVec, Vec, Xxh64};
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Length};
 
@@ -302,13 +302,14 @@ impl Show for ThinWall {
 /// "gap of 1.2 to 1.21 mm, under the 5 mm clearance", or "parts meet, under the 5 mm clearance"
 impl Show for Interference {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        if self.gap[1].as_nm() <= 0 {
+        let [lo, hi] = self.gap;
+        if hi.as_nm() <= 0 {
             out.put_str("parts meet");
         } else {
             out.put_str("gap of ");
-            put_mm(out, self.gap[0].as_nm(), 3);
+            put_mm(out, lo.as_nm(), 3);
             out.put_str(" to ");
-            put_mm(out, self.gap[1].as_nm(), 3);
+            put_mm(out, hi.as_nm(), 3);
             out.put_str(" mm");
         }
         out.put_str(", under the ");
@@ -320,9 +321,10 @@ impl Show for Interference {
 /// "cover and deck: gap of 1.2 to 1.21 mm, under the 5 mm clearance"
 impl Show for AssemblyInterference {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.put_str(self.names[0].as_str());
+        let [a, b] = &self.names;
+        out.put_str(a.as_str());
         out.put_str(" and ");
-        out.put_str(self.names[1].as_str());
+        out.put_str(b.as_str());
         out.put_str(": ");
         Interference { gap: self.gap, clearance: self.clearance }.show(out);
     }
@@ -450,17 +452,24 @@ fn try_simplify<'s>(cur: &Tape<'_>, choices: Choices<'_>, scratch: Alloc<'s>) ->
 }
 
 /// Evaluate the centres of `kids` (`1..=8`) in one SIMD batch (`Lanes::Eight` / `Lanes::Four` /
-/// `Lanes::One`), writing results into `out[..kids.len()]`.
+/// `Lanes::One`), writing results into the matching prefix of `out`.
 fn batch_eval_centers(t: &Tape<'_>, kids: &[Aabb3], out: &mut [f64; 8], sc: &mut Scratch<'_>) -> Result<(), ModelError> {
     let n = kids.len();
     let mut xs = [0.0f64; 8];
     let mut ys = [0.0f64; 8];
     let mut zs = [0.0f64; 8];
-    for i in 0..n {
-        let c = kids[i].center();
-        xs[i] = c.x;
-        ys[i] = c.y;
-        zs[i] = c.z;
+    let too_many = || ModelError::Argument {
+        function: "batch_eval_centers", arg: "kids", accepted: "at most eight children",
+    };
+    let x = xs.get_mut(..n).ok_or_else(too_many)?;
+    let y = ys.get_mut(..n).ok_or_else(too_many)?;
+    let z = zs.get_mut(..n).ok_or_else(too_many)?;
+    let out = out.get_mut(..n).ok_or_else(too_many)?;
+    for (((x, y), z), kid) in x.iter_mut().zip(y.iter_mut()).zip(z.iter_mut()).zip(kids) {
+        let c = kid.center();
+        *x = c.x;
+        *y = c.y;
+        *z = c.z;
     }
     let lanes = if n == 8 {
         Lanes::Eight
@@ -469,7 +478,7 @@ fn batch_eval_centers(t: &Tape<'_>, kids: &[Aabb3], out: &mut [f64; 8], sc: &mut
     } else {
         Lanes::One
     };
-    eval_points(t, Points { x: &xs[..n], y: &ys[..n], z: &zs[..n] }, &mut out[..n], lanes, sc)?;
+    eval_points(t, Points { x, y, z }, out, lanes, sc)?;
     Ok(())
 }
 
@@ -869,14 +878,16 @@ fn walk_surface<'s, W>(
                         .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
                 }
                 let child_tape = active_tape(s_tape, &frames);
-                let (kids, n) = split(&c)?;
-                if most_boxes - boxes >= n as u64 {
-                    batch_eval_centers(child_tape, &kids[..n], &mut vals, sc)?;
-                    points = points.saturating_add(n as u64);
-                    for i in 0..n {
-                        let k = kids[i];
+                let kids = split(&c)?;
+                let n = u64::try_from(kids.len()).map_err(|_| ModelError::Argument {
+                    function: "walk_surface", arg: "kids", accepted: "a representable batch size",
+                })?;
+                if most_boxes - boxes >= n {
+                    batch_eval_centers(child_tape, kids.as_slice(), &mut vals, sc)?;
+                    points = points.saturating_add(n);
+                    for (&k, &value) in kids.iter().zip(vals.iter()) {
                         let k_sampling = k.longest_side() <= leaf;
-                        if vals[i].is_finite() && vals[i].abs() > (k.hi - k.lo).length() / 2.0 {
+                        if value.is_finite() && value.abs() > (k.hi - k.lo).length() / 2.0 {
                             boxes += 1;
                             if k_sampling {
                                 samples += 1;
@@ -886,7 +897,7 @@ fn walk_surface<'s, W>(
                         }
                     }
                 } else {
-                    for k in &kids[..n] {
+                    for k in kids.as_slice() {
                         stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
                     }
                 }
@@ -906,8 +917,7 @@ fn walk_surface<'s, W>(
                 return Ok(Checked { verdict: Verdict::Found(found), key, boxes, samples, points });
             }
             CellResult::Refine if side > floor => {
-                let (kids, n) = split(&c)?;
-                for k in &kids[..n] {
+                for k in split(&c)?.as_slice() {
                     stack.try_push((*k, false)).map_err(|_| ModelError::Alloc { what: "a check's box stack" })?;
                 }
             }
@@ -1037,15 +1047,21 @@ pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc
             bounds = bounds.union(&node.bounds);
         }
         let span = bounds.hi - bounds.lo;
-        let axis = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 };
+        let coordinate = |v: Vec3| {
+            if span.x >= span.y && span.x >= span.z { v.x } else if span.y >= span.z { v.y } else { v.z }
+        };
         let mid = nodes.len() / 2;
         nodes.sort_unstable_by(|a, b| {
-            a.bounds.center().to_array()[axis].total_cmp(&b.bounds.center().to_array()[axis])
+            coordinate(a.bounds.center()).total_cmp(&coordinate(b.bounds.center()))
                 .then(a.index.cmp(&b.index))
         });
-        nodes[mid].subtree = bounds;
-        build(&mut nodes[..mid]);
-        build(&mut nodes[mid + 1..]);
+        // Each child has at most half the nodes, bounding both walks by usize::BITS.
+        let (left, rest) = nodes.split_at_mut(mid);
+        if let Some((root, right)) = rest.split_first_mut() {
+            root.subtree = bounds;
+            build(left);
+            build(right);
+        }
     }
 
     let mut nodes = Vec::new_in(alloc);
@@ -1112,7 +1128,6 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
     let n = parts.len();
     u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
     let mut tapes: Vec<Tape<'_>, Alloc<'_>> = Vec::new_in(s);
-    tapes.try_reserve(n).map_err(|_| ModelError::Alloc { what: "assembly interference tapes" })?;
 
     for part in parts {
         let t = placed_tape(g, part, Detail::Shape, s)?;
@@ -1125,7 +1140,9 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
             let name = part.name.as_str().as_bytes();
             h(&tape.search_digest());
             h(&tape.limits().most_boxes.to_le_bytes());
-            h(&[name.len() as u8]);
+            // Name stores its byte count as u8 (Name::CAP is 48).
+            let [len, ..] = name.len().to_le_bytes();
+            h(&[len]);
             h(name);
         }
     });
@@ -1142,25 +1159,32 @@ pub fn no_interference_assembly<P: Planted<CadPlant>>(
 
     let tree = spatial_index(tapes.iter().map(|t| t.aabb()), s)?;
     let mut candidates = Vec::new_in(s);
-    for i in 0..n {
+    let part_id = |i: usize| u32::try_from(i).map_err(|_| ModelError::TooManyParts { most: u32::MAX });
+    for (i, (part, tape)) in parts.iter().zip(tapes.iter()).enumerate() {
         candidates.clear();
         let mut radius = c;
-        visit_parts(&tree, &tapes[i].aabb(), &mut radius, &mut |j, _| {
-            if j > i && tapes[i].aabb().gap(&tapes[j].aabb()) < c {
-                candidates.try_push(j).map_err(|_| ModelError::Alloc { what: "interference candidates" })?;
+        let bounds = tape.aabb();
+        visit_parts(&tree, &bounds, &mut radius, &mut |j, _| {
+            if j > i {
+                let other = tapes.get(j).ok_or(ModelError::NoPart { id: part_id(j)? })?;
+                if bounds.gap(&other.aabb()) < c {
+                    candidates.try_push(j).map_err(|_| ModelError::Alloc { what: "interference candidates" })?;
+                }
             }
             Ok(())
         })?;
         candidates.as_mut_slice().sort_unstable();
         for &j in candidates.as_slice() {
-            let checked = no_interference(&tapes[i], &tapes[j], o)?;
+            let id = part_id(j)?;
+            let other = tapes.get(j).ok_or(ModelError::NoPart { id })?;
+            let checked = no_interference(tape, other, o)?;
             total_boxes = total_boxes.saturating_add(checked.boxes);
             match checked.verdict {
                 Verdict::Pass => {}
                 Verdict::Found(f) => {
                     let found = AssemblyInterference {
-                        pair: [i as u32, j as u32],
-                        names: [parts[i].name, parts[j].name],
+                        pair: [part_id(i)?, id],
+                        names: [part.name, parts.get(j).ok_or(ModelError::NoPart { id })?.name],
                         gap: f.gap,
                         clearance: o.clearance,
                     };
@@ -1285,8 +1309,7 @@ pub fn fits_within_planted<P: Planted<CadPlant>>(
                 .try_push(TapeFrame { tape, region: c, stack_base: stack.len() })
                 .map_err(|_| ModelError::Alloc { what: "a check's tape stack" })?;
         }
-        let (kids, n) = split(&c)?;
-        for k in &kids[..n] {
+        for k in split(&c)?.as_slice() {
             push(&mut stack, *k)?;
         }
     }
@@ -1322,45 +1345,46 @@ impl MinNode {
     }
 }
 
+const INVALID_HEAP: ModelError = ModelError::Argument {
+    function: "min_along", arg: "heap", accepted: "a complete binary heap",
+};
+
 fn min_heap_push(h: &mut Vec<MinNode, Alloc<'_>>, node: MinNode) -> Result<(), ModelError> {
+    let mut i = h.len();
     h.try_push(node).map_err(|_| ModelError::Alloc { what: "a check's extent heap" })?;
-    let mut i = h.len() - 1;
     while i > 0 {
         let p = (i - 1) / 2;
-        if !h[i].better_than(&h[p]) {
+        let parent = *h.get(p).ok_or(INVALID_HEAP)?;
+        if !node.better_than(&parent) {
             break;
         }
-        h.swap(p, i);
+        *h.get_mut(i).ok_or(INVALID_HEAP)? = parent;
         i = p;
     }
+    *h.get_mut(i).ok_or(INVALID_HEAP)? = node;
     Ok(())
 }
 
-fn min_heap_pop(h: &mut Vec<MinNode, Alloc<'_>>) -> Option<MinNode> {
-    let n = h.len();
-    if n == 0 {
-        return None;
-    }
-    h.swap(0, n - 1);
-    let top = h.pop();
-    let n = h.len();
+fn min_heap_pop(h: &mut Vec<MinNode, Alloc<'_>>) -> Result<Option<MinNode>, ModelError> {
+    let Some(last) = h.pop() else { return Ok(None) };
+    let Some(&top) = h.first() else { return Ok(Some(last)) };
     let mut i = 0;
-    loop {
-        let (l, r) = (2 * i + 1, 2 * i + 2);
-        let mut m = i;
-        if l < n && h[l].better_than(&h[m]) {
-            m = l;
-        }
-        if r < n && h[r].better_than(&h[m]) {
-            m = r;
-        }
-        if m == i {
+    // Only internal nodes have children, so 2*i + 2 <= len.
+    while i < h.len() / 2 {
+        let left = 2 * i + 1;
+        let child = *h.get(left).ok_or(INVALID_HEAP)?;
+        let (next, best) = match h.get(left + 1) {
+            Some(&right) if right.better_than(&child) => (left + 1, right),
+            Some(_) | None => (left, child),
+        };
+        if !best.better_than(&last) {
             break;
         }
-        h.swap(i, m);
-        i = m;
+        *h.get_mut(i).ok_or(INVALID_HEAP)? = best;
+        i = next;
     }
-    top
+    *h.get_mut(i).ok_or(INVALID_HEAP)? = last;
+    Ok(Some(top))
 }
 
 /// Result of locating the solid's minimum extent `min_{f(p) <= 0} dot(p, u)`.
@@ -1385,7 +1409,7 @@ fn min_along(
     let mut heap: Vec<MinNode, Alloc<'_>> = Vec::new_in(scratch);
     min_heap_push(&mut heap, MinNode { lb: box_dot(root.lo, root.hi, u), side: root.longest_side(), b: root })?;
     let mut ub = f64::INFINITY;
-    while let Some(node) = min_heap_pop(&mut heap) {
+    while let Some(node) = min_heap_pop(&mut heap)? {
         if ub.is_finite() && ub - node.lb <= tol {
             return Ok(MinExtent::Found(node.lb));
         }
@@ -1412,8 +1436,7 @@ fn min_along(
         if (ub.is_finite() && node.side <= tol * 0.25) || node.side <= 1e-9 {
             continue;
         }
-        let (kids, n) = split(&node.b)?;
-        for k in &kids[..n] {
+        for k in split(&node.b)?.as_slice() {
             let klb = box_dot(k.lo, k.hi, u);
             if klb >= ub {
                 continue;
@@ -1451,11 +1474,12 @@ fn normalize_dir(dir: [f64; 3], function: &'static str, arg: &'static str) -> Re
     if !dir.iter().all(|v| v.is_finite()) {
         return Err(ModelError::Argument { function, arg, accepted: "a finite non-zero direction" });
     }
-    let scale = dir[0].abs().max(dir[1].abs()).max(dir[2].abs());
+    let [x, y, z] = dir;
+    let scale = x.abs().max(y.abs()).max(z.abs());
     if scale == 0.0 {
         return Err(ModelError::Argument { function, arg, accepted: "a finite non-zero direction" });
     }
-    let v = Vec3::new(dir[0] / scale, dir[1] / scale, dir[2] / scale);
+    let v = Vec3::new(x / scale, y / scale, z / scale);
     v.normalized().ok_or(ModelError::Argument { function, arg, accepted: "a finite non-zero direction" })
 }
 
@@ -1771,7 +1795,7 @@ fn push(stack: &mut Vec<Aabb3, Alloc<'_>>, b: Aabb3) -> Result<(), ModelError> {
 
 /// The cell cut at the middle of each axis at least half as long as its longest (so cells stay
 /// near cubes however flat the start): two, four or eight children, in a fixed order.
-fn split(b: &Aabb3) -> Result<([Aabb3; 8], usize), ModelError> {
+fn split(b: &Aabb3) -> Result<FixedVec<Aabb3, 8>, ModelError> {
     let size = b.hi - b.lo;
     let longest = b.longest_side();
     let mid = b.center();
@@ -1785,27 +1809,28 @@ fn split(b: &Aabb3) -> Result<([Aabb3; 8], usize), ModelError> {
             function: "split", arg: "bounds", accepted: "a representable interior midpoint on a long axis",
         });
     }
-    let mut out = [*b; 8];
-    let mut n = 0;
+    let [cut_x, cut_y, cut_z] = cut;
+    let mut out = FixedVec::new();
     for i in 0..8usize {
-        let bit = [i & 1 != 0, i & 2 != 0, i & 4 != 0];
-        if (bit[0] && !cut[0]) || (bit[1] && !cut[1]) || (bit[2] && !cut[2]) {
+        let (x, y, z) = (i & 1 != 0, i & 2 != 0, i & 4 != 0);
+        if (x && !cut_x) || (y && !cut_y) || (z && !cut_z) {
             continue;
         }
         let (mut lo, mut hi) = (b.lo, b.hi);
-        if cut[0] {
-            if bit[0] { lo.x = mid.x } else { hi.x = mid.x }
+        if cut_x {
+            if x { lo.x = mid.x } else { hi.x = mid.x }
         }
-        if cut[1] {
-            if bit[1] { lo.y = mid.y } else { hi.y = mid.y }
+        if cut_y {
+            if y { lo.y = mid.y } else { hi.y = mid.y }
         }
-        if cut[2] {
-            if bit[2] { lo.z = mid.z } else { hi.z = mid.z }
+        if cut_z {
+            if z { lo.z = mid.z } else { hi.z = mid.z }
         }
-        out[n] = Aabb3::new(lo, hi);
-        n += 1;
+        out.push(Aabb3::new(lo, hi)).map_err(|_| ModelError::Argument {
+            function: "split", arg: "bounds", accepted: "at most eight children",
+        })?;
     }
-    Ok((out, n))
+    Ok(out)
 }
 
 #[cfg(test)]

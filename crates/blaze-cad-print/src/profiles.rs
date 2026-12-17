@@ -292,25 +292,29 @@ pub const PRINTERS: [PrinterProfile; 18] = [
 
 /// Look up a printer profile by [`PrinterId`] in O(1).
 pub const fn printer_profile(id: PrinterId) -> &'static PrinterProfile {
+    let [
+        x1c, p1s, p1p, a1, a1_mini, h2d, mk4s, core_one, xl, mini_plus,
+        voron_350, voron_300, voron_02, k2_plus, k1_max, vcore, form4, fuse1_plus,
+    ] = &PRINTERS;
     match id {
-        PrinterId::BambuX1C => &PRINTERS[0],
-        PrinterId::BambuP1S => &PRINTERS[1],
-        PrinterId::BambuP1P => &PRINTERS[2],
-        PrinterId::BambuA1 => &PRINTERS[3],
-        PrinterId::BambuA1Mini => &PRINTERS[4],
-        PrinterId::BambuH2D => &PRINTERS[5],
-        PrinterId::PrusaMk4S => &PRINTERS[6],
-        PrinterId::PrusaCoreOne => &PRINTERS[7],
-        PrinterId::PrusaXl => &PRINTERS[8],
-        PrinterId::PrusaMiniPlus => &PRINTERS[9],
-        PrinterId::Voron24_350 => &PRINTERS[10],
-        PrinterId::Voron24_300 => &PRINTERS[11],
-        PrinterId::Voron02 => &PRINTERS[12],
-        PrinterId::CrealityK2Plus => &PRINTERS[13],
-        PrinterId::CrealityK1Max => &PRINTERS[14],
-        PrinterId::RatRigVCore4_400 => &PRINTERS[15],
-        PrinterId::FormlabsForm4 => &PRINTERS[16],
-        PrinterId::FormlabsFuse1Plus => &PRINTERS[17],
+        PrinterId::BambuX1C => x1c,
+        PrinterId::BambuP1S => p1s,
+        PrinterId::BambuP1P => p1p,
+        PrinterId::BambuA1 => a1,
+        PrinterId::BambuA1Mini => a1_mini,
+        PrinterId::BambuH2D => h2d,
+        PrinterId::PrusaMk4S => mk4s,
+        PrinterId::PrusaCoreOne => core_one,
+        PrinterId::PrusaXl => xl,
+        PrinterId::PrusaMiniPlus => mini_plus,
+        PrinterId::Voron24_350 => voron_350,
+        PrinterId::Voron24_300 => voron_300,
+        PrinterId::Voron02 => voron_02,
+        PrinterId::CrealityK2Plus => k2_plus,
+        PrinterId::CrealityK1Max => k1_max,
+        PrinterId::RatRigVCore4_400 => vcore,
+        PrinterId::FormlabsForm4 => form4,
+        PrinterId::FormlabsFuse1Plus => fuse1_plus,
     }
 }
 
@@ -392,7 +396,7 @@ pub(crate) fn validate_profiles(printer: &PrinterProfile, material: &MaterialPro
         });
     }
     for zone in printer.exclusion_zones {
-        if (0..3).any(|i| zone.min[i] > zone.max[i]) {
+        if zone.min.iter().zip(&zone.max).any(|(min, max)| min > max) {
             return Err(PrintError::Argument {
                 function: "validate_profiles",
                 arg: "exclusion_zones",
@@ -574,16 +578,17 @@ pub const MATERIALS: [MaterialProfile; 9] = [
 
 /// Look up a material profile by [`MaterialId`] in O(1).
 pub const fn material_profile(id: MaterialId) -> &'static MaterialProfile {
+    let [pla, petg, abs, asa, tpu, pa_cf, standard, tough, nylon] = &MATERIALS;
     match id {
-        MaterialId::Pla => &MATERIALS[0],
-        MaterialId::Petg => &MATERIALS[1],
-        MaterialId::Abs => &MATERIALS[2],
-        MaterialId::Asa => &MATERIALS[3],
-        MaterialId::Tpu95A => &MATERIALS[4],
-        MaterialId::PaCf => &MATERIALS[5],
-        MaterialId::ResinStandard => &MATERIALS[6],
-        MaterialId::ResinTough => &MATERIALS[7],
-        MaterialId::Nylon12Sls => &MATERIALS[8],
+        MaterialId::Pla => pla,
+        MaterialId::Petg => petg,
+        MaterialId::Abs => abs,
+        MaterialId::Asa => asa,
+        MaterialId::Tpu95A => tpu,
+        MaterialId::PaCf => pa_cf,
+        MaterialId::ResinStandard => standard,
+        MaterialId::ResinTough => tough,
+        MaterialId::Nylon12Sls => nylon,
     }
 }
 
@@ -706,13 +711,14 @@ pub const HEAT_SET_INSERTS: [HeatSetInsertSpec; 6] = [
 
 /// Look up brass heat-set insert geometry by [`InsertSize`] in O(1).
 pub const fn heat_set_insert(size: InsertSize) -> &'static HeatSetInsertSpec {
+    let [m2, m2_5, m3, m4, m5, m6] = &HEAT_SET_INSERTS;
     match size {
-        InsertSize::M2 => &HEAT_SET_INSERTS[0],
-        InsertSize::M2_5 => &HEAT_SET_INSERTS[1],
-        InsertSize::M3 => &HEAT_SET_INSERTS[2],
-        InsertSize::M4 => &HEAT_SET_INSERTS[3],
-        InsertSize::M5 => &HEAT_SET_INSERTS[4],
-        InsertSize::M6 => &HEAT_SET_INSERTS[5],
+        InsertSize::M2 => m2,
+        InsertSize::M2_5 => m2_5,
+        InsertSize::M3 => m3,
+        InsertSize::M4 => m4,
+        InsertSize::M5 => m5,
+        InsertSize::M6 => m6,
     }
 }
 

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-poly",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -81,6 +81,7 @@
     "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; made boolean duplicate-triangle metadata selection deterministic (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace five is_none_or calls in polygon bounds checks. Use map_or(true, ...) so failed checked arithmetic still rejects oversized mesh and ring work. Reviewed ops.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 In boolean.rs, build_bvh uses sort_unstable_by on each internal node's index range with the existing center and index comparator. The midpoint split and leaf index ordering are unchanged. Static review only. No builds or tests ran."
+    "H279 In boolean.rs, build_bvh uses sort_unstable_by on each internal node's index range with the existing center and index comparator. The midpoint split and leaf index ordering are unchanged. Static review only. No builds or tests ran.",
+    "H326 Checked mesh, selector, triangulation, modeling and boolean accesses. Bounded polygon, subdivision and BVH work and guarded nonfinite area and volume conversions. Six-rule static audit only. No builds or tests ran."
   ]
 }

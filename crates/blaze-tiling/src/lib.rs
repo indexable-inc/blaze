@@ -319,6 +319,15 @@ fn available_id(next: u32, reusing: bool, live: impl Fn(u32) -> bool) -> Option<
     (next..=u32::MAX).chain(1..next).find(|&id| !live(id))
 }
 
+fn cycle_index(current: usize, delta: isize, len: usize) -> Option<usize> {
+    if len <= 1 {
+        return None;
+    }
+    let step = delta.unsigned_abs() % len;
+    let forward = if delta < 0 { len - step } else { step };
+    Some(current.checked_add(forward)? % len)
+}
+
 /// Complete in-window workspace & BSP tiling window manager.
 pub struct TileManager<'a> {
     tabs: Vec<WorkspaceTab>,
@@ -378,7 +387,15 @@ impl<'a> TileManager<'a> {
     pub fn active_tab(&self) -> &WorkspaceTab {
         // Construction creates a tab, selection validates the slot, and
         // close_tab refuses the final removal and repairs the active index.
-        &self.tabs[self.active_tab]
+        // Keep the infallible accessor total even if those invariants regress.
+        // Zero is reserved and cannot identify a live tab or pane.
+        const EMPTY: &WorkspaceTab = &WorkspaceTab {
+            id: TabId(0),
+            root: TileNode::single(PaneId(0)),
+            focused: PaneId(0),
+            zoomed: false,
+        };
+        self.tabs.get(self.active_tab).or_else(|| self.tabs.first()).unwrap_or(EMPTY)
     }
 
     pub fn focused_pane(&self) -> PaneId {
@@ -441,11 +458,7 @@ impl<'a> TileManager<'a> {
     }
 
     pub fn cycle_tab(&mut self, delta: isize) -> Option<PaneId> {
-        if self.tabs.len() <= 1 {
-            return None;
-        }
-        let n = self.tabs.len() as isize;
-        let next = self.active_tab.checked_add(delta.rem_euclid(n) as usize)? % self.tabs.len();
+        let next = cycle_index(self.active_tab, delta, self.tabs.len())?;
         self.select_index(next)
     }
 
@@ -556,11 +569,8 @@ impl<'a> TileManager<'a> {
     pub fn cycle_pane(&mut self, delta: isize) -> Option<PaneId> {
         let leaves = self.active_tab_panes();
         let tab = self.tabs.get_mut(self.active_tab)?;
-        if leaves.len() <= 1 {
-            return None;
-        }
         let cur = leaves.iter().position(|&p| p == tab.focused)?;
-        let next = cur.checked_add(delta.rem_euclid(leaves.len() as isize) as usize)? % leaves.len();
+        let next = cycle_index(cur, delta, leaves.len())?;
         tab.focused = *leaves.get(next)?;
         tab.zoomed = false;
         Some(tab.focused)
@@ -739,7 +749,7 @@ impl<'a> TileManager<'a> {
 }
 
 impl TileNode {
-    fn single(pane: PaneId) -> Self {
+    const fn single(pane: PaneId) -> Self {
         Self { root: Link::Leaf(pane), rightmost: pane, splits: Vec::new() }
     }
 
@@ -1002,6 +1012,32 @@ impl TileNode {
     }
 }
 
+/// Round a coordinate to binary32, including subnormal values. Clamp in
+/// binary64 first so a rounded divider cannot escape its finite parent.
+fn bounded_coordinate(value: f64, start: f32, end: f32) -> f32 {
+    let x = value.max(f64::from(start)).min(f64::from(end));
+    let bits = x.to_bits();
+    let sign = if x.is_sign_negative() { 1_u32 << 31 } else { 0 };
+    let magnitude = bits & (u64::MAX >> 1);
+    let exponent = magnitude >> 52;
+    // Below 2^-150 even rounding up to the first subnormal is impossible.
+    if exponent < 873 {
+        return f32::from_bits(sign);
+    }
+    let (mantissa, shift) = if exponent < 897 {
+        // Restore the implicit leading bit for subnormals, shifting 30..=53 bits.
+        ((1_u64 << 52) | (magnitude & ((1_u64 << 52) - 1)), 926 - exponent)
+    } else {
+        // Rebase the exponent from bias 1023 to 127 before rounding.
+        (magnitude - (896_u64 << 52), 29)
+    };
+    let high = mantissa >> shift;
+    let remainder = mantissa & ((1_u64 << shift) - 1);
+    let half = 1_u64 << (shift - 1);
+    let rounded = high + u64::from(remainder > half || (remainder == half && high & 1 != 0));
+    f32::from_bits(sign | u32::try_from(rounded).unwrap_or(f32::MAX.to_bits()))
+}
+
 /// Widen before subtracting opposite extremes. A subpixel parent cannot
 /// promise a pixel per child, so divide its actual span proportionally.
 fn partition(start: f32, end: f32, gap: f32, ratio: f32) -> (f32, f32, f32, f32) {
@@ -1010,15 +1046,15 @@ fn partition(start: f32, end: f32, gap: f32, ratio: f32) -> (f32, f32, f32, f32)
     let available = span - gap;
     let width = available * f64::from(ratio);
     let width = if available >= 2.0 && width.is_finite() && width < 8_388_608.0 {
-        let rounded = (width + 0.5).clamp(0.0, 8_388_608.0) as u32;
-        f64::from(rounded).clamp(1.0, available - 1.0)
+        let biased = width + 0.5;
+        (biased - biased % 1.0).clamp(1.0, available - 1.0)
     } else {
         width
     };
     let a = f64::from(start) + width;
     let b = a + gap;
     let mid = (a + b) * 0.5;
-    let bounded = |x: f64| (x as f32).clamp(start, end);
+    let bounded = |x| bounded_coordinate(x, start, end);
     (bounded(a), bounded(b), bounded(mid - 4.0), bounded(mid + 4.0))
 }
 

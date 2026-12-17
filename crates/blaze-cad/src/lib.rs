@@ -46,7 +46,7 @@
 //! writes nothing: tapes and graphs are recomputed from the text in microseconds.
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -158,6 +158,43 @@ use blaze_cad_picture::PictureError;
 use blaze_own::planted::{NoPlant, Plants};
 use blaze_own::{Alloc, BTreeSet, Vec};
 use blaze_units::Length;
+
+// Truncate a binary64 significand toward zero. Negative values and NaNs map to
+// zero, and a magnitude above the unsigned range saturates at the upper bound.
+fn trunc_u64(value: f64) -> u64 {
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= 64 {
+        return u64::MAX;
+    }
+    let significand = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    if exponent >= 52 { significand << (exponent - 52) } else { significand >> (52 - exponent) }
+}
+
+fn trunc_i64(value: f64) -> i64 {
+    let magnitude = trunc_u64(value.abs());
+    if value.is_sign_negative() {
+        i64::try_from(magnitude).map_or(i64::MIN, |n| -n)
+    } else {
+        i64::try_from(magnitude).unwrap_or(i64::MAX)
+    }
+}
+
+// Both halves and the power-of-two scaling are exact. Only the addition rounds.
+fn u64_f64(value: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = value.to_le_bytes();
+    let hi = u32::from_le_bytes([e, f, g, h]);
+    let lo = u32::from_le_bytes([a, b, c, d]);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+fn i64_f64(value: i64) -> f64 {
+    let magnitude = u64_f64(value.unsigned_abs());
+    if value < 0 { -magnitude } else { magnitude }
+}
 
 /// What the library refuses, each naming the thing.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -408,22 +445,20 @@ impl<'a> Model<'a> {
         &self.parts
     }
 
-    fn part_index(&self, id: PartId) -> Result<usize, ModelError> {
-        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
-        if at >= self.parts.len() {
-            return Err(ModelError::NoPart { id: id.0 });
-        }
-        Ok(at)
-    }
-
     /// One part.
     pub fn part(&self, id: PartId) -> Result<&Part, ModelError> {
-        Ok(&self.parts[self.part_index(id)?])
+        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
+        self.parts.get(at).ok_or(ModelError::NoPart { id: id.0 })
+    }
+
+    fn part_mut(&mut self, id: PartId) -> Result<&mut Part, ModelError> {
+        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
+        self.parts.get_mut(at).ok_or(ModelError::NoPart { id: id.0 })
     }
 
     fn update_part(&mut self, id: PartId, apply: impl FnOnce(Part) -> Part) -> Result<(), ModelError> {
-        let at = self.part_index(id)?;
-        self.parts[at] = apply(self.parts[at]);
+        let part = self.part_mut(id)?;
+        *part = apply(*part);
         Ok(())
     }
 
@@ -475,7 +510,7 @@ impl<'a> Model<'a> {
     /// Set one part's parent in the exported scene hierarchy (`parent` must have been added before
     /// `id` so the hierarchy is a forest by construction).
     pub fn set_parent(&mut self, id: PartId, parent: Option<PartId>) -> Result<(), ModelError> {
-        let at = self.part_index(id)?;
+        let part = self.part_mut(id)?;
         if let Some(par) = parent {
             if par.0 >= id.0 {
                 return Err(ModelError::Argument {
@@ -485,7 +520,7 @@ impl<'a> Model<'a> {
                 });
             }
         }
-        self.parts[at] = self.parts[at].with_parent(parent);
+        *part = part.with_parent(parent);
         Ok(())
     }
 
@@ -515,14 +550,16 @@ impl<'a> Model<'a> {
     /// (used by [`ModelTx::rollback`] and [`ModelTx::undo`]; the hash-consed [`Graph`] is
     /// append-only so every existing [`Solid`] id remains valid).
     pub fn restore_snapshot(&mut self, parts: &[Part], features: &[PartFeature]) -> Result<(), ModelError> {
-        if parts.len() > self.most_parts as usize {
+        if parts.len() > usize::try_from(self.most_parts).unwrap_or(usize::MAX) {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
         let alloc = *self.parts.allocator();
         let mut names = BTreeSet::new_in(alloc);
         let mut feature_names = BTreeSet::new_in(alloc);
         for (i, part) in parts.iter().enumerate() {
-            if part.solid.id().index() as usize >= self.graph.len() || part.parent.is_some_and(|p| p.0 as usize >= i) {
+            if usize::try_from(part.solid.id().index()).map_or(true, |idx| idx >= self.graph.len())
+                || part.parent.is_some_and(|p| usize::try_from(p.0).map_or(true, |idx| idx >= i))
+            {
                 return Err(ModelError::Argument {
                     function: "Model::restore_snapshot",
                     arg: "parts",
@@ -622,8 +659,14 @@ pub mod prelude {
 
 /// Lengths in millimetres from three numbers: the commonest spelling of a size.
 ///
-/// # Panics
-/// As with [`Length::mm`], each input must be finite and fit the nanometre grid.
+/// Components outside the nanometre grid saturate at the nearest endpoint. NaN maps to zero.
 pub fn mm3(x: f64, y: f64, z: f64) -> [Length; 3] {
-    [Length::mm(x), Length::mm(y), Length::mm(z)]
+    [x, y, z].map(|mm| {
+        // Largest binary64 millimetre magnitude below 2^63 nanometres.
+        if mm.abs() <= 9_223_372_036_854.775 {
+            Length::mm(mm)
+        } else {
+            Length::nm(trunc_i64(mm * 1_000_000.0))
+        }
+    })
 }

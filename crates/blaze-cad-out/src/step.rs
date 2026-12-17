@@ -335,14 +335,14 @@ impl StepWriter<'_> {
         self.emit_triple("CARTESIAN_POINT('',(", scale(p_m, self.scale))
     }
 
-    fn emit_triple(&mut self, prefix: &str, d: D3) -> u64 {
+    fn emit_triple(&mut self, prefix: &str, [x, y, z]: D3) -> u64 {
         self.emit_with(|out| {
             out.str(prefix);
-            put_step_real(out, d[0]);
+            put_step_real(out, x);
             out.byte(b',');
-            put_step_real(out, d[1]);
+            put_step_real(out, y);
             out.byte(b',');
-            put_step_real(out, d[2]);
+            put_step_real(out, z);
             out.str("))");
         })
     }
@@ -470,7 +470,8 @@ fn validate_frame(shape: usize, axis: StepAxis) -> Result<Frame, StepError> {
         Some(v) => v,
         None => {
             // Pick a deterministic orthogonal reference vector when `ref_dir` is parallel to `w`.
-            let seed = if w[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let [wx, _, _] = w;
+            let seed = if wx.abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
             let Some(v) = unit(cross(w, seed)) else {
                 return Err(StepError::InvalidPrimitive { shape, why: "degenerate axis basis" });
             };
@@ -510,11 +511,11 @@ fn emit_box(
     origin: D3,
     size: D3,
 ) -> Result<u64, StepError> {
-    if !all_finite(origin) || !all_finite(size) || size[0] <= 0.0 || size[1] <= 0.0 || size[2] <= 0.0 {
+    if !all_finite(origin) || size.iter().any(|&d| !d.is_finite() || d <= 0.0) {
         return Err(StepError::InvalidPrimitive { shape, why: "box requires finite origin and positive size" });
     }
     let [x0, y0, z0] = origin;
-    let [x1, y1, z1] = [x0 + size[0], y0 + size[1], z0 + size[2]];
+    let [x1, y1, z1] = add(origin, size);
     let corners: [D3; 8] = [
         [x0, y0, z0],
         [x1, y0, z0],
@@ -526,19 +527,17 @@ fn emit_box(
         [x0, y1, z1],
     ];
     w.check_geometry(shape, &corners, &[])?;
-    let mut verts = [0u64; 8];
-    for i in 0..8 {
-        verts[i] = w.emit_vertex(corners[i]);
-    }
+    let verts = corners.map(|corner| w.emit_vertex(corner));
     let edge_pairs: [(usize, usize); 12] = [
         (0, 1), (1, 2), (2, 3), (3, 0), // bottom loop (0..4)
         (4, 5), (5, 6), (6, 7), (7, 4), // top loop    (4..8)
         (0, 4), (1, 5), (2, 6), (3, 7), // verticals   (8..12)
     ];
     let mut edges = [0u64; 12];
-    for i in 0..12 {
-        let (a, b) = edge_pairs[i];
-        edges[i] = w.emit_line_edge(corners[a], corners[b], verts[a], verts[b]).ok_or(
+    let corner = |i: usize| corners.get(i).copied().ok_or(StepError::CountOverflow);
+    let vertex = |i: usize| verts.get(i).copied().ok_or(StepError::CountOverflow);
+    for (edge, (a, b)) in edges.iter_mut().zip(edge_pairs) {
+        *edge = w.emit_line_edge(corner(a)?, corner(b)?, vertex(a)?, vertex(b)?).ok_or(
             StepError::InvalidPrimitive { shape, why: "degenerate box edge" },
         )?;
     }
@@ -553,15 +552,15 @@ fn emit_box(
         (1, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [(1, true), (10, true), (5, false), (9, false)]),
     ];
     let mut faces = [0u64; 6];
-    for (fi, &(c_idx, normal, ref_dir, loop_edges)) in face_defs.iter().enumerate() {
-        let ax = w.emit_axis2(corners[c_idx], normal, ref_dir);
+    for (face, (c_idx, normal, ref_dir, loop_edges)) in faces.iter_mut().zip(face_defs) {
+        let ax = w.emit_axis2(corner(c_idx)?, normal, ref_dir);
         let plane = w.emit_plane(ax);
         let mut oes = [0u64; 4];
-        for k in 0..4 {
-            let (e_idx, sense) = loop_edges[k];
-            oes[k] = w.emit_oriented_edge(edges[e_idx], sense);
+        for (oe, (e_idx, sense)) in oes.iter_mut().zip(loop_edges) {
+            let edge = *edges.get(e_idx).ok_or(StepError::CountOverflow)?;
+            *oe = w.emit_oriented_edge(edge, sense);
         }
-        faces[fi] = w.emit_face_from_edges(plane, &oes);
+        *face = w.emit_face_from_edges(plane, &oes);
     }
     Ok(w.emit_solid(name, &faces))
 }
@@ -626,8 +625,9 @@ fn emit_sphere(
     if !all_finite(center) || !(radius.is_finite() && radius > 0.0) {
         return Err(StepError::InvalidPrimitive { shape, why: "sphere requires finite center and positive radius" });
     }
-    let p_south = [center[0], center[1], center[2] - radius];
-    let p_north = [center[0], center[1], center[2] + radius];
+    let [x, y, z] = center;
+    let p_south = [x, y, z - radius];
+    let p_north = [x, y, z + radius];
     w.check_geometry(shape, &[center, p_south, p_north], &[radius])?;
     if p_south == p_north {
         return Err(StepError::InvalidPrimitive { shape, why: "sphere poles coincide" });
@@ -728,44 +728,45 @@ fn emit_cone(
     let e_bot = if bottom_radius > 0.0 {
         let bot_ax = w.emit_axis2(f.o, f.w, f.u);
         let ec = w.emit_circle_edge(bot_ax, bottom_radius, v_bot, v_bot);
-        loop_buf[loop_len] = w.emit_oriented_edge(ec, true);
+        *loop_buf.get_mut(loop_len).ok_or(StepError::CountOverflow)? = w.emit_oriented_edge(ec, true);
         loop_len += 1;
         Some(ec)
     } else {
         None
     };
 
-    loop_buf[loop_len] = w.emit_oriented_edge(e_seam, true);
+    *loop_buf.get_mut(loop_len).ok_or(StepError::CountOverflow)? = w.emit_oriented_edge(e_seam, true);
     loop_len += 1;
 
     let e_top = if top_radius > 0.0 {
         let top_ax = w.emit_axis2(top_origin, f.w, f.u);
         let ec = w.emit_circle_edge(top_ax, top_radius, v_top, v_top);
-        loop_buf[loop_len] = w.emit_oriented_edge(ec, false);
+        *loop_buf.get_mut(loop_len).ok_or(StepError::CountOverflow)? = w.emit_oriented_edge(ec, false);
         loop_len += 1;
         Some((ec, top_ax))
     } else {
         None
     };
 
-    loop_buf[loop_len] = w.emit_oriented_edge(e_seam, false);
+    *loop_buf.get_mut(loop_len).ok_or(StepError::CountOverflow)? = w.emit_oriented_edge(e_seam, false);
     loop_len += 1;
 
-    face_buf[face_count] = w.emit_face_from_edges(cone_surf, &loop_buf[..loop_len]);
+    let loop_edges = loop_buf.get(..loop_len).ok_or(StepError::CountOverflow)?;
+    *face_buf.get_mut(face_count).ok_or(StepError::CountOverflow)? = w.emit_face_from_edges(cone_surf, loop_edges);
     face_count += 1;
 
     if let Some(ec) = e_bot {
         let bot_cap_ax = w.emit_axis2(f.o, scale(f.w, -1.0), f.u);
-        face_buf[face_count] = w.emit_cap(bot_cap_ax, ec, false);
+        *face_buf.get_mut(face_count).ok_or(StepError::CountOverflow)? = w.emit_cap(bot_cap_ax, ec, false);
         face_count += 1;
     }
 
     if let Some((ec, top_ax)) = e_top {
-        face_buf[face_count] = w.emit_cap(top_ax, ec, true);
+        *face_buf.get_mut(face_count).ok_or(StepError::CountOverflow)? = w.emit_cap(top_ax, ec, true);
         face_count += 1;
     }
 
-    Ok(w.emit_solid(name, &face_buf[..face_count]))
+    Ok(w.emit_solid(name, face_buf.get(..face_count).ok_or(StepError::CountOverflow)?))
 }
 
 fn emit_torus(
@@ -844,14 +845,22 @@ fn emit_verified_mesh(
 ) -> Result<(), StepError> {
     let view = mesh.view();
     let spots = mesh.spots(scratch)?;
-    let point = |spot: u32| wide(view.positions()[idx(spots.first[idx(spot)])]);
-    let triangle = |t: u32| view.triangles()[idx(t)].map(|v| spots.of_vertex[idx(v)]);
+    let position = |v| view.positions().get(idx(v)).copied().map(wide).ok_or(StepError::CountOverflow);
+    let point = |spot| {
+        let vertex = *spots.first.get(idx(spot)).ok_or(StepError::CountOverflow)?;
+        position(vertex)
+    };
+    let triangle = |t| -> Result<[u32; 3], StepError> {
+        let &[a, b, c] = view.triangles().get(idx(t)).ok_or(StepError::CountOverflow)?;
+        let spot = |v| spots.of_vertex.get(idx(v)).copied().ok_or(StepError::CountOverflow);
+        Ok([spot(a)?, spot(b)?, spot(c)?])
+    };
     let n_tris = view.triangle_count();
 
     // 1. Share VERTEX_POINT and EDGE_CURVE across shading seams exactly as the verifier does.
     let mut vert_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(spots.first.len(), scratch)?;
     for &vertex in spots.first.iter() {
-        let pm = wide(view.positions()[idx(vertex)]);
+        let pm = position(vertex)?;
         let scaled = scale(pm, w.scale);
         if !all_finite(scaled) {
             return Err(StepError::DegenerateFace { shape, triangle: 0 });
@@ -865,8 +874,8 @@ fn emit_verified_mesh(
     let edge_count = n_tris_usize.checked_mul(3).ok_or(StepError::CountOverflow)?;
     let mut edges_key: Vec<UndirEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, scratch)?;
     for t in 0..n_tris {
-        let tri = triangle(t);
-        for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+        let [a, b, c] = triangle(t)?;
+        for &(a, b) in &[(a, b), (b, c), (c, a)] {
             let (key, _) = UndirEdge::new(a, b);
             edges_key.try_push(key).map_err(|r| r.why)?;
         }
@@ -877,10 +886,12 @@ fn emit_verified_mesh(
     // 3. Emit one LINE + EDGE_CURVE per unique undirected edge.
     let mut edge_ids: Vec<u64, Alloc<'_>> = Vec::try_with_capacity_in(edges_key.len(), scratch)?;
     for &e in edges_key.iter() {
-        let p0 = point(e.lo);
-        let p1 = point(e.hi);
+        let p0 = point(e.lo)?;
+        let p1 = point(e.hi)?;
+        let v0 = *vert_ids.get(idx(e.lo)).ok_or(StepError::CountOverflow)?;
+        let v1 = *vert_ids.get(idx(e.hi)).ok_or(StepError::CountOverflow)?;
         let ec = w
-            .emit_line_edge(p0, p1, vert_ids[idx(e.lo)], vert_ids[idx(e.hi)])
+            .emit_line_edge(p0, p1, v0, v1)
             .ok_or(StepError::DegenerateFace { shape, triangle: 0 })?;
         edge_ids.try_push(ec).map_err(|r| r.why)?;
     }
@@ -894,8 +905,8 @@ fn emit_verified_mesh(
         shells.try_push(Vec::new_in(scratch)).map_err(|r| r.why)?;
     }
     for t in 0..n_tris {
-        let tri = triangle(t);
-        let [p0, p1, p2] = tri.map(point);
+        let [a, b, c] = triangle(t)?;
+        let [p0, p1, p2] = [point(a)?, point(b)?, point(c)?];
         let Some(n) = unit(tri_normal(p0, p1, p2)) else {
             return Err(StepError::DegenerateFace { shape, triangle: t });
         };
@@ -904,14 +915,14 @@ fn emit_verified_mesh(
         };
         let ax = w.emit_axis2(p0, n, ref_dir);
         let plane = w.emit_plane(ax);
-        let pairs = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+        let pairs = [(a, b), (b, c), (c, a)];
         let mut oes = [0u64; 3];
-        for (k, &(a, b)) in pairs.iter().enumerate() {
+        for (oe, (a, b)) in oes.iter_mut().zip(pairs) {
             let (key, sense) = UndirEdge::new(a, b);
             let Ok(pos) = edges_key.binary_search(&key) else {
                 return Err(StepError::DegenerateFace { shape, triangle: t });
             };
-            oes[k] = w.emit_oriented_edge(edge_ids[pos], sense);
+            *oe = w.emit_oriented_edge(*edge_ids.get(pos).ok_or(StepError::CountOverflow)?, sense);
         }
         let face = w.emit_face_from_edges(plane, &oes);
         let shell = match &components {
@@ -930,7 +941,7 @@ fn emit_verified_mesh(
 
 #[inline]
 fn all_finite(v: D3) -> bool {
-    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+    v.iter().all(|x| x.is_finite())
 }
 
 /// `atan(z)` for `0 <= z <= 1` via reduction to `|u| <= tan(pi/12) < 0.268` and alternating series.
@@ -977,11 +988,10 @@ struct RealBuf {
 
 impl Put for RealBuf {
     fn put_str(&mut self, text: &str) {
-        let bytes = text.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.len);
-        let n = bytes.len().min(avail);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-        self.len += n;
+        for (slot, byte) in self.buf.iter_mut().skip(self.len).zip(text.bytes()) {
+            *slot = byte;
+            self.len += 1;
+        }
     }
 }
 
@@ -991,31 +1001,17 @@ fn put_step_real(out: &mut Bytes<'_>, x: f64) {
     let v = crate::sink::canon(x);
     let mut rb = RealBuf { buf: [0u8; 64], len: 0 };
     rb.float_debug(v);
-    let slice = &rb.buf[..rb.len];
-    let mut has_dot = false;
-    let mut exp_pos: Option<usize> = None;
-    for (i, &b) in slice.iter().enumerate() {
-        if b == b'.' {
-            has_dot = true;
-        } else if b == b'e' || b == b'E' {
-            exp_pos = Some(i);
-        }
-    }
-    match (has_dot, exp_pos) {
-        (true, None) => out.raw(slice),
-        (true, Some(ep)) => {
-            out.raw(&slice[..ep]);
-            out.byte(b'E');
-            out.raw(&slice[ep + 1..]);
-        }
-        (false, None) => {
-            out.raw(slice);
+    // The significand and exponent are ASCII runs, each written in one batch.
+    let digits = rb.buf.get(..rb.len).unwrap_or(&rb.buf);
+    let mut parts = digits.splitn(2, |&b| b == b'e' || b == b'E');
+    if let Some(mantissa) = parts.next() {
+        out.raw(mantissa);
+        if !mantissa.contains(&b'.') {
             out.str(".0");
         }
-        (false, Some(ep)) => {
-            out.raw(&slice[..ep]);
-            out.str(".0E");
-            out.raw(&slice[ep + 1..]);
-        }
+    }
+    if let Some(exponent) = parts.next() {
+        out.byte(b'E');
+        out.raw(exponent);
     }
 }

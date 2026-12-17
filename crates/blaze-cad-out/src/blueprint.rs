@@ -61,17 +61,20 @@ impl BlueprintUnit {
 
     #[inline]
     pub const fn unit_str(self) -> &'static str {
-        self.labels()[0]
+        let [label, _, _] = self.labels();
+        label
     }
 
     #[inline]
     pub const fn area_unit_str(self) -> &'static str {
-        self.labels()[1]
+        let [_, label, _] = self.labels();
+        label
     }
 
     #[inline]
     pub const fn volume_unit_str(self) -> &'static str {
-        self.labels()[2]
+        let [_, _, label] = self.labels();
+        label
     }
 
     #[inline]
@@ -129,9 +132,9 @@ pub fn blueprint<'a>(
 
     let view = mesh.view();
     let aabb = surface_bounds(&view);
-    let dx = f64::from(aabb.max[0]) - f64::from(aabb.min[0]);
-    let dy = f64::from(aabb.max[1]) - f64::from(aabb.min[1]);
-    let dz = f64::from(aabb.max[2]) - f64::from(aabb.min[2]);
+    let [xmin, ymin, zmin] = wide(aabb.min);
+    let [xmax, ymax, zmax] = wide(aabb.max);
+    let [dx, dy, dz] = [xmax - xmin, ymax - ymin, zmax - zmin];
     let max_dim = dx.max(dy).max(dz);
     if !(max_dim.is_finite() && max_dim > 0.0) {
         return Err(BlueprintError::EmptyBounds);
@@ -150,14 +153,13 @@ pub fn blueprint<'a>(
     let edge_count = idx(n_tris).checked_mul(3).ok_or(BlueprintError::CountOverflow)?;
     let mut half_edges: Vec<HalfEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, s)?;
     for t in 0..n_tris {
-        let c = view.corners(TriId(t));
-        let n = unit(tri_normal(wide(c[0]), wide(c[1]), wide(c[2])))
+        let [a, b, c] = view.corners(TriId(t)).map(wide);
+        let n = unit(tri_normal(a, b, c))
             .ok_or(BlueprintError::DegenerateTriangle { triangle: t })?;
         tri_normals.try_push(n).map_err(|r| r.why)?;
-        let tri = view.triangles()[idx(t)];
-        let s0 = spot_of[idx(tri[0])];
-        let s1 = spot_of[idx(tri[1])];
-        let s2 = spot_of[idx(tri[2])];
+        let &[i, j, k] = view.triangles().get(idx(t)).ok_or(BlueprintError::CountOverflow)?;
+        let spot = |v| spot_of.get(idx(v)).copied().ok_or(BlueprintError::CountOverflow);
+        let (s0, s1, s2) = (spot(i)?, spot(j)?, spot(k)?);
         for &(a, b) in &[(s0, s1), (s1, s2), (s2, s0)] {
             if a != b {
                 let (lo, hi) = if a < b { (a, b) } else { (b, a) };
@@ -169,18 +171,15 @@ pub fn blueprint<'a>(
 
     // Collapse half-edge runs into unique geometric edges with their incident triangles.
     let mut geom_edges: Vec<GeomEdge, Alloc<'_>> = Vec::new_in(s);
-    let mut i = 0usize;
-    while i < half_edges.len() {
-        let lo = half_edges[i].lo;
-        let hi = half_edges[i].hi;
-        let t0 = half_edges[i].tri;
-        let mut j = i + 1;
-        while j < half_edges.len() && half_edges[j].lo == lo && half_edges[j].hi == hi {
-            j += 1;
+    let mut edges = half_edges.iter().peekable();
+    while let Some(&HalfEdge { lo, hi, tri: t0 }) = edges.next() {
+        let mut t1 = None;
+        while let Some(edge) = edges.next_if(|e| e.lo == lo && e.hi == hi) {
+            t1.get_or_insert(edge.tri);
         }
-        let t1 = if j > i + 1 { Some(half_edges[i + 1].tri) } else { None };
-        geom_edges.try_push(GeomEdge { lo: spots.first[idx(lo)], hi: spots.first[idx(hi)], t0, t1 }).map_err(|r| r.why)?;
-        i = j;
+        let lo = *spots.first.get(idx(lo)).ok_or(BlueprintError::CountOverflow)?;
+        let hi = *spots.first.get(idx(hi)).ok_or(BlueprintError::CountOverflow)?;
+        geom_edges.try_push(GeomEdge { lo, hi, t0, t1 }).map_err(|r| r.why)?;
     }
 
     // 2. Define the 4 canonical views and compute shared orthogonal scale.
@@ -244,13 +243,11 @@ pub fn blueprint<'a>(
     const ISO_INNER_H: f64 = 260.0;
 
     // Only triangle corners belong to the drawing. Unused vertices can be arbitrarily distant.
-    let min = wide(aabb.min);
-    let max = wide(aabb.max);
-    let ortho = |u: usize, v: usize| Bounds2D { min_u: min[u], max_u: max[u], min_v: min[v], max_v: max[v] };
-    let top_ext = ortho(0, 1);
-    let front_ext = ortho(0, 2);
-    let right_ext = ortho(1, 2);
-    let iso_ext = projected_bounds(view.triangles().iter().flatten().map(|&i| wide(view.positions()[idx(i)])), &view_iso);
+    let top_ext = Bounds2D { min_u: xmin, max_u: xmax, min_v: ymin, max_v: ymax };
+    let front_ext = Bounds2D { min_u: xmin, max_u: xmax, min_v: zmin, max_v: zmax };
+    let right_ext = Bounds2D { min_u: ymin, max_u: ymax, min_v: zmin, max_v: zmax };
+    let corners = (0..n_tris).flat_map(|t| view.corners(TriId(t)).map(wide));
+    let iso_ext = projected_bounds(corners, &view_iso);
 
     let ortho_max_u = top_ext.span_u().max(front_ext.span_u()).max(right_ext.span_u());
     let ortho_max_v = top_ext.span_v().max(front_ext.span_v()).max(right_ext.span_v());
@@ -570,12 +567,12 @@ fn emit_view(
 
     let show_hidden = !spec.is_iso && geometry.show_hidden;
     for &e in geometry.edges {
-        let n0 = geometry.tri_normals[idx(e.t0)];
+        let n0 = *geometry.tri_normals.get(idx(e.t0)).ok_or(BlueprintError::CountOverflow)?;
         let d0 = dot(n0, spec.dir);
         let (is_feature, is_visible) = match e.t1 {
             None => (true, d0 >= -1e-9),
             Some(t1) => {
-                let n1 = geometry.tri_normals[idx(t1)];
+                let n1 = *geometry.tri_normals.get(idx(t1)).ok_or(BlueprintError::CountOverflow)?;
                 let d1 = dot(n1, spec.dir);
                 let sharp = dot(n0, n1) < geometry.crease_cos;
                 let silhouette = (d0 > 1e-9) != (d1 > 1e-9);
@@ -589,8 +586,8 @@ fn emit_view(
         if !is_visible && !show_hidden {
             continue;
         }
-        let (x1, y1) = project(wide(geometry.positions[idx(e.lo)]));
-        let (x2, y2) = project(wide(geometry.positions[idx(e.hi)]));
+        let (x1, y1) = project(wide(*geometry.positions.get(idx(e.lo)).ok_or(BlueprintError::CountOverflow)?));
+        let (x2, y2) = project(wide(*geometry.positions.get(idx(e.hi)).ok_or(BlueprintError::CountOverflow)?));
         let dx = x2 - x1;
         let dy = y2 - y1;
         if dx * dx + dy * dy < 1e-4 {

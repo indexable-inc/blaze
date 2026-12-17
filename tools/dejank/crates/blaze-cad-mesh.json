@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-mesh",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -112,6 +112,7 @@
     "H230 (#4083) re-verified bit-for-bit output determinism, cross-crate signature parity against origin/main, and Stage-0 compatibility with zero edits required (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace four is_none_or calls in mesh processing. Use map_or(true, ...) to retain first-candidate selection and the existing vertex comparisons. Reviewed canon.rs, decompose.rs, simplify.rs, weld.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 (P2) Replaced three as_flattened length calls. cache.rs reuses the adjacency length and vecs.rs counts three corners per triangle. In contour.rs and decompose.rs, sort_unstable_by replaces median selection with the same center and ID comparisons. The zone index stores the median and the decomposition index splits at it. Static review only. No builds or tests ran."
+    "H279 (P2) Replaced three as_flattened length calls. cache.rs reuses the adjacency length and vecs.rs counts three corners per triangle. In contour.rs and decompose.rs, sort_unstable_by replaces median selection with the same center and ID comparisons. The zone index stores the median and the decomposition index splits at it. Static review only. No builds or tests ran.",
+    "H326 reviewed all six safe-by-default rules. Replaced panicking accessors, indexing and casts with checked columns, bounded conversions and explicit invalid-input results. Bounded zone reservations and hierarchy depth. Meshed::verified retains a copy of the original checked geometry for an unverified replacement, while try_verified returns None. Static review only, no builds or tests."
   ]
 }

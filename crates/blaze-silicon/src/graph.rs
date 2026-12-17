@@ -4,6 +4,7 @@
 //! All types are strictly `#![no_std]` with zero heap allocation and zero silent CPU fallbacks
 //! (Rules 3, 11, 73).
 
+use bstd::int::Cast;
 use bstd::vec::FixedVec;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -226,11 +227,15 @@ impl<F: TexFormatMarker> PingPongTex2d<F> {
 /// buffering with `in_flight_depth = 3`), the read slot differs from the current write slot.
 /// The caller must still synchronize with the earlier GPU write before reading.
 pub struct ReadbackRing<T: Pod + Default, const N: usize> {
-    slots: FixedVec<MetalBuf<T>, N>,
+    // Store slot N - 1 separately so even infallible access needs no indexing.
+    prefix: FixedVec<MetalBuf<T>, N>,
+    last: MetalBuf<T>,
     elems_per_slot: usize,
 }
 
 impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
+    const SLOT_COUNT: u64 = Cast::<usize, u64>::widen(N);
+
     /// Returns the ring slot index written by GPU frame `frame_idx` (`frame_idx % N`).
     /// For the unconstructible zero-slot ring, returns the past-end index zero.
     #[inline]
@@ -238,16 +243,15 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
         if N == 0 {
             return 0;
         }
-        // All supported pointer widths fit u64. The remainder is strictly
-        // below N, hence representable even on a 32-bit host.
-        (frame_idx % (N as u64)) as usize
+        // The remainder is below N, so saturation is exact at every host width.
+        Cast::<u64, usize>::saturate(frame_idx % Self::SLOT_COUNT)
     }
 
     /// Returns the previous slot for a pipeline depth in `1..N`, or `None` during
     /// warmup or for an invalid depth. Zero would select the current write slot.
     #[inline]
     pub const fn read_slot_index(frame_idx: u64, in_flight_depth: u64) -> Option<usize> {
-        if in_flight_depth == 0 || in_flight_depth >= (N as u64) || frame_idx < in_flight_depth {
+        if in_flight_depth == 0 || in_flight_depth >= Self::SLOT_COUNT || frame_idx < in_flight_depth {
             return None;
         }
         Some(Self::write_slot_index(frame_idx - in_flight_depth))
@@ -270,16 +274,19 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
                 "ReadbackRing::new requires elems_per_slot > 0",
             )));
         }
-        // FixedVec drops the initialized prefix if allocation or mapping fails.
-        let mut slots = FixedVec::new();
-        for _ in 0..N {
+        let new_slot = || -> Result<MetalBuf<T>, SiliconError> {
             let mut buf = metal.new_typed_buffer::<T>(elems_per_slot)?;
             buf.try_as_mut_slice()?.fill(T::default());
-            slots.try_push(buf).map_err(|_| SiliconError::InvalidArgument(
+            Ok(buf)
+        };
+        // FixedVec drops the initialized prefix if allocation or mapping fails.
+        let mut prefix = FixedVec::new();
+        for _ in 1..N {
+            prefix.try_push(new_slot()?).map_err(|_| SiliconError::InvalidArgument(
                 ErrorMsg::from_str_trunc("readback ring capacity exceeded"),
             ))?;
         }
-        Ok(Self { slots, elems_per_slot })
+        Ok(Self { prefix, last: new_slot()?, elems_per_slot })
     }
 
     /// Returns the untyped [`MetalBuffer`] for GPU writes during `frame_idx` (`frame_idx % N`).
@@ -291,15 +298,21 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
     /// Returns the typed [`MetalBuf<T>`] for `frame_idx` (`frame_idx % N`).
     #[inline]
     pub fn write_buf_typed(&self, frame_idx: u64) -> &MetalBuf<T> {
-        // Construction requires N > FRAME_RING_LEN and the index is reduced modulo N.
-        &self.slots.as_slice()[Self::write_slot_index(frame_idx)]
+        self.slot(Self::write_slot_index(frame_idx))
+    }
+
+    #[inline]
+    fn slot(&self, index: usize) -> &MetalBuf<T> {
+        self.prefix.as_slice().get(index).unwrap_or(&self.last)
     }
 
     /// Returns a mutable reference to the typed [`MetalBuf<T>`] for `frame_idx` (`frame_idx % N`).
     #[inline]
     pub fn write_buf_typed_mut(&mut self, frame_idx: u64) -> &mut MetalBuf<T> {
-        // Construction requires N > FRAME_RING_LEN and the index is reduced modulo N.
-        &mut self.slots.as_mut_slice()[Self::write_slot_index(frame_idx)]
+        self.prefix
+            .as_mut_slice()
+            .get_mut(Self::write_slot_index(frame_idx))
+            .unwrap_or(&mut self.last)
     }
 
     /// Reads the completed GPU→CPU readback slice from `(frame_idx - in_flight_depth) % N`.
@@ -314,7 +327,7 @@ impl<T: Pod + Default, const N: usize> ReadbackRing<T, N> {
         in_flight_depth: u64,
     ) -> Option<MetalSliceGuard<'_, T>> {
         let slot = Self::read_slot_index(frame_idx, in_flight_depth)?;
-        match self.slots.as_slice().get(slot)?.try_borrow_slice() {
+        match self.slot(slot).try_borrow_slice() {
             Ok(guard) => Some(guard),
             Err(_) => None,
         }
@@ -403,9 +416,11 @@ impl<'a, const MAX_PASSES: usize> PassGraph<'a, MAX_PASSES> {
     /// Views the recorded passes in execution order as a contiguous slice.
     #[inline]
     pub fn as_slice(&self) -> &[RtComputePass<'a>] {
-        // SAFETY: push writes a checked slot before advancing len. clear
-        // resets len, and the shared borrow prevents overwriting this prefix.
-        unsafe { self.passes.get(..self.len).unwrap_or_default().assume_init_ref() }
+        let prefix = self.passes.get(..self.len).unwrap_or_default();
+        // SAFETY: MaybeUninit has the size and alignment of its payload. Push
+        // initializes each checked slot before advancing len. The shared borrow
+        // keeps this contiguous prefix live and prevents writes to its elements.
+        unsafe { core::slice::from_raw_parts(prefix.as_ptr().cast(), prefix.len()) }
     }
 
     /// Executes the recorded pass graph pipelined onto a live 120 Hz [`LiveMetalWindow`] in one

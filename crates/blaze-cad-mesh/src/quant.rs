@@ -36,7 +36,7 @@
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
-use crate::geom::{Aabb, D3, P3, narrow, round_even, trunc, unit, wide};
+use crate::geom::{Aabb, D3, P3, narrow, narrow_f32, round_even, trunc, trunc_i64, unit, wide};
 use crate::ids::VertexId;
 use crate::measure::bounds;
 use crate::mesh::MeshView;
@@ -60,8 +60,8 @@ impl Dequantize {
     #[inline]
     pub fn apply(&self, q: [u16; 3]) -> P3 {
         let mut p = [0.0f32; 3];
-        for a in 0..3 {
-            p[a] = self.offset[a] + f32::from(q[a]) * self.scale[a];
+        for ((out, code), (offset, scale)) in p.iter_mut().zip(q).zip(self.offset.into_iter().zip(self.scale)) {
+            *out = offset + f32::from(code) * scale;
         }
         p
     }
@@ -125,9 +125,7 @@ pub fn quantize_positions_planted<'a>(
     let b = match opts.within {
         Within::OwnBounds => bounds(view),
         Within::Box(given) => {
-            let valid = (0..3).all(|a| {
-                given.min[a].is_finite() && given.max[a].is_finite() && given.min[a] <= given.max[a]
-            });
+            let valid = given.min.iter().zip(given.max).all(|(&lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi);
             if !valid && view.positions().is_empty() {
                 return Err(QuantError::InvalidBox { within: given });
             }
@@ -143,32 +141,35 @@ pub fn quantize_positions_planted<'a>(
     let (min, max) = if b.is_empty() { ([0.0; 3], [0.0; 3]) } else { (wide(b.min), wide(b.max)) };
     let mut scale = [0.0f32; 3];
     let mut bound = [0.0f64; 3];
-    for a in 0..3 {
-        if extent[a] > 0.0 {
-            let step = extent[a] / 65535.0;
-            scale[a] = step as f32;
+    let axes = min.into_iter().zip(max).zip(extent).zip(b.min);
+    for (a, ((((lo, hi), span), offset), (factor, error))) in axes.zip(scale.iter_mut().zip(&mut bound)).enumerate() {
+        if span > 0.0 {
+            let step = span / 65535.0;
+            *factor = narrow_f32(step);
             // The decoder is monotone on each axis, so the last code bounds every result.
-            if !(b.min[a] + 65535.0 * scale[a]).is_finite() {
+            if !(offset + 65535.0 * *factor).is_finite() {
                 return Err(QuantError::DecodeOverflow { axis: a });
             }
-            let m = min[a].abs().max(max[a].abs());
+            let m = lo.abs().max(hi.abs());
             let ulp24 = 1.0 / 16_777_216.0;
-            bound[a] = step * 0.5 + 65535.0 * ulp24 * step + 4.0 * ulp24 * (extent[a] + m) + (extent[a] + m) / 1_099_511_627_776.0;
-            bound[a] += 65536.0 * f64::from(f32::from_bits(1));
+            *error = step * 0.5 + 65535.0 * ulp24 * step + 4.0 * ulp24 * (span + m) + (span + m) / 1_099_511_627_776.0;
+            *error += 65536.0 * f64::from(f32::from_bits(1));
         }
     }
     let toward_zero = plant.has(QuantPlant::TowardZero);
     let mut values = Vec::try_with_capacity_in(view.positions().len(), opts.alloc)?;
     for p in view.positions() {
         let mut q = [0u16; 3];
-        for a in 0..3 {
+        let axes = p.iter().zip(min).zip(extent).zip(scale);
+        for (axis, ((((&x, lo), span), factor), code)) in axes.zip(&mut q).enumerate() {
             // glTF replaces zero scales by one to keep its node invertible.
             // Only zero codes preserve the decoded position under that substitution.
-            if scale[a] > 0.0 {
-                let t = (f64::from(p[a]) - min[a]) / extent[a] * 65535.0;
+            if factor > 0.0 {
+                let t = (f64::from(x) - lo) / span * 65535.0;
                 let r = if toward_zero { trunc(t) } else { round_even(t) };
                 // Clamped to the range first, so the conversion is exact.
-                q[a] = r.clamp(0.0, 65535.0) as u16;
+                *code = u16::try_from(trunc_i64(r.clamp(0.0, 65535.0)))
+                    .map_err(|_| QuantError::DecodeOverflow { axis })?;
             }
         }
         push(&mut values, q)?;
@@ -198,9 +199,10 @@ pub struct QuantNormalsOpts<'a> {
 
 /// The square point of a unit vector (module documentation).
 fn oct_square(n: D3) -> [f64; 2] {
-    let l1 = n[0].abs() + n[1].abs() + n[2].abs();
-    let (x, y) = (n[0] / l1, n[1] / l1);
-    if n[2] >= 0.0 {
+    let [x, y, z] = n;
+    let l1 = x.abs() + y.abs() + z.abs();
+    let (x, y) = (x / l1, y / l1);
+    if z >= 0.0 {
         [x, y]
     } else {
         [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y)]
@@ -209,7 +211,7 @@ fn oct_square(n: D3) -> [f64; 2] {
 
 /// The unit vector of a square point.
 fn oct_sphere(p: [f64; 2]) -> P3 {
-    let (x, y) = (p[0], p[1]);
+    let [x, y] = p;
     let z = 1.0 - x.abs() - y.abs();
     let u = if z >= 0.0 { [x, y, z] } else { [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y), z] };
     // `|u|₁ = 1`, so `|u|` is at least `1/sqrt(3)` and the unit vector exists.
@@ -229,22 +231,24 @@ fn snorm(x: f64, m: f64) -> f64 {
 pub fn encode_oct16(n: P3) -> Option<[i16; 2]> {
     let p = oct_square(unit(wide(n))?);
     // Each `snorm` is an integer in `-32767..=32767`.
-    Some([snorm(p[0], 32767.0) as i16, snorm(p[1], 32767.0) as i16])
+    let [Ok(x), Ok(y)] = p.map(|v| i16::try_from(trunc_i64(snorm(v, 32767.0)))) else { return None };
+    Some([x, y])
 }
 
 pub fn decode_oct16(q: [i16; 2]) -> P3 {
-    oct_sphere([(f64::from(q[0]) / 32767.0).max(-1.0), (f64::from(q[1]) / 32767.0).max(-1.0)])
+    oct_sphere(q.map(|v| (f64::from(v) / 32767.0).max(-1.0)))
 }
 
 /// `n`'s 8-bit octahedral code, or `None` for a vector of no direction.
 pub fn encode_oct8(n: P3) -> Option<[i8; 2]> {
     let p = oct_square(unit(wide(n))?);
     // Each `snorm` is an integer in `-127..=127`.
-    Some([snorm(p[0], 127.0) as i8, snorm(p[1], 127.0) as i8])
+    let [Ok(x), Ok(y)] = p.map(|v| i8::try_from(trunc_i64(snorm(v, 127.0)))) else { return None };
+    Some([x, y])
 }
 
 pub fn decode_oct8(q: [i8; 2]) -> P3 {
-    oct_sphere([(f64::from(q[0]) / 127.0).max(-1.0), (f64::from(q[1]) / 127.0).max(-1.0)])
+    oct_sphere(q.map(|v| (f64::from(v) / 127.0).max(-1.0)))
 }
 
 /// Every vertex normal, octahedral.

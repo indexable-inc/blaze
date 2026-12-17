@@ -41,7 +41,7 @@ pub unsafe trait Pod: Copy + 'static {
     /// Views `self` as its exact byte representation (zero copy, no uninitialized padding).
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        let ptr = (&raw const *self).cast::<u8>();
+        let ptr = core::ptr::from_ref(self).cast::<u8>();
         let len = size_of::<Self>();
         // SAFETY: The reference supplies non-null storage even for a ZST.
         // Pod has no padding, so its full extent is readable for this borrow.
@@ -51,7 +51,7 @@ pub unsafe trait Pod: Copy + 'static {
     /// Views `self` as a mutable byte slice.
     #[inline]
     fn as_bytes_mut(&mut self) -> &mut [u8] {
-        let ptr = (&raw mut *self).cast::<u8>();
+        let ptr = core::ptr::from_mut(self).cast::<u8>();
         let len = size_of::<Self>();
         // SAFETY: The exclusive reference supplies non-null storage even for a ZST.
         // Pod initializes all bytes and every replacement bit pattern is valid.
@@ -488,7 +488,8 @@ impl TexId {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TexDesc256(pub [u8; 32]);
 
-const _: () = assert!(size_of::<TexDesc256>() == 32 && align_of::<TexDesc256>() == 32);
+const _: [(); 32] = [(); size_of::<TexDesc256>()];
+const _: [(); 32] = [(); align_of::<TexDesc256>()];
 
 impl TexDesc256 {
     /// Byte stride of one descriptor in the GPU heap.
@@ -563,10 +564,13 @@ impl<'a> DescriptorHeap<'a> {
     }
 
     /// Computes the GPU virtual address of slot `id` (`gpu_base + id * 32`), or `None` if out
-    /// of bounds or on 64-bit address overflow.
+    /// of bounds, on a misaligned GPU base or on 64-bit address overflow.
     #[inline]
     pub fn gpu_addr_of(&self, id: TexId) -> Option<GpuAddr> {
         self.read(id)?;
+        if !self.gpu_base.is_aligned(TexDesc256::SIZE_U64) {
+            return None;
+        }
         let byte_offset = u64::from(id.0).checked_mul(TexDesc256::SIZE_U64)?;
         let start = self.gpu_base.checked_add(byte_offset)?;
         start.checked_add(TexDesc256::SIZE_U64 - 1)?;

@@ -8,6 +8,7 @@ use blaze_math::Vec3;
 
 use crate::brdf::{SurfacePbr, unit};
 use crate::texture::fbm3;
+use crate::zip_rgb;
 
 /// Per-point geometric intelligence decoded from `COLOR_0` (`[u8; 4]`) or a baked SDF mask map.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -28,12 +29,8 @@ impl SurfaceMasks {
     /// Decode from normalized `[u8; 4]` `COLOR_0`.
     #[inline]
     pub fn from_rgba8(c: [u8; 4]) -> SurfaceMasks {
-        SurfaceMasks {
-            ao: f64::from(c[0]) / 255.0,
-            curvature: f64::from(c[1]) / 255.0,
-            cavity: f64::from(c[2]) / 255.0,
-            height: f64::from(c[3]) / 255.0,
-        }
+        let [ao, curvature, cavity, height] = c.map(|v| f64::from(v) / 255.0);
+        SurfaceMasks { ao, curvature, cavity, height }
     }
 }
 
@@ -160,9 +157,7 @@ pub fn apply_smart_material(
     if smart.macro_variation > 0.0 {
         let mv = smart.macro_variation.clamp(0.0, 1.0);
         let tint = 1.0 + (macro_n - 0.5) * 0.36 * mv;
-        surface.base_colour[0] = (surface.base_colour[0] * tint).clamp(0.0, 1.0);
-        surface.base_colour[1] = (surface.base_colour[1] * tint).clamp(0.0, 1.0);
-        surface.base_colour[2] = (surface.base_colour[2] * tint).clamp(0.0, 1.0);
+        surface.base_colour = surface.base_colour.map(|c| (c * tint).clamp(0.0, 1.0));
         surface.roughness = (surface.roughness + (macro_n - 0.5) * 0.28 * mv).clamp(0.04, 1.0);
     }
 
@@ -176,9 +171,7 @@ pub fn apply_smart_material(
         let convex = ((curvature - 0.53) / 0.28).clamp(0.0, 1.0);
         let chip = ((convex * (0.55 + 0.90 * detail_n) - 0.15) * 1.45).clamp(0.0, 1.0);
         let w = (chip * wear_gain).clamp(0.0, 1.0);
-        for c in 0..3 {
-            surface.base_colour[c] += (unit(smart.edge_colour[c]) - surface.base_colour[c]) * w;
-        }
+        surface.base_colour = zip_rgb(surface.base_colour, smart.edge_colour, |c, edge| c + (unit(edge) - c) * w);
         surface.metallic += (unit(smart.edge_metallic) - surface.metallic) * w;
         surface.roughness += (unit(smart.edge_roughness).max(0.04) - surface.roughness) * w;
         // Worn paint strips clearcoat too.
@@ -193,9 +186,7 @@ pub fn apply_smart_material(
         let ao_inv = 1.0 - ao;
         let pool = (concave * 0.55 + cav_inv * 0.45 + ao_inv * 0.35).clamp(0.0, 1.0);
         let g = (pool * (0.65 + 0.55 * detail_n) * grime_gain).clamp(0.0, 0.92);
-        for c in 0..3 {
-            surface.base_colour[c] += (unit(smart.grime_colour[c]) - surface.base_colour[c]) * g;
-        }
+        surface.base_colour = zip_rgb(surface.base_colour, smart.grime_colour, |c, grime| c + (unit(grime) - c) * g);
         surface.metallic *= 1.0 - 0.9 * g;
         surface.roughness += (unit(smart.grime_roughness).max(0.04) - surface.roughness) * g;
         surface.clearcoat *= 1.0 - g;
@@ -207,9 +198,7 @@ pub fn apply_smart_material(
         let up_dot = unit(world_normal.dot(up));
         let top = ((up_dot - 0.55) / 0.45).clamp(0.0, 1.0);
         let d = (top * top * (0.45 + 0.80 * macro_n) * dust_gain).clamp(0.0, 0.85);
-        for c in 0..3 {
-            surface.base_colour[c] += (unit(smart.dust_colour[c]) - surface.base_colour[c]) * d;
-        }
+        surface.base_colour = zip_rgb(surface.base_colour, smart.dust_colour, |c, dust| c + (unit(dust) - c) * d);
         surface.metallic *= 1.0 - 0.85 * d;
         surface.roughness = (surface.roughness + (0.94 - surface.roughness) * d).clamp(0.04, 1.0);
     }

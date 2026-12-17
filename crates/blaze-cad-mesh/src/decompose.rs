@@ -33,9 +33,9 @@
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
-use crate::MeshLimits;
+use crate::{MeshLimits, item, slot};
 use crate::check::Verified;
-use crate::geom::{Aabb, D3, P3, cross, dot, narrow, sub, tri_normal, wide};
+use crate::geom::{Aabb, D3, P3, add, cross, dot, narrow, narrow_f32, scale, sub, tri_normal, trunc_i64, wide};
 use crate::hull::{Hull, HullError, HullOpts, convex_hull};
 use crate::ids::{TriId, VertexId};
 use crate::measure::{bounds, mass_properties};
@@ -71,7 +71,7 @@ pub struct Decomposition<'a> {
 pub enum DecomposeError {
     /// A concavity that is negative or not finite.
     BadConcavity { concavity: f64 },
-    /// A ray grid of no rays, more than 4,096 a side, or more than 2^25 hits.
+    /// A ray grid of no rays, more than 4,096 a side, or more than 2^28 hits.
     BadRays { rays: u32 },
     NoPieceCapacity,
     InvalidHull { cell: Aabb },
@@ -94,14 +94,15 @@ struct Rays<'s> {
 fn footprint(tri: [D3; 3], xy: [f64; 2]) -> Option<[f64; 3]> {
     let [a, b, c] = tri;
     let [x, y] = xy;
-    let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+    let [[ax, ay, _], [bx, by, _], [cx, cy, _]] = tri;
+    let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
     if area == 0.0 {
         return None;
     }
     let edge = |u: D3, v: D3| {
-        let (u, v) = if area > 0.0 { (u, v) } else { (v, u) };
-        let d = (u[0] - x) * (v[1] - y) - (v[0] - x) * (u[1] - y);
-        let owns = v[1] > u[1] || (v[1] == u[1] && v[0] < u[0]);
+        let ([ux, uy, _], [vx, vy, _]) = if area > 0.0 { (u, v) } else { (v, u) };
+        let d = (ux - x) * (vy - y) - (vx - x) * (uy - y);
+        let owns = vy > uy || (vy == uy && vx < ux);
         if d > 0.0 || (d == 0.0 && owns) { Some(d) } else { None }
     };
     let (wa, wb, wc) = (edge(b, c)?, edge(c, a)?, edge(a, b)?);
@@ -112,41 +113,45 @@ fn footprint(tri: [D3; 3], xy: [f64; 2]) -> Option<[f64; 3]> {
 fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, DecomposeError> {
     let total = side.checked_mul(side).ok_or(DecomposeError::BadRays { rays: side })?;
     let box_ = bounds(view);
-    let lo = [f64::from(box_.min[0]), f64::from(box_.min[1])];
-    let ext = box_.extent();
-    let step = [ext[0] / f64::from(side), ext[1] / f64::from(side)];
+    let [lx, ly, _] = wide(box_.min);
+    let lo = [lx, ly];
+    let [dx, dy, _] = box_.extent();
+    let step = [dx / f64::from(side), dy / f64::from(side)];
+    let [sx, sy] = step;
     if step.iter().any(|&d| !d.is_finite() || d <= 0.0) {
         return Err(DecomposeError::InvalidHull { cell: box_ });
     }
     // Budget 16 crossings per ray on a 4096² grid, bounded by the largest allocation.
-    let max_hits = (1usize << 28).min(isize::MAX as usize / core::mem::size_of::<(u32, f64, f64)>());
+    let max_hits = (1usize << 28).min((usize::MAX >> 1) / core::mem::size_of::<(u32, f64, f64)>());
     let mut tagged: V<'_, (u32, f64, f64)> = Vec::new_in(s);
     for t in 0..view.triangle_count() {
         let c = view.get_corners(TriId(t)).ok_or(DecomposeError::InvalidHull { cell: box_ })?;
-        let (a, b, cc) = (wide(c[0]), wide(c[1]), wide(c[2]));
-        let nz = tri_normal(a, b, cc)[2];
+        let [a, b, cc] = c.map(wide);
+        let [_, _, nz] = tri_normal(a, b, cc);
         if nz == 0.0 {
             continue;
         }
         let sign = if nz > 0.0 { 1.0 } else { -1.0 };
-        let index = |v: f64, axis: usize| {
-            let x = (v - lo[axis]) / step[axis];
+        let index = |v: f64, origin: f64, spacing: f64| {
+            let x = (v - origin) / spacing;
             if !x.is_finite() {
                 return Err(DecomposeError::InvalidHull { cell: box_ });
             }
-            Ok(x.clamp(0.0, f64::from(side - 1)) as u32)
+            let bounded = x.clamp(0.0, f64::from(side.saturating_sub(1)));
+            u32::try_from(trunc_i64(bounded)).map_err(|_| DecomposeError::BadRays { rays: side })
         };
-        let (i0, i1) = (index(a[0].min(b[0]).min(cc[0]), 0)?, index(a[0].max(b[0]).max(cc[0]), 0)?);
-        let (j0, j1) = (index(a[1].min(b[1]).min(cc[1]), 1)?, index(a[1].max(b[1]).max(cc[1]), 1)?);
+        let ([ax, ay, az], [bx, by, bz], [cx, cy, cz]) = (a, b, cc);
+        let (i0, i1) = (index(ax.min(bx).min(cx), lx, sx)?, index(ax.max(bx).max(cx), lx, sx)?);
+        let (j0, j1) = (index(ay.min(by).min(cy), ly, sy)?, index(ay.max(by).max(cy), ly, sy)?);
         for i in i0..=i1 {
             for j in j0..=j1 {
-                let x = lo[0] + (f64::from(i) + 0.5) * step[0];
-                let y = lo[1] + (f64::from(j) + 0.5) * step[1];
-                if let Some(w) = footprint([a, b, cc], [x, y]) {
+                let x = lx + (f64::from(i) + 0.5) * sx;
+                let y = ly + (f64::from(j) + 0.5) * sy;
+                if let Some([wa, wb, wc]) = footprint([a, b, cc], [x, y]) {
                     if tagged.len() >= max_hits {
                         return Err(DecomposeError::BadRays { rays: side });
                     }
-                    push(&mut tagged, (i * side + j, w[0] * a[2] + w[1] * b[2] + w[2] * cc[2], sign))?;
+                    push(&mut tagged, (i * side + j, wa * az + wb * bz + wc * cz, sign))?;
                 }
             }
         }
@@ -156,37 +161,46 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
     let mut start = crate::vecs::filled(at(total) + 1, 0usize, s)?;
     let mut hits = Vec::try_with_capacity_in(tagged.len(), s)?;
     for &(r, z, sign) in tagged.iter() {
-        start[at(r) + 1] += 1;
+        *start.get_mut(at(r) + 1).ok_or(DecomposeError::BadRays { rays: side })? += 1;
         push(&mut hits, (z, sign))?;
     }
-    for r in 0..at(total) {
-        start[r + 1] += start[r];
+    let mut prefix = 0;
+    for count in start.iter_mut() {
+        prefix += *count;
+        *count = prefix;
     }
     Ok(Rays { side, lo, step, start, hits })
 }
 
 impl Rays<'_> {
     /// The estimated solid volume inside `cell`.
-    fn volume(&self, cell: &Aabb) -> f64 {
-        let (z0, z1) = (f64::from(cell.min[2]), f64::from(cell.max[2]));
+    fn volume(&self, cell: &Aabb) -> Option<f64> {
+        let [x0, y0, z0] = wide(cell.min);
+        let [x1, y1, z1] = wide(cell.max);
+        if !(z0 <= z1) {
+            return None;
+        }
+        let [lx, ly] = self.lo;
+        let [sx, sy] = self.step;
         let mut total = 0.0;
         for i in 0..self.side {
-            let x = self.lo[0] + (f64::from(i) + 0.5) * self.step[0];
-            if x < f64::from(cell.min[0]) || x >= f64::from(cell.max[0]) {
+            let x = lx + (f64::from(i) + 0.5) * sx;
+            if x < x0 || x >= x1 {
                 continue;
             }
             for j in 0..self.side {
-                let y = self.lo[1] + (f64::from(j) + 0.5) * self.step[1];
-                if y < f64::from(cell.min[1]) || y >= f64::from(cell.max[1]) {
+                let y = ly + (f64::from(j) + 0.5) * sy;
+                if y < y0 || y >= y1 {
                     continue;
                 }
                 let r = at(i * self.side + j);
-                for &(z, sign) in &self.hits[self.start[r]..self.start[r + 1]] {
+                let range = *self.start.get(r)?..*self.start.get(r + 1)?;
+                for &(z, sign) in self.hits.get(range)? {
                     total += sign * (z.clamp(z0, z1) - z0);
                 }
             }
         }
-        total * self.step[0] * self.step[1]
+        Some(total * sx * sy)
     }
 }
 
@@ -238,18 +252,19 @@ impl<'s> SpatialIndex<'s> {
         let leaf = if split { 0..0 } else { first..first + ids.len() };
         push(nodes, BoxNode { bounds: cell, after: 0, leaf })?;
         if split {
-            let ext = cell.extent();
-            let mut axis = 0;
-            for k in 1..3 {
-                if ext[k] > ext[axis] {
-                    axis = k;
-                }
-            }
+            let [x, y, z] = cell.extent();
+            let coordinate: fn(D3) -> f64 = if z > x && z > y {
+                |[_, _, v]: D3| v
+            } else if y > x {
+                |[_, v, _]: D3| v
+            } else {
+                |[v, _, _]: D3| v
+            };
             let mid = ids.len() / 2;
             // All IDs were resolved above against the same immutable view.
             ids.sort_unstable_by(|&i, &j| {
                 match (bounds(i), bounds(j)) {
-                    (Some(a), Some(b)) => a.centre()[axis].total_cmp(&b.centre()[axis]).then(i.cmp(&j)),
+                    (Some(a), Some(b)) => coordinate(a.centre()).total_cmp(&coordinate(b.centre())).then(i.cmp(&j)),
                     (None, Some(_)) => core::cmp::Ordering::Less,
                     (Some(_), None) => core::cmp::Ordering::Greater,
                     (None, None) => i.cmp(&j),
@@ -260,7 +275,7 @@ impl<'s> SpatialIndex<'s> {
             Self::build(nodes, right, first + mid, whole, bounds, depth + 1)?;
         }
         let after = nodes.len();
-        nodes[root].after = after;
+        nodes.get_mut(root).ok_or(DecomposeError::InvalidHull { cell })?.after = after;
         Ok(())
     }
 
@@ -272,11 +287,13 @@ impl<'s> SpatialIndex<'s> {
         core::iter::from_fn(move || {
             while cursor < nodes.len() || !leaf.is_empty() {
                 if let Some(i) = leaf.next() {
-                    return Some(ids[i]);
+                    return ids.get(i).copied();
                 }
                 let node = nodes.get(cursor)?;
                 let b = node.bounds;
-                if (0..3).any(|a| b.min[a] > query.max[a] || b.max[a] < query.min[a]) {
+                if b.min.iter().zip(query.max).any(|(&lo, hi)| lo > hi)
+                    || b.max.iter().zip(query.min).any(|(&hi, lo)| hi < lo)
+                {
                     cursor = node.after;
                 } else {
                     cursor += 1;
@@ -291,17 +308,20 @@ impl<'s> SpatialIndex<'s> {
 /// Whether `p` is inside the solid: the hits above it on a `+z` ray sum to one exit.
 fn inside(view: &MeshView<'_>, triangles: &SpatialIndex<'_>, p: D3) -> Option<bool> {
     let mut count = 0.0f64;
-    let mut column = Aabb { min: narrow(p), max: narrow(p) };
-    column.max[2] = f32::MAX;
+    let [x, y, z] = p;
+    let min = narrow(p);
+    let [cx, cy, _] = min;
+    let column = Aabb { min, max: [cx, cy, f32::MAX] };
     for t in triangles.overlapping(column) {
         let c = view.get_corners(TriId(t))?;
-        let (a, b, cc) = (wide(c[0]), wide(c[1]), wide(c[2]));
-        let nz = tri_normal(a, b, cc)[2];
+        let [a, b, cc] = c.map(wide);
+        let [_, _, nz] = tri_normal(a, b, cc);
         if nz == 0.0 {
             continue;
         }
-        if let Some(w) = footprint([a, b, cc], [p[0], p[1]]) {
-            if w[0] * a[2] + w[1] * b[2] + w[2] * cc[2] > p[2] {
+        if let Some(weights) = footprint([a, b, cc], [x, y]) {
+            let [[_, _, az], [_, _, bz], [_, _, cz]] = [a, b, cc];
+            if dot(weights, [az, bz, cz]) > z {
                 count += if nz > 0.0 { 1.0 } else { -1.0 };
             }
         }
@@ -325,7 +345,9 @@ fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V
         Ok(())
     };
     let (lo, hi) = (wide(cell.min), wide(cell.max));
-    let within = |p: D3, skip: usize| (0..3).all(|a| a == skip || (lo[a] <= p[a] && p[a] <= hi[a]));
+    let within = |p: D3, skip: usize| {
+        lo.iter().zip(hi).zip(p).enumerate().all(|(axis, ((&l, h), x))| axis == skip || (l <= x && x <= h))
+    };
     for i in ctx.vertices.overlapping(*cell) {
         let p = view.get_position(VertexId(i)).ok_or(DecomposeError::InvalidHull { cell: *cell })?;
         if cell.contains(p) {
@@ -334,16 +356,15 @@ fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V
     }
     for t in ctx.triangles.overlapping(*cell) {
         let c = view.get_corners(TriId(t)).ok_or(DecomposeError::InvalidHull { cell: *cell })?;
-        let w = [wide(c[0]), wide(c[1]), wide(c[2])];
+        let [a, b, d] = c.map(wide);
         // Edges against the six face planes.
-        for k in 0..3 {
-            let (a, b) = (w[k], w[(k + 1) % 3]);
-            for axis in 0..3 {
-                for plane in [lo[axis], hi[axis]] {
-                    if (a[axis] < plane && b[axis] > plane) || (a[axis] > plane && b[axis] < plane) {
-                        let f = (plane - a[axis]) / (b[axis] - a[axis]);
-                        let mut p = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
-                        p[axis] = plane;
+        for (start, end) in [(a, b), (b, d), (d, a)] {
+            for (axis, ((&l, h), (x, y))) in lo.iter().zip(hi).zip(start.into_iter().zip(end)).enumerate() {
+                for plane in [l, h] {
+                    if (x < plane && y > plane) || (x > plane && y < plane) {
+                        let f = (plane - x) / (y - x);
+                        let mut p = add(start, scale(sub(end, start), f));
+                        *slot(&mut p, axis)? = plane;
                         if within(p, axis) {
                             include(narrow(p))?;
                         }
@@ -352,34 +373,37 @@ fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V
             }
         }
         // The triangle against the twelve box edges.
-        let n = cross(sub(w[1], w[0]), sub(w[2], w[0]));
-        for axis in 0..3 {
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            if n[axis] == 0.0 {
+        let n = cross(sub(b, a), sub(d, a));
+        for [axis, u, v] in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+            let normal = item(&n, axis)?;
+            if normal == 0.0 {
                 continue;
             }
-            for cu in [lo[u], hi[u]] {
-                for cv in [lo[v], hi[v]] {
+            for cu in [item(&lo, u)?, item(&hi, u)?] {
+                for cv in [item(&lo, v)?, item(&hi, v)?] {
                     // The line `x_u = cu, x_v = cv` meets the plane at one `x_axis`.
-                    let mut p = [0.0f64; 3];
-                    p[u] = cu;
-                    p[v] = cv;
-                    p[axis] = w[0][axis] - (n[u] * (cu - w[0][u]) + n[v] * (cv - w[0][v])) / n[axis];
-                    if p[axis] < lo[axis] || p[axis] > hi[axis] {
+                    let offset = item(&n, u)? * (cu - item(&a, u)?) + item(&n, v)? * (cv - item(&a, v)?);
+                    let x = item(&a, axis)? - offset / normal;
+                    if x < item(&lo, axis)? || x > item(&hi, axis)? {
                         continue;
                     }
-                    if in_triangle(w, p) {
+                    let mut p = [0.0f64; 3];
+                    *slot(&mut p, u)? = cu;
+                    *slot(&mut p, v)? = cv;
+                    *slot(&mut p, axis)? = x;
+                    if in_triangle([a, b, d], p) {
                         include(narrow(p))?;
                     }
                 }
             }
         }
     }
+    let ([x0, y0, z0], [x1, y1, z1]) = (lo, hi);
     for corner in 0..8u32 {
         let p = [
-            if corner & 1 == 0 { lo[0] } else { hi[0] },
-            if corner & 2 == 0 { lo[1] } else { hi[1] },
-            if corner & 4 == 0 { lo[2] } else { hi[2] },
+            if corner & 1 == 0 { x0 } else { x1 },
+            if corner & 2 == 0 { y0 } else { y1 },
+            if corner & 4 == 0 { z0 } else { z1 },
         ];
         if inside(view, &ctx.triangles, p).ok_or(DecomposeError::InvalidHull { cell: *cell })? {
             include(narrow(p))?;
@@ -390,8 +414,9 @@ fn cell_points<'s>(ctx: &Ctx<'_, '_, '_>, cell: &Aabb, s: Alloc<'s>) -> Result<V
 
 /// Whether `p`, on the triangle's plane, is inside it (closed).
 fn in_triangle(w: [D3; 3], p: D3) -> bool {
-    let n = cross(sub(w[1], w[0]), sub(w[2], w[0]));
-    (0..3).all(|k| dot(cross(sub(w[(k + 1) % 3], w[k]), sub(p, w[k])), n) >= 0.0)
+    let [a, b, c] = w;
+    let n = cross(sub(b, a), sub(c, a));
+    [(a, b), (b, c), (c, a)].into_iter().all(|(u, v)| dot(cross(sub(v, u), sub(p, u)), n) >= 0.0)
 }
 
 /// What every piece is made against.
@@ -411,7 +436,7 @@ impl Ctx<'_, '_, '_> {
         match convex_hull(&points, HullOpts { limits: self.limits, alloc, scratch: self.scratch }) {
             Ok(hull) => {
                 let volume = hull.checked_volume().ok_or(DecomposeError::InvalidHull { cell })?;
-                let concavity = volume - self.grid.volume(&cell);
+                let concavity = volume - self.grid.volume(&cell).ok_or(DecomposeError::InvalidHull { cell })?;
                 Ok(Some(ConvexPiece { hull, cell, concavity }))
             }
             Err(HullError::TooFewPoints { .. } | HullError::Degenerate { .. }) => Ok(None),
@@ -421,13 +446,14 @@ impl Ctx<'_, '_, '_> {
 }
 
 /// The two halves of `cell` split on `axis` at `fraction`.
-fn halves(cell: Aabb, axis: usize, fraction: f64) -> (Aabb, Aabb) {
-    let at_ = f64::from(cell.min[axis]) + (f64::from(cell.max[axis]) - f64::from(cell.min[axis])) * fraction;
-    let plane = at_ as f32;
+fn halves(cell: Aabb, axis: usize, fraction: f64) -> Result<(Aabb, Aabb), DecomposeError> {
+    let lo = f64::from(item(&cell.min, axis)?);
+    let hi = f64::from(item(&cell.max, axis)?);
+    let plane = narrow_f32(lo + (hi - lo) * fraction);
     let (mut a, mut b) = (cell, cell);
-    a.max[axis] = plane;
-    b.min[axis] = plane;
-    (a, b)
+    *slot(&mut a.max, axis)? = plane;
+    *slot(&mut b.min, axis)? = plane;
+    Ok((a, b))
 }
 
 pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result<Decomposition<'a>, DecomposeError> {
@@ -480,12 +506,12 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
             continue;
         }
         let mut best: Option<(f64, usize, f64)> = None;
-        for axis in 0..3 {
-            if current.cell.min[axis] >= current.cell.max[axis] {
+        for (axis, (&lo, hi)) in current.cell.min.iter().zip(current.cell.max).enumerate() {
+            if lo >= hi {
                 continue;
             }
             for fraction in [0.25, 0.5, 0.75] {
-                let (a, b) = halves(current.cell, axis, fraction);
+                let (a, b) = halves(current.cell, axis, fraction)?;
                 if a == current.cell || b == current.cell {
                     continue;
                 }
@@ -506,7 +532,7 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
             push(&mut done, current)?;
             continue;
         };
-        let (a, b) = halves(current.cell, axis, fraction);
+        let (a, b) = halves(current.cell, axis, fraction)?;
         // The second half is pushed first, so the first is split first.
         for half in [b, a] {
             let p = ctx.piece(half, opts.alloc)?.ok_or(DecomposeError::InvalidHull { cell: half })?;

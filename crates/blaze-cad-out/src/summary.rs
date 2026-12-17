@@ -51,19 +51,21 @@ pub fn summary_planted<'a>(
     let mut out = Bytes::new(opts.alloc);
     let mut roles: Vec<u32, Alloc<'_>> = Vec::new_in(opts.scratch);
     for (i, part) in scene.parts.iter().enumerate() {
-        if let Some(p) = part.parent {
-            if idx(p) >= i {
-                return Err(SummaryError::ParentOrder { part: i, parent: p });
-            }
-        }
+        let parent = match part.parent {
+            Some(p) => Some(
+                scene.parts.get(idx(p)).filter(|_| idx(p) < i)
+                    .ok_or(SummaryError::ParentOrder { part: i, parent: p })?,
+            ),
+            None => None,
+        };
         if part.mesh.is_none() && plant.has(SummaryPlant::SkipGroups) {
             continue;
         }
         out.escaped(part.name);
         out.str("\tparent=");
-        match part.parent {
+        match parent {
             Some(p) => {
-                out.escaped(scene.parts[idx(p)].name);
+                out.escaped(p.name);
             }
             None => {
                 out.str("-");

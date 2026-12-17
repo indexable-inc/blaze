@@ -12,6 +12,7 @@
 
 #![blaze::sans_io]
 
+use blaze_int::idx;
 use blaze_math::{Vec3, sqrt};
 use blaze_own::{Alloc, Vec};
 use crate::ClothError;
@@ -23,7 +24,7 @@ use crate::detail::GarmentMesh;
 use crate::gltf_io::LoadedGlb;
 use crate::pose_sweep::{JointRot, rifle_aim_rotations};
 use crate::skin::{PoseMode, PosedMannequin, SkinnedWeights, blended_mat4, invert_affine_point, mul_point, pose_joints};
-use crate::push;
+use crate::{at, at_mut, push, trunc_i64};
 
 /// Canonical gameplay articulation poses used to generate pose-space corrective morph targets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,16 +82,16 @@ fn pose_head<'a>(
     out: &mut Vec<Vec3, Alloc<'a>>,
 ) -> Result<(), ClothError> {
     let rigid = if !head.positions.is_empty() && head.joints_0.is_empty() {
-        let j = body.joints.iter().position(|j| &j.name[..] == b"head")
+        let j = body.joints.iter().position(|j| j.name.as_slice() == b"head")
             .ok_or(Invalid("missing head joint"))?;
-        Some(posed.skin_mats[j])
+        Some(at(&posed.skin_mats, j)?)
     } else {
         None
     };
     for (i, &p) in head.positions.iter().enumerate() {
         let m = match rigid {
             Some(m) => m,
-            None => blended_mat4(head.joints_0[i], head.weights_0[i], &posed.skin_mats)?,
+            None => blended_mat4(at(&head.joints_0, i)?, at(&head.weights_0, i)?, &posed.skin_mats)?,
         };
         let hp = mul_point(m, p);
         if !finite(hp) { return Err(Invalid("PSD head transform")); }
@@ -168,7 +169,7 @@ pub fn compute_psd_corrective_deltas<'a>(
     let inv_cell = 1.0 / radius;
     for &p in bind_garment.positions.iter() {
         let extent = p.x.abs().max(p.y.abs()).max(p.z.abs()) * inv_cell;
-        if !extent.is_finite() || extent >= i32::MAX as f64 {
+        if !extent.is_finite() || extent >= f64::from(i32::MAX) {
             return Err(Invalid("PSD grid coordinate"));
         }
     }
@@ -186,7 +187,7 @@ pub fn compute_psd_corrective_deltas<'a>(
     for &t in body_glb.triangles.iter() {
         push(&mut col_tris, t)?;
     }
-    let hbase = col_pos.len() as u32;
+    let hbase = u32::try_from(col_pos.len()).map_err(|_| Invalid("PSD body vertex count"))?;
     pose_head(body_glb, head_glb, &posed, &mut col_pos)?;
     for &[a, b, c] in head_glb.triangles.iter() {
         push(&mut col_tris, [hbase + a, hbase + b, hbase + c])?;
@@ -203,18 +204,10 @@ pub fn compute_psd_corrective_deltas<'a>(
         push(&mut in_cloth_layer, false)?;
         push(&mut in_patch_layer, false)?;
     }
-    for (ti, &[a, b, c]) in bind_garment.triangles.iter().enumerate() {
-        let ra = bind_garment.weld_of(a) as usize;
-        let rb = bind_garment.weld_of(b) as usize;
-        let rc = bind_garment.weld_of(c) as usize;
-        if bind_garment.tri_layer[ti] <= 2 {
-            in_cloth_layer[ra] = true;
-            in_cloth_layer[rb] = true;
-            in_cloth_layer[rc] = true;
-        } else {
-            in_patch_layer[ra] = true;
-            in_patch_layer[rb] = true;
-            in_patch_layer[rc] = true;
+    for (tri, &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
+        let flags = if layer <= 2 { &mut in_cloth_layer } else { &mut in_patch_layer };
+        for &vertex in tri {
+            *at_mut(flags, idx(bind_garment.weld_of(vertex)))? = true;
         }
     }
 
@@ -227,17 +220,17 @@ pub fn compute_psd_corrective_deltas<'a>(
     let mut is_cloth_root = Vec::new_in(scratch);
     let mut is_patch_root = Vec::new_in(scratch);
     for i in 0..n_verts {
-        let r = bind_garment.weld_of(i as u32) as usize;
-        let m = blended_mat4(weights.joints_0[r], weights.weights_0[r], &posed.skin_mats)?;
-        let p = mul_point(m, bind_garment.positions[r]);
+        let r = idx(bind_garment.weld_of(u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?));
+        let m = blended_mat4(at(&weights.joints_0, r)?, at(&weights.weights_0, r)?, &posed.skin_mats)?;
+        let p = mul_point(m, at(&bind_garment.positions, r)?);
         if !finite(p) { return Err(Invalid("PSD garment transform")); }
-        let free = r == i && bind_garment.rigid_anchor[r].is_none();
+        let free = r == i && at(&bind_garment.rigid_anchor, r)?.is_none();
         push(&mut posed_pos, p)?;
         push(&mut prev_pos, p)?;
         push(&mut lbs_pos, p)?;
         push(&mut vert_mats, m)?;
-        push(&mut is_cloth_root, free && in_cloth_layer[r])?;
-        push(&mut is_patch_root, free && !in_cloth_layer[r] && in_patch_layer[r])?;
+        push(&mut is_cloth_root, free && at(&in_cloth_layer, r)?)?;
+        push(&mut is_patch_root, free && !at(&in_cloth_layer, r)? && at(&in_patch_layer, r)?)?;
     }
 
     // 2. Build unique 1-ring stretch edges AND 2-ring opposite-vertex bending edges across
@@ -250,8 +243,8 @@ pub fn compute_psd_corrective_deltas<'a>(
         rest_len: f64,
     }
     let mut tri_edges = Vec::new_in(scratch);
-    for (ti, &[a, b, c]) in bind_garment.triangles.iter().enumerate() {
-        if bind_garment.tri_layer[ti] > 2 {
+    for (&[a, b, c], &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
+        if layer > 2 {
             continue;
         }
         let ra = bind_garment.weld_of(a);
@@ -268,29 +261,28 @@ pub fn compute_psd_corrective_deltas<'a>(
 
     let mut edges = Vec::new_in(scratch);
     let mut bend_edges = Vec::new_in(scratch);
-    let mut idx = 0usize;
-    while idx < tri_edges.len() {
-        let (lo, hi, opp0) = tri_edges[idx];
-        let mut end = idx + 1;
-        while end < tri_edges.len() && tri_edges[end].0 == lo && tri_edges[end].1 == hi {
-            end += 1;
+    let mut sorted = tri_edges.iter().copied().peekable();
+    while let Some((lo, hi, opp0)) = sorted.next() {
+        let same_edge = |&(a, b, _): &(u32, u32, u32)| (a, b) == (lo, hi);
+        let second = sorted.next_if(same_edge);
+        let mut nonmanifold = false;
+        while sorted.next_if(same_edge).is_some() {
+            nonmanifold = true;
         }
-        let rl = (bind_garment.positions[hi as usize] - bind_garment.positions[lo as usize]).length();
+        let rl = (at(&bind_garment.positions, idx(hi))? - at(&bind_garment.positions, idx(lo))?).length();
         if !rl.is_finite() { return Err(Invalid("PSD stretch length")); }
         if rl > 1e-5 {
             push(&mut edges, EdgeRest { a: lo, b: hi, rest_len: rl })?;
         }
-        if end - idx == 2 {
-            let opp1 = tri_edges[idx + 1].2;
-            if opp0 != opp1 {
-                let bl = (bind_garment.positions[opp1 as usize] - bind_garment.positions[opp0 as usize]).length();
+        if let Some((_, _, opp1)) = second {
+            if !nonmanifold && opp0 != opp1 {
+                let bl = (at(&bind_garment.positions, idx(opp1))? - at(&bind_garment.positions, idx(opp0))?).length();
                 if !bl.is_finite() { return Err(Invalid("PSD bend length")); }
                 if bl > 1e-5 {
                     push(&mut bend_edges, EdgeRest { a: opp0, b: opp1, rest_len: bl })?;
                 }
             }
         }
-        idx = end;
     }
 
     // 3. Measure initial LBS body penetrations and compute smooth pose-activity mask (`motion_zone`)
@@ -309,15 +301,15 @@ pub fn compute_psd_corrective_deltas<'a>(
     for i in 0..n_verts {
         let mut act = 0.0f64;
         let mut sd = 1.0f64;
-        if is_cloth_root[i] {
-            let q = posed_col.query(posed_pos[i]);
+        if at(&is_cloth_root, i)? {
+            let q = posed_col.query(at(&posed_pos, i)?);
             sd = q.signed_dist;
             if !sd.is_finite() || sd == f64::MAX { return Err(Invalid("PSD initial clearance")); }
             if sd < min_clear {
                 initial_pen += 1;
                 act = 1.0;
             }
-            let moved = (lbs_pos[i] - bind_garment.positions[i]).length();
+            let moved = (at(&lbs_pos, i)? - at(&bind_garment.positions, i)?).length();
             if !moved.is_finite() { return Err(Invalid("PSD motion overflow")); }
             if moved > 0.003 {
                 act = act.max(((moved - 0.003) / 0.025).clamp(0.0, 1.0));
@@ -331,15 +323,15 @@ pub fn compute_psd_corrective_deltas<'a>(
     // Diffuse `motion_zone` 10 edge-hops so torso/armpit/hip transition cloth smoothly participates!
     for _ in 0..10u32 {
         for e in edges.iter() {
-            let ia = e.a as usize;
-            let ib = e.b as usize;
-            let ma = motion_zone[ia];
-            let mb = motion_zone[ib];
+            let ia = idx(e.a);
+            let ib = idx(e.b);
+            let ma = at(&motion_zone, ia)?;
+            let mb = at(&motion_zone, ib)?;
             if ma * 0.85 > mb {
-                motion_zone[ib] = ma * 0.85;
+                *at_mut(&mut motion_zone, ib)? = ma * 0.85;
             }
             if mb * 0.85 > ma {
-                motion_zone[ia] = mb * 0.85;
+                *at_mut(&mut motion_zone, ia)? = mb * 0.85;
             }
         }
     }
@@ -359,26 +351,30 @@ pub fn compute_psd_corrective_deltas<'a>(
     for iter in 0..36u32 {
         // 4a. Warm-started XPBD prediction + subtle gravity inside active pose zone.
         for i in 0..n_verts {
-            if !is_cloth_root[i] {
+            if !at(&is_cloth_root, i)? {
                 continue;
             }
-            let mz = motion_zone[i];
+            let mz = at(&motion_zone, i)?;
             if mz <= 0.01 {
                 continue;
             }
-            let v = (posed_pos[i] - prev_pos[i]) * 0.65;
-            prev_pos[i] = posed_pos[i];
-            let free_weight = if signed_dist[i] < min_clear + 0.002 { 0.15 } else { 1.0 };
-            posed_pos[i] = posed_pos[i] + v * (0.42 * free_weight) + g_step_base * (mz * free_weight);
+            let p = at_mut(&mut posed_pos, i)?;
+            let prev = at_mut(&mut prev_pos, i)?;
+            let v = (*p - *prev) * 0.65;
+            *prev = *p;
+            let free_weight = if at(&signed_dist, i)? < min_clear + 0.002 { 0.15 } else { 1.0 };
+            *p = *p + v * (0.42 * free_weight) + g_step_base * (mz * free_weight);
         }
 
         // 4b. Anisotropic XPBD stretch / compression edge projection (`k_stretch = 0.65`, `k_comp = 0.20`).
         //     Body-contact vertices carry higher effective mass (`inv_m = 0.20`) so free neighbor
         //     cloth slides smoothly around armpits/knees instead of pulling contact verts back in!
         for e in edges.iter() {
-            let ia = e.a as usize;
-            let ib = e.b as usize;
-            let diff = posed_pos[ib] - posed_pos[ia];
+            let ia = idx(e.a);
+            let ib = idx(e.b);
+            let pa = at(&posed_pos, ia)?;
+            let pb = at(&posed_pos, ib)?;
+            let diff = pb - pa;
             let d2 = diff.dot(diff);
             if !d2.is_finite() { return Err(Invalid("PSD edge overflow")); }
             if d2 <= 1e-12 {
@@ -387,20 +383,22 @@ pub fn compute_psd_corrective_deltas<'a>(
             let d = sqrt(d2);
             let err = d - e.rest_len;
             let k = if err > 0.0 { 0.65 } else { 0.20 };
-            let wa = if signed_dist[ia] < min_clear + 0.002 { 0.20 } else { 1.0 };
-            let wb = if signed_dist[ib] < min_clear + 0.002 { 0.20 } else { 1.0 };
+            let wa = if at(&signed_dist, ia)? < min_clear + 0.002 { 0.20 } else { 1.0 };
+            let wb = if at(&signed_dist, ib)? < min_clear + 0.002 { 0.20 } else { 1.0 };
             let w_sum = wa + wb;
             let scale = (err * k) / (d * w_sum);
-            posed_pos[ia] = posed_pos[ia] + diff * (scale * wa);
-            posed_pos[ib] = posed_pos[ib] - diff * (scale * wb);
+            *at_mut(&mut posed_pos, ia)? = pa + diff * (scale * wa);
+            *at_mut(&mut posed_pos, ib)? = pb - diff * (scale * wb);
         }
 
         // 4c. Dihedral / 2-ring opposite-vertex bending resistance so compressed folds form smooth
         //     diagonal waves instead of sharp pinch creases.
         for b in bend_edges.iter() {
-            let ia = b.a as usize;
-            let ib = b.b as usize;
-            let diff = posed_pos[ib] - posed_pos[ia];
+            let ia = idx(b.a);
+            let ib = idx(b.b);
+            let pa = at(&posed_pos, ia)?;
+            let pb = at(&posed_pos, ib)?;
+            let diff = pb - pa;
             let d2 = diff.dot(diff);
             if !d2.is_finite() { return Err(Invalid("PSD edge overflow")); }
             if d2 <= 1e-12 {
@@ -409,83 +407,90 @@ pub fn compute_psd_corrective_deltas<'a>(
             let d = sqrt(d2);
             let err = d - b.rest_len;
             if err < 0.0 {
-                let wa = if signed_dist[ia] < min_clear + 0.002 { 0.20 } else { 1.0 };
-                let wb = if signed_dist[ib] < min_clear + 0.002 { 0.20 } else { 1.0 };
+                let wa = if at(&signed_dist, ia)? < min_clear + 0.002 { 0.20 } else { 1.0 };
+                let wb = if at(&signed_dist, ib)? < min_clear + 0.002 { 0.20 } else { 1.0 };
                 let scale = (err * 0.10) / (d * (wa + wb));
-                posed_pos[ia] = posed_pos[ia] + diff * (scale * wa);
-                posed_pos[ib] = posed_pos[ib] - diff * (scale * wb);
+                *at_mut(&mut posed_pos, ia)? = pa + diff * (scale * wa);
+                *at_mut(&mut posed_pos, ib)? = pb - diff * (scale * wb);
             }
         }
 
         // 4d. Zero tether pull-back inside `min_clear + 4 mm`; smoothly ramp tether outside!
         let tether_max = if iter < 24 { 0.045 } else { 0.075 };
         for i in 0..n_verts {
-            if !is_cloth_root[i] {
+            if !at(&is_cloth_root, i)? {
                 continue;
             }
-            let sd = signed_dist[i];
+            let sd = at(&signed_dist, i)?;
             if sd > tether_free {
                 let ramp = ((sd - tether_free) / 0.018).clamp(0.0, 1.0);
                 let t = tether_max * ramp;
-                posed_pos[i] = posed_pos[i] * (1.0 - t) + lbs_pos[i] * t;
+                let p = at_mut(&mut posed_pos, i)?;
+                *p = *p * (1.0 - t) + at(&lbs_pos, i)? * t;
             }
         }
 
         // 4e. Gentle Laplacian delta smoothing ONLY on non-penetrating vertices (`sd > min_clear + 2 mm`)!
-        for i in 0..n_verts {
-            sum_pos[i] = Vec3::ZERO;
-            cnt[i] = 0;
-        }
+        sum_pos.fill(Vec3::ZERO);
+        cnt.fill(0);
         for e in edges.iter() {
-            let ia = e.a as usize;
-            let ib = e.b as usize;
-            let da = posed_pos[ia] - lbs_pos[ia];
-            let db = posed_pos[ib] - lbs_pos[ib];
-            sum_pos[ia] = sum_pos[ia] + db;
-            cnt[ia] += 1;
-            sum_pos[ib] = sum_pos[ib] + da;
-            cnt[ib] += 1;
+            let ia = idx(e.a);
+            let ib = idx(e.b);
+            let da = at(&posed_pos, ia)? - at(&lbs_pos, ia)?;
+            let db = at(&posed_pos, ib)? - at(&lbs_pos, ib)?;
+            for (root, delta) in [(ia, db), (ib, da)] {
+                let sum = at_mut(&mut sum_pos, root)?;
+                *sum = *sum + delta;
+                *at_mut(&mut cnt, root)? += 1;
+            }
         }
         let smooth_alpha = if iter < 28 { 0.18 } else { 0.12 };
         for i in 0..n_verts {
-            if is_cloth_root[i] && cnt[i] > 0 && signed_dist[i] > min_clear + 0.002 {
-                let d_cur = posed_pos[i] - lbs_pos[i];
-                let d_avg = sum_pos[i] * (1.0 / (cnt[i] as f64));
-                posed_pos[i] = lbs_pos[i] + d_cur * (1.0 - smooth_alpha) + d_avg * smooth_alpha;
+            let count = at(&cnt, i)?;
+            if at(&is_cloth_root, i)? && count > 0 && at(&signed_dist, i)? > min_clear + 0.002 {
+                let p = at_mut(&mut posed_pos, i)?;
+                let base = at(&lbs_pos, i)?;
+                let d_cur = *p - base;
+                let d_avg = at(&sum_pos, i)? * (1.0 / f64::from(count));
+                *p = base + d_cur * (1.0 - smooth_alpha) + d_avg * smooth_alpha;
             }
         }
 
         // 4f. End-of-iteration XPBD body collision projection with crease-bisector escape!
         for i in 0..n_verts {
-            if !is_cloth_root[i] {
+            if !at(&is_cloth_root, i)? {
                 continue;
             }
-            let (p_out, sd) = project_out_of_body(&posed_col, posed_pos[i], push_target, 0.036)?;
-            let dp = p_out - posed_pos[i];
+            let p = at_mut(&mut posed_pos, i)?;
+            let (p_out, sd) = project_out_of_body(&posed_col, *p, push_target, 0.036)?;
+            let dp = p_out - *p;
             if dp.dot(dp) > 1e-12 {
                 // Skin contact friction: damp residual velocity on contact!
-                prev_pos[i] = prev_pos[i] * 0.30 + p_out * 0.70;
-                posed_pos[i] = p_out;
+                let prev = at_mut(&mut prev_pos, i)?;
+                *prev = *prev * 0.30 + p_out * 0.70;
+                *p = p_out;
             }
-            signed_dist[i] = sd;
+            *at_mut(&mut signed_dist, i)? = sd;
         }
     }
 
     // 5. Final 4-pass crease-aware collision polish + overstretch safety guard on non-contact vertices!
     for pass in 0..4u32 {
         for i in 0..n_verts {
-            if !is_cloth_root[i] {
+            if !at(&is_cloth_root, i)? {
                 continue;
             }
-            let (p_out, sd) = project_out_of_body(&posed_col, posed_pos[i], push_target, 0.052)?;
-            posed_pos[i] = p_out;
-            signed_dist[i] = sd;
+            let (p_out, sd) = project_out_of_body(&posed_col, at(&posed_pos, i)?, push_target, 0.052)?;
+            *at_mut(&mut posed_pos, i)? = p_out;
+            *at_mut(&mut signed_dist, i)? = sd;
         }
         if pass < 2 {
             for e in edges.iter() {
-                let ia = e.a as usize;
-                let ib = e.b as usize;
-                let diff = posed_pos[ib] - posed_pos[ia];
+                let ia = idx(e.a);
+                let ib = idx(e.b);
+                let pa = at(&posed_pos, ia)?;
+                let pb = at(&posed_pos, ib)?;
+                let diff = pb - pa;
                 let d2 = diff.dot(diff);
                 if !d2.is_finite() { return Err(Invalid("PSD edge overflow")); }
                 if d2 <= 1e-12 {
@@ -494,13 +499,13 @@ pub fn compute_psd_corrective_deltas<'a>(
                 let d = sqrt(d2);
                 let err = d - e.rest_len;
                 if err > 0.006 {
-                    let wa = if signed_dist[ia] > min_clear + 0.002 { 1.0 } else { 0.0 };
-                    let wb = if signed_dist[ib] > min_clear + 0.002 { 1.0 } else { 0.0 };
+                    let wa = if at(&signed_dist, ia)? > min_clear + 0.002 { 1.0 } else { 0.0 };
+                    let wb = if at(&signed_dist, ib)? > min_clear + 0.002 { 1.0 } else { 0.0 };
                     let w_sum = wa + wb;
                     if w_sum > 0.0 {
                         let scale = (err * 0.35) / (d * w_sum);
-                        posed_pos[ia] = posed_pos[ia] + diff * (scale * wa);
-                        posed_pos[ib] = posed_pos[ib] - diff * (scale * wb);
+                        *at_mut(&mut posed_pos, ia)? = pa + diff * (scale * wa);
+                        *at_mut(&mut posed_pos, ib)? = pb - diff * (scale * wb);
                     }
                 }
             }
@@ -514,19 +519,19 @@ pub fn compute_psd_corrective_deltas<'a>(
     let mut max_delta_m = 0.0f64;
 
     for i in 0..n_verts {
-        if !is_cloth_root[i] {
+        if !at(&is_cloth_root, i)? {
             push(&mut root_deltas, Vec3::ZERO)?;
             continue;
         }
-        let p_bind_relaxed = invert_affine_point(vert_mats[i], posed_pos[i])?;
-        let mut d = p_bind_relaxed - bind_garment.positions[i];
+        let p_bind_relaxed = invert_affine_point(at(&vert_mats, i)?, at(&posed_pos, i)?)?;
+        let mut d = p_bind_relaxed - at(&bind_garment.positions, i)?;
         let dl = d.length();
         if !dl.is_finite() { return Err(Invalid("PSD delta overflow")); }
         if dl > max_delta {
             d = d * (max_delta / dl);
         }
         let final_d = if dl > 0.00015 { d } else { Vec3::ZERO };
-        let final_posed = mul_point(vert_mats[i], bind_garment.positions[i] + final_d);
+        let final_posed = mul_point(at(&vert_mats, i)?, at(&bind_garment.positions, i)? + final_d);
         if !finite(final_posed) { return Err(Invalid("PSD final transform")); }
         let q = posed_col.query(final_posed);
         if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD final clearance")); }
@@ -545,16 +550,19 @@ pub fn compute_psd_corrective_deltas<'a>(
     //    `knee_patch`) via a deterministic sorted spatial grid so patches ride cleanly with the
     //    relaxed host fabric with zero floating corners or cloth poke-through!
     // One neighbor in each direction covers the entire support radius.
-    let cell_key = |p: Vec3| -> (i32, i32, i32) {
+    let cell_key = |p: Vec3| -> Result<(i32, i32, i32), ClothError> {
         let coordinate = |x: f64| {
-            blaze_math::floor(x * inv_cell).clamp((i32::MIN + 1) as f64, (i32::MAX - 1) as f64) as i32
+            let cell = blaze_math::floor(x * inv_cell);
+            let bounded = cell.clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX - 1));
+            i32::try_from(trunc_i64(bounded)).map_err(|_| Invalid("PSD grid coordinate"))
         };
-        (coordinate(p.x), coordinate(p.y), coordinate(p.z))
+        Ok((coordinate(p.x)?, coordinate(p.y)?, coordinate(p.z)?))
     };
     let mut cloth_grid = Vec::new_in(scratch);
     for i in 0..n_verts {
-        if is_cloth_root[i] {
-            push(&mut cloth_grid, (cell_key(bind_garment.positions[i]), i as u32))?;
+        if at(&is_cloth_root, i)? {
+            let id = u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?;
+            push(&mut cloth_grid, (cell_key(at(&bind_garment.positions, i)?)?, id))?;
         }
     }
     cloth_grid.sort_unstable();
@@ -563,11 +571,11 @@ pub fn compute_psd_corrective_deltas<'a>(
     // Coincident roots must not turn transfer into a complete bipartite scan.
     let mut pair_budget = n_verts.saturating_mul(1024);
     for i in 0..n_verts {
-        if !is_patch_root[i] {
+        if !at(&is_patch_root, i)? {
             continue;
         }
-        let bp = bind_garment.positions[i];
-        let (cx, cy, cz) = cell_key(bp);
+        let bp = at(&bind_garment.positions, i)?;
+        let (cx, cy, cz) = cell_key(bp)?;
         let mut w_sum = 0.0f64;
         let mut d_acc = Vec3::ZERO;
         let max_r2 = radius * radius;
@@ -577,32 +585,34 @@ pub fn compute_psd_corrective_deltas<'a>(
                 for dz in -1..=1 {
                     let key = (cx + dx, cy + dy, cz + dz);
                     let start = cloth_grid.partition_point(|&(k, _)| k < key);
-                    let mut k_idx = start;
-                    while k_idx < cloth_grid.len() && cloth_grid[k_idx].0 == key {
+                    let candidates = cloth_grid.get(start..).ok_or(Invalid("PSD grid range"))?;
+                    for &(candidate, vertex) in candidates {
+                        if candidate != key {
+                            break;
+                        }
                         pair_budget = pair_budget.checked_sub(1)
                             .ok_or(Invalid("PSD patch candidate budget"))?;
-                        let ci = cloth_grid[k_idx].1 as usize;
-                        let diff = bind_garment.positions[ci] - bp;
+                        let ci = idx(vertex);
+                        let diff = at(&bind_garment.positions, ci)? - bp;
                         let d2 = diff.dot(diff);
                         if d2 <= max_r2 {
                             let w = 1.0 / (d2 + sigma2);
                             w_sum += w;
-                            d_acc = d_acc + root_deltas[ci] * w;
+                            d_acc = d_acc + at(&root_deltas, ci)? * w;
                         }
-                        k_idx += 1;
                     }
                 }
             }
         }
         let mut d = if w_sum > 1e-12 { d_acc * (1.0 / w_sum) } else { Vec3::ZERO };
-        let mut p_posed = mul_point(vert_mats[i], bp + d);
+        let mut p_posed = mul_point(at(&vert_mats, i)?, bp + d);
         if !finite(p_posed) { return Err(Invalid("PSD patch transform")); }
         let q = posed_col.query(p_posed);
         if !q.signed_dist.is_finite() || q.signed_dist == f64::MAX { return Err(Invalid("PSD patch clearance")); }
         if q.signed_dist < min_clear {
             let push_d = (min_clear - q.signed_dist).min(0.036);
             p_posed = p_posed + q.normal * push_d;
-            d = invert_affine_point(vert_mats[i], p_posed)? - bp;
+            d = invert_affine_point(at(&vert_mats, i)?, p_posed)? - bp;
         }
         let dl = d.length();
         if !dl.is_finite() { return Err(Invalid("PSD delta overflow")); }
@@ -610,7 +620,7 @@ pub fn compute_psd_corrective_deltas<'a>(
             d = d * (max_delta / dl);
         }
         if dl > 0.0005 {
-            root_deltas[i] = d;
+            *at_mut(&mut root_deltas, i)? = d;
             active_verts += 1;
             max_delta_m = max_delta_m.max(d.length());
         }
@@ -619,8 +629,8 @@ pub fn compute_psd_corrective_deltas<'a>(
     // Sync deltas bit-for-bit from canonical welded roots to every UV-split seam twin!
     let mut deltas = Vec::new_in(alloc);
     for i in 0..n_verts {
-        let r = bind_garment.weld_of(i as u32) as usize;
-        push(&mut deltas, root_deltas[r])?;
+        let r = idx(bind_garment.weld_of(u32::try_from(i).map_err(|_| Invalid("PSD vertex index"))?));
+        push(&mut deltas, at(&root_deltas, r)?)?;
     }
 
     Ok((
@@ -667,19 +677,22 @@ pub fn verify_posed_collar_clearance(
     let mut worst_p = Vec3::ZERO;
     let mut violating = 0u32;
 
-    for (ti, &[a, b, c]) in bind_garment.triangles.iter().enumerate() {
-        if bind_garment.tri_layer[ti] > 2 {
+    for (&[a, b, c], &layer) in bind_garment.triangles.iter().zip(bind_garment.tri_layer.iter()) {
+        if layer > 2 {
             continue;
         }
         for v in [a, b, c] {
-            let vi = v as usize;
-            let bp = bind_garment.positions[vi];
+            let vi = idx(v);
+            let bp = at(&bind_garment.positions, vi).map_err(clearance_failure)?;
             if bp.y < 1.465 || bp.x.abs() > 0.14 {
                 continue;
             }
-            let d = psd_deltas[vi];
-            let m = blended_mat4(weights.joints_0[vi], weights.weights_0[vi], &posed.skin_mats)
-                .map_err(clearance_failure)?;
+            let d = at(psd_deltas, vi).map_err(clearance_failure)?;
+            let m = blended_mat4(
+                at(&weights.joints_0, vi).map_err(clearance_failure)?,
+                at(&weights.weights_0, vi).map_err(clearance_failure)?,
+                &posed.skin_mats,
+            ).map_err(clearance_failure)?;
             let p_posed = mul_point(m, bp + d);
             if !finite(p_posed) { return Err(unchecked_clearance()); }
             let q = head_col.query(p_posed);

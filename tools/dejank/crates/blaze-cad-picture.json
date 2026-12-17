@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-picture",
   "status": "clean",
-  "wave": 5,
+  "wave": 7,
   "last_pr": 4083,
   "fixed": [
     {
@@ -78,6 +78,7 @@
     "H230 (#4083) audited bit-for-bit render determinism, cross-crate signature parity, and Stage-0 compatibility; eliminated stale SIMD lane outputs and packet-order-dependent ray hits (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace five div_ceil calls and one is_none_or in rendering. Use u32 quotients and remainder flags for row and tile counts. Preserve slab rejection with map_or(true, ...). Reviewed compare.rs, lib.rs, mesh.rs.",
     "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
-    "H279 In tests.rs, view converts both azimuth and elevation to radians by multiplying each f64 angle by (PI / 180.0). Static review only. No builds or tests ran."
+    "H279 In tests.rs, view converts both azimuth and elevation to radians by multiplying each f64 angle by (PI / 180.0). Static review only. No builds or tests ran.",
+    "H326 (#4160) Checked ray packets, texture reads, frame writes and BVH traversal, bounded scene reservations and replaced narrowing pixel, channel and sample conversions. Six-rule static audit only. No builds or tests ran."
   ]
 }

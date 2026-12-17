@@ -50,6 +50,31 @@ pub use texture::{
 };
 pub use tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, srgb_to_linear, srgb_to_linear_u8};
 
+#[inline]
+pub(crate) fn zip_rgb(a: [f64; 3], b: [f64; 3], f: impl Fn(f64, f64) -> f64) -> [f64; 3] {
+    let [ar, ag, ab] = a;
+    let [br, bg, bb] = b;
+    [f(ar, br), f(ag, bg), f(ab, bb)]
+}
+
+/// Truncate toward zero, saturating out-of-range coordinates and mapping NaN to zero.
+#[inline]
+pub(crate) fn trunc_i64(value: f64) -> i64 {
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 1023 || value.is_nan() {
+        return 0;
+    }
+    if exponent >= 1023 + 63 {
+        return if value.is_sign_negative() { i64::MIN } else { i64::MAX };
+    }
+    // Shift the implicit leading one from bit 52 to bit 0..=62.
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let magnitude = (significand << 10) >> (1023 + 62 - exponent);
+    let integer = i64::from_le_bytes(magnitude.to_le_bytes());
+    if value.is_sign_negative() { -integer } else { integer }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_math::Vec3;

@@ -22,6 +22,7 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::error::{CompileError, EvalError};
+use crate::{idx, trunc_u64, wide};
 use crate::plant::CadPlant;
 use crate::profile::path_field;
 use crate::tape::{self, GRID_BLOCK, GRID_SUPER, GridSummary, Instr, Op, Rw, Source, Table, Tape};
@@ -106,7 +107,7 @@ impl<'a> Scratch<'a> {
 #[inline]
 fn ensure<T: Copy>(v: &mut Vec<T>, n: u32, zero: T) using alloc: Alloc<'_> {
     // Register addresses are u16. Never resize from a larger, malformed count.
-    let need = n.min(u32::from(u16::MAX) + 1) as usize;
+    let need = idx(n.min(u32::from(u16::MAX) + 1));
     if v.len() < need {
         v.resize(need, zero);
     }
@@ -169,16 +170,22 @@ pub(crate) fn pure<R: Real>(op: Op, a: R, b: R, c: R, d: R, k: f64, recip: bool)
 /// Resolve all register addresses and the exact constant window before writing.
 /// A malformed instruction invalidates the whole sample, even in an unused branch.
 #[inline]
-fn operands<'t, 'r, T: Copy>(
-    t: &'t Tape<'_>, ri: &tape::RInstr, regs: &'r mut [T],
-) -> Option<([T; 4], &'t [f64], &'r mut T)> {
-    let regs = regs.get_mut(..t.regs as usize)?;
+fn operands<'r, T: Copy>(
+    t: &Tape<'_>, ri: &tape::RInstr, regs: &'r mut [T],
+) -> Option<([T; 4], [f64; 6], &'r mut T)> {
+    let regs = regs.get_mut(..idx(t.regs))?;
     let [a, b, c, d] = ri.args;
-    let args = [*regs.get(a as usize)?, *regs.get(b as usize)?, *regs.get(c as usize)?, *regs.get(d as usize)?];
+    let args = [*regs.get(usize::from(a))?, *regs.get(usize::from(b))?, *regs.get(usize::from(c))?, *regs.get(usize::from(d))?];
     let width = ri.op.pool();
-    let start = if width == 0 { 0 } else { ri.extra as usize };
-    let constants = t.buffers.pool.get(start..)?.get(..width)?;
-    Some((args, constants, regs.get_mut(ri.out as usize)?))
+    let start = if width == 0 { 0 } else { idx(ri.extra) };
+    let constants = match t.buffers.pool.get(start..)?.get(..width)? {
+        &[] => [0.0; 6],
+        &[a] => [a, 0.0, 0.0, 0.0, 0.0, 0.0],
+        &[a, b, c, d] => [a, b, c, d, 0.0, 0.0],
+        &[a, b, c, d, e, f] => [a, b, c, d, e, f],
+        [..] => return None,
+    };
+    Some((args, constants, regs.get_mut(usize::from(ri.out))?))
 }
 
 #[inline]
@@ -186,12 +193,12 @@ fn output<T: Copy>(t: &Tape<'_>, regs: &[T]) -> Option<T> {
     if t.buffers.prog.is_empty() || t.buffers.prog.len() != t.buffers.instrs.len() {
         return None;
     }
-    regs.get(..t.regs as usize)?.get(t.out as usize).copied()
+    regs.get(..idx(t.regs))?.get(usize::from(t.out)).copied()
 }
 
 fn rows<'t>(t: &'t Tape<'_>, ri: &tape::RInstr) -> Option<(&'t Table, &'t [f64])> {
-    let tb = t.buffers.tables.get(ri.extra as usize)?;
-    let data = t.buffers.data.get(tb.start as usize..)?.get(..tb.len as usize)?;
+    let tb = t.buffers.tables.get(idx(ri.extra))?;
+    let data = t.buffers.data.get(idx(tb.start)..)?.get(..idx(tb.len))?;
     let valid = match tb.kind {
         tape::TableKind::Path2 => ri.op == Op::Path2 && !data.is_empty() && data.len() % crate::profile::SEG_WIDTH == 0,
         tape::TableKind::Grid3 => ri.op == Op::Grid3,
@@ -199,51 +206,72 @@ fn rows<'t>(t: &'t Tape<'_>, ri: &tape::RInstr) -> Option<(&'t Table, &'t [f64])
     if valid { Some((tb, data)) } else { None }
 }
 
-pub(crate) fn grid_dims(h: &[f64; 8], len: usize) -> Option<[usize; 3]> {
-    let mut n = [0; 3];
-    for a in 0..3 {
-        let count = h[a + 5];
-        if !count.is_finite() || count < 2.0 || count > f64::from(u32::MAX)
-            || blaze_math::floor(count) != count || !crate::graph::grid_axis_valid(h[a], h[3], count)
-        {
-            return None;
-        }
-        n[a] = count as usize;
-    }
-    if n[0].checked_mul(n[1])?.checked_mul(n[2])? != len {
+// Reject fractional, non-finite and out-of-range header values.
+#[inline]
+fn grid_index(value: f64) -> Option<usize> {
+    let Ok(index) = u32::try_from(trunc_u64(value)) else { return None };
+    if f64::from(index) != value {
         return None;
     }
-    Some(n)
+    match usize::try_from(index) {
+        Ok(n) => Some(n),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn grid_dims(h: &[f64; 8], len: usize) -> Option<[usize; 3]> {
+    let [x, y, z, step, _, nx, ny, nz] = *h;
+    let axis = |origin, count| {
+        let size = grid_index(count)?;
+        (size >= 2 && crate::graph::grid_axis_valid(origin, step, count)).then_some(size)
+    };
+    let (w, h, d) = (axis(x, nx)?, axis(y, ny)?, axis(z, nz)?);
+    (w.checked_mul(h)?.checked_mul(d)? == len).then_some([w, h, d])
 }
 
 /// The grid field of table head `h` and values `v` at `p`, and its gradient: trilinear inside
 /// the grid's box; outside, at distance `e` from it, `max(v(q) - e, e)` with `q` the nearest
 /// point of the box (both are at most the distance to a solid inside the box).
 pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
-    let Some(n) = grid_dims(h, v.len()) else {
-        return (f64::NAN, [f64::NAN; 3]);
+    let invalid = (f64::NAN, [f64::NAN; 3]);
+    let Some([w, height, _]) = grid_dims(h, v.len()) else {
+        return invalid;
     };
     if !p.iter().all(|x| x.is_finite()) {
-        return (f64::NAN, [f64::NAN; 3]);
+        return invalid;
     }
-    let step = h[3];
-    let axes: [(f64, usize, f64); 3] = core::array::from_fn(|a| {
-        let top = h[a] + (n[a] - 1) as f64 * step;
-        let q = p[a].clamp(h[a], top);
-        let da = p[a] - q;
+    let [x, y, z, step, _, nx, ny, nz] = *h;
+    let [px, py, pz] = p;
+    let axis = |origin: f64, count: f64, coord: f64| {
+        let last = count - 1.0;
+        let top = origin + last * step;
+        let q = coord.clamp(origin, top);
         // Subtracting a nonzero origin can round the last index down.
-        let u = if q == top { (n[a] - 1) as f64 } else { (q - h[a]) / step };
-        let f = blaze_math::floor(u).clamp(0.0, (n[a] - 2) as f64);
-        (da, f as usize, (u - f).clamp(0.0, 1.0))
-    });
-    let d = axes.map(|x| x.0);
-    let i0 = axes.map(|x| x.1);
-    let t = axes.map(|x| x.2);
+        let u = if q == top { last } else { (q - origin) / step };
+        let f = blaze_math::floor(u).clamp(0.0, last - 1.0);
+        Some((coord - q, grid_index(f)?, (u - f).clamp(0.0, 1.0)))
+    };
+    let [Some((dx, ix, tx)), Some((dy, iy, ty)), Some((dz, iz, tz))] =
+        [axis(x, nx, px), axis(y, ny, py), axis(z, nz, pz)]
+    else {
+        return invalid;
+    };
+    let d = [dx, dy, dz];
     let e = grid_distance(d);
     if !e.is_finite() {
-        return (f64::NAN, [f64::NAN; 3]);
+        return invalid;
     }
-    let at = |a: usize, b: usize, c: usize| v[(i0[0] + a) + n[0] * ((i0[1] + b) + n[1] * (i0[2] + c))];
+    // Each base index is at most count - 2. The checked shape bounds the
+    // product, and each row must contain both samples.
+    let pair = |j: usize, k: usize| {
+        let start = ix + w * (j + height * k);
+        v.get(start..)?.get(..2)
+    };
+    let (Some(&[c000, c100]), Some(&[c010, c110]), Some(&[c001, c101]), Some(&[c011, c111])) =
+        (pair(iy, iz), pair(iy + 1, iz), pair(iy, iz + 1), pair(iy + 1, iz + 1))
+    else {
+        return invalid;
+    };
     // Exact endpoints matter: grid_box may only include the last sample there.
     let lerp = |p: f64, q: f64, s: f64| {
         if s == 0.0 {
@@ -256,15 +284,13 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
             (1.0 - s) * p + s * q
         }
     };
-    let (c000, c100, c010, c110) = (at(0, 0, 0), at(1, 0, 0), at(0, 1, 0), at(1, 1, 0));
-    let (c001, c101, c011, c111) = (at(0, 0, 1), at(1, 0, 1), at(0, 1, 1), at(1, 1, 1));
-    let x00 = lerp(c000, c100, t[0]);
-    let x10 = lerp(c010, c110, t[0]);
-    let x01 = lerp(c001, c101, t[0]);
-    let x11 = lerp(c011, c111, t[0]);
-    let y0 = lerp(x00, x10, t[1]);
-    let y1 = lerp(x01, x11, t[1]);
-    let val = lerp(y0, y1, t[2]);
+    let x00 = lerp(c000, c100, tx);
+    let x10 = lerp(c010, c110, tx);
+    let x01 = lerp(c001, c101, tx);
+    let x11 = lerp(c011, c111, tx);
+    let y0 = lerp(x00, x10, ty);
+    let y1 = lerp(x01, x11, ty);
+    let val = lerp(y0, y1, tz);
     // Opposite finite extremes can overflow a difference before interpolation
     // cancels it. Halve both operands and the step only on that cold path.
     fn slope(step: f64, delta: impl Fn(f64) -> f64) -> f64 {
@@ -276,19 +302,20 @@ pub(crate) fn grid_at(h: &[f64; 8], v: &[f64], p: [f64; 3]) -> (f64, [f64; 3]) {
         }
     }
     let gx = slope(step, |s| lerp(
-        lerp(c100 * s - c000 * s, c110 * s - c010 * s, t[1]),
-        lerp(c101 * s - c001 * s, c111 * s - c011 * s, t[1]), t[2],
+        lerp(c100 * s - c000 * s, c110 * s - c010 * s, ty),
+        lerp(c101 * s - c001 * s, c111 * s - c011 * s, ty), tz,
     ));
-    let gy = slope(step, |s| lerp(x10 * s - x00 * s, x11 * s - x01 * s, t[2]));
+    let gy = slope(step, |s| lerp(x10 * s - x00 * s, x11 * s - x01 * s, tz));
     let gz = slope(step, |s| y1 * s - y0 * s);
-    let raw_g = [gx, gy, gz];
-    let g = core::array::from_fn(|a| if d[a] != 0.0 { 0.0 } else { raw_g[a] });
+    let inside = |d: f64, g: f64| if d != 0.0 { 0.0 } else { g };
+    let g = [inside(dx, gx), inside(dy, gy), inside(dz, gz)];
+    let [gx, gy, gz] = g;
     if e > 0.0 {
         let inner = val - e;
         if e < inner {
-            (inner, [g[0] - d[0] / e, g[1] - d[1] / e, g[2] - d[2] / e])
+            (inner, [gx - dx / e, gy - dy / e, gz - dz / e])
         } else {
-            (e, [d[0] / e, d[1] / e, d[2] / e])
+            (e, d.map(|da| da / e))
         }
     } else {
         (val, g)
@@ -300,8 +327,9 @@ fn grid_distance(d: [f64; 3]) -> f64 {
     if e2.is_finite() && (e2 >= f64::MIN_POSITIVE || d == [0.0; 3]) {
         blaze_math::sqrt(e2)
     } else {
-        let xy = blaze_math::hypot(d[0], d[1]);
-        if xy.is_infinite() { xy } else { blaze_math::hypot(xy, d[2]) }
+        let [x, y, z] = d;
+        let xy = blaze_math::hypot(x, y);
+        if xy.is_infinite() { xy } else { blaze_math::hypot(xy, z) }
     }
 }
 
@@ -310,21 +338,21 @@ fn grid_distance(d: [f64; 3]) -> f64 {
 #[inline]
 fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, seen: &mut impl FnMut(usize, R)) -> R {
     for (j, ri) in t.buffers.prog.iter().enumerate() {
-        let Some(([a, b, c, d], k, dst)) = operands(t, ri, regs) else {
+        let Some(([a, b, c, d], [k0, k1, k2, k3, k4, k5], dst)) = operands(t, ri, regs) else {
             return R::splat(f64::NAN);
         };
         let v = match ri.op {
             Op::X => x,
             Op::Y => y,
             Op::Z => z,
-            Op::Const => R::splat(k[0]),
+            Op::Const => R::splat(k0),
             Op::Row => {
-                ((R::splat(k[0]) * a + R::splat(k[1]) * b) + R::splat(k[2]) * c) + R::splat(k[3])
+                ((R::splat(k0) * a + R::splat(k1) * b) + R::splat(k2) * c) + R::splat(k3)
             }
             Op::BoxBound => {
-                let bx = (a - R::splat(k[0])).abs() - R::splat(k[3]);
-                let by = (b - R::splat(k[1])).abs() - R::splat(k[4]);
-                let bz = (c - R::splat(k[2])).abs() - R::splat(k[5]);
+                let bx = (a - R::splat(k0)).abs() - R::splat(k3);
+                let by = (b - R::splat(k1)).abs() - R::splat(k4);
+                let bz = (c - R::splat(k2)).abs() - R::splat(k5);
                 max_r(max_r(bx, by), bz)
             }
             Op::Path2 => {
@@ -339,7 +367,7 @@ fn run<R: Real>(t: &Tape<'_>, regs: &mut [R], x: R, y: R, z: R, recip: bool, see
                 };
                 R::map3(a, b, c, |u, v, w| grid_at(&tb.head, vals, [u, v, w]).0)
             }
-            Op::PowConst => pure(Op::PowConst, a, b, c, d, k[0], recip),
+            Op::PowConst => pure(Op::PowConst, a, b, c, d, k0, recip),
             Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
             | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2
             | Op::Select => pure(ri.op, a, b, c, d, 0.0, recip),
@@ -376,9 +404,9 @@ pub fn try_eval_point(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<f64,
 }
 
 fn check_points(pts: Points<'_>) -> Result<(), EvalError> {
-    for i in 0..pts.x.len() {
-        if !finite_vec(Vec3::new(pts.x[i], pts.y[i], pts.z[i])) {
-            return Err(EvalError::NonFinite { index: i as u64 });
+    for (i, ((&x, &y), &z)) in pts.x.iter().zip(pts.y).zip(pts.z).enumerate() {
+        if !finite_vec(Vec3::new(x, y, z)) {
+            return Err(EvalError::NonFinite { index: wide(i) });
         }
     }
     Ok(())
@@ -426,7 +454,7 @@ where
 pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: Lanes, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> Result<(), EvalError> {
     let n = out.len();
     if pts.x.len() != n || pts.y.len() != n || pts.z.len() != n {
-        return Err(EvalError::Lengths { x: pts.x.len() as u64, y: pts.y.len() as u64, z: pts.z.len() as u64, out: n as u64 });
+        return Err(EvalError::Lengths { x: wide(pts.x.len()), y: wide(pts.y.len()), z: wide(pts.z.len()), out: wide(n) });
     }
     check_points(pts)?;
     let recip = plant.has(CadPlant::VectorDivReciprocal);
@@ -445,7 +473,7 @@ pub fn eval_points_with(t: &Tape<'_>, pts: Points<'_>, out: &mut [f64], lanes: L
         }
     }
     if let Some(i) = out.iter().position(|&v| !valid_distance(t, v)) {
-        return Err(EvalError::NonFinite { index: i as u64 });
+        return Err(EvalError::NonFinite { index: wide(i) });
     }
     Ok(())
 }
@@ -514,14 +542,14 @@ pub(crate) fn eval_box_each<'s>(
     let (bx, by, bz) = (Interval::hull_of(b.lo.x, b.hi.x), Interval::hull_of(b.lo.y, b.hi.y), Interval::hull_of(b.lo.z, b.hi.z));
     let regs = &mut s.boxes;
     for (j, ri) in t.buffers.prog.iter().enumerate() {
-        let Some(([a, bb, c, d], k, dst)) = operands(t, ri, regs) else {
+        let Some(([a, bb, c, d], [k0, k1, k2, k3, k4, k5], dst)) = operands(t, ri, regs) else {
             return (Interval::ENTIRE, Choices::of(&[]));
         };
         let v = match ri.op {
             Op::X => bx,
             Op::Y => by,
             Op::Z => bz,
-            Op::Const => Interval::point(k[0]),
+            Op::Const => Interval::point(k0),
             Op::Neg => a.neg(),
             Op::Abs => a.abs(),
             Op::Sqrt => a.sqrt(),
@@ -574,14 +602,14 @@ pub(crate) fn eval_box_each<'s>(
                 Interval::select_lt(a, bb, c, d)
             }
             Op::Atan2 => a.atan2(bb),
-            Op::PowConst => a.pow_const(k[0]),
+            Op::PowConst => a.pow_const(k0),
             Op::Row => {
-                a.scale(k[0]).add(bb.scale(k[1])).add(c.scale(k[2])).shift(k[3])
+                a.scale(k0).add(bb.scale(k1)).add(c.scale(k2)).shift(k3)
             }
             Op::BoxBound => {
-                let qx = a.shift(-k[0]).abs().shift(-k[3]);
-                let qy = bb.shift(-k[1]).abs().shift(-k[4]);
-                let qz = c.shift(-k[2]).abs().shift(-k[5]);
+                let qx = a.shift(-k0).abs().shift(-k3);
+                let qy = bb.shift(-k1).abs().shift(-k4);
+                let qz = c.shift(-k2).abs().shift(-k5);
                 qx.max(qy).max(qz)
             }
             Op::Path2 => {
@@ -594,7 +622,7 @@ pub(crate) fn eval_box_each<'s>(
                 let Some((tb, vals)) = rows(t, ri) else {
                     return (Interval::ENTIRE, Choices::of(&[]));
                 };
-                let Some(sum) = t.buffers.grid_summaries.get(ri.extra as usize) else {
+                let Some(sum) = t.buffers.grid_summaries.get(idx(ri.extra)) else {
                     return (Interval::ENTIRE, Choices::of(&[]));
                 };
                 grid_box(&tb.head, vals, sum, &t.buffers.grid_blocks, [a, bb, c])
@@ -638,50 +666,55 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
     let Some(n) = grid_dims(h, vals.len()) else {
         return Interval::ENTIRE;
     };
-    let step = h[3];
-    let axes: [(usize, usize, f64, f64); 3] = core::array::from_fn(|a| {
-        let top = h[a] + (n[a] - 1) as f64 * step;
-        let (plo, phi) = (p[a].lo(), p[a].hi());
-        let near = if phi < h[a] { h[a] - phi } else if plo > top { plo - top } else { 0.0 };
-        let far = (h[a] - plo).max(phi - top).max(0.0);
-        let (qlo, qhi) = (plo.clamp(h[a], top), phi.clamp(h[a], top));
-        let last = (n[a] - 1) as f64;
-        let index = |q: f64| if q == top { last } else { ((q - h[a]) / step).clamp(0.0, last) };
-        let lo = blaze_math::floor(index(qlo)) as usize;
-        let hi = blaze_math::ceil(index(qhi)) as usize;
-        (lo, hi, near, far)
-    });
+    let [x, y, z, step, _, nx, ny, nz] = *h;
+    let [px, py, pz] = p;
+    let axis = |origin: f64, count: f64, range: Interval| {
+        let last = count - 1.0;
+        let top = origin + last * step;
+        let (plo, phi) = (range.lo(), range.hi());
+        let near = if phi < origin { origin - phi } else if plo > top { plo - top } else { 0.0 };
+        let far = (origin - plo).max(phi - top).max(0.0);
+        let (qlo, qhi) = (plo.clamp(origin, top), phi.clamp(origin, top));
+        let index = |q: f64| if q == top { last } else { ((q - origin) / step).clamp(0.0, last) };
+        let lo = grid_index(blaze_math::floor(index(qlo)))?;
+        let hi = grid_index(blaze_math::ceil(index(qhi)))?;
+        (lo <= hi).then_some((lo, hi, near, far))
+    };
+    let [Some(ax), Some(ay), Some(az)] = [axis(x, nx, px), axis(y, ny, py), axis(z, nz, pz)] else {
+        return Interval::ENTIRE;
+    };
+    let axes = [ax, ay, az];
     let lo_i = axes.map(|x| x.0);
     let hi_i = axes.map(|x| x.1);
     let e_lo = grid_distance(axes.map(|x| x.2));
     let e_hi = grid_distance(axes.map(|x| x.3));
-    if !e_hi.is_finite() || !e_lo.is_finite() {
+    if !e_hi.is_finite() || !e_lo.is_finite() || hi_i.iter().zip(n).any(|(&hi, size)| hi >= size) {
         return Interval::ENTIRE;
     }
-    if (0..3).any(|a| lo_i[a] > hi_i[a] || hi_i[a] >= n[a]) {
-        return Interval::ENTIRE;
-    }
-    let vox_count = (hi_i[0] - lo_i[0] + 1)
-        .saturating_mul(hi_i[1] - lo_i[1] + 1)
-        .saturating_mul(hi_i[2] - lo_i[2] + 1);
+    let volume = |[x0, y0, z0]: [usize; 3], [x1, y1, z1]: [usize; 3]| {
+        (x1 - x0 + 1).saturating_mul(y1 - y0 + 1).saturating_mul(z1 - z0 + 1)
+    };
     let (mut vmin, mut vmax) = (f64::INFINITY, f64::NEG_INFINITY);
-    if vox_count <= 64 {
-        for k in lo_i[2]..=hi_i[2] {
-            for j in lo_i[1]..=hi_i[1] {
-                let row = n[0] * (j + n[1] * k);
-                for &v in &vals[row + lo_i[0]..=row + hi_i[0]] {
+    if volume(lo_i, hi_i) <= 64 {
+        let [x0, y0, z0] = lo_i;
+        let [x1, y1, z1] = hi_i;
+        let [w, height, _] = n;
+        for k in z0..=z1 {
+            for j in y0..=y1 {
+                let row = w * (j + height * k);
+                let Some(values) = vals.get(row + x0..=row + x1) else {
+                    return Interval::ENTIRE;
+                };
+                for &v in values {
                     vmin = vmin.min(v);
                     vmax = vmax.max(v);
                 }
             }
         }
     } else {
-        let b1_lo = [lo_i[0] / GRID_BLOCK, lo_i[1] / GRID_BLOCK, lo_i[2] / GRID_BLOCK];
-        let b1_hi = [hi_i[0] / GRID_BLOCK, hi_i[1] / GRID_BLOCK, hi_i[2] / GRID_BLOCK];
-        let b1_count = (b1_hi[0] - b1_lo[0] + 1)
-            .saturating_mul(b1_hi[1] - b1_lo[1] + 1)
-            .saturating_mul(b1_hi[2] - b1_lo[2] + 1);
-        let (edge, start, dims, first, last) = if b1_count <= 256 {
+        let b1_lo = lo_i.map(|v| v / GRID_BLOCK);
+        let b1_hi = hi_i.map(|v| v / GRID_BLOCK);
+        let (edge, start, dims, first, last) = if volume(b1_lo, b1_hi) <= 256 {
             (GRID_BLOCK, sum.b1_start, sum.b1_dims, b1_lo, b1_hi)
         } else {
             (GRID_SUPER, sum.b2_start, sum.b2_dims, lo_i.map(|i| i / GRID_SUPER), hi_i.map(|i| i / GRID_SUPER))
@@ -689,17 +722,23 @@ fn grid_box(h: &[f64; 8], vals: &[f64], sum: &GridSummary, blocks: &[[f64; 2]], 
         // Each axis is bounded by its validated voxel dimension, so the
         // product and every row offset fit in the original voxel count.
         let shape = n.map(|size| size / edge + usize::from(size % edge != 0));
-        if shape != dims.map(|size| size as usize) {
+        if shape != dims.map(idx) {
             return Interval::ENTIRE;
         }
-        let count = shape[0] * shape[1] * shape[2];
-        let Some(level) = blocks.get(start as usize..).and_then(|tail| tail.get(..count)) else {
+        let [w, height, depth] = shape;
+        let count = w * height * depth;
+        let Some(level) = blocks.get(idx(start)..).and_then(|tail| tail.get(..count)) else {
             return Interval::ENTIRE;
         };
-        for k in first[2]..=last[2] {
-            for j in first[1]..=last[1] {
-                let row = shape[0] * (j + shape[1] * k);
-                for &[lo, hi] in &level[row + first[0]..=row + last[0]] {
+        let [x0, y0, z0] = first;
+        let [x1, y1, z1] = last;
+        for k in z0..=z1 {
+            for j in y0..=y1 {
+                let row = w * (j + height * k);
+                let Some(bounds) = level.get(row + x0..=row + x1) else {
+                    return Interval::ENTIRE;
+                };
+                for &[lo, hi] in bounds {
                     vmin = vmin.min(lo);
                     vmax = vmax.max(hi);
                 }
@@ -727,15 +766,15 @@ pub fn simplify<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>) -> Res
 
 /// [`simplify`] through the plant seam.
 pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, plant: impl Planted<CadPlant>) -> Result<Tape<'a>, CompileError> {
-    if choices.of.len() as u64 != u64::from(t.sites) {
-        return Err(CompileError::WrongChoices { sites: u64::from(t.sites), given: choices.of.len() as u64 });
+    if wide(choices.of.len()) != u64::from(t.sites) {
+        return Err(CompileError::WrongChoices { sites: u64::from(t.sites), given: wide(choices.of.len()) });
     }
     let mut site = with alloc = alloc { crate::work_vec::<Choice>(t.buffers.instrs.len()) };
     let mut choice_iter = choices.of.iter().copied();
     for &Instr { op, .. } in t.buffers.instrs.iter() {
         let value = if op.choice() {
             choice_iter.next().ok_or(CompileError::WrongChoices {
-                sites: u64::from(t.sites), given: choices.of.len() as u64,
+                sites: u64::from(t.sites), given: wide(choices.of.len()),
             })?
         } else {
             Choice::Both
@@ -757,10 +796,10 @@ pub fn simplify_with<'a>(t: &Tape<'_>, choices: Choices<'_>, alloc: Alloc<'a>, p
             | Op::Sin | Op::Cos | Op::Round | Op::Add | Op::Sub | Op::Mul | Op::Div
             | Op::Atan2 | Op::PowConst | Op::Row | Op::BoxBound | Op::Path2 | Op::Grid3 => return Rw::Keep,
         };
-        match site[at as usize] {
-            Choice::Both => Rw::Keep,
-            Choice::Left => Rw::Alias(left),
-            Choice::Right => Rw::Alias(right),
+        match site.get(idx(at)).copied() {
+            Some(Choice::Both) | None => Rw::Keep,
+            Some(Choice::Left) => Rw::Alias(left),
+            Some(Choice::Right) => Rw::Alias(right),
         }
     };
     tape::rebuild(Source::of(t), t.root, rewrite, t.level, t.aabb, t.limits, alloc, plant)
@@ -790,7 +829,10 @@ where
     #[inline]
     fn map2_grad(a: Self, b: Self, f: impl Fn(f64, f64) -> (f64, f64, f64)) -> (Self, Self, Self) {
         let (aa, bb) = (a.to_array(), b.to_array());
-        let out: [(f64, f64, f64); N] = core::array::from_fn(|i| f(aa[i], bb[i]));
+        let mut out = [(0.0, 0.0, 0.0); N];
+        for (slot, (x, y)) in out.iter_mut().zip(core::iter::zip(aa, bb)) {
+            *slot = f(x, y);
+        }
         (
             Simd::from_array(out.map(|x| x.0)),
             Simd::from_array(out.map(|x| x.1)),
@@ -801,13 +843,16 @@ where
     #[inline]
     fn map3_grad(a: Self, b: Self, c: Self, f: impl Fn(f64, f64, f64) -> (f64, [f64; 3])) -> (Self, [Self; 3]) {
         let (aa, bb, cc) = (a.to_array(), b.to_array(), c.to_array());
-        let out: [(f64, [f64; 3]); N] = core::array::from_fn(|i| f(aa[i], bb[i], cc[i]));
+        let mut out = [(0.0, [0.0; 3]); N];
+        for (slot, ((x, y), z)) in out.iter_mut().zip(core::iter::zip(aa, bb).zip(cc)) {
+            *slot = f(x, y, z);
+        }
         (
             Simd::from_array(out.map(|x| x.0)),
             [
-                Simd::from_array(out.map(|x| x.1[0])),
-                Simd::from_array(out.map(|x| x.1[1])),
-                Simd::from_array(out.map(|x| x.1[2])),
+                Simd::from_array(out.map(|(_, [gx, _, _])| gx)),
+                Simd::from_array(out.map(|(_, [_, gy, _])| gy)),
+                Simd::from_array(out.map(|(_, [_, _, gz])| gz)),
             ],
         )
     }
@@ -815,12 +860,16 @@ where
 
 #[inline]
 fn lin_r<R: Real>(ka: R, a: [R; 4], kb: R, b: [R; 4]) -> [R; 4] {
-    [R::splat(0.0), ka * a[1] + kb * b[1], ka * a[2] + kb * b[2], ka * a[3] + kb * b[3]]
+    let [_, ax, ay, az] = a;
+    let [_, bx, by, bz] = b;
+    [R::splat(0.0), ka * ax + kb * bx, ka * ay + kb * by, ka * az + kb * bz]
 }
 
 #[inline]
 fn select4<R: Real>(m: R::Mask, a: [R; 4], b: [R; 4]) -> [R; 4] {
-    [R::select(m, a[0], b[0]), R::select(m, a[1], b[1]), R::select(m, a[2], b[2]), R::select(m, a[3], b[3])]
+    let [av, ax, ay, az] = a;
+    let [bv, bx, by, bz] = b;
+    [R::select(m, av, bv), R::select(m, ax, bx), R::select(m, ay, by), R::select(m, az, bz)]
 }
 
 /// Forward-mode AD over `R` (`f64`, `Simd<f64, 4>`, or `Simd<f64, 8>`): bit-equal across all
@@ -831,74 +880,79 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
     let one = R::splat(1.0);
     let z4 = [zero; 4];
     for ri in t.buffers.prog.iter() {
-        let Some(([a, b, c, d], k, dst)) = operands(t, ri, regs) else {
+        let Some(([a, b, c, d], [k0, k1, k2, k3, k4, k5], dst)) = operands(t, ri, regs) else {
             return [R::splat(f64::NAN); 4];
         };
-        let mut g = match ri.op {
+        let [av, ax, ay, az] = a;
+        let [bv, bx, by, bz] = b;
+        let [cv, ..] = c;
+        let [dv, ..] = d;
+        let [value, gx, gy, gz] = match ri.op {
             Op::X => [x, one, zero, zero],
             Op::Y => [y, zero, one, zero],
             Op::Z => [z, zero, zero, one],
-            Op::Const => [R::splat(k[0]), zero, zero, zero],
+            Op::Const => [R::splat(k0), zero, zero, zero],
             Op::Neg => lin_r(-one, a, zero, z4),
             Op::Abs => {
-                let sgn = if unsigned_abs { one } else { R::select(a[0].lt(zero), -one, one) };
+                let sgn = if unsigned_abs { one } else { R::select(av.lt(zero), -one, one) };
                 lin_r(sgn, a, zero, z4)
             }
             Op::Sqrt => {
-                let r = a[0].sqrt();
+                let r = av.sqrt();
                 let pos = zero.lt(r);
                 let k = R::select(pos, R::splat(0.5) / R::select(pos, r, one), zero);
                 lin_r(k, a, zero, z4)
             }
-            Op::Square => lin_r(R::splat(2.0) * a[0], a, zero, z4),
-            Op::Sin => lin_r(blaze_math::cos(a[0]), a, zero, z4),
-            Op::Cos => lin_r(-blaze_math::sin(a[0]), a, zero, z4),
+            Op::Square => lin_r(R::splat(2.0) * av, a, zero, z4),
+            Op::Sin => lin_r(blaze_math::cos(av), a, zero, z4),
+            Op::Cos => lin_r(-blaze_math::sin(av), a, zero, z4),
             Op::Round => z4,
             Op::Add => lin_r(one, a, one, b),
             Op::Sub => lin_r(one, a, -one, b),
-            Op::Mul => lin_r(b[0], a, a[0], b),
+            Op::Mul => lin_r(bv, a, av, b),
             Op::Div => {
                 // Avoid squaring b and forming a reciprocal before cancellation.
-                let q = quotient(a[0], b[0], false);
-                let diff = |i: usize| quotient(a[i] - q * b[i], b[0], false);
-                [zero, diff(1), diff(2), diff(3)]
+                let q = quotient(av, bv, false);
+                let diff = |da: R, db: R| quotient(da - q * db, bv, false);
+                [zero, diff(ax, bx), diff(ay, by), diff(az, bz)]
             }
-            Op::Min => select4(b[0].lt(a[0]), b, a),
-            Op::Max => select4(a[0].lt(b[0]), b, a),
-            Op::Select => select4(a[0].lt(b[0]), c, d),
+            Op::Min => select4(bv.lt(av), b, a),
+            Op::Max => select4(av.lt(bv), b, a),
+            Op::Select => select4(av.lt(bv), c, d),
             Op::Atan2 => {
                 // Normalize before squaring so only the origin has a zero norm.
                 let limit = R::splat(f64::MAX);
-                let finite = a[0].abs().le(limit) & b[0].abs().le(limit);
-                let scale = R::select(finite, max_r(a[0].abs(), b[0].abs()), zero);
+                let finite = av.abs().le(limit) & bv.abs().le(limit);
+                let scale = R::select(finite, max_r(av.abs(), bv.abs()), zero);
                 let m = zero.lt(scale);
                 let den = R::select(m, scale, one);
-                let (u, v) = (R::select(m, a[0], zero) / den, R::select(m, b[0], zero) / den);
+                let (u, v) = (R::select(m, av, zero) / den, R::select(m, bv, zero) / den);
                 let q = R::select(m, u * u + v * v, one);
-                let diff = |i: usize| quotient((v * a[i] - u * b[i]) / q, den, false);
-                select4(m, [zero, diff(1), diff(2), diff(3)], z4)
+                let diff = |da: R, db: R| quotient((v * da - u * db) / q, den, false);
+                select4(m, [zero, diff(ax, bx), diff(ay, by), diff(az, bz)], z4)
             }
             Op::PowConst => {
-                let k = k[0];
-                let pos = zero.lt(a[0]);
-                let safe_a = R::select(pos, a[0], one);
+                let k = k0;
+                let pos = zero.lt(av);
+                let safe_a = R::select(pos, av, one);
                 let dp = R::select(pos, R::splat(k) * blaze_math::pow(safe_a, R::splat(k - 1.0)), zero);
                 lin_r(dp, a, zero, z4)
             }
             Op::Row => {
-                let ab = lin_r(R::splat(k[0]), a, R::splat(k[1]), b);
-                lin_r(one, ab, R::splat(k[2]), c)
+                let ab = lin_r(R::splat(k0), a, R::splat(k1), b);
+                lin_r(one, ab, R::splat(k2), c)
             }
             Op::BoxBound => {
                 let mut best = [R::splat(f64::NEG_INFINITY), zero, zero, zero];
-                for (q, (ci, hi)) in core::iter::zip([a, b, c], [(k[0], k[3]), (k[1], k[4]), (k[2], k[5])]) {
-                    let diff = q[0] - R::splat(ci);
+                for (q, (ci, hi)) in core::iter::zip([a, b, c], [(k0, k3), (k1, k4), (k2, k5)]) {
+                    let [qv, ..] = q;
+                    let diff = qv - R::splat(ci);
                     let v = diff.abs() - R::splat(hi);
-                    let take = best[0].lt(v);
+                    let [prev, ..] = best;
+                    let take = prev.lt(v);
                     let sgn = R::select(diff.lt(zero), -one, one);
-                    let mut cand = lin_r(sgn, q, zero, z4);
-                    cand[0] = v;
-                    best = select4(take, cand, best);
+                    let [_, dx, dy, dz] = lin_r(sgn, q, zero, z4);
+                    best = select4(take, [v, dx, dy, dz], best);
                 }
                 best
             }
@@ -906,33 +960,31 @@ fn run_grad<R: GradLane>(t: &Tape<'_>, regs: &mut [[R; 4]], x: R, y: R, z: R, un
                 let Some((_, rows)) = rows(t, ri) else {
                     return [R::splat(f64::NAN); 4];
                 };
-                let (val, gx, gy) = R::map2_grad(a[0], b[0], |u, v| path_field(rows, u, v));
-                let mut out = lin_r(gx, a, gy, b);
-                out[0] = val;
-                out
+                let (val, gx, gy) = R::map2_grad(av, bv, |u, v| path_field(rows, u, v));
+                let [_, dx, dy, dz] = lin_r(gx, a, gy, b);
+                [val, dx, dy, dz]
             }
             Op::Grid3 => {
                 let Some((tb, vals)) = rows(t, ri) else {
                     return [R::splat(f64::NAN); 4];
                 };
-                let (val, gg) = R::map3_grad(a[0], b[0], c[0], |u, v, w| grid_at(&tb.head, vals, [u, v, w]));
-                let ab = lin_r(gg[0], a, gg[1], b);
-                let mut out = lin_r(one, ab, gg[2], c);
-                out[0] = val;
-                out
+                let (val, [gx, gy, gz]) = R::map3_grad(av, bv, cv, |u, v, w| grid_at(&tb.head, vals, [u, v, w]));
+                let ab = lin_r(gx, a, gy, b);
+                let [_, dx, dy, dz] = lin_r(one, ab, gz, c);
+                [val, dx, dy, dz]
             }
         };
         // The value is the point form's, bit for bit.
-        g[0] = match ri.op {
-            Op::X | Op::Y | Op::Z | Op::Const | Op::Min | Op::Max | Op::Select | Op::BoxBound | Op::Path2 | Op::Grid3 => g[0],
+        let value = match ri.op {
+            Op::X | Op::Y | Op::Z | Op::Const | Op::Min | Op::Max | Op::Select | Op::BoxBound | Op::Path2 | Op::Grid3 => value,
             Op::Row => {
-                ((R::splat(k[0]) * a[0] + R::splat(k[1]) * b[0]) + R::splat(k[2]) * c[0]) + R::splat(k[3])
+                ((R::splat(k0) * av + R::splat(k1) * bv) + R::splat(k2) * cv) + R::splat(k3)
             }
-            Op::PowConst => pure(ri.op, a[0], b[0], c[0], d[0], k[0], recip),
+            Op::PowConst => pure(ri.op, av, bv, cv, dv, k0, recip),
             Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
-            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Atan2 => pure(ri.op, a[0], b[0], c[0], d[0], 0.0, recip),
+            | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Atan2 => pure(ri.op, av, bv, cv, dv, 0.0, recip),
         };
-        *dst = g;
+        *dst = [value, gx, gy, gz];
     }
     output(t, regs).unwrap_or([R::splat(f64::NAN); 4])
 }
@@ -958,8 +1010,8 @@ pub fn try_eval_grad(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<(f64,
 pub fn eval_grad_with(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>, plant: impl Planted<CadPlant>) -> (f64, Vec3) {
     let unsigned_abs = plant.has(CadPlant::GradAbsSignIgnored);
     with alloc = s.buffers.alloc { ensure(&mut s.buffers.grads, t.regs, [0.0; 4]) };
-    let r = run_grad(t, &mut s.buffers.grads, p.x, p.y, p.z, unsigned_abs, false);
-    (r[0], Vec3::new(r[1], r[2], r[3]))
+    let [value, gx, gy, gz] = run_grad(t, &mut s.buffers.grads, p.x, p.y, p.z, unsigned_abs, false);
+    (value, Vec3::new(gx, gy, gz))
 }
 
 /// The field values and forward-mode gradients at every point of `pts`, writing into `vals` and
@@ -1001,11 +1053,12 @@ where
             core::iter::zip(xc, core::iter::zip(yc, zc)),
         ) {
             let (vx, vy, vz) = (Simd::from_slice(x), Simd::from_slice(y), Simd::from_slice(z));
-            let r = run_grad(t, regs, vx, vy, vz, unsigned_abs, recip);
-            r[0].copy_to_slice(v_out);
-            let (gx, gy, gz) = (r[1].to_array(), r[2].to_array(), r[3].to_array());
-            let g_chunk: [Vec3; N] = core::array::from_fn(|lane| Vec3::new(gx[lane], gy[lane], gz[lane]));
-            g_out.copy_from_slice(&g_chunk);
+            let [value, gx, gy, gz] = run_grad(t, regs, vx, vy, vz, unsigned_abs, recip);
+            value.copy_to_slice(v_out);
+            let lanes = core::iter::zip(gx.to_array(), gy.to_array()).zip(gz.to_array());
+            for (slot, ((x, y), z)) in g_out.iter_mut().zip(lanes) {
+                *slot = Vec3::new(x, y, z);
+            }
         }
     }
     (tail, vc.into_remainder(), gc.into_remainder())
@@ -1024,11 +1077,11 @@ pub fn eval_grads_with(
     let n = vals.len();
     if pts.x.len() != n || pts.y.len() != n || pts.z.len() != n || grads.len() != n {
         return Err(EvalError::GradLengths {
-            x: pts.x.len() as u64,
-            y: pts.y.len() as u64,
-            z: pts.z.len() as u64,
-            vals: n as u64,
-            grads: grads.len() as u64,
+            x: wide(pts.x.len()),
+            y: wide(pts.y.len()),
+            z: wide(pts.z.len()),
+            vals: wide(n),
+            grads: wide(grads.len()),
         });
     }
     check_points(pts)?;
@@ -1045,14 +1098,14 @@ pub fn eval_grads_with(
             core::iter::zip(rem_vals.iter_mut(), rem_grads.iter_mut()),
             core::iter::zip(tail.x.iter(), core::iter::zip(tail.y.iter(), tail.z.iter())),
         ) {
-            let r = run_grad(t, &mut s.buffers.grads, x, y, z, unsigned_abs, false);
-            *v_out = r[0];
-            *g_out = Vec3::new(r[1], r[2], r[3]);
+            let [value, gx, gy, gz] = run_grad(t, &mut s.buffers.grads, x, y, z, unsigned_abs, false);
+            *v_out = value;
+            *g_out = Vec3::new(gx, gy, gz);
         }
     }
-    for i in 0..n {
-        if !valid_distance(t, vals[i]) || !finite_vec(grads[i]) {
-            return Err(EvalError::NonFinite { index: i as u64 });
+    for (i, (&value, &grad)) in vals.iter().zip(grads.iter()).enumerate() {
+        if !valid_distance(t, value) || !finite_vec(grad) {
+            return Err(EvalError::NonFinite { index: wide(i) });
         }
     }
     Ok(())

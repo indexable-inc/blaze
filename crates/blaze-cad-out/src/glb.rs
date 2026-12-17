@@ -75,7 +75,7 @@ use crate::json::{Json, JsonFault};
 use crate::plant::GlbPlant;
 use crate::png::{Image as PngImage, PngKind, PngOpts, SIGNATURE as PNG_SIGNATURE, png as encode_png};
 use crate::scene::{
-    Collider, ImageData, ImageId, Material, MaterialTextures, Matrix, Part, Scene, TexturePack, TextureRef, Transform, Up, turn,
+    Children, Collider, ImageData, ImageId, Material, MaterialTextures, Matrix, Part, Scene, TexturePack, TextureRef, Transform, Up, turn,
     turn_extent, turn_rotation, turn_tensor,
 };
 use crate::sink::Bytes;
@@ -322,7 +322,9 @@ struct Bin<'s, P> {
     plant: P,
     /// Which planted bug has fired (each fires once): misaligned view, accessor past view,
     /// wrong min/max.
-    fired: [bool; 3],
+    misaligned: bool,
+    past_view: bool,
+    wrong_bounds: bool,
 }
 
 impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
@@ -350,8 +352,8 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
 
     fn begin_view(&mut self) -> Result<u32, GlbError> {
         self.pad()?;
-        if self.plant.has(GlbPlant::MisalignView) && !self.fired[0] {
-            self.fired[0] = true;
+        if self.plant.has(GlbPlant::MisalignView) && !self.misaligned {
+            self.misaligned = true;
             self.put(&[0])?;
         }
         count32(self.bytes.len())
@@ -365,9 +367,9 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
     }
 
     fn accessor(&mut self, mut acc: AccRec) -> Result<u32, GlbError> {
-        if self.plant.has(GlbPlant::AccessorPastView) && !self.fired[1] {
-            self.fired[1] = true;
-            acc.count += 1;
+        if self.plant.has(GlbPlant::AccessorPastView) && !self.past_view {
+            self.past_view = true;
+            acc.count = acc.count.saturating_add(1);
         }
         self.accs.try_push(acc).map_err(|r| r.why)?;
         count32(self.accs.len() - 1)
@@ -394,17 +396,21 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
     }
 
     fn position_bounds(&mut self, bounds: Bounds) -> Bounds {
-        if !self.plant.has(GlbPlant::WrongMinMax) || self.fired[2] {
+        if !self.plant.has(GlbPlant::WrongMinMax) || self.wrong_bounds {
             return bounds;
         }
-        self.fired[2] = true;
+        self.wrong_bounds = true;
         match bounds {
             Bounds::F32 { min, mut max } => {
-                max[0] = min[0];
+                let [first, ..] = &mut max;
+                let [value, ..] = min;
+                *first = value;
                 Bounds::F32 { min, max }
             }
             Bounds::U16 { min, mut max } => {
-                max[0] = min[0];
+                let [first, ..] = &mut max;
+                let [value, ..] = min;
+                *first = value;
                 Bounds::U16 { min, max }
             }
             Bounds::None => Bounds::None,
@@ -414,9 +420,10 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
 
 /// A position or normal in glTF's frame, `-0` made `+0` (exact: a signed permutation).
 fn turn_p3(p: P3, up: Up) -> P3 {
+    let [x, y, z] = p;
     plus_zeros(match up {
         Up::Y => p,
-        Up::Z => [p[0], p[2], -p[1]],
+        Up::Z => [x, z, -y],
     })
 }
 
@@ -509,31 +516,31 @@ fn put_mesh<P: Planted<GlbPlant>>(
             let start = bin.begin_view()?;
             let (mut lo, mut hi) = ([u16::MAX; 3], [0u16; 3]);
             for code in q.values.iter() {
-                for a in 0..3 {
-                    lo[a] = lo[a].min(code[a]);
-                    hi[a] = hi[a].max(code[a]);
-                    bin.put(&code[a].to_le_bytes())?;
+                for ((low, high), &value) in lo.iter_mut().zip(&mut hi).zip(code) {
+                    *low = (*low).min(value);
+                    *high = (*high).max(value);
+                    bin.put(&value.to_le_bytes())?;
                 }
                 bin.put(&[0, 0])?;
             }
             let bounds = Bounds::U16 { min: lo, max: hi };
             let position = bin.end_attribute(start, nv, Attribute::Position(bounds))?;
-            let scale = node_scale(q.dequantize);
+            let [sx, sy, sz] = wide(node_scale(q.dequantize));
             let start = bin.begin_view()?;
-            for (v, &u) in units.iter().enumerate() {
-                let Some(w) = unit([u[0] * f64::from(scale[0]), u[1] * f64::from(scale[1]), u[2] * f64::from(scale[2])])
+            for (v, &[x, y, z]) in units.iter().enumerate() {
+                let Some(w) = unit([x * sx, y * sy, z * sz])
                     .filter(|v| finite3(*v))
                 else {
                     return Err(GlbError::ZeroNormal { part, mesh: slot, vertex: count32(v)? });
                 };
                 match normals {
                     NormalBits::Eight => {
-                        let c = w.map(|x| snorm(x, 127.0) as i8);
-                        bin.put(&[c[0].to_le_bytes()[0], c[1].to_le_bytes()[0], c[2].to_le_bytes()[0], 0])?;
+                        let [[x, _], [y, _], [z, _]] = w.map(|v| snorm(v, 127.0));
+                        bin.put(&[x, y, z, 0])?;
                     }
                     NormalBits::Sixteen => {
                         for x in w {
-                            bin.put(&(snorm(x, 32767.0) as i16).to_le_bytes())?;
+                            bin.put(&snorm(x, 32767.0))?;
                         }
                         bin.put(&[0, 0])?;
                     }
@@ -565,13 +572,13 @@ fn put_mesh<P: Planted<GlbPlant>>(
             if !scale.iter().all(|&s| s.is_finite() && s > 0.0) {
                 return Err(GlbError::BadValue { part, field: Field::Scale });
             }
-            for (v, &t) in tangents.iter().enumerate() {
-                let w = t[3];
+            let [sx, sy, sz] = scale;
+            for (v, &[tx, ty, tz, w]) in tangents.iter().enumerate() {
                 if w != 1.0 && w != -1.0 {
                     return Err(GlbError::BadTangent { part, mesh: slot, vertex: count32(v)? });
                 }
-                let xyz = wide(turn_p3([t[0], t[1], t[2]], ctx.up));
-                let Some(u) = unit(core::array::from_fn(|i| xyz[i] / scale[i])) else {
+                let [x, y, z] = wide(turn_p3([tx, ty, tz], ctx.up));
+                let Some(u) = unit([x / sx, y / sy, z / sz]) else {
                     return Err(GlbError::BadTangent { part, mesh: slot, vertex: count32(v)? });
                 };
                 for x in plus_zeros(narrow(u)) {
@@ -603,13 +610,8 @@ fn put_mesh<P: Planted<GlbPlant>>(
         order.try_push((key, count32(t)?)).map_err(|r| r.why)?;
     }
     order.sort_unstable();
-    let mut at = 0usize;
-    while at < order.len() {
-        let role = order[at].0;
-        let mut end = at;
-        while end < order.len() && order[end].0 == role {
-            end += 1;
-        }
+    let mut remaining = order.iter().peekable();
+    while let Some(&&(role, _)) = remaining.peek() {
         let material = match ctx.materials {
             Some(materials) => {
                 if idx(role) >= materials.len() {
@@ -620,13 +622,20 @@ fn put_mesh<P: Planted<GlbPlant>>(
             None => None,
         };
         let start = bin.begin_view()?;
-        for &(_, t) in &order[at..end] {
-            for v in triangles[idx(t)] {
+        let mut run = 0usize;
+        while let Some(&(_, t)) = remaining.next_if(|&&(key, _)| key == role) {
+            run += 1;
+            let triangle = triangles.get(idx(t)).ok_or(GlbError::EmptyMesh { part, mesh: slot })?;
+            for &v in triangle {
                 if wide_indices {
                     bin.put(&v.to_le_bytes())?;
                 } else {
                     // At most 65,535 vertices: every index fits in 16 bits.
-                    bin.put(&v.narrow_or_stop::<u16>().to_le_bytes())?;
+                    let index = u16::try_from(v).map_err(|_| GlbError::TooLarge {
+                        bytes: u64::from(v),
+                        most: u64::from(u16::MAX),
+                    })?;
+                    bin.put(&index.to_le_bytes())?;
                 }
             }
         }
@@ -635,12 +644,11 @@ fn put_mesh<P: Planted<GlbPlant>>(
             view: iview,
             component: if wide_indices { UNSIGNED_INT } else { UNSIGNED_SHORT },
             normalized: false,
-            count: count32((end - at) * 3)?,
+            count: count32(run * 3)?,
             kind: AccType::Scalar,
             bounds: Bounds::None,
         })?;
         bin.prims.try_push(PrimRec { indices, material }).map_err(|r| r.why)?;
-        at = end;
     }
     let prims = (first_prim, count32(bin.prims.len())?);
     bin.meshes.try_push(MeshRec { part, slot, position, normal, texcoord, tangent, color, prims }).map_err(|r| r.why)?;
@@ -653,8 +661,14 @@ fn node_scale(d: Dequantize) -> P3 {
 }
 
 /// A signed normalized integer's value for `x` in `[-1, 1]` (glTF 3.11: `c = round(x · m)`).
-fn snorm(x: f64, m: f64) -> f64 {
-    round_even(x.clamp(-1.0, 1.0) * m)
+fn snorm(x: f64, m: f64) -> [u8; 2] {
+    // Unit normals are finite and m is 127 or 32767. At 2^52 the spacing is one,
+    // so adding the rounded integer to 2^52 + 2^16 leaves its two's-complement
+    // encoding in the low 16 bits, including for negative components.
+    const BIAS: f64 = 4_503_599_627_370_496.0 + 65_536.0;
+    let biased = BIAS + round_even(x.clamp(-1.0, 1.0) * m);
+    let [lo, hi, ..] = biased.to_le_bytes();
+    [lo, hi]
 }
 
 fn finite3(v: [f64; 3]) -> bool {
@@ -668,8 +682,8 @@ fn check_transform(i: u32, transform: Transform) -> Result<(), GlbError> {
             if !finite3(t.translation) {
                 return Err(bad(Field::Translation));
             }
-            let r = t.rotation;
-            let squared = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+            let [x, y, z, w] = t.rotation;
+            let squared = x * x + y * y + z * z + w * w;
             if !squared.is_finite() {
                 return Err(bad(Field::Rotation));
             }
@@ -840,7 +854,7 @@ fn check_textures(scene: &Scene<'_>, textures: &TexturePack<'_>) -> Result<(), G
         });
     }
     for (i, &img) in textures.png_images.iter().enumerate() {
-        if img.len() < PNG_SIGNATURE.len() || img[..PNG_SIGNATURE.len()] != PNG_SIGNATURE {
+        if !img.starts_with(&PNG_SIGNATURE) {
             return Err(GlbError::InvalidPngImage { image: count32(i)? });
         }
     }
@@ -968,33 +982,7 @@ fn write_glb<'a>(
         node_of.try_push(next).map_err(|r| r.why)?;
         next += 1 + u32::from(quantized && part.mesh.is_some());
     }
-    // Children by parent, in scene order (a counting sort).
-    let mut start: V<'_, u32> = Vec::try_with_capacity_in(n + 1, s)?;
-    for _ in 0..=n {
-        start.try_push(0).map_err(|r| r.why)?;
-    }
-    for part in parts {
-        if let Some(p) = part.parent {
-            start[idx(p) + 1] += 1;
-        }
-    }
-    for i in 0..n {
-        start[i + 1] += start[i];
-    }
-    let mut fill: V<'_, u32> = Vec::try_with_capacity_in(n, s)?;
-    let mut kids: V<'_, u32> = Vec::try_with_capacity_in(idx(start[n]), s)?;
-    for i in 0..n {
-        fill.try_push(start[i]).map_err(|r| r.why)?;
-    }
-    for _ in 0..start[n] {
-        kids.try_push(0).map_err(|r| r.why)?;
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if let Some(p) = part.parent {
-            kids[idx(fill[idx(p)])] = count32(i)?;
-            fill[idx(p)] += 1;
-        }
-    }
+    let children = Children::new(parts, s, GlbError::Json(JsonFault::Unbalanced))?;
 
     // The BIN chunk, part by part: main mesh, levels of detail, hulls.
     let mut bin = Bin {
@@ -1006,7 +994,9 @@ fn write_glb<'a>(
         meshes: Vec::new_in(s),
         scratch: s,
         plant,
-        fired: [false; 3],
+        misaligned: false,
+        past_view: false,
+        wrong_bounds: false,
     };
     let mut recs: V<'_, PartRec> = Vec::try_with_capacity_in(n, s)?;
     for (i, part) in parts.iter().enumerate() {
@@ -1053,7 +1043,8 @@ fn write_glb<'a>(
         recs.try_push(PartRec { main, lods: (lod_start, hull_start), hulls: (hull_start, hull_end), dequant })
             .map_err(|r| r.why)?;
     }
-    let mut image_views: V<'_, (u32, &'static str, bool)> = Vec::try_with_capacity_in(idx(image_count.narrow_or_stop::<u32>()), s)?;
+    let image_count = usize::try_from(image_count).map_err(|_| GlbError::TooLarge { bytes: minimum, most })?;
+    let mut image_views: V<'_, (u32, &'static str, bool)> = Vec::try_with_capacity_in(image_count, s)?;
     for (i, &img) in textures.png_images.iter().enumerate() {
         let start = bin.begin_view()?;
         bin.put(img)?;
@@ -1091,7 +1082,7 @@ fn write_glb<'a>(
         };
         let iv = bin.end_view(start, 0, None)?;
         let translucent = match img.data {
-            ImageData::Rgba8 { pixels, .. } => pixels.chunks_exact(4).any(|p| p[3] < 255),
+            ImageData::Rgba8 { pixels, .. } => pixels.iter().skip(3).step_by(4).any(|&a| a < 255),
             ImageData::Png(_) | ImageData::Jpeg(_) => false,
         };
         image_views.try_push((iv, mime, translucent)).map_err(|r| r.why)?;
@@ -1111,8 +1102,7 @@ fn write_glb<'a>(
             quantized,
             up: opts.up,
             node_of: &node_of,
-            start: &start,
-            kids: &kids,
+            children: &children,
             recs: &recs,
             meshes: &bin.meshes,
             prims: &bin.prims,
@@ -1121,7 +1111,7 @@ fn write_glb<'a>(
             bin_len: bin.bytes.len(),
         };
         let mut j = Json::new(&mut text);
-        doc.write(&mut j);
+        doc.write(&mut j).ok_or(GlbError::Json(JsonFault::Unbalanced))?;
         j.finish().map_err(GlbError::Json)?;
     }
     let json_padded = text.length.saturating_add((4 - text.length % 4) % 4);
@@ -1131,12 +1121,13 @@ fn write_glb<'a>(
     }
     let text = text.bytes.finish()?;
     // At most `most_glb_bytes`, a `u32`.
-    let total32: u32 = total.narrow_or_stop();
+    let total32 = u32::try_from(total).map_err(|_| GlbError::TooLarge { bytes: total, most })?;
+    let json32 = u32::try_from(json_padded).map_err(|_| GlbError::TooLarge { bytes: json_padded, most })?;
     let mut out = Vec::try_with_capacity_in(idx(total32), opts.alloc)?;
     out.try_extend_from_slice(b"glTF")?;
     out.try_extend_from_slice(&2u32.to_le_bytes())?;
     out.try_extend_from_slice(&total32.to_le_bytes())?;
-    out.try_extend_from_slice(&json_padded.narrow_or_stop::<u32>().to_le_bytes())?;
+    out.try_extend_from_slice(&json32.to_le_bytes())?;
     out.try_extend_from_slice(b"JSON")?;
     out.try_extend_from_slice(&text)?;
     while out.len() % 4 != 0 {
@@ -1151,7 +1142,7 @@ fn write_glb<'a>(
 }
 
 /// What the JSON chunk is written from.
-struct Doc<'d> {
+struct Doc<'d, 's> {
     scene: &'d Scene<'d>,
     material_textures: &'d [MaterialTextures],
     image_views: &'d [(u32, &'static str, bool)],
@@ -1159,8 +1150,7 @@ struct Doc<'d> {
     quantized: bool,
     up: Up,
     node_of: &'d [u32],
-    start: &'d [u32],
-    kids: &'d [u32],
+    children: &'d Children<'s>,
     recs: &'d [PartRec],
     meshes: &'d [MeshRec],
     prims: &'d [PrimRec],
@@ -1169,8 +1159,8 @@ struct Doc<'d> {
     bin_len: usize,
 }
 
-impl Doc<'_> {
-    fn write<W: Put>(&self, j: &mut Json<'_, W>) {
+impl Doc<'_, '_> {
+    fn write<W: Put>(&self, j: &mut Json<'_, W>) -> Option<()> {
         let scene = self.scene;
         j.map();
         j.key("asset").map();
@@ -1208,7 +1198,7 @@ impl Doc<'_> {
             j.key("nodes").list();
             for (i, part) in scene.parts.iter().enumerate() {
                 if part.parent.is_none() {
-                    j.uint(u64::from(self.node_of[i]));
+                    j.uint(u64::from(*self.node_of.get(i)?));
                 }
             }
             j.end_list();
@@ -1217,14 +1207,14 @@ impl Doc<'_> {
         if !scene.parts.is_empty() {
             j.key("nodes").list();
             for (i, part) in scene.parts.iter().enumerate() {
-                self.node(j, i, part);
+                self.node(j, i, part)?;
             }
             j.end_list();
         }
         if !self.meshes.is_empty() {
             j.key("meshes").list();
             for m in self.meshes {
-                let name = scene.parts[idx(m.part)].name;
+                let name = scene.parts.get(idx(m.part))?.name;
                 j.map().key("name");
                 match m.slot {
                     MeshSlot::Main => j.str(name),
@@ -1232,7 +1222,7 @@ impl Doc<'_> {
                     MeshSlot::Hull(k) => j.str_from(name, ".hull", Some(k)),
                 };
                 j.key("primitives").list();
-                for p in &self.prims[idx(m.prims.0)..idx(m.prims.1)] {
+                for p in self.prims.get(idx(m.prims.0)..idx(m.prims.1))? {
                     j.map();
                     j.key("attributes").map();
                     j.key("POSITION").uint(u64::from(m.position));
@@ -1259,7 +1249,10 @@ impl Doc<'_> {
                 let packed = self.material_textures.get(i).copied().unwrap_or(MaterialTextures::NONE);
                 let base = packed.base_colour.or_else(|| m.pbr_textures.base_colour.map(|r| self.scene_img_base + r.image.0));
                 // COLOR_0.a can pack surface height, so it cannot select blending.
-                let translucent = base.is_some_and(|image| self.image_views[idx(image)].2);
+                let translucent = match base {
+                    Some(image) => self.image_views.get(idx(image))?.2,
+                    None => false,
+                };
                 material(j, m, packed, self.scene_img_base, translucent);
             }
             j.end_list();
@@ -1337,22 +1330,23 @@ impl Doc<'_> {
             j.end_map().end_list();
         }
         j.end_map();
+        Some(())
     }
 
-    fn node<W: Put>(&self, j: &mut Json<'_, W>, i: usize, part: &Part<'_>) {
-        let rec = self.recs[i];
+    fn node<W: Put>(&self, j: &mut Json<'_, W>, i: usize, part: &Part<'_>) -> Option<()> {
+        let rec = *self.recs.get(i)?;
         let up = self.up;
         let mesh_node = self.quantized && rec.main.is_some();
-        let kids = &self.kids[idx(self.start[i])..idx(self.start[i + 1])];
+        let kids = self.children.get(i)?;
         j.map();
         j.key("name").str(part.name);
         if mesh_node || !kids.is_empty() {
             j.key("children").list();
             if mesh_node {
-                j.uint(u64::from(self.node_of[i]) + 1);
+                j.uint(u64::from(*self.node_of.get(i)?) + 1);
             }
             for &k in kids {
-                j.uint(u64::from(self.node_of[idx(k)]));
+                j.uint(u64::from(*self.node_of.get(idx(k))?));
             }
             j.end_list();
         }
@@ -1381,7 +1375,7 @@ impl Doc<'_> {
             j.key("mesh").uint(u64::from(m));
         }
         j.key("extras");
-        self.extras(j, i, part);
+        self.extras(j, rec, part)?;
         j.end_map();
         if let (true, Some(m)) = (self.quantized, rec.main) {
             j.map();
@@ -1397,20 +1391,20 @@ impl Doc<'_> {
             j.key("mesh").uint(u64::from(m));
             j.end_map();
         }
+        Some(())
     }
 
-    fn extras<W: Put>(&self, j: &mut Json<'_, W>, i: usize, part: &Part<'_>) {
-        let rec = self.recs[i];
+    fn extras<W: Put>(&self, j: &mut Json<'_, W>, rec: PartRec, part: &Part<'_>) -> Option<()> {
         let up = self.up;
         j.map();
         j.key("name").str(part.name);
         j.key("roles").list();
         if let Some(m) = rec.main {
             // One primitive per role, in role order.
-            let mesh = self.meshes[idx(m)];
-            for p in &self.prims[idx(mesh.prims.0)..idx(mesh.prims.1)] {
+            let mesh = self.meshes.get(idx(m))?;
+            for p in self.prims.get(idx(mesh.prims.0)..idx(mesh.prims.1))? {
                 if let Some(material) = p.material {
-                    j.str(self.scene.materials[idx(material)].name);
+                    j.str(self.scene.materials.get(idx(material))?.name);
                 }
             }
         }
@@ -1501,6 +1495,7 @@ impl Doc<'_> {
             j.end_list();
         }
         j.end_map();
+        Some(())
     }
 }
 
@@ -1563,7 +1558,8 @@ fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, packed: MaterialTextu
     if m.emissive != [0.0; 3] {
         j.key("emissiveFactor").nums(&m.emissive);
     }
-    if m.base_colour[3] < 1.0 || translucent {
+    let [.., alpha] = m.base_colour;
+    if alpha < 1.0 || translucent {
         j.key("alphaMode").str("BLEND");
     }
     if m.double_sided {

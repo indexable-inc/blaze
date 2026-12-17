@@ -25,6 +25,7 @@
 use blaze_cad_mesh::Verified;
 use blaze_cad_mesh::geom::{P3, dot, narrow, plus_zeros, tri_normal, unit, wide};
 use blaze_cad_mesh::ids::TriId;
+use blaze_int::Int;
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
@@ -106,36 +107,27 @@ pub fn stl_planted<'a>(
 ) -> Result<Vec<u8, Alloc<'a>>, StlError> {
     let view = mesh.view();
     let n_tris = view.triangle_count();
-    let total_bytes = (HEADER_BYTES as u64) + 4 + u64::from(n_tris) * (FACET_BYTES as u64);
+    let total_bytes = HEADER_BYTES.widen_to::<u64>() + 4 + u64::from(n_tris) * FACET_BYTES.widen_to::<u64>();
     if total_bytes > opts.limits.most_stl_bytes {
         return Err(StlError::TooLarge { bytes: total_bytes, most: opts.limits.most_stl_bytes });
     }
     let Ok(cap) = usize::try_from(total_bytes) else {
-        return Err(StlError::TooLarge { bytes: total_bytes, most: usize::MAX as u64 });
+        return Err(StlError::TooLarge { bytes: total_bytes, most: usize::MAX.widen_to::<u64>() });
     };
 
     let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(cap, opts.alloc)?;
 
     // 1. Fixed 80-byte header.
     let mut header = [0u8; HEADER_BYTES];
-    let mut pos = 0usize;
-    let mut write_hdr = |bytes: &[u8]| {
-        for &b in bytes {
-            if pos >= HEADER_BYTES {
-                break;
-            }
-            header[pos] = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
-            pos += 1;
-        }
-    };
-    write_hdr(HEADER_PREFIX);
-    write_hdr(opts.unit.tag());
-    if !opts.title.is_empty() {
-        write_hdr(b": ");
-        write_hdr(opts.title.as_bytes());
+    let separator: &[u8] = if opts.title.is_empty() { b"" } else { b": " };
+    let title = [HEADER_PREFIX, opts.unit.tag(), separator, opts.title.as_bytes()];
+    for (slot, &b) in header.iter_mut().zip(title.iter().copied().flatten()) {
+        *slot = if (0x20..=0x7E).contains(&b) { b } else { b' ' };
     }
     if plant.has(StlPlant::SolidHeader) {
-        header[0..6].copy_from_slice(b"solid ");
+        for (slot, &b) in header.iter_mut().zip(b"solid ") {
+            *slot = b;
+        }
     }
     out.try_extend_from_slice(&header)?;
 
@@ -150,35 +142,37 @@ pub fn stl_planted<'a>(
     for t in 0..n_tris {
         let mut corners = view.corners(TriId(t));
         if t == 0 && plant.has(StlPlant::FlipWinding) {
-            corners.swap(1, 2);
+            let [a, b, c] = corners;
+            corners = [a, c, b];
         }
 
         let mut verts: [P3; 3] = [[0.0; 3]; 3];
-        for (k, &c) in corners.iter().enumerate() {
-            let v = match opts.unit {
+        for ((corner, &c), slot) in (0u8..3).zip(&corners).zip(&mut verts) {
+            *slot = match opts.unit {
                 StlUnit::Metres => plus_zeros(c),
                 StlUnit::Millimetres => {
-                    let scaled = narrow([f64::from(c[0]) * scale, f64::from(c[1]) * scale, f64::from(c[2]) * scale]);
+                    let scaled = narrow(wide(c).map(|v| v * scale));
                     if !scaled.iter().all(|x| x.is_finite()) {
-                        return Err(StlError::Overflow { triangle: t, corner: k as u8 });
+                        return Err(StlError::Overflow { triangle: t, corner });
                     }
                     plus_zeros(scaled)
                 }
             };
-            verts[k] = v;
         }
 
         // The normal must describe the actual rounded facet.
-        let mut n = unit(tri_normal(wide(verts[0]), wide(verts[1]), wide(verts[2])))
+        let [a, b, c] = verts.map(wide);
+        let mut n = unit(tri_normal(a, b, c))
             .ok_or(StlError::Overflow { triangle: t, corner: 2 })?;
         if opts.unit == StlUnit::Millimetres {
-            let original = tri_normal(wide(corners[0]), wide(corners[1]), wide(corners[2]));
+            let [a, b, c] = corners.map(wide);
+            let original = tri_normal(a, b, c);
             if dot(n, original) <= 0.0 {
                 return Err(StlError::Overflow { triangle: t, corner: 2 });
             }
         }
         if t == 0 && plant.has(StlPlant::FlipNormal) {
-            n = [-n[0], -n[1], -n[2]];
+            n = n.map(|x| -x);
         }
         let nf = plus_zeros(narrow(n));
 

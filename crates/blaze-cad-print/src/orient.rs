@@ -142,8 +142,8 @@ pub fn auto_orient_planted(
         // area-weighted principal face normals (putting each major flat face down on the build plate).
         let mut up_axes: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
 
-        let axis_defaults = [
-            Vec3::new(0.0, 0.0, 1.0),
+        let identity_up = Vec3::new(0.0, 0.0, 1.0);
+        let other_axes = [
             Vec3::new(0.0, 0.0, -1.0),
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(-1.0, 0.0, 0.0),
@@ -151,9 +151,9 @@ pub fn auto_orient_planted(
             Vec3::new(0.0, -1.0, 0.0),
         ];
 
-        push(&mut up_axes, axis_defaults[0])?;
+        push(&mut up_axes, identity_up)?;
         if !plant.has(OrientPlant::IdentityOnly) {
-            for &ax in &axis_defaults[1..] {
+            for ax in other_axes {
                 if up_axes.len() < max_cands {
                     push(&mut up_axes, ax)?;
                 }
@@ -164,9 +164,9 @@ pub fn auto_orient_planted(
         let orig = evaluate_candidate(&view, &adj, Mat3::IDENTITY, &opts, scratch)?;
         let mut best = orig;
         let mut best_rot = Mat3::IDENTITY;
-        let mut best_up = axis_defaults[0];
+        let mut best_up = identity_up;
 
-        for &up in &up_axes[1..] {
+        for &up in up_axes.iter().skip(1) {
             let rot = rotation_align_to_plus_z(up);
             let eval = evaluate_candidate(&view, &adj, rot, &opts, scratch)?;
             if eval.score + 1e-9 < best.score {
@@ -223,7 +223,7 @@ fn evaluate_candidate(
         let plate_tol_m = dfm.plate_tolerance.as_m().max(0.0);
 
         // Use the audit's span tolerance and keep-out zones after rotation and placement.
-        let volume = check_build_volume(&geom, dfm.printer);
+        let volume = check_build_volume(&geom, dfm.printer)?;
         let fits = volume.fits_volume && volume.exclusion_hits == 0;
 
         let ovh = check_overhangs(&geom, dfm.material, plate_tol_m);

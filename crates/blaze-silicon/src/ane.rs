@@ -431,8 +431,9 @@ impl IoSurfaceBuf {
             // the borrow, and byte_len is bounded by the validated logical size.
             let src = unsafe { core::slice::from_raw_parts(base, byte_len) };
             for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *dst = fp16::f16_to_f32(bits);
+                if let &[lo, hi] = chunk {
+                    *dst = fp16::f16_to_f32(u16::from_le_bytes([lo, hi]));
+                }
             }
         })
     }

@@ -86,18 +86,17 @@ fn scaled_pos(base: Length, frac: f64) -> Length {
 #[inline]
 fn scaled_signed(base: Length, frac: f64) -> Length {
     // All fractions are design constants. The largest feature is a 1.5× through-slot.
-    let nm = (base.as_nm() as f64) * frac;
+    let nm = (base / Length::nm(1)) * frac;
     if !nm.is_finite() {
         return Length::nm(0);
     }
-    Length::nm(nm.clamp(-1.5e18, 1.5e18) as i64)
+    Length::nm(crate::trunc_i64(nm.clamp(-1.5e18, 1.5e18)))
 }
 
 #[inline]
 fn clamped_box_round(size: [Length; 3], frac: f64) -> Length {
-    let min_half = (size[0].as_nm() / 2)
-        .min(size[1].as_nm() / 2)
-        .min(size[2].as_nm() / 2);
+    let [x, y, z] = size;
+    let min_half = x.min(y).min(z).as_nm() / 2;
     let desired = scaled_signed(Length::nm(min_half), frac).as_nm();
     Length::nm(desired.clamp(0, (min_half - 1_000).max(0)))
 }
@@ -631,8 +630,8 @@ pub fn append_cad_solid_to_garment(
     let nx = tv_n.cross(nrm_n) * (1.0 / det);
     let ny = nrm_n.cross(tu_n) * (1.0 / det);
     let nz = tu_n.cross(tv_n) * (1.0 / det);
-    let map_normal = |n: &[f32; 3]| {
-        unit(nx * f64::from(n[0]) + ny * f64::from(n[1]) + nz * f64::from(n[2]))
+    let map_normal = |&[x, y, z]: &[f32; 3]| {
+        unit(nx * f64::from(x) + ny * f64::from(y) + nz * f64::from(z))
     };
     let min_feat = Length::nm((tolerance.as_nm().saturating_mul(4)).max(1_000_000));
     let grid = auto_grid(&tape.aabb(), tolerance, Some(min_feat));
@@ -644,7 +643,7 @@ pub fn append_cad_solid_to_garment(
             tolerance,
             piece: grid.piece,
             feature: grid.feature,
-            most_cells: crate::MAX_ELEMENTS as u64,
+            most_cells: u64::try_from(crate::MAX_ELEMENTS).map_err(|_| MeshError::OutOfRange)?,
             ..
         },
     )?;
@@ -663,7 +662,7 @@ pub fn append_cad_solid_to_garment(
     let nt = src_tris.len();
     if base.checked_add(nv).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
         || faces.checked_add(nt).ok_or(MeshError::OutOfRange)? > crate::MAX_ELEMENTS
-        || src_nrm.len() != nv || src_tris.iter().flatten().any(|&v| v as usize >= nv)
+        || src_nrm.len() != nv || src_tris.iter().flatten().any(|&v| blaze_int::idx(v) >= nv)
         || garment.normals.len() != base || garment.uvs.len() != base || garment.rest_pos_m.len() != base
         || garment.colors.len() != base || garment.rigid_anchor.len() != base || garment.weld_rep.len() != base
         || garment.tri_fabric.len() != faces || garment.tri_panel.len() != faces || garment.tri_layer.len() != faces
@@ -681,8 +680,7 @@ pub fn append_cad_solid_to_garment(
             return Err(MeshError::OutOfRange.into());
         }
         map_normal(n)?;
-        let x = f64::from(p[0]);
-        let y = f64::from(p[1]);
+        let [x, y, _] = p.map(f64::from);
         if x < min_x { min_x = x; }
         if x > max_x { max_x = x; }
         if y < min_y { min_y = y; }
@@ -703,18 +701,17 @@ pub fn append_cad_solid_to_garment(
     garment.tri_fabric.try_reserve(nt)?;
     garment.tri_panel.try_reserve(nt)?;
     garment.tri_layer.try_reserve(nt)?;
+    let base_v = u32::try_from(base).map_err(|_| MeshError::OutOfRange)?;
+    let tri_count = u32::try_from(nt).map_err(|_| MeshError::OutOfRange)?;
     let cad_panel_id = garment.register_panel("cad_hardware", PanelKind::Hardware, 3, fabric_idx, None)?;
 
-    let base_v = garment.positions.len() as u32;
-    for (p, n) in src_pos.iter().zip(src_nrm.iter()) {
-        let lx = f64::from(p[0]);
-        let ly = f64::from(p[1]);
-        let lz = f64::from(p[2]);
+    // The validated combined vertex count fits MAX_ELEMENTS, including every rebased ID.
+    for (vi, (p, n)) in (base_v..).zip(src_pos.iter().zip(src_nrm.iter())) {
+        let [lx, ly, lz] = p.map(f64::from);
         let world_p = origin + tu_n * lx + tv_n * ly + nrm_n * lz;
         let world_n = map_normal(n)?;
         let uv = Vec2::new((lx - min_x) / span_x, (ly - min_y) / span_y);
 
-        let vi = garment.positions.len() as u32;
         garment.append_vertex(world_p, world_n, (uv, Vec2::new(lx, ly)), [70, 235, 0, 0], Some(anchor), vi)?;
     }
 
@@ -727,5 +724,5 @@ pub fn append_cad_solid_to_garment(
         garment.append_triangle(tri, fabric_idx, 3, Some(cad_panel_id))?;
     }
 
-    Ok(src_tris.len() as u32)
+    Ok(tri_count)
 }

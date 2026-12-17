@@ -19,12 +19,12 @@
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
-use crate::MeshLimits;
+use crate::{MeshLimits, slot};
 use crate::geom::{P3, plus_zeros, point_order};
 use crate::ids::{MaterialRole, PartId, TriId};
 use crate::mesh::{Column, Mesh, MeshVecs, ShapeError, built, empty_vecs};
 use crate::shade::{ShadeError, vertex_normals};
-use crate::vecs::{V, at, counting, filled, len32, push};
+use crate::vecs::{V, at, counting, filled, len32, push, rows3};
 
 /// What to do with pairs of opposite triangles on the same three vertices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,7 +93,11 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
             }
         }
     }
-    let corner_at = |c: u32| -> P3 { plus_zeros(soup.corners[at(c / 3)][at(c % 3)]) };
+    // The permutation only contains corner ids below 3 * t.
+    let corner_at = |c: u32| -> P3 {
+        let point = soup.corners.get(at(c / 3)).and_then(|tri| tri.get(at(c % 3)));
+        plus_zeros(point.copied().unwrap_or_default())
+    };
     let mut order = counting(len32(corners), scratch)?;
     order.sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
     let mut vertex_of = filled(corners, 0u32, scratch)?;
@@ -103,17 +107,19 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
         if positions.last().map_or(true, |&q| point_order(p, q).is_ne()) {
             push(&mut positions, p)?;
         }
-        vertex_of[at(c)] = len32(positions.len()) - 1;
+        *slot(&mut vertex_of, at(c))? = len32(positions.len()).saturating_sub(1);
     }
     let mut degenerate = 0u32;
     let mut keyed: V<'_, ([u32; 3], PartId, MaterialRole)> = Vec::try_with_capacity_in(t, scratch)?;
-    for i in 0..t {
-        let v = [vertex_of[i * 3], vertex_of[i * 3 + 1], vertex_of[i * 3 + 2]];
-        if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] {
+    for ((vertices, &part), &role) in vertex_of.chunks_exact(3).zip(soup.parts).zip(soup.roles) {
+        let &[a, b, c] = vertices else {
+            return Err(WeldError::Length { column: Column::Triangles, len: vertices.len(), want: 3 });
+        };
+        if a == b || b == c || a == c {
             degenerate += 1;
             continue;
         }
-        push(&mut keyed, (least_first(v), soup.parts[i], soup.roles[i]))?;
+        push(&mut keyed, (least_first([a, b, c]), part, role))?;
     }
     keyed.sort_unstable();
     let before = keyed.len();
@@ -131,23 +137,25 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
         sets.sort_unstable();
         // Duplicates are gone, so a set holds at most its two orientations.
         for pair in sets.windows(2) {
-            if pair[0].0 == pair[1].0 {
-                keep[at(pair[0].1)] = false;
-                keep[at(pair[1].1)] = false;
-                twins += 1;
+            if let [left, right] = pair {
+                if left.0 == right.0 {
+                    *slot(&mut keep, at(left.1))? = false;
+                    *slot(&mut keep, at(right.1))? = false;
+                    twins += 1;
+                }
             }
         }
     }
     let mut used = filled(positions.len(), u32::MAX, scratch)?;
-    for (i, k) in keyed.iter().enumerate() {
-        if keep[i] {
+    for (k, &retain) in keyed.iter().zip(keep.iter()) {
+        if retain {
             for &v in &k.0 {
-                used[at(v)] = 0;
+                *slot(&mut used, at(v))? = 0;
             }
         }
     }
     let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
-    for (v, slot) in used.iter_mut().enumerate() {
+    for (&position, slot) in positions.iter().zip(used.iter_mut()) {
         if *slot == 0 {
             if out.positions.len() >= at(opts.limits.most_vertices) {
                 return Err(WeldError::TooManyVertices {
@@ -156,13 +164,13 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
                 });
             }
             *slot = len32(out.positions.len());
-            push(&mut out.positions, positions[v])?;
+            push(&mut out.positions, position)?;
             push(&mut out.normals, [0.0; 3])?;
         }
     }
-    for (i, k) in keyed.iter().enumerate() {
-        if keep[i] {
-            push(&mut out.triangles, [used[at(k.0[0])], used[at(k.0[1])], used[at(k.0[2])]])?;
+    for (k, &retain) in keyed.iter().zip(keep.iter()) {
+        if retain {
+            push(&mut out.triangles, rows3(&used, k.0)?)?;
             push(&mut out.parts, k.1)?;
             push(&mut out.roles, k.2)?;
         }
@@ -177,5 +185,6 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
 /// The triangle turned to start at its least vertex, keeping its orientation.
 #[inline]
 pub(crate) fn least_first<T: Ord + Copy>(v: [T; 3]) -> [T; 3] {
-    v.min([v[1], v[2], v[0]]).min([v[2], v[0], v[1]])
+    let [a, b, c] = v;
+    v.min([b, c, a]).min([c, a, b])
 }

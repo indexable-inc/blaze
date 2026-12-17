@@ -22,7 +22,8 @@ pub const MAX_NURBS_DEGREE: usize = 15;
 const BASIS_CAP: usize = MAX_NURBS_DEGREE + 1;
 
 fn length3_to_vec3(p: [Length; 3]) -> Vec3 {
-    Vec3::new(p[0].as_m(), p[1].as_m(), p[2].as_m())
+    let [x, y, z] = p;
+    Vec3::new(x.as_m(), y.as_m(), z.as_m())
 }
 
 fn vec3_to_length3(v: Vec3) -> [Length; 3] {
@@ -295,6 +296,10 @@ pub fn clamped_uniform_knots<'a>(
 }
 
 impl<'s> NurbsCurve3<'s> {
+    fn knot(&self, i: usize) -> Result<f64, CadError> {
+        self.knots.get(i).copied().ok_or_else(|| bad("knots", Value::Count(crate::wide(i)), "valid knot index"))
+    }
+
     /// Validates degree, control points, positive weights, and non-decreasing knot vector.
     pub fn validate(&self) -> Result<(), CadError> {
         if self.degree == 0 || self.degree > MAX_NURBS_DEGREE {
@@ -327,7 +332,7 @@ impl<'s> NurbsCurve3<'s> {
             }
             prev = k;
         }
-        let width = self.knots[n] - self.knots[self.degree];
+        let width = self.knot(n)? - self.knot(self.degree)?;
         if !(width > 0.0 && width.is_finite()) {
             return Err(bad("knots", Value::Ratio(width), "positive finite domain width"));
         }
@@ -337,29 +342,29 @@ impl<'s> NurbsCurve3<'s> {
     /// Valid parameter domain `[u_min, u_max]`.
     pub fn domain(&self) -> Result<(f64, f64), CadError> {
         self.validate()?;
-        Ok((self.knots[self.degree], self.knots[self.control_points.len()]))
+        Ok((self.knot(self.degree)?, self.knot(self.control_points.len())?))
     }
 
     // On a validated curve, choose the right-hand span at repeated knots,
     // except at the upper endpoint where we want the left-hand limit.
-    fn find_span(&self, u: f64) -> usize {
+    fn find_span(&self, u: f64) -> Result<usize, CadError> {
         let mut lo = self.degree;
         let mut hi = self.control_points.len();
-        let upper = u == self.knots[hi];
+        let upper = u == self.knot(hi)?;
         // Each bisection at least halves the number of interior knots.
         for _ in 0..usize::BITS {
             if hi - lo <= 1 {
                 break;
             }
             let mid = lo + (hi - lo) / 2;
-            let knot = self.knots[mid];
+            let knot = self.knot(mid)?;
             if knot < u || (!upper && knot == u) {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        lo
+        Ok(lo)
     }
 
     // In-place Cox-de Boor recurrence. Every denominator straddles the
@@ -373,35 +378,36 @@ impl<'s> NurbsCurve3<'s> {
             return Err(bad("u", Value::Ratio(u), "finite curve parameter"));
         }
         let u = u.clamp(domain.0, domain.1);
-        let span = self.find_span(u);
+        let span = self.find_span(u)?;
         let mut basis = [0.0f64; BASIS_CAP];
         let mut deriv = [0.0f64; BASIS_CAP];
-        basis[0] = 1.0;
+        let invalid_degree = || bad("degree", Value::Count(crate::wide(self.degree)), "within basis capacity");
+        *basis.first_mut().ok_or_else(invalid_degree)? = 1.0;
         let mut degree = 0.0f64;
         for j in 1..=self.degree {
             degree += 1.0;
             let mut saved = 0.0;
-            for r in 0..j {
-                let left = u - self.knots[span + 1 - j + r];
-                let right = self.knots[span + 1 + r] - u;
+            for (r, slot) in basis.iter_mut().take(j).enumerate() {
+                let left = u - self.knot(span + 1 - j + r)?;
+                let right = self.knot(span + 1 + r)? - u;
                 let width = left + right;
                 if !(width > 0.0 && width.is_finite()) {
                     return Err(bad("knots", Value::Ratio(width), "positive finite basis denominator"));
                 }
-                let prev = basis[r];
+                let prev = *slot;
                 if DERIVATIVES && j == self.degree {
                     // Each degree p-1 basis contributes to two adjacent derivatives.
                     let term = (degree * prev) / width;
                     if !term.is_finite() {
                         return Err(bad("knots", Value::Ratio(u), "representable basis derivative at u"));
                     }
-                    deriv[r] -= term;
-                    deriv[r + 1] = term;
+                    *deriv.get_mut(r).ok_or_else(invalid_degree)? -= term;
+                    *deriv.get_mut(r + 1).ok_or_else(invalid_degree)? = term;
                 }
-                basis[r] = saved + prev * (right / width);
+                *slot = saved + prev * (right / width);
                 saved = prev * (left / width);
             }
-            basis[j] = saved;
+            *basis.get_mut(j).ok_or_else(invalid_degree)? = saved;
         }
         Ok((span, basis, deriv))
     }
@@ -424,12 +430,18 @@ impl<'s> NurbsCurve3<'s> {
     fn sample_validated(&self, u: f64, domain: (f64, f64)) -> Result<(Vec3, Vec3), CadError> {
         let (span, basis, deriv) = self.basis_and_derivs::<true>(u, domain)?;
         let start = span - self.degree;
+        let support = start..=span;
+        let weights = self.weights.get(support.clone())
+            .ok_or_else(|| bad("weights", Value::Count(crate::wide(span)), "weights covering the active span"))?;
+        let points = self.control_points.get(support)
+            .ok_or_else(|| bad("control_points", Value::Count(crate::wide(span)), "points covering the active span"))?;
+        let terms = weights.iter().zip(basis.iter()).zip(deriv.iter());
         let mut scale = 0.0f64;
         // At clamped endpoints an inactive control point can have an arbitrarily
         // large weight. It must not scale the active weights down to zero.
-        for k in 0..=self.degree {
-            if basis[k] != 0.0 || deriv[k] != 0.0 {
-                scale = scale.max(self.weights[start + k]);
+        for ((&weight, &b), &d) in terms.clone() {
+            if b != 0.0 || d != 0.0 {
+                scale = scale.max(weight);
             }
         }
         if !(scale > 0.0 && scale.is_finite()) {
@@ -437,30 +449,29 @@ impl<'s> NurbsCurve3<'s> {
         }
         let mut mass = [0.0f64; BASIS_CAP];
         let mut sum = 0.0;
-        for k in 0..=self.degree {
-            if basis[k] != 0.0 || deriv[k] != 0.0 {
-                let w = self.weights[start + k] / scale;
+        for (((&weight, &b), &d), slot) in terms.zip(mass.iter_mut()) {
+            if b != 0.0 || d != 0.0 {
+                let w = weight / scale;
                 if w == 0.0 {
-                    return Err(bad("weights", Value::Ratio(self.weights[start + k]), "representable relative weight"));
+                    return Err(bad("weights", Value::Ratio(weight), "representable relative weight"));
                 }
-                mass[k] = w * basis[k];
-                sum += mass[k];
+                *slot = w * b;
+                sum += *slot;
             }
         }
         if !(sum > 0.0 && sum.is_finite()) {
             return Err(bad("weights", Value::Ratio(sum), "positive finite rational denominator"));
         }
         let mut pos = Vec3::ZERO;
-        for k in 0..=self.degree {
-            let point = length3_to_vec3(self.control_points[start + k]);
-            pos = pos + point * (mass[k] / sum);
+        for (&p, &m) in points.iter().zip(mass.iter()) {
+            pos = pos + length3_to_vec3(p) * (m / sum);
         }
         let mut dpos = Vec3::ZERO;
-        for k in 0..=self.degree {
-            if deriv[k] != 0.0 {
-                let point = length3_to_vec3(self.control_points[start + k]);
-                let w = self.weights[start + k] / scale;
-                let coefficient = (deriv[k] * w) / sum;
+        for ((&p, &weight), &d) in points.iter().zip(weights).zip(deriv.iter()) {
+            if d != 0.0 {
+                let point = length3_to_vec3(p);
+                let w = weight / scale;
+                let coefficient = (d * w) / sum;
                 if !coefficient.is_finite() {
                     return Err(bad("derivative", Value::Ratio(coefficient), "finite rational derivative coefficient"));
                 }

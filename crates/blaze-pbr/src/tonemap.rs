@@ -62,7 +62,7 @@ pub fn quantize_u8(v: f64) -> u8 {
         return 0;
     }
     let scaled = core::f64::math::round_ties_even(unit(v) * 255.0);
-    scaled.clamp(0.0, 255.0) as u8
+    u8::try_from(crate::trunc_i64(scaled)).unwrap_or(u8::MAX)
 }
 
 /// Apply exposure (`rgb * exposure`) and tone mapping, returning display-ready linear `[0, 1]`
@@ -71,8 +71,8 @@ pub fn apply_tonemap(rgb: [f64; 3], exposure: f64, mode: ToneMap) -> [f64; 3] {
     let e = radiance(exposure);
     let c = rgb.map(|channel| radiance(channel) * e);
     match mode {
-        ToneMap::Linear => [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)],
-        ToneMap::Aces => [aces_channel(c[0]), aces_channel(c[1]), aces_channel(c[2])],
+        ToneMap::Linear => c.map(|v| v.clamp(0.0, 1.0)),
+        ToneMap::Aces => c.map(aces_channel),
         ToneMap::AgX => agx_transform(c, false),
         ToneMap::AgXPunchy => agx_transform(c, true),
     }
@@ -91,9 +91,10 @@ fn aces_channel(x: f64) -> f64 {
 /// AgX core (Troy Sobotka / Benjamin Wrensch minimal GLSL reference, exact in f64).
 fn agx_transform(rgb: [f64; 3], punchy: bool) -> [f64; 3] {
     // Inset matrix (sRGB linear -> AgX working space).
-    let r = 0.842479062253094 * rgb[0] + 0.0784335999999992 * rgb[1] + 0.0792237451477643 * rgb[2];
-    let g = 0.0423282422610123 * rgb[0] + 0.878468636469772 * rgb[1] + 0.0791661274605434 * rgb[2];
-    let b = 0.0423756549057051 * rgb[0] + 0.0784336 * rgb[1] + 0.879142973793104 * rgb[2];
+    let [red, green, blue] = rgb;
+    let r = 0.842479062253094 * red + 0.0784335999999992 * green + 0.0792237451477643 * blue;
+    let g = 0.0423282422610123 * red + 0.878468636469772 * green + 0.0791661274605434 * blue;
+    let b = 0.0423756549057051 * red + 0.0784336 * green + 0.879142973793104 * blue;
 
     const MIN_EV: f64 = -12.47393;
     const MAX_EV: f64 = 4.026069;

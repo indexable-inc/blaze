@@ -32,7 +32,7 @@ use blaze_cad_field::{CadPlant, Detail, Ex, Graph, Name, Scratch, eval_box, eval
 use blaze_cad_mesh::{
     CreaseProfileOpts, FeatureProtect, FeatureRegion, FeatureZone, MeshView, crease_profile, topology,
 };
-use crate::surface::to_v3;
+use crate::surface::{to_v3, triangle_values};
 use crate::region::{checked_m, checked_point};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -247,10 +247,8 @@ impl FeatureTarget {
             let scaled = |n| Length::nm(max_err.as_nm().saturating_mul(n));
             let from_region = if !minor.is_finite() || minor <= 0.0 {
                 scaled(6)
-            } else if minor >= i64::MAX as f64 / 250_000_000.0 {
-                scaled(8)
             } else {
-                Length::nm(core::f64::math::round(minor * 250_000_000.0) as i64)
+                Length::nm(crate::trunc_i64(blaze_math::round(minor * 250_000_000.0)))
             };
             from_region.min(scaled(8)).max(scaled(2))
         });
@@ -508,7 +506,7 @@ impl Show for FidelityFinding {
                 if let Some(ret) = bevel_retention {
                     out.put_str(", bevel retention ");
                     if ret.is_finite() {
-                        let pct = (ret.clamp(0.0, 2.0) * 100.0 + 0.5) as u64;
+                        let pct = crate::trunc_u64(ret.clamp(0.0, 2.0) * 100.0 + 0.5);
                         out.int(pct);
                         out.put_byte(b'%');
                     } else {
@@ -766,11 +764,11 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let pos = mesh.positions();
     let nrms = mesh.normals();
     let has_nrms = nrms.len() == pos.len();
-    for tri in mesh.triangles() {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        let a = to_v3(pos[i0]);
-        let b = to_v3(pos[i1]);
-        let c = to_v3(pos[i2]);
+    let invalid_feature = ModelError::Argument {
+        function: "check_mesh_fidelity", arg: "feature index", accepted: "an existing feature target",
+    };
+    for &tri in mesh.triangles() {
+        let [a, b, c] = triangle_values(pos, tri)?.map(to_v3);
         let cross = (b - a).cross(c - a);
         let twice_area = cross.length();
         if !(twice_area > 0.0 && twice_area.is_finite()) {
@@ -778,14 +776,10 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         }
         let tri_area = 0.5 * twice_area;
         let tri_n = cross * (1.0 / twice_area);
-        let (n0, n1, n2) = if has_nrms {
-            (
-                to_v3(nrms[i0]).normalized().unwrap_or(tri_n),
-                to_v3(nrms[i1]).normalized().unwrap_or(tri_n),
-                to_v3(nrms[i2]).normalized().unwrap_or(tri_n),
-            )
+        let [n0, n1, n2] = if has_nrms {
+            triangle_values(nrms, tri)?.map(|n| to_v3(n).normalized().unwrap_or(tri_n))
         } else {
-            (tri_n, tri_n, tri_n)
+            [tri_n; 3]
         };
         let shade_at = |p: Vec3| -> Vec3 {
             if !has_nrms {
@@ -805,9 +799,11 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         if !feat_accs.is_empty() {
             let mut radius = 0.0;
             crate::check::visit_parts(&feature_index, &tri_aabb(a, b, c), &mut radius, &mut |fi, _| {
-                let fa = &mut feat_accs[fi];
+                let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
                 if fa.target.region.intersects_triangle(a, b, c) {
-                    fa.triangles += 1;
+                    fa.triangles = fa.triangles.checked_add(1).ok_or(ModelError::Argument {
+                        function: "check_mesh_fidelity", arg: "feature triangles", accepted: "a 32-bit triangle count",
+                    })?;
                     active_feats.try_push(fi).map_err(|_| ModelError::Alloc { what: "fidelity active features" })?;
                     tri_pos_bound = tri_pos_bound.min(fa.max_err_m * 0.5);
                     tri_surf_bound = tri_surf_bound.min(fa.max_err_m);
@@ -837,7 +833,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 }
             }
             for &fi in active_feats.iter() {
-                let fa = &mut feat_accs[fi];
+                let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
                 if fa.target.region.contains(centroid) {
                     record_feature_pos(fa, centroid, f_c);
                 }
@@ -864,7 +860,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     }
                 }
                 for &fi in active_feats.iter() {
-                    let fa = &mut feat_accs[fi];
+                    let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
                     if fa.target.region.contains(centroid) {
                         record_feature_norm(fa, centroid, confirmed_ang, f_c.abs());
                     }
@@ -915,7 +911,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 let mut sub_min_edge = min_edge;
                 let mut sub_min_cos = cos_max_norm;
                 for &fi in active_feats.iter() {
-                    let fa = &feat_accs[fi];
+                    let fa = feat_accs.get(fi).ok_or(invalid_feature)?;
                     if fa.target.region.intersects_aabb(&sb) {
                         sub_has_feat = true;
                         sub_pos_bound = sub_pos_bound.min(fa.max_err_m * 0.5);
@@ -953,7 +949,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     }
                     let mut in_any_feat = false;
                     for &fi in active_feats.iter() {
-                        let fa = &mut feat_accs[fi];
+                        let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
                         if fa.target.region.contains(mid) {
                             in_any_feat = true;
                             record_feature_pos(fa, mid, f_m);
@@ -990,7 +986,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                                 }
                                 if in_any_feat {
                                     for &fi in active_feats.iter() {
-                                        let fa = &mut feat_accs[fi];
+                                        let fa = feat_accs.get_mut(fi).ok_or(invalid_feature)?;
                                         if fa.target.region.contains(mid) {
                                             record_feature_norm(fa, mid, confirmed_ang, f_m.abs());
                                         }
@@ -1020,8 +1016,9 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 let sb = tri_aabb(p0, p1, p2);
                 let mut local_min_edge = min_edge;
                 for &fi in active_feats.iter() {
-                    if feat_accs[fi].target.region.intersects_aabb(&sb) {
-                        local_min_edge = local_min_edge.min(feat_accs[fi].min_edge_m);
+                    let fa = feat_accs.get(fi).ok_or(invalid_feature)?;
+                    if fa.target.region.intersects_aabb(&sb) {
+                        local_min_edge = local_min_edge.min(fa.min_edge_m);
                     }
                 }
                 if max_e > local_min_edge {
@@ -1333,13 +1330,11 @@ fn confirm_normal_mismatch(
 /// MeshView checks column shape and indices but permits empty and zero-area surfaces.
 pub(crate) fn check_fidelity_mesh(mesh: &MeshView<'_>) -> Result<(), ModelError> {
     let pos = mesh.positions();
-    if mesh.triangles().iter().any(|tri| {
-        let a = to_v3(pos[tri[0] as usize]);
-        let b = to_v3(pos[tri[1] as usize]);
-        let c = to_v3(pos[tri[2] as usize]);
-        (b - a).cross(c - a).length() > 0.0
-    }) {
-        return Ok(());
+    for &tri in mesh.triangles() {
+        let [a, b, c] = triangle_values(pos, tri)?.map(to_v3);
+        if (b - a).cross(c - a).length() > 0.0 {
+            return Ok(());
+        }
     }
     Err(ModelError::Argument {
         function: "fidelity", arg: "mesh", accepted: "at least one non-degenerate triangle",

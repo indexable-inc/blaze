@@ -63,14 +63,7 @@ pub struct QuadOpts {
 }
 
 fn finite_box(b: &Aabb3) -> bool {
-    let lo = b.lo.to_array();
-    let hi = b.hi.to_array();
-    lo[0].is_finite()
-        && lo[1].is_finite()
-        && lo[2].is_finite()
-        && hi[0].is_finite()
-        && hi[1].is_finite()
-        && hi[2].is_finite()
+    b.lo.to_array().into_iter().chain(b.hi.to_array()).all(f64::is_finite)
 }
 
 /// Auto-frames one canonical orthographic [`View`] (`Front`, `Right`, `Top`, or `Iso`) around
@@ -95,7 +88,7 @@ pub fn quad_view(bounds: &Aabb3, kind: QuadView, width: u32, height: u32) -> Res
 
     let eye_dir = eye_dir_raw.normalized().unwrap_or(Vec3::new(0.0, -1.0, 0.0));
     let forward = -eye_dir;
-    let up_hint = Vec3::new(up_raw[0], up_raw[1], up_raw[2]);
+    let up_hint = Vec3::from_array(up_raw);
     let right = forward
         .cross(up_hint)
         .normalized()
@@ -181,10 +174,7 @@ fn apply_ink_overlay(
 
     let depth_jump = (o.silhouette_threshold * diag).max(1e-6);
     let cos_thresh = o.crease_cos_threshold.clamp(-1.0, 1.0);
-    let ink_alpha_base = f64::from(o.ink_colour[3]) / 255.0;
-    let ink_r = f64::from(o.ink_colour[0]) / 255.0;
-    let ink_g = f64::from(o.ink_colour[1]) / 255.0;
-    let ink_b = f64::from(o.ink_colour[2]) / 255.0;
+    let [ink_r, ink_g, ink_b, ink_alpha_base] = o.ink_colour.map(|v| f64::from(v) / 255.0);
 
     for py in 0..h {
         let py_us = usize::try_from(py).unwrap_or(0);
@@ -234,17 +224,17 @@ fn apply_ink_overlay(
             if edge_strength > 0.0 {
                 let a = (edge_strength * ink_alpha_base).clamp(0.0, 1.0);
                 let off = idx.saturating_mul(4);
-                if let Some(px_slice) = pic.pixels.get_mut(off..off + 4) {
-                    let r0 = f64::from(px_slice[0]) / 255.0;
-                    let g0 = f64::from(px_slice[1]) / 255.0;
-                    let b0 = f64::from(px_slice[2]) / 255.0;
-                    let under = f64::from(px_slice[3]) / 255.0 * (1.0 - a);
+                if let Some([r, g, b, opacity]) = pic.pixels.get_mut(off..off.saturating_add(4)) {
+                    let r0 = f64::from(*r) / 255.0;
+                    let g0 = f64::from(*g) / 255.0;
+                    let b0 = f64::from(*b) / 255.0;
+                    let under = f64::from(*opacity) / 255.0 * (1.0 - a);
                     let alpha = a + under;
                     if alpha.is_finite() && alpha > f64::EPSILON {
-                        px_slice[0] = quantize((r0 * under + ink_r * a) / alpha);
-                        px_slice[1] = quantize((g0 * under + ink_g * a) / alpha);
-                        px_slice[2] = quantize((b0 * under + ink_b * a) / alpha);
-                        px_slice[3] = quantize(alpha);
+                        *r = quantize((r0 * under + ink_r * a) / alpha);
+                        *g = quantize((g0 * under + ink_g * a) / alpha);
+                        *b = quantize((b0 * under + ink_b * a) / alpha);
+                        *opacity = quantize(alpha);
                     }
                 }
             }

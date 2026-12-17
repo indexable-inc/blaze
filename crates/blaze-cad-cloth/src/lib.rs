@@ -51,6 +51,40 @@ fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
     v.try_push(x).map_err(|e| e.why)
 }
 
+#[inline]
+fn at<T: Copy>(column: &[T], index: usize) -> Result<T, ClothError> {
+    column.get(index).copied().ok_or(ClothError::Invalid("cloth column index out of bounds"))
+}
+
+#[inline]
+fn at_mut<T>(column: &mut [T], index: usize) -> Result<&mut T, ClothError> {
+    column.get_mut(index).ok_or(ClothError::Invalid("cloth column index out of bounds"))
+}
+
+#[inline]
+fn narrow_f32(value: f64) -> f32 {
+    let [rounded, _, _] = blaze_cad_mesh::geom::narrow([value, 0.0, 0.0]);
+    rounded
+}
+
+/// Truncate the binary significand toward zero. Saturate overflow and map NaN to zero.
+#[inline]
+fn trunc_i64(value: f64) -> i64 {
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    if exponent < 1023 || value.is_nan() {
+        return 0;
+    }
+    if exponent >= 1086 {
+        return if value.is_sign_negative() { i64::MIN } else { i64::MAX };
+    }
+    // The leading bit moves from bit 52 to bit 0..=62.
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    let magnitude = if exponent < 1075 { mantissa >> (1075 - exponent) } else { mantissa << (exponent - 1075) };
+    let whole = i64::try_from(magnitude).unwrap_or(i64::MAX);
+    if value.is_sign_negative() { -whole } else { whole }
+}
+
 /// Byte sink shared by the SVG and glTF writers. Preserve the first allocation error.
 struct BytePut<'a> {
     buf: Vec<u8, Alloc<'a>>,

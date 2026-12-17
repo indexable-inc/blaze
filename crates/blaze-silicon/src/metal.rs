@@ -408,7 +408,7 @@ static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(any(target_os = "macos", test))]
 fn next_buffer_id() -> Result<u64, SiliconError> {
-    NEXT_BUFFER_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+    NEXT_BUFFER_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .map_err(|_| buffer_error("Metal buffer IDs exhausted"))
 }
 
@@ -2113,11 +2113,11 @@ macro_rules! slice_view {
         }
 
         impl<T: Pod + PartialEq, const N: usize> PartialEq<[T; N]> for $guard<'_, T> {
-            fn eq(&self, rhs: &[T; N]) -> bool { self.as_ref() == &rhs[..] }
+            fn eq(&self, rhs: &[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
         }
 
         impl<T: Pod + PartialEq, const N: usize> PartialEq<&[T; N]> for $guard<'_, T> {
-            fn eq(&self, rhs: &&[T; N]) -> bool { self.as_ref() == &rhs[..] }
+            fn eq(&self, rhs: &&[T; N]) -> bool { self.as_ref() == rhs.as_slice() }
         }
 
         impl<T: Pod + core::fmt::Debug> core::fmt::Debug for $guard<'_, T> {

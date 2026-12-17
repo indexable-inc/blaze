@@ -141,17 +141,15 @@ impl<P: Planted<PngPlant>> Rows<'_, P> {
     /// The row filtered with filter `kind` (section 9.2) into `out`.
     fn filter(&self, kind: u8, out: &mut [u8]) {
         let (row, prior, bpp) = (self.row, self.prior, self.bpp);
-        for i in 0..row.len() {
-            let x = row[i];
-            let a = if i >= bpp { row[i - bpp] } else { 0 };
-            let b = prior[i];
-            let c = if i >= bpp { prior[i - bpp] } else { 0 };
-            out[i] = match kind {
+        for (i, ((&x, &b), dst)) in row.iter().zip(prior).zip(out).enumerate() {
+            let left = i.checked_sub(bpp);
+            let a = left.and_then(|j| row.get(j)).copied().unwrap_or(0);
+            let c = left.and_then(|j| prior.get(j)).copied().unwrap_or(0);
+            *dst = match kind {
                 0 => x,
                 1 => x.wrapping_sub(a),
                 2 => x.wrapping_sub(b),
-                // The mean of two bytes is a byte.
-                3 => x.wrapping_sub(((u16::from(a) + u16::from(b)) / 2).narrow_or_stop::<u8>()),
+                3 => x.wrapping_sub(byte_mean(a, b)),
                 _ => x.wrapping_sub(paeth_predict(self.plant, a, b, c)),
             };
         }
@@ -173,7 +171,10 @@ impl<P: Planted<PngPlant>> Chunks<'_, '_, P> {
     /// A chunk: length, type, data, CRC of type and data.
     fn put(&mut self, kind: &[u8; 4], data: &[u8]) -> Result<(), PngError> {
         // At most `MOST_IDAT` bytes (13 for IHDR): below `2^31`.
-        let len: u32 = data.len().narrow_or_stop();
+        let len = u32::try_from(data.len()).map_err(|_| PngError::Length {
+            want: MOST_IDAT.widen_to::<u64>(),
+            got: data.len(),
+        })?;
         self.out.try_extend_from_slice(&len.to_be_bytes())?;
         self.out.try_extend_from_slice(kind)?;
         self.out.try_extend_from_slice(data)?;
@@ -231,9 +232,8 @@ pub fn png_planted<'a>(
     // usize even when a single complete input row fits on a 32-bit host.
     let mut trial = zeroed(stride, s)?;
     let mut winner = zeroed(stride, s)?;
-    for y in 0..idx(height) {
-        let row = &image.pixels[y * stride..(y + 1) * stride];
-        let prior = if y == 0 { &zeros[..] } else { &image.pixels[(y - 1) * stride..y * stride] };
+    let mut prior = zeros.as_slice();
+    for row in image.pixels.chunks_exact(stride) {
         let rows = Rows { row, prior, bpp, plant };
         let mut best = (u64::MAX, 0u8);
         for kind in 0..5u8 {
@@ -246,18 +246,18 @@ pub fn png_planted<'a>(
         }
         raw.try_extend_from_slice(&[best.1])?;
         raw.try_extend_from_slice(&winner)?;
+        prior = row;
     }
     let mut compressed: Vec<u8, Alloc<'_>> = Vec::new_in(s);
     zlib(&raw, opts.level, s, &mut compressed).map_err(PngError::Deflate)?;
 
-    let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(8 + 25 + compressed.len() + 12 + 12, opts.alloc)?;
+    let capacity = compressed.len().checked_add(8 + 25 + 12 + 12).ok_or(PngError::TooWide { width, height })?;
+    let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(capacity, opts.alloc)?;
     out.try_extend_from_slice(&SIGNATURE)?;
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    let [w0, w1, w2, w3] = width.to_be_bytes();
+    let [h0, h1, h2, h3] = height.to_be_bytes();
     // Bit depth 8, the colour type, compression 0 (zlib), filter method 0, no interlace.
-    ihdr[8] = 8;
-    ihdr[9] = image.kind.colour_type();
+    let ihdr = [w0, w1, w2, w3, h0, h1, h2, h3, 8, image.kind.colour_type(), 0, 0, 0];
     let mut chunks = Chunks { out: &mut out, plant };
     chunks.put(b"IHDR", &ihdr)?;
     for piece in compressed.chunks(MOST_IDAT) {
@@ -267,8 +267,15 @@ pub fn png_planted<'a>(
     Ok(out)
 }
 
-fn be32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+fn chunk_word(bytes: &[u8], at: usize) -> Result<[u8; 4], PngError> {
+    let truncated = PngError::Truncated { at };
+    let end = at.checked_add(4).ok_or(truncated)?;
+    bytes.get(at..end).ok_or(truncated)?.try_into().map_err(|_| truncated)
+}
+
+// Floor of the average without overflowing a byte.
+fn byte_mean(a: u8, b: u8) -> u8 {
+    (a & b) + ((a ^ b) >> 1)
 }
 
 /// The Paeth predictor (section 9.4), its ties as the specification breaks them: left, then
@@ -293,7 +300,7 @@ fn unfilter_predict(filter: u8, a: u8, b: u8, c: u8, row: u32) -> Result<u8, Png
         1 => Ok(a),
         2 => Ok(b),
         // The mean of two bytes fits in a byte.
-        3 => Ok(((u16::from(a) + u16::from(b)) / 2).narrow_or_stop::<u8>()),
+        3 => Ok(byte_mean(a, b)),
         4 => Ok(paeth_predict(NoPlant, a, b, c)),
         _ => Err(PngError::BadFilter { row, filter }),
     }
@@ -308,7 +315,7 @@ pub fn decode_png<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<DecodedPng<'a>, PngError> {
-    if bytes.len() < 8 || bytes[..8] != SIGNATURE {
+    if !bytes.starts_with(&SIGNATURE) {
         return Err(PngError::BadSignature);
     }
     let mut i = 8usize;
@@ -326,7 +333,7 @@ pub fn decode_png<'a>(
         if bytes.len() - i < 12 {
             return Err(PngError::Truncated { at: i });
         }
-        let len_u32 = be32(bytes, i);
+        let len_u32 = u32::from_be_bytes(chunk_word(bytes, i)?);
         if len_u32 > MOST_SIDE {
             return Err(PngError::Truncated { at: i });
         }
@@ -334,9 +341,9 @@ pub fn decode_png<'a>(
         if bytes.len() - i - 12 < len {
             return Err(PngError::Truncated { at: i });
         }
-        let kind = [bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]];
-        let data = &bytes[i + 8..i + 8 + len];
-        let stored_crc = be32(bytes, i + 8 + len);
+        let kind = chunk_word(bytes, i + 4)?;
+        let data = bytes.get(i + 8..i + 8 + len).ok_or(PngError::Truncated { at: i })?;
+        let stored_crc = u32::from_be_bytes(chunk_word(bytes, i + 8 + len)?);
         let mut crc = Crc32::new();
         crc.update(&kind);
         crc.update(data);
@@ -350,16 +357,13 @@ pub fn decode_png<'a>(
                 if i != 8 || ihdr.is_some() {
                     return Err(PngError::BadChunkOrder { chunk: kind });
                 }
-                if len != 13 {
+                let &[w0, w1, w2, w3, h0, h1, h2, h3, bit_depth, colour_type, compression, filter_method, interlace] =
+                    data
+                else {
                     return Err(PngError::BadIhdr);
-                }
-                let width = be32(data, 0);
-                let height = be32(data, 4);
-                let bit_depth = data[8];
-                let colour_type = data[9];
-                let compression = data[10];
-                let filter_method = data[11];
-                let interlace = data[12];
+                };
+                let width = u32::from_be_bytes([w0, w1, w2, w3]);
+                let height = u32::from_be_bytes([h0, h1, h2, h3]);
                 if width == 0 || height == 0 {
                     return Err(PngError::Empty { width, height });
                 }
@@ -412,7 +416,8 @@ pub fn decode_png<'a>(
                     after_idat = true;
                 }
                 // Bit 5 of the first byte is 0 for critical chunks, 1 for ancillary chunks.
-                if (kind[0] & 0x20) == 0 {
+                let [first, ..] = kind;
+                if (first & 0x20) == 0 {
                     return Err(PngError::UnsupportedChunk { chunk: kind });
                 }
             }
@@ -455,50 +460,36 @@ pub fn decode_png<'a>(
         return Err(PngError::InflatedLength { want: raw_len, got: raw.len() });
     }
 
-    if colour_type == 2 {
-        // RGB8: unfilter into scratch rows, then expand each RGB pixel to RGBA8 with alpha = 255.
-        let Some(out_len) = idx(width).checked_mul(idx(height)).and_then(|n| n.checked_mul(4)) else {
-            return Err(PngError::TooManyPixels { pixels: pixels_total, most: limits.most_pixels });
-        };
-        let mut prev = zeroed(stride, scratch)?;
-        let mut curr = zeroed(stride, scratch)?;
-        let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(out_len, alloc)?;
-        for y in 0..height {
-            let yi = idx(y);
-            let filter = raw[yi * raw_row];
-            let src = &raw[yi * raw_row + 1..yi * raw_row + 1 + stride];
-            for x in 0..stride {
-                let a = if x >= 3 { curr[x - 3] } else { 0 };
-                let b = prev[x];
-                let c = if x >= 3 { prev[x - 3] } else { 0 };
-                let predicted = unfilter_predict(filter, a, b, c, y)?;
-                curr[x] = src[x].wrapping_add(predicted);
-            }
-            for rgb in curr.chunks_exact(3) {
-                pixels.try_extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255])?;
-            }
-            core::mem::swap(&mut prev, &mut curr);
-        }
-        return Ok(DecodedPng { width, height, kind: PngKind::Rgba8, pixels });
-    }
-
+    // Decode directly in the inflated rows. Each previous row remains available
+    // for prediction, even when RGB output needs an extra alpha channel.
     let kind = if colour_type == 0 { PngKind::Grey8 } else { PngKind::Rgba8 };
-    let Some(out_len) = stride.checked_mul(idx(height)) else {
-        return Err(PngError::TooManyPixels { pixels: pixels_total, most: limits.most_pixels });
-    };
-    let mut pixels = zeroed(out_len, alloc)?;
-    for y in 0..height {
-        let yi = idx(y);
-        let filter = raw[yi * raw_row];
-        let src = &raw[yi * raw_row + 1..yi * raw_row + 1 + stride];
-        let row_start = yi * stride;
+    let out_len = idx(width)
+        .checked_mul(idx(height))
+        .and_then(|n| n.checked_mul(idx(kind.channels())))
+        .ok_or(PngError::TooManyPixels { pixels: pixels_total, most: limits.most_pixels })?;
+    let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(out_len, alloc)?;
+    let mut prior: &[u8] = &[];
+    let malformed = PngError::InflatedLength { want: raw_len, got: raw.len() };
+    for (y, scanline) in (0..height).zip(raw.chunks_exact_mut(raw_row)) {
+        let (filter, row) = scanline.split_first_mut().ok_or(malformed)?;
         for x in 0..stride {
-            let a = if x >= src_bpp { pixels[row_start + x - src_bpp] } else { 0 };
-            let b = if yi > 0 { pixels[row_start - stride + x] } else { 0 };
-            let c = if yi > 0 && x >= src_bpp { pixels[row_start - stride + x - src_bpp] } else { 0 };
-            let predicted = unfilter_predict(filter, a, b, c, y)?;
-            pixels[row_start + x] = src[x].wrapping_add(predicted);
+            let left = x.checked_sub(src_bpp);
+            let a = left.and_then(|j| row.get(j)).copied().unwrap_or(0);
+            let b = prior.get(x).copied().unwrap_or(0);
+            let c = left.and_then(|j| prior.get(j)).copied().unwrap_or(0);
+            let predicted = unfilter_predict(*filter, a, b, c, y)?;
+            let dst = row.get_mut(x).ok_or(malformed)?;
+            *dst = dst.wrapping_add(predicted);
         }
+        if colour_type == 2 {
+            for rgb in row.chunks_exact(3) {
+                let &[r, g, b] = rgb else { return Err(malformed) };
+                pixels.try_extend_from_slice(&[r, g, b, 255])?;
+            }
+        } else {
+            pixels.try_extend_from_slice(row)?;
+        }
+        prior = row;
     }
     Ok(DecodedPng { width, height, kind, pixels })
 }

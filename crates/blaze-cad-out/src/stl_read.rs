@@ -84,14 +84,18 @@ pub fn read_stl<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl<'a>
     }
 }
 
+fn binary_count(bytes: &[u8]) -> Result<u32, StlReadError> {
+    let end = HEADER_BYTES + 4;
+    let truncated = StlReadError::Truncated { want: end, got: bytes.len() };
+    let count = bytes.get(HEADER_BYTES..end).ok_or(truncated)?;
+    Ok(u32::from_le_bytes(count.try_into().map_err(|_| truncated)?))
+}
+
 /// Parse `bytes` strictly as a standard binary STL file.
 pub fn read_stl_binary<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedStl<'a>, StlReadError> {
     check_byte_limit(bytes, opts.limits)?;
     let min_len = HEADER_BYTES + 4;
-    if bytes.len() < min_len {
-        return Err(StlReadError::Truncated { want: min_len, got: bytes.len() });
-    }
-    let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
+    let count = binary_count(bytes)?;
     if count == 0 {
         return Err(StlReadError::Empty);
     }
@@ -110,40 +114,26 @@ pub fn read_stl_binary<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<Loaded
     let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::try_with_capacity_in(n, opts.alloc)?;
 
     let to_m = 1.0 / opts.unit.scale();
-    for t in 0..count {
-        let base = min_len + idx(t) * FACET_BYTES;
-        let mut floats = [0.0f32; 12];
-        for k in 0..12 {
-            let off = base + k * 4;
-            let val = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let mismatch = StlReadError::LengthMismatch { declared: count, actual_bytes: bytes.len() };
+    let payload = bytes.get(min_len..).ok_or(mismatch)?;
+    for (t, facet) in (0..count).zip(payload.chunks_exact(FACET_BYTES)) {
+        // Four triples of binary32 followed by the two attribute bytes.
+        let mut vectors = [[0.0f32; 3]; 4];
+        let slots = vectors.iter_mut().flatten();
+        for ((slot, dst), word) in (0u8..12).zip(slots).zip(facet.chunks_exact(4)) {
+            let val = f32::from_le_bytes(word.try_into().map_err(|_| mismatch)?);
             if !val.is_finite() {
-                let slot = u8::try_from(k).unwrap_or(11);
                 return Err(StlReadError::NonFinite { triangle: t, slot });
             }
-            floats[k] = val;
+            *dst = val;
         }
-        let normal = plus_zeros([floats[0], floats[1], floats[2]]);
-        let mut tri = [[0.0f32; 3]; 3];
-        for c in 0..3 {
-            let idx0 = 3 + c * 3;
-            let scaled = match opts.unit {
-                StlUnit::Metres => plus_zeros([floats[idx0], floats[idx0 + 1], floats[idx0 + 2]]),
-                StlUnit::Millimetres => {
-                    let s = narrow([
-                        f64::from(floats[idx0]) * to_m,
-                        f64::from(floats[idx0 + 1]) * to_m,
-                        f64::from(floats[idx0 + 2]) * to_m,
-                    ]);
-                    if !s.iter().all(|v| v.is_finite()) {
-                        let slot = u8::try_from(idx0).unwrap_or(3);
-                        return Err(StlReadError::NonFinite { triangle: t, slot });
-                    }
-                    plus_zeros(s)
-                }
-            };
-            tri[c] = scaled;
-        }
-        normals.try_push(normal).map_err(|r| r.why)?;
+        let [normal, a, b, c] = vectors;
+        // Converting millimetres to metres can only shrink a finite coordinate.
+        let tri = [a, b, c].map(|v| match opts.unit {
+            StlUnit::Metres => plus_zeros(v),
+            StlUnit::Millimetres => plus_zeros(narrow(v.map(|x| f64::from(x) * to_m))),
+        });
+        normals.try_push(plus_zeros(normal)).map_err(|r| r.why)?;
         corners.try_push(tri).map_err(|r| r.why)?;
         parts.try_push(PartId(0)).map_err(|r| r.why)?;
         roles.try_push(MaterialRole(0)).map_err(|r| r.why)?;
@@ -246,12 +236,16 @@ pub fn read_stl_ascii<'a>(bytes: &[u8], opts: StlReadOpts<'a>) -> Result<LoadedS
                     if tokens.next().is_some() {
                         return Err(StlReadError::Syntax { line: line_no, expected: "end of vertex" });
                     }
-                    let vf = narrow([v[0] * to_m, v[1] * to_m, v[2] * to_m]);
+                    let vf = narrow(v.map(|x| x * to_m));
                     if !vf.iter().all(|x| x.is_finite()) {
                         let tri_i = u32::try_from(corners.len()).unwrap_or(u32::MAX);
                         return Err(StlReadError::NonFinite { triangle: tri_i, slot: 3 + got * 3 });
                     }
-                    cur_verts[idx(u32::from(got))] = plus_zeros(vf);
+                    let slot = cur_verts.get_mut(usize::from(got)).ok_or(StlReadError::Syntax {
+                        line: line_no,
+                        expected: "three vertices",
+                    })?;
+                    *slot = plus_zeros(vf);
                     state = State::InLoop { got: got + 1 };
                 } else {
                     if !kw.eq_ignore_ascii_case("endloop") || tokens.next().is_some() {
@@ -316,8 +310,7 @@ fn check_byte_limit(bytes: &[u8], limits: Limits) -> Result<(), StlReadError> {
 /// Distinguish ASCII STL from binary STL safely, even when a binary header starts with `"solid"`.
 fn looks_like_ascii_stl(bytes: &[u8]) -> bool {
     let min_bin = HEADER_BYTES + 4;
-    let matches_binary_len = if bytes.len() >= min_bin {
-        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
+    let matches_binary_len = if let Ok(count) = binary_count(bytes) {
         let want = min_bin.widen_to::<u64>() + u64::from(count) * FACET_BYTES.widen_to::<u64>();
         bytes.len().widen_to::<u64>() == want
     } else {

@@ -11,7 +11,7 @@
 //! - [`boolean`]: BVH-localized mesh-arrangement CSG booleans (`union`, `difference`, `intersection`).
 
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, core_float_math, default_field_values)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
