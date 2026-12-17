@@ -34,12 +34,12 @@ use blaze_build::tls::index;
 use blaze_build::tls::{SelfPointer, TlsError};
 use blaze_code::record::Symbol;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::ItemKey;
 
 use crate::code_records::{Callee, CodeRecordError, EncodedRecord, InstanceNames, KeyParts, RecordRun, make_entry};
-use crate::guarded::{Covariant, guard};
+use crate::guarded::{Covariant, OwnedVec, guard};
 use crate::place::PlaceError;
 use crate::run::RunError;
 use crate::seam::FrontEnd;
@@ -71,7 +71,7 @@ impl TlsVars {
     /// [`image_parts`](TlsVars::image_parts) wrote it.
     pub(crate) fn len(&self) -> u32 {
         // Only index_of pushes, and it refuses the next key at CAP.
-        const _: () = assert!(index::CAP <= u32::MAX as u64);
+        const _: () = assert!(index::CAP <= (1u64 << u32::BITS) - 1);
         u32::try_from(self.order.len()).unwrap_or(u32::MAX)
     }
 
@@ -86,14 +86,14 @@ impl TlsVars {
         if let Some(at) = self.order.iter().position(|&k| k == key) {
             return u32::try_from(at).map_err(|_| cap);
         }
-        let next = self.order.len() as u64;
-        if next >= index::CAP {
+        let next = u32::try_from(self.order.len()).map_err(|_| RunError::TlsCap { thread_local: key, cap: index::CAP })?;
+        if u64::from(next) >= index::CAP {
             return Err(cap);
         }
         with alloc = self.order.get().1 {
             self.order.push(key);
         }
-        u32::try_from(next).map_err(|_| RunError::TlsCap { thread_local: key, cap: index::CAP })
+        Ok(next)
     }
 
     /// The descriptor static of the numbered thread-locals and their templates: each thread-local's
@@ -105,7 +105,7 @@ impl TlsVars {
         &self,
         program: &P,
         values: &[(ItemKey, DataRecord<Global>)],
-    ) -> Result<(DataRecord<Global>, Vec<(ItemKey, DataRecord<Global>), Global>), RunError> {
+    ) -> Result<(DataRecord<Global>, OwnedVec<'static, (ItemKey, DataRecord<Global>)>), RunError> {
         let alloc = Alloc::global();
         let mut found = guard(CapVec::new(), alloc);
         with alloc = alloc {
@@ -129,7 +129,7 @@ impl TlsVars {
     fn parts_of(
         &self,
         found: &[(ItemKey, &DataRecord<Global>)],
-    ) -> Result<(DataRecord<Global>, Vec<(ItemKey, DataRecord<Global>), Global>), RunError> {
+    ) -> Result<(DataRecord<Global>, OwnedVec<'static, (ItemKey, DataRecord<Global>)>), RunError> {
         let count = u64::from(self.len());
         // index_of caps the table at 65,536 rows of 32 bytes, including the final init word.
         let row_bytes = index::ROW_BYTES;
@@ -141,7 +141,7 @@ impl TlsVars {
         // Written once here, before any body that names an index runs: the rows are immutable.
         let mut rows = DataAlloc { bytes: Default::default(), align: 3, mutable: false, relocs: Default::default() };
         rows.bytes.reserve(self.order.len() * row_bytes);
-        let mut templates = Vec::with_capacity_in(self.order.len(), Global);
+        let mut templates = OwnedVec::with_capacity_in(self.order.len(), Alloc::global());
         let init = usize::try_from(index::ROW_INIT).map_err(|_| data_error(DataError::TooLarge))?;
         for (n, &key) in self.order.iter().enumerate() {
             let Ok(at) = found.binary_search_by_key(&key, |f| f.0) else {
@@ -152,14 +152,14 @@ impl TlsVars {
             // template_of checked a nonempty record with alignment at most 4 KiB.
             // The slice length fits isize, so var_row's allocation rounding fits u64.
             let root = template.allocs.first().ok_or_else(|| data_error(DataError::Empty))?;
-            let size = root.bytes.len() as u64;
+            let size = u64::try_from(root.bytes.len()).map_err(|_| data_error(DataError::TooLarge))?;
             // At least a pointer's alignment: macOS's `aligned_alloc` refuses less (EINVAL).
             let align = 1u64 << root.align.max(3);
             rows.bytes.extend_from_slice(&index::var_row(size, align, 0, size));
             let offset = n * row_bytes + init;
             let offset = u32::try_from(offset).map_err(|_| data_error(DataError::TooLarge))?;
             rows.relocs.push(DataReloc { offset, target: DataTarget::Static(template_key(key)) });
-            templates.push((template_key(key), template));
+            templates.push_in((template_key(key), template));
         }
         let mut desc = DataRecord { allocs: Default::default() };
         desc.allocs.push(head);

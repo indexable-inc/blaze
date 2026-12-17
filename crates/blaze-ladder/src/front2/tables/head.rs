@@ -64,6 +64,7 @@ use blaze_drive::key::{self, ABSENT, Key, Kind, Name, Tool};
 use blaze_engine::CellId;
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
+use crate::guarded::{OwnedVec, SharedVec};
 use blaze_own::{Alloc, SharedAlloc, Soa, cap::Vec as CapVec};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use crate::guarded::Covariant;
@@ -192,9 +193,22 @@ pub enum FreezeError {
 const _: () = assert!(core::mem::size_of::<FreezeError>() <= 64);
 
 impl FreezeError {
+    fn rows(want: Want, error: crate::front2::rows::RowsError) -> Self {
+        Self::failed(FreezeFailure::Head { want, error: HeadError::rows(want, error) })
+    }
+
     #[cold]
     #[inline(never)]
-    pub fn failed(reason: FreezeFailure) -> Self {
+    pub fn failed(mut reason: FreezeFailure) -> Self {
+        // Consumers of frozen failures describe every HeadError::Key as two
+        // conflicting origins. Keep row capacity and reentrancy distinct there.
+        if let FreezeFailure::Head { want, error } = &mut reason {
+            if let HeadError::Key(clash) = error {
+                if let crate::front2::keys::KeyFailure::Rows(rows) = &clash.cause {
+                    *error = HeadError::item(want.key(), crate::front2::types::Why::from(*rows));
+                }
+            }
+        }
         Self::Failed(Box::new(reason))
     }
 
@@ -660,7 +674,7 @@ fn export_with_scratch<'n, 'a, N: NamesSource<'n>>(
     let heads = want_heads(store, want, alloc);
     // Each head's encoded lifetime part (ADTs, traits, impls; form 22 dropped FnLife), made
     // or refused before it is read.
-    store.make_record_lives(names, keys, &heads);
+    store.make_record_lives(names, keys, &heads).map_err(|error| FreezeError::rows(want, error))?;
     let store: &Store<'n> = store;
     let count = u32::try_from(heads.len()).map_err(|_| FreezeError::failed(FreezeFailure::TooBig { want, what: "the head count" }))?;
     // Reserve the directory up front. Append BZHD records to their final buffer,
@@ -999,6 +1013,10 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
             match crate::front2::anon::file_asked(store, keys) {
                 Ok(_) => file_primitive(store, c, ty, bits),
                 Err(error) => {
+                    if let Some(source) = error.row_error() {
+                        let error = crate::front2::heads::HeadError::rows(want, source);
+                        return Err(FreezeError::failed(FreezeFailure::Head { want, error }));
+                    }
                     let why = format!("constant {:?}: {error}", checker_of(c));
                     store.maps.anon_failed.insert(c, why.into_boxed_str());
                 }
@@ -1245,7 +1263,7 @@ struct FrozenImportCacheIn<'n, 'a> {
     // Kept on `#[may_dangle]` `Map`/`Vec` so `FrozenImportCache<'n>` can be borrowed for `'n`
     // inside `BodyFrame<'n>::heads` (`&'n dyn HeadSeed<'n>`) without dropck requiring `'n` to
     // strictly outlive the cache (`MemberText<'n>` is `Copy`).
-    members: core::cell::RefCell<blaze_hash::Map<(ImportScope, (u8, LibKey, ItemKey)), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
+    members: core::cell::RefCell<blaze_hash::Map<(ImportScope, (u8, LibKey, ItemKey)), OwnedVec<'a, MemberText<'n>>, blaze_hash::FixedState, Alloc<'a>>>,
     verified: core::cell::RefCell<blaze_hash::Map<VerifiedTextKey, &'n str, blaze_hash::FixedState, Alloc<'a>>>,
     /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
     /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
@@ -1451,7 +1469,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
             if let Some(Origin::Member { container, kind, name }) = src_keys.origin(orig.owner) {
                 dst_keys.member(*container, *kind, name.as_ref()).map_err(clash)?;
             }
-            dst.opaques.insert(key, (orig.owner, orig.index));
+            dst.opaques.insert(key, (orig.owner, orig.index)).map_err(|error| FreezeError::rows(cell, error))?;
         }
     }
     let needs_members = matches!(cell, Want::MemberFn(..))
@@ -1466,7 +1484,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     dst.file_heads(cell, heads.into_items().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
         .map_err(|error| FreezeError::failed(FreezeFailure::Head { want: cell, error }))?;
     for &(at, kind) in refused_regions.iter() {
-        dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name());
+        dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name()).map_err(|error| FreezeError::rows(cell, error))?;
     }
     Ok(())
 }
@@ -1477,7 +1495,7 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
     if frozen.want() != cell {
         return Err(FreezeError::failed(FreezeFailure::Read { want: cell, error: FrozenError::WrongCell { found: frozen.want() } }));
     }
-    let members = if has_member_list(names, cell) { container_members(names, cell, scratch, frozen.imports) } else { blaze_own::Vec::new_in(scratch) };
+    let members = if has_member_list(names, cell) { container_members(names, cell, scratch, frozen.imports) } else { OwnedVec::new_in(scratch) };
     let mut text_of = |at: HeadAt| fn_text(names, cell, &members, at);
     // Where the store's type table stands before the import: the nodes past it are this
     // record's ([`file_named_items`]).
@@ -1489,7 +1507,7 @@ pub fn file_frozen<'n, N: NamesSource<'n>>(names: N, cell: Want, frozen: FrozenH
         Err(e) => {
             if let Some(FreezeFailure::Record { at, error, .. }) = e.failure() {
                 if let Some(found) = head_record::form_of(error) {
-                    store.regions.file_form(head_record::regions_key(*at), found);
+                    store.regions.file_form(head_record::regions_key(*at), found).map_err(|error| FreezeError::rows(cell, error))?;
                 }
             }
             return Err(e);
@@ -1543,7 +1561,7 @@ fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
             Err(e) => {
                 if let Some(FreezeFailure::Record { at, error, .. }) = e.failure() {
                     if let Some(found) = head_record::form_of(error) {
-                        store.regions.file_form(head_record::regions_key(*at), found);
+                        store.regions.file_form(head_record::regions_key(*at), found).map_err(|error| FreezeError::rows(cell, error))?;
                     }
                 }
                 return Err(e);
@@ -1593,7 +1611,7 @@ fn file_frozen_finish<'n>(
     // The same step files each soft refusal into the store's regions: a reader is told its
     // kind by name, as in the store that made it, never `NoHead`.
     for &(key, kind) in refused {
-        store.regions.file_unlaid(key, kind, kind.name());
+        store.regions.file_unlaid(key, kind, kind.name()).map_err(|error| FreezeError::rows(cell, error))?;
     }
     Ok(())
 }
@@ -1621,8 +1639,8 @@ fn has_member_list<'n, N: NamesSource<'n>>(names: N, cell: Want) -> bool {
 /// only the members and texts needed by [`fn_text`] and [`ImportPlan::file_keys`].
 fn container_members<'n, 'a, N: NamesSource<'n>>(
     names: N, cell: Want, alloc: Alloc<'a>, imports: Option<&FrozenImportPlans>,
-) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
-    let mut out = blaze_own::Vec::new_in(alloc);
+) -> OwnedVec<'a, MemberText<'n>> {
+    let mut out = OwnedVec::new_in(alloc);
     let container = checker_of(cell.key());
     let key_of = |kind, name: &str| match imports {
         Some(plans) => plans.member_key(container, kind, name),
@@ -1641,7 +1659,7 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(
                 },
                 &mut |m| {
                     let Some(name) = m.name else { return };
-                    out.push(MemberText { key: target_fn, kind: MemberKind::Fn, name, text: m.text });
+                    out.push_in(MemberText { key: target_fn, kind: MemberKind::Fn, name, text: m.text });
                 },
             );
         }
@@ -1664,7 +1682,7 @@ fn container_members<'n, 'a, N: NamesSource<'n>>(
                 },
                 &mut |m| {
                     let (Some(kind), Some(name)) = (member_kind(m.kind), m.name) else { return };
-                    out.push(MemberText { key: key_of(kind, name), kind, name, text: m.text });
+                    out.push_in(MemberText { key: key_of(kind, name), kind, name, text: m.text });
                 },
             );
         }
@@ -1776,12 +1794,12 @@ impl PlanError {
 
 /// Only the frozen head determines these operations. In particular we cache a
 /// prefix *question*, never an answer from the first reader's scope.
-struct ImportPlan<A: core::alloc::Allocator> {
-    members: blaze_own::Vec<(MemberKind, ItemKey), A>,
-    items: blaze_own::Vec<NamedItem, A>,
+struct ImportPlan<A: core::alloc::Allocator + Copy> {
+    members: SharedVec<(MemberKind, ItemKey), A>,
+    items: SharedVec<NamedItem, A>,
     ctor: Option<ItemKey>,
-    defaults: blaze_own::Vec<(ItemKey, blaze_own::String<A>), A>,
-    refused: blaze_own::Vec<(ItemKey, head_record::Unlaid), A>,
+    defaults: SharedVec<(ItemKey, blaze_own::String<A>), A>,
+    refused: SharedVec<(ItemKey, head_record::Unlaid), A>,
 }
 
 impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
@@ -1793,11 +1811,11 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         alloc: A,
     ) -> Result<Self, PlanError> {
         let mut plan = Self {
-            members: blaze_own::Vec::new_in(alloc),
-            items: blaze_own::Vec::new_in(alloc),
+            members: SharedVec::new_in(alloc),
+            items: SharedVec::new_in(alloc),
             ctor: None,
-            defaults: blaze_own::Vec::new_in(alloc),
-            refused: blaze_own::Vec::new_in(alloc),
+            defaults: SharedVec::new_in(alloc),
+            refused: SharedVec::new_in(alloc),
         };
         if let Some(frozen) = frozen {
             for ((at, head), e) in heads.iter().zip(frozen.heads()) {
@@ -1806,7 +1824,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                     RecordedRegions::None => !h.holds_regions(),
                     RecordedRegions::Laid => h.regions().is_some(),
                     RecordedRegions::Refused(kind) => {
-                        plan.refused.push((head_record::regions_key(e.at), kind));
+                        plan.refused.push_in((head_record::regions_key(e.at), kind));
                         h.holds_regions() && h.regions().is_none()
                     }
                 };
@@ -1818,21 +1836,21 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         for (at, head) in heads {
             match &**head {
                 Head::Impl { head, preds, .. } => {
-                    plan.members.extend(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
-                    plan.members.extend(head.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
+                    plan.members.extend_in(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
+                    plan.members.extend_in(head.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
                     if let Some(t) = head.trait_ {
-                        plan.items.push(NamedItem::Beginning(t));
+                        plan.items.push_in(NamedItem::Beginning(t));
                     }
                     if let Some(p) = preds {
                         plan.clauses(&p.clauses);
                     }
                 }
                 Head::Trait { head, extra, supers, preds, assoc_side, .. } => {
-                    plan.members.extend(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
-                    plan.items.extend(supers.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
+                    plan.members.extend_in(head.fns.iter().map(|(_, k)| (MemberKind::Fn, *k)));
+                    plan.items.extend_in(supers.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
                     if let Some(x) = extra {
-                        plan.members.extend(x.assoc.iter().map(|a| (MemberKind::Type, a.item)));
-                        plan.members.extend(x.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
+                        plan.members.extend_in(x.assoc.iter().map(|a| (MemberKind::Type, a.item)));
+                        plan.members.extend_in(x.consts.iter().map(|(_, k)| (MemberKind::Const, *k)));
                         plan.clauses(&x.supertraits);
                     }
                     if let Some(p) = preds {
@@ -1846,7 +1864,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                 }
                 Head::Adt { row, preds, field_defaults, .. } => {
                     if row.kind == blaze_typeck::AdtKind::Enum {
-                        plan.items.extend(row.variants.iter().map(|v| NamedItem::Beginning(v.key)));
+                        plan.items.extend_in(row.variants.iter().map(|v| NamedItem::Beginning(v.key)));
                     } else {
                         plan.ctor = Some(member_key_of(checker_of(cell.key()), MemberKind::Ctor, ""));
                     }
@@ -1861,13 +1879,13 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
                     }
                 }
                 Head::TraitAlias { head, .. } => {
-                    plan.items.extend(head.traits.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
+                    plan.items.extend_in(head.traits.iter().map(|(lib, _)| NamedItem::Direct(*lib)));
                     plan.clauses(&head.clauses);
                 }
                 Head::Ctor { .. } | Head::Alias { .. } | Head::AliasRefused { .. } | Head::FnRefused { .. } => {}
             }
             if let (Want::MemberFn(..), HeadAt::Fn(k), Head::Fn { .. } | Head::FnRefused { .. }) = (cell, *at, &**head) {
-                plan.members.push((MemberKind::Fn, k));
+                plan.members.push_in((MemberKind::Fn, k));
             }
         }
         plan.members.sort_unstable();
@@ -1879,7 +1897,7 @@ impl<A: core::alloc::Allocator + Copy> ImportPlan<A> {
         for c in clauses {
             match *c {
                 PClause::Trait { trait_, .. } | PClause::Projection { trait_, .. } | PClause::ForFields { trait_, .. } => {
-                    self.items.push(NamedItem::Beginning(trait_));
+                    self.items.push_in(NamedItem::Beginning(trait_));
                 }
                 PClause::Const { .. } | PClause::TypeOutlives { .. } | PClause::RegionOutlives { .. } | PClause::RowLacks { .. } => {}
             }
@@ -1988,7 +2006,7 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
     field_defaults: &[Option<ItemKey>],
     heads: &[(HeadAt, blaze_own::Box<Head<'_>, Alloc<'static>>)],
     scratch: Alloc<'static>,
-    defaults: &mut blaze_own::Vec<(ItemKey, blaze_own::String<A>), A>,
+    defaults: &mut SharedVec<(ItemKey, blaze_own::String<A>), A>,
     alloc: A,
 ) -> Result<(), PlanError> {
     if field_defaults.is_empty() {
@@ -2010,7 +2028,7 @@ fn field_defaults_for_plan<A: core::alloc::Allocator + Copy>(
             if member_key_of(container, MemberKind::Anon, name.as_str()) != dk {
                 return Err(shape("an ADT's field default's key is not the one its place and text name (heads.rs `field_default_name`)"));
             }
-            defaults.push((dk, blaze_own::String::from_str_in(name.as_str(), alloc)));
+            defaults.push_in((dk, blaze_own::String::from_str_in(name.as_str(), alloc)));
         }
     }
     Ok(())
@@ -3855,7 +3873,7 @@ fn frozen_member_keys_are_derived_once_across_body_caches() {
     let store = Store::new(sized, frame, a());
     let result = file_frozen_cached(records, cell, head, &store, &keys, &FrozenImportCache::new(a()), a());
     assert!(matches!(result.as_ref().err().and_then(FreezeError::failure), Some(FreezeFailure::Head { error: HeadError::Key(c), .. })
-        if c.key == expected && c.first == Origin::Item(other)));
+        if c.key == expected && c.first() == Some(&Origin::Item(other))));
     assert_eq!(keys.origin(expected), Some(&Origin::Item(other)));
     assert_eq!(plans.builds.load(Ordering::Relaxed), 1);
     assert_eq!(MEMBER_HASHES.with(|n| n.get()), before);

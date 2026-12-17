@@ -1009,18 +1009,19 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
         wide.copy_from_slice(bytes);
         Ok(ItemKey(u128::from_le_bytes(wide)))
     };
-    let u32_at = |at: usize| -> Result<u32, NameError> {
+    let size_at = |at: usize| -> Result<usize, NameError> {
         let bytes = name.get(at..at + 4).ok_or(NameError::Truncated { at })?;
-        Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| NameError::Truncated { at })?))
+        let size = u32::from_le_bytes(bytes.try_into().map_err(|_| NameError::Truncated { at })?);
+        usize::try_from(size).map_err(|_| NameError::Truncated { at })
     };
     crate_item(key_at(0)?);
     // The item's key (16) and the count of arguments (4); at no argument, nothing more.
-    let args = u32_at(16)? as usize;
+    let args = size_at(16)?;
     let mut at = 20;
     if args == 0 {
         return if name.len() == at { Ok(()) } else { Err(NameError::Trailing { at }) };
     }
-    let nodes = u32_at(at)? as usize;
+    let nodes = size_at(at)?;
     at += 4;
     for index in 0..nodes {
         let tag = *name.get(at).ok_or(NameError::Truncated { at })?;
@@ -1040,13 +1041,13 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
             crate_item(key_at(at + 1)?);
         }
         // The tag, the payload, the child count, then each child's reference.
-        let kids = u32_at(at + 1 + payload)? as usize;
+        let kids = size_at(at + 1 + payload)?;
         at += 1 + payload + 4;
         if kids > (name.len() - at) / 4 {
             return Err(NameError::Truncated { at });
         }
         for _ in 0..kids {
-            if u32_at(at)? as usize >= index {
+            if size_at(at)? >= index {
                 return Err(NameError::Ref { at });
             }
             at += 4;
@@ -1057,7 +1058,7 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
         return Err(NameError::Truncated { at });
     }
     for _ in 0..args {
-        if u32_at(at)? as usize >= nodes {
+        if size_at(at)? >= nodes {
             return Err(NameError::Ref { at });
         }
         at += 4;
@@ -1913,11 +1914,11 @@ impl<'a> Walk<'a> {
     }
 
     fn slot_of(symbol: &Symbol, mask: usize) -> usize {
-        let mut first = [0u8; 8];
+        let mut first = [0u8; core::mem::size_of::<usize>()];
         for (dst, &byte) in first.iter_mut().zip(symbol.0.iter()) {
             *dst = byte;
         }
-        (u64::from_le_bytes(first) & mask as u64) as usize
+        usize::from_le_bytes(first) & mask
     }
 
     /// The row of `symbol`, or the empty slot it would take.
@@ -1929,8 +1930,9 @@ impl<'a> Walk<'a> {
             let Some(row) = self.slots.as_slice().get(at).and_then(|n| n.checked_sub(1)) else {
                 return Err(at);
             };
-            if symbols.get(row as usize) == Some(symbol) {
-                return Ok(row as usize);
+            let row = usize::try_from(row).map_err(|_| at)?;
+            if symbols.get(row) == Some(symbol) {
+                return Ok(row);
             }
             at = (at + 1) & mask;
         }
@@ -2031,13 +2033,16 @@ impl<'a> Walk<'a> {
             Ok(row) if self.rows.tabled().get(row).copied() == Some(tabled) => Ok(row),
             Ok(row) => Err(WalkError::TwoTabled { symbol, first: self.tabled(row), second: tabled }),
             Err(_) if self.rows.len() >= most => Err(WalkError::Cap { most }),
-            Err(_) if self.arena.len() > (u32::MAX as usize).saturating_sub(name.len()) => Err(WalkError::ArenaFull { tabled, bytes: self.arena.len(), adding: name.len() }),
+            Err(_) if u32::try_from(self.arena.len().saturating_add(name.len())).is_err() => Err(WalkError::ArenaFull { tabled, bytes: self.arena.len(), adding: name.len() }),
             Err(at) => {
                 let row = self.rows.len();
                 let slot_value = u32::try_from(row + 1).map_err(|_| WalkError::Cap { most })?;
                 let inherited = match declarer {
                     NO_ROW => None,
-                    by => *self.rows.depth_roots().get(by as usize).ok_or(WalkError::NotBegun { tabled })?,
+                    by => {
+                        let index = usize::try_from(by).map_err(|_| WalkError::NotBegun { tabled })?;
+                        *self.rows.depth_roots().get(index).ok_or(WalkError::NotBegun { tabled })?
+                    }
                 };
                 let (depth, depth_root) = match (kind, Walk::item_of(name)) {
                     (RowKind::Instance, Some(item)) => {
@@ -3709,7 +3714,7 @@ mod tests {
             pending.order().make(&mut model, &GRANT, walk.name(row), &mut made).expect("make the row");
             let artifact = PolyCanonicalArtifact::Publish {
                 key: poly_key,
-                bytes: std::sync::Arc::new_in(blaze_own::Vec::from_slice_in(bytes, shared), shared),
+                bytes: crate::front2::program::lazy::shared::shared_bytes(bytes, shared),
             };
             let result = walk.finish_with_poly::<NameError>(pending, made.as_slice(), Some(&artifact), &ids, &mut store, &Toy, 64, &mut scratch);
             if bytes == rejected {
@@ -4011,14 +4016,13 @@ mod tests {
         // 2. Populated stub with unsorted/duplicate inputs canonicalizes and round-trips losslessly.
         let mut vt_datum_a = Datum::new_in(Place::ReadOnly, 8, alloc);
         with alloc = alloc { vt_datum_a.bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); }
-        // blaze_code::datum::SealedDatum::encode requires a stored-allocator byte vector.
-        let mut vt_bytes_a = blaze_own::Vec::new_in(alloc);
-        vt_datum_a.seal().expect("seal vt_a").encode(&mut vt_bytes_a);
+        let mut vt_bytes_a = crate::guarded::OwnedVec::new_in(alloc);
+        vt_datum_a.seal().expect("seal vt_a").encode(&mut (&mut *vt_bytes_a, alloc));
 
         let mut vt_datum_b = Datum::new_in(Place::ReadOnly, 8, alloc);
         with alloc = alloc { vt_datum_b.bytes.extend_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]); }
-        let mut vt_bytes_b = blaze_own::Vec::new_in(alloc);
-        vt_datum_b.seal().expect("seal vt_b").encode(&mut vt_bytes_b);
+        let mut vt_bytes_b = crate::guarded::OwnedVec::new_in(alloc);
+        vt_datum_b.seal().expect("seal vt_b").encode(&mut (&mut *vt_bytes_b, alloc));
 
         let mut declared = [
             Declared { tabled: ItemKey(0x20), name: b"beta" },

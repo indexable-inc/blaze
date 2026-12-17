@@ -49,7 +49,7 @@ pub(super) type CodeInputs = blaze_hash::HashMap<usize, UnitInputs, Alloc<'stati
 pub(super) struct UnitInputs {
     digest: ContentId,
     reads: DeferredReads<'static>,
-    deps: blaze_own::Vec<usize, Alloc<'static>>,
+    deps: crate::guarded::OwnedVec<'static, usize>,
 }
 
 /// A type argument may provide an impl outside the defining crate's links.
@@ -173,7 +173,7 @@ fn source_digest<'a, 'n: 'a, S: super::source::NamesSource<'n>>(
     let mut inputs = blaze_consteval::code_id::CrateInputs::new(key.0, cfg)
         .ok_or(Unit("code_id_of zero crate key"))?;
     let mut deferred = DeferredReads::new(kept);
-    let mut deps = blaze_own::Vec::new_in(kept);
+    let mut deps = crate::guarded::OwnedVec::new_in(kept);
     inputs.edition(edition.byte());
     inputs.environment("crate", name);
     inputs.environment("prelude", prelude);
@@ -196,7 +196,7 @@ fn source_digest<'a, 'n: 'a, S: super::source::NamesSource<'n>>(
         if names.crate_key(index) != Some(dep) {
             return Err(At("code_id_of dependency crate key mismatch", target));
         }
-        deps.try_push(index).map_err(|_| Allocation("code_id_of cannot allocate dependency edge", Some(target)))?;
+        with alloc = kept { deps.try_push(index) }.map_err(|_| Allocation("code_id_of cannot allocate dependency edge", Some(target)))?;
         inputs.external(name, dep.0);
     }
     for file in files.iter() {

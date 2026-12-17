@@ -42,7 +42,8 @@ use blaze_core::wait::{Clock as _, Monotonic};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_ids::ContentId;
-use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{SharedAlloc, String as OwnString};
+use crate::guarded::SharedVec;
 use blaze_typeck::ItemKey;
 
 use crate::front2::keys::MemberKind;
@@ -97,7 +98,12 @@ pub const SINGLEFLIGHT_LEASE: Duration = Duration::from_millis(250);
 
 /// Immutable shared byte buffer allocated in [`SharedAlloc`], returned from shard lookups with an
 /// O(1) atomic refcount increment so shard locks are dropped immediately.
-pub type SharedBytes = Arc<OwnVec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>;
+pub type SharedBytes = Arc<blaze_own::Vec<u8, SharedAlloc<'static>>, SharedAlloc<'static>>;
+
+/// Keep the CLI's backing-store representation at this boundary.
+pub(crate) fn shared_bytes(bytes: &[u8], alloc: SharedAlloc<'static>) -> SharedBytes {
+    Arc::new_in(blaze_own::Vec::from_slice_in(bytes, alloc), alloc)
+}
 
 /// Command-scoped read-only backing store of pre-frozen `BZFZ` dependency heads produced during
 /// `blaze check` (e.g. `StandingFrozenHeads` over the committed CAS snapshot).
@@ -144,7 +150,7 @@ pub struct SharedPolyCodeKey {
 /// Immutable canonical code and its verification inputs, with optional captured LIR.
 pub struct SharedPolyCodeEntry {
     pub prefix: SharedBytes,
-    pub reads: OwnVec<(SharedBytes, ContentId), SharedAlloc<'static>>,
+    pub reads: SharedVec<(SharedBytes, ContentId)>,
     pub lir: Option<SharedBytes>,
     /// The canonical entry to publish or retain when an instance using this code finishes.
     pub artifact: Option<crate::code_records::PolyCanonicalArtifact>,
@@ -239,7 +245,7 @@ struct MapShard<K, V> {
 /// Bounded append-only 64-shard concurrent map using named [`ReadLock`]s and explicit
 /// [`SharedAlloc`] (Rules 11, 12, 18).
 struct ShardedMap<K, V> {
-    shards: OwnVec<CachePadded<MapShard<K, V>>, SharedAlloc<'static>>,
+    shards: SharedVec<CachePadded<MapShard<K, V>>>,
     shard_mask: usize,
     per_shard_cap: usize,
 }
@@ -249,10 +255,10 @@ impl<K: Eq + core::hash::Hash, V> ShardedMap<K, V> {
         // Tiny tables need a single write lock for the capacity check and insert.
         // Summing counts under independent locks lets two writers take the last slot.
         let shard_count = if cap < SHARDS { 1 } else { SHARDS };
-        let mut shards = OwnVec::with_capacity_in(shard_count, alloc);
+        let mut shards = SharedVec::with_capacity_in(shard_count, alloc);
         for _ in 0..shard_count {
             let map = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-            shards.push(CachePadded(MapShard {
+            shards.push_in(CachePadded(MapShard {
                 map: ReadLock::new(lock_name, map),
                 count: AtomicUsize::new(0),
             }));
@@ -379,7 +385,7 @@ struct SingleflightShard<K> {
 /// in parallel, while guaranteeing zero deadlocks via same-thread re-entry checks, bounded waits,
 /// and lease expiry.
 struct ShardedSingleflight<K> {
-    shards: OwnVec<CachePadded<SingleflightShard<K>>, SharedAlloc<'static>>,
+    shards: SharedVec<CachePadded<SingleflightShard<K>>>,
     clock: Monotonic,
 }
 
@@ -443,10 +449,10 @@ fn current_thread_id() -> u64 {
 
 impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {
     fn new_in(lock_name: &'static str, sig_name: &'static str, alloc: SharedAlloc<'static>) -> Self {
-        let mut shards = OwnVec::with_capacity_in(SHARDS, alloc);
+        let mut shards = SharedVec::with_capacity_in(SHARDS, alloc);
         for _ in 0..SHARDS {
             let map = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-            shards.push(CachePadded(SingleflightShard {
+            shards.push_in(CachePadded(SingleflightShard {
                 state: Lock::new(lock_name, map),
                 active: AtomicUsize::new(0),
                 waiters: AtomicUsize::new(0),
@@ -761,7 +767,7 @@ fn shard_of_poly_code(key: &SharedPolyCodeKey) -> usize {
         ^ shard_of_bytes(&key.body_digest.0)
         ^ shard_of_bytes(&key.config_digest.0)
         ^ usize::from(key.sink_variant)
-        ^ key.opt_tier as usize)
+        ^ match key.opt_tier { OptTier::Cold => 0, OptTier::Baseline => 1, OptTier::Hot => 2 })
         & (SHARDS - 1)
 }
 
@@ -945,15 +951,15 @@ pub struct SharedPolyItem {
 /// Immutable converged polymorphization summary shared across parallel workers for one non-local
 /// generic function `ItemKey`.
 pub struct SharedPolyUsage {
-    pub usage: OwnVec<crate::front2::poly_canon::ParamUse, SharedAlloc<'static>>,
+    pub usage: SharedVec<crate::front2::poly_canon::ParamUse>,
     /// Function items (self + any analyzed transitive callees) whose `ReadKind::PolyBodyText`
     /// must be logged whenever a caller canonicalizes a call to this function, paired with their
     /// verified non-local [`SharedKeyOrigin`]s.
-    pub deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
+    pub deps: SharedVec<SharedPolyItem>,
     /// ADTs whose layout/drop summaries contributed to `usage` (so callers log `ReadKind::Adt`
     /// / `ReadKind::DropImpl` when canonicalizing), paired with their verified non-local
     /// [`SharedKeyOrigin::Item`]s.
-    pub adt_deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
+    pub adt_deps: SharedVec<SharedPolyItem>,
     pub can_canon: bool,
 }
 
@@ -962,10 +968,10 @@ pub struct SharedPolyUsage {
 /// shared across parallel workers (zero `check_one`, zero `try_ensure`, 100% worker-order
 /// independent; Rule 25).
 pub struct SharedWitnessFreeUsage {
-    pub usage: OwnVec<crate::front2::poly_canon::ParamUse, SharedAlloc<'static>>,
+    pub usage: SharedVec<crate::front2::poly_canon::ParamUse>,
     /// Transitive generic ADT `ItemKey`s (in BFS order from signature roots) whose `AdtParamUse`
     /// informed `usage`, so callers record `ReadKind::Adt` on canonical rewrite (Rule 21).
-    pub adt_deps: OwnVec<ItemKey, SharedAlloc<'static>>,
+    pub adt_deps: SharedVec<ItemKey>,
     pub can_canon: bool,
 }
 
@@ -973,11 +979,11 @@ pub struct SharedWitnessFreeUsage {
 /// workers so `impl<T>` witness-free analysis reads `AdtParamUse` lock-free/once (zero `check_one`,
 /// 100% worker-order independent; Rule 25).
 pub struct SharedAdtParamUse {
-    pub uses: OwnVec<crate::front2::poly_canon::AdtParamUse, SharedAlloc<'static>>,
+    pub uses: SharedVec<crate::front2::poly_canon::AdtParamUse>,
     pub has_drop_impl: bool,
     /// Transitive ADT `ItemKey`s in BFS order from this ADT (including `self`) whose field
     /// definitions contributed to `uses`, so callers record `ReadKind::Adt` for each (Rule 21).
-    pub adt_deps: OwnVec<ItemKey, SharedAlloc<'static>>,
+    pub adt_deps: SharedVec<ItemKey>,
 }
 
 /// Command-scoped shared immutable/sharded front-end cache shared across all parallel export
@@ -985,7 +991,7 @@ pub struct SharedAdtParamUse {
 pub struct SharedLazyFront {
     alloc: SharedAlloc<'static>,
     profile_witness_calls: bool,
-    witness_specializations: OwnVec<crate::run::make_one::CallContextKey, SharedAlloc<'static>>,
+    witness_specializations: SharedVec<crate::run::make_one::CallContextKey>,
     witness_specializations_digest: ContentId,
     backing_heads: Option<BackingHeadsHandle>,
     backing_poly_code: Option<BackingPolyCodeHandle>,
@@ -1005,10 +1011,10 @@ pub struct SharedLazyFront {
     opaque_catalogs: ShardedMap<CrateItemKey, super::opaque::SharedCatalog>,
     crate_members_flight: ShardedSingleflight<CrateItemKey>,
     lang_members: ShardedMap<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>>,
-    verify_answers: ShardedMap<OwnVec<u8, SharedAlloc<'static>>, ContentId>,
+    verify_answers: ShardedMap<SharedVec<u8>, ContentId>,
     verified_texts: SharedVerifiedTexts,
     fn_row_facts: ShardedMap<(ItemKey, bool), Arc<SharedFnRowFacts, SharedAlloc<'static>>>,
-    resolve_cache: ShardedMap<OwnVec<u8, SharedAlloc<'static>>, SharedBytes>,
+    resolve_cache: ShardedMap<SharedVec<u8>, SharedBytes>,
     drop_impl_cache: ShardedMap<ItemKey, Option<ItemKey>>,
     track_caller_cache: ShardedMap<ItemKey, bool>,
     counters: ShardCounters,
@@ -1045,7 +1051,7 @@ impl SharedLazyFront {
         Self {
             alloc,
             profile_witness_calls: false,
-            witness_specializations: OwnVec::new_in(alloc),
+            witness_specializations: SharedVec::new_in(alloc),
             witness_specializations_digest: ContentId([0; 32]),
             backing_heads: None,
             backing_poly_code: None,
@@ -1137,7 +1143,7 @@ impl SharedLazyFront {
 
     /// Supplies the approved call contexts for this command's code builder.
     pub fn with_witness_specializations(mut self, selected: &[crate::run::make_one::CallContextKey]) -> Self {
-        self.witness_specializations.extend_from_slice(selected);
+        self.witness_specializations.extend_in(selected.iter().copied());
         self.witness_specializations.sort_unstable();
         let mut digest = blaze_ids::Hasher::new("blaze-ladder witness specializations 1");
         for context in &self.witness_specializations {
@@ -1319,8 +1325,7 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_want(&key);
         let inserted = self.heads.insert_if_absent(shard, key, || {
-            let buf = OwnVec::from_slice_in(bytes, alloc);
-            Arc::new_in(buf, alloc)
+            shared_bytes(bytes, alloc)
         });
         if inserted || self.heads.contains(shard, &key) {
             self.heads_flight.finish(shard, &key);
@@ -1539,7 +1544,7 @@ impl SharedLazyFront {
             return false;
         }
         let alloc = self.alloc;
-        self.put_slot(key, || super::typed::Slot::staged(Arc::new_in(OwnVec::from_slice_in(bytes, alloc), alloc)))
+        self.put_slot(key, || super::typed::Slot::staged(shared_bytes(bytes, alloc)))
     }
 
     pub(super) fn claim_slot(&self, key: ItemKey) -> (Option<Arc<super::typed::Slot, SharedAlloc<'static>>>, bool) {
@@ -1597,8 +1602,8 @@ impl SharedLazyFront {
         key: ItemKey,
         root_origin: &SharedKeyOrigin,
         usage: &[crate::front2::poly_canon::ParamUse],
-        deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
-        adt_deps: OwnVec<SharedPolyItem, SharedAlloc<'static>>,
+        deps: SharedVec<SharedPolyItem>,
+        adt_deps: SharedVec<SharedPolyItem>,
         can_canon: bool,
     ) -> bool {
         if root_origin.is_body_local() || !root_origin.matches_key(key) {
@@ -1621,7 +1626,7 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.poly_usage.insert_if_absent(shard, key, || {
-            let u = OwnVec::from_slice_in(usage, alloc);
+            let u = SharedVec::from_slice_in(usage, alloc);
             Arc::new_in(SharedPolyUsage { usage: u, deps, adt_deps, can_canon }, alloc)
         });
         count_put(inserted, &self.counters.row(shard).poly_usage_puts)
@@ -1660,8 +1665,8 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.poly_witness_free.insert_if_absent(shard, key, || {
-            let u = OwnVec::from_slice_in(usage, alloc);
-            let deps = OwnVec::from_slice_in(adt_deps, alloc);
+            let u = SharedVec::from_slice_in(usage, alloc);
+            let deps = SharedVec::from_slice_in(adt_deps, alloc);
             Arc::new_in(SharedWitnessFreeUsage { usage: u, adt_deps: deps, can_canon }, alloc)
         });
         count_put(inserted, &self.counters.row(shard).poly_witness_puts)
@@ -1697,8 +1702,8 @@ impl SharedLazyFront {
         let alloc = self.alloc;
         let shard = shard_of_item_key(key);
         let inserted = self.adt_param_use.insert_if_absent(shard, key, || {
-            let u = OwnVec::from_slice_in(uses, alloc);
-            let deps = OwnVec::from_slice_in(adt_deps, alloc);
+            let u = SharedVec::from_slice_in(uses, alloc);
+            let deps = SharedVec::from_slice_in(adt_deps, alloc);
             Arc::new_in(SharedAdtParamUse { uses: u, has_drop_impl, adt_deps: deps }, alloc)
         });
         count_put(inserted, &self.counters.row(shard).adt_param_use_puts)
@@ -1731,7 +1736,7 @@ impl SharedLazyFront {
         if self.verify_answers.contains(shard, question) {
             return false;
         }
-        let owned = OwnVec::from_slice_in(question, self.alloc);
+        let owned = SharedVec::from_slice_in(question, self.alloc);
         self.verify_answers.insert_if_absent(shard, owned, || answer)
     }
 
@@ -1837,10 +1842,9 @@ impl SharedLazyFront {
             return false;
         }
         let alloc = self.alloc;
-        let owned_key = OwnVec::from_slice_in(key_bytes, alloc);
+        let owned_key = SharedVec::from_slice_in(key_bytes, alloc);
         let inserted = self.resolve_cache.insert_if_absent(shard, owned_key, || {
-            let owned_val = OwnVec::from_slice_in(val_bytes, alloc);
-            Arc::new_in(owned_val, alloc)
+            shared_bytes(val_bytes, alloc)
         });
         count_put(inserted, &self.counters.row(shard).resolve_puts)
     }
@@ -2087,17 +2091,17 @@ mod tests {
         let root_key = member_key_of(impl_ck, MemberKind::Fn, "take");
         let root_origin = SharedKeyOrigin::member_in(impl_lib, MemberKind::Fn, "take", alloc);
 
-        let mut deps = OwnVec::new_in(alloc);
-        deps.push(SharedPolyItem {
+        let mut deps = SharedVec::new_in(alloc);
+        deps.push_in(SharedPolyItem {
             key: root_key,
             origin: SharedKeyOrigin::member_in(impl_lib, MemberKind::Fn, "take", alloc),
         });
-        deps.push(SharedPolyItem {
+        deps.push_in(SharedPolyItem {
             key: helper_ck,
             origin: SharedKeyOrigin::Item(helper_lib),
         });
-        let mut adt_deps = OwnVec::new_in(alloc);
-        adt_deps.push(SharedPolyItem {
+        let mut adt_deps = SharedVec::new_in(alloc);
+        adt_deps.push_in(SharedPolyItem {
             key: adt_ck,
             origin: SharedKeyOrigin::Item(adt_lib),
         });
@@ -2127,13 +2131,13 @@ mod tests {
 
         let other_root = member_key_of(impl_ck, MemberKind::Fn, "with_local_adt");
         let other_origin = SharedKeyOrigin::member_in(impl_lib, MemberKind::Fn, "with_local_adt", alloc);
-        let mut bad_adts = OwnVec::new_in(alloc);
-        bad_adts.push(SharedPolyItem {
+        let mut bad_adts = SharedVec::new_in(alloc);
+        bad_adts.push_in(SharedPolyItem {
             key: local_adt_ck,
             origin: SharedKeyOrigin::Item(local_adt_lib),
         });
         assert!(
-            !shared.put_poly_usage(other_root, &other_origin, &usage, OwnVec::new_in(alloc), bad_adts, true),
+            !shared.put_poly_usage(other_root, &other_origin, &usage, SharedVec::new_in(alloc), bad_adts, true),
             "body-local adt_deps must never be published to SharedLazyFront"
         );
         assert!(shared.get_poly_usage(other_root).is_none());
@@ -2145,8 +2149,8 @@ mod tests {
                 local_adt_ck,
                 &local_root_origin,
                 &usage,
-                OwnVec::new_in(alloc),
-                OwnVec::new_in(alloc),
+                SharedVec::new_in(alloc),
+                SharedVec::new_in(alloc),
                 false,
             ),
             "body-local root key must never be published to SharedLazyFront"
@@ -2292,8 +2296,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().shared();
         let shared = SharedLazyFront::with_caps_in(alloc, 16, cap, 16, 16, 16);
         let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let mut inserted_any = OwnVec::with_capacity_in(universe, alloc);
-        inserted_any.resize(universe, false);
+        let mut inserted_any = SharedVec::with_capacity_in(universe, alloc);
+        inserted_any.extend_in(core::iter::repeat(false).take(universe));
 
         for step in 0..steps {
             let idx = (xorshift64(&mut rng) as usize) % universe;
@@ -2554,9 +2558,7 @@ mod tests {
                 if cell != self.target {
                     return None;
                 }
-                let mut buf = OwnVec::with_capacity_in(self.payload.len(), alloc);
-                buf.extend_from_slice(self.payload);
-                Some(Arc::new_in(buf, alloc))
+                Some(shared_bytes(self.payload, alloc))
             }
         }
 

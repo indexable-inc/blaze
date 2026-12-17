@@ -8,7 +8,9 @@ use blaze_build::compiled_world::{
     FnEmitView, OpaqueRow, OutlineRow, TableView, WorldAdtId, WorldConstId,
     WorldFnId, WorldFormatError, WorldItemId, WorldOpaqueId,
 };
-use blaze_own::{Alloc, SharedAlloc, Vec};
+use blaze_build::compiled_world::wire::Wire;
+use blaze_own::{Alloc, SharedAlloc};
+use crate::guarded::SharedVec;
 use std::sync::Arc;
 use blaze_typeck::ItemKey;
 
@@ -19,13 +21,17 @@ pub enum WorldImage<'w> {
 }
 
 // Both image types expose the same borrowed tables. Dispatch once per query.
-macro_rules! read {
-    ($image:expr, $view:ident => $query:expr) => {
-        match &$image {
-            WorldImage::Framed($view) => $query,
-            WorldImage::Live($view) => $query,
+impl<'w> WorldImage<'w> {
+    fn read<R>(
+        &self,
+        framed: impl FnOnce(&CompiledWorldView<'w>) -> R,
+        live: impl FnOnce(&CompiledWorldView<'w, ()>) -> R,
+    ) -> R {
+        match self {
+            Self::Framed(view) => framed(view),
+            Self::Live(view) => live(view),
         }
-    };
+    }
 }
 
 pub struct WorldBridge<'w> {
@@ -41,25 +47,28 @@ struct Rows {
 }
 
 struct Tables {
-    rows: Vec<Rows, SharedAlloc<'static>>,
-    decoded: Vec<super::typed::Decoded, SharedAlloc<'static>>,
+    rows: SharedVec<Rows>,
+    decoded: SharedVec<super::typed::Decoded>,
 }
 
 type SharedRows = Arc<Tables, SharedAlloc<'static>>;
 
 enum Index {
-    Local(Vec<Rows, Alloc<'static>>),
+    Local(SharedVec<Rows, Alloc<'static>>),
     Shared(SharedRows),
 }
 
-fn index_in<A: Allocator + Copy>(image: WorldImage<'_>, alloc: A) -> Vec<Rows, A> {
-    let (items, bodies, constants, opaques) = read!(image, v =>
-        (v.outlines().len(), v.checked_bodies(), v.consts(), v.opaques()));
+fn index_in<A: Allocator + Copy>(image: WorldImage<'_>, alloc: A) -> SharedVec<Rows, A> {
+    let (items, bodies, constants, opaques) = image.read(
+        |v| (v.outlines().len(), v.checked_bodies(), v.consts(), v.opaques()),
+        |v| (v.outlines().len(), v.checked_bodies(), v.consts(), v.opaques()),
+    );
     let empty = Rows { function: u32::MAX, constant: u32::MAX, opaque: u32::MAX };
-    let mut rows = Vec::from_elem_in(empty, items as usize, alloc);
+    let mut rows = SharedVec::new_in(alloc);
+    rows.extend_in((0..items).map(|_| empty));
     for i in 0..bodies.len() {
         if let Some(row) = bodies.get(i) {
-            if let Some(entry) = rows.get_mut(row.fn_item as usize) {
+            if let Some(entry) = usize::try_from(row.fn_item).ok().and_then(|at| rows.get_mut(at)) {
                 entry.function = i;
             }
         }
@@ -67,14 +76,14 @@ fn index_in<A: Allocator + Copy>(image: WorldImage<'_>, alloc: A) -> Vec<Rows, A
     // Preserve the former linear search's first match for sparse columns.
     for i in 0..constants.len() {
         if let Some(row) = constants.get(i) {
-            if let Some(entry) = rows.get_mut(row.item_id as usize) {
+            if let Some(entry) = usize::try_from(row.item_id).ok().and_then(|at| rows.get_mut(at)) {
                 entry.constant = entry.constant.min(i);
             }
         }
     }
     for i in 0..opaques.len() {
         if let Some(row) = opaques.get(i) {
-            if let Some(entry) = rows.get_mut(row.item_id as usize) {
+            if let Some(entry) = usize::try_from(row.item_id).ok().and_then(|at| rows.get_mut(at)) {
                 entry.opaque = entry.opaque.min(i);
             }
         }
@@ -91,9 +100,9 @@ pub struct SharedWorld<'w> {
 impl<'w> SharedWorld<'w> {
     pub fn new(image: WorldImage<'w>, alloc: SharedAlloc<'static>) -> Self {
         // TableView derives its row count from the validated byte slice and row width.
-        let count = read!(image, v => v.checked_bodies().len()) as usize;
-        let mut decoded = Vec::with_capacity_in(count.min(4096), alloc);
-        decoded.resize_with(count, super::typed::Decoded::default);
+        let count = image.read(|v| v.checked_bodies().len(), |v| v.checked_bodies().len());
+        let mut decoded = SharedVec::new_in(alloc);
+        decoded.extend_in((0..count).map(|_| super::typed::Decoded::default()));
         let tables = Tables { rows: index_in(image, alloc), decoded };
         Self { image, index: Arc::new_in(tables, alloc) }
     }
@@ -109,49 +118,96 @@ impl<'w> SharedWorld<'w> {
 
 // Checked edges exist before AIR. Take just their validated span and the two
 // lookup columns so the iterator can outlive the borrow of the bridge.
-macro_rules! edges {
-    ($name:ident, $iter:ident, $body:ident, $start:ident, $len:ident,
-     $refs:ident.$id:tt: $ref_ty:ident, $rows:ident.$item:ident: $row_ty:ident) => {
-        pub struct $iter<'w> {
-            span: core::ops::Range<u32>,
-            refs: TableView<'w, $ref_ty>,
-            rows: TableView<'w, $row_ty>,
-            outlines: TableView<'w, OutlineRow>,
-        }
-
-        impl Iterator for $iter<'_> {
-            type Item = ItemKey;
-
-            fn next(&mut self) -> Option<ItemKey> {
-                let target = self.refs.get(self.span.next()?)?.$id;
-                Some(ItemKey(self.outlines.get(self.rows.get(target)?.$item)?.item_key))
-            }
-        }
-
-        impl<'w> WorldBridge<'w> {
-            pub fn $name(&self, id: WorldFnId) -> $iter<'w> {
-                let (body, refs, rows, outlines) = read!(self.image, v =>
-                    (v.$body(id), v.$refs(), v.$rows(), v.outlines()));
-                let span = body.map_or(0..0, |row| row.$start..row.$start + row.$len);
-                $iter { span, refs, rows, outlines }
-            }
-        }
-    };
+pub struct Edges<'w, R, T> {
+    span: core::ops::Range<u32>,
+    refs: TableView<'w, R>,
+    rows: TableView<'w, T>,
+    outlines: TableView<'w, OutlineRow>,
+    target: fn(R) -> u32,
+    item: fn(T) -> u32,
 }
 
-edges!(adts, AdtEdges, checked_body, adt_start, adt_len, fn_adt_refs.0: WorldAdtId, adts.item_id: AdtRow);
-edges!(callees, CalleeEdges, checked_body, callee_start, callee_len, fn_callee_refs.target_fn: CalleeRefRow, checked_bodies.fn_item: CheckedBodyRow);
-edges!(opaques, OpaqueEdges, checked_body, opaque_start, opaque_len, fn_opaque_refs.0: WorldOpaqueId, opaques.item_id: OpaqueRow);
-edges!(consts, ConstEdges, checked_body, const_start, const_len, fn_const_refs.0: WorldConstId, consts.item_id: ConstRow);
-edges!(air_deps, AirEdges, air_body, dep_start, dep_len, air_dep_refs.0: WorldFnId, checked_bodies.fn_item: CheckedBodyRow);
+impl<R: Wire, T: Wire> Iterator for Edges<'_, R, T> {
+    type Item = ItemKey;
+
+    fn next(&mut self) -> Option<ItemKey> {
+        let target = (self.target)(self.refs.get(self.span.next()?)?);
+        let item = (self.item)(self.rows.get(target)?);
+        Some(ItemKey(self.outlines.get(item)?.item_key))
+    }
+}
+
+impl<'w> WorldImage<'w> {
+    fn edges<B, R, T>(
+        &self,
+        columns: (Option<B>, TableView<'w, R>, TableView<'w, T>),
+        bounds: fn(B) -> (u32, u32),
+        target: fn(R) -> u32,
+        item: fn(T) -> u32,
+    ) -> Edges<'w, R, T> {
+        let outlines = self.read(|v| v.outlines(), |v| v.outlines());
+        let (body, refs, rows) = columns;
+        let span = body.map_or(0..0, |row| {
+            let (start, len) = bounds(row);
+            start..start + len
+        });
+        Edges { span, refs, rows, outlines, target, item }
+    }
+}
+
+pub type AdtEdges<'w> = Edges<'w, WorldAdtId, AdtRow>;
+pub type CalleeEdges<'w> = Edges<'w, CalleeRefRow, CheckedBodyRow>;
+pub type OpaqueEdges<'w> = Edges<'w, WorldOpaqueId, OpaqueRow>;
+pub type ConstEdges<'w> = Edges<'w, WorldConstId, ConstRow>;
+pub type AirEdges<'w> = Edges<'w, WorldFnId, CheckedBodyRow>;
 
 impl<'w> WorldBridge<'w> {
+    pub fn adts(&self, id: WorldFnId) -> AdtEdges<'w> {
+        let columns = self.image.read(
+            |v| (v.checked_body(id), v.fn_adt_refs(), v.adts()),
+            |v| (v.checked_body(id), v.fn_adt_refs(), v.adts()),
+        );
+        self.image.edges(columns, |b| (b.adt_start, b.adt_len), |r| r.0, |row| row.item_id)
+    }
+
+    pub fn callees(&self, id: WorldFnId) -> CalleeEdges<'w> {
+        let columns = self.image.read(
+            |v| (v.checked_body(id), v.fn_callee_refs(), v.checked_bodies()),
+            |v| (v.checked_body(id), v.fn_callee_refs(), v.checked_bodies()),
+        );
+        self.image.edges(columns, |b| (b.callee_start, b.callee_len), |r| r.target_fn, |row| row.fn_item)
+    }
+
+    pub fn opaques(&self, id: WorldFnId) -> OpaqueEdges<'w> {
+        let columns = self.image.read(
+            |v| (v.checked_body(id), v.fn_opaque_refs(), v.opaques()),
+            |v| (v.checked_body(id), v.fn_opaque_refs(), v.opaques()),
+        );
+        self.image.edges(columns, |b| (b.opaque_start, b.opaque_len), |r| r.0, |row| row.item_id)
+    }
+
+    pub fn consts(&self, id: WorldFnId) -> ConstEdges<'w> {
+        let columns = self.image.read(
+            |v| (v.checked_body(id), v.fn_const_refs(), v.consts()),
+            |v| (v.checked_body(id), v.fn_const_refs(), v.consts()),
+        );
+        self.image.edges(columns, |b| (b.const_start, b.const_len), |r| r.0, |row| row.item_id)
+    }
+
+    pub fn air_deps(&self, id: WorldFnId) -> AirEdges<'w> {
+        let columns = self.image.read(
+            |v| (v.air_body(id), v.air_dep_refs(), v.checked_bodies()),
+            |v| (v.air_body(id), v.air_dep_refs(), v.checked_bodies()),
+        );
+        self.image.edges(columns, |b| (b.dep_start, b.dep_len), |r| r.0, |row| row.fn_item)
+    }
+
     fn new(image: &WorldImage<'w>, alloc: Alloc<'static>) -> Self {
         Self { image: *image, index: Index::Local(index_in(*image, alloc)) }
     }
 
     fn rows(&self, key: ItemKey) -> Option<&Rows> {
-        let item = self.lookup_item(key)?.0 as usize;
+        let item = usize::try_from(self.lookup_item(key)?.0).ok()?;
         match &self.index {
             Index::Local(rows) => rows.get(item),
             Index::Shared(tables) => tables.rows.get(item),
@@ -175,7 +231,7 @@ impl<'w> WorldBridge<'w> {
     }
 
     pub fn lookup_item(&self, key: ItemKey) -> Option<WorldItemId> {
-        read!(self.image, v => v.lookup_item(key))
+        self.image.read(|v| v.lookup_item(key), |v| v.lookup_item(key))
     }
 
     pub fn fn_id(&self, key: ItemKey) -> Option<WorldFnId> {
@@ -184,35 +240,35 @@ impl<'w> WorldBridge<'w> {
     }
 
     pub fn item_key(&self, id: WorldItemId) -> Option<ItemKey> {
-        Some(ItemKey(read!(self.image, v => v.outline(id))?.item_key))
+        Some(ItemKey(self.image.read(|v| v.outline(id), |v| v.outline(id))?.item_key))
     }
 
     pub fn fn_emit_view(&self, key: ItemKey) -> Option<FnEmitView<'w>> {
         let id = self.fn_id(key)?;
-        read!(self.image, v => v.fn_emit_view(id))
+        self.image.read(|v| v.fn_emit_view(id), |v| v.fn_emit_view(id))
     }
 
     pub fn checked_row(&self, key: ItemKey) -> Option<CheckedBodyRow> {
         let id = self.fn_id(key)?;
-        read!(self.image, v => v.checked_body(id))
+        self.image.read(|v| v.checked_body(id), |v| v.checked_body(id))
     }
 
     pub fn checked_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
         let id = self.fn_id(key)?;
-        read!(self.image, v => v.checked_bytes(id))
+        self.image.read(|v| v.checked_bytes(id), |v| v.checked_bytes(id))
     }
 
     pub(super) fn checked(&self, key: ItemKey, alloc: Alloc<'static>)
         -> Option<(WorldFnId, Result<blaze_typeck::Checked<'static>, super::typed::TypedGap>)>
     {
         let id = self.fn_id(key)?;
-        let bytes = read!(self.image, v => v.checked_bytes(id))?;
+        let bytes = self.image.read(|v| v.checked_bytes(id), |v| v.checked_bytes(id))?;
         if bytes.is_empty() {
             return None;
         }
         let result = match &self.index {
             Index::Local(_) => blaze_typeck::checked_record::decode(bytes, alloc),
-            Index::Shared(tables) => tables.decoded.get(id.0 as usize)?.copy(|| bytes, *Arc::allocator(tables), alloc),
+            Index::Shared(tables) => tables.decoded.get(usize::try_from(id.0).ok()?)?.copy(|| bytes, *Arc::allocator(tables), alloc),
         };
         Some((id, result.map_err(|why| super::typed::TypedGap::Record { key, why })))
     }
@@ -223,19 +279,19 @@ impl<'w> WorldBridge<'w> {
 
     pub fn head_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
         let id = self.lookup_item(key)?;
-        read!(self.image, v => v.head_bytes(id))
+        self.image.read(|v| v.head_bytes(id), |v| v.head_bytes(id))
     }
 
     pub fn const_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
         let id = self.rows(key)?.constant;
         if id == u32::MAX { return None; }
-        read!(self.image, v => v.const_bytes(WorldConstId(id)))
+        self.image.read(|v| v.const_bytes(WorldConstId(id)), |v| v.const_bytes(WorldConstId(id)))
     }
 
     pub fn opaque_bytes(&self, key: ItemKey) -> Option<&'w [u8]> {
         let id = self.rows(key)?.opaque;
         if id == u32::MAX { return None; }
-        read!(self.image, v => v.opaque_bytes(WorldOpaqueId(id)))
+        self.image.read(|v| v.opaque_bytes(WorldOpaqueId(id)), |v| v.opaque_bytes(WorldOpaqueId(id)))
     }
 }
 

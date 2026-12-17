@@ -167,6 +167,9 @@ impl Refused {
     }
 }
 
+/// Bytes returned directly by blaze_typeck::checked_record::encode and encode_decided.
+pub type CheckedBytes<'a> = blaze_own::Vec<u8, Alloc<'a>>;
+
 /// What one body's check gave.
 #[derive(Debug)]
 pub struct BodyVerdict<'a> {
@@ -198,7 +201,7 @@ pub struct BodyVerdict<'a> {
     /// a clean verdict, borrows included).
     /// Keep the external encoder's exact output buffer through task handoff to avoid a
     /// second allocation and copy of every checked record.
-    pub typed: Option<Result<blaze_own::Vec<u8, Alloc<'a>>, blaze_typeck::checked_record::CheckedRecordError>>,
+    pub typed: Option<Result<CheckedBytes<'a>, blaze_typeck::checked_record::CheckedRecordError>>,
 }
 
 impl BodyVerdict<'_> {
@@ -1010,7 +1013,9 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         // back to a full check whenever any such item head cannot be ensured.
         let mut ensure_or_bail = |key: blaze_typeck::ItemKey| -> bool {
             if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
-                ensure_effect_item(&mut r, key);
+                if ensure_effect_item(&mut r, key).is_err() {
+                    return false;
+                }
                 if !r.store.fns.contains_key(&key) && !r.store.ctors.contains_key(&key) {
                     return false;
                 }
@@ -2291,6 +2296,11 @@ enum EffectLowerError {
 }
 
 enum EffectBodyRefusal {
+    Want(super::fill::FillError),
+    Head(HeadError),
+    Body(BodyError),
+    Spell(Why),
+    Check(CheckFail),
     Unavailable(&'static str),
     Lower(EffectLowerError),
 }
@@ -2298,6 +2308,11 @@ enum EffectBodyRefusal {
 impl core::fmt::Display for EffectBodyRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Want(error) => write!(f, "callee head lookup failed: {error}"),
+            Self::Head(error) => write!(f, "callee head failed: {error}"),
+            Self::Body(error) => write!(f, "lower_made failed: {error}"),
+            Self::Spell(error) => write!(f, "spelling failed: {error:?}"),
+            Self::Check(error) => write!(f, "callee check failed: {error}"),
             Self::Unavailable(why) => f.write_str(why),
             Self::Lower(EffectLowerError::Lower(error)) => write!(f, "{error}"),
             Self::Lower(EffectLowerError::TypeTable(error)) => write!(f, "could not read the body type table: {error}"),
@@ -2354,7 +2369,7 @@ impl<'n, S: NamesSource<'n>> blaze_build::layout::LayoutFacts for EffectLowerFac
 
     fn discriminant(&self, key: Ck, variant: u32) -> Result<Option<i128>, blaze_build::layout::Missing> {
         let row = self.records.store.adts.get(&key).ok_or(blaze_build::layout::Missing { item: key })?;
-        Ok(row.discrs.get(variant as usize).copied())
+        Ok(usize::try_from(variant).ok().and_then(|i| row.discrs.as_slice().get(i)).copied())
     }
 
     fn valid_range(&self, key: Ck) -> Result<blaze_build::layout::ValidRange, blaze_build::layout::Missing> {
@@ -2388,7 +2403,7 @@ impl<'n, S: NamesSource<'n>> blaze_build::layout::LayoutFacts for EffectLowerFac
         if owner != self.owner {
             return None;
         }
-        let &(kind, sig, env) = self.closures.get(ordinal as usize)?;
+        let &(kind, sig, env) = self.closures.get(usize::try_from(ordinal).ok()?)?;
         Some(blaze_build::layout::ClosureFacts { types: self.closure_tys, kind, sig, env })
     }
 
@@ -2495,8 +2510,8 @@ fn ensure_lang_trait_fn<'n, S: NamesSource<'n>>(
     if let Some(k) = r.keys.filed_member(trait_key, MemberKind::Fn, method) {
         return Some(k);
     }
-    let _ = r.store.ensure(r.names, r.keys, Want::Head(lib));
-    let _ = r.store.ensure(r.names, r.keys, Want::Members(lib));
+    r.store.ensure(r.names, r.keys, Want::Head(lib)).ok()?;
+    r.store.ensure(r.names, r.keys, Want::Members(lib)).ok()?;
     r.keys.filed_member(trait_key, MemberKind::Fn, method)
 }
 
@@ -2522,7 +2537,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
         ensure_lang_trait_fn(r, "fn_once", "call_once"),
     ];
     let drop = ensure_lang_trait_fn(r, "drop", "drop");
-    let _ = ensure_lang_trait_fn(r, "blaze_drop_with", "drop_with");
+    let _drop_with = ensure_lang_trait_fn(r, "blaze_drop_with", "drop_with");
 
     let mut slot = r.store.round_scratch.take();
     let result = with_round_scratch(&mut slot, |scratch| {
@@ -2707,17 +2722,12 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
     })()
 }
 
-fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) {
+fn ensure_effect_item<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, key: blaze_typeck::ItemKey) -> Result<(), EffectBodyRefusal> {
     if blaze_build::synthetic_item::is_synthetic_item_key(key) {
-        return;
+        return Ok(());
     }
-    if let Some(w) = super::heads::member_head_want(r.names, r.keys, key) {
-        let _ = r.store.ensure(r.names, r.keys, w);
-        return;
-    }
-    if let Some(lib) = r.keys.library_in(r.names, key) {
-        let _ = r.store.ensure(r.names, r.keys, Want::Head(lib));
-    }
+    let want = super::fill::want_of_key(r.names, r.keys, key).map_err(EffectBodyRefusal::Want)?;
+    r.store.ensure(r.names, r.keys, want).map_err(EffectBodyRefusal::Head)
 }
 
 /// Whether `ty` in `tys` is completely ground (contains no type/const parameters, aliases,
@@ -2986,8 +2996,8 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                     resolved_method = true;
                 }
                 Ok(None) => {
-                    ensure_effect_item(r, callee);
-                    if r.store.fns.get(&callee).is_some_and(|h| h.has_body) {
+                    let ready = ensure_effect_item(r, callee).is_ok();
+                    if ready && r.store.fns.get(&callee).is_some_and(|h| h.has_body) {
                         resolved_method = true;
                     }
                 }
@@ -3045,8 +3055,8 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                     resolved_args = &[];
                     resolved_method = true;
                 } else {
-                    ensure_effect_item(r, callee);
-                    if r.store.fns.get(&callee).is_some_and(|h| h.has_body) {
+                    let ready = ensure_effect_item(r, callee).is_ok();
+                    if ready && r.store.fns.get(&callee).is_some_and(|h| h.has_body) {
                         resolved_args = &[];
                         resolved_method = true;
                     }
@@ -3055,7 +3065,9 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
         }
     }
 
-    ensure_effect_item(r, resolved_item);
+    if ensure_effect_item(r, resolved_item).is_err() {
+        resolved_method = false;
+    }
 
     let tys = r.store.tys.view();
     let has_concrete_arg = resolved_args.iter().any(|&t| {
@@ -3293,20 +3305,20 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 return;
             }
             EffectCheckOutcome::Need(EffectNeed::Head(key)) => {
-                ensure_effect_item(r, key);
-                if r.store.fns.get(&key).is_none() {
+                let failed = ensure_effect_item(r, key).is_err();
+                if failed || r.store.fns.get(&key).is_none() {
                     with alloc = alloc { failed_heads.insert(key); }
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::Adt(adt)) => {
-                ensure_effect_item(r, adt);
-                if r.store.adts.get(&adt).is_none() {
+                let failed = ensure_effect_item(r, adt).is_err();
+                if failed || r.store.adts.get(&adt).is_none() {
                     with alloc = alloc { failed_adts.insert(adt); }
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::Static(key)) => {
-                ensure_effect_item(r, key);
-                if r.store.statics.get(&key).is_none() {
+                let failed = ensure_effect_item(r, key).is_err();
+                if failed || r.store.statics.get(&key).is_none() {
                     with alloc = alloc { failed_statics.insert(key); }
                 }
             }
@@ -3404,7 +3416,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     continue;
                 }
                 if let (true, EffectInst::Closure { ordinal, .. }) = (body_key.owner_key() == body.owner, body_key) {
-                    let closure_expr = done.closures.column::<0>().get(ordinal as usize).copied();
+                    let closure_expr = usize::try_from(ordinal).ok().and_then(|i| done.closures.column::<0>().get(i)).copied();
                     match closure_expr.map(|expr| lower_effect_ir(r, body, done, Some(expr), alloc)) {
                         Some(Ok(ir)) => {
                             with alloc = alloc { cached_bodies.insert(body_key, ir); }
@@ -3447,7 +3459,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     continue;
                 }
                 let owner_key = body_key.owner_key();
-                ensure_effect_item(r, owner_key);
+                let head = ensure_effect_item(r, owner_key);
                 let target = if let Some(lib) = r.keys.library_in(r.names, owner_key) {
                     Some(LowerTarget::Free(lib))
                 } else if r.keys.origin(owner_key).is_some() {
@@ -3455,25 +3467,26 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 } else {
                     None
                 };
-                let materialized: Result<EffectAir<'a>, EffectBodyRefusal> = match target {
-                    None => Err(EffectBodyRefusal::Unavailable("no lowering target for callee owner")),
-                    Some(t) => (|| {
-                        let mut callee_body = lower_made(r, prepared, t).map_err(|_| EffectBodyRefusal::Unavailable("lower_made failed"))?;
+                let materialized: Result<EffectAir<'a>, EffectBodyRefusal> = match (head, target) {
+                    (Err(why), _) => Err(why),
+                    (Ok(()), None) => Err(EffectBodyRefusal::Unavailable("no lowering target for callee owner")),
+                    (Ok(()), Some(t)) => (|| {
+                        let mut callee_body = lower_made(r, prepared, t).map_err(EffectBodyRefusal::Body)?;
                         if !callee_body.typeck.inline_fors.is_empty() {
                             super::inline_for::expand_concrete_body(r, prepared, &mut callee_body)
-                                .map_err(|_| EffectBodyRefusal::Unavailable("callee inline_for expansion failed"))?;
+                                .map_err(EffectBodyRefusal::Check)?;
                         }
                         let callee_view = callee_body.lowered.view();
-                        let spell = Spelling::of(&callee_view).map_err(|_| EffectBodyRefusal::Unavailable("spelling failed"))?;
+                        let spell = Spelling::of(&callee_view).map_err(EffectBodyRefusal::Spell)?;
                         let scope = callee_body.scope(&spell);
-                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(|_| EffectBodyRefusal::Unavailable("callee check_body failed"))?;
+                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(EffectBodyRefusal::Check)?;
                         if !callee_done.diags.is_empty() {
                             return Err(EffectBodyRefusal::Unavailable("callee typeck produced diagnostics"));
                         }
                         let closure_expr = match body_key {
                             EffectInst::Item { .. } => None,
                             EffectInst::Closure { ordinal, .. } => {
-                                Some(*callee_done.closures.column::<0>().get(ordinal as usize).ok_or(EffectBodyRefusal::Unavailable("closure ordinal out of range"))?)
+                                Some(*usize::try_from(ordinal).ok().and_then(|i| callee_done.closures.column::<0>().get(i)).ok_or(EffectBodyRefusal::Unavailable("closure ordinal out of range"))?)
                             }
                         };
                         let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc)

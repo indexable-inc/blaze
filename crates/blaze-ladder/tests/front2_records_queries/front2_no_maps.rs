@@ -39,7 +39,7 @@ fn tables(alloc: Alloc<'_>) {
     for i in 0..EACH {
         let rows: Rows<u64, u64, Alloc<'_>> = Rows::new_in(alloc);
         for k in 0..20 {
-            rows.insert(k, i + k);
+            assert_eq!(rows.insert(k, i + k), Ok(None));
         }
         assert_eq!(rows.get(&3), Some(&(i + 3)));
         drop(rows);
@@ -80,9 +80,9 @@ fn heads_stores_map_nothing_and_leave_the_frame_at_its_mark() {
         let store = Store::new(None, kept, kept_alloc);
         // A row in the store's region table (D148: the head records' regions; a refused head
         // is a row as a made one is).
-        store.regions.file_refused(blaze_typeck::ItemKey(u128::from(i)));
+        store.regions.file_refused(blaze_typeck::ItemKey(u128::from(i))).expect("file refused region");
         let unit = store.tys.intern_shared(PNode::Tuple(List::EMPTY)).expect("interned");
-        store.maps.fieldless_enums.insert(blaze_typeck::ItemKey(u128::from(i)), 3);
+        assert_eq!(store.maps.fieldless_enums.insert(blaze_typeck::ItemKey(u128::from(i)), 3), Ok(None));
         let list = store.tys.intern_list_shared(&[unit, unit]).expect("a list");
         store.tys.intern_shared(PNode::Tuple(list)).expect("interned");
         drop(store);

@@ -40,6 +40,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
+use core::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use blaze_drive as drive;
@@ -315,7 +316,8 @@ fn key_of(crate_key: CrateItemKey, digests: impl Iterator<Item = ContentId>) -> 
 /// [`key_of`] of `rows` in any order.
 pub fn rows_key(crate_key: CrateItemKey, rows: &[ImplRow<'_>]) -> ContentId {
     blaze_mem::frame::task(blaze_mem::Tag::Infer, |frame| {
-        let mut by_key: blaze_own::Vec<(LibKey, ContentId), &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(rows.len(), frame);
+        let scratch = blaze_own::Erased::new(frame);
+        let mut by_key = OwnedVec::with_capacity_in(rows.len(), scratch.handle());
         by_key.extend(rows.iter().map(|row| (row.key, row_digest(row))));
         by_key.sort_unstable_by_key(|it| it.0);
         key_of(crate_key, by_key.iter().map(|it| it.1))
@@ -326,35 +328,61 @@ pub fn rows_key(crate_key: CrateItemKey, rows: &[ImplRow<'_>]) -> ContentId {
 /// combined with every other chunk by [`finish_impl_tables`] so large crates can file impls in
 /// parallel across workers while keeping identical output bytes.
 pub struct ImplChunk<A: core::alloc::Allocator> {
-    pub key_digests: blaze_own::Vec<(LibKey, ContentId), A>,
-    pub out: blaze_own::Vec<surface::ImplRow, A>,
-    pub named: blaze_own::Vec<CrateItemKey, A>,
+    // Keep one allocator for all three buffers. A chunk crosses worker boundaries,
+    // so its allocator must retain A's Send guarantees through teardown.
+    alloc: A,
+    key_digests: ManuallyDrop<CapVec<(LibKey, ContentId)>>,
+    out: ManuallyDrop<CapVec<surface::ImplRow>>,
+    named: ManuallyDrop<CapVec<CrateItemKey>>,
     pub counts: FileCounts,
     pub no_checker_type: u32,
+}
+
+impl<A: core::alloc::Allocator> Drop for ImplChunk<A> {
+    fn drop(&mut self) {
+        fn release<T, A: core::alloc::Allocator>(buffer: &mut ManuallyDrop<CapVec<T>>, alloc: &A) {
+            let owned = core::mem::replace(buffer, ManuallyDrop::new(CapVec::new()));
+            ManuallyDrop::into_inner(owned).drop_with_fn(alloc, drop);
+        }
+        release(&mut self.key_digests, &self.alloc);
+        release(&mut self.out, &self.alloc);
+        release(&mut self.named, &self.alloc);
+    }
 }
 
 /// Files one contiguous slice `rows` of crate `krate`'s impl rows against `names`, returning its
 /// filed rows and row digests for [`finish_impl_tables`].
 pub fn file_impl_rows_chunk<'n, A: core::alloc::Allocator + Copy, S: NamesSource<'n>>(names: S, krate: usize, rows: &[ImplRow<'n>], alloc: A) -> Result<ImplChunk<A>, TablesError> {
-    let mut by_key: blaze_own::Vec<(LibKey, ContentId, surface::ImplFlags), A> = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
-    by_key.extend(rows.iter().map(|row| (row.key, row_digest(row), row.flags.intersect(surface::ImplFlags::HEADER))));
-    by_key.sort_unstable_by_key(|it| it.0);
-    let mut key_digests: blaze_own::Vec<(LibKey, ContentId), A> = blaze_own::Vec::with_capacity_in(by_key.len(), alloc);
-    key_digests.extend(by_key.iter().map(|it| (it.0, it.1)));
-    let mut out: blaze_own::Vec<surface::ImplRow, A> = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
-    let mut named: blaze_own::Vec<CrateItemKey, A> = blaze_own::Vec::new_in(alloc);
     let scratch = blaze_own::Erased::new(alloc);
+    let owner = scratch.handle();
+    let mut by_key = OwnedVec::with_capacity_in(rows.len(), owner);
+    by_key.extend_in(rows.iter().map(|row| (row.key, row_digest(row), row.flags.intersect(surface::ImplFlags::HEADER))));
+    by_key.sort_unstable_by_key(|it| it.0);
+    let mut chunk = ImplChunk {
+        alloc,
+        key_digests: ManuallyDrop::new(CapVec::new()),
+        out: ManuallyDrop::new(CapVec::new()),
+        named: ManuallyDrop::new(CapVec::new()),
+        counts: FileCounts::default(),
+        no_checker_type: 0,
+    };
+    with alloc = owner {
+        chunk.key_digests.extend_from_iter(by_key.iter().map(|it| (it.0, it.1)));
+        chunk.out.reserve(rows.len());
+    }
     let (counts, no_checker_type) = file_indexed_rows(
-        names, krate, rows, scratch.handle(),
+        names, krate, rows, owner,
         |key| {
             let at = by_key.binary_search_by_key(&key, |it| it.0).ok()?;
             let &(_, header, flags) = by_key.as_slice().get(at)?;
             Some((header, flags, ()))
         },
-        |c| named.push(c),
-        |row, ()| out.push(row),
+        |c| with alloc = owner { chunk.named.push(c); },
+        |row, ()| with alloc = owner { chunk.out.push(row); },
     )?;
-    Ok(ImplChunk { key_digests, out, named, counts, no_checker_type })
+    chunk.counts = counts;
+    chunk.no_checker_type = no_checker_type;
+    Ok(chunk)
 }
 
 /// Resolve each filing against its caller's sorted index. The delta path can carry
@@ -400,7 +428,7 @@ pub fn finish_impl_tables<'a, A: core::alloc::Allocator>(crate_key: CrateItemKey
     let total_digests: usize = chunks.iter().map(|c| c.key_digests.len()).sum();
     let mut all_digests = with alloc = alloc { Covariant::new(CapVec::with_capacity(total_digests), alloc) };
     for c in chunks.iter() {
-        with alloc = alloc { all_digests.extend_from_slice(&c.key_digests); }
+        with alloc = alloc { all_digests.extend_from_slice(c.key_digests.as_slice()); }
     }
     all_digests.sort_unstable_by_key(|it| it.0);
     let key = key_of(crate_key, all_digests.iter().map(|it| it.1));
@@ -410,8 +438,8 @@ pub fn finish_impl_tables<'a, A: core::alloc::Allocator>(crate_key: CrateItemKey
     let mut counts = FileCounts::default();
     let mut no_checker_type = 0u32;
     for c in chunks.iter() {
-        with alloc = alloc { out.extend_from_slice(&c.out); }
-        with alloc = alloc { named.extend_from_slice(&c.named); }
+        with alloc = alloc { out.extend_from_slice(c.out.as_slice()); }
+        with alloc = alloc { named.extend_from_slice(c.named.as_slice()); }
         counts.from_rows = counts.from_rows.saturating_add(c.counts.from_rows);
         counts.from_text = counts.from_text.saturating_add(c.counts.from_text);
         for (dst, src) in counts.row_misses.iter_mut().zip(c.counts.row_misses.iter()) {
@@ -620,7 +648,7 @@ fn delta_impl_tables<'n, 'a, S: NamesSource<'n>>(
         }
         let bucket = surface::BucketView::read(bytes).map_err(TablesError::PreviousRecord)?;
         let key = bucket.key();
-        if bucket.hash() != hit.hash || key.hash() != hit.hash || bucket.len() != hit.rows as usize {
+        if bucket.hash() != hit.hash || key.hash() != hit.hash || usize::try_from(hit.rows) != Ok(bucket.len()) {
             return Err(invalid("impl bucket disagrees with directory"));
         }
         with alloc = alloc { marks.push(hit.hash.mark()); }
@@ -1416,11 +1444,11 @@ impl BucketToc {
 
     fn lookup(self, bytes: &[u8], id: ContentId) -> Option<(usize, &[u8])> {
         let lead = usize::from(*id.0.first()?);
-        let lo = read_u32_le(bytes, FRAMED_PREFIX_OFF + lead * 4) as usize;
-        let hi = read_u32_le(bytes, FRAMED_PREFIX_OFF + (lead + 1) * 4) as usize;
+        let lo = usize::try_from(read_u32_le(bytes, FRAMED_PREFIX_OFF + lead * 4)).ok()?;
+        let hi = usize::try_from(read_u32_le(bytes, FRAMED_PREFIX_OFF + (lead + 1) * 4)).ok()?;
         let idx = lo + self.ids(bytes)?.get(lo..hi)?.binary_search(&id.0).ok()?;
-        let off = read_u32_le(bytes, self.offsets + idx * 4) as usize;
-        let len = read_u32_le(bytes, self.lengths + idx * 4) as usize;
+        let off = usize::try_from(read_u32_le(bytes, self.offsets + idx * 4)).ok()?;
+        let len = usize::try_from(read_u32_le(bytes, self.lengths + idx * 4)).ok()?;
         Some((idx, bytes.get(off..off.checked_add(len)?)?))
     }
 }
@@ -1459,16 +1487,17 @@ impl<'a> FramedView<'a> {
         if bytes.len() < FRAMED_TOC_OFF {
             return Err(ShelfError::Malformed { krate, at: bytes.len() });
         }
-        let dir_off = read_u32_le(bytes, 16) as usize;
-        let dir_len = read_u32_le(bytes, 20) as usize;
-        let no_impls_off = read_u32_le(bytes, 24) as usize;
-        let no_impls_len = read_u32_le(bytes, 28) as usize;
-        let bucket_count = read_u32_le(bytes, 32) as usize;
-        let buckets_toc_off = read_u32_le(bytes, 36) as usize;
-        let row_count = read_u32_le(bytes, 40) as usize;
-        let row_index_off = read_u32_le(bytes, 44) as usize;
-        let payloads_off = read_u32_le(bytes, 48) as usize;
-        let total_len = read_u32_le(bytes, 52) as usize;
+        let field = |at| usize::try_from(read_u32_le(bytes, at)).map_err(|_| ShelfError::Malformed { krate, at });
+        let dir_off = field(16)?;
+        let dir_len = field(20)?;
+        let no_impls_off = field(24)?;
+        let no_impls_len = field(28)?;
+        let bucket_count = field(32)?;
+        let buckets_toc_off = field(36)?;
+        let row_count = field(40)?;
+        let row_index_off = field(44)?;
+        let payloads_off = field(48)?;
+        let total_len = field(52)?;
         if !all_zeros(bytes, 56, FRAMED_HEADER_LEN) {
             return Err(ShelfError::Malformed { krate, at: 56 });
         }
@@ -1557,18 +1586,19 @@ impl<'a> FramedView<'a> {
     pub fn check_full(&self) -> Result<(), ShelfError> {
         let krate = self.krate;
         let bytes = self.bytes;
-        let mut prev_p = 0u32;
+        let field = |at| usize::try_from(read_u32_le(bytes, at)).map_err(|_| ShelfError::Malformed { krate, at });
+        let mut prev_p = 0usize;
         for slot in 0..=256usize {
-            let p = read_u32_le(bytes, FRAMED_PREFIX_OFF + slot * 4);
+            let p = field(FRAMED_PREFIX_OFF + slot * 4)?;
             if slot == 0 && p != 0 {
                 return Err(ShelfError::Malformed { krate, at: FRAMED_PREFIX_OFF });
             }
-            if p < prev_p || (p as usize) > self.toc.count {
+            if p < prev_p || p > self.toc.count {
                 return Err(ShelfError::Malformed { krate, at: FRAMED_PREFIX_OFF + slot * 4 });
             }
             prev_p = p;
         }
-        if prev_p as usize != self.toc.count {
+        if prev_p != self.toc.count {
             return Err(ShelfError::Malformed { krate, at: FRAMED_PREFIX_OFF + 256 * 4 });
         }
         let ids = self.toc.ids(bytes).ok_or(ShelfError::Malformed { krate, at: FRAMED_TOC_OFF })?;
@@ -1582,13 +1612,13 @@ impl<'a> FramedView<'a> {
             previous = Some(id);
             let &[first, ..] = id;
             let lead = usize::from(first);
-            let lo = read_u32_le(bytes, FRAMED_PREFIX_OFF + lead * 4) as usize;
-            let hi = read_u32_le(bytes, FRAMED_PREFIX_OFF + (lead + 1) * 4) as usize;
+            let lo = field(FRAMED_PREFIX_OFF + lead * 4)?;
+            let hi = field(FRAMED_PREFIX_OFF + (lead + 1) * 4)?;
             if i < lo || i >= hi {
                 return Err(ShelfError::Malformed { krate, at: FRAMED_PREFIX_OFF + lead * 4 });
             }
-            let off = read_u32_le(bytes, self.toc.offsets + i * 4) as usize;
-            let len = read_u32_le(bytes, self.toc.lengths + i * 4) as usize;
+            let off = field(self.toc.offsets + i * 4)?;
+            let len = field(self.toc.lengths + i * 4)?;
             if off != cursor {
                 return Err(ShelfError::Malformed { krate, at: self.toc.offsets + i * 4 });
             }
@@ -1605,11 +1635,12 @@ impl<'a> FramedView<'a> {
         if cursor != bytes.len() {
             return Err(ShelfError::Malformed { krate, at: cursor });
         }
+        let row_start = field(44)?;
         ZeroCopyTable::new(self.keys, self.digests).map_err(|_| {
             // Preserve the offending byte offset in the existing shelf diagnostic.
             let keys = self.keys.as_bytes().chunks_exact(32);
             let row = keys.clone().zip(keys.skip(1)).position(|(a, b)| a >= b).map_or(0, |i| i + 1);
-            ShelfError::Malformed { krate, at: read_u32_le(bytes, 44) as usize + row * 32 }
+            ShelfError::Malformed { krate, at: row_start + row * 32 }
         })?;
         Ok(())
     }
@@ -1673,15 +1704,14 @@ fn framed_with_rows<A: core::alloc::Allocator>(
 ) -> std::vec::Vec<u8, A> {
     let mut out = std::vec::Vec::new_in(alloc);
     let encoded = blaze_mem::frame::task(blaze_mem::Tag::Infer, |frame| {
-        let mut order: blaze_own::Vec<&surface::Bucket<'_>, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(records.buckets.len(), frame);
-        order.extend(records.buckets.iter());
+        let scratch = blaze_own::Erased::new(frame);
+        let mut order = OwnedVec::with_capacity_in(records.buckets.len(), scratch.handle());
+        order.extend_in(records.buckets.iter());
         order.sort_unstable_by_key(|bucket| bucket.id);
 
-        let mut rows: blaze_own::Vec<(LibKey, ContentId, surface::BucketHash, LibKey), &blaze_mem::Frame> =
-            blaze_own::Vec::with_capacity_in(row_index.len(), frame);
-        rows.extend_from_slice(row_index);
+        let mut rows = OwnedVec::from_slice_in(row_index, scratch.handle());
         rows.sort_unstable_by_key(|&(k, ..)| k);
-        rows.dedup_by_key(|(k, ..)| *k);
+        dedup_sorted_by(&mut rows, |a, b| a.0 == b.0);
 
         let bucket_count = order.len();
         let row_count = rows.len();
@@ -1705,12 +1735,12 @@ fn framed_with_rows<A: core::alloc::Allocator>(
         let no_impls_len = records.no_impls_of.len();
         let mut cursor = section_end(no_impls_off, no_impls_len, 1)?;
 
-        let mut offsets: blaze_own::Vec<u32, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(bucket_count, frame);
-        let mut lens: blaze_own::Vec<u32, &blaze_mem::Frame> = blaze_own::Vec::with_capacity_in(bucket_count, frame);
+        let mut offsets = OwnedVec::with_capacity_in(bucket_count, scratch.handle());
+        let mut lens = OwnedVec::with_capacity_in(bucket_count, scratch.handle());
         for &bucket in order.iter() {
             let blen = bucket.bytes.len();
-            offsets.push(field(cursor)?);
-            lens.push(field(blen)?);
+            offsets.push_in(field(cursor)?);
+            lens.push_in(field(blen)?);
             cursor = section_end(cursor, blen, 1)?;
         }
         let total_len = cursor;
@@ -1774,7 +1804,7 @@ fn framed_with_rows<A: core::alloc::Allocator>(
         out.resize(no_impls_off, 0);
         out.extend_from_slice(&records.no_impls_of);
         for (&bucket, &offset) in order.iter().zip(offsets.iter()) {
-            out.resize(offset as usize, 0);
+            out.resize(usize::try_from(offset).ok()?, 0);
             out.extend_from_slice(&bucket.bytes);
         }
         out.resize(total_len, 0);
@@ -2747,11 +2777,12 @@ fn first16(id: ContentId) -> u128 {
 /// Mark a probe in one body's crate row. A directory hit or miss reads the same cell
 /// as its preceding bucket filter. The directory digest covers the contents too.
 fn first_read<A: core::alloc::Allocator>(words: &mut Vec<u64, A>, ProbeId(id): ProbeId) -> bool {
-    let word = id / u64::BITS as usize;
+    const WORD_BITS: usize = core::mem::size_of::<u64>() * 8;
+    let word = id / WORD_BITS;
     if word >= words.len() {
         words.resize(word + 1, 0);
     }
-    let bit = 1u64 << (id % u64::BITS as usize);
+    let bit = 1u64 << (id % WORD_BITS);
     // Keep a dependency unless the bitset proves it was already recorded.
     let Some(word) = words.get_mut(word) else { return true };
     let first = *word & bit == 0;

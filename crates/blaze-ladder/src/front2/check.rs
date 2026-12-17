@@ -21,6 +21,7 @@ use blaze_typeck::{BodyView, InferCtx, ItemKey, Name, Needs, Outcome, Question};
 
 use super::buckets::{AdmitError, Ask, Buckets, ImplQuestionError, Seen, TablesReadError, Unfilled, inherent_home, prepare_coherence, trait_home};
 use super::heads::{HeadError, Store, Want};
+use crate::guarded::OwnedVec;
 use super::index::Index;
 use super::keys::{Keys, Origin, checker_of};
 use super::source::NamesSource;
@@ -454,8 +455,8 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
     if !facts.has_replayed_reads() {
         return Ok(());
     }
-    let mut replayed = blaze_own::Vec::new_in(round_alloc);
-    facts.for_each_replayed_read(|q, h| replayed.push((q, h)));
+    let mut replayed = OwnedVec::new_in(round_alloc);
+    facts.for_each_replayed_read(|q, h| replayed.push_in((q, h)));
     merge_read_rows(&mut done.reads, replayed, alloc, |q, first_bucket_read| {
         let seen = if first_bucket_read {
             Some(Seen::of_checked_body(r.names, scope.module)
@@ -591,7 +592,7 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
 
 fn merge_read_rows(
     reads: &mut tc::ReadList<'static>,
-    mut replayed: blaze_own::Vec<(Question, u64), blaze_own::Alloc<'_>>,
+    mut replayed: OwnedVec<'_, (Question, u64)>,
     alloc: blaze_own::Alloc<'static>,
     mut replay: impl FnMut(Question, bool) -> Result<(), CheckFail>,
 ) -> Result<(), CheckFail> {
@@ -599,11 +600,14 @@ fn merge_read_rows(
         return Ok(());
     }
     replayed.sort_unstable_by_key(|&(q, _)| q);
-    replayed.dedup_by_key(|pair| pair.0);
+    let mut previous = None;
     let orig_q = reads.rows.column::<0>();
     let orig_h = reads.rows.column::<1>();
     let mut direct = 0;
-    replayed.retain(|&(q, _)| {
+    replayed.retain_mut(|&mut (q, _)| {
+        if previous.replace(q) == Some(q) {
+            return false;
+        }
         while orig_q.get(direct).is_some_and(|&original| original < q) {
             direct += 1;
         }
@@ -623,7 +627,7 @@ fn merge_read_rows(
         blaze_own::Soa::with_capacity_in(orig_q.len() + replayed.len(), alloc);
     let (mut i, mut j) = (0usize, 0usize);
     while i < orig_q.len() && j < replayed.len() {
-        let (Some(&oq), Some(&oh), Some(&(rq, rh))) = (orig_q.get(i), orig_h.get(i), replayed.get(j)) else {
+        let (Some(&oq), Some(&oh), Some(&(rq, rh))) = (orig_q.get(i), orig_h.get(i), replayed.as_slice().get(j)) else {
             break;
         };
         match oq.cmp(&rq) {
@@ -646,7 +650,7 @@ fn merge_read_rows(
         merged.push((oq, oh));
         i += 1;
     }
-    while let Some(&(rq, rh)) = replayed.get(j) {
+    while let Some(&(rq, rh)) = replayed.as_slice().get(j) {
         merged.push((rq, rh));
         j += 1;
     }
@@ -802,7 +806,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
                     }
                 }
                 r.store.goal_hits.clear();
-                r.store.goal_hits.extend_from_slice(round_cx.goal_hits());
+                r.store.goal_hits.extend_from_slice_in(round_cx.goal_hits());
                 round_cx.restore_to(&mut r.store.stretch_facts);
                 return Ok(RoundStep::Done(done));
             }
@@ -1002,11 +1006,11 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
             questions.extend_from_slice(&needs.questions);
             return Err(CheckFail::NothingToFill { owner, questions });
         }
-        let mut inferred_targets: blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+        let mut inferred_targets: OwnedVec<'static, ItemKey> = OwnedVec::new_in(alloc);
         fills.retain(|fill| match *fill {
             Fill::InferredOutput(target) => {
-                if inferred_targets.scan_for(&target).is_none() {
-                    inferred_targets.push(target);
+                if !inferred_targets.contains(&target) {
+                    inferred_targets.push_in(target);
                 }
                 false
             }
@@ -1095,7 +1099,7 @@ fn handle_check_error<'n, S: NamesSource<'n>>(
     body: &Body<'_>,
     owner: ItemKey,
     error: tc::CheckError,
-    leaks: &mut blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>,
+    leaks: &mut OwnedVec<'static, ItemKey>,
     asked: Option<&mut super::reads::Asked<'_>>,
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<(), CheckFail> {
@@ -1135,7 +1139,7 @@ fn collect_done_diags<'n, S: NamesSource<'n>>(
     diags.extend(signature_misses(r, owner));
     diags.extend(body.type_misses.iter().map(|m| (tc::DiagCode::UnresolvedType, m.range(), m.words.clone())));
     let tys = done.types.view();
-    let mut future_goals = blaze_own::Vec::with_capacity_in(done.diags.len(), alloc);
+    let mut future_goals = OwnedVec::with_capacity_in(done.diags.len(), alloc);
     for d in done.diags.iter() {
         if let Some(trait_) = future_goal_trait(tys, d) {
             if future_goals.iter().any(|&(at, seen)| at == d.at && seen == trait_) {
@@ -1143,7 +1147,7 @@ fn collect_done_diags<'n, S: NamesSource<'n>>(
             }
         }
         if let Some(trait_) = future_goal_trait(tys, d) {
-            future_goals.push((d.at, trait_));
+            future_goals.push_in((d.at, trait_));
         }
         diags.push((d.code, d.at, diag_about(r, scope.spell, tys, view, d, &done.why)));
     }
@@ -1160,25 +1164,25 @@ fn collect_done_diags<'n, S: NamesSource<'n>>(
 /// that does not make what is asked). Questions are `Copy` and `Ord`: no text is made per round.
 struct RoundHoles {
     /// `(holes, new)` of each round, in order.
-    per_round: blaze_own::Vec<(usize, usize), blaze_own::Alloc<'static>>,
+    per_round: OwnedVec<'static, (usize, usize)>,
     /// Each distinct hole and the first round it was met in, sorted by the question.
-    seen: blaze_own::Vec<(Question, u32), blaze_own::Alloc<'static>>,
+    seen: OwnedVec<'static, (Question, u32)>,
 }
 
 impl RoundHoles {
     fn new_in(alloc: blaze_own::Alloc<'static>) -> RoundHoles {
-        RoundHoles { per_round: blaze_own::Vec::new_in(alloc), seen: blaze_own::Vec::new_in(alloc) }
+        RoundHoles { per_round: OwnedVec::new_in(alloc), seen: OwnedVec::new_in(alloc) }
     }
 
     fn round(&mut self, round: u32, missing: &[Question]) -> usize {
         let mut new = 0usize;
         for &q in missing {
             if let Err(at) = self.seen.binary_search_by(|(s, _)| s.cmp(&q)) {
-                self.seen.insert_shift(at, (q, round));
+                self.seen.insert_shift_in(at, (q, round));
                 new += 1;
             }
         }
-        self.per_round.push((missing.len(), new));
+        self.per_round.push_in((missing.len(), new));
         new
     }
 
@@ -1207,7 +1211,7 @@ impl RoundHoles {
             let text = format!("{q:?}");
             let kind = text.split('(').next().unwrap_or("");
             let at = self.seen.partition_point(|(s, _)| s < q);
-            match self.seen.get(at).filter(|(s, _)| s == q) {
+            match self.seen.as_slice().get(at).filter(|(s, _)| s == q) {
                 Some((_, round)) => { let _ = write!(s, " {kind} first met in round {round}"); }
                 None => { let _ = write!(s, " {kind} met in no round counted"); }
             }
@@ -1467,7 +1471,7 @@ fn adt_args_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<
     let heads = r.store.tys.view();
     let mut shown = args.len();
     while let Some(&arg) = shown.checked_sub(1).and_then(|i| args.get(i)) {
-        let Some(&Some(d)) = defaults.get(shown - 1) else { break };
+        let Some(&Some(d)) = defaults.as_slice().get(shown - 1) else { break };
         if !names_no_param(heads, d, r.store.work_alloc()) || ty_shown(r, heads, d) != ty_shown(r, tys, arg) {
             break;
         }
@@ -1482,10 +1486,10 @@ fn names_no_param(tys: tc::PTys<'_>, t: tc::PTy, alloc: blaze_own::Alloc<'_>) ->
     // The spelling budget counts occurrences. Charge a shared subtree its full
     // size on every use, but expand it only once. Zero marks an active node.
     let mut sizes = blaze_hash::HashMap::new_in(alloc);
-    let mut todo = blaze_own::Vec::new_in(alloc);
-    let mut kids = blaze_own::Vec::new_in(alloc);
+    let mut todo = OwnedVec::new_in(alloc);
+    let mut kids = OwnedVec::new_in(alloc);
     let mut steps = 0usize;
-    todo.push((t, None));
+    todo.push_in((t, None));
     while let Some((ty, start)) = todo.pop() {
         if let Some(before) = start {
             sizes.insert(ty, steps - before);
@@ -1504,10 +1508,10 @@ fn names_no_param(tys: tc::PTys<'_>, t: tc::PTy, alloc: blaze_own::Alloc<'_>) ->
                 return false;
             }
             sizes.insert(ty, 0usize);
-            todo.push((ty, Some(steps)));
+            todo.push_in((ty, Some(steps)));
             steps += 1;
             for &child in kids.iter() {
-                todo.push((child, None));
+                todo.push_in((child, None));
             }
         }
     }
@@ -1806,7 +1810,7 @@ fn const_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
                 tc::IntTy::I128 => 128,
                 tc::IntTy::Bits(b) => u32::from(b.get()),
             };
-            let v = ((bits << (128 - width)) as i128) >> (128 - width);
+            let v = i128::from_ne_bytes((bits << (128 - width)).to_ne_bytes()) >> (128 - width);
             format!("{v}")
         }
         Ok(tc::PNode::Adt(k, _)) => format!("variant #{bits} of {}", item_shown(r, k)),
@@ -2233,7 +2237,9 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
     // The solver's chain of why the unmet goal has no solution (blaze-typeck `Diag::why`): each
     // step under the goal, then why the last one fails by itself.
     if let Some(w) = d.why {
-        match why.get(w.start as usize..(w.start as usize).saturating_add(w.len as usize)) {
+        let steps = usize::try_from(w.start).ok().and_then(|start| why.get(start..))
+            .and_then(|tail| tail.get(..usize::try_from(w.len).ok()?));
+        match steps {
             Some(steps) => why_words(&mut s, r, spell, tys, v, steps, w.leaf, held),
             None => s.push_str(&format!("; its chain of why is rows {}..+{} of a `why` column of {} rows: not this record's", w.start, w.len, why.len())),
         }
@@ -2532,7 +2538,7 @@ fn trait_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
     let fill = |name: &str| match name {
         "Self" => shown.first().map(|s| s.as_str()),
         "This" => Some(this.as_str()),
-        _ => params.iter().find(|(n, _)| *n == Name::of(name)).and_then(|&(_, i)| shown.get(i as usize)).map(|s| s.as_str()),
+        _ => params.iter().find(|(n, _)| *n == Name::of(name)).and_then(|&(_, i)| shown.get(usize::try_from(i).ok()?)).map(|s| s.as_str()),
     };
     let words = match find(text.text).and_then(|found| found.map(Words::of).transpose()) {
         Ok(Some(words)) => words,
@@ -2688,10 +2694,10 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
         if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
             if builtin {
                 let args_slice = ground.view().list(args).map_err(|error| CheckFail::Check { owner, error })?;
-                let mut asked: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::with_capacity_in(args_slice.len(), alloc);
-                asked.extend_from_slice(args_slice);
+                let mut asked: OwnedVec<'static, tc::PTy> = OwnedVec::with_capacity_in(args_slice.len(), alloc);
+                asked.extend_from_slice_in(args_slice);
                 let given = tc::holds(&world, trait_, &asked, ground, alloc).and_then(|given| match (given, copy) {
-                    (true, Some(copy)) => match asked.get(..1) {
+                    (true, Some(copy)) => match asked.as_slice().get(..1) {
                         Some(receiver) => tc::holds(&world, copy, receiver, ground, alloc).map(|_| true),
                         None => Ok(false),
                     },
@@ -2713,7 +2719,7 @@ pub fn callee_target<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,scope: &
             Ok(_) if !gaps.is_empty() => return Err(CheckFail::Gap { owner, gaps }),
             Ok(res) => return Ok(Target::Body(res.item)),
             Err(tc::ResolveError::Missing(q)) if !fills.is_empty() => {
-                made += fills.len() as u64;
+                made = made.saturating_add(u64::try_from(fills.len()).unwrap_or(u64::MAX));
                 hole = Some(q);
                 make_all(r, fills, owner)?
             }
@@ -2738,7 +2744,7 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     item: ItemKey,
     args: &[tc::PTy],
-) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>>)>, CheckFail> {
+) -> Result<Option<(ItemKey, OwnedVec<'static, tc::PTy>)>, CheckFail> {
     let Some(module) = instance_module(r, item)? else {
         return Ok(None);
     };
@@ -2756,7 +2762,7 @@ pub(super) fn resolve_instance_with_scratch<'n, 's, S: NamesSource<'n>>(
     item: ItemKey,
     args: &[tc::PTy],
     scratch: blaze_own::Alloc<'s>,
-) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'s>>)>, CheckFail> {
+) -> Result<Option<(ItemKey, OwnedVec<'s, tc::PTy>)>, CheckFail> {
     let Some(module) = instance_module(r, item)? else {
         return Ok(None);
     };
@@ -2783,18 +2789,18 @@ fn resolve_instance_in<'n, 'a, S: NamesSource<'n>>(
     args: &[tc::PTy],
     output: blaze_own::Alloc<'a>,
     scratch: blaze_own::Alloc<'_>,
-) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'a>>)>, CheckFail> {
+) -> Result<Option<(ItemKey, OwnedVec<'a, tc::PTy>)>, CheckFail> {
     // The existing type copier requires a static-backed destination. Its traversal buffers
     // and the solver can use lexical scratch while the store keeps its own work allocator.
     let work = r.store.work_alloc();
     let mut ground = tc::PortableTys::new_in(work);
-    let mut g_args = blaze_own::Vec::with_capacity_in(args.len(), scratch);
+    let mut g_args = OwnedVec::with_capacity_in(args.len(), scratch);
     // `copy_ty_into` refuses a node it cannot copy (an inference hole, an error, a future) or a
     // walk past its bound: a ground call's arguments hold none, so this names the node.
     let uncopied = |node: tc::PTy| CheckFail::Check { owner: item, error: tc::CheckError::Malformed(tc::Malformed::InstanceImportInfer { node }) };
     for &t in args {
         let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, scratch).ok_or_else(|| uncopied(t))?;
-        g_args.push(copied);
+        g_args.push_in(copied);
     }
     let args_list = ground.intern_list(&g_args).map_err(|error| CheckFail::Check { owner: item, error })?;
     let spell = Spelling::fixed();
@@ -2825,7 +2831,7 @@ fn resolve_instance_in<'n, 'a, S: NamesSource<'n>>(
         // for` refused since; tests/d106_language_bodies.rs). A `NoImpl` the solver does not
         // hold either stays the refusal below.
         if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
-            let trait_args = r.store.maps.traits.get(&module).map(|t| t.generics as usize).and_then(|n| g_args.get(..n));
+            let trait_args = r.store.maps.traits.get(&module).and_then(|t| usize::try_from(t.generics).ok()).and_then(|n| g_args.as_slice().get(..n));
             if let Some(trait_args) = trait_args {
                 match tc::holds(&world, trait_, trait_args, &mut ground, scratch) {
                     Ok(true) if world.gaps.borrow().is_empty() => return Ok(None),
@@ -2846,17 +2852,17 @@ fn resolve_instance_in<'n, 'a, S: NamesSource<'n>>(
                     return Ok(None);
                 }
                 let raw_list = ground.view().list(res.args).map_err(|error| CheckFail::Check { owner: item, error })?;
-                let mut resolved_args = blaze_own::Vec::with_capacity_in(raw_list.len(), output);
+                let mut resolved_args = OwnedVec::with_capacity_in(raw_list.len(), output);
                 for &t in raw_list {
                     let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, scratch).ok_or_else(|| uncopied(t))?;
-                    resolved_args.push(copied);
+                    resolved_args.push_in(copied);
                 }
                 return Ok(Some((res.item, resolved_args)));
             }
             // A question the world noted records for: made, asked again (the Need passed on
             // to the next round, never read as "no impl").
             Err(tc::ResolveError::Missing(q)) if !fills.is_empty() => {
-                made += fills.len() as u64;
+                made = made.saturating_add(u64::try_from(fills.len()).unwrap_or(u64::MAX));
                 hole = Some(q);
                 make_all(r, fills, item)?;
             }
@@ -2898,12 +2904,12 @@ pub fn reach_capture_copy<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, sc
     if of != owner || holds_param(c.types.view(), args, alloc).map_err(shown)? {
         return Ok(());
     }
-    let Some(&e) = c.closures.column::<0>().get(ordinal as usize) else { return Ok(()) };
-    let mut held: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let Some(&e) = usize::try_from(ordinal).ok().and_then(|i| c.closures.column::<0>().get(i)) else { return Ok(()) };
+    let mut held: OwnedVec<'static, tc::PTy> = OwnedVec::new_in(alloc);
     for (p, by) in blaze_build::layout::captures(c, e) {
         if matches!(by, tc::CaptureKind::ByValue) {
             if let Some(&t) = c.local_ty.get(p.ix()) {
-                held.push(t);
+                held.push_in(t);
             }
         }
     }
@@ -2930,7 +2936,7 @@ pub fn reach_capture_copy<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, sc
                 }
                 Ok(_) => return Err(CheckFail::Gap { owner, gaps }),
                 Err(tc::ResolveError::Missing(q)) if !fills.is_empty() => {
-                    made += fills.len() as u64;
+                    made = made.saturating_add(u64::try_from(fills.len()).unwrap_or(u64::MAX));
                     hole = Some(q);
                     make_all(r, fills, owner)?
                 }
@@ -2964,7 +2970,7 @@ struct TypeWork<'a> {
     seen: u64,
     distant: blaze_hash::HashSet<tc::PTy, blaze_own::Alloc<'a>>,
     pending: blaze_own::FixedVec<tc::PTy, 16>,
-    spill: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'a>>,
+    spill: OwnedVec<'a, tc::PTy>,
 }
 
 impl Extend<tc::PTy> for TypeWork<'_> {
@@ -2981,7 +2987,7 @@ impl Extend<tc::PTy> for TypeWork<'_> {
             };
             if fresh {
                 if let Err(full) = self.pending.push(ty) {
-                    self.spill.push(full.value);
+                    self.spill.push_in(full.value);
                 }
             }
         }
@@ -3000,7 +3006,7 @@ fn any_type_node(
         seen: 0,
         distant: blaze_hash::HashSet::new_in(alloc),
         pending: blaze_own::FixedVec::new(),
-        spill: blaze_own::Vec::new_in(alloc),
+        spill: OwnedVec::new_in(alloc),
     };
     work.extend(roots.iter().copied());
     while let Some(t) = work.spill.pop().or_else(|| work.pending.pop()) {
@@ -3220,7 +3226,7 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     };
     // An anonymous constant a head asked for (`1 << 0`, `u8::MAX`: front2/anon.rs) is made a
     // constant item's head first; `c` may be one's need key, whose checker key is that head's.
-    let filed = super::anon::file_asked(&mut *r.store, &mut *r.keys).map_err(|e| ConstFail::Eval(format!("constant {:?}: {e}", checker_of(c)).into_boxed_str()));
+    let filed = super::anon::file_asked(&mut *r.store, &mut *r.keys).map_err(|e| e.into_const_fail(c));
     let (value, asked) = match filed {
         Ok(asked) => {
             let active_before = r.store.active_consts_len();
@@ -3243,8 +3249,8 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
     // `anon_failed` so they propagate cleanly and can never poison a cached `AliasGap`.
     let anonymous = |k: LibKey| super::anon::need_key(checker_of(k)) == k;
     let eval_alloc = r.store.work_alloc();
-    let mut more: blaze_own::Vec<(LibKey, u128, Option<tc::PNode>), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(eval_alloc);
-    let mut failed: blaze_own::Vec<(LibKey, Box<str>), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(eval_alloc);
+    let mut more: OwnedVec<'static, (LibKey, u128, Option<tc::PNode>)> = OwnedVec::new_in(eval_alloc);
+    let mut failed: OwnedVec<'static, (LibKey, Box<str>)> = OwnedVec::new_in(eval_alloc);
     let mut infra_err: Option<ConstFail> = None;
     for &o in asked.iter() {
         if o == c || r.store.maps.const_bits.contains_key(&o) || r.store.maps.anon_failed.contains_key(&o) {
@@ -3256,13 +3262,13 @@ fn eval_len_inner<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, c: LibKey)
         let got = consts.value(r, prepared, item).map(int_of);
         r.store.truncate_active_consts(active_before);
         match got {
-            Ok(Some(bits)) => more.push((o, bits, consts.body_prim_ty(item))),
-            Ok(None) => failed.push((o, Box::from("its value is not an integer of at most 16 bytes"))),
+            Ok(Some(bits)) => more.push_in((o, bits, consts.body_prim_ty(item))),
+            Ok(None) => failed.push_in((o, Box::from("its value is not an integer of at most 16 bytes"))),
             Err(e) if e.infra_head_error().is_some() => {
                 infra_err = Some(e);
                 break;
             }
-            Err(e) => failed.push((o, format!("{e}").into_boxed_str())),
+            Err(e) => failed.push_in((o, format!("{e}").into_boxed_str())),
         }
     }
     r.consts = Some((consts, prepared));
@@ -3315,7 +3321,7 @@ pub(super) fn make_all<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(r: &mu
 /// Makes the answer to `ImplsOf(trait_, shape)` from the one impl index (the same buckets the
 /// checker's questions fill) and returns the impls it holds; `None` when a candidate's header
 /// refused: the question then stays a gap, so the back half's asking it refuses by name.
-pub fn answer_impls<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,trait_: ItemKey, shape: tc::Shape) -> Option<blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>>> {
+pub fn answer_impls<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,trait_: ItemKey, shape: tc::Shape) -> Option<OwnedVec<'static, ItemKey>> {
     // Selection reads the trait's head too (`TraitDef`): made with its answer.
     if matches!(r.store.trait_defs.probe(trait_), super::heads::CacheHit::Unknown) {
         let want = super::fill::want_of_key(r.names, r.keys, trait_).ok()?;
@@ -3330,8 +3336,8 @@ pub fn answer_impls<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,trait_: I
         return None;
     }
     let slice = b.impls_of(trait_, shape)?;
-    let mut out = blaze_own::Vec::with_capacity_in(slice.len(), r.store.work_alloc());
-    out.extend_from_slice(slice);
+    let mut out = OwnedVec::with_capacity_in(slice.len(), r.store.work_alloc());
+    out.extend_from_slice_in(slice);
     Some(out)
 }
 
@@ -3384,18 +3390,18 @@ fn eval_where_const<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, cond: It
         pending.iter().position(|p| p.cond == cond && p.digest == digest).map(|idx| pending.remove_shift(idx))
     };
     let Some(req) = req else {
-        r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error);
+        r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error).map_err(|error| MakeFail::Buckets(Unfilled::Rows(error)))?;
         return Ok(());
     };
     if !r.store.fns.contains_key(&cond) {
-        let _ = r.store.ensure_where_const_head(r.names, r.keys, cond).map_err(MakeFail::Head)?;
+        r.store.ensure_where_const_head(r.names, r.keys, cond).map_err(MakeFail::Head)?;
     }
     if !r.store.fns.contains_key(&cond) {
-        r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error);
+        r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error).map_err(|error| MakeFail::Buckets(Unfilled::Rows(error)))?;
         return Ok(());
     }
     let Some((consts, prepared)) = r.consts.take() else {
-        r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error);
+        r.store.where_const_answers.insert((cond, digest), tc::ConstHolds::Error).map_err(|error| MakeFail::Buckets(Unfilled::Rows(error)))?;
         return Ok(());
     };
     let alloc = r.store.work_alloc();
@@ -3406,7 +3412,7 @@ fn eval_where_const<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, cond: It
         Some(_) | None => tc::ConstHolds::Error,
     };
     r.consts = Some((consts, prepared));
-    r.store.where_const_answers.insert((cond, digest), answer);
+    r.store.where_const_answers.insert((cond, digest), answer).map_err(|error| MakeFail::Buckets(Unfilled::Rows(error)))?;
     Ok(())
 }
 
@@ -3425,10 +3431,10 @@ fn resolve_inferred_outputs<'n, S: NamesSource<'n>>(
     const MOST_INFER_OUTPUTS: u32 = 256;
     let alloc = r.store.work_alloc();
     let base_caller = r.store.has_unresolved_inferred_output(caller).then_some(caller);
-    let mut stack: blaze_own::Vec<ItemKey, blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let mut stack: OwnedVec<'static, ItemKey> = OwnedVec::new_in(alloc);
     for &t in targets.iter().rev() {
-        if stack.scan_for(&t).is_none() {
-            stack.push(t);
+        if !stack.contains(&t) {
+            stack.push_in(t);
         }
     }
     let result = (|| -> Result<(), InferredErr> {
@@ -3440,9 +3446,9 @@ fn resolve_inferred_outputs<'n, S: NamesSource<'n>>(
             }
             r.store.inferring_output_stack.clear();
             if let Some(bc) = base_caller {
-                r.store.inferring_output_stack.push(bc);
+                r.store.inferring_output_stack.push_in(bc);
             }
-            r.store.inferring_output_stack.extend_from_slice(&stack);
+            r.store.inferring_output_stack.extend_from_slice_in(&stack);
             r.store.inferred_output_wanted = None;
             r.store.inferred_output_cycle = None;
             let Some(prepared) = r.prepared() else {
@@ -3483,10 +3489,10 @@ fn resolve_inferred_outputs<'n, S: NamesSource<'n>>(
                         return Err(InferredErr::Gap(Gap::InferredOutputCycle { owner: a, callee: b }));
                     }
                     if let Some(next) = r.store.inferred_output_wanted.take() {
-                        if base_caller == Some(next) || stack.scan_for(&next).is_some() {
+                        if base_caller == Some(next) || stack.contains(&next) {
                             return Err(InferredErr::Gap(Gap::InferredOutputCycle { owner: cur, callee: next }));
                         }
-                        stack.push(next);
+                        stack.push_in(next);
                         continue;
                     }
                     return Err(InferredErr::Fail(fail));
@@ -3626,8 +3632,8 @@ pub(super) fn trait_question<'n, S: NamesSource<'n>, H: ImplHeads<'n>>(names: S,
     // A negative impl is a candidate of its trait's questions (`Buckets::answer`): it
     // decides an auto trait's structural rule, and the solver matches it to no positive
     // goal; its refused header is the question's gap, never a wrong `yes`.
-    candidates.extend_from_slice(&b.negative_of(trait_, shape, home));
-    candidates.retain(|k| sight.sees(b.krate(*k)));
+    candidates.extend_from_slice_in(&b.negative_of(trait_, shape, home));
+    candidates.retain_mut(|k| sight.sees(b.krate(*k)));
     candidates.sort_unstable();
     candidates.dedup();
     if let Made::Later(why) = lower_heads(names, heads, b, &candidates, order)? {
@@ -3654,7 +3660,7 @@ pub(super) fn inherent_question<'n, S: NamesSource<'n>, H: ImplHeads<'n>>(names:
     // `impl Uint<{ <U1792>::LIMBS / 2 }> { fn concat .. }` made that very header
     // (census 7: "an array length names: Nested", 169 fns).
     let mut candidates = b.inherent_candidates(shape, home);
-    candidates.retain(|&k| super::member_names::may_declare(names, k, name));
+    candidates.retain_mut(|&mut k| super::member_names::may_declare(names, k, name));
     if let Made::Later(why) = lower_heads(names, heads, b, &candidates, order)? {
         return Ok(Made::Later(why));
     }
@@ -3766,7 +3772,8 @@ mod round_cap_tests {
 #[cfg(test)]
 mod replay_read_tests {
     use super::{ItemKey, Name, Question, merge_read_rows};
-    use blaze_own::{Soa, Vec, testing::heap};
+    use blaze_own::{Soa, testing::heap};
+    use crate::guarded::OwnedVec;
     use blaze_typeck::{ReadList, Shape};
 
     fn reads(rows: &[(Question, u64)]) -> ReadList<'static> {
@@ -3785,7 +3792,7 @@ mod replay_read_tests {
         let mut actual = reads(&[(q, direct_hash)]);
         let before = actual.rows.column::<0>().as_ptr();
         let alloc = heap().alloc();
-        let replayed = Vec::from_slice_in(&[(q, replayed_hash)], alloc);
+        let replayed = OwnedVec::from_slice_in(&[(q, replayed_hash)], alloc);
         merge_read_rows(&mut actual, replayed, alloc, |_, _| panic!("overlap must not replay side effects"))
             .expect("overlap merge");
         assert_eq!(before, actual.rows.column::<0>().as_ptr());
@@ -3803,21 +3810,21 @@ mod replay_read_tests {
         let replayed_hash = 99;
         let mut actual = reads(&[(trait_read, direct_hash)]);
         let alloc = heap().alloc();
-        let replayed = Vec::from_slice_in(
+        let replayed = OwnedVec::from_slice_in(
             &[(second_inherent, 50), (inherent, 40), (trait_read, replayed_hash), (second_trait, 30), (first, 10), (inherent, 40)],
             alloc,
         );
-        let mut events = Vec::new_in(alloc);
+        let mut events = OwnedVec::new_in(alloc);
         merge_read_rows(&mut actual, replayed, alloc, |q, sight| {
-            events.push((q, sight));
+            events.push_in((q, sight));
             Ok(())
         })
         .expect("partial-overlap merge");
-        assert_eq!(&*events, &[(first, false), (second_trait, true), (inherent, false), (second_inherent, false)]);
+        assert_eq!(events.as_slice(), &[(first, false), (second_trait, true), (inherent, false), (second_inherent, false)]);
         assert_eq!(actual, reads(&[(first, 10), (trait_read, direct_hash), (second_trait, 30), (inherent, 40), (second_inherent, 50)]));
 
         let mut disjoint = reads(&[(trait_read, 20)]);
-        let replayed = Vec::from_slice_in(&[(inherent, 40), (first, 10)], alloc);
+        let replayed = OwnedVec::from_slice_in(&[(inherent, 40), (first, 10)], alloc);
         merge_read_rows(&mut disjoint, replayed, alloc, |_, _| Ok(())).expect("disjoint merge");
         assert_eq!(disjoint, reads(&[(first, 10), (trait_read, 20), (inherent, 40)]));
     }

@@ -207,7 +207,7 @@ struct Row<'a> {
 }
 
 fn row(front: &dyn FrontEnd, key: ItemKey) -> Row<'_> {
-    let f = front.function(front.fn_index(key).expect("the caller reached the declaration"));
+    let f = front.function(front.fn_index(key).expect("the caller reached the declaration")).expect("indexed function row");
     Row {
         key: f.key,
         path: f.path,
@@ -241,7 +241,7 @@ fn with_programs<R: Send + 'static>(text: &'static str, inspect: impl for<'n> Fn
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("fixture names: {e}"));
         let whole = Front2Program::new(&names, frame, &files, a).unwrap_or_else(|e| panic!("whole program: {e}"));
-        let entry = whole.function(whole.entry().expect("the fixture exports main")).key;
+        let entry = whole.function(whole.entry().expect("the fixture exports main")).expect("indexed function row").key;
 
         let c = names.krate(0);
         let kept = keep(&names, frame, a);
@@ -600,8 +600,8 @@ pub extern "C" fn main() -> i32 {
                 assert!(whole.fn_index(key(other, symbol)).is_none(), "the other runtime is unreachable");
                 lazy.check_one(l.0).expect("check the selected runtime").expect("the definition has a body");
                 for front in [&whole as &dyn FrontEnd, &lazy as &dyn FrontEnd] {
-                    assert!(front.function(front.fn_index(decl).expect("declaration row")).body.is_none());
-                    let body = front.function(front.fn_index(expected).expect("selected definition row"));
+                    assert!(front.function(front.fn_index(decl).expect("declaration row")).expect("indexed function row").body.is_none());
+                    let body = front.function(front.fn_index(expected).expect("selected definition row")).expect("indexed function row");
                     assert!(body.body.is_some());
                     assert_eq!(body.key, expected, "{panic:?} {symbol}");
                     let lib = records.key_beginning(body.key.0.to_be_bytes()).expect("the definition row's library key");
@@ -750,7 +750,7 @@ fn check_site(decls: &str, main: &str, owner: &'static str, written: &'static st
         let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count() as u32;
         let col = 1 + prefix.rsplit('\n').next().unwrap().chars().count() as u32;
         let ident = owner.split_whitespace().last().expect("fixture owner name");
-        let mut owners = (0..whole.fn_count()).map(|i| whole.function(i))
+        let mut owners = (0..whole.fn_count()).map(|i| whole.function(i).expect("indexed function row"))
             .filter(|f| f.body.is_some() && f.path.rsplit("::").next() == Some(ident));
         let body = owners.next().unwrap_or_else(|| panic!("no live body for {owner}"));
         assert!(owners.next().is_none(), "ambiguous owner {owner}");
@@ -759,7 +759,7 @@ fn check_site(decls: &str, main: &str, owner: &'static str, written: &'static st
         }
         lazy.check_one(body.key).expect("check the caller").expect("the caller has a body");
         let site = |label: &str, front: &dyn FrontEnd| {
-            let row = front.function(front.fn_index(body.key).expect("owner row"));
+            let row = front.function(front.fn_index(body.key).expect("owner row")).expect("indexed function row");
             let exprs = &row.body.expect("live caller").0.exprs;
             let mut calls = exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
             let (i, _) = calls.next().expect("a direct call to tracked");
@@ -876,7 +876,7 @@ fn a_body_local_fn_is_named_by_its_enclosing_items_path() {
     let text = format!("{SITE_HEAD}fn outer() -> u8 {{\n    fn sample() -> u8 {{ 1 }}\n    sample()\n}}\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 {{ outer() as i32 }}");
     let text: &'static str = Box::leak(text.into_boxed_str());
     with_programs(text, |names, whole, lazy| {
-        let local = (0..whole.fn_count()).map(|i| whole.function(i)).find(|f| f.path.rsplit("::").next() == Some("sample")).expect("the local fn's row in the whole program");
+        let local = (0..whole.fn_count()).map(|i| whole.function(i).expect("indexed function row")).find(|f| f.path.rsplit("::").next() == Some("sample")).expect("the local fn's row in the whole program");
         let key = local.key;
         assert_eq!(lazy.item_named(key), None, "control: no local row before its enclosing body is checked");
         let (outer, _, _) = names.items(0).find(|&(k, _, _)| names.name_of(k) == Some("outer") && names.kind_of_item(k) == Some(blaze_surface::ItemKind::Function)).expect("outer");
@@ -1070,7 +1070,7 @@ mod inner {
 
         let check_row = |front: &dyn FrontEnd, key, want_kind, want_sym: &str| {
             let idx = front.fn_index(key).expect("tabled fn");
-            let f = front.function(idx);
+            let f = front.function(idx).expect("indexed function row");
             assert_eq!((f.kind, f.symbol), (want_kind, want_sym));
         };
         check_row(&whole, decl_nm, FnKind::Free, "");
@@ -1264,7 +1264,7 @@ pub unsafe extern "C" fn matched_rt(x: i32) -> i32 { x + 50 }
 
         let check_row = |front: &dyn FrontEnd, key, want_kind, want_sym: &str| {
             let idx = front.fn_index(key).expect("tabled fn");
-            let f = front.function(idx);
+            let f = front.function(idx).expect("indexed function row");
             assert_eq!((f.kind, f.symbol), (want_kind, want_sym));
         };
         // Module-level wasm_import_module (both mismatched and identical arity) stay Foreign.
@@ -1717,16 +1717,16 @@ pub extern "C" fn __rust_enable_lse() {}
             let def = checker_of(cb_wrapper(sym));
             assert_eq!(whole.resolve(wi, decl, List::EMPTY, &mut ground).expect(sym), (def, List::EMPTY), "whole must bind `{sym}` to compiler_builtins");
             assert_eq!(lazy.resolve(li, decl, List::EMPTY, &mut ground).expect(sym), (def, List::EMPTY), "lazy must bind `{sym}` to compiler_builtins");
-            let wf = whole.function(whole.fn_index(decl).expect(sym));
-            let lf = lazy.function(lazy.fn_index(decl).expect(sym));
+            let wf = whole.function(whole.fn_index(decl).expect(sym)).expect("indexed function row");
+            let lf = lazy.function(lazy.fn_index(decl).expect(sym)).expect("indexed function row");
             assert_eq!((wf.kind, wf.symbol), (FnKind::Free, ""), "whole `{sym}` must be FnKind::Free");
             assert_eq!((lf.kind, lf.symbol), (FnKind::Free, ""), "lazy `{sym}` must be FnKind::Free");
         }
         // Negative controls: standard C99 libm fallbacks (`fma`, `roundeven`) and non-cb weak stay Foreign!
         for sym in ["fma", "roundeven", "__non_cb_weak_rt"] {
             let decl = checker_of(lib(0, sym));
-            let wf = whole.function(whole.fn_index(decl).expect(sym));
-            let lf = lazy.function(lazy.fn_index(decl).expect(sym));
+            let wf = whole.function(whole.fn_index(decl).expect(sym)).expect("indexed function row");
+            let lf = lazy.function(lazy.fn_index(decl).expect(sym)).expect("indexed function row");
             assert_eq!((wf.kind, wf.symbol), (FnKind::Foreign, sym), "whole control `{sym}` must stay FnKind::Foreign");
             assert_eq!((lf.kind, lf.symbol), (FnKind::Foreign, sym), "lazy control `{sym}` must stay FnKind::Foreign");
         }

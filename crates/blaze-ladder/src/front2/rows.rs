@@ -38,8 +38,23 @@ use std::alloc::Global;
 use blaze_hash::cap::Map;
 use blaze_own::{DropWith, Erased, LinearGuard, SharedSegs};
 
-/// The most rows one table holds (rule 18): a table past it stops naming it.
+/// Maximum number of published rows, including replacements.
 const MOST_ROWS: usize = 1 << 22;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowsError {
+    Full { max: usize },
+    ReentrantInsert,
+}
+
+impl core::fmt::Display for RowsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Full { max } => write!(f, "a heads store's table is past its {max} rows (front2 rows.rs `MOST_ROWS`)"),
+            Self::ReentrantInsert => f.write_str("a heads store's table was filed while another insert into it was filing (front2 rows.rs)"),
+        }
+    }
+}
 
 type RowIndex<K, A> = LinearGuard<(Map<K, u32>, A), fn((Map<K, u32>, A))>;
 
@@ -67,7 +82,7 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
     }
 
     fn row(&self, i: u32) -> Option<&(K, V)> {
-        self.rows.get(i as usize)
+        self.rows.get(usize::try_from(i).ok()?)
     }
 
     /// The live row of `k`.
@@ -82,36 +97,36 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
 
     /// Files `v` as `k`'s row: a new row, so every reference to the row it replaces (returned)
     /// still reads what it read.
-    pub fn insert(&self, k: K, v: V) -> Option<&V> {
+    pub fn insert(&self, k: K, v: V) -> Result<Option<&V>, RowsError> {
+        // Acquire the index before publishing, including during a reentrant hash callback.
+        let mut index = self.at.try_borrow_mut().map_err(|_| RowsError::ReentrantInsert)?;
         let filed = self.rows.len();
         let i = match u32::try_from(filed) {
             Ok(i) if filed < MOST_ROWS => i,
-            Ok(_) | Err(_) => {
-                panic!("a heads store's table is past its {MOST_ROWS} rows (front2 rows.rs `MOST_ROWS`)");
-            }
+            Ok(_) | Err(_) => return Err(RowsError::Full { max: MOST_ROWS }),
         };
-        // The one appender: every insert takes it and drops it before returning, and the table
-        // is not `Sync`, so another is never out here.
-        let Some(mut appender) = self.rows.appender() else {
-            panic!("a heads store's table was filed while another insert into it was filing (front2 rows.rs)");
-        };
-        // As the sole appender, we publish exactly at the checked index above.
+        let mut appender = self.rows.appender().ok_or(RowsError::ReentrantInsert)?;
         appender.push((k, v));
         drop(appender);
-        let mut index = self.at.borrow_mut();
         let (at, storage) = &mut **index;
         let erased = Erased::new(&*storage);
-        let old = with alloc = erased.handle() { at.insert(k, i) }?;
-        self.row(old).map(|(_, v)| v)
+        let old = with alloc = erased.handle() { at.insert(k, i) };
+        Ok(old.and_then(|old| self.row(old)).map(|(_, v)| v))
     }
 
-    /// Files `v` as `k`'s row unless `k` has one already, which stays (a map's
-    /// `entry(k).or_insert(v)`); returns the live row.
-    pub fn insert_absent(&self, k: K, v: V) -> Option<&V> {
-        if !self.contains_key(&k) {
-            self.insert(k, v);
+    /// File only a missing key and return its live row.
+    pub fn insert_absent(&self, k: K, v: V) -> Result<Option<&V>, RowsError> {
+        let current = self.live_index(&k)?;
+        if let Some(i) = current {
+            return Ok(self.row(i).map(|(_, v)| v));
         }
-        self.get(&k)
+        self.insert(k, v)?;
+        Ok(self.get(&k))
+    }
+
+    fn live_index(&self, k: &K) -> Result<Option<u32>, RowsError> {
+        let index = self.at.try_borrow().map_err(|_| RowsError::ReentrantInsert)?;
+        Ok(index.0.get(k).copied())
     }
 
     /// Takes `k` out of the index: its row stays where it is (an answer may hold it), and is
@@ -123,10 +138,10 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
 
     /// Temporarily overrides `k`'s live row with `v`, returning the previous row index so
     /// [`Self::restore_override`] can restore `k` to its original row without copying it.
-    pub fn push_override(&self, k: K, v: V) -> Option<u32> {
-        let prev = self.at.borrow().0.get(&k).copied();
-        let _ = self.insert(k, v);
-        prev
+    pub fn push_override(&self, k: K, v: V) -> Result<Option<u32>, RowsError> {
+        let prev = self.live_index(&k)?;
+        self.insert(k, v)?;
+        Ok(prev)
     }
 
     /// Restores `k`'s live index to `prev` (removing `k` if `prev` is `None`).
@@ -160,7 +175,7 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
         (0..filed).filter_map(move |i| {
             let (k, v) = self.rows.get(i)?;
             let &live = self.at.borrow().0.get(k)?;
-            (live as usize == i).then_some((k, v))
+            (usize::try_from(live) == Ok(i)).then_some((k, v))
         })
     }
 
@@ -183,19 +198,6 @@ impl<K: Copy + Eq + Hash, V, A: Allocator + Copy> Rows<K, V, A> {
             with alloc = erased.handle() {
                 at.shrink_to(64);
             }
-        }
-    }
-}
-
-/// `rows[&k]`, as a map's: the caller has checked `k` is filed; a key that is not stops naming it.
-impl<K: Copy + Eq + Hash + core::fmt::Debug, V, A: Allocator + Copy> core::ops::Index<&K> for Rows<K, V, A> {
-    type Output = V;
-
-    #[track_caller]
-    fn index(&self, k: &K) -> &V {
-        match self.get(k) {
-            Some(v) => v,
-            None => panic!("no row is filed for {k:?}"),
         }
     }
 }
@@ -458,7 +460,7 @@ mod tests {
         }
         // (b) Dense and unique: the k-th type made is `PTy(k + 1)`, after `()`.
         for (k, &(t, _)) in made.0.iter().enumerate() {
-            assert_eq!(t.0 as usize, k + 1, "ids dense and unique");
+            assert_eq!(usize::try_from(t.0), Ok(k + 1), "ids dense and unique");
         }
         let fresh = stable.view();
         let owned_view = owned.view();
@@ -490,6 +492,18 @@ mod tests {
         assert!(matches!(snapshot.list(made.0[0].1), Err(CheckError::Malformed(Malformed::List { .. }))), "a late list past a snapshot is refused");
     }
 
+    #[test]
+    fn reentrant_insert_preserves_live_row() {
+        let rows = Rows::new_in(blaze_own::testing::heap().alloc());
+        assert_eq!(rows.insert(1, 10), Ok(None));
+        let appender = rows.rows.appender().expect("exclusive appender");
+        assert_eq!(rows.push_override(1, 20), Err(RowsError::ReentrantInsert));
+        assert_eq!(rows.insert_absent(2, 30), Err(RowsError::ReentrantInsert));
+        drop(appender);
+        assert_eq!(rows.get(&1), Some(&10));
+        assert_eq!(rows.len(), 1);
+    }
+
     /// A row read before many more are filed (past the first commit, and past the index map's
     /// growth), replaced and removed, is still at its address with its value: the property the
     /// on-the-spot head rests on. The control: the same through a `Vec` moves the row.
@@ -498,19 +512,19 @@ mod tests {
         let g = blaze_own::testing::heap().alloc();
         let rows = Rows::new_in(g);
         with alloc = g {
-            rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc));
+            rows.insert(1u64, Covariant::new(Vec::from_slice(&[7u64, 8, 9]), alloc)).expect("file row");
         }
         let held = rows.get(&1).expect("filed");
         let at = held as *const _ as usize;
         let data = held.as_ptr() as usize;
         for k in 2..100_000u64 {
             with alloc = g {
-                rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc));
+                rows.insert(k, Covariant::new(Vec::from_slice(&[k]), alloc)).expect("file row");
             }
         }
         let replaced = with alloc = g {
             rows.insert(1, Covariant::new(Vec::from_slice(&[1u64]), alloc))
-        }.expect("the old row");
+        }.expect("replace row").expect("the old row");
         assert_eq!(replaced as *const _ as usize, at);
         assert_eq!(rows.get(&1).map(|v| &v[..]), Some(&[1u64][..]));
         assert!(rows.remove(&5).is_some());

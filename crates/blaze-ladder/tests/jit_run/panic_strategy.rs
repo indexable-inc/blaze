@@ -227,7 +227,7 @@ fn tabled_runtime(panic: Panic) -> String {
         .flat_map(|krate| names.items(krate))
         .map(|(lib, _, _)| lib)
         .filter(|&lib| names.item_text(lib).is_some_and(|item| item.name == Some(START_PANIC)))
-        .filter(|&lib| program.fn_index(checker_of(lib)).is_some_and(|i| program.function(i).body.is_some()))
+        .filter(|&lib| program.fn_index(checker_of(lib)).and_then(|i| program.function(i)).is_some_and(|f| f.body.is_some()))
         .collect();
     assert_eq!(defined.len(), 1, "one runtime entry tabled with its body: {defined:?}");
     let krate = names.crate_of(defined[0]).expect("the tabled runtime definition's crate");

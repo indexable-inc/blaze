@@ -362,7 +362,7 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
                     refused = refused.or(Some(g));
                 }
             }
-            here = body.parents.get(h as usize).copied().flatten();
+            here = usize::try_from(h).ok().and_then(|i| body.parents.get(i)).copied().flatten();
         }
         refused
     }
@@ -453,7 +453,7 @@ fn collect<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey
                     continue;
                 }
                 Some(p) if p < s => {
-                    if let Some(&a) = answer.0.as_slice().get(p as usize) {
+                    if let Some(&a) = usize::try_from(p).ok().and_then(|i| answer.0.as_slice().get(i)) {
                         answer.0.push(a);
                         continue;
                     }
@@ -467,13 +467,13 @@ fn collect<'n, S: NamesSource<'n>>(names: S, locals: &Locals<'n>, owner: ItemKey
         let mut here = Some(s);
         for _ in 0..=blocks {
             let Some(h) = here else { break };
-            let Some(&(a, e, r)) = own.0.as_slice().get(h as usize) else { break };
+            let Some(&(a, e, r)) = usize::try_from(h).ok().and_then(|i| own.0.as_slice().get(i)) else { break };
             let Some(keys) = own_keys.as_slice().get(a..e) else { break };
             list.extend_from_slice(keys);
             if refused.is_none() {
                 refused = r;
             }
-            here = b.parents.get(h as usize).copied().flatten();
+            here = usize::try_from(h).ok().and_then(|i| b.parents.get(i)).copied().flatten();
         }
         let a = match refused.or(base_refused) {
             Some(g) => Some(At::Refused(g)),

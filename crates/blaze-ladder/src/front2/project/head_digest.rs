@@ -269,7 +269,8 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
 /// the head means (head_record.rs form 10), so an edit of a lifetime bound alone moves it.
 pub fn want_digest_in<'n, N: crate::front2::source::NamesSource<'n>>(names: N, keys: &crate::front2::keys::Keys, store: &mut crate::front2::heads::Store<'n>, want: Want, alloc: Alloc<'_>) -> Result<ContentId, HeadDigestError> {
     let heads = want_heads(store, want, alloc);
-    store.make_lives(names, keys, &heads);
+    store.make_lives(names, keys, &heads)
+        .map_err(|error| HeadDigestError::Ensure { want, error: HeadError::rows(want, error) })?;
     let store: &crate::front2::heads::Store<'n> = store;
     let mut digests = Covariant::new(Vec::new(), alloc);
     for at in heads.iter().copied() {
@@ -289,7 +290,7 @@ pub fn want_digest_in<'n, N: crate::front2::source::NamesSource<'n>>(names: N, k
 /// formula a `Signature`'s out and a frozen head's meaning (front2/tables/head.rs) share.
 pub fn digest_of_heads(count: usize, digests: impl IntoIterator<Item = ContentId>) -> ContentId {
     let mut h = Hasher::new(WANT_DOMAIN);
-    h.update(&(count as u64).to_le_bytes());
+    h.update(&blaze_own::blaze_int::Cast::<usize, u64>::widen(count).to_le_bytes());
     for d in digests {
         h.update(&d.0);
     }
@@ -496,7 +497,8 @@ fn verify_opaque_origins<'n, N: NamesSource<'n>>(
     let mut previous = None;
     for &(key, origin, _) in origins.iter() {
         if previous != Some(key) && !store.opaques.contains_key(&key) {
-            store.opaques.insert(key, (origin.owner, origin.index));
+            store.opaques.insert(key, (origin.owner, origin.index))
+                .map_err(|error| FreezeError::failed(FreezeFailure::Head { want, error: HeadError::rows(want, error) }))?;
         }
         previous = Some(key);
     }

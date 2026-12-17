@@ -23,7 +23,7 @@ use std::vec::Vec;
 
 use blaze_build::FmtPiece;
 use blaze_zir::body::{Expr as LExpr, FmtPiece as LPiece, ZirBodyView};
-use blaze_own::{Alloc, FixedVec};
+use blaze_own::Alloc;
 use blaze_typeck::ExprId;
 
 use super::body::Body;
@@ -76,7 +76,7 @@ pub(crate) const FMT_TRAITS: usize = 10;
 /// [`blaze_typeck::FmtTrait`]'s order: what the builder will call an `rt::Argument`
 /// constructor for. A use list outside the column is the checker's `Malformed` refusal (such a
 /// body never checked), so it is not read here.
-pub(crate) fn placeholder_traits(body: &Body<'_>) -> FixedVec<blaze_typeck::FmtTrait, FMT_TRAITS> {
+pub(crate) fn placeholder_traits(body: &Body<'_>) -> impl Iterator<Item = blaze_typeck::FmtTrait> {
     use blaze_typeck::FmtTrait;
     const ALL: [FmtTrait; FMT_TRAITS] = [
         FmtTrait::Display,
@@ -94,7 +94,7 @@ pub(crate) fn placeholder_traits(body: &Body<'_>) -> FixedVec<blaze_typeck::FmtT
     let mut seen = [false; ALL.len()];
     for x in view.exprs.iter() {
         let blaze_typeck::Expr::FormatArgs { uses, .. } = *x else { continue };
-        let (start, len) = (uses.start as usize, uses.len as usize);
+        let (Ok(start), Ok(len)) = (usize::try_from(uses.start), usize::try_from(uses.len)) else { continue };
         let Some(list) = view.fmt_uses.get(start..start.saturating_add(len)) else { continue };
         for u in list {
             if let Some(slot) = ALL.iter().position(|&t| t == u.trait_).and_then(|i| seen.get_mut(i)) {
@@ -102,10 +102,7 @@ pub(crate) fn placeholder_traits(body: &Body<'_>) -> FixedVec<blaze_typeck::FmtT
             }
         }
     }
-    let mut out = FixedVec::new();
-    // Each of the `FMT_TRAITS` traits at most once: the capacity is never passed.
-    let _ = out.try_extend(ALL.iter().zip(seen).filter(|(_, s)| *s).map(|(&t, _)| t));
-    out
+    ALL.into_iter().zip(seen).filter_map(|(kind, used)| used.then_some(kind))
 }
 
 /// Why core's `rt::Argument` constructor for a placeholder was not found (rule 19: each names

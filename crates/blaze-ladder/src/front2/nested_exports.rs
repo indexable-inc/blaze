@@ -69,21 +69,12 @@ use super::source::NamesSource;
 use crate::front_words::HOSTED_START;
 use crate::guarded::Covariant;
 
-/// The `n`th hex digit of `k`, most significant first.
-fn hex_digit(k: u128, n: usize) -> u8 {
-    let d = ((k >> (124 - 4 * n)) & 0xf) as u8;
-    if d < 10 { b'0' + d } else { b'a' + d - 10 }
-}
-
 /// The key every local item of a body is derived under: from the body's item `item` (a
 /// member's body: its container) and the body's checker key `owner` (a member's body is not
 /// its container's). THE derivation of locals.rs `Locals::keep`.
 pub(super) fn body_key(crate_key: CrateItemKey, item: LibKey, owner: ItemKey) -> LibKey {
     let mut hex = [0u8; 32];
-    for (n, b) in hex.iter_mut().enumerate() {
-        *b = hex_digit(owner.0, n);
-    }
-    let name = core::str::from_utf8(&hex).unwrap_or("");
+    let name = blaze_hex::encode_array_str(&owner.0.to_be_bytes(), &mut hex);
     blaze_scope::task::key_of(crate_key, item, "Body", name, 0)
 }
 
@@ -104,7 +95,7 @@ fn mentions(text: &str) -> bool {
 
 /// `r` of `text`; `None` past its end or across a character.
 fn cut(text: &str, r: Range) -> Option<&str> {
-    text.get(r.start as usize..r.end as usize)
+    text.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
 }
 
 /// A plain string literal's contents; an escape or a raw string is refused by the caller (no
@@ -357,7 +348,7 @@ fn walk_in<'a, 'c>(
 
 impl<'a> Walk<'a> {
     fn encloser(&self, i: u32, alloc: Alloc<'a>) -> Result<Encloser<'a>, NestedRefusal<'a>> {
-        self.bodies.as_slice().get(i as usize).copied().ok_or_else(|| NestedRefusal::Attr {
+        usize::try_from(i).ok().and_then(|index| self.bodies.as_slice().get(index)).copied().ok_or_else(|| NestedRefusal::Attr {
             path: Covariant::new(String::new(), alloc),
             why: "an encloser outside the walk's body list",
         })
@@ -520,7 +511,7 @@ impl<'a, 'c> Walker<'a, 'c> {
             let index = u32::try_from(i).map_err(|_| NestedRefusal::Alloc)?;
             with alloc = alloc { order.try_push(index) }.map_err(|_| NestedRefusal::Alloc)?;
         }
-        order.sort_unstable_by_key(|&i| nested.items.as_slice().get(i as usize).map(|it| (it.block, it.range.start)));
+        order.sort_unstable_by_key(|&i| usize::try_from(i).ok().and_then(|index| nested.items.as_slice().get(index)).map(|it| (it.block, it.range.start)));
         // One counter per local key prefix, shared by Rust items and foreign declarations.
         let mut counts = Covariant::new(blaze_hash::cap::Map::new(), alloc);
         let mut next_ordinal = |kind: LocalKind, name: &'a str| -> Result<u32, NestedRefusal<'a>> {
@@ -532,11 +523,11 @@ impl<'a, 'c> Walker<'a, 'c> {
         };
         let first_call = nested.calls.iter().filter(|c| !c.expr).map(|c| (c.block, c.range.start)).min();
         for &i in order.iter() {
-            let item = nested.items.as_slice().get(i as usize)
+            let item = usize::try_from(i).ok().and_then(|index| nested.items.as_slice().get(index))
                 .ok_or_else(|| self.refuse(at, "", Bad::Attr("an item outside the nested item list")))?;
             let after_call = first_call.is_some_and(|call| call < (item.block, item.range.start));
             let Some(item_text) = cut(b.text, item.range) else { return Err(self.refuse(at, "", Bad::Attr("a block item outside its body"))) };
-            let in_written = written.as_ref().is_some_and(|w| w.get(item.block as usize).copied().flatten().is_some());
+            let in_written = written.as_ref().is_some_and(|w| usize::try_from(item.block).ok().and_then(|index| w.get(index)).copied().flatten().is_some());
             match item.kind {
                 NestedKind::Fn | NestedKind::Static | NestedKind::Const => {
                     let (kind, form) = if item.kind == NestedKind::Fn {

@@ -353,6 +353,7 @@ impl ConstFail {
             Self::Body { error, .. } => body_infra_head_error(error),
             Self::Check { error, .. } => check_infra_head_error(error),
             Self::Spelling { why, .. } => why_infra_head_error(why),
+            Self::QPathKey { clash, .. } if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(super::heads::HeadError::key(clash.clone())),
             Self::Diag { .. } | Self::Literal { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..)
             | Self::Steps { .. } | Self::Nested { .. } | Self::NotUsize { .. } | Self::TooManyLengths { .. } | Self::AdtRow { .. }
             | Self::TraitConstNoSelf { .. } | Self::NoImplConst { .. } | Self::NoTraitConst { .. } | Self::QPathType { .. }
@@ -417,6 +418,7 @@ impl core::fmt::Display for ConstFail {
             ConstFail::QPathType { constant } => write!(f, "the trait's constant {constant:?}: a qualified path in a head has a value only at `bool`, `char` or an integer type of at most 16 bytes"),
             ConstFail::QPathCycle { need } => write!(f, "the qualified constant {need:?} needs itself: an impl header of its own selection writes it"),
             ConstFail::QPathDepth { need, most } => write!(f, "the qualified constant {need:?}: more than {most} are answered inside one another"),
+            ConstFail::QPathKey { need, clash } if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => write!(f, "the qualified constant {need:?}: {clash}"),
             ConstFail::QPathKey { need, clash } => write!(f, "the qualified constant {need:?}: two origins under one checker key: {clash:?}"),
             ConstFail::NotConstBlock { owner, block } => write!(f, "fn {owner:?}: expression {} of its body as the evaluator lowered it is not a `const {{ .. }}` block", block.0),
             ConstFail::NotPromoted { owner, borrow } => write!(f, "fn {owner:?}: expression {} of its body as the evaluator lowered and checked it is not a promoted borrow (`&operand` in `Checked::promoted`)", borrow.0),
@@ -479,6 +481,7 @@ pub(super) fn head_infra_error(error: &super::heads::HeadError) -> Option<super:
         HeadError::Cfg(k) => Some(HeadError::Cfg(*k)),
         HeadError::Filed { location, what } => Some(HeadError::filed(location.0, location.1, what)),
         HeadError::Item(_, why) => why_infra_head_error(why),
+        HeadError::Key(clash) if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(HeadError::Key(clash.clone())),
         HeadError::NotAHead(..) | HeadError::Cycle(..) | HeadError::NeedMade { .. } | HeadError::Key(..) | HeadError::Seed { .. } => None,
     }
 }
@@ -1035,7 +1038,7 @@ impl<'n, S: NamesSource<'n>> LayoutFacts for ConstsWorld<'_, '_, 'n, S> {
     /// `FrontEnd::discriminant`). Never `Err`: that names a constant's record to make, and no
     /// record is owed here (the row holds the values; the layout asks only after `adt`).
     fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, LayoutMissing> {
-        Ok(self.store.adts.get(&key).and_then(|a| a.discrs.get(variant as usize)).copied())
+        Ok(self.store.adts.get(&key).and_then(|a| usize::try_from(variant).ok().and_then(|i| a.discrs.as_slice().get(i))).copied())
     }
 
     /// From the ADT's row (heads.rs `AdtRow::valid`), as the run path answers (program.rs
@@ -1796,7 +1799,7 @@ impl<'n> Consts<'n> {
         }
         let item = super::keys::checker_of(c);
         let anonymous = super::anon::need_key(item) == c;
-        super::anon::file_asked(&mut *r.store, &mut *r.keys).map_err(|e| ConstFail::Eval(format!("constant {item:?}: {e}").into_boxed_str()))?;
+        super::anon::file_asked(&mut *r.store, &mut *r.keys).map_err(|e| e.into_const_fail(c))?;
         let (bits, prim_ty) = match self.value_key(r, prepared, item, Root::Plain, None, None) {
             Ok(key) => {
                 let row = self.record_by_key(key).ok_or(ConstFail::MissingRecord { item, key })?;

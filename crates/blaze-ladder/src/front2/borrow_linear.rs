@@ -118,7 +118,7 @@ impl<'a> Summaries<'a> {
 
     fn node(&self, k: tc::ItemKey) -> Option<&Node> {
         let i = self.index.binary_search_by_key(&k, |&(x, _)| x).ok()?;
-        self.nodes.as_slice().get(self.index.as_slice().get(i)?.1 as usize)
+        self.nodes.as_slice().get(blaze_own::blaze_int::idx(self.index.as_slice().get(i)?.1))
     }
 
     fn variant(&self, k: tc::ItemKey, v: u32) -> Option<(u32, u32)> {
@@ -126,15 +126,15 @@ impl<'a> Summaries<'a> {
         if v >= n {
             return None;
         }
-        self.variants.as_slice().get(start.checked_add(v)? as usize).copied()
+        self.variants.as_slice().get(blaze_own::blaze_int::idx(start.checked_add(v)?)).copied()
     }
 
     fn drop_with_for(&self, shape: tc::Shape) -> &[ImplPattern] {
         match self.drop_with_impls.binary_search_by_key(&shape, |&(sh, _, _)| sh) {
             Ok(i) => {
                 let Some(&(_, start, len)) = self.drop_with_impls.as_slice().get(i) else { return &[] };
-                let s = start as usize;
-                let e = s.saturating_add(len as usize);
+                let s = blaze_own::blaze_int::idx(start);
+                let e = s.saturating_add(blaze_own::blaze_int::idx(len));
                 self.drop_with_patterns.as_slice().get(s..e).unwrap_or(&[])
             }
             Err(_) => &[],
@@ -431,9 +431,9 @@ impl LinearView<'_, '_> {
                 }
                 subst_args.0.extend_from_slice(list);
                 let mut saw_linear = false;
-                let result = alternatives(v_count as usize, used, |v, branch| with alloc = alloc {
-                    let &(f_start, f_count) = self.s.variants.as_slice().get((v_start as usize).checked_add(v)?)?;
-                    let fields = self.s.fields.as_slice().get(f_start as usize..f_start.checked_add(f_count)? as usize)?;
+                let result = alternatives(blaze_own::blaze_int::idx(v_count), used, |v, branch| with alloc = alloc {
+                    let &(f_start, f_count) = self.s.variants.as_slice().get(blaze_own::blaze_int::idx(v_start).checked_add(v)?)?;
+                    let fields = self.s.fields.as_slice().get(blaze_own::blaze_int::idx(f_start)..blaze_own::blaze_int::idx(f_start.checked_add(f_count)?))?;
                     for &(raw_fty, f_holds) in fields {
                         if f_holds.fixed & HOLDS_LINEAR == 0 && f_holds.args == 0 {
                             continue;
@@ -480,7 +480,7 @@ impl LinearFacts for LinearView<'_, '_> {
         if field >= n {
             return None;
         }
-        self.s.fields.as_slice().get(start.checked_add(field)? as usize).map(|&(_, h)| h)
+        self.s.fields.as_slice().get(blaze_own::blaze_int::idx(start.checked_add(field)?)).map(|&(_, h)| h)
     }
 
     fn field_count(&self, adt: tc::ItemKey, variant: u32) -> Option<u32> {
@@ -582,7 +582,7 @@ fn adts_in(
     stack.push(t);
     while let Some(t) = stack.pop() {
         *steps += 1;
-        if *steps > MOST_STEPS as usize {
+        if *steps > blaze_own::blaze_int::idx(MOST_STEPS) {
             return Err(());
         }
         match payload(tys, t, through)? {
@@ -895,7 +895,7 @@ impl<'a> Gather<'a> {
         while let Some(&key) = self.keys.as_slice().get(self.cursor) {
             let soft = self.cursor >= self.soft_from;
             self.cursor += 1;
-            if self.keys.len() > MOST_ADTS as usize {
+            if self.keys.len() > blaze_own::blaze_int::idx(MOST_ADTS) {
                 if soft {
                     self.keys.truncate(self.cursor - 1);
                     break;
@@ -939,7 +939,7 @@ impl<'a> Gather<'a> {
             let start = u32::try_from(s.variants.len()).map_err(|_| bound)?;
             let field_start = s.fields.len();
             for v in row.variants.iter() {
-                let Some(fs) = row.fields.get(v.fields.range()) else {
+                let Some(fs) = row.fields.as_slice().get(v.fields.range()) else {
                     return Err(FactUnread::Malformed { item: key, what: "a variant's fields, past the ADT's field rows (the linearity summaries)" });
                 };
                 let offset = u32::try_from(s.fields.len()).map_err(|_| bound)?;
@@ -994,7 +994,7 @@ impl<'a> Gather<'a> {
         let mut rounds = 0usize;
         loop {
             rounds += 1;
-            if rounds > MOST_ROUNDS as usize {
+            if rounds > blaze_own::blaze_int::idx(MOST_ROUNDS) {
                 return Err(FactUnread::Bound { item: self.owner, what: "the rounds of the linearity summaries' fixed point", most: MOST_ROUNDS });
             }
             let mut changed = false;
@@ -1013,9 +1013,9 @@ impl<'a> Gather<'a> {
                 // `LinearUngathered`), and the nodes that hold it lose theirs next round.
                 let mut here_unknown = false;
                 for v in vs..vs + vn {
-                    let &(fs, fnn) = s.variants.as_slice().get(v as usize).ok_or(missing)?;
+                    let &(fs, fnn) = s.variants.as_slice().get(blaze_own::blaze_int::idx(v)).ok_or(missing)?;
                     for f in fs..fs + fnn {
-                        let &(t, old) = s.fields.as_slice().get(f as usize).ok_or(missing)?;
+                        let &(t, old) = s.fields.as_slice().get(blaze_own::blaze_int::idx(f)).ok_or(missing)?;
                         let Ok(mut h) = ty_holds(s, tys, t, 0) else {
                             here_unknown = true;
                             break;
@@ -1028,7 +1028,7 @@ impl<'a> Gather<'a> {
                         }
                         let new = old.union(h);
                         if new != old {
-                            s.fields.as_mut_slice().get_mut(f as usize).ok_or(missing)?.1 = new;
+                            s.fields.as_mut_slice().get_mut(blaze_own::blaze_int::idx(f)).ok_or(missing)?.1 = new;
                             changed = true;
                         }
                         whole = whole.union(new);
@@ -1102,9 +1102,9 @@ fn show_marked<'n, 'a, S: NamesSource<'n>>(w: &mut (dyn core::fmt::Write + '_), 
             write!(w, ", #[blaze::holds] (its type arguments)")?;
         }
         for v in vs..vs + vn {
-            let &(fs, fnn) = s.variants.as_slice().get(v as usize).ok_or(core::fmt::Error)?;
+            let &(fs, fnn) = s.variants.as_slice().get(blaze_own::blaze_int::idx(v)).ok_or(core::fmt::Error)?;
             for f in fs..fs + fnn {
-                let &(t, h) = s.fields.as_slice().get(f as usize).ok_or(core::fmt::Error)?;
+                let &(t, h) = s.fields.as_slice().get(blaze_own::blaze_int::idx(f)).ok_or(core::fmt::Error)?;
                 if h == Holds::default() {
                     continue;
                 }
@@ -1146,16 +1146,16 @@ fn file_reads(s: &Summaries<'_>, reads: &mut Vec<Read>) -> Result<(), FactUnread
             continue;
         };
         let mut h = StableHasher::new(LINEAR_DOMAIN);
-        h.tag(n.adt.mark as u8);
+        h.tag(match n.adt.mark { Mark::None => 0, Mark::Linear => 1, Mark::MustHandle => 2 });
         h.tag(u8::from(n.adt.drop_boundary));
         h.tag(u8::from(n.adt.boxed) | u8::from(n.adt.holder) << 1 | u8::from(n.inert) << 2 | u8::from(n.adt.is_enum) << 3);
         holds_digest(&mut h, n.adt.holds);
         h.u32(vn);
         let missing = FactUnread::Malformed { item: n.key, what: "a missing row in a linearity digest" };
-        let variants = s.variants.as_slice().get(vs as usize..(vs + vn) as usize).ok_or(missing)?;
+        let variants = s.variants.as_slice().get(blaze_own::blaze_int::idx(vs)..blaze_own::blaze_int::idx(vs.checked_add(vn).ok_or(missing)?)).ok_or(missing)?;
         for &(fs, fnn) in variants {
             h.u32(fnn);
-            let fields = s.fields.as_slice().get(fs as usize..(fs + fnn) as usize).ok_or(missing)?;
+            let fields = s.fields.as_slice().get(blaze_own::blaze_int::idx(fs)..blaze_own::blaze_int::idx(fs.checked_add(fnn).ok_or(missing)?)).ok_or(missing)?;
             for &(_, holds) in fields {
                 holds_digest(&mut h, holds);
             }
@@ -1201,7 +1201,7 @@ fn owned_or_mut_params(
     let mut steps = 0usize;
     while let Some(cur) = stack.pop() {
         steps += 1;
-        if steps > MOST_STEPS as usize {
+        if steps > blaze_own::blaze_int::idx(MOST_STEPS) {
             return u64::MAX;
         }
         match tys.node(cur) {

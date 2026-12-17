@@ -57,7 +57,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         }
         // What the segments before the failing one named: the same prefix, read again (only on
         // this error's path), in the type namespace a prefix is read in.
-        let Some(prefix) = rest.get(..at as usize) else { return Ok(Err(PathMiss::At { segment, after: None, why })) };
+        let Some(prefix) = rest.get(..e.at) else { return Ok(Err(PathMiss::At { segment, after: None, why })) };
         let target = match self.resolver().path_with(module, dollar, abs, prefix, Ns::Type) {
             Ok(t) => t,
             Err(err) => return self.gap(Gap::Resolve(err)),

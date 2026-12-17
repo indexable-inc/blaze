@@ -1302,9 +1302,9 @@ pub fn unmade(x: &u8) -> &u8 { x }
         let mut keys = Keys::new_in(a());
         made.ensure(names, &mut keys, w).unwrap_or_else(|e| panic!("ensure '{name}': {e}"));
         if plant {
-            made.regions.file_unlaid(k, head_record::Unlaid::NoContainer, head_record::Unlaid::NoContainer.name());
+            made.regions.file_unlaid(k, head_record::Unlaid::NoContainer, head_record::Unlaid::NoContainer.name()).expect("file region refusal");
         } else {
-            made.regions.file_refused(k);
+            made.regions.file_refused(k).expect("file region refusal");
         }
         let want_kind = if plant { head_record::Unlaid::NoContainer } else { head_record::Unlaid::NotMade };
         let bytes = export(names, &keys, &mut made, w, Plant::None, a()).unwrap_or_else(|e| panic!("export '{name}': {e}"));

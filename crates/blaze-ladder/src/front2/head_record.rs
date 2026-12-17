@@ -49,7 +49,8 @@ use blaze_build::layout::{IntRepr, ReprAttrs};
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey as LibKey};
 use blaze_zir::body::form as lf;
-use blaze_own::{Alloc, Vec, cap::{Box as CapBox, Vec as CapVec}};
+use crate::guarded::OwnedVec;
+use blaze_own::{Alloc, cap::{Box as CapBox, Vec as CapVec}};
 use blaze_surface::RecordBytes;
 use blaze_typeck as tc;
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver, Unread};
@@ -576,7 +577,7 @@ pub struct AssocSide {
     /// Its outlives where clauses (`Maps::assoc_where`).
     pub where_: Option<AssocWhere>,
     /// Its own const parameters (`Maps::assoc_consts`).
-    pub consts: Option<Vec<(u32, PTy), Mem>>,
+    pub consts: Option<OwnedVec<'static, (u32, PTy)>>,
     /// Its item bounds (form 11: `type A: B;` and the implied `Sized`, `Self` the alias), filed
     /// by the trait's members under the associated type's own key (`Store::preds`); none until
     /// the members are made.
@@ -603,7 +604,7 @@ impl AssocSides<'_, '_> {
                 store.maps.assoc_consts.get(&(trait_, name)).map(|c| &c[..]),
             ),
             AssocSides::Rows(rows) => match rows.iter().find(|r| r.name == name) {
-                Some(r) => (r.generics, r.where_, r.consts.as_deref()),
+                Some(r) => (r.generics, r.where_, r.consts.as_deref().map(CapVec::as_slice)),
                 None => (None, None, None),
             },
         }
@@ -694,13 +695,13 @@ const _: () = assert!(size_of::<Option<HeadPreds>>() <= 16);
 
 /// One head, decoded: the store's own head types, so it is usable where a lowered one is.
 pub enum Head<'n> {
-    Fn { key: ItemKey, head: FnHead<'n>, preds: Option<HeadPreds>, static_: Option<tc::Mutbl>, regions: Option<FiledRegions>, misses: Vec<HeadMiss, Mem> },
+    Fn { key: ItemKey, head: FnHead<'n>, preds: Option<HeadPreds>, static_: Option<tc::Mutbl>, regions: Option<FiledRegions>, misses: OwnedVec<'static, HeadMiss> },
     Adt {
         key: LibKey,
         row: AdtRow,
-        defaults: Vec<Option<PTy>, Mem>,
-        const_params: Vec<(u32, PTy), Mem>,
-        field_defaults: Vec<Option<ItemKey>, Mem>,
+        defaults: OwnedVec<'static, Option<PTy>>,
+        const_params: OwnedVec<'static, (u32, PTy)>,
+        field_defaults: OwnedVec<'static, Option<ItemKey>>,
         preds: Option<HeadPreds>,
         life: Option<Result<AdtLife, LifeRefusal>>,
         fieldless: Option<u32>,
@@ -711,11 +712,11 @@ pub enum Head<'n> {
         key: LibKey,
         head: TraitHead,
         extra: Option<TraitExtra>,
-        supers: Vec<(LibKey, List), Mem>,
+        supers: OwnedVec<'static, (LibKey, List)>,
         super_lifetimes: Option<SuperLifetimes>,
-        const_params: Vec<(u32, PTy), Mem>,
+        const_params: OwnedVec<'static, (u32, PTy)>,
         preds: Option<HeadPreds>,
-        assoc_side: Vec<AssocSide, Mem>,
+        assoc_side: OwnedVec<'static, AssocSide>,
         life: Option<Result<ContainerLife, LifeRefusal>>,
         regions: Option<FiledRegions>,
     },
@@ -727,11 +728,11 @@ pub enum Head<'n> {
         life: Option<Result<ContainerLife, LifeRefusal>>,
         regions: Option<FiledRegions>,
     },
-    Alias { key: LibKey, generics: u32, ty: PTy, defaults: Vec<Option<PTy>, Mem>, const_params: Vec<(u32, PTy), Mem>, slots: Option<AliasRegions> },
+    Alias { key: LibKey, generics: u32, ty: PTy, defaults: OwnedVec<'static, Option<PTy>>, const_params: OwnedVec<'static, (u32, PTy)>, slots: Option<AliasRegions> },
     /// Its why's text ([`HeadRef::AliasRefused`]).
-    AliasRefused { key: LibKey, why: Vec<u8, Mem> },
+    AliasRefused { key: LibKey, why: OwnedVec<'static, u8> },
     /// Its why's text ([`HeadRef::FnRefused`]).
-    FnRefused { key: ItemKey, why: Vec<u8, Mem> },
+    FnRefused { key: ItemKey, why: OwnedVec<'static, u8> },
     TraitAlias { key: LibKey, head: TraitAliasHead },
     Opaque { key: ItemKey, fn_: ItemKey, index: u32, preds: Option<HeadPreds>, regions: Option<FiledRegions> },
 }
@@ -819,7 +820,7 @@ pub enum GapWhy<'h> {
 impl GapWhy<'_> {
     /// Its text, written directly into `out` with zero `Global` allocation (a `Why` by its
     /// `Debug`, a record's as held).
-    fn write_into(self, out: &mut RecordBytes<'_>) {
+    fn write_into(self, out: &mut RecordBytes<'_>) -> core::fmt::Result {
         struct BytesWrite<'a, 'b>(&'a mut RecordBytes<'b>);
         impl core::fmt::Write for BytesWrite<'_, '_> {
             fn write_str(&mut self, s: &str) -> core::fmt::Result {
@@ -828,10 +829,11 @@ impl GapWhy<'_> {
             }
         }
         match self {
-            GapWhy::Text(text) => out.extend_from_slice(text),
-            GapWhy::Made(why) => {
-                let _ = core::fmt::Write::write_fmt(&mut BytesWrite(out), format_args!("{why:?}"));
+            GapWhy::Text(text) => {
+                out.extend_from_slice(text);
+                Ok(())
             }
+            GapWhy::Made(why) => core::fmt::Write::write_fmt(&mut BytesWrite(out), format_args!("{why:?}")),
         }
     }
 
@@ -855,15 +857,15 @@ impl GapWhy<'_> {
         }
         let matches_text = |why: &super::types::Why, text: &[u8]| -> bool {
             let mut m = TextMatch { rest: text, matched: true };
-            let _ = core::fmt::Write::write_fmt(&mut m, format_args!("{why:?}"));
-            m.matched && m.rest.is_empty()
+            core::fmt::Write::write_fmt(&mut m, format_args!("{why:?}")).is_ok()
+                && m.matched && m.rest.is_empty()
         };
         match (self, other) {
             (GapWhy::Text(a), GapWhy::Text(b)) => a == b,
             (GapWhy::Made(a), GapWhy::Made(b)) => blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
                 let mut buf = blaze_own::String::new_in(frame);
-                let _ = core::fmt::Write::write_fmt(&mut buf, format_args!("{a:?}"));
-                matches_text(b, buf.as_bytes())
+                core::fmt::Write::write_fmt(&mut buf, format_args!("{a:?}")).is_ok()
+                    && matches_text(b, buf.as_bytes())
             }),
             (GapWhy::Made(why), GapWhy::Text(text)) | (GapWhy::Text(text), GapWhy::Made(why)) => matches_text(why, text),
         }
@@ -876,33 +878,33 @@ fn life_ref<T>(l: &Option<Result<T, LifeRefusal>>) -> Option<Result<&T, LifeRefu
 }
 
 /// Every head the store has made, by where it is filed, sorted (no map order leaves here).
-pub fn heads_in<'a>(store: &Store<'_>, alloc: Alloc<'a>) -> Vec<HeadAt, Alloc<'a>> {
-    let mut out = Vec::new_in(alloc);
+pub fn heads_in<'a>(store: &Store<'_>, alloc: Alloc<'a>) -> OwnedVec<'a, HeadAt> {
+    let mut out = OwnedVec::new_in(alloc);
     for &k in store.fns.keys() {
-        out.push(HeadAt::Fn(k));
+        out.push_in(HeadAt::Fn(k));
     }
     for &k in store.maps.generics.keys() {
         if store.adts.contains_key(&checker_of(k)) {
-            out.push(HeadAt::Adt(k));
+            out.push_in(HeadAt::Adt(k));
         }
     }
     for &k in store.ctors.keys() {
-        out.push(HeadAt::Ctor(k));
+        out.push_in(HeadAt::Ctor(k));
     }
     for &k in store.maps.traits.keys() {
-        out.push(HeadAt::Trait(k));
+        out.push_in(HeadAt::Trait(k));
     }
     for &k in store.impls.keys() {
-        out.push(HeadAt::Impl(k));
+        out.push_in(HeadAt::Impl(k));
     }
     for &k in store.maps.aliases.keys() {
-        out.push(HeadAt::Alias(k));
+        out.push_in(HeadAt::Alias(k));
     }
     for &k in store.maps.trait_aliases.keys() {
-        out.push(HeadAt::TraitAlias(k));
+        out.push_in(HeadAt::TraitAlias(k));
     }
     for &k in store.opaques.keys() {
-        out.push(HeadAt::Opaque(k));
+        out.push_in(HeadAt::Opaque(k));
     }
     out.sort_unstable();
     out
@@ -1009,17 +1011,11 @@ pub fn from_store<'h, 'n>(store: &'h Store<'n>, at: HeadAt) -> Result<HeadRef<'h
 pub fn copy_adt_life(l: &AdtLife, alloc: Mem) -> AdtLife {
     AdtLife {
         lifetimes: l.lifetimes,
-        variances: copy(&l.variances, alloc),
-        bounds: copy(&l.bounds, alloc),
-        fields: copy(&l.fields, alloc),
-        field_ends: copy(&l.field_ends, alloc),
+        variances: OwnedVec::from_slice_in(&l.variances, alloc),
+        bounds: OwnedVec::from_slice_in(&l.bounds, alloc),
+        fields: OwnedVec::from_slice_in(&l.fields, alloc),
+        field_ends: OwnedVec::from_slice_in(&l.field_ends, alloc),
     }
-}
-
-fn copy<T: Copy>(from: &[T], alloc: Mem) -> Vec<T, Mem> {
-    let mut v = Vec::with_capacity_in(from.len(), alloc);
-    v.extend_from_slice(from);
-    v
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1131,7 +1127,7 @@ fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
     match prefix {
         None => Some(bytes),
         Some(end) => {
-            let (signature, body) = split_bytes(bytes, end as usize)?;
+            let (signature, body) = split_bytes(bytes, usize::try_from(end).ok()?)?;
             match body.first() {
                 Some(b'{') => Some(signature),
                 Some(b'=') => bytes.get(..signature.len() + 1),
@@ -1371,8 +1367,10 @@ fn encode_into_scratch<'b>(
                 match slot {
                     Text::Kept => {
                         let text = fn_record_text(head.text, head.text_prefix).ok_or(E::Shape { what: "a text prefix must end at the function body or static initializer" })?;
-                        let len = u32::try_from(head.text_prefix.map_or(text.len(), |end| end as usize))
-                            .map_err(|_| E::TooBig { what: "a fn's text" })?;
+                        let len = match head.text_prefix {
+                            Some(end) => end,
+                            None => u32::try_from(text.len()).map_err(|_| E::TooBig { what: "a fn's text" })?,
+                        };
                         let z_start = o.body.len();
                         o.byte(u8::from(head.text_prefix.is_some()));
                         o.u32(len);
@@ -1776,7 +1774,7 @@ fn encode_into_scratch<'b>(
         HeadRef::FnRefused { key, why } => {
             o.key(key);
             let mut text = RecordBytes::new_in(alloc);
-            why.write_into(&mut text);
+            why.write_into(&mut text).map_err(|_| E::Shape { what: "formatting a refused fn's why" })?;
             o.count(text.len(), "a refused fn's why")?;
             o.body.extend_from_slice(&text);
             K_FN_REFUSED
@@ -1875,8 +1873,8 @@ impl Out<'_, '_, '_, '_> {
                 self.flag(false);
                 continue;
             }
-            let end = taken.checked_add(len as usize).ok_or(E::TooBig { what: "an ADT's field regions" })?;
-            if start as usize != taken {
+            let end = usize::try_from(len).ok().and_then(|n| taken.checked_add(n)).ok_or(E::TooBig { what: "an ADT's field regions" })?;
+            if usize::try_from(start) != Ok(taken) {
                 return Err(E::Shape { what: "an ADT's field region ranges are not contiguous" });
             }
             self.flag(true);
@@ -2694,7 +2692,15 @@ fn uint_tag(u: UintTy) -> u8 {
     u.code_u8()
 }
 
-fn float_tag(f: FloatTy) -> u8 {
+pub(super) const fn fn_mode_byte(mode: tc::FnMode) -> u8 {
+    match mode {
+        tc::FnMode::Exec => 0,
+        tc::FnMode::Proof => 1,
+        tc::FnMode::Spec => 2,
+    }
+}
+
+pub(super) fn float_tag(f: FloatTy) -> u8 {
     match f {
         FloatTy::F16 => 0,
         FloatTy::F32 => 1,
@@ -3134,8 +3140,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let key = self.lib("a refused alias's key")?;
         let n = self.count("a refused alias's why")?;
         let text = self.take(n, "a refused alias's why")?;
-        let mut why = Vec::with_capacity_in(text.len(), self.alloc);
-        why.extend_from_slice(text);
+        let mut why = OwnedVec::with_capacity_in(text.len(), self.alloc);
+        why.extend_from_slice_in(text);
         Some(self.box_head(Head::AliasRefused { key, why }))
     }
 
@@ -3144,8 +3150,8 @@ impl<'r> In<'r, '_, '_, '_> {
         let key = self.key("a refused fn's key")?;
         let n = self.count("a refused fn's why")?;
         let text = self.take(n, "a refused fn's why")?;
-        let mut why = Vec::with_capacity_in(text.len(), self.alloc);
-        why.extend_from_slice(text);
+        let mut why = OwnedVec::with_capacity_in(text.len(), self.alloc);
+        why.extend_from_slice_in(text);
         Some(self.box_head(Head::FnRefused { key, why }))
     }
 
@@ -3277,12 +3283,12 @@ impl<'r> In<'r, '_, '_, '_> {
         if self.flag(what)? { Some(Some(one(self)?)) } else { Some(None) }
     }
     /// `n` entries into a list in the reader's allocator.
-    fn own<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T, Mem>> {
+    fn own<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<OwnedVec<'static, T>> {
         let n = self.count(what)?;
-        let mut v = Vec::with_capacity_in(n.min(INITIAL_ROWS), self.alloc);
+        let mut v = OwnedVec::with_capacity_in(n.min(INITIAL_ROWS), self.alloc);
         for _ in 0..n {
             let x = one(self)?;
-            v.push(x);
+            v.push_in(x);
         }
         Some(v)
     }
@@ -3494,16 +3500,16 @@ impl<'r> In<'r, '_, '_, '_> {
         Some(())
     }
 
-    fn named_tys_own(&mut self, what: &'static str) -> Option<Vec<(Name, PTy), Mem>> {
+    fn named_tys_own(&mut self, what: &'static str) -> Option<OwnedVec<'static, (Name, PTy)>> {
         self.own(what, |r| Some((r.name(what)?, r.ty(what)?)))
     }
-    fn named_keys_own(&mut self, what: &'static str) -> Option<Vec<(Name, ItemKey), Mem>> {
+    fn named_keys_own(&mut self, what: &'static str) -> Option<OwnedVec<'static, (Name, ItemKey)>> {
         self.own(what, |r| Some((r.name(what)?, r.key(what)?)))
     }
-    fn defaults(&mut self) -> Option<Vec<Option<PTy>, Mem>> {
+    fn defaults(&mut self) -> Option<OwnedVec<'static, Option<PTy>>> {
         self.own("parameter defaults", |r| r.opt("a parameter default", |r| r.ty("a parameter default")))
     }
-    fn const_params_own(&mut self) -> Option<Vec<(u32, PTy), Mem>> {
+    fn const_params_own(&mut self) -> Option<OwnedVec<'static, (u32, PTy)>> {
         self.own("const parameters", |r| Some((r.u32("a const parameter")?, r.ty("a const parameter's type")?)))
     }
     fn self_ty(&mut self) -> Option<SelfTy> {
@@ -3519,7 +3525,7 @@ impl<'r> In<'r, '_, '_, '_> {
         }
     }
     /// `Out::scope`'s fields, into the reader's allocator (`FnHead`, `MemberFrame`).
-    fn scope_own(&mut self) -> Option<(Vec<(Name, u32), Mem>, Vec<(u32, PTy), Mem>, Vec<ParamBound, Mem>, SelfTy)> {
+    fn scope_own(&mut self) -> Option<(OwnedVec<'static, (Name, u32)>, OwnedVec<'static, (u32, PTy)>, OwnedVec<'static, ParamBound>, SelfTy)> {
         let params = self.own("a fn's parameters in scope", |r| Some((r.name("a parameter's name")?, r.u32("a parameter's index")?)))?;
         let consts = self.own("const parameters", |r| Some((r.u32("a const parameter")?, r.ty("a const parameter's type")?)))?;
         let bounds = self.own("a fn's parameter bounds", |r| {
@@ -3643,12 +3649,12 @@ impl<'r> In<'r, '_, '_, '_> {
     /// clauses by `nth` and fields by (variant, field) strictly ascending ([`check_parts`]).
     #[inline(never)]
     fn regions_arity(&mut self) -> Option<ArityTable> {
-        let adts = self.arity_rows("a head's region arity: ADTs", |r| Some((r.key("an ADT's key")?, r.u32("an ADT's lifetime count")?)))?;
-        let opaques = self.arity_rows("a head's region arity: opaque types", |r| Some((r.key("an opaque type's key")?, r.u32("an opaque type's captures")?)))?;
-        let aliases = self.arity_rows("a head's region arity: projections", |r| {
+        let adts = self.own("a head's region arity: ADTs", |r| Some((r.key("an ADT's key")?, r.u32("an ADT's lifetime count")?)))?;
+        let opaques = self.own("a head's region arity: opaque types", |r| Some((r.key("an opaque type's key")?, r.u32("an opaque type's captures")?)))?;
+        let aliases = self.own("a head's region arity: projections", |r| {
             Some((r.key("a projection's trait")?, r.name("a projection's name")?, r.u32("a projection's lifetime count")?))
         })?;
-        let traits = self.arity_rows("a head's region arity: traits", |r| Some((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
+        let traits = self.own("a head's region arity: traits", |r| Some((r.key("a trait's key")?, r.u32("a trait's lifetime count")?)))?;
         if !adts.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
             || !opaques.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0))
             || !aliases.windows(2).all(|w| matches!(w, [a, b] if (a.0, a.1) < (b.0, b.1)))
@@ -3657,20 +3663,6 @@ impl<'r> In<'r, '_, '_, '_> {
             return self.fail(E::Shape { what: "a head's region arity table is not in strict key order" });
         }
         Some(ArityTable { adts, opaques, aliases, traits })
-    }
-
-    fn arity_rows<T>(&mut self, what: &'static str, mut one: impl FnMut(&mut Self) -> Option<T>)
-        -> Option<Covariant<'static, CapVec<T>>>
-    {
-        let n = self.count(what)?;
-        let alloc = self.alloc;
-        with alloc = alloc {
-            let mut rows = Covariant::new(CapVec::with_capacity(n.min(INITIAL_ROWS)), alloc);
-            for _ in 0..n {
-                rows.push(one(self)?);
-            }
-            Some(rows)
-        }
     }
 
     #[inline(never)]
@@ -3920,7 +3912,7 @@ impl<'r> In<'r, '_, '_, '_> {
     }
 
     #[inline(never)]
-    fn fn_head_misses(&mut self, text_len: usize) -> Option<Vec<HeadMiss, Mem>> {
+    fn fn_head_misses(&mut self, text_len: usize) -> Option<OwnedVec<'static, HeadMiss>> {
         self.own("a fn's signature misses", |r| {
             let at = blaze_surface::Range::new(r.u32("a signature miss's start")?, r.u32("a signature miss's end")?);
             if at.start > at.end || usize::try_from(at.end).map_or(true, |end| end > text_len) {
@@ -3949,7 +3941,7 @@ impl<'r> In<'r, '_, '_, '_> {
             byte => return self.fail_byte("an ADT's kind", byte),
         };
         let generics = self.u32("an ADT's generics")?;
-        let mut variant_non_exhaustive = Vec::new_in(self.alloc);
+        let mut variant_non_exhaustive = OwnedVec::new_in(self.alloc);
         let variants = self.own("an ADT's variants", |r| {
             let key = r.key("a variant's key")?;
             let name = r.name("a variant's name")?;
@@ -3964,7 +3956,7 @@ impl<'r> In<'r, '_, '_, '_> {
             if marked && kind != tc::AdtKind::Enum {
                 return r.fail(E::Shape { what: "a non-enum has a non-exhaustive variant" });
             }
-            variant_non_exhaustive.push(marked);
+            variant_non_exhaustive.push_in(marked);
             let start = r.u32("a variant's first field")?;
             let len = r.u32("a variant's field count")?;
             Some(tc::Variant { key, name, ctor, is_cold, fields: List { start, len } })
@@ -4185,7 +4177,7 @@ impl<'r> In<'r, '_, '_, '_> {
         let super_lifetimes = self.opt("a trait's supertrait lifetimes", |r| r.super_lifetimes())?;
         let const_params = self.const_params_own()?;
         let preds = self.opt("a trait's where-clauses", |r| r.preds())?;
-        let mut assoc_side = Vec::with_capacity_in(head.assoc.len(), self.alloc);
+        let mut assoc_side = OwnedVec::with_capacity_in(head.assoc.len(), self.alloc);
         for &name in &head.assoc {
             let generics = self.opt("an associated type's parameter count", |r| r.u32("an associated type's parameter count"))?;
             let where_ = self.opt("an associated type's outlives clauses", |r| {
@@ -4223,7 +4215,7 @@ impl<'r> In<'r, '_, '_, '_> {
             if !matches!(regions, AssocRegions::None) && !extra.as_ref().is_some_and(|x| x.assoc.iter().any(|a| a.name == name)) {
                 return self.fail(E::Shape { what: "an associated type's regions with no row in the trait's members part" });
             }
-            assoc_side.push(AssocSide { name, generics, where_, consts, bounds, regions });
+            assoc_side.push_in(AssocSide { name, generics, where_, consts, bounds, regions });
         }
         let life = self.container_life()?;
         Some(self.box_head(Head::Trait { key, head, extra, supers, super_lifetimes, const_params, preds, assoc_side, life, regions: None }))
@@ -4333,12 +4325,12 @@ fn mutbl_of(b: u8) -> Option<tc::Mutbl> {
 /// text is compared by its bytes. Across two tables, compare the encodings instead (they are
 /// canonical).
 pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'static str> {
-    macro_rules! need {
-        ($c:expr, $what:literal) => {
-            if !$c {
-                return Some($what);
-            }
-        };
+    same_parts(a, b, tys).err()
+}
+
+fn same_parts(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Result<(), &'static str> {
+    fn require(cond: bool, what: &'static str) -> Result<(), &'static str> {
+        if cond { Ok(()) } else { Err(what) }
     }
     let l = |x: List, y: List| matches!((tys.list(x), tys.list(y)), (Ok(p), Ok(q)) if p == q);
     let clauses = |x: &[PClause], y: &[PClause]| {
@@ -4370,82 +4362,82 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
     let lib_lists = |x: &[(LibKey, List)], y: &[(LibKey, List)]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.0 == q.0 && l(p.1, q.1));
     match (a, b) {
         (HeadRef::Fn { key: k1, head: h1, preds: p1, static_: s1, regions: g1, misses: m1 }, HeadRef::Fn { key: k2, head: h2, preds: p2, static_: s2, regions: g2, misses: m2 }) => {
-            need!(regions_same(g1, g2), "a fn's regions");
-            need!(m1 == m2, "a fn's signature misses");
-            need!(k1 == k2, "a fn's key");
-            need!(h1.lib == h2.lib, "a fn's library key");
-            need!(h1.text == h2.text, "a fn's text");
-            need!(h1.text_inline == h2.text_inline, "a fn's inline-text flag");
-            need!(h1.container == h2.container, "a fn's container");
-            need!((h1.parent, h1.own, h1.declared) == (h2.parent, h2.own, h2.declared), "a fn's generic counts");
-            need!(h1.self_param == h2.self_param, "a fn's `self` parameter");
-            need!(h1.header == h2.header, "a fn's header");
-            need!(h1.inputs[..] == h2.inputs[..], "a fn's inputs");
-            need!(h1.output == h2.output, "a fn's output");
-            need!(h1.has_body == h2.has_body, "a fn's body flag");
-            need!(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag");
-            need!(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding");
-            need!(h1.const_unstable == h2.const_unstable, "a fn's `rustc_const_unstable` attribute");
-            need!(h1.allow_const_fn_unstable[..] == h2.allow_const_fn_unstable[..], "a fn's `rustc_allow_const_fn_unstable` features");
-            need!(h1.cost == h2.cost, "a fn's cost contract");
-            need!(h1.effects == h2.effects, "a fn's declared effect row");
-            need!(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters");
-            need!(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters");
-            need!(h1.param_views[..] == h2.param_views[..], "a fn's parameter views");
-            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds");
-            need!(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions");
-            need!(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters");
-            need!(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag");
-            need!(h1.return_regions[..] == h2.return_regions[..], "a fn's return region annotations");
-            need!(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations");
-            need!(h1.module == h2.module, "a fn's module");
-            need!(h1.params[..] == h2.params[..], "a fn's parameters in scope");
-            need!(h1.consts[..] == h2.consts[..], "a fn's const parameters");
-            need!(
+            require(regions_same(g1, g2), "a fn's regions")?;
+            require(m1 == m2, "a fn's signature misses")?;
+            require(k1 == k2, "a fn's key")?;
+            require(h1.lib == h2.lib, "a fn's library key")?;
+            require(h1.text == h2.text, "a fn's text")?;
+            require(h1.text_inline == h2.text_inline, "a fn's inline-text flag")?;
+            require(h1.container == h2.container, "a fn's container")?;
+            require((h1.parent, h1.own, h1.declared) == (h2.parent, h2.own, h2.declared), "a fn's generic counts")?;
+            require(h1.self_param == h2.self_param, "a fn's `self` parameter")?;
+            require(h1.header == h2.header, "a fn's header")?;
+            require(h1.inputs[..] == h2.inputs[..], "a fn's inputs")?;
+            require(h1.output == h2.output, "a fn's output")?;
+            require(h1.has_body == h2.has_body, "a fn's body flag")?;
+            require(h1.c_variadic == h2.c_variadic, "a fn's C-variadic flag")?;
+            require(h1.qualifiers == h2.qualifiers, "a fn's typing attributes, const qualifier and std-internal binding")?;
+            require(h1.const_unstable == h2.const_unstable, "a fn's `rustc_const_unstable` attribute")?;
+            require(h1.allow_const_fn_unstable[..] == h2.allow_const_fn_unstable[..], "a fn's `rustc_allow_const_fn_unstable` features")?;
+            require(h1.cost == h2.cost, "a fn's cost contract")?;
+            require(h1.effects == h2.effects, "a fn's declared effect row")?;
+            require(h1.linear_type_params == h2.linear_type_params, "a fn's linear type parameters")?;
+            require(h1.consumes_params == h2.consumes_params, "a fn's consumed parameters")?;
+            require(h1.param_views[..] == h2.param_views[..], "a fn's parameter views")?;
+            require(h1.effect_type_params[..] == h2.effect_type_params[..], "a fn's type-parameter effect bounds")?;
+            require(h1.legacy_const_generics[..] == h2.legacy_const_generics[..], "a fn's legacy const generic positions")?;
+            require(h1.using_params[..] == h2.using_params[..], "a fn's `using` capability parameters")?;
+            require(h1.explicit_empty_using == h2.explicit_empty_using, "a fn's explicit empty `using {}` flag")?;
+            require(h1.return_regions[..] == h2.return_regions[..], "a fn's return region annotations")?;
+            require(h1.param_regions[..] == h2.param_regions[..], "a fn's parameter region annotations")?;
+            require(h1.module == h2.module, "a fn's module")?;
+            require(h1.params[..] == h2.params[..], "a fn's parameters in scope")?;
+            require(h1.consts[..] == h2.consts[..], "a fn's const parameters")?;
+            require(
                 h1.bounds.len() == h2.bounds.len()
                     && h1.bounds.iter().zip(&h2.bounds).all(|(x, y)| x.param == y.param && x.trait_ == y.trait_ && l(x.args, y.args)),
                 "a fn's parameter bounds"
-            );
-            need!(self_same(h1.self_, h2.self_, &l), "a fn's `Self`");
-            need!(h1.self_assoc[..] == h2.self_assoc[..], "a fn's `Self` associated types");
-            need!(preds(p1, p2), "a fn's where-clauses");
-            need!(s1 == s2, "a static's mutability");
-            None
+            )?;
+            require(self_same(h1.self_, h2.self_, &l), "a fn's `Self`")?;
+            require(h1.self_assoc[..] == h2.self_assoc[..], "a fn's `Self` associated types")?;
+            require(preds(p1, p2), "a fn's where-clauses")?;
+            require(s1 == s2, "a static's mutability")?;
+            Ok(())
         }
         (
             HeadRef::Adt { key: k1, row: r1, defaults: d1, const_params: c1, field_defaults: f1, preds: p1, life: l1, fieldless: e1, regions: g1 },
             HeadRef::Adt { key: k2, row: r2, defaults: d2, const_params: c2, field_defaults: f2, preds: p2, life: l2, fieldless: e2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "an ADT's regions");
-            need!(e1 == e2, "a fieldless enum's variant count");
-            need!(f1 == f2, "an ADT's field defaults");
-            need!(k1 == k2, "an ADT's key");
-            need!(r1.kind == r2.kind && r1.generics == r2.generics, "an ADT's kind or generics");
-            need!(r1.variants[..] == r2.variants[..], "an ADT's variants");
-            need!(r1.variant_non_exhaustive[..] == r2.variant_non_exhaustive[..], "an ADT's variant non-exhaustive markers");
-            need!(r1.fields[..] == r2.fields[..], "an ADT's fields");
-            need!(r1.field_vis[..] == r2.field_vis[..], "an ADT's field visibilities");
-            need!(r1.repr == r2.repr && r1.valid == r2.valid, "an ADT's repr");
-            need!(r1.args == r2.args, "an ADT's `#[blaze::args]` mark");
-            need!(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark");
-            need!(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark");
-            need!(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark");
-            need!(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark");
-            need!(r1.pod == r2.pod, "an ADT's `#[blaze::pod]` mark");
-            need!(r1.zeroable == r2.zeroable, "an ADT's `#[blaze::zeroable]` mark");
-            need!(r1.immovable == r2.immovable, "an ADT's `#[blaze::immovable]` mark");
-            need!(r1.reflect == r2.reflect, "an ADT's `#[blaze::reflect]` mark");
-            need!(r1.soa == r2.soa, "an ADT's `#[blaze::soa]` mark");
-            need!(r1.non_exhaustive == r2.non_exhaustive, "an ADT's `#[non_exhaustive]` mark");
-            need!(r1.linear == r2.linear, "an ADT's linearity marks");
-            need!(r1.marks == r2.marks, "an ADT's coherence marks");
-            need!(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity");
-            need!(r1.field_regions.at[..] == r2.field_regions.at[..] && r1.field_regions.list[..] == r2.field_regions.list[..], "an ADT's field region positions");
-            need!(r1.discrs[..] == r2.discrs[..], "an enum's discriminants");
-            need!(d1 == d2, "an ADT's parameter defaults");
-            need!(c1 == c2, "an ADT's const parameters");
-            need!(preds(p1, p2), "an ADT's where-clauses");
-            need!(
+            require(regions_same(g1, g2), "an ADT's regions")?;
+            require(e1 == e2, "a fieldless enum's variant count")?;
+            require(f1 == f2, "an ADT's field defaults")?;
+            require(k1 == k2, "an ADT's key")?;
+            require(r1.kind == r2.kind && r1.generics == r2.generics, "an ADT's kind or generics")?;
+            require(r1.variants[..] == r2.variants[..], "an ADT's variants")?;
+            require(r1.variant_non_exhaustive[..] == r2.variant_non_exhaustive[..], "an ADT's variant non-exhaustive markers")?;
+            require(r1.fields[..] == r2.fields[..], "an ADT's fields")?;
+            require(r1.field_vis[..] == r2.field_vis[..], "an ADT's field visibilities")?;
+            require(r1.repr == r2.repr && r1.valid == r2.valid, "an ADT's repr")?;
+            require(r1.args == r2.args, "an ADT's `#[blaze::args]` mark")?;
+            require(r1.capability == r2.capability, "an ADT's `#[blaze::capability]` mark")?;
+            require(r1.handle == r2.handle, "an ADT's `#[blaze::handle]` mark")?;
+            require(r1.sans_io == r2.sans_io, "an ADT's `#![blaze::sans_io]` scope mark")?;
+            require(r1.coarse_key == r2.coarse_key, "an ADT's `#[blaze::coarse_key]` mark")?;
+            require(r1.pod == r2.pod, "an ADT's `#[blaze::pod]` mark")?;
+            require(r1.zeroable == r2.zeroable, "an ADT's `#[blaze::zeroable]` mark")?;
+            require(r1.immovable == r2.immovable, "an ADT's `#[blaze::immovable]` mark")?;
+            require(r1.reflect == r2.reflect, "an ADT's `#[blaze::reflect]` mark")?;
+            require(r1.soa == r2.soa, "an ADT's `#[blaze::soa]` mark")?;
+            require(r1.non_exhaustive == r2.non_exhaustive, "an ADT's `#[non_exhaustive]` mark")?;
+            require(r1.linear == r2.linear, "an ADT's linearity marks")?;
+            require(r1.marks == r2.marks, "an ADT's coherence marks")?;
+            require(r1.lifetimes == r2.lifetimes, "an ADT's declared lifetime arity")?;
+            require(r1.field_regions.at[..] == r2.field_regions.at[..] && r1.field_regions.list[..] == r2.field_regions.list[..], "an ADT's field region positions")?;
+            require(r1.discrs[..] == r2.discrs[..], "an enum's discriminants")?;
+            require(d1 == d2, "an ADT's parameter defaults")?;
+            require(c1 == c2, "an ADT's const parameters")?;
+            require(preds(p1, p2), "an ADT's where-clauses")?;
+            require(
                 life_same(l1, l2, |x, y| {
                     x.lifetimes == y.lifetimes
                         && x.variances[..] == y.variances[..]
@@ -4454,28 +4446,28 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                         && x.field_ends[..] == y.field_ends[..]
                 }),
                 "an ADT's lifetime part"
-            );
-            None
+            )?;
+            Ok(())
         }
         (HeadRef::Ctor { key: k1, sig: s1, regions: g1 }, HeadRef::Ctor { key: k2, sig: s2, regions: g2 }) => {
-            need!(regions_same(g1, g2), "a constructor's regions");
-            need!(k1 == k2 && s1.adt == s2.adt && s1.generics == s2.generics, "a constructor's keys or generics");
-            need!(s1.inputs[..] == s2.inputs[..] && s1.output == s2.output, "a constructor's signature");
-            None
+            require(regions_same(g1, g2), "a constructor's regions")?;
+            require(k1 == k2 && s1.adt == s2.adt && s1.generics == s2.generics, "a constructor's keys or generics")?;
+            require(s1.inputs[..] == s2.inputs[..] && s1.output == s2.output, "a constructor's signature")?;
+            Ok(())
         }
         (
             HeadRef::Trait { key: k1, head: h1, extra: x1, supers: u1, super_lifetimes: sl1, const_params: c1, preds: p1, assoc_side: s1, life: l1, regions: g1 },
             HeadRef::Trait { key: k2, head: h2, extra: x2, supers: u2, super_lifetimes: sl2, const_params: c2, preds: p2, assoc_side: s2, life: l2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "a trait's regions");
-            need!(life_same(l1, l2, container_same), "a trait's lifetime part");
-            need!(h1.assoc.iter().all(|&n| s1.of(n) == s2.of(n)), "a trait's associated types' side rows");
+            require(regions_same(g1, g2), "a trait's regions")?;
+            require(life_same(l1, l2, container_same), "a trait's lifetime part")?;
+            require(h1.assoc.iter().all(|&n| s1.of(n) == s2.of(n)), "a trait's associated types' side rows")?;
             let item_of = |x: Option<&TraitExtra>, n: Name| x.and_then(|x| x.assoc.iter().find(|a| a.name == n)).map(|a| a.item);
-            need!(
+            require(
                 h1.assoc.iter().all(|&n| preds(s1.bounds(n, item_of(x1, n)), s2.bounds(n, item_of(x2, n)))),
                 "a trait's associated types' item bounds"
-            );
-            need!(
+            )?;
+            require(
                 h1.assoc.iter().all(|&n| match (s1.regions(n, item_of(x1, n)), s2.regions(n, item_of(x2, n))) {
                     (AssocRegionsRef::None, AssocRegionsRef::None) | (AssocRegionsRef::HeadRefused, AssocRegionsRef::HeadRefused) => true,
                     (AssocRegionsRef::Laid(a), AssocRegionsRef::Laid(b)) => regions_same(Some(a), Some(b)),
@@ -4483,39 +4475,39 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     (AssocRegionsRef::None | AssocRegionsRef::HeadRefused | AssocRegionsRef::Laid(_) | AssocRegionsRef::Unlaid(_), _) => false,
                 }),
                 "a trait's associated types' regions"
-            );
-            need!(k1 == k2 && h1.generics == h2.generics, "a trait's key or generics");
-            need!(h1.defaults[..] == h2.defaults[..], "a trait's parameter defaults");
-            need!(h1.assoc[..] == h2.assoc[..], "a trait's associated types");
-            need!(h1.fns[..] == h2.fns[..], "a trait's fns");
-            need!(h1.flags == h2.flags, "a trait's flags");
-            need!(h1.linear_type_params == h2.linear_type_params, "a trait's linear type parameters");
-            need!(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds");
-            need!(h1.marks == h2.marks, "a trait's coherence marks");
-            need!(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self");
-            need!(h1.members[..] == h2.members[..], "a trait's member facts");
-            need!(h1.self_outlives_params[..] == h2.self_outlives_params[..], "a trait's `Self` outlives lifetime parameters");
-            need!(
+            )?;
+            require(k1 == k2 && h1.generics == h2.generics, "a trait's key or generics")?;
+            require(h1.defaults[..] == h2.defaults[..], "a trait's parameter defaults")?;
+            require(h1.assoc[..] == h2.assoc[..], "a trait's associated types")?;
+            require(h1.fns[..] == h2.fns[..], "a trait's fns")?;
+            require(h1.flags == h2.flags, "a trait's flags")?;
+            require(h1.linear_type_params == h2.linear_type_params, "a trait's linear type parameters")?;
+            require(h1.effect_type_params[..] == h2.effect_type_params[..], "a trait's type-parameter effect bounds")?;
+            require(h1.marks == h2.marks, "a trait's coherence marks")?;
+            require(h1.all_self_defaults == h2.all_self_defaults, "a trait's parameters all default to Self")?;
+            require(h1.members[..] == h2.members[..], "a trait's member facts")?;
+            require(h1.self_outlives_params[..] == h2.self_outlives_params[..], "a trait's `Self` outlives lifetime parameters")?;
+            require(
                 match (x1, x2) {
                     (None, None) => true,
                     (Some(x), Some(y)) => clauses(&x.supertraits, &y.supertraits) && x.assoc[..] == y.assoc[..] && x.consts[..] == y.consts[..],
                     (Some(_), None) | (None, Some(_)) => false,
                 },
                 "a trait's members part"
-            );
-            need!(lib_lists(u1, u2), "a trait's supertraits");
-            need!(sl1 == sl2, "a trait's supertrait lifetimes");
-            need!(c1 == c2, "a trait's const parameters");
-            need!(preds(p1, p2), "a trait's where-clauses");
-            None
+            )?;
+            require(lib_lists(u1, u2), "a trait's supertraits")?;
+            require(sl1 == sl2, "a trait's supertrait lifetimes")?;
+            require(c1 == c2, "a trait's const parameters")?;
+            require(preds(p1, p2), "a trait's where-clauses")?;
+            Ok(())
         }
         (
             HeadRef::Impl { key: k1, head: h1, preds: p1, frame: m1, life: l1, regions: g1 },
             HeadRef::Impl { key: k2, head: h2, preds: p2, frame: m2, life: l2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "an impl's regions");
-            need!(life_same(l1, l2, container_same), "an impl's lifetime part");
-            need!(
+            require(regions_same(g1, g2), "an impl's regions")?;
+            require(life_same(l1, l2, container_same), "an impl's lifetime part")?;
+            require(
                 match (m1, m2) {
                     (None, None) => true,
                     (Some(x), Some(y)) => {
@@ -4534,52 +4526,52 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
                     (Some(_), None) | (None, Some(_)) => false,
                 },
                 "an impl's members' frame"
-            );
-            need!(k1 == k2 && h1.generics == h2.generics, "an impl's key or generics");
-            need!(h1.self_ty == h2.self_ty, "an impl's self type");
-            need!(h1.trait_ == h2.trait_ && l(h1.trait_args.list(), h2.trait_args.list()), "an impl's trait");
-            need!(h1.assoc[..] == h2.assoc[..], "an impl's associated types");
-            need!(h1.fns[..] == h2.fns[..] && h1.fn_self[..] == h2.fn_self[..] && h1.fn_vis[..] == h2.fn_vis[..] && h1.unstable[..] == h2.unstable[..] && h1.consts[..] == h2.consts[..], "an impl's members");
-            need!(h1.polarity == h2.polarity, "an impl's polarity");
-            need!(preds(p1, p2), "an impl's where-clauses");
-            None
+            )?;
+            require(k1 == k2 && h1.generics == h2.generics, "an impl's key or generics")?;
+            require(h1.self_ty == h2.self_ty, "an impl's self type")?;
+            require(h1.trait_ == h2.trait_ && l(h1.trait_args.list(), h2.trait_args.list()), "an impl's trait")?;
+            require(h1.assoc[..] == h2.assoc[..], "an impl's associated types")?;
+            require(h1.fns[..] == h2.fns[..] && h1.fn_self[..] == h2.fn_self[..] && h1.fn_vis[..] == h2.fn_vis[..] && h1.unstable[..] == h2.unstable[..] && h1.consts[..] == h2.consts[..], "an impl's members")?;
+            require(h1.polarity == h2.polarity, "an impl's polarity")?;
+            require(preds(p1, p2), "an impl's where-clauses")?;
+            Ok(())
         }
         (
             HeadRef::Alias { key: k1, generics: g1, ty: t1, defaults: d1, const_params: c1, slots: s1 },
             HeadRef::Alias { key: k2, generics: g2, ty: t2, defaults: d2, const_params: c2, slots: s2 },
         ) => {
-            need!(k1 == k2 && g1 == g2 && t1 == t2, "an alias's head");
-            need!(d1 == d2 && c1 == c2, "an alias's defaults or const parameters");
-            need!(s1 == s2, "an alias's laid regions");
-            None
+            require(k1 == k2 && g1 == g2 && t1 == t2, "an alias's head")?;
+            require(d1 == d2 && c1 == c2, "an alias's defaults or const parameters")?;
+            require(s1 == s2, "an alias's laid regions")?;
+            Ok(())
         }
         (HeadRef::TraitAlias { key: k1, head: h1 }, HeadRef::TraitAlias { key: k2, head: h2 }) => {
-            need!(k1 == k2 && h1.generics == h2.generics, "a trait alias's key or generics");
-            need!(clauses(&h1.clauses, &h2.clauses), "a trait alias's clauses");
-            need!(lib_lists(&h1.traits, &h2.traits), "a trait alias's traits");
-            need!(h1.super_lifetimes == h2.super_lifetimes, "a trait alias's supertrait lifetimes");
-            None
+            require(k1 == k2 && h1.generics == h2.generics, "a trait alias's key or generics")?;
+            require(clauses(&h1.clauses, &h2.clauses), "a trait alias's clauses")?;
+            require(lib_lists(&h1.traits, &h2.traits), "a trait alias's traits")?;
+            require(h1.super_lifetimes == h2.super_lifetimes, "a trait alias's supertrait lifetimes")?;
+            Ok(())
         }
         (
             HeadRef::Opaque { key: k1, fn_: f1, index: i1, preds: p1, regions: g1 },
             HeadRef::Opaque { key: k2, fn_: f2, index: i2, preds: p2, regions: g2 },
         ) => {
-            need!(regions_same(g1, g2), "an opaque type's regions");
-            need!(k1 == k2 && f1 == f2 && i1 == i2, "an opaque type's keys");
-            need!(preds(p1, p2), "an opaque type's bounds");
-            None
+            require(regions_same(g1, g2), "an opaque type's regions")?;
+            require(k1 == k2 && f1 == f2 && i1 == i2, "an opaque type's keys")?;
+            require(preds(p1, p2), "an opaque type's bounds")?;
+            Ok(())
         }
         (HeadRef::AliasRefused { key: k1, why: w1 }, HeadRef::AliasRefused { key: k2, why: w2 }) => {
-            need!(k1 == k2 && w1 == w2, "a refused alias's key and why");
-            None
+            require(k1 == k2 && w1 == w2, "a refused alias's key and why")?;
+            Ok(())
         }
         (HeadRef::FnRefused { key: k1, why: w1 }, HeadRef::FnRefused { key: k2, why: w2 }) => {
-            need!(k1 == k2 && w1.same(w2), "a refused fn's key and why");
-            None
+            require(k1 == k2 && w1.same(w2), "a refused fn's key and why")?;
+            Ok(())
         }
         (HeadRef::Fn { .. } | HeadRef::FnRefused { .. } | HeadRef::Adt { .. } | HeadRef::Ctor { .. } | HeadRef::Trait { .. }
             | HeadRef::Impl { .. } | HeadRef::Alias { .. } | HeadRef::AliasRefused { .. } | HeadRef::TraitAlias { .. }
-            | HeadRef::Opaque { .. }, _) => Some("the head's kind"),
+            | HeadRef::Opaque { .. }, _) => Err("the head's kind"),
     }
 }
 
@@ -4862,12 +4854,11 @@ fn regions_fit_head(head: HeadRef<'_, '_>, r: &HeadRegions<Mem>, tys: PTys<'_>) 
         HeadRef::Ctor { sig, .. } => sig_over(&sig.inputs[..], sig.output, "a constructor's signature column is not laid over `FnPtr(inputs.., output)`"),
         HeadRef::Adt { row, .. } => {
             for (variant, field, col) in r.fields.iter() {
-                let ty = row
-                    .variants
-                    .get(*variant as usize)
+                let ty = usize::try_from(*variant).ok()
+                    .and_then(|i| row.variants.as_slice().get(i))
                     .filter(|v| *field < v.fields.len)
                     .and_then(|v| v.fields.start.checked_add(*field))
-                    .and_then(|at| row.fields.get(at as usize))
+                    .and_then(|at| row.fields.as_slice().get(usize::try_from(at).ok()?))
                     .map(|f| f.ty);
                 if ty != Some(col.ty()) {
                     return Err(E::Shape { what: "a field's column is not laid over that field's type" });
@@ -5089,20 +5080,22 @@ impl RegionTable {
     }
 
     /// Files `item`'s regions; a refusal or old form filed before is taken back (it is made now).
-    pub fn file(&self, item: ItemKey, regions: FiledRegions) {
+    pub fn file(&self, item: ItemKey, regions: FiledRegions) -> Result<(), super::rows::RowsError> {
+        self.made.insert(item, regions)?;
         self.refused.remove(&item);
         self.forms.remove(&item);
         self.unlaid.remove(&item);
-        self.made.insert(item, regions);
+        Ok(())
     }
 
     /// Files that `item`'s head is filed whole and its regions are refused, of kind `kind`, for
     /// `what` (its name, or a restore's own detail): a reader is told so by name
     /// ([`UnreadWhy::Refused`]), never the head's error.
-    pub fn file_unlaid(&self, item: ItemKey, kind: Unlaid, what: &'static str) {
+    pub fn file_unlaid(&self, item: ItemKey, kind: Unlaid, what: &'static str) -> Result<(), super::rows::RowsError> {
+        self.unlaid.insert(item, (kind, what))?;
         self.made.remove(&item);
         self.refused.remove(&item);
-        self.unlaid.insert(item, (kind, what));
+        Ok(())
     }
 
     /// The kind of `item`'s regions refusal, when its head was filed whole without them.
@@ -5111,10 +5104,11 @@ impl RegionTable {
     }
 
     /// Files that `item`'s head was refused (its error is the head's own, reported there).
-    pub fn file_refused(&self, item: ItemKey) {
+    pub fn file_refused(&self, item: ItemKey) -> Result<(), super::rows::RowsError> {
+        self.refused.insert(item, ())?;
         self.made.remove(&item);
         self.unlaid.remove(&item);
-        self.refused.insert(item, ());
+        Ok(())
     }
 
     /// Whether `item`'s head was filed as refused.
@@ -5123,8 +5117,9 @@ impl RegionTable {
     }
 
     /// Files that `item`'s record was of form `found`: reported and rebuilt, never migrated.
-    pub fn file_form(&self, item: ItemKey, found: u32) {
-        self.forms.insert(item, found);
+    pub fn file_form(&self, item: ItemKey, found: u32) -> Result<(), super::rows::RowsError> {
+        self.forms.insert(item, found)?;
+        Ok(())
     }
 
     /// `item`'s regions, when made.
@@ -5147,27 +5142,27 @@ impl RegionTable {
     }
 
     /// The reader over this table; `alloc` holds the clause views it hands out.
-    pub fn reader<A: core::alloc::Allocator + Copy>(&self, alloc: A) -> RegionReader<'_, A> {
+    pub fn reader<'a>(&self, alloc: Alloc<'a>) -> RegionReader<'_, 'a> {
         RegionReader { table: self, views: Rows::new_in(alloc), alloc }
     }
 }
 
 /// [`RegionFacts`] over a [`RegionTable`]: what the flow lowering's `Facts` hands its readers
 /// (pieces L3, L4, L5). Each item's clause views are made once, when first asked, and kept.
-pub struct RegionReader<'s, A: core::alloc::Allocator + Copy = Mem> {
+pub struct RegionReader<'s, 'a> {
     table: &'s RegionTable,
-    views: Rows<ItemKey, Vec<ClauseView<'s>, A>, A>,
-    alloc: A,
+    views: Rows<ItemKey, OwnedVec<'a, ClauseView<'s>>, Alloc<'a>>,
+    alloc: Alloc<'a>,
 }
 
-impl<'s, A: core::alloc::Allocator + Copy> RegionReader<'s, A> {
+impl<'s> RegionReader<'s, '_> {
     fn made(&self, item: ItemKey) -> Result<&'s FiledRegions, RegionsUnread> {
         let table: &'s RegionTable = self.table;
         table.made(item).ok_or_else(|| table.unread(item))
     }
 }
 
-impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
+impl RegionFacts for RegionReader<'_, '_> {
     fn sig(&self, item: ItemKey) -> Result<SigRegions<'_>, RegionsUnread> {
         self.made(item)?.regions().sig_view().ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
     }
@@ -5178,11 +5173,14 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
         }
         let r = self.made(item)?;
         let outlives = r.regions().outlives.as_slice();
-        let mut v = Vec::with_capacity_in(r.regions().clauses.len(), self.alloc);
+        let mut v = OwnedVec::with_capacity_in(r.regions().clauses.len(), self.alloc);
         for c in r.regions().clauses.iter() {
-            v.push(ClauseView::of_in(c, outlives));
+            v.push_in(ClauseView::of_in(c, outlives));
         }
-        self.views.insert(item, v);
+        self.views.insert(item, v).map_err(|error| RegionsUnread { item, why: UnreadWhy::Refused { what: match error {
+            super::rows::RowsError::Full { .. } => "region clause view table full",
+            super::rows::RowsError::ReentrantInsert => "reentrant region clause insertion",
+        } } })?;
         self.views.get(&item).map(|v| v.as_slice()).ok_or(RegionsUnread { item, why: UnreadWhy::NoHead })
     }
 
@@ -5340,7 +5338,7 @@ impl<'m> DefOrigin<'m> {
     }
 }
 
-fn member_kind_byte(kind: super::keys::MemberKind) -> u8 {
+pub(super) fn member_kind_byte(kind: super::keys::MemberKind) -> u8 {
     use super::keys::MemberKind;
     match kind {
         MemberKind::Fn => 0,
@@ -5552,7 +5550,7 @@ impl FnRowFacts {
             self.is_std_internal,
             self.alloc_shim,
             self.intrinsic_kind,
-            self.fn_mode as u8,
+            fn_mode_byte(self.fn_mode),
             fa_0, fa_1, fa_2, fa_3,
             cv_0, cv_1, cv_2, cv_3,
             iv_0, iv_1, iv_2, iv_3,
@@ -6502,9 +6500,11 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadV
     } else {
         blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
             let rows = variants_raw.chunks_exact(36).len();
-            let mut keys = Vec::try_with_capacity_in(rows, frame).map_err(|_| E::TooBig { what: "AdtHeadView variant keys" })?;
-            keys.resize(rows, [0u8; 16]);
-            duplicate(&mut keys)
+            let alloc = blaze_own::Erased::new(frame);
+            let alloc = alloc.handle();
+            let mut keys = with alloc = alloc { guard(CapVec::try_with_capacity(rows).map_err(|_| E::TooBig { what: "AdtHeadView variant keys" })?, alloc) };
+            with alloc = alloc { keys.0.resize(rows, [0u8; 16]); }
+            duplicate(&mut keys.0)
         })?
     };
     if has_duplicate {
@@ -6668,8 +6668,8 @@ mod region_tests {
     }
 
     fn ctor(t: &Tys) -> CtorSig {
-        let mut inputs = Vec::with_capacity_in(1, a());
-        inputs.push(t.r);
+        let mut inputs = OwnedVec::with_capacity_in(1, a());
+        inputs.push_in(t.r);
         CtorSig { adt: S, generics: 0, inputs, output: t.s }
     }
 
@@ -6741,7 +6741,7 @@ mod region_tests {
         assert!(back.parts.arity == filed.parts.arity);
 
         let table = RegionTable::new_in(a());
-        table.file(CTOR, back);
+        table.file(CTOR, back).unwrap();
         let read = table.reader(a());
         let (p0, p1) = (RRegion::Param(0), RRegion::Param(1));
         let s = read.sig(CTOR).expect("the signature");
@@ -6839,8 +6839,8 @@ mod region_tests {
         // CONTROL: an erased edit, `fn(&u8) -> &u8` in place of `fn(&u8) -> S`, moves both.
         let io = t.tys.intern_list_shared(&[t.r, t.r]).unwrap();
         let f2 = t.tys.intern_shared(PNode::FnPtr(io, RUST)).unwrap();
-        let mut sig2_inputs = Vec::with_capacity_in(1, a());
-        sig2_inputs.push(t.r);
+        let mut sig2_inputs = OwnedVec::with_capacity_in(1, a());
+        sig2_inputs.push_in(t.r);
         let sig2 = CtorSig { adt: S, generics: 0, inputs: sig2_inputs, output: t.r };
         let mut r2 = HeadRegions::new_in(LifetimeParams::new_in(2, a()), a());
         r2.sig = Some(lay(&t, f2, &[RRegion::Param(0), RRegion::Param(0)]));
@@ -6865,14 +6865,14 @@ mod region_tests {
         };
         assert_eq!(form_of(&e), Some(VERSION - 1));
         let table = RegionTable::new_in(a());
-        table.file_form(CTOR, VERSION - 1);
-        table.file_refused(ItemKey(0xbad));
+        table.file_form(CTOR, VERSION - 1).unwrap();
+        table.file_refused(ItemKey(0xbad)).unwrap();
         let read = table.reader(a());
         assert_eq!(read.sig(CTOR).map(|_| ()), Err(RegionsUnread { item: CTOR, why: UnreadWhy::RecordForm { found: VERSION - 1 } }));
         assert_eq!(read.clauses(ItemKey(0xbad)).map(|_| ()), Err(RegionsUnread { item: ItemKey(0xbad), why: UnreadWhy::HeadRefused }));
         assert_eq!(read.lifetime_params(ItemKey(0x404)).map(|_| ()), Err(RegionsUnread { item: ItemKey(0x404), why: UnreadWhy::NoHead }));
         // CONTROL: rebuilt and filed, the same item reads.
-        table.file(CTOR, filed);
+        table.file(CTOR, filed).unwrap();
         assert!(table.reader(a()).sig(CTOR).is_ok(), "CONTROL: a rebuilt head's regions do not read");
     }
 
@@ -6947,20 +6947,20 @@ mod region_tests {
     fn adt_records_reject_invalid_variant_keys_and_spans() {
         let key = LibKey(ContentId([0x33; 32]));
         let [cold, hot] = unit_variants();
-        let mut variants = Vec::new_in(a());
-        variants.extend_from_slice(&[cold, hot]);
-        let mut variant_non_exhaustive = Vec::new_in(a());
-        variant_non_exhaustive.extend_from_slice(&[false, true]);
-        let mut discrs = Vec::new_in(a());
-        discrs.extend_from_slice(&[0, 1]);
+        let mut variants = OwnedVec::new_in(a());
+        variants.extend_from_slice_in(&[cold, hot]);
+        let mut variant_non_exhaustive = OwnedVec::new_in(a());
+        variant_non_exhaustive.extend_from_slice_in(&[false, true]);
+        let mut discrs = OwnedVec::new_in(a());
+        discrs.extend_from_slice_in(&[0, 1]);
         let mut row = AdtRow {
             kind: tc::AdtKind::Enum, generics: 0, marks: CoherenceMarks::default(),
             always_sized: true, lifetimes: 0,
             field_regions: super::super::borrows::FieldRegions::new(
                 Covariant::new(CapVec::new(), a()), Covariant::new(CapVec::new(), a()), a(),
             ),
-            variants, variant_non_exhaustive, fields: Vec::new_in(a()),
-            field_index: AdtRow::index_fields(&[], a()), field_vis: Vec::new_in(a()),
+            variants, variant_non_exhaustive, fields: OwnedVec::new_in(a()),
+            field_index: AdtRow::index_fields(&[], a()), field_vis: OwnedVec::new_in(a()),
             repr: ReprAttrs::RUST, valid: blaze_build::layout::ValidRange::default(), discrs,
             args: false, capability: false, handle: false, sans_io: false, coarse_key: false,
             pod: false, zeroable: false, immovable: false, reflect: false, soa: false,
@@ -7099,8 +7099,8 @@ mod region_tests {
     #[test]
     fn bzhv_extended_head_exposes_fn_effects_and_param_marks() {
         let t = tys();
-        let mut effect_type_params = Vec::new_in(a());
-        effect_type_params.push((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
+        let mut effect_type_params = OwnedVec::new_in(a());
+        effect_type_params.push_in((1u32, blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE))));
         let text = "fn demo<#[blaze::linear] T, #[blaze::pure] F>(#[blaze::consumes] _x: T, _f: F) {}";
         let fn_key = ItemKey(0xfeed_face);
         let lib_key = LibKey(ContentId([0x33; 32]));
@@ -7118,27 +7118,27 @@ mod region_tests {
             c_variadic: false,
             qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
             const_unstable: None,
-            allow_const_fn_unstable: Vec::new_in(a()),
+            allow_const_fn_unstable: OwnedVec::new_in(a()),
             cost: tc::CostContract::NONE,
             effects: blaze_effects::ItemRow::Declared(blaze_effects::Declared::Bound(blaze_effects::EffectSet::PURE)),
             linear_type_params: 0b01,
             consumes_params: 0b01,
-            param_views: Vec::new_in(a()),
+            param_views: OwnedVec::new_in(a()),
             effect_type_params,
-            legacy_const_generics: Vec::new_in(a()),
-            inputs: Vec::new_in(a()),
+            legacy_const_generics: OwnedVec::new_in(a()),
+            inputs: OwnedVec::new_in(a()),
             output: t.s,
-            using_params: Vec::new_in(a()),
+            using_params: OwnedVec::new_in(a()),
             explicit_empty_using: false,
-            return_regions: Vec::new_in(a()),
-            param_regions: Vec::new_in(a()),
+            return_regions: OwnedVec::new_in(a()),
+            param_regions: OwnedVec::new_in(a()),
             has_body: true,
             module: lib_key,
-            params: Vec::new_in(a()),
-            consts: Vec::new_in(a()),
-            bounds: Vec::new_in(a()),
+            params: OwnedVec::new_in(a()),
+            consts: OwnedVec::new_in(a()),
+            bounds: OwnedVec::new_in(a()),
             self_: SelfTy::None,
-            self_assoc: Vec::new_in(a()),
+            self_assoc: OwnedVec::new_in(a()),
         };
         let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
         let bzhd = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode fn head: {e}"));
@@ -7204,28 +7204,28 @@ mod region_tests {
     fn trait_self_outlives_and_super_lifetimes_move_only_regions_digest() {
         let t = tys();
         let make_head = |param: u32| {
-            let mut self_outlives_params = Vec::new_in(a());
-            self_outlives_params.push(param);
+            let mut self_outlives_params = OwnedVec::new_in(a());
+            self_outlives_params.push_in(param);
             TraitHead {
                 generics: 1,
                 all_self_defaults: true,
                 marks: CoherenceMarks::default(),
-                defaults: Vec::new_in(a()),
-                assoc: Vec::new_in(a()),
-                fns: Vec::new_in(a()),
+                defaults: OwnedVec::new_in(a()),
+                assoc: OwnedVec::new_in(a()),
+                fns: OwnedVec::new_in(a()),
                 flags: tc::TraitFlags(tc::TraitFlags::LIFETIME_PARAMS),
                 linear_type_params: 0,
-                effect_type_params: Vec::new_in(a()),
-                members: Vec::new_in(a()),
+                effect_type_params: OwnedVec::new_in(a()),
+                members: OwnedVec::new_in(a()),
                 self_outlives_params,
             }
         };
         let make_sl = |param: u32| {
-            let mut edges = Vec::new_in(a());
-            edges.push((LibKey(ContentId([0x22; 32])), 0, 1));
-            let mut args = Vec::new_in(a());
-            args.push(SuperLifetime::Param(param));
-            SuperLifetimes { edges, args, alias_outlives: Vec::new_in(a()) }
+            let mut edges = OwnedVec::new_in(a());
+            edges.push_in((LibKey(ContentId([0x22; 32])), 0, 1));
+            let mut args = OwnedVec::new_in(a());
+            args.push_in(SuperLifetime::Param(param));
+            SuperLifetimes { edges, args, alias_outlives: OwnedVec::new_in(a()) }
         };
         let key = LibKey(ContentId([0x11; 32]));
         let h0 = make_head(0);
@@ -7280,12 +7280,12 @@ mod region_tests {
         let lib_key = LibKey(ContentId([0x66; 32]));
         let r1 = Name(0x1111);
         let r2 = Name(0x2222);
-        let mut return_regions = Vec::new_in(a());
-        return_regions.push(r1);
-        return_regions.push(r2);
-        let mut param_regions = Vec::new_in(a());
-        param_regions.push((0u32, r1));
-        param_regions.push((0u32, r2));
+        let mut return_regions = OwnedVec::new_in(a());
+        return_regions.push_in(r1);
+        return_regions.push_in(r2);
+        let mut param_regions = OwnedVec::new_in(a());
+        param_regions.push_in((0u32, r1));
+        param_regions.push_in((0u32, r2));
         let head = FnHead {
             lib: lib_key,
             text,
@@ -7300,27 +7300,27 @@ mod region_tests {
             c_variadic: false,
             qualifiers: super::super::heads::FnQualifiers::from_bits(0).unwrap(),
             const_unstable: None,
-            allow_const_fn_unstable: Vec::new_in(a()),
+            allow_const_fn_unstable: OwnedVec::new_in(a()),
             cost: tc::CostContract::NONE,
             effects: blaze_effects::ItemRow::Unmarked,
             linear_type_params: 0,
             consumes_params: 0,
-            param_views: Vec::new_in(a()),
-            effect_type_params: Vec::new_in(a()),
-            legacy_const_generics: Vec::new_in(a()),
-            inputs: Vec::new_in(a()),
+            param_views: OwnedVec::new_in(a()),
+            effect_type_params: OwnedVec::new_in(a()),
+            legacy_const_generics: OwnedVec::new_in(a()),
+            inputs: OwnedVec::new_in(a()),
             output: t.s,
-            using_params: Vec::new_in(a()),
+            using_params: OwnedVec::new_in(a()),
             explicit_empty_using: false,
             return_regions,
             param_regions,
             has_body: true,
             module: lib_key,
-            params: Vec::new_in(a()),
-            consts: Vec::new_in(a()),
-            bounds: Vec::new_in(a()),
+            params: OwnedVec::new_in(a()),
+            consts: OwnedVec::new_in(a()),
+            bounds: OwnedVec::new_in(a()),
             self_: SelfTy::None,
-            self_assoc: Vec::new_in(a()),
+            self_assoc: OwnedVec::new_in(a()),
         };
         let href = HeadRef::Fn { key: fn_key, head: &head, preds: None, static_: None, regions: None, misses: &[] };
         let bytes = encode(href, t.tys.view(), a()).unwrap_or_else(|e| panic!("encode multi-region fn head: {e}"));

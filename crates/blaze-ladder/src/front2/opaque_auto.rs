@@ -46,7 +46,8 @@ use std::format;
 use blaze_borrow::lower::InteriorPart;
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::OwnedVec;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, CoroutineFacts, Hidden, ItemKey, List, PNode, PTy, PTys, PortableTys};
@@ -193,8 +194,8 @@ impl<'a> HiddenTable<'a> {
     }
 
     /// An empty leak list for one check, in the table's allocator.
-    pub fn new_leaks(&self) -> Vec<ItemKey, Alloc<'a>> {
-        Vec::new_in(self.alloc)
+    pub fn new_leaks(&self) -> OwnedVec<'a, ItemKey> {
+        OwnedVec::new_in(self.alloc)
     }
 
     /// The leak list last set, sorted: after a check, its last round's (front2 stalled_goals.rs
@@ -575,7 +576,7 @@ pub(crate) fn after_auto_gap<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     owner: ItemKey,
     error: &tc::CheckError,
-    leaks: &mut Vec<ItemKey, Alloc<'static>>,
+    leaks: &mut OwnedVec<'static, ItemKey>,
 ) -> Result<bool, CheckFail> {
     let tc::CheckError::OpaqueHiddenUnknown { opaque, .. } = *error else { return Ok(false) };
     // Already read and still unknown: the error stands (the world answered its gap instead).
@@ -603,7 +604,7 @@ pub(crate) fn after_auto_gap<'n, S: NamesSource<'n>>(
         define(r, opaque).map_err(|f| into_check_fail(r, owner, f))?;
     }
     if let Err(at) = leaks.binary_search(&opaque) {
-        leaks.insert_shift(at, opaque);
+        leaks.insert_shift_in(at, opaque);
     }
     Ok(true)
 }
@@ -840,7 +841,7 @@ fn copy_reached<'a>(
     let mut work = guard(CapVec::from_slice(roots), alloc);
     let work = &mut work.0;
     while let Some(t) = work.pop() {
-        let at = t.0 as usize;
+        let at = usize::try_from(t.0).map_err(|_| PAST)?;
         let visited = seen.get_mut_at(at).ok_or(PAST)?;
         if *visited {
             continue;
@@ -858,7 +859,7 @@ fn copy_reached<'a>(
     let mut kids = guard(CapVec::new(), alloc);
     let kids = &mut kids.0;
     let generics = head.parent.checked_add(head.own).ok_or(FULL)?;
-    let mut params = guard(CapVec::with_capacity((generics as usize).min(4096)), alloc);
+    let mut params = guard(CapVec::with_capacity(usize::try_from(generics).map_err(|_| FULL)?.min(4096)), alloc);
     let params = &mut params.0;
     for i in 0..generics {
         let is_const = head.consts.iter().any(|&(index, _)| index == i);
@@ -872,7 +873,7 @@ fn copy_reached<'a>(
         }
         let node = from.node(PTy(u32::try_from(i).map_err(|_| PAST)?)).map_err(|_| PAST)?;
         let m = |c: PTy, mapped: &[Option<PTy>]| -> Result<PTy, &'static str> {
-            mapped.get(c.0 as usize).copied().flatten().ok_or("a type whose child is after it in its record's table")
+            mapped.get(usize::try_from(c.0).map_err(|_| PAST)?).copied().flatten().ok_or("a type whose child is after it in its record's table")
         };
         let mut l = |l: List, mapped: &[Option<PTy>], out: &mut PortableTys<'a>| -> Result<List, &'static str> {
             kids.clear();
@@ -925,7 +926,7 @@ fn copy_reached<'a>(
     }
     let mut got = Covariant::new(CapVec::with_capacity(roots.len()), alloc);
     for &t in roots {
-        got.push(mapped.get(t.0 as usize).copied().flatten().ok_or(PAST)?);
+        got.push(mapped.get(usize::try_from(t.0).map_err(|_| PAST)?).copied().flatten().ok_or(PAST)?);
     }
     Ok(got)
 }

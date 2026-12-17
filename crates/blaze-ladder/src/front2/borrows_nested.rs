@@ -198,13 +198,13 @@ fn order_nested(rows: &mut [(u32, u32, u32, tc::ExprId)]) using alloc: Alloc<'_>
     // group so identical macro ranges never count each other as containers.
     rows.sort_unstable_by_key(|row| (row.0, row.1));
     let mut counts = guard(Vec::new(), alloc);
-    counts.0.resize(ranks as usize, 0u32);
+    counts.0.resize(blaze_own::blaze_int::idx(ranks), 0u32);
     let mut remaining = &mut *rows;
     while let Some(&(start, end_rank, _, _)) = remaining.first() {
         let len = remaining.iter().take_while(|row| (row.0, row.1) == (start, end_rank)).count();
         let (group, rest) = remaining.split_at_mut(len);
         remaining = rest;
-        let rank = end_rank as usize;
+        let rank = blaze_own::blaze_int::idx(end_rank);
         let mut depth = 0;
         let mut i = rank;
         while i != 0 {
@@ -630,7 +630,7 @@ pub fn classify_closure_env_use<'a>(
         let Ok(cidx) = usize::try_from(clause_nth) else {
             return ClosureEnvUse::Unknown;
         };
-        let Some(&tc::PClause::Trait { trait_, args }) = preds.clauses.get(cidx) else {
+        let Some(&tc::PClause::Trait { trait_, args }) = preds.clauses.as_slice().get(cidx) else {
             return ClosureEnvUse::Unknown;
         };
         if expect_fn_once {
@@ -820,7 +820,7 @@ pub fn classify_closure_env_use<'a>(
             let Ok(idx) = usize::try_from(nth) else {
                 return ClosureEnvUse::Unknown;
             };
-            match preds.clauses.get(idx) {
+            match preds.clauses.as_slice().get(idx) {
                 Some(&tc::PClause::Trait { trait_: st, .. }) if is_fn_or_mut(st) => ClosureEnvUse::FnOrFnMut,
                 Some(&tc::PClause::Trait { trait_: st, .. }) if is_fn_once(st) => match origin {
                     tc::SupertraitOrigin::Clause { expr, nth: root_nth } => check_call_fn_once_only(expr, root_nth, false),

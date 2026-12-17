@@ -20,6 +20,7 @@
 //! Recursively defining constants is not allowed."
 
 use blaze_id::ItemKey as LibKey;
+use crate::guarded::OwnedVec;
 use blaze_own::cap;
 use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_surface::{Edition, ItemDetail, Range};
@@ -36,7 +37,7 @@ use super::super::source::NamesSource;
 use super::super::types::{Bounds, Env, ParamBound, SelfTy, Why};
 // The parent's own imports of the allocator and `format!` (no new line naming `std`:
 // tools/ratchets/std-alloc.txt).
-use super::{Alloc, FrameLowering, Member, Store, Want, exact_in, format, members};
+use super::{Alloc, FrameLowering, Member, Store, Want, format, members};
 
 /// What an impl's member fns are made in, kept when the impl's head is made (its module, its
 /// generic parameters, their bounds, its `Self`): a member fn's want reads it, never lowers
@@ -52,10 +53,10 @@ pub struct MemberFrame {
     /// Bitmask of impl generic type parameter indices (`0..64`) carrying `#[blaze::linear]`.
     pub linear_type_params: u64,
     /// Effect bounds declared on impl generic type parameters `(param_index, row)`.
-    pub effect_type_params: blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
-    pub params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
-    pub consts: blaze_own::Vec<(u32, PTy), Alloc<'static>>,
-    pub bounds: blaze_own::Vec<ParamBound, Alloc<'static>>,
+    pub effect_type_params: OwnedVec<'static, (u32, blaze_effects::ItemRow)>,
+    pub params: OwnedVec<'static, (Name, u32)>,
+    pub consts: OwnedVec<'static, (u32, PTy)>,
+    pub bounds: OwnedVec<'static, ParamBound>,
     pub self_: SelfTy,
 }
 
@@ -65,12 +66,12 @@ pub(super) struct FnParent {
     pub(super) module: LibKey,
     pub(super) parent: u32,
     pub(super) linear: u64,
-    pub(super) effects: blaze_own::Vec<(u32, blaze_effects::ItemRow), Alloc<'static>>,
-    pub(super) params: blaze_own::Vec<(Name, u32), Alloc<'static>>,
-    pub(super) consts: blaze_own::Vec<(u32, PTy), Alloc<'static>>,
-    pub(super) bounds: Option<blaze_own::Vec<ParamBound, Alloc<'static>>>,
+    pub(super) effects: OwnedVec<'static, (u32, blaze_effects::ItemRow)>,
+    pub(super) params: OwnedVec<'static, (Name, u32)>,
+    pub(super) consts: OwnedVec<'static, (u32, PTy)>,
+    pub(super) bounds: Option<OwnedVec<'static, ParamBound>>,
     pub(super) self_: SelfTy,
-    pub(super) assoc: blaze_own::Vec<(Name, PTy), Alloc<'static>>,
+    pub(super) assoc: OwnedVec<'static, (Name, PTy)>,
 }
 
 impl FnParent {
@@ -79,15 +80,15 @@ impl FnParent {
             module: env.module,
             parent,
             linear,
-            effects: exact_in(effects, alloc),
-            params: exact_in(env.params, alloc),
-            consts: exact_in(env.consts, alloc),
+            effects: OwnedVec::from_slice_in(effects, alloc),
+            params: OwnedVec::from_slice_in(env.params, alloc),
+            consts: OwnedVec::from_slice_in(env.consts, alloc),
             bounds: match env.bounds {
-                Bounds::Done(bounds) => Some(exact_in(bounds, alloc)),
+                Bounds::Done(bounds) => Some(OwnedVec::from_slice_in(bounds, alloc)),
                 Bounds::Building(_) => None,
             },
             self_: env.self_,
-            assoc: exact_in(env.self_assoc, alloc),
+            assoc: OwnedVec::from_slice_in(env.self_assoc, alloc),
         }
     }
 }
@@ -221,7 +222,7 @@ impl<'n> Store<'n> {
         let parent = FnParent::new(&env, frame.generics, frame.linear_type_params, &frame.effect_type_params, alloc);
         let is_const = frame.is_const;
         let unstable = frame.const_unstable.as_ref().map(super::Unstable::copy_owned);
-        let inherited = exact_in(&clauses.clauses, alloc);
+        let inherited = OwnedVec::from_slice_in(&clauses.clauses, alloc);
         let marks = if member.text_inline {
             None
         } else {

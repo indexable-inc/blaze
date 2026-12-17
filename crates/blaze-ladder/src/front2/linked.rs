@@ -24,7 +24,8 @@
 //! done once, rule 77); a program's table is a join over the closure, a scan of a bitmap.
 
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::Alloc;
+use crate::guarded::OwnedVec;
 use blaze_scope::graph::CrateId;
 use blaze_scope::resolve::Names;
 use blaze_surface::ExternTarget;
@@ -63,8 +64,8 @@ pub fn links_unit(root: bool, proc_macro: bool) -> bool {
 /// The crates a program of the roots links: the roots, sorted and each once, and by crate
 /// index whether it is linked.
 pub struct Linked<'a> {
-    roots: OwnVec<usize, Alloc<'a>>,
-    linked: OwnVec<bool, Alloc<'a>>,
+    roots: OwnedVec<'a, usize>,
+    linked: OwnedVec<'a, bool>,
 }
 
 impl<'a> Linked<'a> {
@@ -118,35 +119,36 @@ impl<'a> Linked<'a> {
         mut links: impl FnMut(usize, &mut dyn FnMut(usize)) -> Result<(), E>,
         proc_macro: impl Fn(usize) -> Result<bool, E>,
     ) -> Result<Result<Linked<'a>, RootsError>, E> {
-        let mut sorted: OwnVec<usize, Alloc<'a>> = OwnVec::with_capacity_in(roots.len(), alloc);
+        let mut sorted: OwnedVec<'a, usize> = OwnedVec::with_capacity_in(roots.len(), alloc);
         for &krate in roots {
             if krate >= crates {
                 return Ok(Err(RootsError::NoSuchCrate { krate, crates }));
             }
-            sorted.push(krate);
+            sorted.push_in(krate);
         }
         sorted.sort_unstable();
         sorted.dedup();
-        let mut linked: OwnVec<bool, Alloc<'a>> = OwnVec::from_elem_in(false, crates, alloc);
-        let mut work: OwnVec<usize, Alloc<'a>> = OwnVec::with_capacity_in(sorted.len(), alloc);
+        let mut linked: OwnedVec<'a, bool> = OwnedVec::with_capacity_in(crates, alloc);
+        linked.resize_in(crates, false);
+        let mut work: OwnedVec<'a, usize> = OwnedVec::with_capacity_in(sorted.len(), alloc);
         for &krate in sorted.iter() {
             let Some(slot) = linked.get_mut(krate) else {
                 return Ok(Err(RootsError::NoSuchCrate { krate, crates }));
             };
             *slot = true;
-            work.push(krate);
+            work.push_in(krate);
         }
         while let Some(at) = work.pop() {
             // What `at` names, gathered first: `proc_macro` is asked of each outside the reader.
-            let mut named: OwnVec<usize, Alloc<'a>> = OwnVec::new_in(alloc);
-            links(at, &mut |i| named.push(i))?;
-            for i in named {
+            let mut named: OwnedVec<'a, usize> = OwnedVec::new_in(alloc);
+            links(at, &mut |i| named.push_in(i))?;
+            for i in named.into_items() {
                 let Some(slot) = linked.get_mut(i) else {
                     return Ok(Err(RootsError::NoSuchCrate { krate: i, crates }));
                 };
                 if !*slot && links_unit(false, proc_macro(i)?) {
                     *slot = true;
-                    work.push(i);
+                    work.push_in(i);
                 }
             }
         }
@@ -156,9 +158,9 @@ impl<'a> Linked<'a> {
     /// The link closure of the crates of the root fns `roots` (each a library key, of any
     /// crate): a root of no crate is [`RootsError::NoCrateOf`].
     pub fn of_keys(names: &Names<'_>, roots: &[LibKey], alloc: Alloc<'a>) -> Result<Linked<'a>, RootsError> {
-        let mut krates: OwnVec<usize, Alloc<'a>> = OwnVec::with_capacity_in(roots.len(), alloc);
+        let mut krates: OwnedVec<'a, usize> = OwnedVec::with_capacity_in(roots.len(), alloc);
         for &root in roots {
-            krates.push(names.crate_of(root).ok_or(RootsError::NoCrateOf { root })?);
+            krates.push_in(names.crate_of(root).ok_or(RootsError::NoCrateOf { root })?);
         }
         Linked::of(names, &krates, alloc)
     }
@@ -170,7 +172,7 @@ impl<'a> Linked<'a> {
 
     /// Whether crate `krate` is linked (a root, or reached from one).
     pub fn links(&self, krate: usize) -> bool {
-        self.linked.get(krate).copied().unwrap_or(false)
+        self.linked.as_slice().get(krate).copied().unwrap_or(false)
     }
 
     /// The linked crates, in crate order.

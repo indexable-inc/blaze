@@ -22,7 +22,8 @@ use core::fmt::Write as _;
 
 use blaze_hash::cap::Map;
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString};
+use crate::guarded::SharedVec;
 use blaze_surface::{Attr, AttrKind, Item, ItemDetail, ItemIndex, ItemKind};
 use blaze_zir::file_items::{Outline, outline_with_extensions};
 use blaze_zir::{Bodies, Extensions, detect_blaze_extensions};
@@ -169,7 +170,7 @@ pub struct OutlineEntry<A: Allocator> {
 
 /// Resolved hover documentation for a local or cross-file symbol referenced in the viewed slice.
 #[derive(Debug)]
-pub struct SymbolDoc<A: Allocator> {
+pub struct SymbolDoc<A: Allocator + Copy> {
     pub name: OwnString<A>,
     pub kind: &'static str,
     pub signature: OwnString<A>,
@@ -177,7 +178,7 @@ pub struct SymbolDoc<A: Allocator> {
     pub summary: OwnString<A>,
     pub defined_file: OwnString<A>,
     pub defined_line: u32,
-    pub ref_lines: OwnVec<u32, A>,
+    pub ref_lines: SharedVec<u32, A>,
 }
 
 /// First-reference inline `@doc` attachment for one source line in the viewed slice.
@@ -190,27 +191,27 @@ pub struct InlineDoc {
 /// Import & module hints extracted from a source file so a thin `bstd::fs` driver knows which
 /// sibling modules and workspace crates to read as [`ContextFile`]s.
 #[derive(Debug)]
-pub struct ImportHints<A: Allocator> {
+pub struct ImportHints<A: Allocator + Copy> {
     /// Non-inline `mod foo;` declarations (`(mod_name, optional_explicit_path)`).
-    pub mods: OwnVec<(OwnString<A>, Option<OwnString<A>>), A>,
+    pub mods: SharedVec<(OwnString<A>, Option<OwnString<A>>), A>,
     /// Expanded `use` path segments (e.g. `["crate", "foo", "Bar"]` or `["blaze_core", "Driver"]`).
-    pub use_paths: OwnVec<OwnVec<OwnString<A>, A>, A>,
+    pub use_paths: SharedVec<SharedVec<OwnString<A>, A>, A>,
 }
 
 /// Complete LLM-ready view of a file or file slice.
 #[derive(Debug)]
-pub struct FileView<A: Allocator> {
+pub struct FileView<A: Allocator + Copy> {
     pub path: OwnString<A>,
     pub edition: PackageEdition,
     pub total_lines: u32,
     pub view_range: LineRange,
     pub module_doc: Option<OwnString<A>>,
     pub semantic_status: SemanticStatus<A>,
-    pub outline: OwnVec<OutlineEntry<A>, A>,
+    pub outline: SharedVec<OutlineEntry<A>, A>,
     pub source: OwnString<A>,
-    pub hints: OwnVec<Hint<A>, A>,
-    pub inline_docs: OwnVec<InlineDoc, A>,
-    pub referenced_docs: OwnVec<SymbolDoc<A>, A>,
+    pub hints: SharedVec<Hint<A>, A>,
+    pub inline_docs: SharedVec<InlineDoc, A>,
+    pub referenced_docs: SharedVec<SymbolDoc<A>, A>,
     pub show_outline: bool,
     pub show_docs: bool,
 }
@@ -222,8 +223,8 @@ pub fn collect_import_hints<A: Allocator + Copy>(
     edition: PackageEdition,
     alloc: A,
 ) -> ImportHints<A> {
-    let mut mods = OwnVec::new_in(alloc);
-    let mut use_paths = OwnVec::new_in(alloc);
+    let mut mods = SharedVec::new_in(alloc);
+    let mut use_paths = SharedVec::new_in(alloc);
 
     let Ok(frame) = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer) else {
         return ImportHints { mods, use_paths };
@@ -257,7 +258,7 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                             let raw = item.text(source, pr).trim();
                             OwnString::from_str_in(unquote_basic_str(raw), alloc)
                         });
-                        mods.push((OwnString::from_str_in(name, alloc), explicit));
+                        mods.push_in((OwnString::from_str_in(name, alloc), explicit));
                     }
                 }
                 ItemDetail::Use { tree: Some(tree_r) } => {
@@ -266,11 +267,11 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                     expand_use_tree(tree_text, &mut expanded.0, scratch);
                     for entry in expanded.0.iter() {
                         if !entry.path.is_empty() {
-                            let mut segs = OwnVec::with_capacity_in(entry.path.len().min(4096), alloc);
+                            let mut segs = SharedVec::with_capacity_in(entry.path.len().min(4096), alloc);
                             for &seg in entry.path.iter() {
-                                segs.push(OwnString::from_str_in(seg, alloc));
+                                segs.push_in(OwnString::from_str_in(seg, alloc));
                             }
-                            use_paths.push(segs);
+                            use_paths.push_in(segs);
                         }
                     }
                 }
@@ -355,26 +356,26 @@ pub fn inspect_file_view<A: Allocator + Copy>(
     };
 
     // Keep outline entries overlapping the viewed slice.
-    let mut filtered_outline: OwnVec<OutlineEntry<A>, A> = OwnVec::new_in(alloc);
+    let mut filtered_outline: SharedVec<OutlineEntry<A>, A> = SharedVec::new_in(alloc);
     all_outline.0.as_mut_slice().reverse();
     while let Some(entry) = all_outline.0.pop() {
         if view_range.overlaps(entry.line, entry.end_line) {
-            filtered_outline.push(entry);
+            filtered_outline.push_in(entry);
         }
     }
 
     // 3. Collect `front2` semantic inlay hints (explicit status on partial/unavailable, never hidden).
-    let mut hints: OwnVec<Hint<A>, A> = OwnVec::new_in(alloc);
+    let mut hints: SharedVec<Hint<A>, A> = SharedVec::new_in(alloc);
     let semantic_status = if !opts.show_types {
         SemanticStatus::Disabled
     } else {
         match inspect_source_detailed(source, edition, item_filter_for_typeck, opts.inspect, store_alloc, alloc) {
             Ok(detailed) => {
                 let checked = u32::try_from(detailed.output.items.len()).unwrap_or(u32::MAX);
-                for item in detailed.output.items.into_iter() {
-                    for h in item.hints.into_iter() {
+                for item in detailed.output.items.into_items() {
+                    for h in item.hints.into_items() {
                         if h.line >= view_range.start && h.line <= view_range.end {
-                            hints.push(h);
+                            hints.push_in(h);
                         }
                     }
                 }
@@ -408,8 +409,8 @@ pub fn inspect_file_view<A: Allocator + Copy>(
     };
 
     // 4. Build workspace-aware DocIndex and resolve LSP-like inline + appendix hover docs.
-    let mut inline_docs: OwnVec<InlineDoc, A> = OwnVec::new_in(alloc);
-    let mut referenced_docs: OwnVec<SymbolDoc<A>, A> = OwnVec::new_in(alloc);
+    let mut inline_docs: SharedVec<InlineDoc, A> = SharedVec::new_in(alloc);
+    let mut referenced_docs: SharedVec<SymbolDoc<A>, A> = SharedVec::new_in(alloc);
 
     if opts.show_docs {
         let mut all_defs = local_defs;
@@ -1002,8 +1003,8 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     use_ranges: &[(usize, usize)],
     imports: &[UseBinding<'_, '_>],
     defs: &[DefRecord<'_, '_>],
-    out_inline: &mut OwnVec<InlineDoc, A>,
-    out_symbols: &mut OwnVec<SymbolDoc<A>, A>,
+    out_inline: &mut SharedVec<InlineDoc, A>,
+    out_symbols: &mut SharedVec<SymbolDoc<A>, A>,
     alloc: A,
 ) {
     if defs.is_empty() {
@@ -1193,15 +1194,15 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                             if let Some(sym) = out_symbols.as_mut_slice().get_mut(sym_idx) {
                                 let ref_lines = &mut (*sym).ref_lines;
                                 if ref_lines.last().copied() != Some(line_num) {
-                                    ref_lines.push(line_num);
+                                    ref_lines.push_in(line_num);
                                 }
                             }
                         } else {
                             let sym_idx = out_symbols.len();
                             with alloc = scratch { emitted_map.0.insert(def_idx, sym_idx) };
-                            let mut ref_lines = OwnVec::new_in(alloc);
-                            ref_lines.push(line_num);
-                            out_symbols.push(SymbolDoc {
+                            let mut ref_lines = SharedVec::new_in(alloc);
+                            ref_lines.push_in(line_num);
+                            out_symbols.push_in(SymbolDoc {
                                 name: OwnString::from_str_in(def.qualified_name.as_str(), alloc),
                                 kind: def.kind,
                                 signature: OwnString::from_str_in(def.signature.as_str(), alloc),
@@ -1211,7 +1212,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                                 defined_line: def.defined_line,
                                 ref_lines,
                             });
-                            out_inline.push(InlineDoc { line: line_num, symbol_index: sym_idx });
+                            out_inline.push_in(InlineDoc { line: line_num, symbol_index: sym_idx });
                         }
                     }
                 }

@@ -183,7 +183,7 @@ fn with_programs_kept<R: Send + 'static>(
             .unwrap_or_else(|e| panic!("fixture names: {e}"));
         let whole = Front2Program::new(&names, frame, &files, a)
             .unwrap_or_else(|e| panic!("whole program: {e}"));
-        let entry = whole.function(whole.entry().expect("the fixture exports main")).key;
+        let entry = whole.function(whole.entry().expect("the fixture exports main")).expect("indexed function row").key;
         let c = names.krate(0);
         let kept = keep(&names, frame, a);
         let kept: &Kept<'_> =
@@ -289,14 +289,14 @@ fn check_expansion_site_calling(
     assert_eq!((moved_line, moved_col), (expected.0 + 3, expected.1));
     let saved = with_programs(text, move |names, whole, lazy| {
         let mut owners = (0..whole.fn_count())
-            .map(|i| whole.function(i))
+            .map(|i| whole.function(i).expect("indexed function row"))
             .filter(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"));
         let body = owners.next().expect("the expansion's `sample` has a live body");
         assert!(owners.next().is_none(), "one `sample`");
         let key = body.key;
         lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
         let site_in = |label: &str, front: &dyn FrontEnd| {
-            let row = front.function(front.fn_index(key).expect("owner row"));
+            let row = front.function(front.fn_index(key).expect("owner row")).expect("indexed function row");
             let exprs = &row.body.expect("live caller").0.exprs;
             let mut calls =
                 exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
@@ -328,12 +328,12 @@ fn check_expansion_site_calling(
     // A build after the edit seals the very same site: the record holds no line.
     let again = with_programs(moved, move |_, whole, lazy| {
         let key = (0..whole.fn_count())
-            .map(|i| whole.function(i))
+            .map(|i| whole.function(i).expect("indexed function row"))
             .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
             .expect("`sample`")
             .key;
         lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
-        let row = lazy.function(lazy.fn_index(key).expect("owner row"));
+        let row = lazy.function(lazy.fn_index(key).expect("owner row")).expect("indexed function row");
         let (i, _) = row
             .body
             .expect("live caller")
@@ -521,13 +521,13 @@ fn a_cfg_attr_attribute_after_a_derive_and_helper_skips_the_keep_stage() {
     let (moved_line, moved_col) = line_col(MOVED, "add_tests(rlp))]");
     with_programs(TEXT, move |names, whole, lazy| {
         let key = (0..whole.fn_count())
-            .map(|i| whole.function(i))
+            .map(|i| whole.function(i).expect("indexed function row"))
             .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
             .expect("`sample`")
             .key;
         lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
         for (label, front) in [("whole", whole as &dyn FrontEnd), ("records", &*lazy)] {
-            let row = front.function(front.fn_index(key).expect("owner row"));
+            let row = front.function(front.fn_index(key).expect("owner row")).expect("indexed function row");
             let (i, _) = row
                 .body
                 .expect("live caller")
@@ -731,14 +731,14 @@ fn a_body_written_by_an_expansion_without_a_call_part_is_made_and_only_its_locat
     let site = |drop| {
         with_programs_kept(text, drop, |_, whole, lazy| {
             let key = (0..whole.fn_count())
-                .map(|i| whole.function(i))
+                .map(|i| whole.function(i).expect("indexed function row"))
                 .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
                 .expect("`sample`")
                 .key;
             lazy.check_one(key)
                 .expect("`sample` is checked without the call part")
                 .expect("`sample` has a body");
-            let row = lazy.function(lazy.fn_index(key).expect("owner row"));
+            let row = lazy.function(lazy.fn_index(key).expect("owner row")).expect("indexed function row");
             let (i, _) = row
                 .body
                 .expect("live caller")
@@ -1018,14 +1018,14 @@ fn caller_site_at_resolves_members_and_locals_via_cold_records() {
         for (fn_name, expected_written, is_member) in cases {
             let expected = line_col(text, expected_written);
             let row = (0..whole.fn_count())
-                .map(|i| whole.function(i))
+                .map(|i| whole.function(i).expect("indexed function row"))
                 .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some(fn_name))
                 .unwrap_or_else(|| panic!("missing `{fn_name}` in whole program"));
             let key = row.key;
             lazy.check_one(key)
                 .unwrap_or_else(|e| panic!("check `{fn_name}`: {e:?}"))
                 .unwrap_or_else(|| panic!("`{fn_name}` has no body"));
-            let lazy_row = lazy.function(lazy.fn_index(key).expect("lazy row"));
+            let lazy_row = lazy.function(lazy.fn_index(key).expect("lazy row")).expect("indexed function row");
             let (body_view, _) = lazy_row.body.expect("live body");
             let (call_idx, _) = body_view
                 .exprs

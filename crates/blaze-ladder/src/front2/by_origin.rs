@@ -599,7 +599,7 @@ pub fn const_params_of<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store:
 pub fn ctor_def<'s, 'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &'s Store<'n>, adt: LibKey, variant: u32) -> Result<Def, Unmade<'s>> {
     let k = checker_of(adt);
     let Some(a) = store.adts.get(&k) else { return Err(Unmade::Want(Want::Adt(adt))) };
-    match a.variants.get(variant as usize) {
+    match usize::try_from(variant).ok().and_then(|index| a.variants.as_slice().get(index)) {
         Some(v) => Ok(Def::Ctor { adt: k, variant, kind: v.ctor }),
         None => Err(Unmade::Refused(Refusal::Kind(KindGap::NoVariant { adt: k, index: variant, variants: a.variants.len(), path: path(names, keys, store, k) }))),
     }

@@ -27,7 +27,8 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::OwnedVec;
 
 /// A literal's value in both formats: the bits of the nearest binary16 and binary128.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,12 +272,12 @@ fn round(fmt: Format, q: u128, k: i64, sticky: bool) -> u128 {
 
 /// A nonnegative integer as little-endian 32-bit limbs, with no zero limb on top.
 struct Big<'a> {
-    limbs: Vec<u32, Alloc<'a>>,
+    limbs: OwnedVec<'a, u32>,
 }
 
 impl<'a> Big<'a> {
     fn new(alloc: Alloc<'a>) -> Big<'a> {
-        Big { limbs: Vec::new_in(alloc) }
+        Big { limbs: OwnedVec::new_in(alloc) }
     }
 
     fn is_zero(&self) -> bool {
@@ -293,7 +294,7 @@ impl<'a> Big<'a> {
             carry = u32::from_le_bytes([e, f, g, h]);
         }
         if carry != 0 {
-            self.limbs.push(carry);
+            self.limbs.push_in(carry);
         }
     }
 
@@ -336,14 +337,14 @@ impl<'a> Big<'a> {
                 carry = x >> (32 - bits);
             }
             if carry != 0 {
-                self.limbs.push(carry);
+                self.limbs.push_in(carry);
             }
         }
         let words = usize::try_from(n / 32).map_err(|_| HalfQuadRefusal::TooLarge)?;
         if words != 0 {
             let old = self.limbs.len();
             let len = old.checked_add(words).ok_or(HalfQuadRefusal::TooLarge)?;
-            self.limbs.resize(len, 0);
+            self.limbs.resize_in(len, 0);
             self.limbs.copy_within(0..old, words);
             self.limbs.as_mut_slice().get_mut(..words).ok_or(HalfQuadRefusal::TooLarge)?.fill(0);
         }
@@ -381,7 +382,7 @@ impl<'a> Big<'a> {
     fn sub(&mut self, other: &Big<'_>) {
         let mut borrow = false;
         for (i, limb) in self.limbs.iter_mut().enumerate() {
-            let rhs = other.limbs.get(i).copied().unwrap_or(0);
+            let rhs = other.limbs.as_slice().get(i).copied().unwrap_or(0);
             let (diff, underflow) = limb.overflowing_sub(rhs);
             let (next, carried) = diff.overflowing_sub(u32::from(borrow));
             *limb = next;

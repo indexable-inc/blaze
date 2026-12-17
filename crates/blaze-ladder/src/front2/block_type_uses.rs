@@ -99,7 +99,7 @@ pub(super) fn glob_nearer(locals: &Locals<'_>, owner: ItemKey, scope: u32, named
         if b.rows.iter().any(|r| r.scope == here && is_glob(r)) {
             return Err(TYPE_THROUGH_GLOB);
         }
-        at = b.parents.get(here as usize).copied().flatten();
+        at = usize::try_from(here).ok().and_then(|i| b.parents.get(i)).copied().flatten();
     }
     Err(TOO_DEEP)
 }

@@ -187,7 +187,7 @@ impl<'a> OwnedRecorder<'a> {
         let mut sorted = core::mem::replace(&mut *self.sort_buf.borrow_mut(), Covariant::new(Vec::new(), self.alloc));
         {
             let slots = self.slots.borrow();
-            let Some(slot) = slots.as_slice().get(at as usize) else {
+            let Some(slot) = usize::try_from(at).ok().and_then(|i| slots.as_slice().get(i)) else {
                 *self.sort_buf.borrow_mut() = sorted;
                 return Err(OwnedError::Unowned);
             };
@@ -221,7 +221,7 @@ impl<'a> OwnedRecorder<'a> {
         let mut buf = core::mem::replace(&mut *self.bloom_buf.borrow_mut(), Covariant::new(Vec::new(), self.alloc));
         {
             let slots = self.slots.borrow();
-            let Some(slot) = slots.as_slice().get(at as usize) else {
+            let Some(slot) = usize::try_from(at).ok().and_then(|i| slots.as_slice().get(i)) else {
                 *self.bloom_buf.borrow_mut() = buf;
                 return Err(OwnedError::Unowned);
             };
@@ -281,7 +281,7 @@ impl ReadOwners for OwnedRecorder<'_> {
         let Some(owner) = self.by_owner.borrow().get().0.get(&want_bytes(cell)).copied() else { return };
         self.last.set(None);
         let mut slots = self.slots.borrow_mut();
-        let Some(slot) = slots.as_mut_slice().get_mut(owner as usize) else {
+        let Some(slot) = usize::try_from(owner).ok().and_then(|i| slots.as_mut_slice().get_mut(i)) else {
             self.broken.set(Some(OwnedError::Unowned));
             return;
         };
@@ -336,7 +336,7 @@ impl OwnedRecorder<'_> {
             return;
         }
         let mut slots = self.slots.borrow_mut();
-        let Some(slot) = slots.as_mut_slice().get_mut(owner as usize) else {
+        let Some(slot) = usize::try_from(owner).ok().and_then(|i| slots.as_mut_slice().get_mut(i)) else {
             self.broken.set(Some(OwnedError::Unowned));
             return;
         };

@@ -154,7 +154,7 @@ fn show(suite: &Suite<'_, '_, '_>) -> Vec<Shown> {
             path: r.path.to_string(),
             entry: match &r.entry {
                 Ok(SuiteEntry::Direct { .. }) => "direct".to_string(),
-                Ok(SuiteEntry::Report { report, .. }) => format!("report({})", suite.program.function(*report).path),
+                Ok(SuiteEntry::Report { report, .. }) => format!("report({})", suite.program.function(*report).expect("indexed function row").path),
                 Err(e) => format!("refused({e:?})"),
             },
             ignore: r.ignore.map(str::to_string),
@@ -209,11 +209,11 @@ fn suite_is_one_program_with_three_entries() {
         assert_eq!((shown[1].entry.as_str(), shown[1].ignore.as_deref(), shown[1].should_panic.as_str()), ("direct", Some("slow"), "no"), "ignored: {:?}", shown[1]);
         assert_eq!((shown[2].entry.as_str(), shown[2].ignore.as_deref(), shown[2].should_panic.as_str()), ("direct", None, "with \"boom\""), "panics: {:?}", shown[2]);
         match suite.rows[0].entry {
-            Ok(SuiteEntry::Report { test, .. }) => assert_eq!(suite.program.function(test).key, suite.rows[0].test, "the shim's test fn is the row's"),
+            Ok(SuiteEntry::Report { test, .. }) => assert_eq!(suite.program.function(test).expect("indexed function row").key, suite.rows[0].test, "the shim's test fn is the row's"),
             ref other => panic!("adds: {other:?}"),
         }
         let add = checker_of(item(names, "add"));
-        let tabled = (0..suite.program.fn_count()).filter(|&i| suite.program.function(i).key == add).count();
+        let tabled = (0..suite.program.fn_count()).filter(|&i| suite.program.function(i).expect("indexed function row").key == add).count();
         println!("SUITE add tabled {tabled} time(s) of {} fns", suite.program.fn_count());
         assert_eq!(tabled, 1, "the shared callee `add` is tabled once");
         assert!(suite.program.entry().is_none(), "a suite has no one entry: each row has its own");
@@ -406,7 +406,7 @@ fn own_part(suite: &Suite<'_, '_, '_>, own: u64, reach: &Reach<'_>) -> (Vec<Stri
             outside += 1;
             continue;
         }
-        let path = suite.program.fn_index(k).map_or("?", |i| suite.program.function(i).path);
+        let path = suite.program.fn_index(k).map_or("?", |i| suite.program.function(i).expect("indexed function row").path);
         out.push(path.rsplit("::").next().unwrap_or(path).to_string());
     }
     out.sort();

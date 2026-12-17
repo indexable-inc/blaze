@@ -75,7 +75,7 @@ fn not_answered() -> BuildError {
 /// owner still unchecked did not check (or is not in the program), refused naming it.
 pub(super) fn unchecked_owner<P: FrontEnd>(program: &P, asking: usize, owner: ItemKey) -> RunError {
     let error = BuildError::UnsupportedSig { what: "an async block whose owner fn has no checked body" };
-    RunError::ItemRefused { function: program.function(asking).named(), error, item: owner, path: program.item_named(owner) }
+    with_name(program, asking, |function| RunError::ItemRefused { function, error, item: owner, path: program.item_named(owner) })
 }
 
 /// A build error met ordering, laying or building a state, as the run's refusal: a projection
@@ -139,8 +139,9 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
     include_body: bool,
     ground: &mut PortableTys<'_>,
     alloc: Alloc<'a>,
-) -> Result<blaze_own::Vec<CoroutineOf, Alloc<'a>>, RunError> {
-    let name = || program.function(i).named();
+) -> Result<crate::guarded::OwnedVec<'a, CoroutineOf>, RunError> {
+    let row = program.function(i).ok_or_else(|| missing_row(i))?;
+    let name = || row.named();
     let mut roots = with alloc = alloc { Covariant::new(CapVec::from_slice(args), alloc) };
     if let Some(list) = extra_args {
         if let Ok(slice) = ground.view().list(list) {
@@ -181,7 +182,7 @@ pub(super) fn roots_of_instance<'a, P: FrontEnd>(
         }
     }
     if roots.is_empty() {
-        return Ok(blaze_own::Vec::new_in(alloc));
+        return Ok(crate::guarded::OwnedVec::new_in(alloc));
     }
     roots.sort_unstable();
     dedup_sorted(&mut roots);
@@ -215,8 +216,9 @@ fn body_uses<'a, P: FrontEnd>(
     c: CoroutineOf,
     ground: &mut PortableTys<'_>,
     alloc: Alloc<'a>,
-) -> Result<blaze_own::Vec<CoroutineOf, Alloc<'a>>, RunError> {
-    let args = args_of(ground, c, alloc).map_err(|error| build_error(program, program.function(ci).named(), error, None))?;
+) -> Result<crate::guarded::OwnedVec<'a, CoroutineOf>, RunError> {
+    let row = program.function(ci).ok_or_else(|| missing_row(ci))?;
+    let args = args_of(ground, c, alloc).map_err(|error| build_error(program, row.named(), error, None))?;
     roots_of_instance(program, bodies, adts, ci, &args, None, true, ground, alloc)
 }
 
@@ -292,6 +294,7 @@ fn build_states<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     kept: Alloc<'static>,
     alloc: Alloc<'a>,
 ) -> Result<Lay<'a>, RunError> {
+    let row = program.function(asking).ok_or_else(|| missing_row(asking))?;
     let (roots, include_uses) = match &scope {
         BuildScope::All(roots) => (*roots, true),
         BuildScope::One(of) => (core::slice::from_ref(of), false),
@@ -306,7 +309,7 @@ fn build_states<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         BuildScope::All(_) => 0..all.len(),
         BuildScope::One(of) => {
             let Some(pos) = all.iter().position(|&c| c == of) else {
-                return Err(refuse(program.function(asking).named(), "a coroutine whose own lay produced no state entry"));
+                return Err(refuse(row.named(), "a coroutine whose own lay produced no state entry"));
             };
             let Some(ci) = checked_owner(program, bodies, of) else {
                 forget_laid(bodies, &[of], ground.view());
@@ -337,15 +340,15 @@ fn build_states<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         }
     };
     let targets = all.as_slice().get(selected.clone())
-        .ok_or_else(|| refuse(program.function(asking).named(), "coroutine selection outside the ordered states"))?;
+        .ok_or_else(|| refuse(row.named(), "coroutine selection outside the ordered states"))?;
     let selected_laid = laid.as_slice().get(selected)
-        .ok_or_else(|| refuse(program.function(asking).named(), "coroutine selection outside the laid states"))?;
+        .ok_or_else(|| refuse(row.named(), "coroutine selection outside the laid states"))?;
     let before = stash.len();
     let out = build_laid(program, consts, langs, bodies, query_cache, ground, stash, targets, selected_laid, pull_plain, kept, alloc);
     if !matches!(out, Ok(Lay::Done)) {
         // The stashed prefix still needs its recorded shapes, even on an unchecked owner.
         let remaining = stash.len().checked_sub(before).and_then(|built| targets.get(built..))
-            .ok_or_else(|| refuse(program.function(asking).named(), "coroutine stash growth outside the selected states"))?;
+            .ok_or_else(|| refuse(row.named(), "coroutine stash growth outside the selected states"))?;
         forget_laid(bodies, remaining, ground.view());
     }
     out
@@ -399,7 +402,7 @@ pub(super) fn relay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                 if let Some(owner) = unchecked_owner_in(&error) {
                     return Ok(Relaid::Unchecked(owner));
                 }
-                return Err(build_error(program, program.function(asking).named(), error, None));
+                return Err(build_error(program, program.function(asking).ok_or_else(|| missing_row(asking))?.named(), error, None));
             }
         }
     }
@@ -489,7 +492,8 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
         }
         ci
     };
-    let asking_name = || program.function(asking).named();
+    let row = program.function(asking).ok_or_else(|| missing_row(asking))?;
+    let asking_name = || row.named();
     // 1. ORDER.
     let mut all = Covariant::new(CapVec::new(), alloc);
     // Keep first-seen order in the vectors, with constant-time membership across rounds.
@@ -534,7 +538,7 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
                         None => path.push_str(&std::format!("{:#x}", c.owner.0)),
                     }
                 }
-                let item = cycle.first().map_or(program.function(asking).key, |c| c.owner);
+                let item = cycle.first().map_or(row.key, |c| c.owner);
                 let error = BuildError::UnsupportedSig { what: HOLDS_ITSELF };
                 return Err(RunError::ItemRefused { function: asking_name(), error, item, path: Some(path.into_boxed_str()) });
             }
@@ -579,7 +583,10 @@ fn order_and_lay<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
             forget_laid(bodies, recorded, ground.view());
             return Ok(Ordered::Unchecked(unchecked.get().unwrap_or(c.owner)));
         };
-        let function = program.function(ci);
+        let Some(function) = program.function(ci) else {
+            forget_laid(bodies, recorded, ground.view());
+            return Err(missing_row(ci));
+        };
         let at_owner = |error| build_error(program, function.named(), error, None);
         let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
         let laid = match lay_one(program, bodies, &adts, ci, c, &mut *ground, layouts, alloc).and_then(|laid| Ok((args_of(ground, c, alloc)?, laid))) {
@@ -634,7 +641,7 @@ fn build_laid<'a, P: FrontEnd>(
             let Some(ci) = checked_owner(program, bodies, c) else {
                 return Ok(Lay::Unchecked(c.owner));
             };
-            let function = program.function(ci);
+            let function = program.function(ci).ok_or_else(|| missing_row(ci))?;
             let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
                 continue;
             };
@@ -670,7 +677,7 @@ fn build_laid<'a, P: FrontEnd>(
         let Some(ci) = checked_owner(program, bodies, c) else {
             return Ok(Lay::Unchecked(c.owner));
         };
-        let function = program.function(ci);
+        let function = program.function(ci).ok_or_else(|| missing_row(ci))?;
         let at_owner = |error| build_error(program, function.named(), error, None);
         let adts = CachedFront { front: FrontAdts(program, ci, consts, langs, bodies), cache: query_cache };
         let args = args_of(ground, c, alloc).map_err(at_owner)?;
@@ -726,7 +733,7 @@ fn held_types<'a, P: FrontEnd>(
     ground: &mut PortableTys<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, CapVec<PTy>>, BuildError> {
-    let function = program.function(ci);
+    let function = program.function(ci).ok_or_else(not_answered)?;
     let (Some((body, _)), Some(done)) = (function.body, bodies.checked.get(ci).and_then(Option::as_ref)) else {
         return Err(not_answered());
     };
@@ -823,7 +830,7 @@ fn lay_one<'a, P: FrontEnd, L: core::alloc::Allocator + Clone>(
     // Both bit buffers come from blaze-build's may_partial_move_* and own their allocators.
     let mut partial = None;
     let mut temp_partial = None;
-    if let (Some((body, _)), Some(done)) = (program.function(ci).body, bodies.checked.get(ci).and_then(Option::as_ref)) {
+    if let (Some((body, _)), Some(done)) = (program.function(ci).ok_or_else(not_answered)?.body, bodies.checked.get(ci).and_then(Option::as_ref)) {
         let exec = CheckedExecBody::from_published(&body.view(program.body_types(ci)), done)
             .ok_or(BuildError::Malformed { what: "an unprojected coroutine owner" })?;
         let view = exec.body();

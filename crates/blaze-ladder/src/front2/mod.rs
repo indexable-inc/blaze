@@ -638,9 +638,9 @@ pub extern "C" fn main() -> i32 {
         let program = Front2Program::new(&names, &frame, &sources, alloc).expect("front2 program");
         let facts = ProgramAdts(&program);
         for (name, cold) in [("forward", Some(1)), ("plain", None), ("reverse", Some(0))] {
-            let idx = (0..program.fn_count()).find(|&i| path_matches(program.function(i).path, name))
+            let idx = (0..program.fn_count()).find(|&i| path_matches(program.function(i).expect("function in program").path, name))
                 .unwrap_or_else(|| panic!("missing {name}"));
-            let sig = program.sig(idx);
+            let sig = program.sig(idx).expect("function signature");
             let Ok(PNode::Adt(key, _)) = sig.types.node(sig.output) else { panic!("{name}: expected enum") };
             let adt = program.adt(key).expect("enum head");
             assert_eq!(adt.variants.len(), 2);
@@ -649,7 +649,7 @@ pub extern "C" fn main() -> i32 {
             }
             let mut ground = PortableTys::new_in(alloc);
             let result = ground.intern(PNode::Adt(key, List::EMPTY)).expect("ground enum");
-            let function = program.function(idx);
+            let function = program.function(idx).expect("function in program");
             let outline = mono_outline_instance(MonoOutlineTarget {
                 owner: function.key, region_index: 0, region_key: ItemKey(109), caps: UsingCapList::EMPTY,
             }, &mut ground).expect("outline");
@@ -707,7 +707,7 @@ pub extern "C" fn main() -> i32 {
         let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
         let checked = program.check_all().expect("check_all");
         let wf_idx = (0..program.fn_count())
-            .find(|&i| path_matches(program.function(i).path, "workflow"))
+            .find(|&i| path_matches(program.function(i).expect("function in program").path, "workflow"))
             .expect("workflow row in Front2Program");
         let wf_checked = checked[wf_idx].as_ref().expect("workflow checked record");
         assert!(wf_checked.suspends, "`.do` workflow must mark checked.suspends == true");
@@ -718,9 +718,9 @@ pub extern "C" fn main() -> i32 {
             wf_checked.findings,
         );
 
-        let (body, _) = program.function(wf_idx).body.expect("workflow body");
+        let (body, _) = program.function(wf_idx).expect("function in program").body.expect("workflow body");
         let view = body.view(program.body_types(wf_idx));
-        let sig = program.sig(wf_idx);
+        let sig = program.sig(wf_idx).expect("function signature");
         let adts = ProgramAdts(&program);
 
         // 3. Lower real parsed/lowered/typechecked body to pre-split LIR with 2 `Op::Suspend`s.
@@ -833,7 +833,7 @@ pub extern "C" fn main() -> i32 {
         let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
         let checked = program.check_all().expect("check_all");
         let bad_idx = (0..program.fn_count())
-            .find(|&i| path_matches(program.function(i).path, "bad"))
+            .find(|&i| path_matches(program.function(i).expect("function in program").path, "bad"))
             .expect("bad row in Front2Program");
         let bad_checked = checked[bad_idx].as_ref().expect("bad checked record");
         assert!(bad_checked.suspends, "bad must mark checked.suspends == true");
@@ -998,22 +998,22 @@ pub extern "C" fn main() -> i32 {
 
         let find_fn = |name: &str| {
             (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).path, name))
+                .find(|&i| path_matches(program.function(i).expect("function in program").path, name))
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
         let pure_idx = find_fn("pure_add");
         let pure_checked = checked[pure_idx].as_ref().expect("pure_add checked record");
-        let (pure_body, _) = program.function(pure_idx).body.expect("pure_add body");
+        let (pure_body, _) = program.function(pure_idx).expect("function in program").body.expect("pure_add body");
         let pure_view = pure_body.view(program.body_types(pure_idx));
         assert!(!pure_checked.suspends, "pure fn must not mark checked.suspends");
         assert!(!has_do_exprs(&pure_view), "pure fn must report has_do_exprs == false");
 
         let wf_idx = find_fn("bounded_workflow");
         let wf_checked = checked[wf_idx].as_ref().expect("bounded_workflow checked record");
-        let (wf_body, _) = program.function(wf_idx).body.expect("bounded_workflow body");
+        let (wf_body, _) = program.function(wf_idx).expect("function in program").body.expect("bounded_workflow body");
         let wf_view = wf_body.view(program.body_types(wf_idx));
-        let wf_sig = program.sig(wf_idx);
+        let wf_sig = program.sig(wf_idx).expect("function signature");
         let adts = ProgramAdts(&program);
         assert!(wf_checked.suspends, "`.do` workflow must mark checked.suspends == true");
         assert!(has_do_exprs(&wf_view), "`.do` workflow must report has_do_exprs == true");
@@ -1111,15 +1111,15 @@ pub extern "C" fn main() -> i32 {
         let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
         let checked = program.check_all().expect("check_all");
         let wf_idx = (0..program.fn_count())
-            .find(|&i| path_matches(program.function(i).path, "deferred_workflow"))
+            .find(|&i| path_matches(program.function(i).expect("function in program").path, "deferred_workflow"))
             .expect("deferred_workflow row in Front2Program");
         let wf_checked = checked[wf_idx].as_ref().expect("deferred_workflow checked record");
         assert!(wf_checked.suspends, "deferred_workflow must mark checked.suspends == true");
 
-        let (body, _) = program.function(wf_idx).body.expect("deferred_workflow body");
+        let (body, _) = program.function(wf_idx).expect("function in program").body.expect("deferred_workflow body");
         let view = body.view(program.body_types(wf_idx));
         assert!(has_do_exprs(&view), "deferred_workflow must report has_do_exprs == true");
-        let sig = program.sig(wf_idx);
+        let sig = program.sig(wf_idx).expect("function signature");
         let adts = ProgramAdts(&program);
 
         // 1. Build pre-split LIR and confirm 2 suspend points and bounded grace_max_steps == 2.
@@ -1173,7 +1173,7 @@ pub extern "C" fn main() -> i32 {
             StateNode { id: StateId(3), name: "CancelInnerDefer", loop_state: false, initial_handles: 0 },
             StateNode { id: StateId(4), name: "CancelOuterDefer", loop_state: false, initial_handles: 0 },
         ];
-        let mut graph_edges = blaze_own::Vec::new_in(alloc);
+        let mut graph_edges = crate::guarded::OwnedVec::new_in(alloc);
         for edge in &split.graph.edges {
             let from = match edge.from_point {
                 None => StateId(0),
@@ -1193,15 +1193,15 @@ pub extern "C" fn main() -> i32 {
                 }
                 other => panic!("unexpected lowered machine edge: {other:?}"),
             };
-            graph_edges.push(GraphEdge { from, kind, handle_op: HandleOp::None, label });
+            graph_edges.push_in(GraphEdge { from, kind, handle_op: HandleOp::None, label });
         }
-        graph_edges.push(GraphEdge {
+        graph_edges.push_in(GraphEdge {
             from: StateId(3),
             kind: EdgeKind::CancelCleanup { to: StateId(4) },
             handle_op: HandleOp::None,
             label: "lifo_inner_to_outer_defer",
         });
-        graph_edges.push(GraphEdge {
+        graph_edges.push_in(GraphEdge {
             from: StateId(4),
             kind: EdgeKind::Abandon,
             handle_op: HandleOp::None,
@@ -1353,7 +1353,7 @@ pub extern "C" fn main() -> i32 {
 
         let find_fn = |name: &str| {
             (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).path, name))
+                .find(|&i| path_matches(program.function(i).expect("function in program").path, name))
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
@@ -1362,7 +1362,7 @@ pub extern "C" fn main() -> i32 {
         let pure_checked = checked[pure_idx].as_ref().expect("pure_step checked record");
         assert!(pure_checked.diags.is_empty(), "pure_step diags: {:?}", pure_checked.diags);
         assert!(!pure_checked.suspends, "pure_step must not mark checked.suspends");
-        let (pure_body, _) = program.function(pure_idx).body.expect("pure_step body");
+        let (pure_body, _) = program.function(pure_idx).expect("function in program").body.expect("pure_step body");
         let pure_view = pure_body.view(program.body_types(pure_idx));
         assert!(!has_do_exprs(&pure_view), "pure_step must report has_do_exprs == false");
 
@@ -1371,10 +1371,10 @@ pub extern "C" fn main() -> i32 {
         let do_checked = checked[do_idx].as_ref().expect("suspending_step checked record");
         assert!(do_checked.diags.is_empty(), "suspending_step diags: {:?}", do_checked.diags);
         assert!(do_checked.suspends, "suspending_step must mark checked.suspends == true");
-        let (do_body, _) = program.function(do_idx).body.expect("suspending_step body");
+        let (do_body, _) = program.function(do_idx).expect("function in program").body.expect("suspending_step body");
         let do_view = do_body.view(program.body_types(do_idx));
         assert!(has_do_exprs(&do_view), "suspending_step must report has_do_exprs == true");
-        let do_sig = program.sig(do_idx);
+        let do_sig = program.sig(do_idx).expect("function signature");
         let adts = ProgramAdts(&program);
 
         let mut ground = PortableTys::new_in(alloc);
@@ -1492,14 +1492,14 @@ pub extern "C" fn main() -> i32 {
 
         let find_fn = |name: &str| {
             (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).path, name))
+                .find(|&i| path_matches(program.function(i).expect("function in program").path, name))
                 .unwrap_or_else(|| panic!("missing `{name}` in Front2Program"))
         };
 
         let pure_idx = find_fn("pure_core");
         let driver_idx = find_fn("fs_clock_driver");
-        let pure_key = program.function(pure_idx).key;
-        let driver_key = program.function(driver_idx).key;
+        let pure_key = program.function(pure_idx).expect("function in program").key;
+        let driver_key = program.function(driver_idx).expect("function in program").key;
         assert!(checked[pure_idx].as_ref().expect("pure_core checked").diags.is_empty());
         assert!(checked[driver_idx].as_ref().expect("fs_clock_driver checked").diags.is_empty());
 
@@ -1668,7 +1668,7 @@ pub extern "C" fn main() -> i32 {
             let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
             let checked = program.check_all().expect("check_all");
             let bad_idx = (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).path, "bad_core"))
+                .find(|&i| path_matches(program.function(i).expect("function in program").path, "bad_core"))
                 .expect("bad_core row in Front2Program");
             let bad_checked = checked[bad_idx].as_ref().expect("bad_core checked record");
             assert!(bad_checked.suspends, "bad_core must mark checked.suspends == true");
@@ -1713,7 +1713,7 @@ pub extern "C" fn main() -> i32 {
             let mut program = Front2Program::new(&names, &prog_frame, &sources, alloc).expect("front2 program");
             let checked = program.check_all().expect("check_all");
             let ok_idx = (0..program.fn_count())
-                .find(|&i| path_matches(program.function(i).path, "bad_core"))
+                .find(|&i| path_matches(program.function(i).expect("function in program").path, "bad_core"))
                 .expect("bad_core row in Front2Program");
             let ok_checked = checked[ok_idx].as_ref().expect("bad_core checked record");
             assert!(ok_checked.suspends, "driver `.do` must mark checked.suspends == true");

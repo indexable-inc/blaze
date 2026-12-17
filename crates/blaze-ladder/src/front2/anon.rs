@@ -276,6 +276,7 @@ pub(super) type Columns<'n> = blaze_hash::HashMap<ItemKey, TextMarks<'n>, &'n bl
 pub enum FileFail {
     /// Its key is another item's (rule 21).
     Clash(KeyClash),
+    Rows(super::rows::RowsError),
     /// Its type could not be put in the records' table.
     Type(Why),
     /// Its type has no name to write (never: [`Ask::of`] refuses such a type).
@@ -283,9 +284,35 @@ pub enum FileFail {
     Marks { item: ItemKey, error: blaze_expand::origin_column::ColumnError },
 }
 
+impl FileFail {
+    pub(super) fn row_error(&self) -> Option<super::rows::RowsError> {
+        match self {
+            Self::Rows(error) => Some(*error),
+            Self::Clash(clash) => match &clash.cause {
+                super::keys::KeyFailure::Rows(error) => Some(*error),
+                super::keys::KeyFailure::Conflict { .. } => None,
+            },
+            Self::Type(_) | Self::NoName(_) | Self::Marks { .. } => None,
+        }
+    }
+
+    pub(super) fn into_const_fail(self, need: LibKey) -> super::consts::ConstFail {
+        use super::consts::ConstFail;
+        let item = checker_of(need);
+        match self.row_error() {
+            Some(source) => {
+                let error = super::heads::HeadError::rows(super::heads::Want::Fn(need), source);
+                ConstFail::Body { item, error: super::body::BodyError::Head { item: need, error } }
+            }
+            None => ConstFail::Eval(format!("constant {item:?}: {self}").into_boxed_str()),
+        }
+    }
+}
+
 impl core::fmt::Display for FileFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            FileFail::Rows(error) => write!(f, "filing an anonymous constant: {error}"),
             FileFail::Clash(c) => write!(f, "an anonymous constant's key: {c}"),
             FileFail::Type(why) => write!(f, "an anonymous constant's type: {why:?}"),
             FileFail::NoName(n) => write!(f, "an anonymous constant of the type {n:?}, which has no name to write"),
@@ -699,7 +726,8 @@ fn file_marks<'n>(
     let rows = with alloc = alloc {
         let mut rows = guard(CapVec::with_capacity(marked.rows.len()), alloc);
         for &(offset, mark) in marked.rows.iter() {
-            let at = prefix + offset as usize;
+            let at = usize::try_from(offset).ok().and_then(|n| prefix.checked_add(n))
+                .ok_or(ColumnError::TooLarge { at: usize::MAX })?;
             rows.0.push((u32::try_from(at).map_err(|_| ColumnError::TooLarge { at })?, mark));
         }
         rows
@@ -875,7 +903,7 @@ pub fn body_value<H: super::types::Heads + ?Sized>(heads: &H, ask: Ask, r: blaze
 /// eligible for batch evaluation, in asking order (e.g. enum discriminants).
 /// A mandatory body need is evaluated by the driver that requested it.
 pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibKey, Alloc<'static>>, FileFail> {
-    let asked = core::mem::replace(&mut *store.maps.anon_asked.borrow_mut(), blaze_own::Vec::new_in(store.tys.alloc()));
+    let asked = core::mem::replace(&mut *store.maps.anon_asked.borrow_mut(), crate::guarded::OwnedVec::new_in(store.tys.alloc()));
     let mut needs = Vec::with_capacity_in(asked.len(), store.tys.alloc());
     for a in asked.iter() {
         if a.body.is_none() {
@@ -910,15 +938,18 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
         let output = intern(&mut store.tys, a.ty).map_err(FileFail::Type)?;
         let mut head = FnHead::inline_const(a.module, text, a.module, output, alloc);
         if let Some(sp) = &a.shadowed_params {
-            head.params.extend_from_slice(sp.params.as_slice());
-            head.consts.extend_from_slice(sp.consts.as_slice());
+            head.params.extend_from_slice_in(sp.params.as_slice());
+            head.consts.extend_from_slice_in(sp.consts.as_slice());
         }
         if let Some(ty) = a.self_ty {
             head.self_ = SelfTy::Ty(ty, None);
         }
         // An array length or a const argument's constant: no clause, no lifetime in scope.
-        store.preds.insert(key, Preds::new_in(super::heads_regions::Scope::new_in(alloc)));
-        store.fns.insert(key, head);
+        let previous = store.preds.push_override(key, Preds::new_in(super::heads_regions::Scope::new_in(alloc))).map_err(FileFail::Rows)?;
+        if let Err(error) = store.fns.insert(key, head) {
+            store.preds.restore_override(key, previous);
+            return Err(FileFail::Rows(error));
+        }
     }
     Ok(needs)
 }

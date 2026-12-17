@@ -1448,7 +1448,7 @@ fn main() {}
     seeded
         .file_heads(Want::Head(cfg), [(HeadAt::Fn(dk), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads dk: {e}"));
-    seeded.field_defaults.insert(rk, blaze_own::Vec::from_array_in([Some(dk)], alloc));
+    seeded.field_defaults.insert(rk, blaze_ladder::Covariant::from_slice_in(&[Some(dk)], alloc)).expect("seed field defaults");
     let (mut buckets, mut consts) = (None, Consts::default());
     let mut r = Records { names: &names, index: &front.index, store: &mut seeded, keys: &mut seeded_keys, buckets: &mut buckets, consts: None, order: BuildOrder::AsAsked };
     let val = consts.value(&mut r, prepared, dk).unwrap_or_else(|e| panic!("eval seeded structural record default: {e}"));
@@ -2949,7 +2949,7 @@ fn main() {}
     direct
         .file_heads(Want::Adt(opts_after), [(HeadAt::Fn(dk_before), blaze_own::Box::into_inner(decoded))])
         .unwrap_or_else(|e| panic!("file_heads: {e}"));
-    direct.field_defaults.insert(checker_of(opts_after), blaze_own::Vec::from_array_in([Some(dk_before)], alloc));
+    direct.field_defaults.insert(checker_of(opts_after), blaze_ladder::Covariant::from_slice_in(&[Some(dk_before)], alloc)).expect("seed field defaults");
     assert!(
         blaze_ladder::front2::body::lower_member(&names_after, prepared, &mut direct_keys, &mut direct, dk_before).is_err(),
         "lower_member must refuse stale field default key after blank-line shift"

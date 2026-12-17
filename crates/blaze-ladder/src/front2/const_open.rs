@@ -176,7 +176,7 @@ fn resolve_use_target<'n, S: NamesSource<'n>>(
     }
     let dollar = if row.abs { None } else { super::glob_uses::dollar_of(row.path.first().copied(), row.first_mark) };
     match resolver.path_with(at_module, dollar, row.abs, row.path, ns) {
-        Ok(t) if t.consumed as usize == row.path.len() => Ok(Some(t)),
+        Ok(t) if usize::try_from(t.consumed).ok() == Some(row.path.len()) => Ok(Some(t)),
         Ok(_) | Err(ResolveError::Path(_)) => Ok(None),
         Err(e @ ResolveError::NoText { .. }) => Err(Why::Resolve(e, range)),
     }

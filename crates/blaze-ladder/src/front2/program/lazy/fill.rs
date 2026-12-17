@@ -113,7 +113,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         -> Filled<'n, usize>
     {
         use blaze_core::wait::Clock as _;
-        if self.rows.by_key.get().0.get(&key).is_some_and(|&i| self.rows.is_checked(i as usize)) {
+        if self.rows.index_of(key).is_some_and(|i| self.rows.is_checked(i)) {
             return Err(LazyRefusal::AskedTwice { key });
         }
         self.last_check_timings = crate::seam::CheckTimings::default();
@@ -476,8 +476,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// it as a value was found by its record, so nothing of this run made its head and the
     /// build's `Adts::abi` had no answer.
     pub(super) fn head_row_key(&mut self, key: ItemKey) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get().0.get(&key) {
-            return Ok(i as usize);
+        if let Some(i) = self.rows.index_of(key) {
+            return Ok(i);
         }
         self.locate(key)?;
         if !self.store.fns.contains_key(&key) && !self.store.ctors.contains_key(&key) {
@@ -492,7 +492,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     pub(super) fn done_row(&mut self, i: usize) {
         let Some(row) = self.rows.cols.lives_mut().get_mut(i) else { return };
         let Some(slot) = *row else { return };
-        let Some(body) = self.live.as_mut_slice().get_mut(slot as usize) else { return };
+        let Ok(at) = usize::try_from(slot) else { return };
+        let Some(body) = self.live.as_mut_slice().get_mut(at) else { return };
         if body.take().is_none() {
             return;
         }
@@ -695,8 +696,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// trait's fn called as declared is read from what is made, not from what a check of the
     /// caller happened to make before. A ctor's head is its ADT's (`adt_rows`, run before).
     fn callee_row(&mut self, callee: ItemKey) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get().0.get(&callee) {
-            return Ok(i as usize);
+        if let Some(i) = self.rows.index_of(callee) {
+            return Ok(i);
         }
         self.locate(callee)?;
         self.located_callee_row(callee)
@@ -754,8 +755,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// is filed first (lazy/locate.rs), as `target_of` files it: its row path is read from
     /// the key map.
     fn row(&mut self, key: ItemKey, of_trait: bool) -> Result<usize, LazyRefusal> {
-        if let Some(&i) = self.rows.by_key.get().0.get(&key) {
-            return Ok(i as usize);
+        if let Some(i) = self.rows.index_of(key) {
+            return Ok(i);
         }
         self.locate(key)?;
         self.make_located_row(key, of_trait)
@@ -1130,8 +1131,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // The text written at the range, when the range is the file's own (an expansion's row
         // is at its outermost call: the call's text).
         let written = names.item_start(lib).and_then(|(_, item_start)| {
-            let from = item_start.checked_add(start)? as usize;
-            let to = from.checked_add(len as usize)?;
+            let from = usize::try_from(item_start.checked_add(start)?).ok()?;
+            let to = from.checked_add(usize::try_from(len).ok()?)?;
             names.file_text(place.krate, i)?.get(from..to)
         });
         Some((format!("{shown}:{line}"), written))
@@ -1395,7 +1396,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let mut to_eval: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);
         for k in to_locate {
             if let Some(record) = shared.as_ref().and_then(|shared| shared.get_pure_const(k)) {
-                self.locate_record_statics(&record);
+                self.locate_record_statics(&record)?;
                 self.file_const(k, record);
                 continue;
             }
@@ -1508,7 +1509,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     fn load_static(&mut self, item: ItemKey) -> Result<(blaze_build::StaticItem, Option<DataRecord<Global>>), LazyRefusal> {
         let shared = self.shared();
         if let Some((record, kind)) = shared.as_ref().and_then(|shared| shared.get_pure_static(item)) {
-            self.locate_record_statics(&record);
+            self.locate_record_statics(&record)?;
             return Ok((kind, Some(record)));
         }
         // Locate the static first so body-local statics (both Rust `static X: OnceLock<..>`
@@ -1792,7 +1793,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
         let live = Live { row, made, lits };
         let slot = if let Some(&slot) = self.free_live.last() {
-            let entry = self.live.as_mut_slice().get_mut(slot as usize).ok_or_else(|| invalid("missing free body slot"))?;
+            let at = usize::try_from(slot).map_err(|_| invalid("invalid free body slot"))?;
+            let entry = self.live.as_mut_slice().get_mut(at).ok_or_else(|| invalid("missing free body slot"))?;
             if entry.is_some() {
                 return Err(invalid("free body slot still in use"));
             }

@@ -135,7 +135,7 @@ fn compare_call_graph(shape: Shape, n: usize, entry: ItemKey, new: &mut Side<'_>
     // Rebuild the oldest body after every later head was made. Its written tuple still
     // has the same two elements, including their order in its original type list.
     let i = new.program.entry().unwrap();
-    let (body, _) = new.program.function(i).body.unwrap();
+    let (body, _) = new.program.function(i).expect("indexed function row").body.unwrap();
     let tys = new.program.body_types(i);
     let pair = body.stmts.iter().find_map(|s| match s { Stmt::Let { ty, .. } => *ty, Stmt::Expr { .. } | Stmt::Item => None }).unwrap();
     let PNode::Tuple(fields) = tys.node(pair).unwrap() else { panic!("main's annotated local is a tuple") };
@@ -259,7 +259,7 @@ pub extern "C" fn main() -> u32 {
         ] {
             let i = new.program.fn_index(owner).unwrap();
             let types = new.program.body_types(i);
-            let (body, _) = new.program.function(i).body.unwrap();
+            let (body, _) = new.program.function(i).expect("indexed function row").body.unwrap();
             let ty = body.stmts.iter().find_map(|stmt| match *stmt {
                 Stmt::Let { ty: Some(t), .. } if pair_fields(types, t) == Some(fields) => Some(t),
                 Stmt::Let { .. } | Stmt::Expr { .. } | Stmt::Item => None,

@@ -60,17 +60,53 @@ pub enum Origin {
     Member { container: ItemKey, kind: MemberKind, name: Box<str> },
 }
 
-/// Two origins under one checker key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A checker key that could not be filed.
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyClash {
     pub key: ItemKey,
-    pub first: Origin,
-    pub second: Origin,
+    pub cause: KeyFailure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyFailure {
+    Conflict { first: Origin, second: Origin },
+    Rows(super::rows::RowsError),
+}
+
+impl KeyClash {
+    pub(crate) fn reason(&self) -> &'static str {
+        match &self.cause {
+            KeyFailure::Conflict { .. } => "two items share a checker key",
+            KeyFailure::Rows(super::rows::RowsError::Full { .. }) => "the checker key table is full",
+            KeyFailure::Rows(super::rows::RowsError::ReentrantInsert) => "nested insertion into the checker key table",
+        }
+    }
+
+    pub fn first(&self) -> Option<&Origin> {
+        match &self.cause {
+            KeyFailure::Conflict { first, .. } => Some(first),
+            KeyFailure::Rows(_) => None,
+        }
+    }
+}
+
+impl core::fmt::Debug for KeyClash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut fields = f.debug_struct("KeyClash");
+        fields.field("key", &self.key);
+        match &self.cause {
+            KeyFailure::Conflict { first, second } => fields.field("first", first).field("second", second),
+            KeyFailure::Rows(error) => fields.field("rows", error),
+        }.finish()
+    }
 }
 
 impl core::fmt::Display for KeyClash {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "two items share the checker key {:#034x} (rule 21): {:?} and {:?}", self.key.0, self.first, self.second)
+        match &self.cause {
+            KeyFailure::Conflict { first, second } => write!(f, "two items share the checker key {:#034x} (rule 21): {first:?} and {second:?}", self.key.0),
+            KeyFailure::Rows(error) => write!(f, "filing checker key {:#034x}: {error}", self.key.0),
+        }
     }
 }
 
@@ -177,9 +213,9 @@ impl Keys {
     /// `Coroutine::resume`), files both its container's `Origin::Item` and the member's
     /// `Origin::Member` so subsequent `resolve_instance` / `assoc_parent` queries never observe
     /// an unfiled member key and misresolve a trait method to itself.
-    pub fn file_asked_key<'n, S: super::source::NamesSource<'n>>(&self, names: S, lib: LibKey) -> ItemKey {
+    pub fn file_asked_key<'n, S: super::source::NamesSource<'n>>(&self, names: S, lib: LibKey) -> Result<ItemKey, KeyClash> {
         let Some((owner, name)) = names.member_owner(lib) else {
-            return self.item(lib).unwrap_or_else(|_| checker_of(lib));
+            return self.item(lib);
         };
         let mut kind = None;
         names.each_member(owner, &mut |m| {
@@ -189,10 +225,10 @@ impl Keys {
         });
         match kind {
             Some(kind) => {
-                let container = self.item(owner).unwrap_or_else(|_| checker_of(owner));
-                self.member(container, kind, name).unwrap_or_else(|_| member_key(container, kind, name))
+                let container = self.item(owner)?;
+                self.member(container, kind, name)
             }
-            None => self.item(lib).unwrap_or_else(|_| checker_of(lib)),
+            None => self.item(lib),
         }
     }
 
@@ -256,7 +292,7 @@ fn member_key(container: ItemKey, kind: MemberKind, name: &str) -> ItemKey {
     MEMBER_HASHES.with(|count| count.set(count.get() + 1));
     // The bytes `ContentId::of` hashed from one buffer, fed in three updates: BLAKE3's output is
     // a function of the bytes fed, not of how they are split, so the key is unchanged.
-    let id = blaze_ids::Hasher::new("blaze-ladder front2 member key 1").update(&container.0.to_be_bytes()).update(&[kind as u8]).update(name.as_bytes()).finish();
+    let id = blaze_ids::Hasher::new("blaze-ladder front2 member key 1").update(&container.0.to_be_bytes()).update(&[super::head_record::member_kind_byte(kind)]).update(name.as_bytes()).finish();
     // The container's crate prefix, then 64 bits of the member's hash.
     let mut first = [0u8; 16];
     let owner = container.0.to_be_bytes();
@@ -312,9 +348,9 @@ impl Keys {
     fn file_with_body(&self, k: ItemKey, origin: Origin, live: Option<ItemKey>) -> Result<ItemKey, KeyClash> {
         match self.origins.get(&k) {
             Some((first, body)) if *first == origin && *body == live => Ok(k),
-            Some((first, _)) => Err(KeyClash { key: k, first: first.clone(), second: origin }),
+            Some((first, _)) => Err(KeyClash { key: k, cause: KeyFailure::Conflict { first: first.clone(), second: origin } }),
             None => {
-                self.origins.insert(k, (origin, live));
+                self.origins.insert(k, (origin, live)).map_err(|error| KeyClash { key: k, cause: KeyFailure::Rows(error) })?;
                 Ok(k)
             }
         }

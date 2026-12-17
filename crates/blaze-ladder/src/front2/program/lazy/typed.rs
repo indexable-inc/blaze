@@ -101,7 +101,12 @@ impl RunChecked {
     pub const ALL: [RunChecked; 4] = [RunChecked::Toolchain, RunChecked::Dependency, RunChecked::Local, RunChecked::Unrecorded];
 
     pub fn index(self) -> usize {
-        self as usize
+        match self {
+            Self::Toolchain => 0,
+            Self::Dependency => 1,
+            Self::Local => 2,
+            Self::Unrecorded => 3,
+        }
     }
 
     /// The kind as the run's closing line names it.
@@ -230,7 +235,7 @@ impl<'n, S: PositionSource<'n>> KeptBodies for Rechecked<'n, S> {
 
 use super::shared::{SharedBytes, SharedLazyFront};
 use blaze_own::SharedAlloc;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use crate::run::make_one::{Typing, TypingCounts};
 use crate::seam::FrontEnd;
 
@@ -325,7 +330,7 @@ impl Slot {
         copy.suspends = false;
         let bytes = checked_record::encode(&copy, shared.local())?;
         Ok(Self {
-            bytes: Arc::new_in(blaze_own::Vec::from_slice_in(&bytes, shared), shared),
+            bytes: super::shared::shared_bytes(&bytes, shared),
             checked: Decoded(OnceLock::from(Ok(Frozen(blaze_own::Box::new_in(copy, shared))))),
         })
     }

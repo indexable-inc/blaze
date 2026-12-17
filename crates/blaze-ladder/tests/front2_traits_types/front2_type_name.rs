@@ -618,7 +618,7 @@ pub extern "C" fn main() -> i32 {
         let tn = program.type_names().expect("Front2Program implements TypeNames");
         let mut main_path = blaze_ladder::Covariant::new(blaze_own::cap::String::new(), alloc);
         let entry = program.entry().expect("entry");
-        let main_key = program.function(entry).key;
+        let main_key = program.function(entry).expect("indexed function row").key;
         assert!(tn.item_path(main_key, &mut |s| {
             with alloc = alloc {
                 main_path.push_str(s);

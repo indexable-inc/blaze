@@ -25,7 +25,8 @@ use std::alloc::Global;
 
 use blaze_hash::cap::Map;
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::SharedVec;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 use blaze_typeck::{ItemKey, ReadList};
@@ -56,7 +57,7 @@ fn digest_rows(list: &ReadList<'_>, scratch: Alloc<'_>, mut keep: Option<&mut Co
     let mut h = Hasher::new(READS_DOMAIN);
     let questions = list.questions();
     let answers = list.rows.column::<1>();
-    h.update(&(questions.len() as u64).to_le_bytes());
+    h.update(&u64::try_from(questions.len()).unwrap_or(u64::MAX).to_le_bytes());
     let mut bytes = Covariant::new(CapVec::new(), scratch);
     for (q, answer) in questions.iter().zip(answers) {
         bytes.clear();
@@ -119,14 +120,14 @@ pub struct ReadsDiff {
     /// Each second-check row not in the first, in question order: the question, its answer
     /// now, and the first check's answer to the same question (`None`: not asked then). At
     /// most [`MOST_DIFF_ROWS`].
-    pub second_only: Vec<(tc::Question, u64, Option<u64>), Global>,
+    pub second_only: SharedVec<(tc::Question, u64, Option<u64>), Global>,
     /// How many rows of the second check differ in all (`second_only` holds the first ones).
     pub second_differ: u32,
     /// How many of the first check's questions the second did not ask.
     pub first_only: u32,
     /// The checked body, by path, and each `second_only` row's item, by path (rule 19): filled
     /// where the store is at hand ([`check_body_asked`]), else empty.
-    pub shown: Vec<Box<str, Global>, Global>,
+    pub shown: SharedVec<Box<str, Global>, Global>,
 }
 
 /// The most differing rows a [`ReadsDiff`] names.
@@ -149,9 +150,9 @@ impl ReadsDiff {
     /// Names the body `owner` and each differing row's item by path, as [`super::check::key_shown`] does.
     fn name<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, owner: ItemKey) {
         self.shown.clear();
-        self.shown.push(super::check::key_shown(r, owner));
+        self.shown.push_in(super::check::key_shown(r, owner));
         for (q, _, _) in self.second_only.iter() {
-            self.shown.push(match question_item(q) {
+            self.shown.push_in(match question_item(q) {
                 Some(k) => super::check::key_shown(r, k),
                 None => Box::from("-"),
             });
@@ -174,7 +175,7 @@ impl core::fmt::Display for ReadsDiff {
                 Some(then) => write!(f, "; {q:?} answered {then:#018x} first, {now:#018x} second")?,
                 None => write!(f, "; {q:?} asked only by the second check (answer {now:#018x})")?,
             }
-            if let Some(item) = self.shown.get(at + 1) {
+            if let Some(item) = self.shown.as_slice().get(at + 1) {
                 write!(f, " [{item}]")?;
             }
         }
@@ -227,7 +228,7 @@ impl Digests {
     /// How `list` differs from the first check's rows `had`.
     fn diff(&self, had: FiledReads, list: &ReadList<'_>, scratch: Alloc<'_>) -> ReadsDiff {
         let questions = list.questions();
-        let mut diff = ReadsDiff { first_rows: had.count, second_rows: u32::try_from(questions.len()).unwrap_or(u32::MAX), first_kept: false, second_only: Vec::new_in(Global), second_differ: 0, first_only: 0, shown: Vec::new_in(Global) };
+        let mut diff = ReadsDiff { first_rows: had.count, second_rows: u32::try_from(questions.len()).unwrap_or(u32::MAX), first_kept: false, second_only: SharedVec::new_in(Global), second_differ: 0, first_only: 0, shown: SharedVec::new_in(Global) };
         let Some(first) = had.kept.and_then(|(start, end)| self.rows.as_slice().get(start..end)) else { return diff };
         diff.first_kept = true;
         let mut now = Covariant::new(with alloc = scratch { CapVec::with_capacity(questions.len()) }, scratch);
@@ -239,7 +240,7 @@ impl Digests {
             }
             diff.second_differ = diff.second_differ.saturating_add(1);
             if diff.second_only.len() < MOST_DIFF_ROWS {
-                diff.second_only.push((question, row.answer, then.map(|t| t.answer)));
+                diff.second_only.push_in((question, row.answer, then.map(|t| t.answer)));
             }
         }
         diff.first_only = u32::try_from(first.iter().filter(|t| !now.iter().any(|r| r.question == t.question)).count()).unwrap_or(u32::MAX);
