@@ -16,7 +16,7 @@ use core::fmt;
 use std::{
     ffi::OsString,
     os::{
-        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd},
+        fd::{AsFd as _, AsRawFd as _, OwnedFd},
         unix::fs::MetadataExt as _,
     },
 };
@@ -1231,33 +1231,9 @@ pub fn run_traced<'a>(script: &TracedScript<'_>, alloc: Alloc<'a>) -> Result<Scr
     let mut driver = TracedDriver::new(script);
 
     // Create Unix `socketpair`, mark both ends close-on-exec, and pass `child_fd` to FD 4.
-    let [host_raw, child_raw] = blaze_sys::posix::net::socketpair(
-        blaze_sys::posix::net::AF_UNIX,
-        blaze_sys::posix::net::SOCK_STREAM,
-        0,
-    )
-    .map_err(|errno| ComptimeScriptError::Socket {
+    let [host_fd, child_fd] = crate::confined_worker::ipc_pair().map_err(|(op, errno)| ComptimeScriptError::Socket {
         package: script.package.to_owned(),
-        op: "create",
-        errno: i32::from(errno.raw()),
-    })?;
-    // SAFETY: `socketpair` returned two newly allocated open descriptors owned exclusively here.
-    let host_fd = unsafe { OwnedFd::from_raw_fd(host_raw.raw()) };
-    // SAFETY: `socketpair` returned two newly allocated open descriptors owned exclusively here.
-    let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw.raw()) };
-    blaze_sys::posix::io::set_close_on_exec(host_raw, true).map_err(|errno| ComptimeScriptError::Socket {
-        package: script.package.to_owned(),
-        op: "cloexec(host)",
-        errno: i32::from(errno.raw()),
-    })?;
-    blaze_sys::posix::io::set_close_on_exec(child_raw, true).map_err(|errno| ComptimeScriptError::Socket {
-        package: script.package.to_owned(),
-        op: "cloexec(child)",
-        errno: i32::from(errno.raw()),
-    })?;
-    blaze_sys::posix::io::set_nonblocking(host_raw, true).map_err(|errno| ComptimeScriptError::Socket {
-        package: script.package.to_owned(),
-        op: "nonblock(host)",
+        op,
         errno: i32::from(errno.raw()),
     })?;
 
@@ -1534,7 +1510,7 @@ impl inproc_eval::Host for SourceHost<'_, '_, '_, '_> {
             || key.starts_with("CARGO_FEATURE_")
             || key.starts_with("CARGO_PKG_")
             || blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV.iter().any(|&(name, value)| {
-                name == key && self.context.driver.env.get(key).is_none_or(|given| given == value)
+                name == key && self.context.driver.env.get(key).map_or(true, |given| given == value)
             });
         if !stable || key.contains(['=', '\0']) {
             return Err(BailReason::Host);
@@ -1911,7 +1887,7 @@ pub unsafe fn run_traced_inproc_fn_planted<'a, P: Planted<ComptimePlant>>(
         };
         let (result, rejected) = {
             let mut ctx = InprocCtx { handler: Some(&mut state) };
-            let ctx_ptr = core::ptr::from_mut(&mut ctx).cast::<u8>();
+            let ctx_ptr = core::ptr::addr_of_mut!(ctx).cast::<u8>();
             let clear_guard = InprocClearGuard(clear);
             let result = catch_unwind(AssertUnwindSafe(|| -> Result<i32, ComptimeScriptError> {
                 // SAFETY: `ctx_ptr` points to `ctx`, alive until after `catch_unwind` exits and
@@ -2076,9 +2052,14 @@ pub fn run_traced_inproc<'a>(
     let fail_str = |why: &str| fail(why.to_owned());
     // SAFETY: Opening verified `VerifiedSafe` build-script shared library via the shared loader.
     let lib = unsafe { crate::host::NativeLib::open(path, fail_str) }?;
-    let install_sym = lib.require(path, INPROC_INSTALL_SYMBOL, c"__blaze_comptime_install_inproc", fail_str)?;
-    let entry_sym = lib.require(path, INPROC_SCRIPT_ENTRY_SYMBOL, c"blaze_script_main", fail_str)?;
-    let clear_sym = lib.require(path, INPROC_CLEAR_SYMBOL, c"__blaze_comptime_clear_inproc", fail_str)?;
+    let require = |symbol: &str, bytes: &[u8]| {
+        let name = core::ffi::CStr::from_bytes_with_nul(bytes)
+            .map_err(|error| fail(format!("{symbol}: {error}")))?;
+        lib.require(path, symbol, name, fail_str)
+    };
+    let install_sym = require(INPROC_INSTALL_SYMBOL, b"__blaze_comptime_install_inproc\0")?;
+    let entry_sym = require(INPROC_SCRIPT_ENTRY_SYMBOL, b"blaze_script_main\0")?;
+    let clear_sym = require(INPROC_CLEAR_SYMBOL, b"__blaze_comptime_clear_inproc\0")?;
 
     // SAFETY: require returned the non-null interceptor install export of the
     // verified library, whose C ABI takes the frame callback and context.
@@ -2335,6 +2316,9 @@ fn spawn_confined_child(
 
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
     let filter = confine::build(Filter { processes: false }, &mut filter);
+    if filter.is_empty() {
+        return Err(confine_err("empty seccomp filter".to_owned()));
+    }
     let seconds = deadline.as_secs().saturating_add(u64::from(deadline.subsec_nanos() > 0)).max(1);
     let limits = [
         (Resource::Cpu, Rlimit { soft: seconds, hard: seconds.saturating_add(1) }),

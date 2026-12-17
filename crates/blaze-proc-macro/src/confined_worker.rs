@@ -293,34 +293,9 @@ impl ConfinedWorker {
     ) -> Result<Self, SandboxError> {
         check_platform_confinement(module)?;
 
-        let [host_raw, child_raw] = blaze_sys::posix::net::socketpair(
-            blaze_sys::posix::net::AF_UNIX,
-            blaze_sys::posix::net::SOCK_STREAM,
-            0,
-        )
-        .map_err(|errno| SandboxError::Socket {
+        let [host_fd, child_fd] = ipc_pair().map_err(|(op, errno)| SandboxError::Socket {
             module: module.to_owned(),
-            op: "create",
-            errno: i32::from(errno.raw()),
-        })?;
-        // SAFETY: `socketpair` returned two newly allocated open FDs exclusively owned here.
-        let host_fd = unsafe { OwnedFd::from_raw_fd(host_raw.raw()) };
-        // SAFETY: `socketpair` returned two newly allocated open FDs exclusively owned here.
-        let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw.raw()) };
-
-        blaze_sys::posix::io::set_close_on_exec(host_raw, true).map_err(|errno| SandboxError::Socket {
-            module: module.to_owned(),
-            op: "cloexec(host)",
-            errno: i32::from(errno.raw()),
-        })?;
-        blaze_sys::posix::io::set_close_on_exec(child_raw, true).map_err(|errno| SandboxError::Socket {
-            module: module.to_owned(),
-            op: "cloexec(child)",
-            errno: i32::from(errno.raw()),
-        })?;
-        blaze_sys::posix::io::set_nonblocking(host_raw, true).map_err(|errno| SandboxError::Socket {
-            module: module.to_owned(),
-            op: "nonblock(host)",
+            op,
             errno: i32::from(errno.raw()),
         })?;
 
@@ -909,6 +884,28 @@ fn write_all_nonblocking(fd: blaze_sys::Fd, mut bytes: &[u8], started_at: Instan
     Ok(())
 }
 
+/// Both ends belong to the caller. Only the explicit RunLink mapping survives exec.
+#[cfg(unix)]
+pub(crate) fn ipc_pair() -> Result<[OwnedFd; 2], (&'static str, blaze_sys::Errno)> {
+    use blaze_sys::posix::net::{AF_UNIX, SOCK_STREAM, socketpair};
+
+    #[cfg(target_os = "linux")]
+    let kind = SOCK_STREAM | blaze_sys::posix::net::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = SOCK_STREAM;
+    let [host, child] = socketpair(AF_UNIX, kind, 0).map_err(|e| ("create", e))?;
+    // SAFETY: socketpair returned two distinct, newly owned descriptors. Adopt
+    // both before any fallible operation so either setup error closes both.
+    let pair = unsafe { [OwnedFd::from_raw_fd(host.raw()), OwnedFd::from_raw_fd(child.raw())] };
+    #[cfg(not(target_os = "linux"))]
+    {
+        blaze_sys::posix::io::set_close_on_exec(host, true).map_err(|e| ("cloexec(host)", e))?;
+        blaze_sys::posix::io::set_close_on_exec(child, true).map_err(|e| ("cloexec(child)", e))?;
+    }
+    blaze_sys::posix::io::set_nonblocking(host, true).map_err(|e| ("nonblock(host)", e))?;
+    Ok(pair)
+}
+
 #[cfg(unix)]
 pub(crate) fn drain_raw_pipe(fd: &OwnedFd, take: &mut dyn FnMut(&[u8])) {
     let mut buf = [0u8; 4096];
@@ -963,7 +960,11 @@ fn spawn_confined_worker_process(
         module: module.to_owned(),
         why: format!("Seatbelt SBPL profile failed: {e:?}"),
     })?;
-    let profile_text = core::str::from_utf8(&profile[..profile.len().saturating_sub(1)]).map_err(|_| {
+    let profile_bytes = profile.strip_suffix(&[0]).ok_or_else(|| SandboxError::Seatbelt {
+        module: module.to_owned(),
+        why: "Seatbelt SBPL profile lacks a NUL terminator".to_owned(),
+    })?;
+    let profile_text = core::str::from_utf8(profile_bytes).map_err(|_| {
         SandboxError::Seatbelt {
             module: module.to_owned(),
             why: "Seatbelt SBPL profile is not UTF-8".to_owned(),
@@ -1083,7 +1084,10 @@ fn spawn_confined_worker_process(
     .map_err(|fault| confine_err(format!("ELF runtime closure confinement failed: {fault:?}")))?;
 
     let mut filter = [SockFilter { code: 0, jt: 0, jf: 0, k: 0 }; MOST_FILTER];
-    let filter_len = confine::build(Filter { processes: false }, &mut filter).len();
+    let filter = confine::build(Filter { processes: false }, &mut filter);
+    if filter.is_empty() {
+        return Err(confine_err("empty seccomp filter".to_owned()));
+    }
     // Pooled worker CPU budget (300s) + per-expansion host wall-clock deadline + 4 GiB VA cap.
     let limits = [
         (Resource::Cpu, Rlimit { soft: 300, hard: 301 }),
@@ -1092,7 +1096,7 @@ fn spawn_confined_worker_process(
     ];
     let confine = ChildConfine {
         ruleset: ruleset.fd(),
-        filter: filter.get(..filter_len).unwrap_or(&[]),
+        filter,
         limits: &limits,
         exec_fd: None,
     };
@@ -1464,12 +1468,21 @@ pub fn run_worker_main() -> i32 {
     let send_err = |msg: &str| {
         let _ = worker_send_frame(fd, WorkerTag::ReadyErr, msg.as_bytes());
     };
+    // RunLink made this descriptor inheritable for the worker exec only.
+    if let Err(errno) = blaze_sys::posix::io::set_close_on_exec(fd, true) {
+        send_err(&format!("cloexec(worker IPC) failed (errno {})", errno.raw()));
+        return 1;
+    }
     // SAFETY: The host starts this worker with the verified module path. Its initializers
     // run in this confined child, which keeps the handle live through all callbacks.
     let Ok(_lib) = (unsafe { crate::host::NativeLib::open(dylib_path, send_err) }) else {
         return 1;
     };
-    let Ok(expand_sym) = _lib.require(dylib_path, "blaze_proc_macro_expand", c"blaze_proc_macro_expand", send_err) else {
+    let Ok(expand_name) = core::ffi::CStr::from_bytes_with_nul(b"blaze_proc_macro_expand\0") else {
+        send_err("invalid proc-macro expansion symbol");
+        return 1;
+    };
+    let Ok(expand_sym) = _lib.require(dylib_path, "blaze_proc_macro_expand", expand_name, send_err) else {
         return 1;
     };
     let Ok(decls_sym) = _lib.require(dylib_path, &decls_name, &c_decls, send_err) else {
@@ -1508,7 +1521,7 @@ pub fn run_worker_main() -> i32 {
                     aborted: false,
                 };
                 let callbacks = BlazePmHostCallbacks {
-                    ctx: (&raw mut call_ctx).cast::<u8>(),
+                    ctx: core::ptr::addr_of_mut!(call_ctx).cast::<u8>(),
                     dispatch: worker_cb_dispatch,
                     reply: worker_cb_reply,
                     output: worker_cb_output,
@@ -1584,7 +1597,7 @@ mod tests {
             cached_cwd: None,
             aborted: false,
         };
-        let ptr = (&raw mut ctx).cast::<u8>();
+        let ptr = core::ptr::addr_of_mut!(ctx).cast::<u8>();
         let mut dst = [0u8; 2];
         // SAFETY: The context is exclusive and live. A null request is rejected before
         // dereference or IPC. dst can hold even the stale reply if the guard regresses.

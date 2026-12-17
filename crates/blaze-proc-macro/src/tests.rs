@@ -301,7 +301,10 @@ unsafe extern "C-unwind" fn mock_unwind_expand(
     panic!("direct native unwind");
 }
 
-/// Mock native proc-macro: returns a status code encoded in `decls` pointer address (0..=4096).
+/// Mock native proc-macro returning the caller's status.
+///
+/// # Safety
+/// `decls` must point to a live, aligned `u32` for the duration of the call.
 unsafe extern "C-unwind" fn mock_status_expand(
     _cb: *const BlazePmHostCallbacks,
     decls: *const c_void,
@@ -309,7 +312,8 @@ unsafe extern "C-unwind" fn mock_status_expand(
     _input: *const u8,
     _len: usize,
 ) -> u32 {
-    u32::try_from(decls.addr()).unwrap_or(99)
+    // SAFETY: The mock caller passes a shared pointer to its live u32 status.
+    unsafe { *decls.cast::<u32>() }
 }
 
 #[test]
@@ -467,14 +471,14 @@ fn native_callbacks_turn_panic_frame_and_unwind_into_diagnostics_and_refuse_nonz
     assert_eq!(unwind_ran.produced.diagnostics.len(), 1);
 
     // Non-zero status codes -> typed CallError::Failed.
-    for status in [1usize, 2 | (usize::from(crate::vfs::Errno::NOENT.0) << 8), 77] {
-        // SAFETY: `mock_status_expand` only reads the integer address of `decls`.
+    for status in [1u32, 2 | (u32::from(crate::vfs::Errno::NOENT.0) << 8), 77] {
+        // SAFETY: The aligned u32 stays live and immutable through the synchronous call.
         let err = unsafe {
             runtime
                 .expand_with_fn(
                     "demo 0.1.0",
                     mock_status_expand,
-                    core::ptr::without_provenance(status),
+                    core::ptr::addr_of!(status).cast(),
                     &demo_export(),
                     &call,
                     EDITION,

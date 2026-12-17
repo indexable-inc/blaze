@@ -581,7 +581,7 @@ impl Tree {
                         Some((name, _)) => (name, Filetype::Directory),
                         None => (below, Filetype::RegularFile),
                     };
-                    if entries.last().is_none_or(|(last, _)| last.as_slice() != name.as_bytes()) {
+                    if entries.last().map_or(true, |(last, _)| last.as_slice() != name.as_bytes()) {
                         entries.push((name.as_bytes().to_vec(), filetype));
                     }
                 }
@@ -1373,7 +1373,7 @@ impl ScriptSandbox {
     /// Admits `more` bytes into `OUT_DIR`.
     pub(crate) fn grow(&mut self, more: u64) -> Result<(), Stop> {
         let limit = self.script.limits.out_dir_bytes;
-        if self.out_bytes.checked_add(more).is_none_or(|total| total > limit) {
+        if self.out_bytes.checked_add(more).map_or(true, |total| total > limit) {
             return Err(self.refuse(Refusal::OutDir(format!("wrote more than {limit} bytes into OUT_DIR"))));
         }
         Ok(())
@@ -1381,7 +1381,7 @@ impl ScriptSandbox {
 
     pub(crate) fn stdout_write(&mut self, bytes: &[u8]) -> Result<(), Stop> {
         let limits = self.script.limits;
-        if self.stdout.len().checked_add(bytes.len()).is_none_or(|n| n > isize::MAX as usize || n as u64 > limits.output) {
+        if self.stdout.len().checked_add(bytes.len()).map_or(true, |n| n > isize::MAX as usize || n as u64 > limits.output) {
             return Err(self.refuse(Refusal::Output(format!("printed more than {} bytes", limits.output))));
         }
         for &byte in bytes {
@@ -1977,7 +1977,7 @@ impl GitFiles for GitView<'_> {
                     self.fault.get_or_insert(git::Refused::CannotAnswerYet);
                     return false;
                 }
-                if at.checked_add(len as u64).is_none_or(|end| end > meta.len()) {
+                if at.checked_add(len as u64).map_or(true, |end| end > meta.len()) {
                     return false;
                 }
                 if into.try_reserve(len).is_err() {

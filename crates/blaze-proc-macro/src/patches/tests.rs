@@ -519,7 +519,7 @@ fn registry_names_items_and_compatibility_windows() {
     for entry in PATCH_REGISTRY {
         let range = entry.semver;
         assert!(range.min_minor <= range.max_minor, "{}", entry.crate_name);
-        assert!(range.min_minor < range.max_minor || range.max_patch.is_none_or(|max| range.min_patch <= max),
+        assert!(range.min_minor < range.max_minor || range.max_patch.map_or(true, |max| range.min_patch <= max),
             "{}", entry.crate_name);
         let floor = format!("{}.{}.{}", range.major, range.min_minor, range.min_patch);
         assert!(range.matches(&floor), "{} {floor}", entry.crate_name);

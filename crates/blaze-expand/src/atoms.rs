@@ -139,10 +139,7 @@ fn validate_text(kind: TokenKind, text: &str, suffix: usize, atom: usize) -> Res
     {
         return Err(AtomsError::Suffix { atom });
     }
-    if matches!(kind, TokenKind::Ident { .. }) {
-        crate::tokens::Ident::check(text).map_err(AtomsError::Stream)?;
-    }
-    Ok(())
+    kind.check_text(text, "").map_err(AtomsError::Stream)
 }
 
 /// An atom table read in place, proved: every atom's word is a kind's, every text a whole
@@ -273,10 +270,10 @@ impl Checked {
         if atoms.len() != self.atoms || text.len() != self.text {
             return None;
         }
-        // SAFETY: by this function's contract `text` is the text section `Atoms::of` proved
-        // with `core::str::from_utf8` (the proof's only maker), unchanged since, so it is
-        // valid UTF-8; and `atoms` is the section whose every end it proved a character
-        // boundary of that text.
+        // SAFETY: the caller guarantees the unchanged sections checked by Atoms::of,
+        // including UTF-8 and every atom and suffix boundary. Checked::EMPTY admits
+        // only empty slices, valid by construction. The shared str borrows the supplied
+        // byte slice for 't with the same address, length and byte alignment.
         let text = unsafe { core::str::from_utf8_unchecked(text) };
         Some(Atoms { atoms, text })
     }
@@ -675,6 +672,19 @@ mod tests {
         row[..4].copy_from_slice(&super::token_word(name).to_le_bytes());
         row[4] = 4;
         assert!(Atoms::of(&row, b"k#fn").is_err());
+        let mut stream = TokenStream::new_in(blaze_own::testing::heap().alloc());
+        for kind in [
+            TokenKind::Open(Delim::Paren),
+            TokenKind::Close(Delim::Paren),
+            TokenKind::Punct { char: '+', spacing: Spacing::Alone },
+        ] {
+            row[..4].copy_from_slice(&super::token_word(kind).to_le_bytes());
+            assert!(Atoms::of(&row, b"text").is_err());
+            assert!(builder.intern(kind, "text").is_err());
+            assert!(stream.push(kind, "text", Ctx::root(Edition::E2021)).is_err());
+        }
+        assert!(stream.is_empty());
+        assert!(builder.is_empty());
         for suffix_len in [1u32, 5] {
             let lit = TokenKind::Literal { kind: LitKind::Integer, suffix_len, spacing: Spacing::Alone };
             assert_eq!(builder.intern(lit, "12é"), Err(AtomsError::Suffix { atom: 0 }));

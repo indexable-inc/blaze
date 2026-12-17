@@ -550,8 +550,8 @@ impl<'r> ProcMacros<'r> {
     /// The results of the crate `package` is: opened at the package's first call (one read
     /// of the crate's table, proved once), found by the package's identity after.
     fn slot(&self, package: &Arc<Package>) -> Result<Arc<CrateSlot>, RecordError> {
-        let address = |slot: &Arc<CrateSlot>| Arc::as_ptr(&slot.package).addr();
-        let wanted = Arc::as_ptr(package).addr();
+        let address = |slot: &Arc<CrateSlot>| Arc::as_ptr(&slot.package);
+        let wanted = Arc::as_ptr(package);
         if let Some(slot) = self.slots.find(|slot| address(slot) == wanted) {
             // clone: the slot, a refcount.
             return Ok(Arc::clone(slot));
@@ -572,11 +572,11 @@ impl<'r> ProcMacros<'r> {
         let mut kept = KeptAll::default();
         // Group once instead of scanning all packages again for every table.
         let mut slots = blaze_own::Vec::from_iter_in(self.slots.iter(), self.runtime.heap().shared());
-        slots.sort_unstable_by_key(|slot| Arc::as_ptr(&slot.results).addr());
+        slots.sort_unstable_by_key(|slot| Arc::as_ptr(&slot.results));
         let mut verdicts = blaze_own::Vec::new_in(self.runtime.heap().shared());
         for results in self.tables.iter() {
-            let wanted = Arc::as_ptr(results).addr();
-            let first = slots.as_slice().partition_point(|slot| Arc::as_ptr(&slot.results).addr() < wanted);
+            let wanted = Arc::as_ptr(results);
+            let first = slots.as_slice().partition_point(|slot| Arc::as_ptr(&slot.results) < wanted);
             verdicts.clear();
             for slot in slots.as_slice().iter().skip(first).take_while(|slot| Arc::ptr_eq(&slot.results, results)) {
                 verdicts.push(&slot.verdicts);

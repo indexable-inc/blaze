@@ -664,7 +664,7 @@ fn find_fhs_gcc_dir<'a>(bases: &[&str], triples: &[&str]) -> Result<Option<Guard
                     }
                     let is_newer = best_ver
                         .as_ref()
-                        .is_none_or(|cur| compare_gcc_version(ver, cur.0.as_str()) == core::cmp::Ordering::Greater);
+                        .map_or(true, |cur| compare_gcc_version(ver, cur.0.as_str()) == core::cmp::Ordering::Greater);
                     if is_newer {
                         best_ver = Some(guard(CapString::from_str(ver), alloc));
                         best_dir = Some(real_dir);

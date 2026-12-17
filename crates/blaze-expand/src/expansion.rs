@@ -742,7 +742,7 @@ pub enum Expanded<'a> {
     NeedsExpanded(GuardedVec<'a, NestedCall>),
 }
 
-// SAFETY: indices of the expansion's own streams and a closed enum.
+// SAFETY: indices in the call and definition streams or a closed transparency value.
 unsafe impl Portable for TokenOrigin {}
 // SAFETY: closed enums.
 unsafe impl Portable for NestedKind {}
@@ -758,16 +758,18 @@ unsafe impl Portable for Hole {}
 unsafe impl Portable for ReadKind {}
 // SAFETY: a content digest, a bool or a number.
 unsafe impl Portable for ReadAnswer {}
-// SAFETY: every field is `Portable`.
+// SAFETY: the closed kind and answer travel with the subject's range in Reads.
 unsafe impl Portable for Read {}
-// SAFETY: a list of `Read`s and UTF-8 bytes.
+// SAFETY: the ordered reads and their subject bytes travel together. The guards'
+// allocator handles and storage addresses are excluded from the encoding.
 unsafe impl Portable for Reads<'_> {}
 // SAFETY: a closed enum.
 unsafe impl Portable for IncludeFailure {}
 // SAFETY: counts, ranges of the expansion's notes and `TokenOrigin`s.
 unsafe impl Portable for Diagnostic {}
-// SAFETY: every field is `Portable`: a token stream, columns of the types above, UTF-8
-// bytes and an index. No span, interned symbol or arena pointer is in it.
+// SAFETY: the stream, reads, notes, rule index and ordered columns above are
+// encoded by value. Their ranges name the accompanying tables or source streams.
+// The guard pointers and allocation metadata have no part in the record.
 unsafe impl Portable for Expansion<'_> {}
 
 #[cfg(test)]

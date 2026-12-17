@@ -247,7 +247,7 @@ fn args_of(stream: &TokenStream<'static>, name: &str) -> TokenStream<'static> {
 /// libc 0.2.191 `s2!` (src/macros.rs), reduced to its two steps that write the struct a derive
 /// reads: `custom_struct!`'s plain-field arm, which takes each field apart as `$fvis:vis
 /// $fname:ident: $fty:ty` and each attribute as `$(#[$attr:meta])*`, and
-/// `emit_struct_definition!`, verbatim, which takes the attributes as metas again and the
+/// `emit_struct_definition!`, which takes the attributes as metas again and the
 /// fields as token trees. Each field's type reaches the derive as an invisible group; a meta and
 /// a visibility are copied as they are (rules/matcher.rs `Origin::Ast`).
 const LIBC_FIELDS: &str = "(
@@ -268,7 +268,6 @@ const LIBC_EMIT_STRUCT_DEFINITION: &str = "(
     found_exhaustive_attr: false,
     body: { $(#[$attr:meta])* $vis:vis $name:ident { $($field:tt)* } }
 ) => {
-    #[allow(clippy::manual_non_exhaustive)]
     $(#[$attr])*
     $vis struct $name { $($field)* __non_exhaustive: () }
 };
@@ -316,10 +315,8 @@ fn a_struct_written_from_fragments_is_one_item() {
     std::println!("extent: libc's `stat` written from fragments derives Copy; its fields' types are their fragments whole");
 }
 
-/// stdarch `static_assert_uimm_bits!` and `static_assert!` (crates/core_arch/src/macros.rs),
-/// verbatim.
+/// stdarch `static_assert_uimm_bits!` and `static_assert!` (crates/core_arch/src/macros.rs).
 const STATIC_ASSERT_UIMM_BITS: &str = "($imm:ident, $bits:expr) => {
-    #[allow(unused_comparisons)]
     {
         static_assert!(
             0 <= $imm && $imm < (1 << $bits),

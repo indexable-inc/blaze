@@ -327,8 +327,7 @@ impl NativeLib {
                 Err(_err) => return Err(on_err(&format!("{}: path contains interior NUL byte", path.display()))),
             };
             // SAFETY: Reading and clearing the thread-local loader error takes no pointers.
-            let prev = unsafe { blaze_sys::posix::thread::dlerror() };
-            drop(prev);
+            unsafe { blaze_sys::posix::thread::dlerror() };
             // SAFETY: The caller verified the module and c_path stays NUL-terminated through dlopen.
             let handle = unsafe { blaze_sys::posix::thread::dlopen(c_path.as_ptr(), dlopen_flags()) };
             if handle.is_null() {
@@ -369,8 +368,7 @@ impl NativeLib {
         #[cfg(unix)]
         {
             // SAFETY: Reading and clearing the thread-local loader error takes no pointers.
-            let prev = unsafe { blaze_sys::posix::thread::dlerror() };
-            drop(prev);
+            unsafe { blaze_sys::posix::thread::dlerror() };
             // SAFETY: self keeps the library loaded and name is a live NUL-terminated CStr.
             let sym = unsafe { blaze_sys::posix::thread::dlsym(self.handle, name.as_ptr()) };
             if sym.is_null() { None } else { Some(sym) }
@@ -777,9 +775,14 @@ impl Runtime {
                 let compile_str = |why: &str| compile(why.to_owned());
                 // SAFETY: `path` was SHA-256 verified above before opening.
                 let lib = unsafe { NativeLib::open(&path, compile_str) }?;
-                let expand_sym = lib.require(&path, "blaze_proc_macro_expand", c"blaze_proc_macro_expand", compile_str)?;
+                let symbol = CStr::from_bytes_with_nul(b"blaze_proc_macro_expand\0")
+                    .map_err(|err| compile(format!("invalid expansion symbol: {err}")))?;
+                let expand_sym = lib.require(&path, "blaze_proc_macro_expand", symbol, compile_str)?;
                 let decls_sym = lib.require(&path, decls_name, &c_decls, compile_str)?;
-                // SAFETY: `expand_sym` was resolved from the verified native proc-macro library.
+                // SAFETY: The verified shim exports a non-null C entry point with these
+                // arguments and result. C-unwind callers can call a non-unwinding C
+                // function. The backend retains the library and the shim reads only
+                // the common repr(C) prefix of the callbacks.
                 let expand: NativeExpandFn = unsafe { core::mem::transmute::<*mut c_void, NativeExpandFn>(expand_sym) };
                 LoadedBackend::InProcVerifiedSafe { _lib: lib, expand, decls_ptr: decls_sym.cast_const() }
             }
@@ -1014,7 +1017,7 @@ unsafe extern "C" fn host_dispatch(ctx_ptr: *mut u8, request: *const u8, len: us
     if ctx_ptr.is_null() {
         return 0;
     }
-    // SAFETY: `ctx_ptr` was constructed from `&raw mut call_ctx` in `expand_with_fn`, which stays
+    // SAFETY: `ctx_ptr` was constructed from `addr_of_mut!(call_ctx)` in `expand_with_fn`, which stays
     // exclusively alive on the calling stack for the duration of the synchronous native call.
     let ctx = unsafe { &mut *ctx_ptr.cast::<CallContext>() };
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -1369,7 +1372,8 @@ unsafe extern "C" fn host_comptime_frame(
     if ctx_ptr.is_null() || reply_ptr_out.is_null() || reply_len_out.is_null() {
         return -1;
     }
-    // SAFETY: Checked non-null above; caller passes writable out-pointers for this synchronous call.
+    // SAFETY: Both slots are non-null. The callback contract requires distinct, aligned,
+    // writable slots disjoint from the request and host storage through the final writes.
     unsafe {
         *reply_ptr_out = core::ptr::null();
         *reply_len_out = 0;
@@ -1390,9 +1394,9 @@ unsafe extern "C" fn host_comptime_frame(
         if rc != 0 {
             return rc;
         }
-        // SAFETY: `reply_ptr_out` and `reply_len_out` were verified non-null on entry, and
-        // `ctx.comptime_reply` stays alive on this stack frame until the next `comptime_frame`
-        // call (the guest's `InprocTransport` copies the bytes before returning).
+        // SAFETY: The slots remain writable as above. CallContext owns the initialized
+        // frame until the next callback or expansion return. InprocTransport copies it
+        // synchronously before either can happen.
         unsafe {
             *reply_ptr_out = ctx.comptime_reply.0.as_ptr();
             *reply_len_out = ctx.comptime_reply.0.len();
@@ -1595,8 +1599,10 @@ impl Runtime {
     /// [`BlazePmHostCallbacks`] and [`Server`].
     ///
     /// # Safety
-    /// `expand_fn` must obey the [`NativeExpandFn`] ABI and only dereference `decls_ptr` and
-    /// `BlazePmHostCallbacks` synchronously during the call without retaining pointers past return.
+    /// `expand_fn` must obey the [`NativeExpandFn`] ABI and the serial, exclusive callback
+    /// and buffer contract of [`BlazePmHostCallbacks`]. The caller must keep the function
+    /// and its matching declaration table live throughout the call. The guest may only
+    /// read the input and declarations and must retain no pointers past return.
     pub unsafe fn expand_with_fn<'a>(
         &self,
         crate_name: &str,
@@ -1643,7 +1649,7 @@ impl Runtime {
         mark.lap(Part::Setup);
 
         let callbacks = BlazePmHostCallbacks {
-            ctx: (&raw mut call_ctx).cast::<u8>(),
+            ctx: core::ptr::addr_of_mut!(call_ctx).cast::<u8>(),
             dispatch: host_dispatch,
             reply: host_reply,
             output: host_output,

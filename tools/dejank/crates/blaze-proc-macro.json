@@ -252,6 +252,29 @@
         "crates/blaze-proc-macro/src/table.rs",
         "crates/blaze-proc-macro/src/vfs.rs"
       ]
+    },
+    {
+      "lane": "H257",
+      "severity": "P1",
+      "summary": "Share IPC descriptor setup, reject malformed confinement inputs and replace newer Stage-0 constructs",
+      "mechanism": "Both IPC callers use one owned socketpair setup with atomic Linux SOCK_CLOEXEC and checked flag setup elsewhere. The worker restores CLOEXEC on FD 4. Open the jobserver directory and FIFO with CLOEXEC and NO_FOLLOW and set permissions on verified descriptors. An owner-denying umask can now fail the open. Check the worker Seatbelt terminator and reject empty Linux filters in both launch paths. Replaced is_none_or, is_multiple_of, chunk_by, address and raw borrow syntax, and C literals. Used a live status value in the mock, removed redundant pointer drops and clarified FFI safety comments. Static review used local dependencies only. No origin/main comparison, compilation, tests, Miri or runtime confinement verification.",
+      "files": [
+        "crates/blaze-proc-macro/src/comptime_patch.rs",
+        "crates/blaze-proc-macro/src/comptime_script.rs",
+        "crates/blaze-proc-macro/src/confined_worker.rs",
+        "crates/blaze-proc-macro/src/hook.rs",
+        "crates/blaze-proc-macro/src/host.rs",
+        "crates/blaze-proc-macro/src/include_reads.rs",
+        "crates/blaze-proc-macro/src/jobserver.rs",
+        "crates/blaze-proc-macro/src/module_lock_tests.rs",
+        "crates/blaze-proc-macro/src/native_setting.rs",
+        "crates/blaze-proc-macro/src/native_unit.rs",
+        "crates/blaze-proc-macro/src/patches/tests.rs",
+        "crates/blaze-proc-macro/src/sandbox.rs",
+        "crates/blaze-proc-macro/src/script_sandbox.rs",
+        "crates/blaze-proc-macro/src/script_unit.rs",
+        "crates/blaze-proc-macro/src/tests.rs"
+      ]
     }
   ],
   "open": [],
