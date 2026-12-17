@@ -47,6 +47,12 @@ pub trait ScopeFacts {
     /// Borrow the module's own declarations from its `ModuleDecls` record.
     fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<Self::Name>) -> R) -> Result<R, SurfaceError>;
 
+    /// Depth of a call in a detached block whose creating expansion is outside
+    /// this solve. Ordinary source text starts at depth zero.
+    fn detached_call_depth(&self, _call: ItemKey) -> u32 {
+        0
+    }
+
     /// Borrow the crate's `CrateRoot` record.
     fn with_crate_root<R>(&self, krate: CrateItemKey, f: impl FnOnce(&CrateRootBuilder<Self::Name>) -> R) -> Result<R, SurfaceError>;
 

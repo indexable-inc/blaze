@@ -10,6 +10,13 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H472",
+      "summary": "Cover rejected insertions and truncation at usize::MAX in FixedVec.",
+      "files": [
+        "crates/blaze-fixed/src/lib.rs"
+      ]
+    },
+    {
       "lane": "H330",
       "severity": "P2",
       "summary": "Check slot ranges and return rejected insertions to the caller.",
@@ -35,26 +42,15 @@
     "notes": "Zero-dependency #![no_std] core primitives shared across blaze-machine and blaze-own; audited clean in H49 (#3909) and synced in H75 (#3935)."
   },
   "conclusions": [
+    "H472 Static review only. FixedVec checks the spare slot before shifting. Added tests in crates/blaze-fixed/src/lib.rs for invalid insertion, full capacity and truncation at usize::MAX. No production defect found. This crate provides inline storage, without fixed-point arithmetic. No builds, checks or tests ran.",
     "H439 static review confirmed both slice coercions have external callers. The crate is core-only and explicitly opts into unsafe via blaze::trust for slot and brand invariants.",
     "Deep H49 audit (#3909) found zero P0/P1 defects inside crates/blaze-fixed/src/**; out-of-scope note recorded that crates/blaze-own/src/arena_ptr.rs trusts copyable Brand (tracked in blaze-own). Ledger synced in H75 (#3935).",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
-    {
-      "lane": "H234",
-      "summary": "Static Stage-0 review found no issues in FixedVec slot tracking, cleanup or iteration. This core-only crate contains no fixed-point arithmetic."
-    },
-    {
-      "lane": "H260",
-      "summary": "Static review found no listed Stage-0 incompatibilities or capacity arithmetic defects. Added an inline case for zero-sized values at capacities zero and one, including full rejection and iterator exhaustion. No tests run."
-    },
+    "H234 Static Stage-0 review found no issues in FixedVec slot tracking, cleanup or iteration. This core-only crate contains no fixed-point arithmetic.",
+    "H260 Static review found no listed Stage-0 incompatibilities or capacity arithmetic defects. Added an inline case for zero-sized values at capacities zero and one, including full rejection and iterator exhaustion. No tests run.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 Static review found that remove_shift and remove_swap still panic on invalid indices because an empty vector cannot supply the required T.",
-    {
-      "lane": "H376",
-      "summary": "Static review found no cleanup targets. FixedVec stores slots inline and depends only on core. Its try_push returns the rejected value to the caller."
-    },
-    {
-      "lane": "H408",
-      "summary": "Static audit only. FixedVec stores inline slots. No legacy Vec, Frame containers or macro_rules! found. Preserved removal signatures because external callers consume the removed values. Re-exports include crates/blaze-machine/src/lib.rs, crates/blaze-own/src/fixed.rs, crates/blaze-own/src/lib.rs and crates/blaze-std/src/lib.rs."
-    }
+    "H376 Static review found no cleanup targets. FixedVec stores slots inline and depends only on core. Its try_push returns the rejected value to the caller.",
+    "H408 Static audit only. FixedVec stores inline slots. No legacy Vec, Frame containers or macro_rules! found. Preserved removal signatures because external callers consume the removed values. Re-exports include crates/blaze-machine/src/lib.rs, crates/blaze-own/src/fixed.rs, crates/blaze-own/src/lib.rs and crates/blaze-std/src/lib.rs."
   ]
 }

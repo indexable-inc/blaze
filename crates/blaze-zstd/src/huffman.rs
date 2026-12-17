@@ -496,6 +496,11 @@ impl HuffTable {
     }
 
     fn decode_4_streams_inner(&self, src: &[u8], dst: &mut [u8]) -> bool {
+        // RFC 8878 §3.1.1.3.1.1 requires at least six regenerated literals
+        // for four streams, even when a shorter length splits evenly.
+        if dst.len() < 6 {
+            return false;
+        }
         let &[a0, a1, b0, b1, c0, c1, ref rest @ ..] = src else {
             return false;
         };

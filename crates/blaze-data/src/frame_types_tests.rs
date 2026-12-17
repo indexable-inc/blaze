@@ -1,6 +1,6 @@
 //! Compare capability containers with their slice, text and map representations.
 
-use blaze_own::{DropWith, FrameBox, FrameSortedMap, FrameSortedSet, LinearGuard, cap, testing};
+use blaze_own::{DropWith, LinearGuard, cap, testing};
 
 use crate::ToValue;
 
@@ -55,8 +55,6 @@ fn a_box_writes_what_its_value_writes() {
             |b: cap::Box<&str>| b.drop_with(alloc),
         );
         assert_eq!(ToValue::to_value(&*text, alloc), "boxed".to_value(alloc));
-        let boxed = FrameBox::new_in(&arena, "boxed");
-        assert_eq!(ToValue::to_value(&boxed, alloc), "boxed".to_value(alloc));
         let mut list = LinearGuard::new(
             with alloc = alloc { cap::Box::new(cap::Vec::new()) },
             |b: cap::Box<cap::Vec<i64>>| {
@@ -64,7 +62,9 @@ fn a_box_writes_what_its_value_writes() {
                 inner.drop_with(alloc);
             },
         );
+        let empty = ToValue::to_value(&*list, alloc);
         with alloc = alloc { list.extend_from_slice(&[1i64, -2]) };
+        assert!(empty.as_list().is_some_and(|items| items.is_empty()));
         assert_eq!(ToValue::to_value(&*list, alloc), [1i64, -2].to_value(alloc));
     });
 }
@@ -73,15 +73,13 @@ fn a_box_writes_what_its_value_writes() {
 fn a_flat_set_writes_its_sorted_values() {
     testing::with_arena(|arena| {
         let alloc = arena.alloc();
-        let mut frame = FrameSortedSet::new();
         let mut set = LinearGuard::new(cap::FlatSet::new(), |s: cap::FlatSet<u8>| s.drop_with(alloc));
+        assert!(ToValue::to_value(&*set, alloc).as_list().is_some_and(|items| items.is_empty()));
         with alloc = alloc {
             for value in [5u8, 1, 9, 1, 3] {
-                frame.insert(&arena, value);
                 set.insert(value);
             }
         };
-        assert_eq!(frame.to_value(alloc), ToValue::to_value(&*set, alloc));
         assert_eq!(ToValue::to_value(&*set, alloc), [1u8, 3, 5, 9].to_value(alloc));
     });
 }
@@ -90,16 +88,15 @@ fn a_flat_set_writes_its_sorted_values() {
 fn a_flat_map_writes_a_map_in_key_order() {
     testing::with_arena(|arena| {
         let alloc = arena.alloc();
-        let mut frame = FrameSortedMap::new();
         let mut map = LinearGuard::new(cap::FlatMap::new(), |m: cap::FlatMap<&str, u32>| m.drop_with(alloc));
+        assert!(ToValue::to_value(&*map, alloc).as_map().is_some_and(|m| m.is_empty()));
         with alloc = alloc {
-            for (key, value) in [("b", 2u32), ("a", 1), ("c", 3)] {
-                assert_eq!(frame.insert(&arena, key, value), None);
+            for (key, value) in [("b", 0u32), ("a", 1), ("c", 3)] {
                 assert_eq!(map.insert(key, value), None);
             }
+            assert_eq!(map.insert("b", 2), Some(0));
         };
         let new = ToValue::to_value(&*map, alloc);
-        assert_eq!(frame.to_value(alloc), new);
         let expected = [("a", 1u32), ("b", 2), ("c", 3)].map(|(k, v)| (k, v.to_value(alloc)));
         assert!(new.as_map().is_some_and(|m| m.iter().eq(expected.iter().map(|(k, v)| (*k, v)))));
         let value = {

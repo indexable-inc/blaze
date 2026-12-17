@@ -65,10 +65,10 @@ impl Dual {
 
     #[inline]
     pub fn div(self, rhs: Self) -> Self {
-        Self {
-            val: self.val / rhs.val,
-            deriv: (self.deriv * rhs.val - self.val * rhs.deriv) / (rhs.val * rhs.val),
-        }
+        let val = self.val / rhs.val;
+        // Differentiate val * rhs = self without squaring a tiny or huge divisor.
+        let numerator = if rhs.deriv == 0.0 { self.deriv } else { self.deriv - val * rhs.deriv };
+        Self { val, deriv: numerator / rhs.val }
     }
 
     #[inline]
@@ -441,16 +441,13 @@ fn forward<A: Allocator + Copy>(
                 if dv == zero {
                     if du == zero { zero } else { g.div(du, v) }
                 } else {
-                    let t1 = if du == zero { zero } else { g.mul(du, v) };
-                    let t2 = g.mul(u, dv);
+                    let t2 = g.mul(id, dv);
                     let num = if plant == AlgebraPlant::WrongQuotientSign {
-                        g.add(t1, t2)
+                        g.add(du, t2)
                     } else {
-                        g.sub(t1, t2)
+                        g.sub(du, t2)
                     };
-                    let two = g.lit(2.0);
-                    let den = g.pow(v, two);
-                    g.div(num, den)
+                    g.div(num, v)
                 }
             }
             Op::Pow(u, v) => {
@@ -675,10 +672,9 @@ fn reverse_into<A: Allocator + Copy>(
             }
             Op::Div(u, v) => {
                 let cu = g.div(bar, v);
-                let two = g.lit(2.0);
-                let v2 = g.pow(v, two);
-                let bu = g.mul(bar, u);
-                let mag = g.div(bu, v2);
+                // With a unit adjoint, divide the quotient directly. The
+                // reciprocal can overflow even when (u / v) / v is finite.
+                let mag = if bar == always { g.div(id, v) } else { g.mul(cu, id) };
                 let cv = if plant == AlgebraPlant::WrongQuotientSign { mag } else { g.neg(mag) };
                 accum(g, &mut adj, u, cu);
                 accum(g, &mut adj, v, cv);

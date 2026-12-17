@@ -267,3 +267,17 @@ fn vector_scans_as_scalar() {
         assert_eq!(got, want, "the crate:\n{}", text.as_str());
     });
 }
+
+#[test]
+fn nested_stability_arguments_obey_the_group_limit() {
+    let alloc = heap().alloc();
+    let mut text = GuardedString::from_str_in("#[stable(feature = \"ok\", nested(", alloc);
+    for _ in 0..=super::MOST_DEPTH {
+        text.push('(');
+    }
+    for _ in 0..=super::MOST_DEPTH {
+        text.push(')');
+    }
+    text.push_str("))] struct S;");
+    assert!(matches!(scan_one::<Scalar>(&text, alloc), Err(ScanError::TooDeep { .. })));
+}

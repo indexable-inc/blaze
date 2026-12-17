@@ -21,7 +21,7 @@ fn patterns_match_as_glob_s_do() {
         ("a*c", "abbbc", true),
         ("a*c", "abbbd", false),
         ("*.rs", ".rs", true),
-        ("*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false),
+        ("*a*a*b", "aaaa", false),
         ("crates/*", "crates/a", true),
         ("crates/*", "crates/a/b", true),
         ("[ab]", "a", true),
@@ -50,6 +50,16 @@ fn patterns_match_as_glob_s_do() {
         ("**/**/**/β", "é/xβ", false),
         ("{a,b}", "{a,b}", true),
         ("{a,b}", "a", false),
+        ("{{a,b},{c,d}}", "c", false),
+        ("{{a,b},{c,d}}", "{{a,b},{c,d}}", true),
+        ("[z-a]", "z", false),
+        ("[!z-a]", "a", true),
+        ("[α-ω]?", "β🦀", true),
+        ("?\0?", "é\0λ", true),
+        (r"**\x", r"a\b\x", true),
+        ("**/x", r"a\x", true),
+        ("**/x", "../.hidden//x", true),
+        ("a/b", "a//b", false),
         ("**/", "a", true),
         ("**/", "a/b", true),
         ("a/**", "a/xyz", true),
@@ -65,6 +75,39 @@ fn patterns_match_as_glob_s_do() {
         let parsed = Pattern::new_in(pattern, Root::default()).unwrap_or_else(|e| panic!("{pattern}: {e}"));
         assert_eq!(parsed.matches(text), want, "{pattern:?} on {text:?}");
         assert_eq!(naive(&parsed, text), want, "naive {pattern:?} on {text:?}");
+    }
+}
+
+// Keep adversarial inputs away from the deliberately exponential test oracle.
+#[test]
+fn long_star_runs_and_recursive_components_miss_without_backtracking() {
+    let storage = Erased::new(Root::default());
+    let a = storage.handle();
+    let mut stars = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    let mut recursive = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    let mut text = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    let mut path = LinearGuard::new(cap::String::new(), move |s| s.drop_with(a));
+    with alloc = a {
+        for _ in 0..8_192 {
+            stars.push_str("a*");
+            recursive.push_str("**/");
+            text.push_str("aa");
+            path.push_str("a/");
+        }
+        stars.push_str("b*");
+        recursive.push('x');
+    };
+    for (pattern, input, last) in [
+        (stars.as_str(), &mut *text, 'b'),
+        (recursive.as_str(), &mut *path, 'x'),
+    ] {
+        let parsed = Pattern::new_in(pattern, Root::default()).unwrap();
+        let segments = PathPattern::new(pattern).unwrap();
+        assert!(!parsed.matches(input.as_str()));
+        assert!(!segments.matches(input.as_str()));
+        with alloc = a { input.push(last) };
+        assert!(parsed.matches(input.as_str()));
+        assert!(segments.matches(input.as_str()));
     }
 }
 
@@ -87,6 +130,7 @@ fn bad_patterns_are_glob_s_errors() {
         ("a/**b", 4, Refusal::RecursiveWildcards),
         ("[", 0, Refusal::InvalidRange),
         ("[a", 0, Refusal::InvalidRange),
+        ("é[a-", 1, Refusal::InvalidRange),
         ("x[]", 1, Refusal::InvalidRange),
         ("[!a", 0, Refusal::InvalidRange),
         ("[!]", 0, Refusal::InvalidRange),
@@ -260,6 +304,40 @@ fn directory_errors_keep_the_path_and_do_not_stop_siblings() {
 }
 
 #[test]
+fn recursive_walk_never_descends_into_listed_dot_entries() {
+    let tree = Mem::of(&["/w/", "/w/../", "/w/./", "/w/.hidden", "/w/d/", "/w/d/x"]);
+    assert_walk(&tree, "/w/**", &["/w/d"]);
+    assert_walk(&tree, "/w/**/x", &["/w/d/x"]);
+    assert_walk(&tree, "/w/*", &["/w/.hidden", "/w/d"]);
+    assert_walk(&tree, "/w/**/.*", &["/w/..", "/w/.", "/w/.hidden", "/w/d/..", "/w/d/."]);
+    assert_walk(&tree, "/w/**/../", &["/w/..", "/w/d/.."]);
+    assert_walk(&tree, "/w/d/./", &["/w/d/."]);
+}
+
+#[test]
+fn drive_relative_walk_keeps_the_drive_working_directory() {
+    let tree = Mem::of(&["C:/", "C:/dir/", "C:/dir/root", "C:dir/", "C:dir/local"]);
+    assert_walk(&tree, "C:", &["C:"]);
+    assert_walk(&tree, "C:dir/*", &["C:dir/local"]);
+    assert_walk(&tree, "C:/dir/*", &["C:/dir/root"]);
+    assert_walk(&Mem::of(&["./", "C:/", "C:/file"]), "./C:/file", &["C:/file"]);
+    assert_walk(&Mem::of(&["C:/"]), "C:**/file", &[]);
+    let erased = Erased::new(Root::default());
+    let a = erased.handle();
+    let invalid = with alloc = a { glob_in(&tree, "C:**/é[") };
+    match invalid {
+        Err(WalkError::Pattern(error)) => {
+            assert_eq!(error, PatternError { pos: 6, refusal: Refusal::InvalidRange });
+        }
+        Err(WalkError::Alloc(reason)) => panic!("{reason}"),
+        Ok(entries) => {
+            entries.drop_with_alloc_elems(a);
+            panic!("expected invalid range");
+        }
+    }
+}
+
+#[test]
 fn globstar_matches_directory_links_without_recursing_through_them() {
     let mut tree = Mem::of(&["/w/", "/w/link/", "/w/link/leaf", "/w/real/", "/w/real/leaf"]);
     tree.dir_link = Some("/w/link");
@@ -292,6 +370,8 @@ fn a_walk_is_glob_s() {
     let cases: &[(&str, &[&str])] = &[
         ("/w/m/*", &["/w/m/.c", "/w/m/a", "/w/m/b", "/w/m/file"]),
         ("/w/m/*/", &["/w/m/.c", "/w/m/a", "/w/m/b"]),
+        ("//w//m//*/", &["/w/m/.c", "/w/m/a", "/w/m/b"]),
+        (r"/w\m\*\", &["/w/m/.c", "/w/m/a", "/w/m/b"]),
         // A trailing `**` is the directories under the base: neither it nor a file.
         ("/w/m/**", &["/w/m/.c", "/w/m/a", "/w/m/a/src", "/w/m/b"]),
         ("/w/m/**/Cargo.toml", &["/w/m/a/Cargo.toml"]),

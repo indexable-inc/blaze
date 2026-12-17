@@ -304,7 +304,17 @@ macro_rules! bitflags {
             /// Every declared flag.
             #[inline]
             pub const fn all() -> Self {
-                Self::from_bits_retain(0 $(| Self::bits(&Self::$Flag))*)
+                // Compute the mask once from the same enabled flags as iter_names.
+                const MASK: $T = {
+                    let mut flags = <$Name as $crate::Flags>::FLAGS;
+                    let mut bits: $T = 0;
+                    while let [(_, flag), rest @ ..] = flags {
+                        bits |= $Name::bits(flag);
+                        flags = rest;
+                    }
+                    bits
+                };
+                Self::from_bits_retain(MASK)
             }
 
             /// `bits`, or `None` when it has a bit no flag declares.
@@ -325,11 +335,11 @@ macro_rules! bitflags {
 
             /// The flag declared as `name`.
             pub fn from_name(name: &str) -> ::core::option::Option<Self> {
-                $(
-                    if name == ::core::stringify!($Flag) {
-                        return ::core::option::Option::Some(Self::$Flag);
+                for (declared, flag) in <Self as $crate::Flags>::FLAGS {
+                    if name == *declared {
+                        return ::core::option::Option::Some(Self::from_bits_retain(Self::bits(flag)));
                     }
-                )*
+                }
                 ::core::option::Option::None
             }
 
@@ -426,7 +436,14 @@ macro_rules! bitflags {
 
         impl $crate::Flags for $Name {
             type Bits = $T;
-            const FLAGS: &'static [(&'static str, Self)] = &[$((::core::stringify!($Flag), Self::$Flag),)*];
+            // A cfg-disabled constant must also disappear from its table entry.
+            #[allow(unused_doc_comments)]
+            const FLAGS: &'static [(&'static str, Self)] = &[
+                $(
+                    $(#[$inner])*
+                    (::core::stringify!($Flag), Self::$Flag),
+                )*
+            ];
 
             #[inline]
             fn bits(&self) -> $T {

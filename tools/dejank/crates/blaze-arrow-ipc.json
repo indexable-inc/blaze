@@ -89,6 +89,17 @@
     {
       "lane": "H439",
       "summary": "Replaced test Global and std buffers with blaze_own::Inline and Vec. Compare logical rows directly across dictionary remaps. Static review covered allocator bounds, column accessors and manifests."
+    },
+    {
+      "lane": "H472",
+      "severity": "P1",
+      "summary": "Validate FlatBuffer target separation, struct and empty buffer alignment, list item names and variadic counts. Make dictionary copies fallible.",
+      "mechanism": "Require references to follow their containing table or vector. Validate child names under the schema string budget and reject variadic counts for unsupported view layouts. Cover offset bounds, UTF-8 row boundaries, unsupported LargeUtf8, Utf8View and Union tags, and malformed alignment. Static review only.",
+      "files": [
+        "crates/blaze-arrow-ipc/src/fb.rs",
+        "crates/blaze-arrow-ipc/src/read.rs",
+        "crates/blaze-arrow-ipc/src/tests.rs"
+      ]
     }
   ],
   "open": [],

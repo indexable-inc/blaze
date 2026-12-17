@@ -315,6 +315,18 @@ fn malformed_recursion_limit_is_rejected_with_typed_error() {
 }
 
 #[test]
+fn a_macro_written_function_inherits_the_writers_depth() {
+    let text = "#![no_core]\n#![recursion_limit = \"1\"]\n\
+        macro_rules! inner { () => { struct Local; } }\n\
+        macro_rules! outer { () => { fn f() { inner!(); } } }\n\
+        outer!();";
+    let files = [("/k/lib.rs", text)];
+    let frame = super::SyncFrame::new();
+    let names = solve_one(&files, frame.bump());
+    assert_eq!(recursion_limit_errors(names), 1, "{:?}", names.notes);
+}
+
+#[test]
 fn zero_recursion_limit_rejects_macros_but_preserves_lexical_block_depth() {
     // `#![recursion_limit = "0"]` rejects even a depth-0 macro call.
     let zero_macro = "#![no_core]\n#![recursion_limit = \"0\"]\nmacro_rules! id { () => { pub struct S; }; }\nid!();\n";

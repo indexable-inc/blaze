@@ -264,6 +264,78 @@ fn bomb_limits_and_header_refusals() {
 }
 
 #[test]
+fn four_huffman_streams_require_six_literals() {
+    let mut table = crate::huffman::HuffTable::new_empty();
+    assert_eq!(table.decode_description(&[128, 0x10]), Ok(2));
+    // Two one-bit codes. Four individually valid streams can still be too short.
+    assert_eq!(
+        table.decode_4_streams_into_slice(&[1, 0, 1, 0, 1, 0, 2, 2, 2, 2], &mut [0u8; 4]),
+        Err(ZstdError::CorruptHuffman)
+    );
+    // At six literals the fourth stream holds just its end marker.
+    let mut dst = [1u8; 6];
+    assert_eq!(table.decode_4_streams_into_slice(&[1, 0, 1, 0, 1, 0, 4, 4, 4, 1], &mut dst), Ok(()));
+    assert_eq!(dst, [0; 6]);
+}
+
+#[test]
+fn truncated_or_oversized_sequence_tables_are_refused() {
+    let h = heap();
+    let alloc = h.alloc();
+    // A single raw literal followed by one sequence. Each table is RLE.
+    for [ll, of, ml] in [[36, 0, 0], [1, 32, 0], [1, 0, 53]] {
+        let frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x45, 0, 0, 8, b'x', 1, 0x54, ll, of, ml, 1,
+        ];
+        assert_eq!(decompress_in(&frame, ZstdLimits::SHIPPED, alloc), Err(ZstdError::CorruptFse));
+    }
+    // The LL distribution ends before the first probability is complete.
+    let short = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x2d, 0, 0, 8, b'x', 1, 0x80, 0];
+    assert_eq!(decompress_in(&short, ZstdLimits::SHIPPED, alloc), Err(ZstdError::CorruptFse));
+}
+
+#[test]
+fn dictionary_frames_share_limits_and_verify_empty_checksum() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut decoder = ZstdDecoder::new_in(alloc);
+    let mut out = OwnVec::new_in(alloc);
+    out.extend_from_slice(b"prefix");
+    // No content size. With zero literals the first repeat code selects offset four.
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0x3d, 0, 0, 0, 1, 0x54, 0, 0, 0, 1];
+    let empty = blaze_hex::decode_in(EMPTY_L3_CHECK_HEX, alloc).expect("hex");
+    let mut stream = OwnVec::new_in(alloc);
+    stream.extend_from_slice(&frame);
+    stream.extend_from_slice(&frame);
+    stream.extend_from_slice(empty.as_slice());
+    let exact = ZstdLimits { most_output_bytes: 6, most_window_bytes: 1024, most_frames: 3 };
+    let tight = ZstdLimits { most_output_bytes: 5, ..exact };
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", tight, &mut out),
+        Err(ZstdError::OutputTooLarge { limit: 5 })
+    );
+    let small = ZstdLimits { most_window_bytes: 1023, ..exact };
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", small, &mut out),
+        Err(ZstdError::WindowTooLarge { window_bytes: 1024, limit: 1023 })
+    );
+    assert_eq!(out.as_slice(), b"prefix");
+    decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out).expect("exact");
+    assert_eq!(out.as_slice(), b"prefixabcabc");
+    *stream.as_mut_slice().last_mut().expect("checksum") ^= 1;
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out),
+        Err(ZstdError::ChecksumMismatch { expected: 0x50d8_e999, actual: 0x51d8_e999 })
+    );
+    stream.truncate(stream.len() - 1);
+    assert_eq!(
+        decoder.decompress_with_dict_into(stream.as_slice(), b"abcd", exact, &mut out),
+        Err(ZstdError::Truncated)
+    );
+    assert_eq!(out.as_slice(), b"prefixabcabc");
+}
+
+#[test]
 fn huffman_requires_weight_one_symbols() {
     let mut table = crate::huffman::HuffTable::new_empty();
     assert_eq!(table.decode_description(&[128, 0x20]), Err(ZstdError::CorruptHuffman));

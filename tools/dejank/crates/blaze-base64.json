@@ -9,6 +9,15 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Cover strict Base64 tail validation after a full quantum and output length boundaries.",
+      "mechanism": "Added tests for both alphabets and padding modes at the usize limit, malformed padding, invalid lengths, whitespace, non-ASCII bytes and nonzero pad bits. Static review found the existing canonical decoder and checked sizing correct. No tests run.",
+      "files": [
+        "crates/blaze-base64/src/tests.rs"
+      ]
+    },
+    {
       "lane": "H439",
       "severity": "P2",
       "summary": "Removed test std imports and the plants! invocation.",

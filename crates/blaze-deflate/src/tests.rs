@@ -551,6 +551,60 @@ fn output_past_the_most_is_refused() {
     assert!(out.len() <= 50_000, "{} bytes written past the bound", out.len());
 }
 
+#[test]
+fn ratio_excludes_read_ahead_in_both_loops() {
+    // One fixed literal and seventeen matches of length 258 at distance 1.
+    // The last match ends at bit 232, just before the end code.
+    let mut fields = Vec::from_array_in([(3, 3), (0x89, 8)], heap());
+    for _ in 0..17 {
+        fields.extend_from_slice(&[(0xa3, 8), (0, 5)]);
+    }
+    fields.push((0, 7));
+    let mut raw = pack_bits(&fields);
+    let limits = Limits { most_ratio: 9, ..LOOSE };
+    let why = Why::RatioOver { input: 29, output: 4387, most_ratio: 9 };
+    let mut member = Vec::from_array_in([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3], heap());
+    member.extend_from_slice(&raw);
+    member.extend_from_slice(&crc32(&[b'a'; 4387]).to_le_bytes());
+    member.extend_from_slice(&4387u32.to_le_bytes());
+    assert_eq!(gunzip(&member, limits, heap(), &mut empty()).map_err(|e| e.why), Err(why));
+    gunzip(&member, Limits { most_ratio: 11, ..LOOSE }, heap(), &mut empty()).expect("within ratio");
+
+    raw.extend_from_slice(&[0; 16]);
+    assert_eq!(crate::inflate_prefix(&raw, limits, heap(), &mut empty()).map_err(|e| e.why), Err(why));
+    assert_eq!(decompress(&raw, limits, &[1; 30], NoPlant).map(|_| ()).map_err(|e| e.why), Err(why));
+    let mut out = [0xcc; 4500];
+    let mut decoder = crate::InflateInto::new(limits);
+    assert_eq!(decoder.feed(&raw, &mut out).expect_err("ratio").why, why);
+    assert_eq!(decoder.written(), 4129);
+    assert_eq!(&out[4129..], &[0xcc; 371]);
+}
+
+#[test]
+fn empty_zlib_requires_the_complete_checksum_even_at_zero_limit() {
+    let limits = Limits { most_out: 0, ..LOOSE };
+    let frame = [0x08, 0x1d, 3, 0, 0, 0, 0, 1];
+    for keep in 0..frame.len() {
+        let mut decoder = ZlibInto::new(limits);
+        decoder.feed(&frame[..keep], &mut []).expect("valid prefix");
+        assert_eq!(decoder.finish().map_err(|e| e.why), Err(Why::Truncated));
+    }
+    unzlib(&frame, limits, heap(), &mut empty()).expect("empty frame");
+    let mut corrupt = frame;
+    corrupt[7] = 0;
+    let mut decoder = ZlibInto::new(limits);
+    decoder.feed(&corrupt[..7], &mut []).expect("partial checksum");
+    let error = decoder.feed(&corrupt[7..], &mut []).expect_err("Adler-32");
+    assert_eq!(error.why, Why::Adler32 { stored: 0, computed: 1 });
+    let err = unzlib(&[0x88, 0x1c], limits, heap(), &mut empty()).expect_err("64 KiB window");
+    assert_eq!(err.why, Why::ZlibHeader { cmf: 0x88, flg: 0x1c });
+    let literal = [0x08, 0x1d, 0x4b, 4, 0, 0, 0x62, 0, 0x62];
+    let mut out = [0xcc];
+    let err = ZlibInto::new(limits).feed(&literal, &mut out).expect_err("zero limit");
+    assert_eq!(err.why, Why::OutputOver { most: 0 });
+    assert_eq!(out, [0xcc]);
+}
+
 /// The bounds' invariants: a reader refuses at a bound only when the stream passes it, and
 /// never reads past one.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -660,8 +714,8 @@ fn bounds(tape: &Tape) -> Result<(), Broken<BoundBroken>> {
 
     let (out, body) = (data.len(), body.len());
     let out_len = crate::byte_count(out);
-    // The most the inflater can have taken by the end: its body and the trailer it reads ahead.
-    let most_by_ratio = crate::byte_count(body + 8).saturating_mul(limits.most_ratio).saturating_add(RATIO_SLACK);
+    // The trailer contributes no DEFLATE input to the ratio.
+    let most_by_ratio = crate::byte_count(body).saturating_mul(limits.most_ratio).saturating_add(RATIO_SLACK);
     let header_past = name.is_some_and(|len| crate::byte_count(len + 1) > u64::from(limits.most_header));
     let early = |why| Broken::Oracle(BoundBroken::RefusedEarly { why, limits, out, body, name });
     let mut back = empty();
@@ -1221,6 +1275,32 @@ fn dynamic_lengths_reject_invalid_precodes_and_repeats() {
         let splits = [1; 6];
         assert_eq!(decompress(&stream, LOOSE, &splits, NoPlant).map(|_| ()).map_err(|e| e.why), Err(expected));
         assert_eq!(decompress_into(&stream, &mut [], &[]).map_err(|e| e.why), Err(expected));
+    }
+}
+
+#[test]
+fn short_repeats_cannot_cross_the_end_of_the_distance_table() {
+    // Precode 1 emits 138 + 118 zeros, leaving only two lengths.
+    // Precode 0 is either 16 or 17, both repeating at least three.
+    for (len16, len17, extra) in [(1, 0, 2), (0, 1, 3)] {
+        let stream = pack_bits(&[
+            (5, 3), (0, 14), (len16, 3), (len17, 3), (1, 3), (0, 3),
+            (1, 1), (127, 7), (1, 1), (107, 7), (0, 1), (0, extra),
+        ]);
+        assert_eq!(decompress_into(&stream, &mut [], &[1; 6]).map_err(|e| e.why), Err(Why::RepeatPastEnd));
+        assert_eq!(inflate(&stream, LOOSE, heap(), &mut empty()).map_err(|e| e.why), Err(Why::RepeatPastEnd));
+    }
+}
+
+#[test]
+fn reserved_fixed_literals_stop_both_decoders() {
+    for (symbol, bits) in [(286, 0x63), (287, 0xe3)] {
+        // Give the fast loop enough input and output for a full match.
+        let mut stream = pack_bits(&[(3, 3), (bits, 8)]);
+        stream.resize(16, 0);
+        let why = Why::BadSymbol { tree: Tree::Literals, symbol };
+        assert_eq!(inflate(&stream, LOOSE, heap(), &mut empty()).map_err(|e| e.why), Err(why));
+        assert_eq!(decompress_into(&stream, &mut [0; 258], &[]).map_err(|e| e.why), Err(why));
     }
 }
 

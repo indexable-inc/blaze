@@ -84,7 +84,37 @@ fn malformed_input_allocates_nothing() {
     for text in [b"012345x7", b"0123456x"] {
         assert!(decode_in(text, &alloc).is_err());
     }
+    assert_eq!(decode_in(b"001", &alloc).map(|_| ()), Err(DecodeError::OddLength { len: 3 }));
+    for byte in 0x80u8..=0xff {
+        for (at, text) in [(0, [byte, b'0']), (1, [b'0', byte])] {
+            let error = DecodeError::NotADigit { at, byte };
+            assert_eq!(decode_in(&text, &alloc).map(|_| ()), Err(error));
+            assert_eq!(decode_into(&text, &mut [0]), Err(error));
+            assert_eq!(decode_array::<1>(&text), Err(error));
+            assert_eq!(decode_lower_array::<1>(&text), Err(error));
+        }
+    }
     assert_eq!(alloc.allocations(), 0);
+}
+
+#[test]
+fn fixed_decodes_require_exact_pairs_and_slice_decodes_preserve_the_tail() {
+    assert_eq!(encoded_len(usize::MAX / 2), Some(usize::MAX - 1));
+    assert_eq!(encoded_len(usize::MAX / 2 + 1), None);
+    assert_eq!(decode_array::<0>(b""), Ok([]));
+    assert_eq!(decode_array::<0>(b"00"), Err(DecodeError::Length { expected: 0, actual: 2 }));
+    assert_eq!(decode_lower_array::<1>(b"abcd"), Err(DecodeError::Length { expected: 2, actual: 4 }));
+    let mut out = [0x55; 2];
+    assert_eq!(decode_into(b"abc", &mut out), Err(DecodeError::OddLength { len: 3 }));
+    assert_eq!(
+        decode_into(b"abcdef", &mut out),
+        Err(DecodeError::OutputTooSmall(OutputTooSmall { need: 3, have: 2 }))
+    );
+    assert_eq!(out, [0x55; 2]);
+    assert_eq!(decode_into(b"aB", &mut out), Ok(1));
+    assert_eq!(out, [0xab, 0x55]);
+    assert_eq!(decode_into(b"aBcD", &mut out), Ok(2));
+    assert_eq!(out, [0xab, 0xcd]);
 }
 
 #[test]

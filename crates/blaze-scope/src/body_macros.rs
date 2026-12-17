@@ -60,6 +60,8 @@ pub fn macro_lookup_error(error: MacroDefError<'_>) -> MacroLookupError<'_> {
                 ExpandNote::BuiltinUnknown { .. } => ("BuiltinUnknown", "the builtin macro has no expansion form"),
                 ExpandNote::BuiltinOtherCalled { .. } => ("BuiltinOtherCalled", "the builtin macro was called with another shape"),
                 ExpandNote::Eager { .. } => ("Eager", "an eager input's macro call could not be expanded"),
+                ExpandNote::Expand { error: blaze_expand::ExpandError::MacrosForbiddenInBlazeEdition { .. }, .. } =>
+                    ("MacrosForbiddenInBlazeEdition", "the calling crate's edition forbids Rust macros"),
                 ExpandNote::Expand { .. } => ("Expand", "the macro definition could not be constructed"),
                 ExpandNote::Diagnostic { .. } => ("Diagnostic", "the macro reported a diagnostic"),
                 ExpandNote::Failed { .. } => ("Failed", "the macro expansion failed"),
@@ -175,7 +177,12 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
         }
         .and_then(|item| item.for_call(module, written.segments.len(), shape))
         .map_err(|error| NoMacro::Names(macro_lookup_error(MacroDefError::Path(error))))?;
-        let rules_item = match (self.prepared, found.macro_src) {
+        // Marks can redirect lookup to a dependency. Policy still belongs to the
+        // body, including when Rust already prepared the same definition.
+        let caller = self.names.caller_edition(self.module)
+            .map_err(|error| NoMacro::Names(macro_lookup_error(MacroDefError::Path(error))))?;
+        let allowed = !blaze_expand::denies_rust_macros(caller);
+        let rules_item = match (self.prepared.filter(|_| allowed), found.macro_src) {
             (Some(prepared), Some(src @ MacroSrc { body: MacroBody::Rules(_) | MacroBody::Macro2 { .. }, .. })) => {
                 if let Some(kept) = prepared.get(found.def.key) {
                     return Ok(resolved(kept));
@@ -197,12 +204,12 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
             }
             None => {
                 let names: &Names<'a> = names;
-                names.definition_at(found, shape, alloc).map(Resolved::Def)
+                names.definition_at(found, shape, caller, alloc).map(Resolved::Def)
             }
         };
         match built {
             Ok(resolved) => Ok(resolved),
-            Err(MacroDefError::NoSource { krate, .. }) => {
+            Err(MacroDefError::NoSource { krate, .. }) if allowed => {
                 // A procedural macro: its crate's runner, by the name it is defined under. The
                 // last segment is that name unless a `use .. as` renamed it, which the names do
                 // not record for a proc macro yet. The definition names the crate by its

@@ -18,7 +18,7 @@
 //! - A builtin that asks for its input's calls first (`concat!`) has each one expanded the same
 //!   way, every result sealed by its call's key, and is entered again with the answers.
 //! - A result that is again one call (`prefix!()` gives `concat!(core_name_and_version!(),
-//!   "_")`) is expanded in turn, at most [`EAGER_DEPTH`] calls deep, so a macro that writes itself
+//!   "_")`) is expanded in turn, at most [`crate::resolve::EAGER_DEPTH`] calls deep, so a macro that writes itself
 //!   is refused by name, never followed.
 //! - The last form must be ONE string literal with no suffix: its value is the row's.
 //!
@@ -49,7 +49,7 @@ use crate::asked::Question;
 use crate::crate_scope::Dep;
 use crate::names::{PathError, RootRead, ScopeRead, TraitEntry, VariantHit, Why, World, Written, variant_in};
 use crate::nested_input::{CallTokens, NestedInputError};
-use crate::resolve::{Built, CrateNames, EAGER_DEPTH, definition_of};
+use crate::resolve::{Built, CrateNames, definition_of, eager_limit};
 use crate::task::{Loc, to_fn_macro_path_head};
 
 /// One attribute value written as a macro call, as the lowering found it.
@@ -61,6 +61,8 @@ pub struct ValueSite<'t> {
     pub attr: &'static str,
     /// The module the item is declared in.
     pub module: ItemKey,
+    /// Expansions already consumed by the fragment that wrote this attribute.
+    pub depth: u32,
     /// The item's place: its fragment's owner (a module's key, or the key of the call whose
     /// expansion wrote it) and the last ordered entry's place before it there, as a body's
     /// place is kept (`BodySrc::place`); the names solve counts the module's textual sequence
@@ -128,7 +130,7 @@ pub enum ValueWhy<'a> {
     NotACall { mac: &'a str },
     /// A builtin re-entered with its answers asked again.
     AskedAgain { mac: &'a str },
-    /// The value is still a call [`EAGER_DEPTH`] calls deep.
+    /// The value is still a call at the crate or eager expansion limit.
     TooDeep { mac: &'a str },
     /// A call's input did not copy out of the stream it is written in.
     Stream { mac: &'a str, error: StreamError },
@@ -156,7 +158,7 @@ impl fmt::Display for ValueWhy<'_> {
             ValueWhy::Failed { mac, failed } => write!(f, "`{mac}!` failed: {failed}"),
             ValueWhy::NotACall { mac } => write!(f, "`{mac}!` asked for a definition in its input to be expanded"),
             ValueWhy::AskedAgain { mac } => write!(f, "`{mac}!` asked for its input's calls again after their answers"),
-            ValueWhy::TooDeep { mac } => write!(f, "`{mac}!` is still a macro call {EAGER_DEPTH} calls deep"),
+            ValueWhy::TooDeep { mac } => write!(f, "`{mac}!` reached the attribute expansion recursion limit"),
             ValueWhy::Stream { mac, error } => write!(f, "the input of `{mac}!` did not copy: {error}"),
             ValueWhy::NotAString => f.write_str("the value expanded to no single string literal"),
             ValueWhy::Suffixed => f.write_str("the value's string literal has a suffix"),
@@ -291,6 +293,7 @@ fn value_of<'a, C: ExpandCx>(own: &CrateNames<'a>, built: &Built<'_, 'a>, cuts: 
         bump: alloc,
         cx,
         edition: own.edition,
+        limit: eager_limit(own.root_attrs.recursion_limit, site.depth),
         item: site.item,
         attr: site.attr,
         reads: GuardedVec::new_in(alloc.alloc()),
@@ -588,6 +591,7 @@ struct Driver<'q, 'r, 'a, C> {
     cx: &'q C,
     /// The crate's edition: the site's tokens' and its calls'.
     edition: Edition,
+    limit: usize,
     item: ItemKey,
     attr: &'static str,
     reads: GuardedVec<'a, ValueRead<'a>>,
@@ -676,7 +680,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
     }
 
     /// `stream` expanded while it is one call: the call's expansion, and its expansion's, at
-    /// most [`EAGER_DEPTH`] deep counted from `depth`.
+    /// most [`crate::resolve::EAGER_DEPTH`] deep counted from `depth`.
     fn reduce(&mut self, mut stream: TokenStream<'a>, mut depth: usize) -> Result<TokenStream<'a>, ValueRefused<'a>> {
         while let Some(at) = one_call(&stream) {
             stream = self.expand_one(&stream, at, depth)?;
@@ -772,7 +776,7 @@ impl<'q, 'r, 'a, C: ExpandCx> Driver<'q, 'r, 'a, C> {
             self.reached(cur_stream);
             let (segments, abs, first) = self.segments(cur_stream, cur_at);
             let mac: &'a str = segments.last().copied().unwrap_or("");
-            if cur_depth >= EAGER_DEPTH {
+            if cur_depth >= self.limit {
                 return Err(self.refused(ValueWhy::TooDeep { mac }));
             }
             let own = self.world.own;
@@ -1266,7 +1270,7 @@ mod tests {
         assert_eq!(record.attr_value(key_named(c, "g"), "link_name").expect("read link_name"), None, "no row");
     }
 
-    /// (f) A macro that expands to a call of itself is refused at [`EAGER_DEPTH`] by name,
+    /// (f) A macro that expands to a call of itself is refused at [`crate::resolve::EAGER_DEPTH`] by name,
     /// never followed further (rule 18).
     #[test]
     fn a_self_expanding_value_is_refused_at_the_depth() {

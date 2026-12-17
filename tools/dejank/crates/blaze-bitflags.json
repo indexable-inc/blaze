@@ -5,6 +5,16 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Remove disabled flags from the known-bit mask and name lookup.",
+      "mechanism": "Apply per-flag attributes to the metadata table and derive the constant mask and lookup from enabled entries. Exercise reserved bits, truncation, complement, containment and intersection in both declaration forms.",
+      "files": [
+        "crates/blaze-bitflags/src/lib.rs",
+        "crates/blaze-bitflags/src/tests.rs"
+      ]
+    },
+    {
       "pr": 3909,
       "lane": "H49",
       "severity": "P1",
@@ -51,27 +61,16 @@
     "notes": "Zero-dependency canonical bitflags! macro crate re-exported through blaze-std; H49 de-jank complete (#3909) and ledger synced in H75 (#3935)."
   },
   "conclusions": [
+    "H472 Static review only. Reviewed mask and unknown-bit semantics including cfg-disabled constants. No builds, checks or tests ran.",
     "Bitflags macro expansions including non-Copy BitAndAssign verified in H49 (#3909); zero P0/P1 defects remain (#3935).",
     "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066).",
-    {
-      "lane": "H234",
-      "summary": "Static Stage-0 review found no issues. Flag names print in declaration order before residual bits, and test calls match blaze-sim on origin/main."
-    },
-    {
-      "lane": "H260",
-      "summary": "Static audit found no listed Stage-0 calls or flag masking defects. Added coverage of strict conversion, truncation and residual iteration for every u8 pattern. Tests not run."
-    },
+    "H234 Static Stage-0 review found no issues. Flag names print in declaration order before residual bits, and test calls match blaze-sim on origin/main.",
+    "H260 Static audit found no listed Stage-0 calls or flag masking defects. Added coverage of strict conversion, truncation and residual iteration for every u8 pattern. Tests not run.",
     "H288 static Stage-0 sweep found no listed traps.",
     "H330 static review. The flag macros and iterators required no changes under the six safety rules.",
     "H376 static review only. Keep the exported bitflags! API and __flags! because downstream expansions invoke both macros.",
-    {
-      "lane": "H408",
-      "summary": "Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain."
-    },
-    {
-      "lane": "H439",
-      "summary": "Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies."
-    }
+    "H408 Static review found no production Vec, Frame types or panicking entry points. crates/blaze-std/src/lib.rs re-exports bitflags! and __flags! through bstd::bitflags. crates/blaze-bstd-convert/src/catalog.rs rewrites bitflags::bitflags to blaze_bitflags::bitflags. Both expansion forms call $crate::__flags!. No private macros remain.",
+    "H439 Static search found no external __flags! calls or direct workspace Rust invocations of bitflags! outside its crate. Converted source requires the public macro. No build script, separate tests or registry dependencies."
   ],
   "edition_2026_11_ready": false,
   "edition_blockers": [

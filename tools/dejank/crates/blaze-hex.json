@@ -7,6 +7,15 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Cover hex length boundaries and non-ASCII rejection across decoders.",
+      "mechanism": "Static review found checked doubling for fixed lengths and division after parity validation for slices. Added tests for overflow, exact and excess digits, untouched buffer tails and allocation-free rejection of odd lengths and every non-ASCII byte in either position. No production change.",
+      "files": [
+        "crates/blaze-hex/src/tests.rs"
+      ]
+    },
+    {
       "lane": "H439",
       "severity": "P2",
       "summary": "Removed test std imports and numeric casts.",

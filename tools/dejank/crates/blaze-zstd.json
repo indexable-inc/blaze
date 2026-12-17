@@ -7,6 +7,16 @@
   "last_pr": 4066,
   "fixed": [
     {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Reject four-stream Huffman sections with fewer than six regenerated literals.",
+      "mechanism": "Enforce the minimum before splitting the output. Added boundary tests for four streams, invalid RLE codes, truncated FSE distributions, cumulative dictionary output and window limits, and empty-frame checksums. Static review only.",
+      "files": [
+        "crates/blaze-zstd/src/huffman.rs",
+        "crates/blaze-zstd/src/tests.rs"
+      ]
+    },
+    {
       "lane": "H439",
       "severity": "P2",
       "summary": "Remove six user macro calls from Zstd simulation diagnostics.",

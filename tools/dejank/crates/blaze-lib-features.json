@@ -9,6 +9,17 @@
   "last_pr": 4122,
   "fixed": [
     {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Reject broken delimiter groups and invalid feature declarations while retaining relative source paths.",
+      "mechanism": "Keep unresolved relative parents, validate item and field closers, bound stability argument groups, reject invalid or non-borrowable names and release pending names after a failed scan. Cover raw names, malformed text, depth limits and relative includes.",
+      "files": [
+        "crates/blaze-lib-features/src/lib.rs",
+        "crates/blaze-lib-features/src/tests.rs",
+        "crates/blaze-lib-features/src/jump_tests.rs"
+      ]
+    },
+    {
       "lane": "H439",
       "summary": "Removed FeatureNames Deref, replaced token history indexing with tuple fields and replaced the plants! invocation with explicit lexer test controls.",
       "mechanism": "Use as_slice for binary search. Static review confirmed blaze-scope transfers feature lists via into_parts and macro_rules! appears only in comments and scanner fixtures.",
@@ -64,6 +75,7 @@
     "notes": "The scanner borrows files through FeatureSources and delegates predicate evaluation to FeatureCfg. It has no dependency on scope resolution or filesystem access."
   },
   "conclusions": [
+    "H472 Static review only. Reviewed jump offsets and buffer boundaries. Escaped feature names return Unfollowed because the listing borrows source text. No builds, checks or tests ran.",
     "H172 extracted the scanner and pure tests from blaze-scope after #4006 separated its inputs.",
     "blaze-own supplies explicit allocation, blaze-memchr supplies vector searches and blaze-expand decodes Rust string literals with default features disabled.",
     "blaze-scope transfers FeatureNames storage into GuardedVec without copying. Both crate roots export the same GuardedString, so with_capacity_in, new_in, truncate, clear and push are public through both paths.",

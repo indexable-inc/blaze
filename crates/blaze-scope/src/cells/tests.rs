@@ -1423,6 +1423,32 @@ fn a_call_at_the_recursion_limit_is_an_error() {
 }
 
 #[test]
+fn generated_modules_inherit_macro_depth_without_counting_lexical_nesting() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    w.rules(root, "make");
+    let outer = w.call(root, "make", crate::CallShape::FnLike);
+    let child = w.module(outer, "child", V::Priv);
+    let nested = w.module(child, "nested", V::Priv);
+    w.rules(nested, "again");
+    let inner = w.call(nested, "again", crate::CallShape::FnLike);
+    let leaf = w.module(inner, "leaf", V::Priv);
+    w.rules(leaf, "last");
+    let last = w.call(leaf, "last", crate::CallShape::FnLike);
+
+    w.cr(root).head.recursion_limit = 2;
+    let scope = written_scope(&w, root, leaf, CellPlant::None, false);
+    assert!(w.expanded.borrow().contains(&inner));
+    assert!(!w.expanded.borrow().contains(&last));
+    assert!(matches!(&scope.0.errors[..], [blaze_surface::ScopeError::RecursionLimit { call }] if *call == last));
+
+    w.cr(root).head.recursion_limit = 3;
+    let scope = written_scope(&w, root, leaf, CellPlant::None, false);
+    assert!(scope.0.errors.is_empty());
+    assert!(w.expanded.borrow().contains(&last));
+}
+
+#[test]
 fn grouped_cuts_include_equal_positions_and_stop_at_a_missing_record() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);

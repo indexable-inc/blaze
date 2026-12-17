@@ -142,3 +142,66 @@ fn borrowed_scanner_needs_only_source_text_and_predicates() {
     assert_eq!(found.declared.as_slice(), &["local"]);
     assert_eq!(found.files, 2);
 }
+
+#[test]
+fn relative_sources_keep_unresolved_parents() {
+    const TREE: &[(&str, &str)] = &[
+        ("../lib.rs", r#"include!("sub/../../a.rs"); #[path = "/../b.rs"] mod b;"#),
+        ("../../a.rs", r#"#[stable(feature = "a")] struct A;"#),
+        ("/b.rs", r#"#[stable(feature = "b")] struct B;"#),
+    ];
+    let found = listed(TREE, blaze_own::testing::heap().alloc()).expect("relative paths");
+    assert_eq!(found.declared.as_slice(), &["a", "b"]);
+}
+
+#[test]
+fn malformed_groups_cannot_end_the_scan_or_declare_features() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for files in [
+        &[("/lib.rs", r#"} #[stable(feature = "hidden")] struct S;"#)],
+        &[("/lib.rs", "mod incomplete {")],
+        &[("/lib.rs", "mod wrong { ]")],
+        &[("/lib.rs", "mod }")],
+        &[("/lib.rs", "macro_rules! ] {}")],
+        &[("/lib.rs", "fn f() { ]")],
+        &[("/lib.rs", "enum E { V(u8} }")],
+        &[("/lib.rs", "cfg_select! { _ => { } ]")],
+        &[("/lib.rs", "#[cfg_attr(off, stable()] struct S;")],
+        &[("/lib.rs", r#"#[stable(feature = "bad"] ] struct S;"#)],
+        &[("/lib.rs", r#"#[stable(feature = "bad")) struct S;"#)],
+        &[("/lib.rs", r#"#[stable(feature = "orphan")]"#)],
+        &[("/lib.rs", r#"#[stable(feature = "orphan")];"#)],
+        &[("/lib.rs", r#"enum E { #[stable(feature = "orphan")] }"#)],
+        &[("/lib.rs", r#"struct S(#[stable(feature = "orphan")], u8);"#)],
+        &[("/lib.rs", r#"#[stable(feature = "a", feature = "b")] struct S;"#)],
+    ] {
+        assert!(matches!(listed(files, alloc), Err(ScanError::Text { .. })));
+    }
+}
+
+#[test]
+fn stability_requires_a_borrowable_string_feature() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for files in [
+        &[("/lib.rs", r#"#[unstable(feature = b"bad")] struct S;"#)],
+        &[("/lib.rs", r#"#[unstable(feature = "bad"suffix)] struct S;"#)],
+        &[("/lib.rs", r#"#[unstable(feature = "\x61")] struct S;"#)],
+        &[("/lib.rs", r#"#[unstable(feature = "")] struct S;"#)],
+        &[("/lib.rs", r#"#[unstable(issue = "none")] struct S;"#)],
+    ] {
+        assert!(matches!(listed(files, alloc), Err(ScanError::Unfollowed { .. })));
+    }
+    const VALID: &[(&str, &str)] = &[("/lib.rs", r#"#[unstable(issue = "none", feature = r"ok",)] struct S;"#)];
+    assert_eq!(listed(VALID, alloc).expect("raw feature").declared.as_slice(), &["ok"]);
+}
+
+#[test]
+fn failed_attribute_does_not_retain_pending_features() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
+    let files = Files(&[("/bad.rs", r#"#[stable(feature = "lost")"#), ("/ok.rs", "")]);
+    assert!(matches!(features.scan_with::<Vector, _, _>(&files, "/bad.rs", &Disabled), Err(ScanError::Text { .. })));
+    assert!(features.pending.is_empty());
+    features.scan_with::<Vector, _, _>(&files, "/ok.rs", &Disabled).expect("next scan");
+    assert!(features.listed(alloc).declared.as_slice().is_empty());
+}

@@ -123,6 +123,16 @@
         "crates/blaze-data/src/std_types.rs",
         "crates/blaze-data/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H472",
+      "summary": "Remove legacy frame conversions and expand cap box, flat set and flat map tests. Borrow JSONPath field spans, stream escaped comparisons, validate UTF-16 pairs, controls, quoting and index grammar. Cover oversized capacity hints and deep iterative walks.",
+      "files": [
+        "crates/blaze-data/src/frame_types.rs",
+        "crates/blaze-data/src/frame_types_tests.rs",
+        "crates/blaze-data/src/pointer.rs",
+        "crates/blaze-data/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -150,7 +160,6 @@
   "edition_2026_11_ready": false,
   "edition_blockers": [
     "Exported value! is called in crates/harness/harness-native/src/app.rs and fields! in crates/blaze-fetch/src/correct.rs and crates/blaze-json/src/tests.rs.",
-    "The std feature provides String, Vec and Unix PathBuf adapters in src/std_types.rs for blaze-fmt, blaze-report, blaze-script, harness, harness-native and tools/astlog/cli.",
-    "The public ToValue impl for blaze_own::FrameBox in src/frame_types.rs and its test match blaze::legacy_vec_in_blaze_edition."
+    "The std feature provides String, Vec and Unix PathBuf adapters in src/std_types.rs for blaze-fmt, blaze-report, blaze-script, harness, harness-native and tools/astlog/cli."
   ]
 }

@@ -838,10 +838,6 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                 }
                 return Ok(true);
             }
-            // A count byte writes nothing itself; a literal needs room before it is taken.
-            if self.same != 4 && *produced >= output.len() {
-                return Ok(false);
-            }
             let len = self.nblock;
             let bad = Why::Link { pos: self.t_pos, len };
             if self.t_pos >= len {
@@ -850,6 +846,10 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
             let Ok(index) = usize::try_from(self.t_pos) else { return Err(bad) };
             let entry = *self.tt.get(index).ok_or(bad)?;
             let [byte, ..] = entry.to_le_bytes();
+            // A count takes no room. Commit a literal's link only after the byte fits.
+            if self.same != 4 && !self.put(byte, output, produced)? {
+                return Ok(false);
+            }
             self.t_pos = entry >> 8;
             self.left -= 1;
             if self.same == 4 {
@@ -866,8 +866,6 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
                 self.last = u16::from(byte);
                 self.same = 1;
             }
-            // Room was checked above.
-            self.put(byte, output, produced)?;
         }
     }
 
@@ -875,14 +873,15 @@ impl<A: Allocator + Clone, P: Planted<Bzip2Plant>> PlantedDecoder<A, P> {
     /// full.
     #[inline]
     fn put(&mut self, byte: u8, output: &mut [u8], produced: &mut usize) -> Result<bool, Why> {
-        let Some(slot) = output.get_mut(*produced) else {
-            return Ok(false);
-        };
+        // OutputFull promises that more room would help. A spent budget cannot grow.
         if self.out_total == u64::MAX
             || (self.out_total >= self.limits.most_out && !self.plant.has(Bzip2Plant::OutputUnbounded))
         {
             return Err(Why::OutputOver { most: self.limits.most_out });
         }
+        let Some(slot) = output.get_mut(*produced) else {
+            return Ok(false);
+        };
         *slot = byte;
         *produced += 1;
         self.out_total += 1;

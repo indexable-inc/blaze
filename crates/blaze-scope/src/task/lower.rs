@@ -3672,7 +3672,9 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let tokens = self.call_tokens(call.expr, crate::nested_input::InputCut::Whole);
             let loc = self.loc(at);
             let place = (self.owner, self.pos);
-            self.out.values.push(crate::attr_values::ValueSite { item: key, attr, module: self.module, place, loc, written: self.written, value: call.expr, tokens });
+            self.out.values.push(crate::attr_values::ValueSite {
+                item: key, attr, module: self.module, depth: self.depth, place, loc, written: self.written, value: call.expr, tokens,
+            });
         }
         self.attr_checks(idx, at, &attrs.checks);
         // The derives the stages before this fragment did not send: all of them on an item no

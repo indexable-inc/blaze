@@ -88,6 +88,15 @@
         "crates/blaze-deflate/src/lib.rs",
         "crates/blaze-deflate/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H472",
+      "summary": "Exclude buffered read-ahead from DEFLATE expansion limits.",
+      "mechanism": "Charge only bytes used through the current symbol. The fast loop defers to exact accounting near the limit. Cover trailer and prefix read-ahead, split feeds, zero output, truncated and corrupt Adler-32, oversized zlib windows and dynamic repeats 16 and 17. Static review only.",
+      "files": [
+        "crates/blaze-deflate/src/inflate.rs",
+        "crates/blaze-deflate/src/tests.rs"
+      ]
     }
   ],
   "open": [],

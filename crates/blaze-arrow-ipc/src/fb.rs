@@ -184,15 +184,15 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<usize, IpcError> {
     Ok(u32::from_le_bytes(take(bytes, at)?).widen_to::<usize>())
 }
 
-/// What the offset at `at` points to.
-fn follow(bytes: &[u8], at: usize) -> Result<usize, IpcError> {
+/// References can share a target, but it must follow the entire containing object.
+fn follow(bytes: &[u8], at: usize, container_end: usize) -> Result<usize, IpcError> {
     let distance = u32_at(bytes, at)?;
     if distance < 4 || distance % 4 != 0 {
         return Err(IpcError::Flatbuffer { what: "an invalid forward offset", at });
     }
     at.checked_add(distance)
-        .filter(|target| *target <= bytes.len() - 4)
-        .ok_or(IpcError::Flatbuffer { what: "an offset past the buffer", at })
+        .filter(|target| *target >= container_end && *target <= bytes.len() - 4)
+        .ok_or(IpcError::Flatbuffer { what: "an offset inside its container or past the buffer", at })
 }
 
 /// A table read in place.
@@ -209,7 +209,7 @@ pub(crate) struct Tab<'a> {
 impl<'a> Tab<'a> {
     /// The root table of a buffer.
     pub(crate) fn root(bytes: &'a [u8]) -> Result<Tab<'a>, IpcError> {
-        Tab::at(bytes, follow(bytes, 0)?, 1)
+        Tab::at(bytes, follow(bytes, 0, 4)?, 1)
     }
 
     fn at(bytes: &'a [u8], at: usize, depth: u8) -> Result<Tab<'a>, IpcError> {
@@ -283,7 +283,7 @@ impl<'a> Tab<'a> {
 
     pub(crate) fn table(&self, slot: usize) -> Result<Option<Tab<'a>>, IpcError> {
         match self.slot(slot, 4)? {
-            Some(at) => Ok(Some(Tab::at(self.bytes, follow(self.bytes, at)?, self.depth + 1)?)),
+            Some(at) => Ok(Some(Tab::at(self.bytes, follow(self.bytes, at, self.at + self.object_len)?, self.depth + 1)?)),
             None => Ok(None),
         }
     }
@@ -314,7 +314,7 @@ impl<'a> Tab<'a> {
     /// Slot `slot`'s vector of elements of `size` bytes, with its starting offset.
     fn vector(&self, slot: usize, size: usize) -> Result<Option<(usize, &'a [u8])>, IpcError> {
         let Some(at) = self.slot(slot, 4)? else { return Ok(None) };
-        let at = follow(self.bytes, at)?;
+        let at = follow(self.bytes, at, self.at + self.object_len)?;
         let len = u32_at(self.bytes, at)?;
         let start = at + 4;
         let data = len.checked_mul(size)
@@ -331,9 +331,12 @@ impl<'a> Tab<'a> {
         Ok(Tables { bytes: self.bytes, start, len, depth: self.depth })
     }
 
-    /// Slot `slot`'s vector of structs of `size` bytes, as their bytes.
+    /// Arrow nodes, buffers, variadic counts and file blocks contain 8-aligned i64s.
     pub(crate) fn structs(&self, slot: usize, size: usize) -> Result<&'a [u8], IpcError> {
         Ok(match self.vector(slot, size)? {
+            Some((at, data)) if !data.is_empty() && at % 8 != 0 => {
+                return Err(IpcError::Flatbuffer { what: "an unaligned struct vector", at });
+            }
             Some((_, data)) => data,
             None => &[],
         })
@@ -359,7 +362,8 @@ impl<'a> Tables<'a> {
             return Err(IpcError::Flatbuffer { what: "an index outside the table vector", at: self.start });
         }
         // vector checked start + 4 * len before constructing Tables.
-        Tab::at(self.bytes, follow(self.bytes, self.start + 4 * i)?, self.depth + 1)
+        let target = follow(self.bytes, self.start + 4 * i, self.start + 4 * self.len)?;
+        Tab::at(self.bytes, target, self.depth + 1)
     }
 }
 
