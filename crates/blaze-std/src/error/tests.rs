@@ -2,8 +2,8 @@ use core::fmt;
 
 use super::{
     ErasedError, ErrorFix, ErrorMeta, ErrorTrail, Fault, FieldValue, FieldVisitor, Retry,
-    TrailCheckpoint, TrailError, TrailField, TrailId, TrailResultExt, collect_all, render_agent,
-    render_human,
+    Traced, TracedResultExt, TrailCheckpoint, TrailError, TrailField, TrailId, TrailResultExt, collect_all,
+    render_agent, render_human, with_scope,
 };
 use crate::safety::Secret;
 
@@ -100,6 +100,113 @@ fn rewind_rejects_a_foreign_checkpoint_with_a_matching_prefix() -> Result<(), Tr
     assert_eq!(trail_b.checkpoint(), before);
     assert_eq!(trail_b.frame(tail).map(|frame| frame.operation), Some("tail"));
     Ok(())
+}
+
+#[test]
+fn successful_scope_and_note_skip_fields_and_storage() {
+    let mut trail = ErrorTrail::<2>::default();
+    let empty = trail.checkpoint();
+    let mut scope_called = false;
+    let mut note_called = false;
+    let result = with_scope(
+        &mut trail,
+        "configure",
+        || {
+            scope_called = true;
+            []
+        },
+        |trail| Ok::<_, Fault>(42).with_trail_lazy(trail, "parse", || {
+            note_called = true;
+            []
+        }),
+    );
+    let result = result.note(&mut trail, "start", || {
+        note_called = true;
+        []
+    });
+    assert_eq!(result, Ok(42));
+    assert!(!scope_called && !note_called);
+    assert_eq!(trail.checkpoint(), empty);
+}
+
+#[test]
+fn scope_adds_one_frame_above_the_failing_leaf() -> Result<(), TrailError> {
+    let mut trail = ErrorTrail::<4>::default();
+    let token = Secret::new(*b"PASSWORD");
+    let mut note_line = 0;
+    let scope_line = line!() + 1;
+    let result: Result<(), Traced<Fault>> = trail.with_scope(
+        "configure",
+        || [TrailField::new("service", FieldValue::Text("api")), TrailField::new("token", &token)],
+        |trail| {
+            Ok::<_, Fault>(()).with_trail_lazy(trail, "read", || [])?;
+            note_line = line!() + 1;
+            Err::<(), _>(Fault::Caller).with_trail_lazy(trail, "parse", || {
+                [TrailField::new("field", FieldValue::Text("port")), TrailField::new("key", &token)]
+            })?;
+            Ok(())
+        },
+    );
+    let Err(failure) = result else { panic!("expected failure") };
+    assert_eq!(failure.error, Fault::Caller);
+    assert_eq!(failure.trail_error, None);
+    let id = failure.trail_id;
+    let scope = trail.frame(id).ok_or(TrailError::InvalidId(id))?;
+    let note = trail.frame(scope.parent).ok_or(TrailError::InvalidId(scope.parent))?;
+    assert_eq!(note.parent, TrailId::NONE);
+    for (frame, operation, line, key, text, secret) in [
+        (scope, "configure", scope_line, "service", "api", "token"),
+        (note, "parse", note_line, "field", "port", "key"),
+    ] {
+        assert_eq!(frame.operation, operation);
+        assert_eq!(frame.location.file(), file!());
+        assert_eq!(frame.location.line(), line);
+        assert!(frame.location.column() > 0);
+        assert_eq!(frame.fields, &[
+            TrailField::new(key, FieldValue::Text(text)),
+            TrailField::new(secret, FieldValue::Redacted),
+        ]);
+    }
+    Ok(())
+}
+
+#[test]
+fn note_extends_a_translated_failure() -> Result<(), TrailError> {
+    let mut trail = ErrorTrail::<2>::default();
+    let leaf = Err::<(), _>("denied").with_trail_lazy(&mut trail, "read", || []);
+    let Err(leaf) = leaf else { panic!("expected leaf") };
+    let parent = leaf.trail_id;
+    let translated = Err::<(), _>(leaf.into_domain(|_| Fault::Auth));
+    let field = TrailField::new("attempt", FieldValue::U64(2));
+    let line = line!() + 1;
+    let result: Result<(), Traced<Fault, &str>> = translated.note(&mut trail, "login", || [field]);
+    let Err(failure) = result else { panic!("expected failure") };
+    assert_eq!(failure.error, Fault::Auth);
+    assert_eq!(failure.cause, "denied");
+    assert_eq!(failure.trail_error, None);
+    let id = failure.trail_id;
+    let frame = trail.frame(id).ok_or(TrailError::InvalidId(id))?;
+    assert_eq!(frame.operation, "login");
+    assert_eq!(frame.location.line(), line);
+    assert_eq!(frame.fields, &[field]);
+    assert_eq!(frame.parent, parent);
+    assert_eq!(trail.frame(parent).map(|leaf| leaf.operation), Some("read"));
+    Ok(())
+}
+
+#[test]
+fn full_scope_preserves_the_leaf_and_translated_cause() {
+    let mut trail = ErrorTrail::<1>::default();
+    let result = with_scope(&mut trail, "configure", || [], |trail| {
+        Err::<(), _>("denied")
+            .with_trail_lazy(trail, "read", || [])
+            .map_err(|e| e.into_domain(|_| Fault::Auth))
+    });
+    let Err(failure) = result else { panic!("expected failure") };
+    assert_eq!(failure.error, Fault::Auth);
+    assert_eq!(failure.cause, "denied");
+    assert_eq!(failure.trail_error, Some(TrailError::FramesFull));
+    assert_eq!(trail.frame(failure.trail_id).map(|frame| frame.operation), Some("read"));
 }
 
 #[test]

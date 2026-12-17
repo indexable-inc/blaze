@@ -24,8 +24,54 @@ impl<E> Traced<E> {
     }
 }
 
+impl<E, C> Traced<E, C> {
+    // Forward the original caller through push to Location::caller() in push_links.
+    #[cold]
+    #[track_caller]
+    fn append<const N: usize, A: AsRef<[TrailField]>>(
+        mut self,
+        trail: &mut ErrorTrail<N>,
+        operation: &'static str,
+        fields: impl FnOnce() -> A,
+    ) -> Self {
+        match trail.push(self.trail_id, operation, fields().as_ref(), &[]) {
+            Ok(id) => self.trail_id = id,
+            Err(reason) => self.trail_error = self.trail_error.or(Some(reason)),
+        }
+        self
+    }
+}
+
+/// Share one context across all `?` exits from `body`. Only a failure builds
+/// fields and appends a frame. The original cause and first recording error survive.
+#[inline]
+#[track_caller]
+pub fn with_scope<T, E, C, const N: usize, const K: usize>(
+    trail: &mut ErrorTrail<N>,
+    operation: &'static str,
+    fields: impl FnOnce() -> [TrailField; K],
+    body: impl FnOnce(&mut ErrorTrail<N>) -> Result<T, Traced<E, C>>,
+) -> Result<T, Traced<E, C>> {
+    body(trail).note(trail, operation, fields)
+}
+
+impl<const N: usize> ErrorTrail<N> {
+    /// Run [`with_scope`] using this trail.
+    #[inline]
+    #[track_caller]
+    pub fn with_scope<T, E, C, const K: usize>(
+        &mut self,
+        operation: &'static str,
+        fields: impl FnOnce() -> [TrailField; K],
+        body: impl FnOnce(&mut Self) -> Result<T, Traced<E, C>>,
+    ) -> Result<T, Traced<E, C>> {
+        with_scope(self, operation, fields, body)
+    }
+}
+
+/// Start a trail for a raw error. Use [`TracedResultExt::note`] to extend one.
 pub trait TrailResultExt<T, E> {
-    /// Record a leaf only on failure. The caller location is the call site.
+    /// Record a leaf with fields already available at the call site.
     #[track_caller]
     fn with_trail<const N: usize>(
         self,
@@ -33,24 +79,78 @@ pub trait TrailResultExt<T, E> {
         operation: &'static str,
         fields: &[TrailField],
     ) -> Result<T, Traced<E>>;
+
+    /// Build the leaf fields only on failure.
+    #[track_caller]
+    fn with_trail_lazy<const N: usize, const K: usize>(
+        self,
+        trail: &mut ErrorTrail<N>,
+        operation: &'static str,
+        fields: impl FnOnce() -> [TrailField; K],
+    ) -> Result<T, Traced<E>>;
+}
+
+#[inline]
+#[track_caller]
+fn record_leaf<T, E, const N: usize, A: AsRef<[TrailField]>>(
+    result: Result<T, E>,
+    trail: &mut ErrorTrail<N>,
+    operation: &'static str,
+    fields: impl FnOnce() -> A,
+) -> Result<T, Traced<E>> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let leaf = Traced { error, cause: (), trail_id: TrailId::NONE, trail_error: None };
+            Err(leaf.append(trail, operation, fields))
+        }
+    }
 }
 
 impl<T, E> TrailResultExt<T, E> for Result<T, E> {
+    #[inline]
     fn with_trail<const N: usize>(
         self,
         trail: &mut ErrorTrail<N>,
         operation: &'static str,
         fields: &[TrailField],
     ) -> Result<T, Traced<E>> {
+        record_leaf(self, trail, operation, || fields)
+    }
+
+    #[inline]
+    fn with_trail_lazy<const N: usize, const K: usize>(
+        self,
+        trail: &mut ErrorTrail<N>,
+        operation: &'static str,
+        fields: impl FnOnce() -> [TrailField; K],
+    ) -> Result<T, Traced<E>> {
+        record_leaf(self, trail, operation, fields)
+    }
+}
+
+pub trait TracedResultExt {
+    /// Append to the existing trail only on failure, retaining the error and cause.
+    #[track_caller]
+    fn note<const N: usize, const K: usize>(
+        self,
+        trail: &mut ErrorTrail<N>,
+        operation: &'static str,
+        fields: impl FnOnce() -> [TrailField; K],
+    ) -> Self;
+}
+
+impl<T, E, C> TracedResultExt for Result<T, Traced<E, C>> {
+    #[inline]
+    fn note<const N: usize, const K: usize>(
+        self,
+        trail: &mut ErrorTrail<N>,
+        operation: &'static str,
+        fields: impl FnOnce() -> [TrailField; K],
+    ) -> Self {
         match self {
             Ok(value) => Ok(value),
-            Err(error) => {
-                let (trail_id, trail_error) = match trail.push(TrailId::NONE, operation, fields, &[]) {
-                    Ok(id) => (id, None),
-                    Err(reason) => (TrailId::NONE, Some(reason)),
-                };
-                Err(Traced { error, cause: (), trail_id, trail_error })
-            }
+            Err(traced) => Err(traced.append(trail, operation, fields)),
         }
     }
 }
