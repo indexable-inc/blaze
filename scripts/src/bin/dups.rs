@@ -74,7 +74,7 @@ const VOCAB_INSTEAD_MSG: &str =
     "define each env var, target triple, or CLI flag once in a `bstd::vocab!` enum or shared `pub const` and import it everywhere else";
 
 const RATCHET_HEADER: &str = "# Duplicate functions outside test code (`blaze_lint::dup`: alpha-normalized exact clones\n\
-                              # and MinHash near clones), by crate (its directory under crates/)\n\
+                              # and MinHash near clones), by Cargo package name\n\
                               # (AGENTS.md one-concept-one-home, rule 30).\n\
                               # Written by scripts/src/bin/dups.rs (`{\"command\": \"write\"}`).\n\
                               # crate\titems\n";
@@ -873,6 +873,7 @@ pub fn compute_a(xs: &[u64], cap: u64) -> u64 {
     sum
 }
 pub fn env_a() -> &'static str { "BLAZE_SHARED_ENV" }
+pub const ONLY_IN_B_TESTS: &str = "BLAZE_ONLY_TEST";
 mod tree;
 #[path = "renamed.rs"]
 pub mod actual;
@@ -921,7 +922,9 @@ mod tests {
     let (groups, vhits) = vocab_hits(root, tests, alloc);
     blaze_script::expect(
         SCRIPT,
-        groups == 1 && vhits.get("a").is_some_and(|v| v.len() == 1) && vhits.get("b").is_some_and(|v| v.len() == 1),
+        groups == 1 && ["a", "b"].into_iter().all(|name| {
+            matches!(vhits.get(name).map(Vec::as_slice), Some([hit]) if hit.what == "[vocab:env] \"BLAZE_SHARED_ENV\"")
+        }),
         &format!("vocab cross-crate duplicate detected: groups={groups}, hits={vhits:?}"),
     );
     fs::write(root.join("crates/a/build.rs"), "include!(\"src/build_input.rs\");")?;

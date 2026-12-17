@@ -918,7 +918,7 @@ impl ShrinkOracle for PerfAnomalyMockOracle {
                 reproduced: true,
                 cluster_id: Some(cid),
                 fail_kind: fk,
-                valid_rust: Some(true),
+                valid_rust: None,
                 elapsed_ms,
                 fuel_used: 950_000,
                 peak_rss_kb,
@@ -928,7 +928,7 @@ impl ShrinkOracle for PerfAnomalyMockOracle {
                 reproduced: false,
                 cluster_id: None,
                 fail_kind: FailKind::None,
-                valid_rust: Some(true),
+                valid_rust: None,
                 elapsed_ms,
                 fuel_used: 5_000,
                 peak_rss_kb,
@@ -1105,7 +1105,7 @@ meter        accounted of the process's totals: instr 10 of 10 (100%) · most re
     let target_cid =
         compute_cluster_id(PassLayer::L2CheckTypeckBorrow, &expected_fk, "perf_anomaly:typeck");
     let mut oracle = PerfAnomalyMockOracle { budgets, alloc };
-    let target = ShrinkTarget::new(target_cid.clone(), true);
+    let target = ShrinkTarget::new(target_cid.clone(), false);
     let report = shrink_single_file(&slow_src, &target, &mut oracle, alloc);
     assert!(report.reproduced_originally);
     assert_eq!(report.final_cluster_id.as_deref(), Some(target_cid.as_str()));
@@ -1275,7 +1275,7 @@ fn ladder_promotion_and_hermetic_test_arguments() -> Result<(), String> {
 }
 
 #[test]
-fn ladder_progress_stall_and_ceiling() -> Result<(), String> {
+fn ladder_progress_and_confirmed_stall() -> Result<(), String> {
     super::ladder_cases::watchdog()
 }
 

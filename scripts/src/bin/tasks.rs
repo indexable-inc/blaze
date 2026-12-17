@@ -113,7 +113,7 @@ mod dag {
 
     use blaze_own::{
         Alloc, DropWith, LinearGuard, replace_linear, take_option,
-        cap::{FlatMap, FlatSet, String, Vec, VecDeque},
+        cap::{BTreeSet, FlatMap, FlatSet, String, Vec},
     };
     use blaze_script::{
         Map, Value,
@@ -311,6 +311,18 @@ mod dag {
         pub(super) deferred_by_conflict: Vec<DeferredTask>,
     }
 
+    impl ReadyReport {
+        #[blaze::consumes]
+        fn drop_with_alloc(self, alloc: Alloc<'_>) {
+            self.ready.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+            self.parallel_wave.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+            self.deferred_by_conflict.drop_with_fn(alloc, |entry| {
+                entry.task.drop_with_alloc(alloc);
+                entry.conflicts_with.drop_with_alloc_elems(alloc);
+            });
+        }
+    }
+
     /// Result of executing one pure DAG command: optional canonical file bytes to persist
     /// atomically plus the rendered stdout payload.
     pub(super) struct CommandOutput {
@@ -392,7 +404,7 @@ mod dag {
             }
         }
         if !unknown_top.is_empty() {
-            unknown_top.as_mut_slice().sort_unstable();
+            sort_by(unknown_top.as_mut_slice(), |a, b| a.as_str() < b.as_str());
             return Err(err_text(|out| {
                 out.str("unknown top-level field(s): ");
                 join_strings(out, unknown_top.as_slice(), ", ");
@@ -445,7 +457,7 @@ mod dag {
             }
         }
         if !unknown.is_empty() {
-            unknown.as_mut_slice().sort_unstable();
+            sort_by(unknown.as_mut_slice(), |a, b| a.as_str() < b.as_str());
             return Err(err_text(|out| {
                 out.str("task '")
                     .str(tid_hint.as_str())
@@ -774,23 +786,16 @@ mod dag {
         }
 
         // Kahn topological sort with deterministic lexicographical tie-breaking by task id.
-        let mut initial_zero = LinearGuard::new(Vec::<(&str, usize)>::new(), |v| v.drop_with(alloc));
+        let mut ready = LinearGuard::new(BTreeSet::<(&str, usize)>::new(), |v| v.drop_with(alloc));
         for (idx, task) in file.tasks.iter().enumerate() {
             if task.deps.is_empty() {
-                initial_zero.push((task.id.as_str(), idx));
+                ready.insert((task.id.as_str(), idx));
             }
-        }
-        initial_zero.as_mut_slice().sort_unstable();
-
-        let mut queue = LinearGuard::new(VecDeque::<(&str, usize)>::new(), |v| v.drop_with(alloc));
-        for &node in initial_zero.iter() {
-            queue.push_back(node);
         }
 
         let mut topo = LinearGuard::new(Vec::<String>::new(), |v| v.drop_with_alloc_elems(alloc));
-        while let Some((id, node)) = queue.pop_front() {
+        while let Some((id, node)) = ready.pop_first() {
             topo.push(String::from_str(id));
-            let mut newly_zero = LinearGuard::new(Vec::<(&str, usize)>::new(), |v| v.drop_with(alloc));
             let incoming = dependents.as_slice().get(node).ok_or_else(|| {
                 err_text(|out| out.str("missing dependency bucket for ").str(id))
             })?;
@@ -806,12 +811,8 @@ mod dag {
                     err_text(|out| out.str("inconsistent dependency count for ").str(name))
                 })?;
                 if *degree == 0 {
-                    newly_zero.push((name, nxt));
+                    ready.insert((name, nxt));
                 }
-            }
-            newly_zero.as_mut_slice().sort_unstable();
-            for &next in newly_zero.iter() {
-                queue.push_back(next);
             }
         }
 
@@ -894,7 +895,7 @@ mod dag {
         file.version = 1;
         for task in file.tasks.as_mut_slice().iter_mut() {
             if !include(task.status) { continue; }
-            task.deps.as_mut_slice().sort_unstable();
+            sort_by(task.deps.as_mut_slice(), |a, b| a.as_str() < b.as_str());
             task.deps.dedup_with(|duplicate| duplicate.drop_with(alloc));
 
             for path in task.touches.as_mut_slice() {
@@ -904,7 +905,7 @@ mod dag {
                     replace_linear(path, replacement).drop_with(alloc);
                 }
             }
-            task.touches.as_mut_slice().sort_unstable();
+            sort_by(task.touches.as_mut_slice(), |a, b| a.as_str() < b.as_str());
             task.touches.dedup_with(|duplicate| duplicate.drop_with(alloc));
 
             for field in [&mut task.owner, &mut task.branch, &mut task.commit, &mut task.notes] {
@@ -913,9 +914,7 @@ mod dag {
                 }
             }
         }
-        file.tasks
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        sort_by(file.tasks.as_mut_slice(), |a, b| a.id.as_str() < b.id.as_str());
     }
 
     /// Computes ready tasks, maximal mutually file-disjoint parallel wave, and conflicts.
@@ -983,11 +982,36 @@ mod dag {
         }
     }
 
+    // Heap sort keeps every linear value in the slice, including during comparisons.
+    pub(super) fn sort_by<#[blaze::linear] T>(slice: &mut [T], less: impl Fn(&T, &T) -> bool) {
+        let sift = |items: &mut [T], mut root: usize, end: usize| {
+            while root < end / 2 {
+                let mut child = root * 2 + 1;
+                if child + 1 < end && items.get(child).zip(items.get(child + 1))
+                    .is_some_and(|(left, right)| less(left, right))
+                {
+                    child += 1;
+                }
+                if !items.get(root).zip(items.get(child)).is_some_and(|(a, b)| less(a, b)) {
+                    break;
+                }
+                items.swap(root, child);
+                root = child;
+            }
+        };
+        let len = slice.len();
+        for root in (0..len / 2).rev() {
+            sift(slice, root, len);
+        }
+        for end in (1..len).rev() {
+            slice.swap(0, end);
+            sift(slice, 0, end);
+        }
+    }
+
     fn sort_tasks_by_priority_id(slice: &mut [Task]) {
-        slice.sort_unstable_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        sort_by(slice, |a, b| {
+            (a.priority, a.id.as_str()) < (b.priority, b.id.as_str())
         });
     }
 
@@ -1653,7 +1677,9 @@ mod dag {
                                     e
                                 });
                                 write_task_line(out, task, Some(extra.as_str()));
+                                extra.drop_with(alloc);
                             }
+                            unmet.drop_with_alloc_elems(alloc);
                         } else {
                             write_task_line(out, task, None);
                         }
@@ -1678,6 +1704,12 @@ mod dag {
             }),
         };
 
+        ready_staged.drop_with_alloc(alloc);
+        ready_strict.drop_with_alloc(alloc);
+        grouped.drop_with_fn(alloc, |(_, bucket)| {
+            bucket.drop_with_fn(alloc, |task| task.drop_with_alloc(alloc));
+        });
+        status_by_id.drop_with(alloc);
         CommandOutput { updated_file: None, stdout }
     }
 
@@ -1940,7 +1972,7 @@ mod converge {
         done.drop_with(alloc);
         if !removed.is_empty() {
             // Descending original slots keep the plan valid as tasks move out.
-            edges.as_mut_slice().sort_unstable_by_key(|(slot, _)| *slot);
+            dag::sort_by(edges.as_mut_slice(), |a, b| a.0 < b.0);
             let mut old_tasks = replace_linear(&mut file.tasks, Vec::new());
             while let Some(mut task) = old_tasks.pop() {
                 let index = old_tasks.len();
@@ -1996,10 +2028,11 @@ mod converge {
             assert_eq!(file.tasks.len(), 2);
             let mut collision = Batch::default();
             collision.batch_id = "setup".to_owned();
-            let Err(err) = materialize(&mut file, [], &[batch, collision]) else {
-                blaze_script::fail(super::SCRIPT, "expected task ID collision");
-            };
-            err.message.drop_with(alloc);
+            super::check_rejection(
+                materialize(&mut file, [], &[batch, collision]),
+                None,
+                "expected task ID collision",
+            );
             file.drop_with(alloc);
         }
 
@@ -2387,8 +2420,11 @@ fn sync_batches<'a>(
     saved
 }
 
-fn execute_and_sync(args: &Options) -> changed::converge::Report {
-    let report = execute(args).unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err));
+fn execute_and_sync(
+    args: &Options,
+    run: impl FnOnce(&Options) -> Result<changed::converge::Report, String>,
+) -> changed::converge::Report {
+    let report = run(args).unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err));
     if args.sync_tasks && !args.plan_only {
         let path = resolve_tasks_path(&args.root, args.file.as_deref());
         let frame = Frame::new(Tag::Other)
@@ -2403,7 +2439,7 @@ fn execute_and_sync(args: &Options) -> changed::converge::Report {
 
 fn run_converge(parsed: Result<Options, InputError>) {
     let args = parsed.unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.0));
-    let report = execute_and_sync(&args);
+    let report = execute_and_sync(&args, execute);
     let output = report.render(&args.format);
     write_stdout(output.as_bytes());
     if !output.ends_with('\n') {
@@ -2575,6 +2611,7 @@ fn dispatch(args: &RequestArgs, config: &DriverConfig) -> i32 {
 
 /// Runs the full self-test suite (invoked both by `selftest` and `#[cfg(test)]`).
 fn run_all_checks() {
+    check_lexicographic_topological_order();
     check_cycle_detection_reports_exact_cycle();
     check_self_dependency_cycle_rejected();
     check_dangling_dependency_rejected();
@@ -2658,7 +2695,10 @@ fn check_converge() {
         }), "canonical fix entry owns the latest files and verification command");
         let mut collision = changed::converge::Batch::default();
         collision.batch_id = "other".to_owned();
-        check_ok(sync_batches(&path, [], &[collision]).is_err(), "sync refuses to overwrite unrelated work");
+        match sync_batches(&path, [], &[collision]) {
+            Err(err) => err.message.drop_with(alloc),
+            Ok(()) => blaze_script::fail(SCRIPT, "sync overwrote unrelated work"),
+        }
         let unchanged = std::fs::read_to_string(&path)
             .unwrap_or_else(|err| blaze_script::fail(SCRIPT, &err.to_string()));
         check_ok(unchanged == dag::task_file_to_json(&saved).as_str(), "failed sync preserves the file");
@@ -2678,14 +2718,14 @@ fn check_converge() {
             blaze_script::fail(SCRIPT, &err.to_string());
         }
         let flags = [
-            "converge", "--layer", "0", "--sync-tasks", "--blaze-bin", "true",
+            "converge", "--layer", "0", "--sync-tasks",
             "--root", &root.to_string_lossy(), "--file", &path.to_string_lossy(),
         ].map(str::to_owned);
         let bounded = match Options::cli(&flags, true) {
             Ok(options) => options,
             Err(err) => blaze_script::fail(SCRIPT, &err.0),
         };
-        let report = execute_and_sync(&bounded);
+        let report = execute_and_sync(&bounded, changed::converge::execute_all_green);
         check_ok(report.status() == "planned" && report.green_crates().eq(["a", "b"]),
             "bounded sync checks only layer zero");
         let mut green = read_tasks(&path)
@@ -2822,8 +2862,12 @@ fn check_converge() {
                 "worker"
             };
             let before = dag::task_file_to_json(&busy);
-            let Err(err) = converge::materialize(&mut busy, [], batches) else {
-                blaze_script::fail(SCRIPT, "supersession changed an active task");
+            let err = match converge::materialize(&mut busy, [], batches) {
+                Err(err) => err,
+                Ok(output) => {
+                    output.drop_with(alloc);
+                    blaze_script::fail(SCRIPT, "supersession changed an active task");
+                }
             };
             check_ok(err.message.as_str().contains(active_id), "refusal names the active task");
             let after = dag::task_file_to_json(&busy);
@@ -2842,13 +2886,35 @@ fn check_converge() {
                 task.deps.push(cap::String::from_str("converge-l1-a"));
             }
         }
-        check_ok(converge::materialize(&mut cycle, [], std::slice::from_ref(&batch)).is_err(),
-            "redirecting a prerequisite to its own dependent must fail DAG validation");
+        check_rejection(
+            converge::materialize(&mut cycle, [], std::slice::from_ref(&batch)),
+            None,
+            "redirecting a prerequisite to its own dependent must fail DAG validation",
+        );
     }
 }
 
 fn check_ok(cond: bool, msg: &str) {
     blaze_script::expect(SCRIPT, cond, msg);
+}
+
+fn check_rejection(
+    result: Result<cap::String, dag::DagError>,
+    expected: Option<&str>,
+    msg: &str,
+) using alloc: Alloc<'_> {
+    let rejected = match result {
+        Ok(output) => {
+            output.drop_with(alloc);
+            false
+        }
+        Err(err) => {
+            let correct = expected.is_none_or(|text| text == err.message.as_str());
+            err.message.drop_with(alloc);
+            correct
+        }
+    };
+    check_ok(rejected, msg);
 }
 
 fn make_frame() -> Frame {
@@ -2886,6 +2952,33 @@ fn make_test_task(
     }
 }
 
+fn check_lexicographic_topological_order() {
+    let frame = make_frame();
+    with alloc = Alloc::of(&frame) {
+        let mut tasks = cap::Vec::new();
+        tasks.push(make_test_task("zeta", dag::Status::Pending, 1, &[], &[]));
+        tasks.push(make_test_task("alpha", dag::Status::Pending, 1, &["beta"], &[]));
+        tasks.push(make_test_task("beta", dag::Status::Pending, 1, &[], &[]));
+        let file = dag::TaskFile { version: 1, tasks };
+        let order = dag::validate_dag(&file)
+            .unwrap_or_else(|err| blaze_script::fail(SCRIPT, err.message.as_str()));
+        check_ok(
+            order.iter().map(|id| id.as_str()).eq(["beta", "alpha", "zeta"]),
+            "newly ready alpha precedes already ready zeta",
+        );
+    }
+}
+
+fn validation_error(file: &dag::TaskFile, msg: &str) -> dag::DagError using alloc: Alloc<'_> {
+    match dag::validate_dag(file) {
+        Err(err) => err,
+        Ok(topo) => {
+            topo.drop_with_alloc_elems(alloc);
+            blaze_script::fail(SCRIPT, msg);
+        }
+    }
+}
+
 fn check_cycle_detection_reports_exact_cycle() {
     let frame = make_frame();
     with alloc = Alloc::of(&frame) {
@@ -2896,16 +2989,12 @@ fn check_cycle_detection_reports_exact_cycle() {
         tasks.push(make_test_task("root", dag::Status::Pending, 0, &[], &["crates/r/"]));
         let file = dag::TaskFile { version: 1, tasks };
 
-        let err = match dag::validate_dag(&file) {
-            Err(e) => e,
-            Ok(_) => blaze_script::fail(SCRIPT, "expected 3-node cycle to be rejected"),
-        };
-        let msg = err.message.as_str();
-        check_ok(msg.contains("cycle detected"), "cycle error mentions cycle detected");
+        let err = validation_error(&file, "expected 3-node cycle to be rejected");
         check_ok(
-            msg.contains("alpha") && msg.contains("beta") && msg.contains("gamma"),
-            "cycle error names all cycle nodes",
+            err.message.as_str() == "cycle detected in task DAG: alpha -> gamma -> beta -> alpha",
+            "cycle error follows dependency edges and closes the cycle",
         );
+        err.message.drop_with(alloc);
     }
 }
 
@@ -2915,14 +3004,12 @@ fn check_self_dependency_cycle_rejected() {
         let mut tasks = cap::Vec::new();
         tasks.push(make_test_task("self-loop", dag::Status::Pending, 1, &["self-loop"], &["crates/s/"]));
         let file = dag::TaskFile { version: 1, tasks };
-        let err = match dag::validate_dag(&file) {
-            Err(e) => e,
-            Ok(_) => blaze_script::fail(SCRIPT, "expected self-loop to be rejected"),
-        };
+        let err = validation_error(&file, "expected self-loop to be rejected");
         check_ok(
             err.message.as_str().contains("self-loop -> self-loop"),
             "self-dependency error names self-loop -> self-loop",
         );
+        err.message.drop_with(alloc);
     }
 }
 
@@ -2932,19 +3019,27 @@ fn check_dangling_dependency_rejected() {
         let mut tasks = cap::Vec::new();
         tasks.push(make_test_task("child", dag::Status::Pending, 1, &["does-not-exist"], &["crates/c/"]));
         let file = dag::TaskFile { version: 1, tasks };
-        let err = match dag::validate_dag(&file) {
-            Err(e) => e,
-            Ok(_) => blaze_script::fail(SCRIPT, "expected dangling dep to be rejected"),
-        };
+        let err = validation_error(&file, "expected dangling dep to be rejected");
         let msg = err.message.as_str();
         check_ok(
             msg.contains("dangling dependency") && msg.contains("does-not-exist"),
             "dangling dep error names missing dependency",
         );
+        err.message.drop_with(alloc);
     }
 }
 
 fn check_duplicate_id_and_unknown_field_rejected() {
+    fn check_invalid(json: &str, msg: &str) using alloc: Alloc<'_> {
+        match dag::parse_task_file(json, "mem") {
+            Err(err) => err.message.drop_with(alloc),
+            Ok(file) => {
+                file.drop_with(alloc);
+                blaze_script::fail(SCRIPT, msg);
+            }
+        }
+    }
+
     let frame = make_frame();
     with alloc = Alloc::of(&frame) {
         let dup_json = r#"{
@@ -2954,8 +3049,7 @@ fn check_duplicate_id_and_unknown_field_rejected() {
     {"id": "dup", "title": "B", "status": "pending", "priority": 1, "deps": [], "touches": ["b/"]}
   ]
 }"#;
-        let dup_err = dag::parse_task_file(dup_json, "mem");
-        check_ok(dup_err.is_err(), "duplicate task id rejected");
+        check_invalid(dup_json, "duplicate task id accepted");
 
         let unknown_field_json = r#"{
   "version": 1,
@@ -2963,14 +3057,10 @@ fn check_duplicate_id_and_unknown_field_rejected() {
     {"id": "ok", "title": "A", "status": "pending", "priority": 1, "deps": [], "touches": ["a/"], "bogus": 123}
   ]
 }"#;
-        let unknown_err = dag::parse_task_file(unknown_field_json, "mem");
-        check_ok(unknown_err.is_err(), "unknown task field rejected");
+        check_invalid(unknown_field_json, "unknown task field accepted");
 
         let unknown_top_json = r#"{"version": 1, "tasks": [], "extra": true}"#;
-        check_ok(
-            dag::parse_task_file(unknown_top_json, "mem").is_err(),
-            "unknown top-level field rejected",
-        );
+        check_invalid(unknown_top_json, "unknown top-level field accepted");
 
         let bad_id_json = r#"{
   "version": 1,
@@ -2978,20 +3068,29 @@ fn check_duplicate_id_and_unknown_field_rejected() {
     {"id": "Not_Kebab", "title": "A", "status": "pending", "priority": 1, "deps": [], "touches": []}
   ]
 }"#;
-        check_ok(
-            dag::parse_task_file(bad_id_json, "mem").is_err(),
-            "non-kebab-case id rejected",
-        );
+        check_invalid(bad_id_json, "non-kebab-case id accepted");
     }
 }
 
 fn check_paths_conflict_prefix_star_and_boundaries() {
     let stem = "crates/foo_";
     let member = "crates/foo_bar";
-    check_ok(
-        dag::paths_conflict(stem, member) && changed::converge::paths_conflict(stem, member),
-        "both DAG and convergence recognize underscore stems",
-    );
+    let frame = make_frame();
+    with alloc = Alloc::of(&frame) {
+        let tasks = [
+            make_test_task("active", dag::Status::InProgress, 0, &[], &[stem]),
+            make_test_task("candidate", dag::Status::Pending, 1, &[], &[member]),
+        ];
+        let report = dag::compute_ready(&tasks, false);
+        check_ok(
+            changed::converge::paths_conflict(stem, member)
+                && report.parallel_wave.is_empty()
+                && matches!(report.deferred_by_conflict.as_slice(), [entry]
+                    if entry.task.id.as_str() == "candidate"
+                        && entry.conflicts_with.iter().map(|id| id.as_str()).eq(["active"])),
+            "the DAG defers an underscore stem conflict with the active task",
+        );
+    }
     check_ok(dag::paths_conflict("*", "crates/foo/src/lib.rs"), "wildcard conflicts");
     check_ok(
         dag::paths_conflict("crates/blaze-cli/", "crates/blaze-cli/src/main.rs"),
@@ -3136,9 +3235,15 @@ fn check_kahn_forward_wake_and_round_trip() {
             OutputFormat::Json,
         )
         .unwrap_or_else(|e| blaze_script::fail(SCRIPT, e.message.as_str()));
+        let parsed_stage = json::parse(staged.stdout.as_str())
+            .unwrap_or_else(|_| blaze_script::fail(SCRIPT, "stage stdout valid JSON"));
+        let Some(Value::List(unlocked)) = parsed_stage.get("newly_unlocked_with_staged_deps") else {
+            blaze_script::fail(SCRIPT, "stage stdout has newly_unlocked_with_staged_deps list");
+        };
         check_ok(
-            staged.stdout.as_str().contains("\"step-2\""),
-            "staging step-1 unlocks step-2 under staged deps",
+            matches!(unlocked.as_slice(), [Value::Map(item)]
+                if item.get("id").and_then(Value::as_str) == Some("step-2")),
+            "staging step-1 unlocks only step-2 under staged deps",
         );
 
         let strict_ready = dag::compute_ready(file.tasks.as_slice(), false);
@@ -3220,14 +3325,25 @@ fn check_add_cycle_rejected_without_mutating_file() {
             pr: None,
             notes: None,
         };
-        let res = run_local(&path, &bad_req);
-        check_ok(res.is_err(), "adding self-cycle task fails");
+        check_rejection(
+            run_local(&path, &bad_req),
+            Some("cycle detected (self-dependency): bad-self -> bad-self"),
+            "adding self-cycle task reports the cycle",
+        );
         bad_req.deps.clear();
         bad_req.touches = vec![String::from("././")];
-        check_ok(run_local(&path, &bad_req).is_err(), "a path that normalizes to empty is rejected");
+        check_rejection(
+            run_local(&path, &bad_req),
+            Some("task 'bad-self': 'touches' must not contain empty paths"),
+            "a path that normalizes to empty is rejected",
+        );
         bad_req.touches.clear();
         bad_req.owner = Some(String::from("  "));
-        check_ok(run_local(&path, &bad_req).is_err(), "a blank owner cannot corrupt the next read");
+        check_rejection(
+            run_local(&path, &bad_req),
+            Some("task 'bad-self': 'owner' must not be blank"),
+            "a blank owner cannot corrupt the next read",
+        );
         let after = std::fs::read_to_string(&path)
             .unwrap_or_else(|_| blaze_script::fail(SCRIPT, "read temp tasks.json"));
         check_ok(after == initial, "rejected add leaves file untouched byte-for-byte");
@@ -3307,8 +3423,9 @@ fn check_typed_input_and_endpoint_validation() {
             url.as_str() == "https://tasks.ix.dev/v1/tasks/rpc",
             "remote RPC URL trims trailing slash cleanly",
         );
-        check_ok(
-            dag::remote_rpc_url("ftp://tasks.ix.dev").is_err(),
+        check_rejection(
+            dag::remote_rpc_url("ftp://tasks.ix.dev"),
+            None,
             "non-http(s) endpoint refused",
         );
     }
@@ -3370,6 +3487,11 @@ mod tests {
     #[test]
     fn convergence_and_task_sync() {
         super::check_converge();
+    }
+
+    #[test]
+    fn lexicographic_topological_order() {
+        super::check_lexicographic_topological_order();
     }
 
     #[test]

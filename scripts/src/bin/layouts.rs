@@ -49,7 +49,7 @@ use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_script::{
     fail,
     input::{self, Fields, Input, InputError},
-    read_text,
+    read_text, toml,
 };
 
 #[path = "thirdparty/checkout.rs"]
@@ -154,7 +154,7 @@ fn initializer(text: &str) -> Option<String> {
             continue;
         }
         if depth == 0 && kind == TokenKind::Semi {
-            return Some(value);
+            return Some(value.replace("\r\n", "\n"));
         }
         if !started && depth == 0 && kind == TokenKind::Eq {
             started = true;
@@ -218,17 +218,20 @@ fn meta_args<'a, 's>(args: &'a [&'s str]) -> impl Iterator<Item = &'a [&'s str]>
     })
 }
 
-/// Only a definite false excludes an item. Platform and feature flags are unknown.
-fn eval_cfg(tokens: &[&str]) -> CfgVal {
+/// Use one consistent all-features configuration for each originating package.
+/// Platform predicates and undeclared features remain indeterminate.
+fn eval_cfg(tokens: &[&str], features: Option<&toml::Value>) -> CfgVal {
     use CfgVal::{False, True, Unknown};
 
-    fn eval(tokens: &[&str], depth: usize) -> CfgVal {
+    fn eval(tokens: &[&str], depth: usize, features: Option<&toml::Value>) -> CfgVal {
         let Some(next) = depth.checked_sub(1) else { return Unknown };
         let tokens = tokens.strip_suffix(&[","]).unwrap_or(tokens);
         match tokens {
             ["true" | "test"] => True,
             ["false"] => False,
-            ["not", "(", inner @ .., ")"] => match eval(inner, next) {
+            ["feature", "=", literal] if path_literal(literal)
+                .is_some_and(|name| features.and_then(|table| table.get(name.as_str())).is_some()) => True,
+            ["not", "(", inner @ .., ")"] => match eval(inner, next, features) {
                 True => False,
                 False => True,
                 Unknown => Unknown,
@@ -236,7 +239,7 @@ fn eval_cfg(tokens: &[&str]) -> CfgVal {
             [op @ ("any" | "all"), "(", args @ .., ")"] => {
                 let (mut result, decisive) = if *op == "any" { (False, True) } else { (True, False) };
                 for arg in meta_args(args).filter(|arg| !arg.is_empty()) {
-                    let value = eval(arg, next);
+                    let value = eval(arg, next, features);
                     if value == decisive {
                         return decisive;
                     }
@@ -250,10 +253,15 @@ fn eval_cfg(tokens: &[&str]) -> CfgVal {
         }
     }
 
-    eval(tokens, 64)
+    eval(tokens, 64, features)
 }
 
 fn path_literal(literal: &str) -> Option<String> {
+    let normalized = literal.replace("\r\n", "\n");
+    let literal = normalized.as_str();
+    if literal.contains('\r') {
+        return None;
+    }
     if let Some(raw) = literal.strip_prefix('r') {
         let (hashes, body) = raw.split_once('"')?;
         if !hashes.bytes().all(|byte| byte == b'#') {
@@ -265,11 +273,50 @@ fn path_literal(literal: &str) -> Option<String> {
     let mut path = String::with_capacity(body.len());
     let mut chars = body.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\\' && matches!(chars.peek(), Some('\\' | '"')) {
-            path.push(chars.next()?);
-        } else {
+        if ch != '\\' {
+            if ch == '"' {
+                return None;
+            }
             path.push(ch);
+            continue;
         }
+        path.push(match chars.next()? {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            '0' => '\0',
+            escaped @ ('\\' | '\'' | '"') => escaped,
+            'x' => {
+                let high = chars.next()?.to_digit(16)?;
+                let low = chars.next()?.to_digit(16)?;
+                if high > 7 {
+                    return None;
+                }
+                char::from_u32(high * 16 + low)?
+            }
+            'u' => {
+                chars.next_if_eq(&'{')?;
+                let mut value = chars.next()?.to_digit(16)?;
+                let mut digits = 1;
+                loop {
+                    match chars.next()? {
+                        '}' => break,
+                        '_' => continue,
+                        digit if digits < 6 => {
+                            value = value * 16 + digit.to_digit(16)?;
+                            digits += 1;
+                        }
+                        _ => return None,
+                    }
+                }
+                char::from_u32(value)?
+            }
+            '\n' => {
+                while chars.next_if(|&ch| matches!(ch, ' ' | '\t' | '\n')).is_some() {}
+                continue;
+            }
+            _ => return None,
+        });
     }
     Some(path)
 }
@@ -278,27 +325,43 @@ fn path_literal(literal: &str) -> Option<String> {
 struct Attributes {
     test: bool,
     disabled: bool,
+    indeterminate: bool,
     path: Option<String>,
 }
 
 impl Attributes {
-    fn apply(&mut self, attr: &[&str], depth: usize) {
+    fn apply(&mut self, attr: &[&str], depth: usize, features: Option<&toml::Value>) {
         match attr {
-            ["cfg", "(", condition @ .., ")"] => self.disabled |= eval_cfg(condition) == CfgVal::False,
+            ["cfg", "(", condition @ .., ")"] => match eval_cfg(condition, features) {
+                CfgVal::True => {}
+                CfgVal::False => self.disabled = true,
+                CfgVal::Unknown => self.indeterminate = true,
+            },
             ["cfg_attr", "(", args @ .., ")"] => {
                 let mut parts = meta_args(args);
-                if parts.next().is_some_and(|condition| eval_cfg(condition) == CfgVal::True) {
+                let condition = parts.next().map_or(CfgVal::Unknown, |arg| eval_cfg(arg, features));
+                if condition != CfgVal::False {
                     let Some(next) = depth.checked_sub(1) else {
-                        self.disabled = true;
+                        self.indeterminate = true;
                         return;
                     };
                     for nested in parts {
-                        self.apply(nested, next);
+                        if condition == CfgVal::True {
+                            self.apply(nested, next, features);
+                        } else {
+                            // An unknown lint attribute is harmless. An unknown path,
+                            // gate or test attribute makes the item's reachability uncertain.
+                            let mut branch = Attributes::default();
+                            branch.apply(nested, next, features);
+                            self.indeterminate |= branch.disabled || branch.indeterminate
+                                || branch.path.is_some() || branch.test;
+                        }
                     }
                 }
             }
             ["path", "=", literal] => {
                 self.path = path_literal(literal);
+                self.disabled |= self.path.is_none();
             }
             _ => self.test |= test_attribute(attr),
         }
@@ -307,10 +370,16 @@ impl Attributes {
 
 #[derive(Default)]
 struct Declarations {
+    feature_origin: Option<String>,
+    indeterminate: bool,
     consts: BTreeMap<String, Vec<String>>,
     test_fns: BTreeSet<String>,
-    enabled_mods: Vec<ModulePath>,
-    disabled_mods: Vec<ModulePath>,
+    enabled_mods: Vec<ModuleFile>,
+}
+
+enum ModuleFile {
+    Explicit(ModulePath),
+    Inferred(ModulePath),
 }
 
 enum ModulePath {
@@ -334,7 +403,7 @@ fn macro_name(word: &str) -> bool {
 
 /// Walk ordinary blocks, including trait and impl bodies. Attribute and macro token
 /// trees are data. Read each initializer separately so nested items remain visible.
-fn declarations(text: &str) -> Declarations {
+fn declarations(text: &str, features: Option<&toml::Value>) -> Declarations {
     let mut out = Declarations::default();
     let mut code = tokens(text).filter(|(kind, _, _)| !trivia(*kind)).peekable();
     let mut previous = None;
@@ -347,12 +416,13 @@ fn declarations(text: &str) -> Declarations {
                 let attr: Vec<_> = group(&mut code).map(|(_, word, _)| word).collect();
                 if inner {
                     let mut attrs = Attributes::default();
-                    attrs.apply(&attr, 64);
+                    attrs.apply(&attr, 64, features);
                     if let Some(Scope::Module { disabled, .. }) = scopes.last_mut() {
-                        *disabled |= attrs.disabled;
+                        out.indeterminate |= !*disabled && !attrs.disabled && attrs.indeterminate;
+                        *disabled |= attrs.disabled || attrs.indeterminate;
                     }
                 } else {
-                    pending.apply(&attr, 64);
+                    pending.apply(&attr, 64, features);
                 }
                 continue;
             }
@@ -363,10 +433,11 @@ fn declarations(text: &str) -> Declarations {
             && let Some((_, name, _)) = code.next_if(|(kind, _, _)| matches!(kind, TokenKind::Ident | TokenKind::RawIdent))
         {
             let name = name.strip_prefix("r#").unwrap_or(name);
-            let disabled = pending.disabled || *parent_disabled;
+            out.indeterminate |= !*parent_disabled && !pending.disabled && pending.indeterminate;
+            let disabled = pending.disabled || pending.indeterminate || *parent_disabled;
             let segment = pending.path.as_deref().map_or(name, |target| target);
             // A file-level #[path] changes the base for the entire inline subtree.
-            let mut module = match dir {
+            let module = match dir {
                 ModulePath::SourceRelative(base) => ModulePath::SourceRelative(base.join(segment)),
                 ModulePath::ModuleRelative(_) if pending.path.is_some() && scopes.len() == 1 => {
                     ModulePath::SourceRelative(PathBuf::from(segment))
@@ -375,20 +446,12 @@ fn declarations(text: &str) -> Declarations {
             };
             if code.next_if(|(_, word, _)| *word == "{").is_some() {
                 scopes.push(Scope::Module { dir: module, disabled });
-            } else if matches!(code.peek(), Some((_, ";", _))) {
-                if pending.path.is_some() {
-                    let (ModulePath::SourceRelative(path) | ModulePath::ModuleRelative(path)) = &mut module;
-                    if path.file_name().and_then(|name| name.to_str()) == Some("mod.rs") {
-                        path.pop();
-                    } else {
-                        path.set_extension("");
-                    }
-                }
-                if disabled {
-                    out.disabled_mods.push(module);
+            } else if !disabled && matches!(code.peek(), Some((_, ";", _))) {
+                out.enabled_mods.push(if pending.path.is_some() {
+                    ModuleFile::Explicit(module)
                 } else {
-                    out.enabled_mods.push(module);
-                }
+                    ModuleFile::Inferred(module)
+                });
             }
         } else if piece == "{" {
             scopes.push(Scope::Hidden);
@@ -403,22 +466,28 @@ fn declarations(text: &str) -> Declarations {
                 group(&mut code).for_each(drop);
             }
         }
-        if (pending.test || pending.disabled || pending.path.is_some()) && piece == "pub" {
+        if (pending.test || pending.disabled || pending.indeterminate || pending.path.is_some()) && piece == "pub" {
             if code.next_if(|(_, word, _)| *word == "(").is_some() {
                 group(&mut code).for_each(drop);
             }
             continue;
         }
-        if (pending.test || pending.disabled) && matches!(piece, "async" | "unsafe") {
+        if (pending.test || pending.disabled || pending.indeterminate) && matches!(piece, "async" | "unsafe") {
             continue;
         }
-        if pending.test && !pending.disabled && piece == "fn"
+        if (pending.test || pending.indeterminate) && !pending.disabled && piece == "fn"
             && matches!(scopes.last(), Some(Scope::Module { disabled: false, .. }))
-            && let Some((TokenKind::Ident, name, _)) = code.next()
-            && says_earlier(name)
+            && let Some((TokenKind::Ident | TokenKind::RawIdent, name, _)) = code.next()
             && matches!(code.peek(), Some((TokenKind::OpenParen | TokenKind::Lt, _, _)))
         {
-            out.test_fns.insert(name.to_owned());
+            let name = name.strip_prefix("r#").unwrap_or(name);
+            if says_earlier(name) {
+                if pending.indeterminate {
+                    out.indeterminate = true;
+                } else {
+                    out.test_fns.insert(name.to_owned());
+                }
+            }
         }
         pending = Attributes::default();
         if piece == "const"
@@ -471,11 +540,14 @@ fn parse_rows(text: &str) -> Result<BTreeMap<Key, Verdict>, String> {
 
 /// The crate a file is of: the longest directory holding a Cargo.toml that is a prefix of it.
 fn crate_of<'m>(path: &str, manifests: &'m BTreeSet<String>) -> Option<&'m String> {
-    manifests.iter().filter(|dir| path.starts_with(&format!("{dir}/"))).max_by_key(|dir| dir.len())
+    Path::new(path).ancestors().skip(1).find_map(|dir| manifests.get(dir.to_str()?))
 }
 
 /// What the tree says at head.
+#[derive(Default)]
 struct Head {
+    ambiguous: Vec<String>,
+    indeterminate: BTreeMap<String, BTreeSet<PathBuf>>,
     /// Every scanned file's layout constants, with their values.
     consts: BTreeMap<Key, Vec<String>>,
     /// Each crate's (by its directory) functions whose names say an earlier layout.
@@ -495,7 +567,7 @@ struct Base {
 
 /// What is wrong with `rows` against `head`, and with each change since `base`.
 fn problems(head: &Head, rows: &BTreeMap<Key, Verdict>, base: Option<&Base>) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = head.ambiguous.clone();
     for (path, name) in head.consts.keys() {
         if !rows.contains_key(&(path.clone(), name.clone())) {
             out.push(format!(
@@ -520,7 +592,11 @@ fn problems(head: &Head, rows: &BTreeMap<Key, Verdict>, base: Option<&Base>) -> 
         let defined = krate.and_then(|k| head.tests.get(k)).is_some_and(|tests| tests.contains(test));
         if !defined {
             let krate = krate.map_or("its crate", String::as_str);
-            out.push(format!("{LIST}: the row of {name} of {path} names {test}, which no file of {krate} defines"));
+            if let Some(files) = head.indeterminate.get(krate) {
+                out.push(format!("{LIST}: {name} of {path} names {test}, not proven reachable in {krate}: indeterminate cfg or cfg_attr in {files:?}"));
+            } else {
+                out.push(format!("{LIST}: the row of {name} of {path} names {test}, which no file of {krate} defines"));
+            }
         }
     }
     let Some(base) = base else { return out };
@@ -626,85 +702,283 @@ fn split_z(text: &str) -> Vec<String> {
 }
 
 fn read_head(root: &Path) -> Head {
-    let tracked = git(root, &["ls-files", "-z", "--", "crates"]).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let tracked = git(root, &["ls-files", "-z"]).unwrap_or_else(|e| fail(SCRIPT, &e));
     let files: Vec<String> = split_z(&tracked)
         .into_iter()
         .filter(|path| !path.split('/').any(|part| part == "target" || part == "vendor"))
         .collect();
     head_from_files(&files, |path| match std::fs::read_to_string(root.join(path)) {
-        Ok(raw) => Some(blaze_script::universal_newlines(raw)),
+        Ok(raw) => Some(raw),
         // A tracked file deleted in the working tree is gone.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => fail(SCRIPT, &format!("{path}: {e}")),
     })
 }
 
-fn head_from_files(files: &[String], mut read: impl FnMut(&str) -> Option<String>) -> Head {
-    let mut head = Head { consts: BTreeMap::new(), tests: BTreeMap::new(), manifests: BTreeSet::new() };
-    let mut disabled = BTreeSet::<PathBuf>::new();
-    let mut enabled = BTreeSet::<PathBuf>::new();
-    let mut candidates = Vec::new();
-    for path in files {
-        if let Some(dir) = path.strip_suffix("/Cargo.toml") {
-            head.manifests.insert(dir.to_owned());
+/// Resolve both manifest and module paths without walking above the checkout.
+fn repository_path(path: &Path) -> Option<PathBuf> {
+    let mut result = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if result.pop() => {}
+            Component::Normal(name) => result.push(name),
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return None,
         }
     }
-    for path in files.iter().filter(|path| path.ends_with(".rs")) {
-        let Some(text) = read(path) else { continue };
-        let has_earlier = EARLIER.iter().any(|w| text.contains(w)) && WHAT.iter().any(|w| text.contains(w));
-        let has_layout_const = scanned(path) && text.contains("const") && layout_name(&text);
-        if !has_earlier && !has_layout_const && !text.contains("mod") {
+    (!result.as_os_str().is_empty()).then_some(result)
+}
+
+/// Cache by repository path, including empty files (which can make a module
+/// ambiguous). Read non-Rust extensions only when reached through a target or path.
+struct Sources<'a, F> {
+    tracked: BTreeMap<PathBuf, &'a str>,
+    cache: BTreeMap<PathBuf, Option<Declarations>>,
+    read: F,
+}
+
+impl<F: FnMut(&str) -> Option<String>> Sources<'_, F> {
+    fn load(&mut self, path: &Path, origin: Option<(&str, &toml::Table)>) -> Option<&mut Declarations> {
+        let name = *self.tracked.get(path)?;
+        // Only feature-dependent files need a fresh interpretation across packages.
+        if let Some((krate, _)) = origin
+            && let Some(Some(found)) = self.cache.get(path)
+            && found.feature_origin.as_deref().is_some_and(|prior| prior != krate)
+        {
+            self.cache.remove(path);
+        }
+        self.cache.entry(path.to_owned()).or_insert_with(|| {
+            let text = (self.read)(name)?;
+            let has_earlier = EARLIER.iter().any(|w| text.contains(w)) && WHAT.iter().any(|w| text.contains(w));
+            if !has_earlier && !text.contains("mod") && !(scanned(name) && text.contains("const") && layout_name(&text)) {
+                return Some(Declarations::default());
+            }
+            let mut found = declarations(&text, origin.and_then(|(_, doc)| doc.get("features")));
+            if text.contains("feature") {
+                found.feature_origin = origin.map(|(krate, _)| krate.to_owned());
+            }
+            Some(found)
+        }).as_mut()
+    }
+}
+
+/// Test-bearing targets, including explicit paths and Cargo's single-file and directory forms.
+fn test_roots(
+    doc: &toml::Table, krate: &Path, edition: &str, tracked: &BTreeMap<PathBuf, &str>, ambiguous: &mut Vec<String>,
+) -> BTreeSet<PathBuf> {
+    let Some(package) = doc.get("package") else { return BTreeSet::new() };
+    let package = |key: &str| package.get(key);
+    let enabled = |key: &str, default| package(key).and_then(toml::Value::as_bool).unwrap_or(default);
+    let tested = |target: &toml::Value, default: bool| {
+        target.get("test").and_then(toml::Value::as_bool).unwrap_or(default)
+            && target.get("harness").and_then(toml::Value::as_bool) != Some(false)
+    };
+    let mut resolve = |kind: &str, name: &str, paths: &[&Path], test: bool| {
+        if let [first, second, ..] = paths {
+            ambiguous.push(format!("{}: ambiguous {kind} target `{name}`: both {} and {} exist",
+                krate.display(), first.display(), second.display()));
+            None
+        } else {
+            paths.first().filter(|_| test).map(|path| path.to_path_buf())
+        }
+    };
+    let mut roots = BTreeSet::new();
+    let lib = doc.get("lib");
+    if lib.map_or_else(|| enabled("autolib", true), |lib| tested(lib, true)) {
+        if let Some(path) = lib.and_then(|lib| lib.get("path")).and_then(toml::Value::as_str) {
+            roots.extend(repository_path(&krate.join(path)));
+        } else {
+            let name = lib.and_then(|lib| lib.get("name")).or_else(|| package("name"))
+                .and_then(toml::Value::as_str).unwrap_or("lib");
+            let paths: Vec<_> = ["src/lib.bl", "src/lib.rs"].into_iter()
+                .filter_map(|file| tracked.get_key_value(&krate.join(file)).map(|(path, _)| path.as_path()))
+                .collect();
+            roots.extend(resolve("lib", name, &paths, true));
+        }
+    }
+    for (kind, auto, folder, default_test) in [
+        ("bin", "autobins", "src/bin", true),
+        ("test", "autotests", "tests", true),
+        ("example", "autoexamples", "examples", false),
+        ("bench", "autobenches", "benches", false),
+    ] {
+        let folder = krate.join(folder);
+        let targets = doc.get(kind).and_then(toml::Value::as_list).unwrap_or_default();
+        let discover = enabled(auto, edition != "2015" || targets.is_empty());
+        // Written paths claim both their file and name within this kind.
+        // A name alone needs inference even when discovery is disabled.
+        let mut claimed = BTreeSet::new();
+        let mut named = BTreeMap::new();
+        for target in targets {
+            let Some(name) = target.get("name").and_then(toml::Value::as_str).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let explicit = target.get("path").and_then(toml::Value::as_str);
+            let test = tested(target, default_test);
+            if let Some(path) = explicit.and_then(|path| repository_path(&krate.join(path))) {
+                if test {
+                    roots.insert(path.clone());
+                }
+                claimed.insert(path);
+            }
+            named.insert(name, explicit.is_none().then_some(test));
+        }
+        let mut inferred: BTreeMap<&str, Vec<&Path>> = BTreeMap::new();
+        if kind == "bin" && let Some(name) = package("name").and_then(toml::Value::as_str) {
+            for file in ["src/main.bl", "src/main.rs"] {
+                if let Some((main, _)) = tracked.get_key_value(&krate.join(file)) && !claimed.contains(main) {
+                    inferred.entry(name).or_default().push(main);
+                }
+            }
+        }
+        for (path, _) in tracked.range(folder.clone()..) {
+            let Ok(file) = path.strip_prefix(&folder) else { break };
+            if claimed.contains(path) || file.as_os_str().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let name = if file.components().count() == 1 && file.extension().is_some_and(|ext| ext == "rs" || ext == "bl") {
+                file.file_stem()
+            } else if file.components().count() == 2 && (file.ends_with("main.rs") || file.ends_with("main.bl")) {
+                file.parent().and_then(Path::file_name)
+            } else {
+                None
+            };
+            if let Some(name) = name.and_then(|name| name.to_str()) {
+                inferred.entry(name).or_default().push(path);
+            }
+        }
+        for (name, paths) in inferred {
+            let Some(test) = named.get(name).copied().unwrap_or(discover.then_some(default_test)) else { continue };
+            roots.extend(resolve(kind, name, &paths, test));
+        }
+    }
+    roots
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Lookup {
+    Exact(PathBuf),
+    Inferred(PathBuf),
+}
+
+/// Keep the originating target's package throughout the walk, even across package boundaries.
+fn reachable_tests(
+    doc: &toml::Table, krate: &str, edition: &str, sources: &mut Sources<'_, impl FnMut(&str) -> Option<String>>, head: &mut Head,
+) {
+    let mut tests = BTreeSet::new();
+    let origin = Some((krate, doc));
+    let roots = test_roots(doc, Path::new(krate), edition, &sources.tracked, &mut head.ambiguous);
+    let mut pending: Vec<_> = roots.into_iter().map(Lookup::Exact).collect();
+    let mut visited = BTreeSet::new();
+    while let Some(entry) = pending.pop() {
+        if !visited.insert(entry.clone()) {
             continue;
         }
-        let found = declarations(&text);
-        if !found.disabled_mods.is_empty() || !found.enabled_mods.is_empty() {
-            let source = Path::new(path);
-            let mut dir = source.with_extension("");
-            if matches!(source.file_name().and_then(|name| name.to_str()), Some("lib.rs" | "main.rs" | "mod.rs")) {
-                dir.pop();
+        let (source, dir) = match entry {
+            Lookup::Exact(path) => {
+                let dir = path.with_file_name("");
+                (path, dir)
             }
-            let resolve = |module| {
-                let joined = match module {
-                    ModulePath::SourceRelative(path) => source.with_file_name(path),
-                    ModulePath::ModuleRelative(path) => dir.join(path),
-                };
-                // Git paths are repository-relative. A parent above the root
-                // cannot identify a tracked file.
-                let mut normalized = PathBuf::new();
-                for component in joined.components() {
-                    match component {
-                        Component::CurDir => {}
-                        Component::ParentDir => {
-                            if !normalized.pop() {
-                                return None;
-                            }
-                        }
-                        Component::Normal(name) => normalized.push(name),
-                        Component::Prefix(_) | Component::RootDir => return None,
+            Lookup::Inferred(dir) => {
+                let candidates = [
+                    dir.with_extension("bl"),
+                    dir.with_extension("rs"),
+                    dir.join("mod.bl"),
+                    dir.join("mod.rs"),
+                ];
+                let existing: Vec<PathBuf> = candidates
+                    .into_iter()
+                    .filter(|candidate| sources.load(candidate, origin).is_some())
+                    .collect();
+                let source = match existing.as_slice() {
+                    [] => continue,
+                    [only] => only.clone(),
+                    [first, second, ..] => {
+                        head.ambiguous.push(format!(
+                            "{krate}: ambiguous module: both {} and {} exist",
+                            first.display(),
+                            second.display()
+                        ));
+                        continue;
                     }
-                }
-                Some(normalized)
+                };
+                (source, dir)
+            }
+        };
+        let Some(found) = sources.load(&source, origin) else { continue };
+        if found.indeterminate {
+            head.indeterminate.entry(krate.to_owned()).or_default().insert(source.clone());
+        }
+        tests.extend(found.test_fns.iter().cloned());
+        for file in &found.enabled_mods {
+            let (ModuleFile::Explicit(module) | ModuleFile::Inferred(module)) = file;
+            let joined = match module {
+                ModulePath::SourceRelative(path) => source.with_file_name(path),
+                ModulePath::ModuleRelative(path) => dir.join(path),
             };
-            disabled.extend(found.disabled_mods.into_iter().filter_map(resolve));
-            enabled.extend(found.enabled_mods.into_iter().filter_map(resolve));
-        }
-        if !found.test_fns.is_empty() {
-            candidates.push((path, found.test_fns));
-        }
-        if has_layout_const {
-            for (name, value) in found.consts {
-                head.consts.insert((path.clone(), name), value);
+            if let Some(path) = repository_path(&joined) {
+                pending.push(match file {
+                    ModuleFile::Explicit(_) => Lookup::Exact(path),
+                    ModuleFile::Inferred(_) => Lookup::Inferred(path),
+                });
             }
         }
     }
-    // A disabled foo covers foo.rs, foo/mod.rs and all descendants regardless of file order.
-    for (path, tests) in candidates {
-        if let Some(krate) = crate_of(path, &head.manifests)
-            && !Path::new(path).with_extension("").ancestors()
-                .take_while(|dir| dir.starts_with(krate) && *dir != Path::new(krate))
-                .any(|dir| disabled.contains(dir) && !enabled.contains(dir))
-        {
-            head.tests.entry(krate.clone()).or_default().extend(tests);
+    if !tests.is_empty() {
+        head.tests.insert(krate.to_owned(), tests);
+    }
+}
+
+fn head_from_files(files: &[String], read: impl FnMut(&str) -> Option<String>) -> Head {
+    let mut head = Head::default();
+    let mut sources = Sources {
+        tracked: files.iter().map(|path| (PathBuf::from(path), path.as_str())).collect(),
+        cache: BTreeMap::new(),
+        read,
+    };
+    // Index workspace defaults before visiting members, independent of file order.
+    let mut manifests = BTreeMap::new();
+    let mut pending: BTreeSet<_> = files.iter()
+        .filter(|path| path.as_str() == "Cargo.toml" || (path.starts_with("crates/") && path.ends_with("/Cargo.toml")))
+        .map(PathBuf::from).collect();
+    while let Some(path) = pending.pop_first() {
+        let Some(&name) = sources.tracked.get(&path) else { continue };
+        let Some(text) = (sources.read)(name) else { continue };
+        let doc = toml::parse(&text).unwrap_or_else(|error| fail(SCRIPT, &format!("{name}: {}", error.display(&text))));
+        let dir = path.with_file_name("");
+        let workspace = doc.get("package").and_then(|p| p.get("workspace")).and_then(toml::Value::as_str)
+            .map(|root| repository_path(&dir.join(root).join("Cargo.toml"))
+                .unwrap_or_else(|| fail(SCRIPT, &format!("{name}: workspace outside checkout"))));
+        if let Some(root) = &workspace && root != &path && !manifests.contains_key(root) {
+            pending.insert(root.clone());
+        }
+        manifests.insert(path, (doc, workspace));
+    }
+    for (path, (doc, workspace)) in &manifests {
+        let Some(krate) = path.to_str().and_then(|s| s.strip_suffix("/Cargo.toml")).filter(|s| s.starts_with("crates/")) else { continue };
+        head.manifests.insert(krate.to_owned());
+        let Some(package) = doc.get("package") else { continue };
+        let edition = match package.get("edition") {
+            None => "2015",
+            Some(value) if value.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+                let defaults = |path: &Path| manifests.get(path).and_then(|(doc, _)| doc.get("workspace"));
+                let root = match workspace {
+                    Some(path) => defaults(path),
+                    None => Path::new(krate).ancestors().find_map(|dir| defaults(&dir.join("Cargo.toml"))),
+                };
+                root.and_then(|w| w.get("package")).and_then(|p| p.get("edition")).and_then(toml::Value::as_str)
+                    .unwrap_or_else(|| fail(SCRIPT, &format!("{krate}/Cargo.toml: missing inherited workspace.package.edition")))
+            }
+            Some(value) => value.as_str().unwrap_or_else(|| fail(SCRIPT, &format!("{krate}/Cargo.toml: invalid package.edition"))),
+        };
+        reachable_tests(doc, krate, edition, &mut sources, &mut head);
+    }
+    // Constants are inventoried independently of configuration and reachability.
+    for path in files.iter().filter(|path| scanned(path)) {
+        if let Some(found) = sources.load(Path::new(path), None) {
+            for (name, value) in std::mem::take(&mut found.consts) {
+                head.consts.insert((path.clone(), name), value);
+            }
         }
     }
     head
@@ -736,10 +1010,9 @@ fn read_base(root: &Path, base: &str, paths: &BTreeSet<&String>) -> Base {
             .collect();
     let show = |path: &str| {
         let spec = format!("{base}:./{path}");
-        let text = git(root, &["cat-file", "blob", spec.as_str()]).unwrap_or_else(|e| fail(SCRIPT, &e));
-        blaze_script::universal_newlines(text)
+        git(root, &["cat-file", "blob", spec.as_str()]).unwrap_or_else(|e| fail(SCRIPT, &e))
     };
-    let rows = there.contains(LIST).then(|| parse_rows(&show(LIST)).unwrap_or_else(|e| fail(SCRIPT, &format!("at {base}: {e}"))));
+    let rows = there.contains(LIST).then(|| parse_rows(&show(LIST).replace("\r\n", "\n")).unwrap_or_else(|e| fail(SCRIPT, &format!("at {base}: {e}"))));
     // Deleted files need not appear in either the head inventory or Git's renames.
     let old_paths = rows.iter().flat_map(|list| list.keys().map(|(path, _)| path));
     let sources: BTreeSet<_> = paths.iter().copied()
@@ -748,7 +1021,7 @@ fn read_base(root: &Path, base: &str, paths: &BTreeSet<&String>) -> Base {
         .collect();
     let mut consts = BTreeMap::new();
     for path in sources.into_iter().filter(|path| there.contains(path.as_str())) {
-        for (name, value) in declarations(&show(path)).consts {
+        for (name, value) in declarations(&show(path), None).consts {
             consts.insert((path.clone(), name), value);
         }
     }
@@ -788,6 +1061,7 @@ fn expect(holds: bool, what: &str) {
 }
 
 fn selftest() {
+    let declarations = |text: &str| declarations(text, None);
     expect(
         says_earlier("a_previous_layout_is_refused") && says_earlier("a_store_of_an_older_format_is_read")
             && !says_earlier("a_hold_of_the_layout") && !says_earlier("the_previous_value"),
@@ -799,7 +1073,7 @@ fn selftest() {
             && !scanned("scripts/src/bin/x.rs"),
         "constants are read from crates/' non-test sources",
     );
-    let text = "pub const MAGIC: [u8; 8] = *b\"BLZ;X\\\"1\";\n\
+    let text = "pub const MAGIC: [u8; 7] = *b\"BLZ;X\\\"1\";\n\
                 pub(crate) const LAYOUT: u32 =\n    2;\n\
                 const SCHEMA: SchemaHash = schema_of(&[\n    Part::Str(\"a; b\"),\n    Part::U32(LAYOUT),\n]);\n\
                 const RAW_FORMAT: &str = r#\"x\"; y\"#;\n\
@@ -903,11 +1177,11 @@ fn selftest() {
 
     for source in [
         "#[test] fn previous_layout_is_refused() {}",
+        "#[test] fn r#previous_layout_is_refused() {}",
         "#[cfg_attr(test, test)] fn previous_layout_is_refused() {}",
         "#[cfg_attr(any(false, test), ignore, cfg_attr(test, test),)] fn previous_layout_is_refused() {}",
         "#[cfg(not(any()))] #[test] fn previous_layout_is_refused() {}",
         "#[cfg(any(false, all(test, true),))] #[test] fn previous_layout_is_refused() {}",
-        "#[cfg(not(unix))] #[test] fn previous_layout_is_refused() {}",
         "mod tests { #[test] fn previous_layout_is_refused() {} }",
         "#[test] #[should_panic] fn // comment\n previous_layout_is_refused() {}",
         "#[blaze::test] #[ignore] #[cfg(test)] /// docs\n pub(crate) fn /* comment */\n previous_layout_is_refused() {}",
@@ -916,24 +1190,158 @@ fn selftest() {
         expect(declarations(source).test_fns.contains("previous_layout_is_refused"), "test attributes survive comments and other attributes");
     }
     assert_eq!(path_literal(r#""a\\b\"c.rs""#).as_deref(), Some("a\\b\"c.rs"));
+    assert_eq!(path_literal(r#""\x63us\u{74}om.rs""#).as_deref(), Some("custom.rs"));
+    assert_eq!(path_literal(r#""\xFF.rs""#), None);
     assert_eq!(path_literal(r###"r##"a\b"c.rs"##"###).as_deref(), Some("a\\b\"c.rs"));
+    for prefix in ["", "r"] {
+        assert_eq!(path_literal(&format!("{prefix}\"a\r\nb\"")).as_deref(), Some("a\nb"));
+        assert_eq!(path_literal(&format!("{prefix}\"a\rb\"")), None);
+        assert_eq!(path_literal(&format!("{prefix}\"a\r\r\nb\"")), None);
+    }
+    assert_eq!(path_literal("\"a\\\r\n \r\nb\"").as_deref(), Some("ab"));
+    assert_eq!(path_literal("\"a\\\n \rb\""), None);
+    let discover = |sources: &[(&str, &str)]| {
+        let paths: Vec<_> = sources.iter().map(|(path, _)| (*path).to_owned()).collect();
+        head_from_files(&paths, |path| {
+            sources.iter().find(|(file, _)| *file == path).map(|(_, source)| (*source).to_owned())
+        })
+    };
+    for (workspace, package, tests, bins) in [
+        ("2024", "edition = '2015'", false, false),
+        ("2015", "edition.workspace = true", false, false),
+        ("2024", "edition.workspace = true", true, true),
+        ("2015", "workspace = '../../apps'\nedition.workspace = true", true, true),
+        ("2024", "edition = '2015'\nautotests = true", true, false),
+        ("2015", "edition = '2024'\nautotests = false", false, true),
+    ] {
+        let found = discover(&[
+            ("Cargo.toml", &format!("[workspace.package]\nedition = '{workspace}'")),
+            ("apps/Cargo.toml", "[workspace.package]\nedition = '2024'"),
+            ("crates/p/Cargo.toml", &format!(
+                "[package]\nname = 'p'\n{package}\n[[test]]\nname = 'one'\n[[bin]]\nname = 'two'"
+            )),
+            ("crates/p/tests/one.rs", "#[test] fn old_layout() {}"),
+            ("crates/p/src/bin/two.rs", "#[test] fn old_magic() {}"),
+            ("crates/p/tests/extra.rs", "#[test] fn old_format() {}"),
+            ("crates/p/src/main.rs", "#[test] fn old_version() {}"),
+        ]);
+        let credited = |name: &str| found.tests.get("crates/p").is_some_and(|names| names.contains(name));
+        assert!(credited("old_layout") && credited("old_magic"));
+        assert_eq!((credited("old_format"), credited("old_version")), (tests, bins), "{workspace} {package}");
+    }
+    for kind in ["bin", "test", "example", "bench"] {
+        for name in ["", "name = ''", "name = 42"] {
+            let found = discover(&[
+                ("crates/p/Cargo.toml", &format!(
+                    "[package]\nname = 'p'\n[[{kind}]]\n{name}\npath = 'custom.bl'\ntest = true"
+                )),
+                ("crates/p/custom.bl", "#[test] fn old_layout() {}"),
+            ]);
+            assert!(found.tests.is_empty(), "{kind} {name}");
+        }
+    }
+    for stem in ["src/lib", "src/main", "src/bin/tool", "src/bin/tool/main", "tests/read", "tests/read/main"] {
+        let manifest = ("crates/p/Cargo.toml", "[package]\nname = 'p'");
+        let bl = format!("crates/p/{stem}.bl");
+        let rs = format!("crates/p/{stem}.rs");
+        let target = (bl.as_str(), "#[test] fn old_layout() {}");
+        let found = discover(&[manifest, target]);
+        assert_eq!(found.tests.get("crates/p"), Some(&BTreeSet::from(["old_layout".to_owned()])), "{stem}");
+        let collision = discover(&[manifest, target, (&rs, "")]);
+        assert!(collision.tests.is_empty(), "{stem}");
+        assert!(matches!(collision.ambiguous.as_slice(), [issue] if issue.contains(&bl) && issue.contains(&rs)));
+    }
+    for (target, resolved) in [
+        ("", false),
+        ("[[test]]\nname = 'read'", false),
+        ("[[test]]\nname = 'read'\npath = 'tests/read.rs'", true),
+    ] {
+        let found = discover(&[
+            ("crates/p/Cargo.toml", &format!("[package]\nname = 'p'\nedition = '2024'\n{target}")),
+            ("crates/p/tests/read.rs", "#[test] fn old_layout() {}"),
+            ("crates/p/tests/read/main.rs", "#[test] fn old_magic() {}"),
+        ]);
+        if resolved {
+            assert!(found.ambiguous.is_empty());
+            assert_eq!(found.tests.get("crates/p"), Some(&BTreeSet::from(["old_layout".to_owned()])));
+        } else {
+            assert!(matches!(found.ambiguous.as_slice(), [issue] if issue.contains("read")));
+            assert!(found.tests.is_empty());
+        }
+    }
     let sources = [
-        ("crates/paired/Cargo.toml", ""),
+        ("crates/origin/Cargo.toml", r#"
+            [package]
+            name = "origin"
+            [features]
+            records = []
+            [lib]
+            path = "./src/../src/lib.rs"
+            [[bin]]
+            name = "disabled"
+            path = "src/lib.rs"
+            test = false
+            [[test]]
+            name = "enabled"
+            path = "tests/shared.rs"
+            [[test]]
+            name = "disabled_alias"
+            path = "./tests/shared.rs"
+            test = false
+            [[test]]
+            name = "disabled"
+            path = "./tests/../tests/disabled.rs"
+            test = false
+            [[example]]
+            name = "reader"
+            test = true
+            [[bench]]
+            name = "check"
+            path = "./benches/check.rs"
+            test = true
+            [[bench]]
+            name = "manual"
+            test = true
+            harness = false
+        "#),
+        ("crates/origin/src/lib.rs", r#"
+            const MAGIC: u8 = 1;
+            #[path = "../../shared/src/cases.inc"] mod shared;
+            #[cfg(unix)] mod platform;
+            #[cfg_attr(unix, path = "alternate.rs")] mod selected;
+            mod ambiguous;
+        "#),
+        ("crates/shared/Cargo.toml", "[package]\nname = 'shared'"),
+        ("crates/shared/src/lib.rs", r#"#[path = "cases.inc"] mod cases;"#),
+        ("crates/shared/src/cases.inc", r#"#[cfg(feature = "records")] #[test] fn previous_layout() {}"#),
+        ("crates/origin/src/platform.rs", "#[cfg(not(unix))] #[test] fn old_magic() {}"),
+        ("crates/origin/src/selected.rs", "#[cfg(unix)] #[test] fn old_schema() {}"),
+        ("crates/origin/src/alternate.rs", "#[test] fn old_version() {}"),
+        ("crates/origin/src/ambiguous.rs", ""),
+        ("crates/origin/src/ambiguous/mod.rs", "#[test] fn old_layout() {}"),
+        ("crates/origin/tests/disabled.rs", "#[test] fn old_formats() {}"),
+        ("crates/origin/tests/shared.rs", "#[test] fn previous_version() {}"),
+        ("crates/origin/tests/.hidden.rs", "#[test] fn old_versions() {}"),
+        ("crates/origin/src/bin/.hidden/main.rs", "#[test] fn old_schemas() {}"),
+        ("crates/origin/examples/reader/main.rs", "#[test] fn previous_format() {}"),
+        ("crates/origin/benches/check.rs", "#[test] fn previous_schema() {}"),
+        ("crates/origin/benches/manual.rs", "#[test] fn old_format() {}"),
+        ("crates/paired/Cargo.toml", "[package]\nname = 'paired'"),
         ("crates/paired/src/lib.rs", "#[cfg(test)] mod tests; #[cfg(not(test))] mod tests;"),
         ("crates/paired/src/tests.rs", "#[test] fn old_format() {}"),
-        ("crates/raw/Cargo.toml", ""),
+        ("crates/raw/Cargo.toml", "[package]\nname = 'raw'"),
         ("crates/raw/src/lib.rs", r##"#[cfg(any())] #[path = r#"custom.rs"#] mod tests;"##),
         ("crates/raw/src/custom.rs", "#[test] fn old_format() {}"),
-        ("crates/parent/Cargo.toml", ""),
+        ("crates/parent/Cargo.toml", "[package]\nname = 'parent'"),
         ("crates/parent/src/lib.rs", r#"#[cfg(any())] #[path = "../custom.rs"] mod tests;"#),
         ("crates/parent/custom.rs", "#[test] fn old_format() {}"),
-        ("crates/directory/Cargo.toml", ""),
+        ("crates/directory/Cargo.toml", "[package]\nname = 'directory'"),
         ("crates/directory/src/lib.rs", r##"#[cfg(any())] #[path = r#"../legacy/mod.rs"#] mod legacy;"##),
         ("crates/directory/legacy/mod.rs", "mod checks; #[test] fn old_version() {}"),
         ("crates/directory/legacy/checks.rs", "#[test] fn old_format() {}"),
-        ("crates/a/Cargo.toml", ""),
-        ("crates/b/Cargo.toml", ""),
-        ("crates/b/src/lib.rs", "#[cfg(any())] #[path = \"custom.rs\"] mod tests;"),
+        ("crates/a/Cargo.toml", "[package]\nname = 'a'"),
+        ("crates/b/Cargo.toml", "[package]\nname = 'b'"),
+        ("crates/b/src/lib.rs", r#"mod outer; mod tests; #[cfg(any())] #[path = "\x63ustom.rs"] mod tests;"#),
         ("crates/b/src/custom.rs", "#[test] fn previous_layout_is_refused() {}"),
         ("crates/b/src/tests.rs", "#[test] fn old_format() {}"),
         ("crates/b/src/outer.rs", r#"
@@ -948,26 +1356,44 @@ fn selftest() {
         ("crates/b/src/hidden.rs", "#[test] fn old_version() {}"),
         ("crates/b/src/outer/inner/custom.rs", "#[test] fn old_schema() {}"),
         ("crates/b/src/outer/other.rs", "#[test] fn previous_magic() {}"),
-        ("crates/a/src/tests.rs", "#[test] fn previous_layout_is_refused() {}"),
+        ("crates/a/src/tests.rs", "mod nested; #[test] fn previous_layout_is_refused() {}"),
         ("crates/a/src/tests/nested.rs", "#[test] fn old_schema() {}"),
         ("crates/a/src/outer/child/mod.rs", "#[test] fn old_format() {}"),
         ("crates/a/src/disk.rs", "#[cfg(not(test))] mod tests;"),
         ("crates/a/src/disk/tests.rs", "#[test] fn old_version() {}"),
-        ("crates/a/src/lib.rs", "#[cfg(any())] mod tests; #[cfg(not(test))] mod outer { mod child; }"),
+        ("crates/a/src/lib.rs", "mod disk; mod tests_extra; #[cfg(any())] mod tests; #[cfg(not(test))] mod outer { mod child; }"),
         ("crates/a/src/tests_extra.rs", "#[test] fn previous_magic() {}"),
+        ("crates/a/src/orphan.rs", "mod nested; #[test] fn old_layout() {}"),
+        ("crates/a/src/orphan/nested.rs", "#[test] fn old_schema() {}"),
+        ("crates/targets/Cargo.toml", "[package]\nname = 'targets'\nautobins = false\n[lib]\npath = 'source/root.rs'\n"),
+        ("crates/targets/source/root.rs", r#"#[path = "\x63ustom.rs"] mod checks;"#),
+        ("crates/targets/source/custom.rs", "#[test] fn r#old_layout() {}"),
+        ("crates/targets/src/lib.rs", "#[test] fn old_version() {}"),
+        ("crates/targets/src/bin/orphan.rs", "#[test] fn old_schema() {}"),
+        ("crates/targets/tests/read.rs", "mod cases;"),
+        ("crates/targets/tests/cases/mod.rs", "#[test] fn old_format() {}"),
     ];
-    let paths: Vec<_> = sources.iter().map(|(path, _)| (*path).to_owned()).collect();
-    let discovered = head_from_files(&paths, |path| {
-        sources.iter().find(|(file, _)| *file == path).map(|(_, source)| (*source).to_owned())
-    });
+    let discovered = discover(&sources);
     assert_eq!(discovered.tests.get("crates/paired"), Some(&BTreeSet::from(["old_format".to_owned()])));
+    assert_eq!(discovered.tests.get("crates/origin"), Some(&BTreeSet::from([
+        "previous_layout".to_owned(), "previous_format".to_owned(), "previous_schema".to_owned(), "previous_version".to_owned(),
+    ])));
+    assert!(!discovered.tests.contains_key("crates/shared"));
+    assert!(discovered.indeterminate.contains_key("crates/origin"));
+    assert!(matches!(discovered.ambiguous.as_slice(), [issue] if issue.contains("ambiguous module")));
+    let uncertain = BTreeMap::from([(
+        ("crates/origin/src/lib.rs".to_owned(), "MAGIC".to_owned()),
+        Verdict::Test("old_magic".to_owned()),
+    )]);
+    assert!(problems(&discovered, &uncertain, None).iter().any(|msg| msg.contains("indeterminate cfg")));
     assert!(!discovered.tests.contains_key("crates/raw"));
     assert!(!discovered.tests.contains_key("crates/parent"));
     assert!(!discovered.tests.contains_key("crates/directory"));
     assert_eq!(discovered.tests.get("crates/b"), Some(&BTreeSet::from(["old_format".to_owned()])));
+    assert_eq!(discovered.tests.get("crates/targets"), Some(&BTreeSet::from(["old_layout".to_owned(), "old_format".to_owned()])));
     expect(
         discovered.tests.get("crates/a") == Some(&BTreeSet::from(["previous_magic".to_owned()])),
-        "disabled out-of-line modules exclude their files and descendants but preserve siblings",
+        "disabled and orphan modules exclude their descendants but preserve declared siblings",
     );
 
     let key = |path: &str, name: &str| (path.to_owned(), name.to_owned());
@@ -1002,6 +1428,7 @@ fn selftest() {
         .collect(),
         tests: [("crates/a".to_owned(), ["a_previous_layout_is_refused".to_owned()].into_iter().collect())].into_iter().collect(),
         manifests,
+        ..Head::default()
     };
     let rows = parse_rows(
         "# head\ncrates/a/src/disk.rs\tMAGIC\tnone\ncrates/a/src/disk.rs\tLAYOUT\ttest a_previous_layout_is_refused\n\
@@ -1130,6 +1557,7 @@ fn selftest() {
         consts: BTreeMap::from([(a.clone(), vec!["2".to_owned()]), (z.clone(), vec!["2".to_owned()])]),
         tests: head.tests.clone(),
         manifests: head.manifests.clone(),
+        ..Head::default()
     };
     let witness = Verdict::Test("a_previous_layout_is_refused".to_owned());
     let covered = BTreeMap::from([(a.clone(), witness.clone()), (z.clone(), witness)]);
@@ -1179,6 +1607,7 @@ fn selftest() {
         ]),
         tests: BTreeMap::new(),
         manifests: BTreeSet::new(),
+        ..Head::default()
     };
     let listed = BTreeMap::from([(key(new, "MAGIC"), Verdict::Untested), (key(wire, "MAGIC"), Verdict::Untested)]);
     let said = problems(&head, &listed, Some(&prior));

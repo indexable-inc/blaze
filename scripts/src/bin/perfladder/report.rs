@@ -1152,6 +1152,8 @@ struct Publication {
     dir: std::path::PathBuf,
     lock_file: fs::File,
     locked_id: FileId,
+    #[cfg(test)]
+    before_json_publish: Option<fn(&Path) -> std::io::Result<()>>,
 }
 
 #[cfg(not(unix))]
@@ -1177,7 +1179,13 @@ impl Publication {
         if locked_id != expected || dir.canonicalize().map_err(inspect)? != canon {
             return Err(format!("report directory changed while locking {}", dir.display()));
         }
-        let pair = Self { dir: canon, lock_file, locked_id };
+        let pair = Self {
+            dir: canon,
+            lock_file,
+            locked_id,
+            #[cfg(test)]
+            before_json_publish: None,
+        };
         pair.recover()?;
         Ok(pair)
     }
@@ -1470,10 +1478,17 @@ impl Publication {
         let dest = self.dir.join(&prior.name);
         if prior.hash.is_some() {
             self.require(prior)?;
-            self.verify_dir()?;
+        }
+        self.verify_dir()?;
+        #[cfg(test)]
+        if prior.name == REPORT_JSON
+            && let Some(interfere) = self.before_json_publish
+        {
+            interfere(&self.dir).map_err(|e| format!("inject JSON collision: {e}"))?;
+        }
+        if prior.hash.is_some() {
             fs::rename(&staged, &dest)
         } else {
-            self.verify_dir()?;
             fs::hard_link(&staged, &dest)
         }
         .map_err(|e| format!("publish {} ({:?}): {e}", dest.display(), e.kind()))
@@ -3422,20 +3437,21 @@ mod tests {
         #[test]
         fn rollback_interrupted_or_failed_second_rename() -> Result<(), Box<dyn std::error::Error>>
         {
-            let temp = blaze_script::TempDir::new("perfladder-rollback-")?;
-            let dir = temp.path();
-            let tab = dir.join(REPORT_TAB);
-            let json = dir.join(REPORT_JSON);
-            // A directory blocks the JSON rename, including if the process dies before
-            // recording rollback. Its contents must survive either recovery path.
-            fs::create_dir(&json)?;
-            let sentinel = json.join("unrelated");
-            fs::write(&sentinel, b"preserve")?;
-            for mode in [Mode::Create, Mode::Replace] {
+            for (mode, interrupted) in [
+                (Mode::Create, false),
+                (Mode::Replace, false),
+                (Mode::Create, true),
+                (Mode::Replace, true),
+            ] {
+                let temp = blaze_script::TempDir::new("perfladder-rollback-")?;
+                let dir = temp.path();
+                let tab = dir.join(REPORT_TAB);
+                let json = dir.join(REPORT_JSON);
+                let sentinel = json.join("unrelated");
                 if mode == Mode::Replace {
                     fs::write(&tab, b"old tab")?;
                 }
-                let pair = Publication::open(dir)?;
+                let mut pair = Publication::open(dir)?;
                 fs::write(dir.join(NEW_TAB), b"new tab")?;
                 fs::write(dir.join(NEW_JSON), b"new json")?;
                 if mode == Mode::Replace {
@@ -3443,12 +3459,26 @@ mod tests {
                 }
                 let intent = report_intent(dir, TxnState::Committing, mode)?;
                 fs::write(dir.join(TXN), intent.encode())?;
-                assert!(matches!(pair.commit(&intent), Err(e) if e.contains(REPORT_JSON)));
-                assert_eq!(fs::read(&sentinel)?, b"preserve");
-                // Simulate an interruption after the tab rename but before JSON revalidation.
-                fs::rename(dir.join(NEW_TAB), &tab)?;
-                drop(pair);
-                assert!(matches!(Publication::open(dir), Err(e) if e.contains(REPORT_JSON)));
+                if interrupted {
+                    fs::create_dir(&json)?;
+                    fs::write(&sentinel, b"preserve")?;
+                    assert!(matches!(pair.commit(&intent), Err(e) if e.contains(REPORT_JSON)));
+                    assert_eq!(fs::read(&sentinel)?, b"preserve");
+                    // Simulate interruption after the tab rename but before JSON publication.
+                    fs::rename(dir.join(NEW_TAB), &tab)?;
+                    drop(pair);
+                    assert!(matches!(Publication::open(dir), Err(e) if e.contains(REPORT_JSON)));
+                } else {
+                    pair.before_json_publish = Some(|dir| {
+                        assert_eq!(fs::read(dir.join(REPORT_TAB))?, b"new tab");
+                        let json = dir.join(REPORT_JSON);
+                        fs::create_dir(&json)?;
+                        fs::write(json.join("unrelated"), b"preserve")
+                    });
+                    assert!(matches!(pair.commit(&intent), Err(e)
+                        if e.starts_with("publish ") && e.contains(REPORT_JSON)
+                            && !e.contains("rollback:")));
+                }
                 if mode == Mode::Replace {
                     assert_eq!(fs::read(&tab)?, b"old tab");
                 } else {
@@ -3503,6 +3533,27 @@ mod tests {
         assert!(report.write_to(dir.path()).is_err());
         assert_eq!(fs::read_link(&json)?, tab);
         assert_eq!(fs::read(&tab)?, b"old tab");
+
+        // Replace the writable destination only after validation so the rename itself fails.
+        fs::remove_file(&json)?;
+        fs::write(&json, b"old json")?;
+        let mut pair = Publication::open(dir.path()).map_err(std::io::Error::other)?;
+        pair.before_json_publish = Some(|dir| {
+            assert_eq!(fs::read(dir.join(super::REPORT_TAB))?, b"new");
+            let json = dir.join(super::REPORT_JSON);
+            fs::rename(&json, dir.join("saved.json"))?;
+            fs::create_dir(json)
+        });
+        assert!(matches!(pair.publish(&report), Err(e)
+            if e.starts_with("publish ") && e.contains(super::REPORT_JSON)
+                && !e.contains("rollback:")));
+        assert_eq!(fs::read(&tab)?, b"old tab");
+        assert_eq!(fs::metadata(&tab)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(dir.path().join("saved.json"))?, b"old json");
+        assert!(fs::metadata(&json)?.is_dir());
+        for entry in fs::read_dir(dir.path())? {
+            assert!(!entry?.file_name().as_encoded_bytes().starts_with(b".perfladder-report."));
+        }
         Ok(())
     }
 

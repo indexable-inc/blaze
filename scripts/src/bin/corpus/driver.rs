@@ -904,7 +904,6 @@ pub(crate) fn run_repro_files(
             &run_dir,
             env,
             &logs.join(format!("repro-{slot}")),
-            args.harness.budgets.timeout_ms,
             args.harness.stall_secs,
         );
         drop(temp_holder);
@@ -917,9 +916,6 @@ pub(crate) fn run_repro_files(
             }
             WatchedEnded::Stalled { stall_ms, wall_ms, last_phase, .. } => {
                 (Status::Timeout, wall_ms, format!("stalled for {stall_ms} ms in {last_phase}"))
-            }
-            WatchedEnded::CeilingTimedOut { wall_ms, last_phase, .. } => {
-                (Status::Timeout, wall_ms, format!("watchdog ceiling in {last_phase}"))
             }
         };
         if status == Status::Ok {

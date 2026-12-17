@@ -1536,6 +1536,153 @@ fn describe_diff(expected: &str, actual: &str) -> String {
     )
 }
 
+/// Keep fence and comment state together so markers inside one cannot start the other.
+fn skill_prose(text: &str) -> String {
+    let inline = compile_regex(r"`+|<!--");
+    let list_marker = compile_regex(r"^(?:[-*+]|[0-9]{1,9}[.)])[ \t]{1,4}");
+    let mut prose = String::with_capacity(text.len());
+    // Resolve exact-width delimiters over the whole paragraph. An unmatched
+    // run is literal and cannot hide prose in this or the next paragraph.
+    let mut flush = |paragraph: &mut String, mut comment: bool| {
+        let mut body = paragraph.as_str();
+        while !body.is_empty() {
+            if comment {
+                let Some((_, tail)) = body.split_once("-->") else { break };
+                body = tail;
+                comment = false;
+            }
+            let Some(open) = inline.find_iter(body).next() else {
+                prose.push_str(body);
+                break;
+            };
+            let (Some(before), Some(tail)) = (body.get(..open.start()), body.get(open.end()..)) else {
+                fail(SCRIPT, "invalid Markdown delimiter");
+            };
+            prose.push_str(before);
+            if open.as_str() == "<!--" {
+                prose.push('\n');
+                comment = true;
+                body = tail;
+            } else if let Some(close) = inline.find_iter(tail).find(|m| m.as_str() == open.as_str()) {
+                // Keep link labels containing code intact.
+                prose.push(' ');
+                body = tail.get(close.end()..).unwrap_or_else(|| fail(SCRIPT, "invalid Markdown code span"));
+            } else {
+                prose.push_str(open.as_str());
+                body = tail;
+            }
+        }
+        paragraph.clear();
+        comment
+    };
+    let mut paragraph = String::new();
+    let mut paragraph_depth = 0;
+    enum Container {
+        Quote,
+        List(usize),
+    }
+    let mut containers: Vec<Container> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
+    for mut line in text.lines() {
+        // Measure fence indentation relative to the continuing list or quote.
+        let mut depth = 0;
+        let mut matched = 0;
+        for container in &containers {
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            match container {
+                Container::Quote => {
+                    let Some(rest) = trimmed.strip_prefix('>') else { break };
+                    if indent > 3 {
+                        break;
+                    }
+                    line = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
+                    depth += 1;
+                }
+                Container::List(padding) => {
+                    if !trimmed.is_empty() && indent < *padding {
+                        break;
+                    }
+                    line = line.get(*padding..).unwrap_or(trimmed);
+                }
+            }
+            matched += 1;
+        }
+        if matched < containers.len() {
+            containers.truncate(matched);
+            fence = None;
+        } else if let Some((mark, width)) = fence {
+            // Deeper markers inside a fence are code.
+            let start = line.trim_start_matches(' ');
+            let rest = start.trim_start_matches(mark);
+            if line.len() - start.len() <= 3
+                && start.len() - rest.len() >= width
+                && rest.trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        loop {
+            let trimmed = line.trim_start_matches(' ');
+            if line.len() - trimmed.len() > 3 {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                containers.push(Container::Quote);
+                line = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
+                depth += 1;
+            } else if let Some(marker) = list_marker.find_iter(trimmed).next() {
+                containers.push(Container::List(line.len() - trimmed.len() + marker.end()));
+                line = trimmed.get(marker.end()..)
+                    .unwrap_or_else(|| fail(SCRIPT, "invalid Markdown list marker"));
+            } else {
+                break;
+            }
+        }
+        let start = line.trim_start_matches(' ');
+        let indent = line.len() - start.len();
+        let blank = start.trim().is_empty();
+        if depth != paragraph_depth || blank {
+            comment = flush(&mut paragraph, comment);
+            paragraph_depth = depth;
+            if blank {
+                continue;
+            }
+        }
+        // Indented code cannot interrupt a paragraph.
+        if paragraph.is_empty() && !comment && (indent >= 4 || start.starts_with('\t')) {
+            continue;
+        }
+        if indent <= 3 && let Some(mark @ ('`' | '~')) = start.chars().next() {
+            let rest = start.trim_start_matches(mark);
+            let width = start.len() - rest.len();
+            if width >= 3 && (mark == '~' || !rest.contains('`')) {
+                comment = flush(&mut paragraph, comment);
+                if !comment {
+                    fence = Some((mark, width));
+                    continue;
+                }
+            }
+        }
+        let title = start.trim_start_matches('#');
+        let heading = indent <= 3 && (1..=6).contains(&(start.len() - title.len()))
+            && (title.is_empty() || title.starts_with([' ', '\t']));
+        if heading {
+            comment = flush(&mut paragraph, comment);
+        }
+        let standalone_comment = paragraph.is_empty() && start.starts_with("<!--");
+        paragraph.push_str(line);
+        paragraph.push('\n');
+        if heading || comment || standalone_comment {
+            comment = flush(&mut paragraph, comment);
+        }
+    }
+    flush(&mut paragraph, comment);
+    prose
+}
+
 fn check_skill_doc(root: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let text = match read_utf8(root, MUST_READ_SKILL_PATH) {
@@ -1545,7 +1692,27 @@ fn check_skill_doc(root: &Path) -> Vec<String> {
             return problems;
         }
     };
-    if !text.contains(OUTPUT_PATH) {
+    // Skip images. Resolve inline link destinations relative to the skill.
+    let link = compile_regex(
+        r#"!?\[[^\]\n]*\]\(\s*(<[^<>\r\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)"#,
+    );
+    let dir = MUST_READ_SKILL_PATH.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let prose = skill_prose(&text);
+    let linked = link.captures_iter(&prose).any(|cap| {
+        let (Some(full), Some(dest)) = (cap.get(0), cap.get(1)) else { return false };
+        let Some(prefix) = prose.get(..full.start()) else { return false };
+        let Some((label, _)) = full.as_str().split_once(']') else { return false };
+        let escaped = |before: &str| before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+        // An escaped '[' is text. An escaped '!' leaves a normal link.
+        if full.as_str().starts_with('!') != escaped(prefix) || escaped(label) {
+            return false;
+        }
+        let raw = dest.as_str();
+        let target = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw);
+        let path = target.split(['#', '?']).next().unwrap_or("");
+        !path.contains(':') && blaze_script::pypath::normpath(&blaze_script::pypath::join(dir, path)) == OUTPUT_PATH
+    });
+    if !linked {
         problems.push(format!("{MUST_READ_SKILL_PATH}: does not link `{OUTPUT_PATH}`"));
     }
     if text.contains(MOVED_CLI_PATH) {
@@ -1777,7 +1944,7 @@ mod tests {
     put_file(
         root,
         MUST_READ_SKILL_PATH,
-        "# Must-Read\nRead `agents/LIVE_REALITY.md` and `crates/blaze-std/src/cli/mod.rs`.\n",
+        "# Must-Read\nRead [`agents/LIVE_REALITY.md`](../../../agents/LIVE_REALITY.md) and `crates/blaze-std/src/cli/mod.rs`.\n",
     );
 }
 
@@ -2151,24 +2318,78 @@ fn unrelated() {
 
     // Restore generated file, break skill link -> check must fail.
     put_file(tmp.path(), OUTPUT_PATH, &generated);
-    put_file(tmp.path(), MUST_READ_SKILL_PATH, "# Must-Read\nno link here\n");
-    let no_link = check_reality(tmp.path());
-    expect(
-        SCRIPT,
-        no_link.as_ref().is_err_and(|errs| errs.iter().any(|e| e.contains("does not link"))),
-        &format!("missing skill link fails check: {no_link:?}"),
-    );
+    for body in [
+        "no link here",
+        "Read `agents/LIVE_REALITY.md`.",
+        "[agents/LIVE_REALITY.md](../agents/LIVE_REALITY.md)",
+        r"\[ledger](../../../agents/LIVE_REALITY.md)",
+        r"[ledger\](../../../agents/LIVE_REALITY.md)",
+        r"[ledger\\\](../../../agents/LIVE_REALITY.md)",
+        r"\\\[ledger](../../../agents/LIVE_REALITY.md)",
+        "![ledger](../../../agents/LIVE_REALITY.md)",
+        "`[ledger](../../../agents/LIVE_REALITY.md)`",
+        "``[ledger](../../../agents/LIVE_REALITY.md)``",
+        "``a ` b ``` [ledger](../../../agents/LIVE_REALITY.md)``",
+        "``\n[ledger](../../../agents/LIVE_REALITY.md)\n``",
+        "Read ``a\n` [ledger](../../../agents/LIVE_REALITY.md)\nb`` here.",
+        "    [ledger](../../../agents/LIVE_REALITY.md)",
+        "Example:\n\n    [ledger](../../../agents/LIVE_REALITY.md)",
+        "# Heading\n    [ledger](../../../agents/LIVE_REALITY.md)",
+        "> ```md\n> [ledger](../../../agents/LIVE_REALITY.md)\n> ```",
+        "> > ~~~md\n> > [ledger](../../../agents/LIVE_REALITY.md)\n> > ~~~",
+        "- ~~~md\n  [ledger](../../../agents/LIVE_REALITY.md)\n  ~~~",
+        "- item\n    ~~~md\n  [ledger](../../../agents/LIVE_REALITY.md)\n    ~~~",
+        "> 1. item\n>\n>     ~~~md\n>    [ledger](../../../agents/LIVE_REALITY.md)\n>     ~~~",
+        "* ~~~md\n  [ledger](../../../agents/LIVE_REALITY.md)\n  ~~~",
+        "+ ~~~md\n  [ledger](../../../agents/LIVE_REALITY.md)\n  ~~~",
+        "1. ~~~md\n   [ledger](../../../agents/LIVE_REALITY.md)\n   ~~~",
+        "1) ~~~md\n   [ledger](../../../agents/LIVE_REALITY.md)\n   ~~~",
+        "> - ~~~md\n>   [ledger](../../../agents/LIVE_REALITY.md)\n>   ~~~",
+        "```md\n[ledger](../../../agents/LIVE_REALITY.md)\n```",
+        "  ~~~~md\n~~~\n[ledger](../../../agents/LIVE_REALITY.md)\n~~~~",
+        "<!-- [ledger](../../../agents/LIVE_REALITY.md) -->",
+        "Before <!--\n```\n[ledger](../../../agents/LIVE_REALITY.md)\n--> after",
+    ] {
+        put_file(tmp.path(), MUST_READ_SKILL_PATH, body);
+        let no_link = check_reality(tmp.path());
+        expect(
+            SCRIPT,
+            no_link.as_ref().is_err_and(|errs| errs.iter().any(|e| e.contains("does not link"))),
+            &format!("missing skill link in {body:?} fails check: {no_link:?}"),
+        );
+    }
+
+    for body in [
+        "> ```md\n> hidden\n> ```\n> ``<!--`` [`ledger`](../../../agents/LIVE_REALITY.md)",
+        "Unmatched ``\n \n[ledger](../../../agents/LIVE_REALITY.md) ``",
+        "Read\n    [ledger](../../../agents/LIVE_REALITY.md)",
+        "10. ~~~md\n    hidden\n    ~~~\n[ledger](../../../agents/LIVE_REALITY.md)",
+        "- ~~~md\n  hidden\n- [ledger](../../../agents/LIVE_REALITY.md)",
+        "- item\n    ~~~md\n  hidden\n    ~~~\n  [ledger](../../../agents/LIVE_REALITY.md)",
+        r"\\[ledger](../../../agents/LIVE_REALITY.md)",
+        r"[ledger\\](../../../agents/LIVE_REALITY.md)",
+        r"\![ledger](../../../agents/LIVE_REALITY.md)",
+    ] {
+        put_file(tmp.path(), MUST_READ_SKILL_PATH, body);
+        expect(SCRIPT, check_skill_doc(tmp.path()).is_empty(), &format!("valid link in {body:?}"));
+    }
+
+    for title in ["'single'", "\"double\"", "(parenthesized)"] {
+        let body = format!("~~~md\n<!--\n~~~~\n<!-- hidden --> [ledger](../../../agents/LIVE_REALITY.md {title})");
+        put_file(tmp.path(), MUST_READ_SKILL_PATH, &body);
+        expect(SCRIPT, check_skill_doc(tmp.path()).is_empty(), &format!("valid title in {body:?}"));
+    }
 
     // Cite moved cli.rs path -> check must fail.
     put_file(
         tmp.path(),
         MUST_READ_SKILL_PATH,
-        "# Must-Read\nRead `agents/LIVE_REALITY.md` and `crates/blaze-std/src/cli.rs`.\n",
+        "# Must-Read\nRead [ledger](../../../agents/LIVE_REALITY.md) and `crates/blaze-std/src/cli.rs`.\n",
     );
     let moved_path = check_reality(tmp.path());
     expect(
         SCRIPT,
-        moved_path.as_ref().is_err_and(|errs| errs.iter().any(|e| e.contains(MOVED_CLI_PATH))),
+        moved_path.as_ref().is_err_and(|errs| errs.len() == 1 && errs.iter().any(|e| e.contains(MOVED_CLI_PATH))),
         &format!("stale cli.rs citation fails check: {moved_path:?}"),
     );
 

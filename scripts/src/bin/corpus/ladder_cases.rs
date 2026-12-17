@@ -576,7 +576,7 @@ pub(super) fn watchdog() -> Result<(), String> {
             && parse_ps_time_ms("1:60").is_none(),
         "process group CPU time, KiB RSS and invalid samples",
     )?;
-    let mut watch = StallWatchdog::new(15_000, 180_000);
+    let mut watch = StallWatchdog::new(15_000);
     let mut sample = ProgressSample {
         now_ms: 61_000,
         active_phase: Some("typeck".to_owned()),
@@ -611,11 +611,32 @@ pub(super) fn watchdog() -> Result<(), String> {
     sample.cpu_ms_by_pid.insert(12, 1000);
     sample.active_phase = Some("link".to_owned());
     verify(
-        StallWatchdog::new(15_000, 180_000).sample(sample) == WatchdogAction::KillCeiling {
-            wall_ms: 180_000,
-            last_phase: "link".to_owned(),
-        },
-        "ceiling with active CPU",
+        watch.sample(sample.clone()) == WatchdogAction::Continue,
+        "active CPU continues past the wall-clock budget",
+    )?;
+    sample.monitoring_error = Some("ps unavailable".to_owned());
+    let failed = |confirmed_stall_ms| WatchdogAction::MonitoringFailed {
+        cause: "ps unavailable".to_owned(),
+        confirmed_stall_ms,
+    };
+    // Independent group counters and file revisions still establish progress
+    // when primary monitoring is unavailable for multiple stall windows.
+    for (now_ms, cpu_ms, mtime) in [
+        (181_000, 1000, None),
+        (196_000, 1001, None),
+        (197_000, 1001, None),
+        (212_000, 1001, Some(1)),
+        (213_000, 1001, Some(1)),
+    ] {
+        sample.now_ms = now_ms;
+        sample.cpu_ms_by_pid.insert(12, cpu_ms);
+        sample.log_err_mtime_ns = mtime;
+        verify(watch.sample(sample.clone()) == failed(None), "progress during monitoring failure")?;
+    }
+    sample.now_ms = 228_000;
+    verify(
+        watch.sample(sample) == failed(Some(15_000)),
+        "persistent monitoring failure with independently confirmed stall",
     )
 }
 

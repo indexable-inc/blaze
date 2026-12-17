@@ -360,13 +360,12 @@ pub(crate) fn run_prepared(
             project,
             env,
             log,
-            args.harness.budgets.timeout_ms,
             args.harness.stall_secs,
         );
         let mut profile_note = None;
         let (ended, profile) = match (ended, driver::try_read_profile(project)) {
             (ended, Ok(profile)) => (ended, profile),
-            (Ok(ended @ (WatchedEnded::Stalled { .. } | WatchedEnded::CeilingTimedOut { .. })), Err(error)) => {
+            (Ok(ended @ WatchedEnded::Stalled { .. }), Err(error)) => {
                 let note = format!("profile read failed: {error}");
                 diagnostics.push_str(&format!("\n{note}\n"));
                 profile_note = Some(note);
@@ -381,7 +380,7 @@ pub(crate) fn run_prepared(
         };
         let stage_exit = match &ended {
             Ok(WatchedEnded::Exited(m)) => m.status,
-            Ok(WatchedEnded::Stalled { .. } | WatchedEnded::CeilingTimedOut { .. }) => -124,
+            Ok(WatchedEnded::Stalled { .. }) => -124,
             Err(_) => -1,
         };
         record_stage(&mut metrics, stage, profile, &diagnostics, stage_exit);
@@ -415,13 +414,6 @@ pub(crate) fn run_prepared(
                 metrics.failure =
                     Some(FailKind::StallHang { stall_ms, wall_ms: elapsed, last_phase });
                 (Status::Timeout, -124, error, StageVerdict::StallHang)
-            }
-            Ok(WatchedEnded::CeilingTimedOut { wall_ms: elapsed, last_phase, rss_bytes: peak }) => {
-                rss_bytes = rss_bytes.max(peak);
-                wall_ms = wall_ms.saturating_add(elapsed);
-                let error = format!("watchdog ceiling after {elapsed} ms in {last_phase}");
-                metrics.profile.slowest_phase = Some(last_phase);
-                (Status::Timeout, -124, error, StageVerdict::Timeout)
             }
             Err(error) => {
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

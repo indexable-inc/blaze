@@ -13,7 +13,7 @@
 //! - `suite = "recursion"`: `blaze-lint`'s `Rule::Recursion` (`tools/ratchets/recursion.txt`).
 //! - `suite = "fmt"`: `blaze_lint::scan::core_fmt` 5-column `core::fmt` ratchet (`tools/ratchets/fmt.txt`).
 //! - `suite = "magic"`: `blaze_lint::scan::magic` cross-file unique binary magic check.
-//! - `suite = "rustcsites"`: `harness/norustc/sites.json` check (`docs/no-rustc.md`).
+//! - `suite = "rustcsites"`: enforce zero toolchain launches (`docs/no-rustc.md`).
 //! - `suite = "lint-defs"`: verify the lint registry counts and their test pins.
 //! - `suite = "all"`: runs all suites.
 //!
@@ -31,8 +31,8 @@ const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates
     blaze run -q -p scripts --bin lint_ratchet -- '{"command": "findings", "suite": "<suite>"}'
     blaze run -q -p scripts --bin lint_ratchet -- selftest
 
-    command   check     verify the selected suite(s) against their ratchet list / sites record
-              write     write the selected suite's ratchet list(s) / sites record from the tree
+    command   check     verify the selected ratchets and checks
+              write     refresh ratchet lists from the tree and enforce checks such as zero rustcsites
               findings  print every site as a `blaze_script::finding` document
     suite     all | discarded | spelling | casts | clones | stops | recursion | fmt | magic | rustcsites | lint-defs ("all")
     root      the checkout (".")
@@ -986,38 +986,7 @@ fn format_magic(bytes: &[u8]) -> String {
     out
 }
 
-fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
-    let mut found: BTreeMap<Vec<u8>, Vec<(String, usize)>> = BTreeMap::new();
-    for parts in walk::rust_files(root, |_| false) {
-        if is_magic_test_path(&parts) {
-            continue;
-        }
-        let rel = parts.join("/");
-        let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
-        let text = blaze_script::read_text_lossy(&full)
-            .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", full.display())));
-        let mut cursor = LineCursor::new(&text);
-        let scanned = magic::scan(&text, alloc);
-        for &hit in scanned.hits.iter() {
-            let line = cursor.line_of(hit.byte);
-            found.entry(scanned.bytes_of(hit).to_vec()).or_default().push((rel.clone(), line));
-        }
-    }
-    let mut problems = Vec::new();
-    for (bytes, sites) in &found {
-        if sites.len() >= 2 {
-            let where_ = sites.iter().map(|(p, l)| format!("{p}:{l}")).collect::<Vec<_>>().join(", ");
-            problems.push(format!(
-                "magic {} appears in {} non-test files ({where_}): define ONE `pub const` in its owning crate and import it everywhere else",
-                format_magic(bytes),
-                sites.len()
-            ));
-        }
-    }
-    (found.len(), problems)
-}
-
-// ---- suite = "rustcsites" (`harness/norustc/sites.json`, docs/no-rustc.md) -----------------
+// ---- suite = "rustcsites" (hard zero, docs/no-rustc.md) ------------------------------------
 
 fn rustcsites_regex() -> &'static Regex {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
@@ -1310,7 +1279,7 @@ enum ConstCond {
 impl ConstCond {
     fn parse(mut header: &[&str]) -> Self {
         const MAX_WRAPPERS: usize = 64;
-        let mut parens = 0usize;
+        let mut closers = Vec::new();
         let mut negated = false;
         for _ in 0..MAX_WRAPPERS {
             match header {
@@ -1319,15 +1288,22 @@ impl ConstCond {
                     header = tail;
                 }
                 ["(", tail @ ..] => {
-                    parens += 1;
+                    closers.push(")");
+                    header = tail;
+                }
+                ["{", tail @ ..] => {
+                    closers.push("}");
                     header = tail;
                 }
                 _ => break,
             }
         }
         let Some((&literal, mut rest)) = header.split_first() else { return Self::Unknown };
-        for _ in 0..parens {
-            let [")", tail @ ..] = rest else { return Self::Unknown };
+        while let Some(close) = closers.pop() {
+            let Some((&token, tail)) = rest.split_first() else { return Self::Unknown };
+            if token != close {
+                return Self::Unknown;
+            }
             rest = tail;
         }
         // Require the entire condition so (true) && cond stays unknown.
@@ -1342,8 +1318,47 @@ impl ConstCond {
     }
 }
 
+// A guard can reject a matching pattern, but cannot rescue an impossible one.
+fn simple_arm<'a, 's>(tokens: &'a [&'s str]) -> Option<(&'s str, bool, &'a [&'s str])> {
+    let mut rest = tokens.strip_prefix(&["|"]).unwrap_or(tokens);
+    let mut groups = 0usize;
+    loop {
+        if let ["(", tail @ ..] = rest {
+            groups += 1;
+            rest = tail.strip_prefix(&["|"]).unwrap_or(tail);
+        } else if let ["ref", "mut", _, "@", tail @ ..]
+            | ["ref" | "mut", _, "@", tail @ ..]
+            | [_, "@", tail @ ..] = rest
+        {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    let (&pattern, mut after) = rest.split_first()?;
+    if !matches!(pattern, "true" | "false" | "_") {
+        return None;
+    }
+    for _ in 0..groups {
+        after = after.strip_prefix(&[")"])?;
+    }
+    let guarded = after.starts_with(&["if"]);
+    if guarded {
+        // Ignore arrows inside nested expressions in the guard.
+        let mut closers = Vec::new();
+        while !closers.is_empty() || !after.starts_with(&["=", ">"]) {
+            let (&token, tail) = after.split_first()?;
+            if registry_delimiter(&mut closers, token).is_err() {
+                return None;
+            }
+            after = tail;
+        }
+    }
+    Some((pattern, guarded, after.strip_prefix(&["=", ">"])?))
+}
+
 #[derive(Default)]
-struct IfChain {
+struct BranchFlow {
     falls_through: bool,
     covered: bool,
 }
@@ -1353,10 +1368,11 @@ struct LoopBody {
     can_exit: bool,
 }
 
+const MAX_TEST_PIN_BLOCK_DEPTH: usize = 64;
+
 // Scan bare blocks, grouping parentheses and let initializers inline. They share the test's reachability,
 // while delimiters inside other expressions and macro arguments stay opaque.
 fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
-    const MAX_BLOCK_DEPTH: usize = 64;
     if tokens.windows(3).any(|w| matches!(w, ["macro_rules", "!", "assert_eq" | "r#assert_eq"])) {
         return false;
     }
@@ -1365,12 +1381,12 @@ fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
     let mut loops: Vec<LoopBody> = Vec::new();
     let mut break_operands = Vec::new();
     let mut pending_match = None;
-    let mut matches: Vec<(usize, ConstCond, bool)> = Vec::new();
+    let mut matches: Vec<(usize, ConstCond, BranchFlow)> = Vec::new();
     let mut block_depth = 0usize;
     let mut conditions = 0usize;
     let mut pending_if = None;
     // Branches share the ordinary block scanner, but cannot supply unconditional pins.
-    let mut branches: Vec<(usize, ConstCond, IfChain)> = Vec::new();
+    let mut branches: Vec<(usize, ConstCond, BranchFlow)> = Vec::new();
     let mut previous = "";
     let mut binding = false;
     let mut boundary = true;
@@ -1421,17 +1437,21 @@ fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
             block_depth = if chain.falls_through || !chain.covered { depth } else { 0 };
         }
         // Merge each arm before its next pattern. Blocks can omit the comma.
-        if let Some((level, scrutinee, falls_through)) = matches.last_mut() && *level == depth {
+        if let Some((level, scrutinee, flow)) = matches.last_mut() && *level == depth {
             if token == "," || previous == "}" {
-                *falls_through |= block_depth > 0;
+                flow.falls_through |= block_depth > 0;
                 block_depth = 0;
             }
-            // Skip only a whole literal pattern, leaving guards and alternatives unknown.
             if matches!(previous, "{" | "," | "}")
-                && matches!((&*scrutinee, token), (ConstCond::AlwaysTrue, "false") | (ConstCond::AlwaysFalse, "true"))
-                && let ["=", ">", arm @ ..] = tail
+                && let Some((pat, guarded, arm)) = simple_arm(rest)
             {
-                block_depth = 0;
+                let accepts = match scrutinee {
+                    ConstCond::AlwaysTrue => pat != "false",
+                    ConstCond::AlwaysFalse => pat != "true",
+                    ConstCond::Unknown => true,
+                };
+                block_depth = if accepts && !flow.covered { depth } else { 0 };
+                flow.covered |= !guarded && accepts && (pat == "_" || !matches!(scrutinee, ConstCond::Unknown));
                 previous = ">";
                 boundary = true;
                 after_assignment = false;
@@ -1439,7 +1459,7 @@ fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
                 continue;
             }
             if token == ">" && previous == "=" {
-                block_depth = depth;
+                block_depth = if flow.covered { 0 } else { depth };
                 boundary = true;
                 previous = token;
                 after_assignment = false;
@@ -1447,7 +1467,7 @@ fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
                 continue;
             }
             if token == "}" {
-                if *falls_through {
+                if flow.falls_through {
                     block_depth = depth;
                 }
                 matches.pop();
@@ -1462,8 +1482,8 @@ fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
             let expression_start = boundary || after_assignment;
             if matches!(token, "if" | "while" | "match" | "for") {
                 if conditions == 0 && expression_start && token == "if" {
-                    pending_if = Some((ConstCond::parse(tail), IfChain::default()));
-                } else if conditions == 0 && expression_start && token == "match" && !loops.is_empty() {
+                    pending_if = Some((ConstCond::parse(tail), BranchFlow::default()));
+                } else if conditions == 0 && expression_start && token == "match" {
                     pending_match = Some(ConstCond::parse(tail));
                 }
                 conditions += 1;
@@ -1495,19 +1515,19 @@ fn has_test_pin(tokens: &[&str], pattern: &[&str]) -> bool {
                     body.can_exit |= !ends_test_statement(tail);
                     block_depth = 0;
                 }
-            } else if boundary && loops.is_empty() && branches.is_empty() && rest.starts_with(pattern) {
+            } else if boundary && loops.is_empty() && branches.is_empty() && matches.is_empty() && rest.starts_with(pattern) {
                 return true;
             }
             if grouping {
                 // At the limit the block may terminate, so do not trust later pins.
-                if block_depth == MAX_BLOCK_DEPTH {
+                if block_depth == MAX_TEST_PIN_BLOCK_DEPTH {
                     block_depth = 0;
                 } else {
                     block_depth += 1;
                     if previous == "loop" {
                         loops.push(LoopBody { depth: block_depth, can_exit: false });
                     } else if let Some(scrutinee) = pending_match.take() {
-                        matches.push((block_depth, scrutinee, false));
+                        matches.push((block_depth, scrutinee, BranchFlow::default()));
                         block_depth = 0;
                     } else if let Some((cond, chain)) = pending_if.take() {
                         let reachable = !chain.covered && !matches!(cond, ConstCond::AlwaysFalse);
@@ -2189,7 +2209,7 @@ fn check_fmt_counts(
     true
 }
 
-fn check_magic_found(found: &BTreeMap<Vec<u8>, Vec<(String, usize)>>) -> bool {
+fn check_magic_found(found: &BTreeMap<Vec<u8>, Vec<(String, usize)>>) -> Vec<String> {
     let mut problems = Vec::new();
     for (bytes, sites) in found {
         if sites.len() >= 2 {
@@ -2201,14 +2221,7 @@ fn check_magic_found(found: &BTreeMap<Vec<u8>, Vec<(String, usize)>>) -> bool {
             ));
         }
     }
-    for problem in &problems {
-        println!("{SCRIPT}: {problem}");
-    }
-    if !problems.is_empty() {
-        return false;
-    }
-    println!("{SCRIPT}: magic: {} unique magic headers, 0 cross-file duplicates", found.len());
-    true
+    problems
 }
 
 // ---- driver --------------------------------------------------------------------------------
@@ -2251,8 +2264,16 @@ fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
     if plan.want_fmt && !check_fmt_counts(&scan.fmt, &root, write, base, since.as_ref(), &mut base_scan, tests, plan) {
         failed.push("fmt");
     }
-    if plan.want_magic && !check_magic_found(&scan.magic) {
-        failed.push("magic");
+    if plan.want_magic {
+        let problems = check_magic_found(&scan.magic);
+        if problems.is_empty() {
+            println!("{SCRIPT}: magic: {} unique magic headers, 0 cross-file duplicates", scan.magic.len());
+        } else {
+            for problem in problems {
+                println!("{SCRIPT}: {problem}");
+            }
+            failed.push("magic");
+        }
     }
     if plan.want_rustcsites && !check_rustcsites_results(&root, write, &scan.rustcsites_found, &scan.rustcsites_asks) {
         failed.push("rustcsites");
@@ -2373,12 +2394,17 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     // 5. Magic cross-file collision detection (clean + planted duplicate).
     let mtmp = TempDir::new("lint-ratchet-magic-").unwrap_or_else(|e| fail(&format!("{SCRIPT} selftest"), &e.to_string()));
     let mroot = mtmp.path();
+    write_fixture(mroot, "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
     write_fixture(mroot, "crates/a/src/lib.rs", "pub const M: [u8; 4] = *b\"BZAA\";\n");
     write_fixture(mroot, "crates/b/src/lib.rs", "pub const N: [u8; 4] = *b\"BZBB\";\n");
-    let (mc, mp) = check_magic_tree(mroot, alloc);
+    let magic_plan = ScanPlan::for_suite("magic");
+    let clean = scan_tree(mroot, tests, magic_plan, COMPILER);
+    let mc = clean.magic.len();
+    let mp = check_magic_found(&clean.magic);
     expect(mc == 2 && mp.is_empty(), &format!("magic clean: count={mc}, problems={mp:?}"));
     write_fixture(mroot, "crates/b/src/lib.rs", "pub const N: [u8; 4] = *b\"BZAA\";\n");
-    let (_, mp2) = check_magic_tree(mroot, alloc);
+    let collision = scan_tree(mroot, tests, magic_plan, COMPILER);
+    let mp2 = check_magic_found(&collision.magic);
     expect(matches!(mp2.as_slice(), [msg] if msg.contains("b\"BZAA\"")), &format!("magic collision caught: {mp2:?}"));
 
     // 6. Rustcsites raw-string blanking & `asks blaze:` comment.
@@ -2478,6 +2504,20 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
         "{ return; }", r#"{ { panic!("x"); } }"#, "let _ = { { return; } };",
         "let _ = ({ return; });", "({ { return; } });", "let _ = (({ (return); }));",
         "if true { return; }", "if !false { { panic!(); } }",
+        "if { true } { return; }", "if ({ !{ false } }) { return; }",
+        "match cond { true => return, false => return }",
+        "match true { true => return, _ => () }",
+        "match true { false if ready() => (), _ => return }",
+        "match false { (x @ true) if match x { true => true, false => false } => (), _ => return }",
+        "match true { (true) => return, _ => () }",
+        "match true { | (true) => return, _ => () }",
+        "match true { (| true) => return, _ => () }",
+        "match true { _x @ true => return, _ => () }",
+        "match true { mut x @ true => return, _ => () }",
+        "match false { (| ref x @ (| false)) => return, _ => () }",
+        "match false { ((false)) => return, _ => () }",
+        "match !true { false => { return; } other => work() }",
+        "loop { match true { true => continue, _ => break } }",
         "if (true) { return; }", "if ((true)) { return; }", "if (!false) { return; }", "if !(false) { return; }",
         "if (false) {} else { return; }", "if (!true) {} else { return; }", "if !(true) {} else { return; }",
         "if false {} else { return; }", "if !true { work(); } else { return; }",
@@ -2511,7 +2551,15 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
         "loop { match state { Some(x) => break, None => poll() } }",
         "loop { match state { Some(x) => { return; } None => { break; } } }",
         "if (false) { return; }", "if (!true) { return; }", "if !(true) { return; }", "if (true) && cond { return; }",
-        "if cond { return; }", "if { true } { return; }", "if !{ true } { return; }", "{ work(); }",
+        "if cond { return; }", "if !{ true } { return; }", "{ work(); }",
+        "match cond { true => work(), false => return }",
+        "match true { true if ready() => return, _ => () }",
+        "match true { true if ready() => (), _ => return }",
+        "match true { (true) if ready() => return, _ => () }",
+        "match true { (| x @ true) if ready() => return, _ => () }",
+        "match true { mut x @ (| false) => return, _ => () }",
+        "match true { ((false)) => return, _ => () }",
+        "match false { false => (), _ => return }",
         "if true && cond { return; }", "if cond { return; } else { work(); }",
         "if cond { work(); } else { return; }", "let f = || if true { return; };",
         "if a { return; } else if b { work(); } else { return; }",
@@ -2545,6 +2593,7 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
         (test_fn(&format!("{blaze_pin} fake! {{ {total_pin} }}")), "index::LINT_COUNT"),
         (test_fn(&format!("{blaze_pin} if false && {{ {total_pin} true }} {{}}")), "index::LINT_COUNT"),
         (test_fn(&format!("fake![{{ {blaze_pin} }}]; {total_pin}")), "blaze_lints"),
+        (test_fn(&format!("match cond {{ true => {{ {blaze_pin} }} false => {{}} }} {total_pin}")), "blaze_lints"),
         (format!("fn helper() {{ {blaze_pin} {total_pin} }}"), "blaze_lints"),
         (format!("fake! {{ {} }}", test_fn(&format!("{blaze_pin} {total_pin}"))), "blaze_lints"),
     ] {

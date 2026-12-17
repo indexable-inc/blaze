@@ -248,6 +248,10 @@ fn sha1_hex(data: &[u8]) -> String {
     blaze_hex::Hex(&hasher.finish().unwrap_or_else(|why| fail(SCRIPT, why))).to_string()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    blaze_hex::Hex(&blaze_sha256::digest(bytes)).to_string()
+}
+
 fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
     let mut sha1 = Sha1::new();
     let mut sha256 = blaze_sha256::Sha256::new();
