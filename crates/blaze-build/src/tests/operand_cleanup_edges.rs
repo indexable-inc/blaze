@@ -31,7 +31,7 @@ use blaze_lir::{Block, BlockKind, Op, Value, View};
 use super::{
     Alloc, BodyBuf, BuildError, Built, CtorKind, DROP_IN_PLACE, Expr, ExprId, FieldInit, Global, H_DROP, I32,
     InferCtx, Instance, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, PortableTys, Stmt, String, Subst,
-    TestAdts, TestWorld, UNIT, format, g_lit, g_world,
+    test_adts, TestWorld, UNIT, format, g_lit, g_world,
 };
 
 /// `fn f() -> i32`.
@@ -99,7 +99,7 @@ fn build_main_in(w: &TestWorld, b: &BodyBuf, root: ExprId, ground: &mut Portable
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: b }, Global)
+    crate::build(&view, &checked, &sig, &mut subst, &test_adts(w, b), Global)
 }
 
 /// The argument list of `drop_in_place::<t>` in `ground`.

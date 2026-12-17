@@ -26,7 +26,7 @@
 
 use super::{
     Alloc, BinOp, BodyBuf, Built, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32, InferCtx, ItemKey,
-    List, MAIN, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, Stmt, Subst, T, TestAdts, TestWorld,
+    List, MAIN, Mutbl, Needs, Outcome, PNode, PTy, PatId, PortableTys, Stmt, Subst, T, test_adts, TestWorld,
     UNIT, build_instance, calls_of, fixture_ok, g_lit, g_world, host_g_drop, run_native_with,
 };
 
@@ -128,7 +128,7 @@ fn glue(w: &TestWorld, ground: &mut PortableTys<'static>, t: PTy) -> (List, Buil
     let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("a signature") };
     let args = fixture_ok(ground.intern_list(&[t]), "intern");
     let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
-    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
         .unwrap_or_else(|e| panic!("the glue of {t:?}: {e}"));
     (args, built)
 }
@@ -582,7 +582,7 @@ fn a_call_that_unwinds_after_a_box_move_frees_the_box_alone() {
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
         let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-        let main = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+        let main = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
             .unwrap_or_else(|e| panic!("the build of main: {e}"));
         blaze_lir::verify(main.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
         let gg = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern");

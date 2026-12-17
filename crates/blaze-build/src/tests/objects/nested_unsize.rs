@@ -35,7 +35,7 @@ use blaze_typeck::fixture::Bb;
 use blaze_typeck::{BinOp, CtorKind, Def, Expr, ExprId, InferCtx, ItemKey, Needs, Outcome, PNode, PTy, PortableTys, UintTy};
 
 use super::super::{Tables, run_native_vt};
-use super::{FxAdts, World, build, dyn_ty, ground_of, logged, world, LOG};
+use super::{object_adts, World, build, dyn_ty, ground_of, logged, world, LOG};
 use crate::layout::{LayoutCx, Layouts};
 use crate::{Built, Subst};
 
@@ -145,7 +145,7 @@ fn try_build(w: &World, b: &Bb, owner: ItemKey, root: ExprId, lits: &[(ExprId, u
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = w.fx.sig_of(owner) else { panic!("the owner's signature") };
     let mut subst = Subst { args: &[], ground, scratch: Alloc::global() };
-    crate::build(&view, &checked, &sig, &mut subst, &FxAdts { w, lits }, Global).map_err(|e| alloc::format!("{e}"))
+    crate::build(&view, &checked, &sig, &mut subst, &object_adts(w, lits), Global).map_err(|e| alloc::format!("{e}"))
 }
 
 /// objects.rs's `run_body` with the drop glue of the three structs at `A` and at `dyn Ob`
@@ -182,7 +182,7 @@ fn run_nested(w: &World, n: &Nested, body: impl FnOnce(&mut Bb) -> (ExprId, StdV
     for &t in glue_tys.iter() {
         let Ok(args) = ground.intern_list(&[t]) else { panic!("{full}") };
         let mut subst = Subst { args: &[t], ground: &mut ground, scratch: Alloc::global() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
         super::super::emits(&built, &[]);
         glues.push((args, built));
@@ -233,7 +233,7 @@ fn a_wrapped_box_unsizes_keeping_its_other_field() {
         let Ok(dyn_ob) = ground.dynamic(&[ex]) else { panic!("full") };
         let (wa, wd) = (g_adt(&mut ground, n.wrap, a), g_adt(&mut ground, n.wrap, dyn_ob));
         let mut ls = Layouts::new_in(Global);
-        let facts = FxAdts { w: &w, lits: &[] };
+        let facts = object_adts(&w, &[]);
         let mut cx = LayoutCx { ground: &mut ground, facts: &facts, scratch: Alloc::global() };
         let la = match ls.of(wa, &mut cx) {
             Ok(value) => value,

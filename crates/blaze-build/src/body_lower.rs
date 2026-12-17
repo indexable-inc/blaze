@@ -2590,62 +2590,12 @@ mod contract_erasure_tests {
     use blaze_typeck::typed_body::StmtKind;
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{
-        Adt, BinOp, InferCtx, ItemKey, Needs, Outcome, PTy, PortableTys,
+        BinOp, InferCtx, Needs, Outcome, PortableTys,
         fixture::{Bb, Fx},
     };
 
-    use crate::{
-        Adts, BuildError, OverflowChecks, Subst, UbChecks,
-        layout::{LayoutFacts, Missing, ReprAttrs, ValidRange},
-    };
-
-    struct ContractFacts<'a> {
-        world: &'a Fx,
-    }
-
-    impl LayoutFacts for ContractFacts<'_> {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            self.world.adt_of(key)
-        }
-
-        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-            Ok(ReprAttrs::RUST)
-        }
-
-        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-            Ok(None)
-        }
-
-        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-            Ok(ValidRange::default())
-        }
-    }
-
-    impl Adts for ContractFacts<'_> {
-        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-            self.world.adt_of(key)
-        }
-
-        fn facts(&self) -> &dyn LayoutFacts {
-            self
-        }
-
-        fn overflow_checks(&self) -> OverflowChecks {
-            OverflowChecks::Off
-        }
-
-        fn ub_checks(&self) -> UbChecks {
-            UbChecks::Off
-        }
-
-        fn drop_impl(
-            &self,
-            _: PTy,
-            _: &mut PortableTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> {
-            Ok(None)
-        }
-    }
+    use crate::test_fixtures::Fixture;
+    use crate::Subst;
 
     #[test]
     fn verification_clauses_never_reach_air() {
@@ -2700,7 +2650,10 @@ mod contract_erasure_tests {
         assert_eq!(exec.verification().body.decreases, &measures);
         assert_eq!(exec.verification().checked.expr_ty.len(), view.exprs.len());
 
-        let facts = ContractFacts { world: &world };
+        let facts = Fixture::<&Fx> {
+            adt: |f, key| f.data.adt_of(key),
+            ..Fixture::new(&world)
+        };
         let Some(sig) = world.sig_of(owner) else { panic!("signature") };
 
         {

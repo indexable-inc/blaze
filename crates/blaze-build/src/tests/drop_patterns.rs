@@ -17,14 +17,15 @@
 //! `S { p: G, q: G }`.
 
 use super::{
-    Abi, Adt, Adts, Alloc, Arm, BodyBuf, BodyView, BuildError, CtorKind, Expr, ExprId, FieldInit,
-    FieldPat, Global, I32, InferCtx, Instance, ItemKey, LayoutFacts, List, MAIN, Mutbl, Name, Needs,
+    Adts, Alloc, Arm, BodyBuf, BodyView, BuildError, CtorKind, Expr, ExprId, FieldInit,
+    FieldPat, Global, I32, InferCtx, Instance, ItemKey, List, MAIN, Mutbl, Name, Needs,
     Outcome, PNode, PTy, Pat, PatId, PortableTys, Scrut, Stmt, String, Subst, TestAdts,
     TestWorld, U32, UNIT, USIZE, build_instance, fixture_ok, format, g_drops, g_lit, g_world,
-    guard, match_world, scrut_value, variant_pat,
+    guard, match_world, scrut_value, test_adts, variant_pat,
 };
 #[cfg(target_arch = "aarch64")]
 use super::{Built, DROPPED, DROP_IN_PLACE, G_DROP, host_g_drop, run_native_with};
+use crate::test_fixtures::Fixture;
 use crate::body_lower::{MISSING_DROP_ALLOC, WRONG_ALLOC_DROP};
 use blaze_typeck::typed_body::{LocalKind, StmtKind};
 
@@ -275,7 +276,7 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
             let Ok(ty) = ground.intern(t) else { panic!("intern") };
             let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-            let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+            let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
                 .map_err(|e| format!("the glue: {e}"))?;
             glues.push((args, built));
         }
@@ -490,26 +491,30 @@ fn a_patterns_bindings_drop_in_reverse_of_the_order_written() {
 
 /// G has contextual impls and no ordinary destructor. Only supply impl and
 /// item facts so these tests use the same obligation and bump queries as builds.
-struct ContextAdts<'a>(TestAdts<'a>, Option<crate::layout::ClosureFacts<'a>>);
-
-impl LayoutFacts for ContextAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.facts().adt(key) }
-    fn repr(&self, key: ItemKey) -> Result<super::ReprAttrs, super::Missing> {
-        self.0.facts().repr(key)
-    }
-    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, super::Missing> {
-        self.0.facts().discriminant(key, variant)
-    }
-    fn valid_range(&self, key: ItemKey) -> Result<super::ValidRange, super::Missing> {
-        self.0.facts().valid_range(key)
-    }
-    fn normalize(
-        &self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>,
-    ) -> Result<crate::NormStep, BuildError> {
-        self.0.facts().normalize(trait_, name, args, ground)
-    }
-    fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<crate::layout::ClosureFacts<'_>> {
-        self.1.filter(|_| owner == F && ordinal == 0)
+fn context_adts<'a>(
+    inner: TestAdts<'a>,
+    closure: Option<crate::layout::ClosureFacts<'a>>,
+) -> Fixture<(TestAdts<'a>, Option<crate::layout::ClosureFacts<'a>>)> {
+    Fixture {
+        adt: |f, key| f.data.0.adt(key),
+        repr: |f, key| f.data.0.facts().repr(key),
+        discriminant: |f, key, variant| f.data.0.facts().discriminant(key, variant),
+        valid_range: |f, key| f.data.0.facts().valid_range(key),
+        normalize: |f, tr, name, args, ground| f.data.0.facts().normalize(tr, name, args, ground),
+        closure: |f, owner, ordinal| f.data.1.filter(|_| owner == F && ordinal == 0),
+        fn_trait_method: |f, which| f.data.1.filter(|facts| facts.kind == which).map(|_| ItemKey(563)),
+        using_params: |_, item| using_params(item),
+        lang_adt: |f, item| f.data.0.lang_adt(item),
+        panic: |f| f.data.0.panic(),
+        overflow_checks: |f| f.data.0.overflow_checks(),
+        ub_checks: |f| f.data.0.ub_checks(),
+        abi: |f, item| f.data.0.abi(item),
+        int_lit: |f, owner, expr| f.data.0.int_lit(owner, expr),
+        track_caller: |f, instance, ground| f.data.0.track_caller(instance, ground),
+        drop_impl: |f, ty, ground| f.data.0.drop_impl(ty, ground),
+        type_names: |_| Some(&ContextNames),
+        drop_with_impl: |_, ty, context, ground| drop_with_impl(ty, context, ground),
+        ..Fixture::new((inner, closure))
     }
 }
 
@@ -550,7 +555,9 @@ const MAKE: ItemKey = ItemKey(565);
 const BOXED: ItemKey = ItemKey(523);
 const REPLACE: ItemKey = ItemKey(527);
 
-impl crate::type_name::TypeNames for ContextAdts<'_> {
+struct ContextNames;
+
+impl crate::type_name::TypeNames for ContextNames {
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
         out(match item {
             HEAP => "blaze_own::alloc_ref::Alloc",
@@ -577,77 +584,51 @@ impl crate::type_name::TypeNames for ContextAdts<'_> {
     }
 }
 
-impl Adts for ContextAdts<'_> {
-    fn using_params(&self, item: ItemKey) -> Option<&[blaze_typeck::UsingParam]> {
-        use blaze_typeck::{UsingCap, UsingParam};
-        const ALLOC: [UsingParam; 1] = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 1)];
-        const FIRST: [UsingParam; 1] = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 0)];
-        const SECOND: [UsingParam; 1] = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 2)];
-        const CLOCK: [UsingParam; 1] = [
-            UsingParam::from_cap(UsingCap::Custom(Name::of("clock")), Mutbl::Not, 1),
-        ];
-        const PAIR: [UsingParam; 2] = [
-            UsingParam::from_cap(UsingCap::Custom(Name::of("clock")), Mutbl::Not, 1),
-            UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 2),
-        ];
-        const OTHER_PAIR: [UsingParam; 2] = [
-            UsingParam::from_cap(UsingCap::Custom(Name::of("other")), Mutbl::Not, 1),
-            UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 2),
-        ];
-        match item {
-            MAKE => Some(&FIRST),
-            BOXED | REPLACE | REPLACE_TUPLE | CONSUME_ALLOC | IDENTITY_ALLOC
-            | CONSUME_MIXED | BORROW_MIXED | REBIND | CONSUME_EMPTY_REFS | OBSERVE_REF => Some(&ALLOC),
-            REBUILD_ALLOC => Some(&SECOND),
-            CONSUME_CLOCK => Some(&CLOCK),
-            IDENTITY_PAIR | REPLACE_PAIR => Some(&PAIR),
-            IDENTITY_OTHER => Some(&OTHER_PAIR),
-            _item => None,
-        }
+fn using_params(item: ItemKey) -> Option<&'static [blaze_typeck::UsingParam]> {
+    use blaze_typeck::{UsingCap, UsingParam};
+    const ALLOC: [UsingParam; 1] = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 1)];
+    const FIRST: [UsingParam; 1] = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 0)];
+    const SECOND: [UsingParam; 1] = [UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 2)];
+    const CLOCK: [UsingParam; 1] = [
+        UsingParam::from_cap(UsingCap::Custom(Name::of("clock")), Mutbl::Not, 1),
+    ];
+    const PAIR: [UsingParam; 2] = [
+        UsingParam::from_cap(UsingCap::Custom(Name::of("clock")), Mutbl::Not, 1),
+        UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 2),
+    ];
+    const OTHER_PAIR: [UsingParam; 2] = [
+        UsingParam::from_cap(UsingCap::Custom(Name::of("other")), Mutbl::Not, 1),
+        UsingParam::from_cap(UsingCap::Alloc, Mutbl::Not, 2),
+    ];
+    match item {
+        MAKE => Some(&FIRST),
+        BOXED | REPLACE | REPLACE_TUPLE | CONSUME_ALLOC | IDENTITY_ALLOC
+        | CONSUME_MIXED | BORROW_MIXED | REBIND | CONSUME_EMPTY_REFS | OBSERVE_REF => Some(&ALLOC),
+        REBUILD_ALLOC => Some(&SECOND),
+        CONSUME_CLOCK => Some(&CLOCK),
+        IDENTITY_PAIR | REPLACE_PAIR => Some(&PAIR),
+        IDENTITY_OTHER => Some(&OTHER_PAIR),
+        _item => None,
     }
+}
 
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { self.0.adt(key) }
-    fn lang_adt(&self, item: blaze_typeck::LangItem) -> Option<ItemKey> { self.0.lang_adt(item) }
-    fn facts(&self) -> &dyn LayoutFacts { self }
-    fn fn_trait_method(&self, which: crate::FnTrait) -> Option<ItemKey> {
-        self.1.filter(|facts| facts.kind == which).map(|_| ItemKey(563))
-    }
-    fn panic(&self) -> crate::Panic { self.0.panic() }
-    fn overflow_checks(&self) -> crate::OverflowChecks { self.0.overflow_checks() }
-    fn ub_checks(&self) -> crate::UbChecks { self.0.ub_checks() }
-    fn abi(&self, item: ItemKey) -> Option<Abi> { self.0.abi(item) }
-    fn int_lit(&self, owner: ItemKey, expr: ExprId) -> Option<u128> { self.0.int_lit(owner, expr) }
-
-    fn track_caller(&self, instance: Instance, ground: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-        self.0.track_caller(instance, ground)
-    }
-
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        self.0.drop_impl(ty, ground)
-    }
-
-    fn type_names(&self) -> Option<&dyn crate::type_name::TypeNames> {
-        Some(self)
-    }
-
-    fn drop_with_impl(
-        &self, ty: PTy, context: PTy, ground: &mut PortableTys<'_>,
-    ) -> Result<Instance, BuildError> {
-        let tys = ground.view();
-        let item = match (tys.get(ty), tys.get(context)) {
-            (Some(PNode::Adt(BUFFER, _)), Some(PNode::Adt(HEAP, _))) => RELEASE,
-            (Some(PNode::Adt(BUFFER, _)), Some(PNode::Adt(BUMP, _))) => RELEASE_BUMP,
-            (Some(PNode::Adt(WRAPPER, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_WRAPPER,
-            (Some(PNode::Adt(OWNED_BOX, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_BOX,
-            (Some(PNode::Adt(VEC_IDX, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_VEC_IDX,
-            (Some(PNode::Adt(BITS, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_BITS_HEAP,
-            (Some(PNode::Adt(BITS, _)), Some(PNode::Adt(BUMP, _))) => RELEASE_BITS,
-            _unimplemented => return Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
-                trait_: ItemKey(516), item: RELEASE,
-            })),
-        };
-        Ok(Instance { item, args: List::EMPTY })
-    }
+fn drop_with_impl(
+    ty: PTy, context: PTy, ground: &mut PortableTys<'_>,
+) -> Result<Instance, BuildError> {
+    let tys = ground.view();
+    let item = match (tys.get(ty), tys.get(context)) {
+        (Some(PNode::Adt(BUFFER, _)), Some(PNode::Adt(HEAP, _))) => RELEASE,
+        (Some(PNode::Adt(BUFFER, _)), Some(PNode::Adt(BUMP, _))) => RELEASE_BUMP,
+        (Some(PNode::Adt(WRAPPER, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_WRAPPER,
+        (Some(PNode::Adt(OWNED_BOX, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_BOX,
+        (Some(PNode::Adt(VEC_IDX, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_VEC_IDX,
+        (Some(PNode::Adt(BITS, _)), Some(PNode::Adt(HEAP, _))) => RELEASE_BITS_HEAP,
+        (Some(PNode::Adt(BITS, _)), Some(PNode::Adt(BUMP, _))) => RELEASE_BITS,
+        _unimplemented => return Err(BuildError::Select(blaze_typeck::ResolveError::NoImpl {
+            trait_: ItemKey(516), item: RELEASE,
+        })),
+    };
+    Ok(Instance { item, args: List::EMPTY })
 }
 
 /// `struct Plain(u32); fn f(plain: Plain) {}`. The trait is known, but neither
@@ -676,7 +657,7 @@ fn plain_adt_lowers_without_an_alloc_type() {
     let Some(sig) = world.sig(F) else { panic!("missing fixture signature") };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let adts = ContextAdts(TestAdts { world: &world, body: &body }, None);
+    let adts = context_adts(test_adts(&world, &body), None);
     let result = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc);
     let air = guard(fixture_ok(result, "lower Plain without Alloc"), alloc);
     let stage = fixture_ok(
@@ -774,7 +755,7 @@ fn check_contextual_binding(provider: Option<ItemKey>, usage: ContextUse) {
     let mut ground = PortableTys::new_in(alloc);
     fixture_ok(ground.intern(PNode::Adt(HEAP, List::EMPTY)), "world Alloc type");
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let adts = ContextAdts(TestAdts { world: &world, body: &body }, None);
+    let adts = context_adts(test_adts(&world, &body), None);
     let result = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc);
     if matches!(usage, ContextUse::LiveArray | ContextUse::LiveEnum) {
         let Err(BuildError::UnsupportedSig { what }) = result else {
@@ -1134,7 +1115,7 @@ fn region_drops(
         let (kind, sig, env) = crate::layout::closure_facts(&view, &checked, 0, 0, &mut table, alloc)?;
         Some(crate::layout::ClosureFacts { types: table.view(), kind, sig, env })
     };
-    let adts = ContextAdts(TestAdts { world: &world, body }, closure);
+    let adts = context_adts(test_adts(&world, body), closure);
     let air = guard(if let RegionExit::FnMut(expr) = exit {
         crate::lower_closure_to_air(&view, &checked, expr, crate::FnTrait::FnMut, &mut subst, &adts, alloc)?
     } else {

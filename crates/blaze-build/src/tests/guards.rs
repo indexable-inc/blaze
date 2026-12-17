@@ -27,7 +27,7 @@ use super::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::{
-    Built, DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, PTy, Subst, TestAdts, host_g_drop,
+    Built, DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, PTy, Subst, test_adts, host_g_drop,
     run_native_with,
 };
 
@@ -333,7 +333,7 @@ fn guarded_arm_matches_dropping_field_of_binding_in_place() {
                 let Some(sig) = w.sig(DROP_IN_PLACE) else { panic!("sig") };
                 let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
                 let mut subst = Subst { args: &[ty], ground: &mut *ground, scratch: Alloc::global() };
-                let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+                let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
                     .unwrap_or_else(|e| panic!("glue: {e}"));
                 (args, built)
             };

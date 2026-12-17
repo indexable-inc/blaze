@@ -38,82 +38,15 @@ use alloc::{alloc::Global, string::String, vec::Vec as StdVec};
 use std::println;
 
 use blaze_own::Alloc;
-use blaze_typeck::{Adt, Capture, ExprId, InferCtx, ItemKey, Needs, Outcome, PTy, PortableTys};
+use blaze_typeck::{Capture, ExprId, InferCtx, ItemKey, Needs, Outcome, PortableTys};
 
-use super::{FxAdts, Prog, async_body, async_fn, call_await, let_u64, open_world};
-use crate::layout::LayoutFacts;
-use crate::{Abi, Adts, AsyncItems, BuildError, Panic, Subst};
+use super::{CoroutineRows, Prog, async_body, async_fn, call_await, coroutine_fixture, let_u64, open_world};
+use crate::{BuildError, Panic, Subst};
 
 /// The pinned core's lang fn for a poll of a `Returned` async state (panicking.rs:198).
 const RESUMED: &str = "panic_const_async_fn_resumed";
 /// The pinned core's lang fn for a poll of a `Panicked` async state (panicking.rs:202).
 const RESUMED_PANIC: &str = "panic_const_async_fn_resumed_panic";
-
-/// `coroutines_emit`'s `Adts`, answering `panic` as asked and the two lang fns above, and
-/// noting which of the two the build asked for.
-struct UnwindAdts<'r, 'a> {
-    inner: &'r FxAdts<'a>,
-    panic: Panic,
-    resumed: ItemKey,
-    resumed_panic: ItemKey,
-    /// Whether the build asked for [`RESUMED`], and for [`RESUMED_PANIC`].
-    asked: Cell<(bool, bool)>,
-}
-
-impl Adts for UnwindAdts<'_, '_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        Adts::adt(self.inner, key)
-    }
-
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        Adts::overflow_checks(self.inner)
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        Adts::ub_checks(self.inner)
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        Adts::facts(self.inner)
-    }
-
-    fn int_lit(&self, item: ItemKey, expr: ExprId) -> Option<u128> {
-        Adts::int_lit(self.inner, item, expr)
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        Adts::abi(self.inner, item)
-    }
-
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        Adts::drop_impl(self.inner, ty, ground)
-    }
-
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        let (returned, panicked) = self.asked.get();
-        if name == RESUMED {
-            self.asked.set((true, panicked));
-            return Some(self.resumed);
-        }
-        if name == RESUMED_PANIC {
-            self.asked.set((returned, true));
-            return Some(self.resumed_panic);
-        }
-        Adts::lang_fn(self.inner, name)
-    }
-
-    fn future_poll(&self) -> Option<ItemKey> {
-        Adts::future_poll(self.inner)
-    }
-
-    fn async_items(&self) -> Option<AsyncItems> {
-        Adts::async_items(self.inner)
-    }
-
-    fn panic(&self) -> Panic {
-        self.panic
-    }
-}
 
 /// The items a cleanup or a finished-state block may call, by what they are.
 #[derive(Clone, Copy)]
@@ -188,14 +121,29 @@ fn build_under(panic: Panic) -> Result<Made, BuildError> {
         .unwrap_or_else(|e| panic!("the coroutine's facts: {e}"));
     let rows = [(a, ordinal, env, output)];
     let states = RefCell::new(StdVec::new());
-    let inner = FxAdts { w: &w, progs: &progs, rows: &rows, table: table.view(), states: &states };
-    let adts = UnwindAdts { inner: &inner, panic, resumed, resumed_panic, asked: Cell::new((false, false)) };
+    let asked = Cell::new((false, false));
+    let extra_lang_fn = |name: &str| {
+        let (returned, panicked) = asked.get();
+        if name == RESUMED {
+            asked.set((true, panicked));
+            return Some(resumed);
+        }
+        if name == RESUMED_PANIC {
+            asked.set((returned, true));
+            return Some(resumed_panic);
+        }
+        None
+    };
+    let adts = coroutine_fixture(CoroutineRows {
+        w: &w, progs: &progs, rows: &rows, table: table.view(), states: &states,
+        panic, extra_lang_fn: &extra_lang_fn,
+    });
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let co = crate::build_coroutine(&view, &checked, ordinal, &mut subst, &adts, None, Global)?;
     blaze_lir::verify(co.resume.func.view()).unwrap_or_else(|e| panic!("the split's poll does not verify: {e}"));
     let refs: StdVec<ItemKey> = co.resume.refs.iter().map(|it| it.item).collect();
-    Ok(Made { poll: blaze_lir::print(co.resume.func.view()), refs, keys, asked: adts.asked.get() })
+    Ok(Made { poll: blaze_lir::print(co.resume.func.view()), refs, keys, asked: asked.get() })
 }
 
 /// One printed instruction: the value it defines, its operation's name (flags cut off), and

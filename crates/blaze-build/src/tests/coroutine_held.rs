@@ -19,10 +19,11 @@ use std::println;
 
 use blaze_lir::Ty;
 use blaze_own::Alloc;
-use blaze_typeck::{Adt, AdtKind, CtorKind, ExprId, Field, ItemKey, List, Name, PNode, PTy, PTys, PortableTys, UintTy, Variant};
+use blaze_typeck::{Adt, AdtKind, CtorKind, ExprId, Field, ItemKey, List, Name, PNode, PTy, PortableTys, UintTy, Variant};
 
 use crate::drop_facts::needs_drop;
-use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
+use crate::layout::{LayoutCx, Layouts};
+use crate::test_fixtures::Fixture;
 use crate::{CoroutineFacts, StateShape, coroutine_of};
 
 /// The owner fn of the one coroutine (an `async fn ready<T>(t: T) -> T`'s root block).
@@ -34,7 +35,7 @@ const HELD: ItemKey = ItemKey(0x4e);
 /// `(T,)` and output `T` (in the owner's parameter `Param(0)`), and the state the pass would lay
 /// out at `T = u64`: 8 bytes of upvars, an `i8` tag at 8, 16 bytes aligned to 8.
 /// `answers`: whether it answers the coroutine's facts at all (the control).
-struct HeldWorld {
+struct HeldData {
     types: PortableTys<'static>,
     env: PTy,
     output: PTy,
@@ -44,43 +45,37 @@ struct HeldWorld {
     held_fields: [Field; 1],
 }
 
-impl HeldWorld {
-    fn new(answers: bool) -> HeldWorld {
-        let mut types = PortableTys::new_in(Alloc::global());
-        let param = fixture_ok(types.intern(PNode::Param(0)), "intern type");
-        let fields = fixture_ok(types.intern_list(&[param]), "intern type list");
-        let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
-        let state = StateShape { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8 };
-        let held_fields = [Field { name: Name(0), ty: param }];
-        let held = Variant { key: ItemKey(HELD.0 * 64), name: Name(0), ctor: CtorKind::Tuple, is_cold: false, fields: List { start: 0, len: 1 } };
-        HeldWorld { types, env, output: param, state, answers, held_variants: [held], held_fields }
-    }
-}
-
-impl LayoutFacts for HeldWorld {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        (key == HELD).then(|| Adt { kind: AdtKind::Struct, generics: 1, variants: &self.held_variants, fields: &self.held_fields, types: self.types.view() })
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-
-    fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<CoroutineFacts<'_>> {
-        (self.answers && owner == OWNER && ordinal == 0).then(|| CoroutineFacts { types: self.types.view(), env: self.env, output: self.output })
-    }
-
-    fn coroutine_state(&self, owner: ItemKey, ordinal: u32, args: &[PTy], ground: PTys<'_>) -> Result<Option<StateShape>, Missing> {
-        let at_u64 = matches!(args, [t] if matches!(ground.node(*t), Ok(PNode::Uint(UintTy::U64))));
-        Ok((self.answers && owner == OWNER && ordinal == 0 && at_u64).then_some(self.state))
+fn held_fixture(answers: bool) -> Fixture<HeldData> {
+    let mut types = PortableTys::new_in(Alloc::global());
+    let param = fixture_ok(types.intern(PNode::Param(0)), "intern type");
+    let fields = fixture_ok(types.intern_list(&[param]), "intern type list");
+    let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
+    let state = StateShape { size: 16, align: 3, tag_offset: 8, tag_ty: Ty::I8 };
+    let held_fields = [Field { name: Name(0), ty: param }];
+    let held = Variant { key: ItemKey(HELD.0 * 64), name: Name(0), ctor: CtorKind::Tuple, is_cold: false, fields: List { start: 0, len: 1 } };
+    Fixture {
+        adt: |f, key| {
+            (key == HELD).then(|| Adt {
+                kind: AdtKind::Struct,
+                generics: 1,
+                variants: &f.data.held_variants,
+                fields: &f.data.held_fields,
+                types: f.data.types.view(),
+            })
+        },
+        coroutine: |f, owner, ordinal| {
+            (f.data.answers && owner == OWNER && ordinal == 0).then(|| CoroutineFacts {
+                types: f.data.types.view(), env: f.data.env, output: f.data.output,
+            })
+        },
+        coroutine_state: |f, owner, ordinal, args, ground| {
+            let at_u64 = matches!(args, [t] if matches!(
+                fixture_ok(ground.node(*t), "read coroutine owner argument"),
+                PNode::Uint(UintTy::U64)
+            ));
+            Ok((f.data.answers && owner == OWNER && ordinal == 0 && at_u64).then_some(f.data.state))
+        },
+        ..Fixture::new(HeldData { types, env, output: param, state, answers, held_variants: [held], held_fields })
     }
 }
 
@@ -111,7 +106,7 @@ fn held_record(from: &mut PortableTys<'_>) -> PTy {
 /// Prints: `held coroutine: Held<coroutine#0 of 0xc1<u64>> 16 bytes align 3, needs drop, Drop asked 1 time; unanswered facts refused; a future named by its expression refused`
 #[test]
 fn an_async_future_held_in_a_struct_lays_out_and_drops_by_its_identity() {
-    let world = HeldWorld::new(true);
+    let world = held_fixture(true);
     let mut from = PortableTys::new_in(Alloc::global());
     let held = held_record(&mut from);
     let mut ground = PortableTys::new_in(Alloc::global());
@@ -145,7 +140,7 @@ fn an_async_future_held_in_a_struct_lays_out_and_drops_by_its_identity() {
     assert_eq!(asked, 1, "`Held`'s `Drop` impl is asked once, by its own type");
 
     // Control 1: no facts for the identity, no layout: refused by name.
-    let silent = HeldWorld::new(false);
+    let silent = held_fixture(false);
     let mut ground = PortableTys::new_in(Alloc::global());
     let g = crate::ground(from.view(), held, &[], &mut ground, Alloc::global(), &silent).unwrap_or_else(|error| panic!("grounding needs no facts: {error}"));
     let mut ls = Layouts::new_in(Global);

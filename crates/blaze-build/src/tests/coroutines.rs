@@ -11,9 +11,10 @@ use std::println;
 
 use blaze_lir::Ty;
 use blaze_own::{Alloc, DropWith, cap};
-use blaze_typeck::{Adt, ExprId, ItemKey, PNode, PTy, PTys, PortableTys, UintTy};
+use blaze_typeck::{Adt, ExprId, ItemKey, PNode, PTy, PortableTys, UintTy};
 
-use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
+use crate::layout::{LayoutCx, Layouts, Missing};
+use crate::test_fixtures::Fixture;
 use crate::{CoroutineFacts, CoroutineOf, StateShape, coroutine_identity, coroutine_of};
 
 /// The owner fn of the one coroutine these tests name.
@@ -21,50 +22,32 @@ const OWNER: ItemKey = ItemKey(0xc0);
 
 /// A world with one coroutine, ordinal 0 of [`OWNER`]: its upvars `(u64, u8)`, its output
 /// `u64`, and a state the test sets (`None`: its body is not built and split yet).
-struct World {
+struct CoroutineData {
     types: PortableTys<'static>,
     env: PTy,
     output: PTy,
     state: Cell<Option<StateShape>>,
 }
 
-impl World {
-    fn new() -> World {
-        let mut types = PortableTys::new_in(Alloc::global());
-        let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
-        let byte = fixture_ok(types.intern(PNode::Uint(UintTy::U8)), "intern type");
-        let fields = fixture_ok(types.intern_list(&[wide, byte]), "intern type list");
-        let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
-        World { types, env, output: wide, state: Cell::new(None) }
-    }
-}
-
-impl LayoutFacts for World {
-    fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
-        None
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-
-    fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<CoroutineFacts<'_>> {
-        (owner == OWNER && ordinal == 0).then(|| CoroutineFacts { types: self.types.view(), env: self.env, output: self.output })
-    }
-
-    fn coroutine_state(&self, owner: ItemKey, ordinal: u32, args: &[PTy], _: PTys<'_>) -> Result<Option<StateShape>, Missing> {
-        if owner != OWNER || ordinal != 0 || !args.is_empty() {
-            return Ok(None);
-        }
-        self.state.get().map(Some).ok_or(Missing { item: owner })
+fn coroutine_fixture() -> Fixture<CoroutineData> {
+    let mut types = PortableTys::new_in(Alloc::global());
+    let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
+    let byte = fixture_ok(types.intern(PNode::Uint(UintTy::U8)), "intern type");
+    let fields = fixture_ok(types.intern_list(&[wide, byte]), "intern type list");
+    let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
+    Fixture {
+        coroutine: |f, owner, ordinal| {
+            (owner == OWNER && ordinal == 0).then(|| CoroutineFacts {
+                types: f.data.types.view(), env: f.data.env, output: f.data.output,
+            })
+        },
+        coroutine_state: |f, owner, ordinal, args, _| {
+            if owner != OWNER || ordinal != 0 || !args.is_empty() {
+                return Ok(None);
+            }
+            f.data.state.get().map(Some).ok_or(Missing { item: owner })
+        },
+        ..Fixture::new(CoroutineData { types, env, output: wide, state: Cell::new(None) })
     }
 }
 
@@ -88,7 +71,7 @@ fn coroutine_ty(ground: &mut PortableTys<'_>) -> PTy {
 /// Prints: `coroutine state: missing first, then size 40 align 8; a 8-byte state under 16 bytes of upvars refused`
 #[test]
 fn a_coroutine_is_laid_out_as_its_upvars_then_the_pass_state() {
-    let world = World::new();
+    let world = coroutine_fixture();
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
     let mut ls = Layouts::new_in(Global);
@@ -100,15 +83,15 @@ fn a_coroutine_is_laid_out_as_its_upvars_then_the_pass_state() {
     };
     assert!(early.contains("is not made yet"), "the refusal does not name a missing record: {early}");
 
-    world.state.set(Some(StateShape { size: 40, align: 3, tag_offset: 32, tag_ty: Ty::I8 }));
+    world.data.state.set(Some(StateShape { size: 40, align: 3, tag_offset: 32, tag_ty: Ty::I8 }));
     let id = ls.of(t, &mut LayoutCx { ground: &mut ground, facts: &world, scratch: Alloc::global() }).unwrap_or_else(|error| panic!("the refusal was cached: {error}"));
     let row = ls.get(id);
     assert_eq!((row.size, row.align), (40, 3));
     assert!(row.scalar.is_none() && row.pair.is_none(), "a coroutine's state has no scalar form");
 
     // The control, in tables of its own (a layout made is cached by type).
-    let small = World::new();
-    small.state.set(Some(StateShape { size: 8, align: 3, tag_offset: 4, tag_ty: Ty::I8 }));
+    let small = coroutine_fixture();
+    small.data.state.set(Some(StateShape { size: 8, align: 3, tag_offset: 4, tag_ty: Ty::I8 }));
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
     let mut ls = Layouts::new_in(Global);
@@ -133,7 +116,7 @@ fn a_coroutine_is_laid_out_as_its_upvars_then_the_pass_state() {
 /// Prints: `coroutine identity: owner 0xc0 ordinal 0 read back; ordinals 0 and 1 differ; a future named by its expression refused`
 #[test]
 fn a_coroutine_is_named_by_owner_ordinal_and_arguments() {
-    let world = World::new();
+    let world = coroutine_fixture();
     let mut from = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut from);
     let none = fixture_ok(from.intern_list(&[]), "intern type list");
@@ -168,7 +151,7 @@ fn a_coroutine_is_named_by_owner_ordinal_and_arguments() {
 fn ground_own_rewrites_nested_future_to_coroutine_identity() {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let world = World::new();
+    let world = coroutine_fixture();
     let mut from = PortableTys::new_in(alloc);
     let none = fixture_ok(from.intern_list(&[]), "intern type list");
     let output = fixture_ok(from.intern(PNode::Uint(UintTy::U64)), "intern type");
@@ -203,14 +186,14 @@ fn ground_own_rewrites_nested_future_to_coroutine_identity() {
     assert_eq!(coroutine_of(out.view(), g1), Some(CoroutineOf { owner: OWNER, owner_args, ordinal: 0 }));
 }
 
-/// The key of `enum Option<T> { None, Some(T) }` in [`NicheWorld`].
+/// The key of `enum Option<T> { None, Some(T) }` in [`NicheData`].
 const OPTION: ItemKey = ItemKey(0x0f);
 
 /// A world with one coroutine, ordinal 0 of [`OWNER`]: its upvars `(u64,)`, its output `u64`,
 /// and the state the pass would lay out for a body of ONE point: 8 bytes of upvars, an `i8`
 /// tag at 8, 16 bytes aligned to 8 (tags `0..=3`: Unresumed 0, Returned 1, Panicked 2, point 0
 /// is 3). And `Option`. `niche`: what it answers for `coroutine_niche`.
-struct NicheWorld {
+struct NicheData {
     types: PortableTys<'static>,
     env: PTy,
     output: PTy,
@@ -221,78 +204,64 @@ struct NicheWorld {
     option_fields: [blaze_typeck::Field; 1],
 }
 
-impl NicheWorld {
-    fn new(answer_niche: bool) -> NicheWorld {
-        let mut types = PortableTys::new_in(Alloc::global());
-        let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
-        let fields = fixture_ok(types.intern_list(&[wide]), "intern type list");
-        let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
-        let layout = blaze_lir::coroutine::StateLayout {
-            size: 16,
-            align: 3,
-            tag_offset: 8,
-            tag_ty: Ty::I8,
-            points: 1,
-            fields: cap::Vec::new(),
-            suspend_point_ids: cap::Vec::new(),
-        };
-        let state = StateShape::of(&layout);
-        let niche = answer_niche.then(|| crate::niche_of(&layout));
-        layout.drop_with(Alloc::global());
-        let mut option_types = PortableTys::new_in(Alloc::global());
-        let param = fixture_ok(option_types.intern(PNode::Param(0)), "intern type");
-        let option_fields = [blaze_typeck::Field { name: blaze_typeck::Name(0), ty: param }];
-        let none = blaze_typeck::Variant {
-            key: ItemKey(OPTION.0 * 64),
-            name: blaze_typeck::Name(0),
-            ctor: blaze_typeck::CtorKind::Tuple,
-            is_cold: false,
-            fields: blaze_typeck::List { start: 0, len: 0 },
-        };
-        let some = blaze_typeck::Variant {
-            key: ItemKey(OPTION.0 * 64 + 1),
-            name: blaze_typeck::Name(1),
-            ctor: blaze_typeck::CtorKind::Tuple,
-            is_cold: false,
-            fields: blaze_typeck::List { start: 0, len: 1 },
-        };
-        NicheWorld { types, env, output: wide, state, niche, option_types, option_variants: [none, some], option_fields }
-    }
-}
-
-impl LayoutFacts for NicheWorld {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        (key == OPTION).then(|| Adt {
-            kind: blaze_typeck::AdtKind::Enum,
-            generics: 1,
-            variants: &self.option_variants,
-            fields: &self.option_fields,
-            types: self.option_types.view(),
+fn niche_fixture(answer_niche: bool) -> Fixture<NicheData> {
+    let mut types = PortableTys::new_in(Alloc::global());
+    let wide = fixture_ok(types.intern(PNode::Uint(UintTy::U64)), "intern type");
+    let fields = fixture_ok(types.intern_list(&[wide]), "intern type list");
+    let env = fixture_ok(types.intern(PNode::Tuple(fields)), "intern type");
+    let layout = blaze_lir::coroutine::StateLayout {
+        size: 16,
+        align: 3,
+        tag_offset: 8,
+        tag_ty: Ty::I8,
+        points: 1,
+        fields: cap::Vec::new(),
+        suspend_point_ids: cap::Vec::new(),
+    };
+    let state = StateShape::of(&layout);
+    let niche = answer_niche.then(|| crate::niche_of(&layout));
+    layout.drop_with(Alloc::global());
+    let mut option_types = PortableTys::new_in(Alloc::global());
+    let param = fixture_ok(option_types.intern(PNode::Param(0)), "intern type");
+    let option_fields = [blaze_typeck::Field { name: blaze_typeck::Name(0), ty: param }];
+    let none = blaze_typeck::Variant {
+        key: ItemKey(OPTION.0 * 64),
+        name: blaze_typeck::Name(0),
+        ctor: blaze_typeck::CtorKind::Tuple,
+        is_cold: false,
+        fields: blaze_typeck::List { start: 0, len: 0 },
+    };
+    let some = blaze_typeck::Variant {
+        key: ItemKey(OPTION.0 * 64 + 1),
+        name: blaze_typeck::Name(1),
+        ctor: blaze_typeck::CtorKind::Tuple,
+        is_cold: false,
+        fields: blaze_typeck::List { start: 0, len: 1 },
+    };
+    Fixture {
+        adt: |f, key| {
+            (key == OPTION).then(|| Adt {
+                kind: blaze_typeck::AdtKind::Enum,
+                generics: 1,
+                variants: &f.data.option_variants,
+                fields: &f.data.option_fields,
+                types: f.data.option_types.view(),
+            })
+        },
+        coroutine: |f, owner, ordinal| {
+            (owner == OWNER && ordinal == 0).then(|| CoroutineFacts {
+                types: f.data.types.view(), env: f.data.env, output: f.data.output,
+            })
+        },
+        coroutine_state: |f, owner, ordinal, args, _| {
+            Ok((owner == OWNER && ordinal == 0 && args.is_empty()).then_some(f.data.state))
+        },
+        coroutine_niche: |f, owner, ordinal, args, _| {
+            Ok(if owner == OWNER && ordinal == 0 && args.is_empty() { f.data.niche } else { None })
+        },
+        ..Fixture::new(NicheData {
+            types, env, output: wide, state, niche, option_types, option_variants: [none, some], option_fields,
         })
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-
-    fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<CoroutineFacts<'_>> {
-        (owner == OWNER && ordinal == 0).then(|| CoroutineFacts { types: self.types.view(), env: self.env, output: self.output })
-    }
-
-    fn coroutine_state(&self, owner: ItemKey, ordinal: u32, args: &[PTy], _: PTys<'_>) -> Result<Option<StateShape>, Missing> {
-        Ok((owner == OWNER && ordinal == 0 && args.is_empty()).then_some(self.state))
-    }
-
-    fn coroutine_niche(&self, owner: ItemKey, ordinal: u32, args: &[PTy], _: PTys<'_>) -> Result<Option<crate::StateNiche>, Missing> {
-        Ok(if owner == OWNER && ordinal == 0 && args.is_empty() { self.niche } else { None })
     }
 }
 
@@ -318,7 +287,7 @@ impl LayoutFacts for NicheWorld {
 fn option_of_a_future_takes_the_tag_niche() {
     use crate::layout::{Prim, TagEncoding, Variants, WrappingRange};
 
-    let world = NicheWorld::new(true);
+    let world = niche_fixture(true);
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
     let arg = fixture_ok(ground.intern_list(&[t]), "intern type list");
@@ -346,7 +315,7 @@ fn option_of_a_future_takes_the_tag_niche() {
     }
 
     // Control 1: no answer, no niche: the tagged form.
-    let plain = NicheWorld::new(false);
+    let plain = niche_fixture(false);
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
     let arg = fixture_ok(ground.intern_list(&[t]), "intern type list");
@@ -357,8 +326,8 @@ fn option_of_a_future_takes_the_tag_niche() {
     assert_eq!(unanswered, 24, "with no niche Option<future> is the tag at 0 then the 16-byte future at 8");
 
     // Control 2: an answer about another tag than the state's is refused by name.
-    let mut other = NicheWorld::new(true);
-    other.niche = Some(crate::StateNiche { tag_offset: 0, tag_ty: Ty::I8, valid_end: 3 });
+    let mut other = niche_fixture(true);
+    other.data.niche = Some(crate::StateNiche { tag_offset: 0, tag_ty: Ty::I8, valid_end: 3 });
     let mut ground = PortableTys::new_in(Alloc::global());
     let t = coroutine_ty(&mut ground);
     let mut ls = Layouts::new_in(Global);

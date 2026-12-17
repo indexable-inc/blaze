@@ -22,7 +22,8 @@ use blaze_typeck::{
 };
 
 use crate::data::{DataAlloc, DataRecord};
-use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+use crate::layout::ReprAttrs;
+use crate::test_fixtures::Fixture;
 use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, StaticItem, Subst};
 
 const VGET: ItemKey = ItemKey(8);
@@ -924,234 +925,146 @@ impl World for TestWorld {
     }
 }
 
-/// The test world's layout facts: its ADTs, the `repr`s it lists, no explicit discriminant
-/// and no valid-range attribute.
-impl LayoutFacts for TestWorld {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.adt_of(key)
-    }
+type TestAdts<'a> = Fixture<(&'a TestWorld, &'a BodyBuf)>;
 
-    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(self.reprs.0.iter().find(|(k, _)| *k == key).map_or(ReprAttrs::RUST, |&(_, r)| r))
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-
-    /// The fixture solver: `<args[0] as Deref>::Target` by the rows of `projs`, compared as
-    /// ground types (the ground table interns, so equal types are equal ids).
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
-        let refused = BuildError::Projection { trait_, name };
-        if trait_ != DEREF || name != Name::of("Target") || args.len() != 1 {
-            return Err(refused);
-        }
-        for &(self_, target) in self.projs.0.iter() {
-            if crate::ground(self.types.view(), self_, &[], ground, blaze_own::testing::heap().alloc(), self)? == args[0] {
-                return crate::ground(self.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), self)
-                    .map(crate::NormStep::Reduced);
+fn world_facts<T>(world: &TestWorld, body: T) -> Fixture<(&TestWorld, T)> {
+    Fixture {
+        adt: |f, key| f.data.0.adt_of(key),
+        repr: |f, key| Ok(f.data.0.reprs.0.iter().find(|(k, _)| *k == key).map_or(ReprAttrs::RUST, |&(_, r)| r)),
+        // The fixture solver: `<args[0] as Deref>::Target` by the rows of `projs`, compared as
+        // ground types (the ground table interns, so equal types are equal ids).
+        normalize: |f, trait_, name, args, ground| {
+            let refused = BuildError::Projection { trait_, name };
+            let [receiver] = args else { return Err(refused) };
+            if trait_ != DEREF || name != Name::of("Target") {
+                return Err(refused);
             }
-        }
-        Err(refused)
+            for &(self_, target) in f.data.0.projs.0.iter() {
+                if crate::ground(f.data.0.types.view(), self_, &[], ground, blaze_own::testing::heap().alloc(), f)? == *receiver {
+                    return crate::ground(f.data.0.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), f)
+                        .map(crate::NormStep::Reduced);
+                }
+            }
+            Err(refused)
+        },
+        ..Fixture::new((world, body))
     }
 }
 
-struct TestAdts<'a> {
-    world: &'a TestWorld,
-    body: &'a BodyBuf,
-}
-
-impl Adts for TestAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.world.adt_of(key)
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self.world
-    }
-
-    fn panic(&self) -> crate::Panic {
-        self.world.panic
-    }
-
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        self.world.overflow
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        self.world.ub
-    }
-
-    fn static_item(&self, item: ItemKey) -> Option<StaticItem> {
-        self.world.statics.0.iter().find(|(k, _)| *k == item).map(|&(_, s)| s)
-    }
-
-    fn const_record(&self, item: ItemKey, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
-        let (_, record) = self.world.consts.iter().find(|(k, _)| *k == item)?;
-        Some(record.as_ref()?)
-    }
-
-    fn const_block_record(&self, owner: ItemKey, block: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
-        let (item, expr, value) = self.world.const_block.as_ref()?;
-        (owner == *item && *expr == block).then_some::<&dyn crate::data::DataRead>(value)
-    }
-
-    fn promoted_record(&self, _: ItemKey, borrow: ExprId, _: &[PTy]) -> Option<&dyn crate::data::DataRead> {
-        let (_, record) = self.world.promoted.iter().find(|(k, _)| *k == borrow)?;
-        Some(record.as_ref()?)
-    }
-
-    fn const_fn_instance(&self, key: crate::InstanceKey, _: &mut PortableTys<'_>) -> Option<Instance> {
-        self.world.const_fns.0.iter().find(|(k, _)| *k == key).map(|&(_, i)| i)
-    }
-
-    fn int_lit(&self, _: ItemKey, expr: ExprId) -> Option<u128> {
-        self.body.lits.0.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn int_pat(&self, _: ItemKey, pat: PatId) -> Option<u128> {
-        self.body.pat_lits.0.iter().find(|(p, _)| *p == pat).map(|&(_, v)| v)
-    }
-
-    /// tests/matches.rs: a float pattern's bits ride in `pat_lits` as an integer's do.
-    fn float_pat(&self, owner: ItemKey, pat: PatId) -> Option<u128> {
-        self.int_pat(owner, pat)
-    }
-
-    fn str_pat(&self, _: ItemKey, pat: PatId) -> Option<&[u8]> {
-        self.body.pat_strs.0.iter().find(|(p, _)| *p == pat).map(|&(_, s)| s.as_bytes())
-    }
-
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        match name {
-            "panic_bounds_check" => self.world.bounds,
-            "drop_in_place" => self.world.drop_in_place,
-            "panic_cannot_unwind" => self.world.cannot_unwind,
-            // The arithmetic checks' entry points (walk/arith_checks.rs): one fn for all; no
-            // test of this world reaches one (tests/arith_panics.rs runs them).
-            n if crate::PanicConst::ALL.iter().any(|p| p.lang() == n) => Some(PANIC_CONST),
-            _ => None,
-        }
-    }
-
-    fn deref_fn(&self, mutbl: Mutbl) -> Option<ItemKey> {
-        match mutbl {
-            Mutbl::Not => self.world.deref_fn,
-            Mutbl::Mut => None,
-        }
-    }
-
-    fn index_fn(&self, mutbl: Mutbl) -> Option<ItemKey> {
-        match mutbl {
-            Mutbl::Not => self.world.index_fn,
-            Mutbl::Mut => self.world.index_mut_fn,
-        }
-    }
-
-    fn lang_adt(&self, item: LangItem) -> Option<ItemKey> {
-        if item == LangItem::ManuallyDrop {
-            self.world.manually_drop
-        } else if item == LangItem::OwnedBox {
-            self.world.owned_box
-        } else {
-            None
-        }
-    }
-
-    fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        let PNode::Adt(k, _) = ground.view().node(ty).map_err(|_| BuildError::Malformed { what: "a type past the ground table" })? else {
-            return Ok(None);
-        };
-        Ok(self.world.drops.0.iter().find(|&&(s, _)| s == k).map(|&(_, f)| f))
-    }
-
-    fn str_lit(&self, _: ItemKey, expr: ExprId) -> Option<&str> {
-        self.body.strs.0.iter().find(|(e, _)| *e == expr).map(|&(_, s)| s)
-    }
-
-    /// forms.rs: a float literal's bits ride in `lits` as an integer's value does.
-    fn float_lit(&self, owner: ItemKey, expr: ExprId) -> Option<u128> {
-        self.int_lit(owner, expr)
-    }
-
-    fn byte_str(&self, owner: ItemKey, expr: ExprId) -> Option<&[u8]> {
-        self.str_lit(owner, expr).map(str::as_bytes)
-    }
-
-    fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
-        self.world.intrinsics.0.iter().find(|(k, _)| *k == item).map(|&(_, i)| i)
-    }
-
-    fn planted(&self) -> crate::Planted {
-        self.world.planted
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.world.fns.0.iter().any(|f| f.key == item).then(|| {
-            if self.world.c_abi.0.contains(&item) {
-                Abi::C
-            } else if self.world.rust_call.0.contains(&item) {
-                Abi::RustCall
+fn test_adts<'a>(world: &'a TestWorld, body: &'a BodyBuf) -> TestAdts<'a> {
+    Fixture {
+        panic: |f| f.data.0.panic,
+        overflow_checks: |f| f.data.0.overflow,
+        ub_checks: |f| f.data.0.ub,
+        static_item: |f, item| f.data.0.statics.0.iter().find(|(k, _)| *k == item).map(|&(_, s)| s),
+        const_record: |f, item, _| {
+            let (_, record) = f.data.0.consts.iter().find(|(k, _)| *k == item)?;
+            Some(record.as_ref()?)
+        },
+        const_block_record: |f, owner, block, _| {
+            let (item, expr, value) = f.data.0.const_block.as_ref()?;
+            (owner == *item && *expr == block).then_some::<&dyn crate::data::DataRead>(value)
+        },
+        promoted_record: |f, _, borrow, _| {
+            let (_, record) = f.data.0.promoted.iter().find(|(k, _)| *k == borrow)?;
+            Some(record.as_ref()?)
+        },
+        const_fn_instance: |f, key, _| f.data.0.const_fns.0.iter().find(|(k, _)| *k == key).map(|&(_, i)| i),
+        int_lit: |f, _, expr| f.data.1.lits.0.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v),
+        int_pat: |f, _, pat| f.data.1.pat_lits.0.iter().find(|(p, _)| *p == pat).map(|&(_, v)| v),
+        // tests/matches.rs: a float pattern's bits ride in `pat_lits` as an integer's do.
+        float_pat: |f, owner, pat| f.int_pat(owner, pat),
+        str_pat: |f, _, pat| f.data.1.pat_strs.0.iter().find(|(p, _)| *p == pat).map(|&(_, s)| s.as_bytes()),
+        lang_fn: |f, name| {
+            match name {
+                "panic_bounds_check" => f.data.0.bounds,
+                "drop_in_place" => f.data.0.drop_in_place,
+                "panic_cannot_unwind" => f.data.0.cannot_unwind,
+                // The arithmetic checks' entry points (walk/arith_checks.rs): one fn for all; no
+                // test of this world reaches one (tests/arith_panics.rs runs them).
+                other => crate::PanicConst::ALL.iter().any(|p| p.lang() == other).then_some(PANIC_CONST),
+            }
+        },
+        deref_fn: |f, mutbl| {
+            match mutbl {
+                Mutbl::Not => f.data.0.deref_fn,
+                Mutbl::Mut => None,
+            }
+        },
+        index_fn: |f, mutbl| {
+            match mutbl {
+                Mutbl::Not => f.data.0.index_fn,
+                Mutbl::Mut => f.data.0.index_mut_fn,
+            }
+        },
+        lang_adt: |f, item| {
+            if item == LangItem::ManuallyDrop {
+                f.data.0.manually_drop
+            } else if item == LangItem::OwnedBox {
+                f.data.0.owned_box
             } else {
-                Abi::Rust
+                None
             }
-        })
-    }
-
-    fn fn_sig_meta(&self, item: ItemKey) -> crate::FnSigMeta<'_> {
-        let fun = self.world.fns.0.iter().find(|f| f.key == item);
-        crate::FnSigMeta {
-            fn_mode: fun.map_or(blaze_typeck::FnMode::Exec, |f| f.fn_mode),
-            c_variadic: None,
-            legacy_const_generics: fun.map(|f| f.legacy_const_generics.0.as_slice()).unwrap_or(&[]),
-        }
-    }
-
-    /// The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.
-    fn nounwind(&self, item: ItemKey) -> Option<bool> {
-        self.world.fns.0.iter().any(|f| f.key == item).then(|| self.world.c_abi.0.contains(&item))
-    }
-
-    fn track_caller(&self, instance: Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-        self.world.tracking_queries.set(self.world.tracking_queries.get() + 1);
-        let item = instance.item;
-        Ok(self.world.fns.0.iter().any(|f| f.key == item).then(|| self.world.tracked.0.contains(&item)))
-    }
-
-    fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
-        let range = self.body.expr_ranges.0.get(expr.ix()).ok_or(crate::SiteGap::NoRange { owner, expr })?;
-        self.caller_site_at(owner, range.start)
-    }
-
-    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
-        self.world.location
-            .filter(|_| owner == TRACK_SITE.item)
-            .map(|_| crate::CallerSite { offset, ..TRACK_SITE })
-            .ok_or(crate::SiteGap::Unanswered)
-    }
-
-    fn def_site(&self, item: ItemKey) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
-        self.world.def_site.filter(|site| site.item == item).ok_or(crate::SiteGap::Unanswered)
-    }
-
-    fn fn_trait_method(&self, _: crate::FnTrait) -> Option<ItemKey> {
-        self.world.fn_trait_method
-    }
-
-    fn location_adt(&self) -> Option<ItemKey> {
-        self.world.location
-    }
-
-    fn fn_attrs(&self, owner: ItemKey) -> blaze_lir::func::FnAttrs {
-        if self.world.naked.0.contains(&owner) {
-            blaze_lir::func::FnAttrs(blaze_lir::func::FnAttrs::NAKED)
-        } else {
-            blaze_lir::func::FnAttrs::default()
-        }
+        },
+        drop_impl: |f, ty, ground| {
+            let PNode::Adt(k, _) = ground.view().node(ty).map_err(BuildError::Erasure)? else {
+                return Ok(None);
+            };
+            Ok(f.data.0.drops.0.iter().find(|&&(s, _)| s == k).map(|&(_, f)| f))
+        },
+        str_lit: |f, _, expr| f.data.1.strs.0.iter().find(|(e, _)| *e == expr).map(|&(_, s)| s),
+        // forms.rs: a float literal's bits ride in `lits` as an integer's value does.
+        float_lit: |f, owner, expr| f.int_lit(owner, expr),
+        byte_str: |f, owner, expr| f.str_lit(owner, expr).map(str::as_bytes),
+        intrinsic: |f, item| f.data.0.intrinsics.0.iter().find(|(k, _)| *k == item).map(|&(_, i)| i),
+        planted: |f| f.data.0.planted,
+        abi: |f, item| {
+            f.data.0.fns.0.iter().any(|f| f.key == item).then(|| {
+                if f.data.0.c_abi.0.contains(&item) {
+                    Abi::C
+                } else if f.data.0.rust_call.0.contains(&item) {
+                    Abi::RustCall
+                } else {
+                    Abi::Rust
+                }
+            })
+        },
+        fn_sig_meta: |f, item| {
+            let fun = f.data.0.fns.0.iter().find(|f| f.key == item);
+            crate::FnSigMeta {
+                fn_mode: fun.map_or(blaze_typeck::FnMode::Exec, |f| f.fn_mode),
+                c_variadic: None,
+                legacy_const_generics: fun.map(|f| f.legacy_const_generics.0.as_slice()).unwrap_or(&[]),
+            }
+        },
+        // The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.
+        nounwind: |f, item| f.data.0.fns.0.iter().any(|f| f.key == item).then(|| f.data.0.c_abi.0.contains(&item)),
+        track_caller: |f, instance, _| {
+            f.data.0.tracking_queries.set(f.data.0.tracking_queries.get() + 1);
+            let item = instance.item;
+            Ok(f.data.0.fns.0.iter().any(|f| f.key == item).then(|| f.data.0.tracked.0.contains(&item)))
+        },
+        caller_site: |f, owner, expr| {
+            let range = f.data.1.expr_ranges.0.get(expr.ix()).ok_or(crate::SiteGap::NoRange { owner, expr })?;
+            f.caller_site_at(owner, range.start)
+        },
+        caller_site_at: |f, owner, offset| {
+            f.data.0.location
+                .filter(|_| owner == TRACK_SITE.item)
+                .map(|_| crate::CallerSite { offset, ..TRACK_SITE })
+                .ok_or(crate::SiteGap::Unanswered)
+        },
+        def_site: |f, item| f.data.0.def_site.filter(|site| site.item == item).ok_or(crate::SiteGap::Unanswered),
+        fn_trait_method: |f, _| f.data.0.fn_trait_method,
+        location_adt: |f| f.data.0.location,
+        fn_attrs: |f, owner| {
+            if f.data.0.naked.0.contains(&owner) {
+                blaze_lir::func::FnAttrs(blaze_lir::func::FnAttrs::NAKED)
+            } else {
+                blaze_lir::func::FnAttrs::default()
+            }
+        },
+        ..world_facts(world, body)
     }
 }
 
@@ -1199,7 +1112,7 @@ fn build_instance_refusing(
     }
     let sig = world.sig(owner).ok_or_else(|| String::from("no signature for the owner"))?;
     let mut subst = Subst { args, ground, scratch: blaze_own::testing::heap().alloc() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world, body }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(world, body), Global)
         .map_err(|error| format!("the build failed: {error}"))?;
     blaze_lir::verify(built.func.view()).map_err(|error| format!("does not verify: {error}"))?;
     emits(&built, refused);
@@ -1278,7 +1191,7 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
     };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let adts = TestAdts { world: &world, body: &body };
+    let adts = test_adts(&world, &body);
     let air = fixture_ok(
         crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global),
         "a typed literal lowers to AIR",
@@ -1334,7 +1247,7 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
     };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let adts = TestAdts { world: &world, body: &body };
+    let adts = test_adts(&world, &body);
     let air = fixture_ok(
         crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global),
         "fixture lowers to AIR",
@@ -1424,7 +1337,7 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
         };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-        let adts = TestAdts { world: &world, body: &body };
+        let adts = test_adts(&world, &body);
         let air = fixture_ok(
             crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global),
             "UnionWiden lowers cleanly to verified Stage A AIR",
@@ -1441,7 +1354,7 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
         let g_abc = fixture_ok(subst.ground.intern_list(&[g_u32, g_u8, g_bool]), "g abc");
         let g_abc_ty = fixture_ok(subst.ground.intern(PNode::Union(g_abc)), "g abc ty");
         let mut layouts = crate::layout::Layouts::new_in(Global);
-        let mut lcx = crate::layout::LayoutCx { ground: subst.ground, facts: &world, scratch: alloc };
+        let mut lcx = crate::layout::LayoutCx { ground: subst.ground, facts: &adts, scratch: alloc };
         let abc_lay = fixture_ok(layouts.of(g_abc_ty, &mut lcx), "abc layout");
         let abc_size = fixture_ok(usize::try_from(layouts.get(abc_lay).size), "fixture layout fits usize");
         let abc_align = layouts.get(abc_lay).align;
@@ -1561,7 +1474,7 @@ fn cold_air_binds_generated_references_and_streams_the_same_record() {
     };
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let adts = TestAdts { world: &world, body: &body };
+    let adts = test_adts(&world, &body);
     let lower = |subst: &mut Subst<'_, '_>| {
         fixture_ok(
             crate::lower_checked_to_air(&view, &checked, &sig, subst, &adts, alloc),
@@ -2467,7 +2380,7 @@ fn build_const_try(root: ConstTryRoot) -> Result<Built<Global>, BuildError> {
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let body = BodyBuf::new();
-    crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &world, body: &body }, Global)
+    crate::build(&view, &checked, &sig, &mut subst, &test_adts(&world, &body), Global)
 }
 
 #[test]
@@ -3010,7 +2923,7 @@ fn drop_glue_runs_the_impl_then_the_fields_in_order() {
         panic!("a signature");
     };
     let mut subst = Subst { args: &[h], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("{e}"));
     let text = blaze_lir::print(built.func.view());
     let g_ty = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern");
@@ -3102,7 +3015,7 @@ fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
         panic!("elided sig");
     };
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, alloc)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), alloc)
         .unwrap_or_else(|e| panic!("elided build failed: {e}"));
     let text = blaze_lir::print(built.func.view());
     assert!(
@@ -3138,7 +3051,7 @@ fn drop_glue_direct_call_elided_when_not_needs_drop_and_preserved_when_drop() {
         panic!("kept sig");
     };
     let mut subst2 = Subst { args: &[], ground: &mut ground, scratch: alloc };
-    let built2 = crate::build(&view2, &checked2, &sig2, &mut subst2, &TestAdts { world: &w, body: &b2 }, alloc)
+    let built2 = crate::build(&view2, &checked2, &sig2, &mut subst2, &test_adts(&w, &b2), alloc)
         .unwrap_or_else(|e| panic!("kept build failed: {e}"));
     let text2 = blaze_lir::print(built2.func.view());
     assert_eq!(built2.refs.len(), 1, "drop_in_place::<G> must emit 1 ref:\n{text2}");
@@ -3915,24 +3828,9 @@ impl Tables<'_> {
     /// off the first chain first, by a stack.
     fn place(&mut self, want: crate::vtable::VtableRef, fn_addr: &dyn Fn(ItemKey, Option<List>) -> u64) -> u64 {
         use crate::vtable::{Shape, VtableTarget};
-        struct NoFacts;
-        impl LayoutFacts for NoFacts {
-            fn adt(&self, _: ItemKey) -> Option<blaze_typeck::Adt<'_>> {
-                None
-            }
-            fn repr(&self, item: ItemKey) -> Result<ReprAttrs, Missing> {
-                Err(Missing { item })
-            }
-            fn discriminant(&self, item: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-                Err(Missing { item })
-            }
-            fn valid_range(&self, item: ItemKey) -> Result<ValidRange, Missing> {
-                Err(Missing { item })
-            }
-        }
         let alloc = blaze_own::testing::heap().alloc();
         let facts = self.facts;
-        let world = NoFacts;
+        let world = Fixture::missing(());
         let mut stack = Vec::new_in(Global);
         stack.push(want);
         while let Some(&t) = stack.last() {
@@ -4374,7 +4272,7 @@ fn four_locals_drop_in_reverse_order_when_run() {
         let ty = fixture_ok(ground.intern(t), "intern");
         let args = fixture_ok(ground.intern_list(&[ty]), "intern");
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         (args, built)
     };
@@ -4477,7 +4375,7 @@ fn a_match_through_a_reference_binds_by_reference() {
             let ty = fixture_ok(ground.intern(t), "intern");
             let args = fixture_ok(ground.intern_list(&[ty]), "intern");
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-            let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+            let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             (args, built)
         };
@@ -4706,7 +4604,7 @@ fn enum_glue_drops_the_live_variant() {
         let ty = fixture_ok(ground.intern(t), "intern");
         let args = fixture_ok(ground.intern_list(&[ty]), "intern");
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         emits(&built, &[]);
         (args, built)
@@ -4976,7 +4874,7 @@ fn g_drops(w: &TestWorld, b: &BodyBuf, root: ExprId, types: [PNode; 3]) -> Resul
             let ty = fixture_ok(ground.intern(t), "intern");
             let args = fixture_ok(ground.intern_list(&[ty]), "intern");
             let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-            let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+            let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
                 .unwrap_or_else(|e| panic!("{e}"));
             (args, built)
         };
@@ -5153,7 +5051,7 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
         let gg = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern G");
         let g_args = fixture_ok(ground.intern_list(&[gg]), "intern [G]");
         let mut subst = Subst { args: &[gg], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-        let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("G glue: {e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(&[(G_DROP, host_address::<extern "C" fn(*mut i32)>(host_g_drop))], &[(DROP_IN_PLACE, Some(g_args), &g_glue), (MAIN, None, &main)]);
@@ -5220,7 +5118,7 @@ fn a_match_by_value_refuses_drop_impl_enums_and_handles_wide_enums() {
         let gg = fixture_ok(ground.intern(PNode::Adt(ItemKey(9), List::EMPTY)), "intern G");
         let g_args = fixture_ok(ground.intern_list(&[gg]), "intern [G]");
         let mut subst = Subst { args: &[gg], ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
-        let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("G glue: {e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(&[(G_DROP, host_address::<extern "C" fn(*mut i32)>(host_g_drop))], &[(DROP_IN_PLACE, Some(g_args), &g_glue), (MAIN, None, &main)]);

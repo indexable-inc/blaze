@@ -1362,28 +1362,7 @@ mod tests {
 
     #[test]
     fn aggregate_keys_keep_the_constructor_and_erase_only_pointer_payloads() {
-        use crate::layout::{LayoutFacts, Missing, ValidRange};
         use blaze_typeck::AdtKind;
-        struct WithNonNull(World, ItemKey, G, [blaze_typeck::Field; 1]);
-        impl LayoutFacts for WithNonNull {
-            fn adt(&self, key: ItemKey) -> Option<blaze_typeck::Adt<'_>> {
-                let mut adt = self.0.adt(key)?;
-                if key == self.1 {
-                    adt.types = self.2.t.view();
-                    adt.fields = &self.3;
-                }
-                Some(adt)
-            }
-            fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-                self.0.repr(key)
-            }
-            fn discriminant(&self, key: ItemKey, v: u32) -> Result<Option<i128>, Missing> {
-                self.0.discriminant(key, v)
-            }
-            fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
-                self.0.valid_range(key)
-            }
-        }
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let mut world = World::default();
@@ -1396,7 +1375,8 @@ mod tests {
         let raw = def.n(PNode::Ptr(Mutbl::Not, param));
         let word = def.n(PNode::Uint(UintTy::Usize));
         let ty = require_ok(def.t.pattern(raw, word, 64, &[(1, u128::from(u64::MAX))]));
-        let world = WithNonNull(world, nn, def, [blaze_typeck::Field { name: blaze_typeck::Name(0), ty }]);
+        world.def_mut(nn).types = def.t;
+        world.def_mut(nn).fields = vec![blaze_typeck::Field { name: blaze_typeck::Name(0), ty }];
         let mut g = G::new();
         let error = g.n(PNode::Uint(UintTy::U32));
         let pairs = [UintTy::U8, UintTy::U64].map(|width| {

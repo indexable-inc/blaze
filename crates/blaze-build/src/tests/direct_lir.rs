@@ -5,7 +5,7 @@ use blaze_emit::opt::direct_isel::DirectIselOpts;
 
 use super::{
     Adts, Alloc, Arm, BinOp, BodyBuf, BodyView, Built, Expr, ExprId, FnSig, Global, I32, InferCtx, Instance,
-    List, Lit, MAIN, Needs, Outcome, PANIC_CONST, PNode, Pat, PatId, PortableTys, Stmt, StmtId, Subst, TestAdts,
+    List, Lit, MAIN, Needs, Outcome, PANIC_CONST, PNode, Pat, PatId, PortableTys, Stmt, StmtId, Subst, test_adts,
     TestWorld, UNIT, UintTy, build, guard, one,
 };
 use crate::lowering_counts::{reset, snapshot};
@@ -163,7 +163,7 @@ fn compare_with_owned_copies(
     let view = body.view(MAIN, root);
     let checked = check_source(world, &view);
     let Some(sig) = world.sig(MAIN) else { panic!("fixture signature") };
-    let adts = TestAdts { world, body };
+    let adts = test_adts(world, body);
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     reset();
@@ -237,7 +237,7 @@ fn stale_checked_calls_cannot_reach_verification_functions() {
     let checked = check_source(&world, &view);
     for mode in [blaze_typeck::FnMode::Spec, blaze_typeck::FnMode::Proof] {
         world.fns.0[1].fn_mode = mode;
-        let adts = TestAdts { world: &world, body: &body };
+        let adts = test_adts(&world, &body);
         let Some(sig) = world.sig(MAIN) else { panic!("caller signature") };
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
@@ -361,7 +361,7 @@ fn only_runtime_locals_and_calls_reach_air() {
     assert!(!facts.types.view().nodes().any(|ty| *ty == logical_ty));
 
     let Some(sig) = world.sig(MAIN) else { panic!("fixture signature") };
-    let adts = TestAdts { world: &world, body: &body };
+    let adts = test_adts(&world, &body);
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     let air = match crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global) {
@@ -490,7 +490,7 @@ fn cold_pair(world: &TestWorld, body: &BodyBuf, root: ExprId) -> (
     let view = body.view(MAIN, root);
     let checked = check_source(world, &view);
     let Some(sig) = world.sig(MAIN) else { panic!("fixture signature") };
-    let adts = TestAdts { world, body };
+    let adts = test_adts(world, body);
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     reset();

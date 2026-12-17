@@ -6,7 +6,7 @@
 
 use super::{
     Alloc, BodyBuf, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, InferCtx, MAIN, Needs, Outcome, PNode,
-    PortableTys, Stmt, String, Subst, TestAdts, TestWorld, UNIT, build_instance, g_lit, g_world, host_g_drop,
+    PortableTys, Stmt, String, Subst, test_adts, TestWorld, UNIT, build_instance, g_lit, g_world, host_g_drop,
     run_native_with,
 };
 
@@ -40,10 +40,10 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, g: PNode) -> Result<Vec<i3
         let Ok(tuple_ty) = ground.intern(PNode::Tuple(elems)) else { panic!("intern") };
         let Ok(tuple_args) = ground.intern_list(&[tuple_ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         let mut subst = Subst { args: &[tuple_ty], ground: &mut ground, scratch: Alloc::global() };
-        let tuple_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let tuple_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(

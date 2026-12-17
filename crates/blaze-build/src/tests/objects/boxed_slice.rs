@@ -32,7 +32,7 @@ use blaze_typeck::fixture::Bb;
 use blaze_typeck::{InferCtx, ItemKey, List, Needs, Outcome, PNode, PTy, PortableTys};
 
 use super::super::run_native_vt;
-use super::{FxAdts, LIVE, LOG, World, build, ground_of, logged, world};
+use super::{object_adts, LIVE, LOG, World, build, ground_of, logged, world};
 use crate::{Built, Subst};
 
 /// `fn mk_as() -> Box<[A]>`: the box is two words (data, length), an aggregate, returned
@@ -97,7 +97,7 @@ fn glues(w: &World, ground: &mut PortableTys<'static>, tys: &[PTy]) -> StdVec<(L
     for &t in tys {
         let Ok(args) = ground.intern_list(&[t]) else { panic!("the ground table is full") };
         let mut subst = Subst { args: &[t], ground: &mut *ground, scratch: Alloc::global() };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &FxAdts { w, lits: &[] }, Global)
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &object_adts(w, &[]), Global)
             .unwrap_or_else(|e| panic!("the glue at {t:?} failed: {e}"));
         super::super::emits(&built, &[]);
         out.push((args, built));

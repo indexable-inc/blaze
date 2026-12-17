@@ -9,102 +9,33 @@
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_typeck::fixture::Bb;
-use blaze_typeck::{Adt, Expr, ExprId, InferCtx, ItemKey, LangItem, Mutbl, Name, Needs, Outcome, PNode, PTy, PatId, PortableTys, UnOp};
+use blaze_typeck::{Expr, ExprId, InferCtx, ItemKey, LangItem, Mutbl, Name, Needs, Outcome, PNode, PTy, PortableTys, UnOp};
 
 use super::super::{Tables, run_native_vt};
 use super::{Global, World, ground_of, world};
-use crate::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
-use crate::vtable::{MethodDispatch, ObjectMethod, ObjectRead, ObjectSuper, ObjectTrait};
-use crate::{Abi, Adts, BuildError, Built, Instance, Intrinsic, Subst};
+use crate::test_fixtures::Fixture;
+use crate::vtable::{MethodDispatch, ObjectMethod, ObjectRead, ObjectSuper};
+use crate::{Abi, BuildError, Built, Subst};
 
-struct DerefAdts<'a> {
-    w: &'a World,
+fn deref_adts<'a>(
+    dw: &'a DerefWorld,
     lits: &'a [(ExprId, u128)],
-    deref_fn: ItemKey,
-    deref_mut_fn: ItemKey,
-    tracked_deref: bool,
-}
-
-impl LayoutFacts for DerefAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
-        Ok(ReprAttrs::RUST)
-    }
-
-    fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-        Ok(None)
-    }
-
-    fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
-        Ok(ValidRange::default())
-    }
-}
-
-impl Adts for DerefAdts<'_> {
-    fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
-        self.w.fx.adt_of(key)
-    }
-
-    fn overflow_checks(&self) -> crate::OverflowChecks {
-        crate::OverflowChecks::Off
-    }
-
-    fn ub_checks(&self) -> crate::UbChecks {
-        crate::UbChecks::Off
-    }
-
-    fn facts(&self) -> &dyn LayoutFacts {
-        self
-    }
-
-    fn int_lit(&self, _: ItemKey, expr: ExprId) -> Option<u128> {
-        self.lits.iter().find(|(e, _)| *e == expr).map(|&(_, v)| v)
-    }
-
-    fn int_pat(&self, _: ItemKey, _: PatId) -> Option<u128> {
-        None
-    }
-
-    fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
-        self.w.intrinsics.iter().find(|(k, _)| *k == item).map(|&(_, i)| i)
-    }
-
-    fn abi(&self, item: ItemKey) -> Option<Abi> {
-        self.w.fx.sig_of(item).map(|_| Abi::Rust)
-    }
-
-    fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        Ok(None)
-    }
-
-    fn deref_fn(&self, mutbl: Mutbl) -> Option<ItemKey> {
-        Some(match mutbl {
-            Mutbl::Not => self.deref_fn,
-            Mutbl::Mut => self.deref_mut_fn,
-        })
-    }
-
-    fn lang_fn(&self, name: &str) -> Option<ItemKey> {
-        (name == "drop_in_place").then_some(self.w.boxes.dip)
-    }
-
-    fn lang_adt(&self, item: LangItem) -> Option<ItemKey> {
-        (item == LangItem::OwnedBox).then_some(self.w.boxes.box_k)
-    }
-
-    fn object_trait(&self, t: ItemKey) -> Option<ObjectTrait<'_>> {
-        self.w.object_trait(t)
-    }
-
-    fn track_caller(&self, instance: Instance, _: &mut PortableTys<'_>) -> Result<Option<bool>, BuildError> {
-        if self.tracked_deref && instance.item == self.deref_fn {
-            Ok(Some(true))
-        } else {
-            Ok(Some(false))
-        }
+    tracked: bool,
+) -> super::ObjectFixture<'a, (ItemKey, ItemKey, bool)> {
+    Fixture {
+        abi: |f, item| f.data.0.fx.sig_of(item).map(|_| Abi::Rust),
+        deref_fn: |f, mutbl| {
+            let (deref, deref_mut, _) = f.data.2;
+            Some(match mutbl {
+                Mutbl::Not => deref,
+                Mutbl::Mut => deref_mut,
+            })
+        },
+        track_caller: |f, instance, _| {
+            let (deref, _, tracked) = f.data.2;
+            Ok(Some(tracked && instance.item == deref))
+        },
+        ..super::object_facts(&dw.w, lits, (dw.deref_fn, dw.deref_mut_fn, tracked))
     }
 }
 
@@ -223,7 +154,7 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
     };
     assert!(ichecked.diags.is_empty(), "diagnostics: {:?}", ichecked.diags);
     let Some(isig) = dw.w.fx.sig_of(dw.wrap_deref_impl) else { panic!("impl sig") };
-    let iadts = DerefAdts { w: &dw.w, lits: &[], deref_fn: dw.deref_fn, deref_mut_fn: dw.deref_mut_fn, tracked_deref: false };
+    let iadts = deref_adts(&dw, &[], false);
     let mut isubst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let impl_built: Built<Global> = match crate::build(&iview, &ichecked, &isig, &mut isubst, &iadts, Global) {
         Ok(value) => value,
@@ -239,7 +170,7 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let Some(sig) = dw.w.fx.sig_of(dw.w.main) else { panic!("main sig") };
-    let adts = DerefAdts { w: &dw.w, lits: &lits, deref_fn: dw.deref_fn, deref_mut_fn: dw.deref_mut_fn, tracked_deref: false };
+    let adts = deref_adts(&dw, &lits, false);
 
     let mut rsubst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let reads_before = with alloc = Alloc::global() {
@@ -281,7 +212,7 @@ fn dyn_deref_dispatches_via_vtable_and_records_object_read() {
     let dummy = dw.w.boxes.get;
     let Some((_, _, methods)) = dw.w.traits.iter_mut().find(|(k, _, _)| *k == dw.deref_tr) else { panic!("Deref") };
     methods.insert(0, ObjectMethod { item: dummy, dispatch: MethodDispatch::Direct });
-    let adts_after = DerefAdts { w: &dw.w, lits: &lits, deref_fn: dw.deref_fn, deref_mut_fn: dw.deref_mut_fn, tracked_deref: false };
+    let adts_after = deref_adts(&dw, &lits, false);
     let mut rsubst2 = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     let reads_after = with alloc = Alloc::global() {
         let reads = match crate::object_reads(&view, &checked, &mut rsubst2, &adts_after) {
@@ -313,7 +244,7 @@ fn tracked_dyn_deref_slot_is_refused() {
         panic!("the check of main failed");
     };
     let Some(sig) = dw.w.fx.sig_of(dw.w.main) else { panic!("main sig") };
-    let adts = DerefAdts { w: &dw.w, lits: &lits, deref_fn: dw.deref_fn, deref_mut_fn: dw.deref_mut_fn, tracked_deref: true };
+    let adts = deref_adts(&dw, &lits, true);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
     match crate::build(&view, &checked, &sig, &mut subst, &adts, Global) {
         Err(BuildError::TrackCaller { item, .. }) => assert_eq!(item, dw.deref_fn),

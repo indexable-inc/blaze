@@ -22,7 +22,7 @@
 use super::super::{
     Alloc, Arm, BinOp, BindAnn, BodyBuf, Built, CtorKind, DROPPED, DROP_IN_PLACE, Expr, ExprId, FieldInit,
     FieldPat, G_DROP, Global, InferCtx, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PatId,
-    PortableTys, Stmt, Subst, T, TestAdts, TestWorld, build_instance, calls_of, fixture_ok, g_lit, host_g_drop,
+    PortableTys, Stmt, Subst, T, test_adts, TestWorld, build_instance, calls_of, fixture_ok, g_lit, host_g_drop,
     run_native_with,
 };
 use super::{
@@ -760,7 +760,7 @@ fn a_temporary_box_scrutinee_negative_controls_and_unwind() {
         assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
         let Some(sig) = uw.sig(MAIN) else { panic!("a signature") };
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-        let main = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &uw, body: &b }, Global)
+        let main = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&uw, &b), Global)
             .unwrap_or_else(|e| panic!("the build of main: {e}"));
         blaze_lir::verify(main.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
         let pg = fixture_ok(ground.intern(PNode::Adt(P, List::EMPTY)), "intern");

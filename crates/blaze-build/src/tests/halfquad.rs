@@ -5,7 +5,7 @@
 
 use super::{
     Alloc, BodyBuf, Built, Expr, ExprId, Global, InferCtx, ItemKey, Lit, MAIN, Needs, Outcome, PNode, PTy,
-    PortableTys, Subst, TestAdts, TestWorld, Ty, own_sig, vec_of,
+    PortableTys, Subst, test_adts, TestWorld, Ty, own_sig, vec_of,
 };
 
 use crate::cabi::{ArgLoc, Class, Ext, Place, Platform, RetLoc, assign, class_of, ret};
@@ -30,7 +30,7 @@ fn built_unemitted(world: &TestWorld, body: &BodyBuf, owner: ItemKey, root: Expr
     let Some(sig) = world.sig(owner) else { panic!("a signature for the owner") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world, body }, Global).unwrap_or_else(|error| panic!("the build failed: {error}"));
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(world, body), Global).unwrap_or_else(|error| panic!("the build failed: {error}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|error| panic!("does not verify: {error}\n{}", blaze_lir::print(built.func.view())));
     built
 }

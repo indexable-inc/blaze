@@ -29,8 +29,8 @@ description: "Load before changing the front end, optimizer, LIR, codegen, linke
    non-test caller reachable from its real production entry point (rule 102).
 4. **Lossless Union Errors & Cold Trails.** Propagate structured causes as `ErrA | ErrB` via
    `?`. Attach context with `expr? with (k: v)` on the cold `TrailId` carried by
-   `Conv::BlazeResult`, leaving the static error type unchanged. Never use `map_err(|_| ...)` or
-   swallow a failed check with `.ok()` or `continue`.
+   `Conv::BlazeResult`, leaving the static error type unchanged. Never discard a payload with
+   `map_err` or swallow a failed check with `.ok()` or `continue`.
 
 ## no-rustc (rule 1)
 
@@ -339,18 +339,18 @@ See [docs/plan/design/bottom.md](../../../docs/plan/design/bottom.md).
 
 ## findings-are-records (rule 81)
 
-A lint finding is a record keyed like the check it comes from (the body's key, the pass and its
-version, and what the pass read beyond the body), so a finding is computed once and found again by
-key. It holds no level and no file position: its range is relative to its item
-(`item-relative-positions`), so changing a level or moving an item changes no key. Passes run in
-three classes: a pass with any lint at deny or above runs before the answer, so a gate never passes
-unchecked; advice runs right after the answer; expensive analyses (workspace folds, test strength,
-duplicates across crates) run in the background on the command's snapshot, are cancelled by a newer
-command and are never started by a file change (`act-on-snapshots`). Every reply says what is still
-pending. A project that is plain Rust adopts blaze's checks one step at a time (`step = "rust" |
-"suggest" | "edition" | "strict"` in `[workspace.metadata.blaze.lints]`), and `blaze::suggest` says
-where a blaze feature or a tighter type would pay. The lints are rebuilt this way on the new item
-layer, a short list first (docs/plan/design/bottom.md, "Diagnostics and lints"; end-state.md, D164).
+**Run semantic lints on typed ZIR/AIR.** Scan tokens only for lexical and syntax hygiene.
+Hand-rolled scanners misread nested closures, `|>`, `r#ident` and attributes. Tokens cannot tell
+whether `map_err` converts between unit errors or discards an `AllocFailure` payload.
+
+Cache each finding by body key, pass, version and inputs read beyond the body. Omit lint levels
+and use `item-relative-positions` so level changes and item moves leave keys unchanged.
+Run passes with any lint at deny or above before answering, advice immediately after. Run costly
+checks in the background on the command snapshot. New commands cancel them. File changes never
+start them (`act-on-snapshots`). Report pending work in every reply. Plain Rust adopts checks via
+`step = "rust" | "suggest" | "edition" | "strict"` in `[workspace.metadata.blaze.lints]`.
+`blaze::suggest` recommends blaze features or tighter types. Start with a few lints on the item
+layer (docs/plan/design/bottom.md, "Diagnostics and lints", end-state.md, D164).
 
 ## alarm-on-any-compile-failure (rule 90)
 

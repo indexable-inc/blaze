@@ -10,7 +10,7 @@ use super::{
 };
 #[cfg(target_arch = "aarch64")]
 use super::{
-    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, TestAdts, host_address, host_g_drop,
+    DROPPED, DROP_IN_PLACE, G_DROP, InferCtx, Needs, Outcome, Subst, test_adts, host_address, host_g_drop,
     run_native_with,
 };
 
@@ -72,10 +72,10 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, mb: &BodyBuf, mroot: ExprI
         let Ok(pty) = ground.intern(PNode::Adt(P, List::EMPTY)) else { panic!("intern") };
         let Ok(p_args) = ground.intern_list(&[pty]) else { panic!("intern") };
         let mut subst = Subst { args: &[gty], ground: &mut ground, scratch: Alloc::global() };
-        let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let g_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         let mut subst = Subst { args: &[pty], ground: &mut ground, scratch: Alloc::global() };
-        let p_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let p_glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(

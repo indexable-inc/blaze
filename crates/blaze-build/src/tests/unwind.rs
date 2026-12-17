@@ -10,7 +10,7 @@
 //! a scope's variables drop "in reverse order of declaration".
 
 use super::{
-    Alloc, BodyBuf, Global, InferCtx, MAIN, Needs, Outcome, PortableTys, SU32, Stmt, String, Subst, TestAdts,
+    Alloc, BodyBuf, Global, InferCtx, MAIN, Needs, Outcome, PortableTys, SU32, Stmt, String, Subst, test_adts,
     TestWorld, U32, UNIT, USIZE, format, g_lit, g_world,
 };
 
@@ -43,7 +43,7 @@ fn two_locals_and_a_call(panic: crate::Panic) -> String {
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("the build failed: {e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     blaze_lir::print(built.func.view())
@@ -153,7 +153,7 @@ fn an_index_out_of_range_drops_the_live_values_when_it_unwinds() {
     let Some(sig) = w.sig(MAIN) else { panic!("a signature") };
     let mut ground = PortableTys::new_in(Alloc::global());
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
-    let built = crate::build(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &b }, Global)
+    let built = crate::build(&view, &checked, &sig, &mut subst, &test_adts(&w, &b), Global)
         .unwrap_or_else(|e| panic!("the build failed: {e}"));
     blaze_lir::verify(built.func.view()).unwrap_or_else(|e| panic!("does not verify: {e}"));
     let text = blaze_lir::print(built.func.view());

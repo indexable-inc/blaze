@@ -148,7 +148,7 @@ fn a_nested_projection_is_normalized_inside_out() {
     assert_eq!(one(&built, &[Val::Int(201)]), 201);
     let Ok(u8_g) = g.intern(U8) else { panic!("a type interns") };
     let s = w.ty(outer);
-    let Ok(normalized) = crate::ground(w.types.view(), s, &[wrap_g], &mut g, Alloc::global(), &w) else {
+    let Ok(normalized) = crate::ground(w.types.view(), s, &[wrap_g], &mut g, Alloc::global(), &super::world_facts(&w, ())) else {
         panic!("normalizes");
     };
     assert_eq!(normalized, u8_g);
@@ -189,11 +189,12 @@ fn an_instance_key_covers_what_its_projections_normalize_to() {
         let Ok(wrap_g) = g.intern(PNode::Adt(WRAP, List::EMPTY)) else { panic!("a type interns") };
         let Ok(args) = g.intern_list(&[wrap_g]) else { panic!("a list interns") };
         let Ok(plain) = crate::instance_key(code, args, g.view(), Alloc::global()) else { panic!("a key") };
-        let Ok(normalized) = crate::instance_key_normalized(code, args, w.types.view(), &mut g, &w, Alloc::global())
+        let facts = super::world_facts(&w, ());
+        let Ok(normalized) = crate::instance_key_normalized(code, args, w.types.view(), &mut g, &facts, Alloc::global())
         else {
             panic!("a key");
         };
-        let Ok(none) = crate::instance_key_normalized(code, args, PTys::EMPTY, &mut g, &w, Alloc::global()) else {
+        let Ok(none) = crate::instance_key_normalized(code, args, PTys::EMPTY, &mut g, &facts, Alloc::global()) else {
             panic!("a key");
         };
         assert_eq!(none, plain, "no projection: the plain key");

@@ -6,7 +6,7 @@
 use super::{
     Arm, BinOp, BindAnn, BodyBuf, Built, CtorKind, DROPPED, DROP_IN_PLACE, Expr, ExprId, G_DROP, Global, I32,
     InferCtx, IntTy, ItemKey, List, MAIN, Mutbl, Name, Needs, Outcome, PNode, Pat, PatId, PortableTys, Stmt, Subst,
-    TestAdts, TestWorld, build_instance, g_lit, g_world, host_address, host_g_drop, run_native_with,
+    test_adts, TestWorld, build_instance, g_lit, g_world, host_address, host_g_drop, run_native_with,
 };
 
 /// `ref name`.
@@ -70,7 +70,7 @@ fn run_with_g_glues(
         let Ok(ty) = ground.intern(t) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground, scratch: heap };
-        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: w, body: &gb }, Global)
+        let built = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         let _ = built_glues.push((args, built));
     }

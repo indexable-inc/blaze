@@ -1409,60 +1409,14 @@ mod tests {
         SwitchCase, Unwind,
     };
     use blaze_own::{Alloc, DropWith, LinearGuard};
-    use blaze_typeck::{Adt, IntTy, ItemKey, PNode, PTy, PortableTys as GroundTys};
+    use blaze_typeck::{IntTy, PNode, PortableTys as GroundTys};
 
     use super::{LinearObligation, LinearViolation, ObligationKind, analyze_with_coroutine, live_unresolved_drop};
     use crate::instance::PtyMap;
-    use crate::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
+    use crate::layout::{LayoutCx, Layouts};
     use crate::lower_lir::{DropState, StageBError};
-    use crate::{Adts, BuildError, OverflowChecks, UbChecks};
-
-    // The primitive AIR fixture has no ADT layout queries.
-    struct TestAdts;
-
-    impl Adts for TestAdts {
-        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
-            None
-        }
-
-        fn facts(&self) -> &dyn LayoutFacts {
-            self
-        }
-
-        fn overflow_checks(&self) -> OverflowChecks {
-            OverflowChecks::Off
-        }
-
-        fn ub_checks(&self) -> UbChecks {
-            UbChecks::Off
-        }
-
-        fn drop_impl(
-            &self,
-            _: PTy,
-            _: &mut GroundTys<'_>,
-        ) -> Result<Option<ItemKey>, BuildError> {
-            Ok(None)
-        }
-    }
-
-    impl LayoutFacts for TestAdts {
-        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
-            None
-        }
-
-        fn repr(&self, item: ItemKey) -> Result<ReprAttrs, Missing> {
-            Err(Missing { item })
-        }
-
-        fn discriminant(&self, item: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
-            Err(Missing { item })
-        }
-
-        fn valid_range(&self, item: ItemKey) -> Result<ValidRange, Missing> {
-            Err(Missing { item })
-        }
-    }
+    use crate::test_fixtures::Fixture;
+    use crate::BuildError;
 
     fn add_local(body: &mut AirBodyBuilder, ty: AirTy, kind: LocalKind) -> PlaceId
     using alloc: Alloc<'_> {
@@ -1558,7 +1512,7 @@ mod tests {
                 Err(error) => panic!("allocator move analysis failed: {error:?}"),
             };
             assert_eq!(missing, (drop_state != DropState::Uninit).then_some(glue));
-            let adts = TestAdts;
+            let adts = Fixture::missing(());
             let mut ground = GroundTys::new_in(alloc);
             let int = match ground.intern(PNode::Int(IntTy::I32)) {
                 Ok(int) => int,
@@ -1628,7 +1582,7 @@ mod tests {
     fn contextual_drop_rejects_a_different_binding_before_elision() -> Result<(), BuildError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let adts = TestAdts;
+            let adts = Fixture::missing(());
             let mut ground = GroundTys::new_in(alloc);
             let i32_ty = ground.intern(PNode::Int(IntTy::I32)).map_err(BuildError::Erasure)?;
             for is_bump_alloc in [false, true] {
@@ -1689,7 +1643,7 @@ mod tests {
             add_block(&mut body, &[StmtKind::Cancelled]);
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let Ok(body) = body.verify() else { panic!("invalid cancellation fixture") };
-            let adts = TestAdts;
+            let adts = Fixture::missing(());
             let mut ground = GroundTys::new_in(alloc);
             let int = ground.intern(PNode::Int(IntTy::I32)).map_err(BuildError::Erasure)?;
             let mut layout_cx = LayoutCx { ground: &mut ground, facts: &adts, scratch: alloc };
@@ -1710,7 +1664,7 @@ mod tests {
     fn contextual_receiver_requires_all_fields() -> Result<(), BuildError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let adts = TestAdts;
+            let adts = Fixture::missing(());
             let mut ground = GroundTys::new_in(alloc);
             let i32_ty = ground.intern(PNode::Int(IntTy::I32)).map_err(BuildError::Erasure)?;
             let elems = ground.intern_list(&[i32_ty, i32_ty]).map_err(BuildError::Erasure)?;

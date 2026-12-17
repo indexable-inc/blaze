@@ -254,14 +254,14 @@ agent runs it), `debugging` says how a cause is found from the profile, and `run
 
 ## Which test, and how many
 
-Write few tests, each where it pays:
+Write few tests. For cross-layer changes, start with `failing-e2e-first` and follow the
+cost order in `sharpen-your-tools`.
 
 - **Hard-to-verify logic behind a stable interface** (billing math, durability ordering, data
   deletion, a key's coverage, a codec): a unit or property test beside the code. If the
   signature is still moving, don't write one yet; prove it end to end and come back.
-- **Concurrent, durable, crash-recovering, billing or data-deleting code**: a deterministic
-  simulation test (DST), below. This is the requirement of `dst-not-review`, not an option. A
-  Lean proof is extra evidence on top of the DST and never replaces it.
+- **Concurrent, durable, crash-recovering, billing or data-deleting code** requires a DST
+  (`dst-not-review`). Lean proofs supplement it.
 - **A bug found in a real crate**: that crate's own tests under `blaze test`
   (`verify-on-real-projects`); an edit-loop bug: a step in the edit harness
   ([docs/harness.md](../../../docs/harness.md#adding-a-test)).
@@ -269,8 +269,8 @@ Write few tests, each where it pays:
   test that runs in seconds, named for the property it breaks. That one is always allowed.
 - **Parsers of hostile bytes**: fuzzing (`crates/blaze-fuzz`).
 
-Test stable contracts. Start cross-layer changes with `failing-e2e-first` and follow the
-cost order in `sharpen-your-tools`.
+Share **one canonical test fixture per trait per crate**. Vary inputs and behaviour through
+the fixture. Copies of `impl Trait for LocalMock` across modules silently drift as the trait evolves.
 
 ## Property tests and simulations: `blaze-sim`
 

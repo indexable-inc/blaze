@@ -3,7 +3,7 @@
 
 use super::{
     Alloc, Arm, BinOp, BodyBuf, DROPPED, DROP_IN_PLACE, Edition, Expr, ExprId, G_DROP, Global, I32, InferCtx,
-    ItemKey, List, MAIN, Mutbl, Needs, Outcome, PNode, Pat, PatId, PortableTys, Scrut, Stmt, Subst, TestAdts,
+    ItemKey, List, MAIN, Mutbl, Needs, Outcome, PNode, Pat, PatId, PortableTys, Scrut, Stmt, Subst, test_adts,
     TestWorld, UNIT, Val, build, build_instance, g_drops, g_lit, g_world, host_address, host_g_drop, match_world,
     one, run_native_with, scrut_value, variant_pat,
 };
@@ -168,7 +168,7 @@ fn borrowed_temporaries_drop_at_their_statements_end_in_reverse() {
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
@@ -322,7 +322,7 @@ fn temporaries_drop_where_their_scope_ends_extended_ones_at_the_block_end_flagge
         let Ok(ty) = ground.intern(g) else { panic!("intern") };
         let Ok(args) = ground.intern_list(&[ty]) else { panic!("intern") };
         let mut subst = Subst { args: &[ty], ground: &mut ground, scratch: Alloc::global() };
-        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &TestAdts { world: &w, body: &gb }, Global)
+        let glue = crate::build_drop_glue(&view, &checked, &sig, &mut subst, &test_adts(&w, &gb), Global)
             .unwrap_or_else(|e| panic!("{e}"));
         DROPPED.with(|d| d.borrow_mut().clear());
         run_native_with(
