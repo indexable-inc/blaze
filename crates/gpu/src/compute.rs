@@ -28,7 +28,7 @@ impl Grid {
     /// A zero workgroup axis is retained for launch validation to reject.
     #[inline]
     pub const fn cover(n: u32, threads: u32) -> Self {
-        let groups_x = if threads == 0 { 0 } else { n.div_ceil(threads) };
+        let groups_x = if threads == 0 { 0 } else { crate::ceil_div(n, threads) };
         Self {
             groups: uvec3(groups_x, 1, 1),
             threads: uvec3(threads, 1, 1),
@@ -39,8 +39,8 @@ impl Grid {
     /// A zero workgroup axis is retained for launch validation to reject.
     #[inline]
     pub const fn cover_2d(w: u32, h: u32, threads: UVec2) -> Self {
-        let gx = if threads.x == 0 { 0 } else { w.div_ceil(threads.x) };
-        let gy = if threads.y == 0 { 0 } else { h.div_ceil(threads.y) };
+        let gx = if threads.x == 0 { 0 } else { crate::ceil_div(w, threads.x) };
+        let gy = if threads.y == 0 { 0 } else { crate::ceil_div(h, threads.y) };
         Self {
             groups: uvec3(gx, gy, 1),
             threads: uvec3(threads.x, threads.y, 1),

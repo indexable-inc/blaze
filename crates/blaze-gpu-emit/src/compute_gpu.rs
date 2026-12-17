@@ -112,7 +112,7 @@ impl GpuTileConfig {
     // Reject schedules where the padded lanes would wrap back to index zero.
     fn grid_fits(self, op: ComputeOp) -> bool {
         let fits = |extent: u32, lanes: u32| {
-            lanes != 0 && u64::from(extent.div_ceil(lanes)) * u64::from(lanes) <= (1u64 << 32)
+            lanes != 0 && u64::from(ceil_div!(extent, lanes)) * u64::from(lanes) <= (1u64 << 32)
         };
         if let ComputeOp::MatMul { m, n, .. } = op {
             return fits(m, self.tile_m.min(16)) && fits(n, self.tile_n.min(16));
@@ -556,8 +556,8 @@ pub fn msl_dispatch_grid_for_target(
                 let (bm, bn, nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m, n);
                 return (
                     [
-                        u32_to_usize(n).div_ceil(u32_to_usize(bn)),
-                        u32_to_usize(m).div_ceil(u32_to_usize(bm)),
+                        ceil_div!(u32_to_usize(n), u32_to_usize(bn)),
+                        ceil_div!(u32_to_usize(m), u32_to_usize(bm)),
                         1,
                     ],
                     [u32_to_usize(nsg * 32), 1, 1],
@@ -572,11 +572,11 @@ pub fn msl_dispatch_grid_for_target(
                 if let Some(plan) = zero_sram_fa3_plan(resolved, seq_len, head_dim, causal) {
                     let bq_tg = u32_to_usize(plan.bq_sg * plan.nsg);
                     return (
-                        [u32_to_usize(seq_len).div_ceil(bq_tg), batch.max(1), 1],
+                        [ceil_div!(u32_to_usize(seq_len), bq_tg), batch.max(1), 1],
                         [u32_to_usize(plan.nsg * 32), 1, 1],
                     );
                 }
-                return ([u32_to_usize(seq_len).div_ceil(32), batch.max(1), 1], [128, 1, 1]);
+                return ([ceil_div!(u32_to_usize(seq_len), 32), batch.max(1), 1], [128, 1, 1]);
             }
             ComputeOp::Input { .. } | ComputeOp::Map { .. } | ComputeOp::Reduce { .. }
             | ComputeOp::Softmax { .. } | ComputeOp::FusedMapReduce { .. }
@@ -597,7 +597,7 @@ pub fn msl_dispatch_grid_for_target(
             } else {
                 let tm = u32_to_usize(tile.tile_m.min(16));
                 let tn = u32_to_usize(tile.tile_n.min(16));
-                ([u32_to_usize(n).div_ceil(tn), u32_to_usize(m).div_ceil(tm), 1], [tn, tm, 1])
+                ([ceil_div!(u32_to_usize(n), tn), ceil_div!(u32_to_usize(m), tm), 1], [tn, tm, 1])
             }
         }
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
@@ -605,27 +605,27 @@ pub fn msl_dispatch_grid_for_target(
                 return ([0, 0, 0], [1, 1, 1]);
             }
             if use_simd_flash_attention(head_dim) {
-                ([u32_to_usize(seq_len).div_ceil(4), 1, 1], [128, 1, 1])
+                ([ceil_div!(u32_to_usize(seq_len), 4), 1, 1], [128, 1, 1])
             } else {
                 let tg = u32_to_usize(tile.tile_m.min(64));
-                ([u32_to_usize(seq_len).div_ceil(tg), 1, 1], [tg, 1, 1])
+                ([ceil_div!(u32_to_usize(seq_len), tg), 1, 1], [tg, 1, 1])
             }
         }
         ComputeOp::FusedMapReduce { .. } | ComputeOp::Reduce { .. } => {
             let Ok(rows) = usize::try_from(out_node.shape.elem_count()) else {
                 return ([0, 0, 0], [1, 1, 1]);
             };
-            ([rows.div_ceil(64), 1, 1], [64, 1, 1])
+            ([ceil_div!(rows, 64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Softmax { axis, rows, cols, .. } => {
             let slices = if out_node.shape.rank == 2 && axis == 0 { cols } else { rows };
-            ([u32_to_usize(slices).div_ceil(64), 1, 1], [64, 1, 1])
+            ([ceil_div!(u32_to_usize(slices), 64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Map { .. } | ComputeOp::Input { .. } | ComputeOp::Worklist { .. } => {
             let Ok(elems) = usize::try_from(out_node.shape.elem_count()) else {
                 return ([0, 0, 0], [1, 1, 1]);
             };
-            ([elems.div_ceil(64), 1, 1], [64, 1, 1])
+            ([ceil_div!(elems, 64), 1, 1], [64, 1, 1])
         }
         ComputeOp::Fft2d { width, height, .. } => {
             let tg_threads = u32_to_usize(width.max(height).clamp(1, 256));
@@ -637,7 +637,7 @@ pub fn msl_dispatch_grid_for_target(
         }
         ComputeOp::Stencil2d { width, height, .. }
         | ComputeOp::FusedMapStencil { width, height, .. } => {
-            ([u32_to_usize(width).div_ceil(16), u32_to_usize(height).div_ceil(16), 1], [16, 16, 1])
+            ([ceil_div!(u32_to_usize(width), 16), ceil_div!(u32_to_usize(height), 16), 1], [16, 16, 1])
         }
     }
 }
@@ -804,8 +804,8 @@ fn emit_compute_msl41_matmul<W: Write>(
     writeln!(out, "    const uint M = {m}u;")?;
     writeln!(out, "    const uint N = {n}u;")?;
     writeln!(out, "    const uint K = {k}u;")?;
-    writeln!(out, "    uint tiles_n = {}u;", n.div_ceil(bn))?;
-    writeln!(out, "    uint tiles_m = {}u;", m.div_ceil(bm))?;
+    writeln!(out, "    uint tiles_n = {}u;", ceil_div!(n, bn))?;
+    writeln!(out, "    uint tiles_m = {}u;", ceil_div!(m, bm))?;
     writeln!(out, "    uint linear = tg_id.y * tiles_n + tg_id.x;")?;
     writeln!(out, "    uint group_m = SWIZZLE_M;")?;
     writeln!(out, "    uint group_size = group_m * tiles_n;")?;

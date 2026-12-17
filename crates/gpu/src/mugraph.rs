@@ -392,7 +392,7 @@ impl MuGraph {
                     let k = self.shapes[lhs.index()].cols;
                     let padded = |n: u32, tile: u32| {
                         let tile = tile.max(1);
-                        u64::from(n.div_ceil(tile)) * u64::from(tile)
+                        u64::from(crate::ceil_div(n, tile)) * u64::from(tile)
                     };
                     padded(shape.rows, target.matrix_tile_m)
                         .saturating_mul(padded(shape.cols, target.matrix_tile_n))

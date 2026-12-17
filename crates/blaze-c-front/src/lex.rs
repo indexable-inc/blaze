@@ -35,7 +35,7 @@ impl TokenFlags {
     /// Numeric literal contains C23 digit separators (`'`).
     pub const HAS_DIGIT_SEP: TokenFlags = TokenFlags(1 << 5);
     /// An unterminated comment or literal, even in a discarded macro argument.
-    pub(crate) const INCOMPLETE: TokenFlags = TokenFlags(1 << 6);
+    pub(super) const INCOMPLETE: TokenFlags = TokenFlags(1 << 6);
 
     #[inline]
     pub const fn contains(self, flag: TokenFlags) -> bool {
@@ -581,7 +581,7 @@ impl<'src> Lexer<'src> {
     fn skip_ws_and_comments(&mut self) -> Result<bool, RawToken> {
         // SourceMap enforces this bound, but callers can also lex a raw slice.
         // Use the reserved offset to report the error once, then return EOF.
-        if self.src.len() > crate::source::MAX_SOURCE_BYTES as usize {
+        if self.src.len() > super::source::MAX_SOURCE_BYTES as usize {
             if self.pos == u32::MAX {
                 return Err(RawToken { start: self.pos, len: 0, kind: TokenKind::Eof, flags: TokenFlags::NONE });
             }
@@ -1139,21 +1139,21 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
 
 /// A preprocessing integer uses intmax_t/uintmax_t, even on ILP32. Only the
 /// parser selects a narrower candidate according to the radix and suffix.
-pub(crate) struct IntegerLiteral {
-    pub(crate) bits: u64,
-    pub(crate) unsigned: bool,
+pub(super) struct IntegerLiteral {
+    pub(super) bits: u64,
+    pub(super) unsigned: bool,
     radix: u32,
     longs: u8,
     bit_precise: bool,
 }
 
-pub(crate) fn needs_wide_int(bits: u64, unsigned: bool) -> bool {
+pub(super) fn needs_wide_int(bits: u64, unsigned: bool) -> bool {
     let max_narrow = if unsigned { u32::MAX as u64 } else { i32::MAX as u64 };
     bits > max_narrow
 }
 
 impl IntegerLiteral {
-    pub(crate) fn ordinary_type(&self, long_is_64: bool) -> Option<(bool, bool)> {
+    pub(super) fn ordinary_type(&self, long_is_64: bool) -> Option<(bool, bool)> {
         // ExprIntLit represents only the ordinary 32- and 64-bit candidates.
         if self.bit_precise {
             return None;
@@ -1165,7 +1165,7 @@ impl IntegerLiteral {
     }
 }
 
-pub(crate) fn dialect_integer(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<IntegerLiteral> {
+pub(super) fn dialect_integer(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<IntegerLiteral> {
     if lang == Lang::C && !dialect.is_c23() && bytes.contains(&b'\'') {
         return None;
     }
@@ -1290,7 +1290,7 @@ pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
     parse_target_char_literal(bytes, false, IntKind::UInt)
 }
 
-pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: IntKind) -> Option<i64> {
+pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: IntKind) -> Option<i64> {
     let start_quote = bytes.iter().position(|&b| b == b'\'')?;
     let prefix = bytes.get(..start_quote)?;
     let escape_max = match prefix {
@@ -1461,12 +1461,12 @@ fn character_escape_width_and_plain_char_promotion() {
 }
 
 #[inline]
-pub(crate) const fn is_ident_start(b: u8) -> bool {
+pub(super) const fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
 }
 
 #[inline]
-pub(crate) const fn is_ident_continue(b: u8) -> bool {
+pub(super) const fn is_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 

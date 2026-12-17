@@ -683,7 +683,8 @@ impl CuteLayout {
         let width = (self.swizzle.base as u32).saturating_add(self.swizzle.bits as u32);
         if width < usize::BITS {
             let block = 1usize << width;
-            base_span.div_ceil(block).checked_mul(block)
+            let blocks = base_span / block + if base_span % block == 0 { 0 } else { 1 };
+            blocks.checked_mul(block)
         } else {
             // XOR with right-shifted bits cannot raise the highest occupied bit.
             base_span.checked_next_power_of_two()
@@ -1074,7 +1075,7 @@ impl CuteLayout {
 
         let target = u64::from(cotarget);
         if curr_stride < target {
-            let tail = target.div_ceil(curr_stride);
+            let tail = target / curr_stride + u64::from(target % curr_stride != 0);
             let tail_u32 = u32::try_from(tail).map_err(|_| LayoutAlgebraError::Overflow)?;
             let stride_u32 = u32::try_from(curr_stride).map_err(|_| LayoutAlgebraError::Overflow)?;
             push_mode(&mut out, &mut out_len, Mode { shape: tail_u32, stride: stride_u32 })?;
@@ -1286,13 +1287,13 @@ impl CuteLayout {
     /// AVX2, 16 for AVX-512 / SVE).
     ///
     /// Mode order: `(simd_width : 1, fields : simd_width, blocks : fields * simd_width)` where
-    /// `blocks = count.div_ceil(simd_width)`. Consecutive lanes of the same field are stride-1
+    /// `blocks = ceil(count / simd_width)`. Consecutive lanes of the same field are stride-1
     /// contiguous for single-instruction vector loads/stores.
     pub fn aosoa(count: u32, fields: u32, simd_width: u32) -> Result<Self, LayoutAlgebraError> {
         if count == 0 || fields == 0 || simd_width == 0 {
             return Err(LayoutAlgebraError::ZeroShape);
         }
-        let blocks = count.div_ceil(simd_width);
+        let blocks = crate::ceil_div(count, simd_width);
         let block_stride = fields.checked_mul(simd_width).ok_or(LayoutAlgebraError::Overflow)?;
         let mut layout = Self::new(&[
             Mode { shape: simd_width, stride: 1 },

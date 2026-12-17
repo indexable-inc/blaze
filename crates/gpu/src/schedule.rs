@@ -529,7 +529,8 @@ impl StagedBuf {
         if align == 0 {
             return u64::MAX;
         }
-        start.div_ceil(align).saturating_mul(align).saturating_add(self.footprint_bytes())
+        let blocks = start / align + if start % align == 0 { 0 } else { 1 };
+        blocks.saturating_mul(align).saturating_add(self.footprint_bytes())
     }
 }
 
@@ -1024,12 +1025,9 @@ impl LateConfig {
                     Swizzle::NONE
                 }
             });
-        let producer_warpgroups = if synth.producer_warps == 0 {
-            0
-        } else {
-            synth.producer_warps.div_ceil(4)
-        };
-        let consumer_warpgroups = synth.consumer_warps.div_ceil(4).max(1);
+        let warpgroups = |warps: u8| warps / 4 + u8::from(warps % 4 != 0);
+        let producer_warpgroups = warpgroups(synth.producer_warps);
+        let consumer_warpgroups = warpgroups(synth.consumer_warps).max(1);
         Self {
             tile_m: synth.tile_m,
             tile_n: synth.tile_n,

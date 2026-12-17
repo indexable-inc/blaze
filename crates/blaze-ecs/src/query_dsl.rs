@@ -4444,7 +4444,8 @@ using alloc: Alloc<'_> {
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "flat scratch buffers avoid intermediate heap structs")]
+// flat scratch buffers avoid intermediate heap structs
+#[allow(clippy::too_many_arguments)]
 fn eval_bind_pair_step(
     world: &World<'_>,
     subject: Entity,

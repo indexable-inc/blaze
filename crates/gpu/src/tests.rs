@@ -226,7 +226,7 @@ fn integer_vectors_convert_and_clamp() {
     let r = ivec4(1, 2, 3, 4);
     assert_eq!((r.xy(), r.zw(), r.xy().yx()), (ivec2(1, 2), ivec2(3, 4), ivec2(2, 1)));
     assert_eq!(vec2(1.0, 2.0).extend(3.0).extend(4.0), vec4(1.0, 2.0, 3.0, 4.0));
-    assert_eq!(size_of::<IVec4>(), 16);
+    assert_eq!(core::mem::size_of::<IVec4>(), 16);
 }
 
 #[repr(C)]

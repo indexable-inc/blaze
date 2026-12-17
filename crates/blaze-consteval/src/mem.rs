@@ -11,6 +11,7 @@
 use core::alloc::Allocator;
 
 use blaze_build::InstanceKey;
+use blaze_ids::bits::words_for;
 use blaze_own::Vec;
 use blaze_typeck::{ItemKey, PTy};
 
@@ -201,7 +202,7 @@ impl<A: Allocator + Clone> Memory<A> {
     /// Called after `bytes` has checked that this is a live allocation.
     pub(crate) fn init_mask<B: Allocator>(&self, id: AllocId, alloc: B) -> Vec<u64, B> {
         let a = &self.allocs[id.0 as usize];
-        let mut mask = Vec::from_elem_in(0u64, a.len.div_ceil(64) as usize, alloc);
+        let mut mask = Vec::from_elem_in(0u64, words_for(a.len as usize), alloc);
         copy_init_bits(&self.init, a.start, &mut mask, 0, a.len);
         mask
     }
@@ -278,7 +279,7 @@ impl<A: Allocator + Clone> Memory<A> {
         let start = self.heap_len as u64;
         let end = start.checked_add(size).filter(|&n| n <= isize::MAX as u64)
             .ok_or(Refusal::MemoryLimit { limit })? as usize;
-        let words = end.div_ceil(64);
+        let words = words_for(end);
         if end > self.heap.len() {
             self.heap.try_reserve(end - self.heap.len()).map_err(|_| Refusal::MemoryLimit { limit })?;
             self.init.try_reserve(words.saturating_sub(self.init.len())).map_err(|_| Refusal::MemoryLimit { limit })?;
@@ -651,7 +652,7 @@ impl<A: Allocator + Clone> Memory<A> {
         relocs: &[(u64, AllocId)],
         mask: &[u64],
     ) -> Result<(), Refusal<'static>> {
-        if mask.len() != bytes.len().div_ceil(64) {
+        if mask.len() != words_for(bytes.len()) {
             return Err(Refusal::Malformed { what: "a record's initialization mask of the wrong length" });
         }
         let start = self.fill_data(id, bytes, relocs, Some(mask))?;

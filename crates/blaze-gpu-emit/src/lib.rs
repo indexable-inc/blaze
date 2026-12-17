@@ -26,6 +26,16 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
+// Unsigned ceiling division, including in const contexts. A nonzero remainder
+// implies the quotient is below MAX, so the increment always fits.
+macro_rules! ceil_div {
+    ($value:expr, $divisor:expr) => {{
+        let n = $value;
+        let d = $divisor;
+        n / d + if n % d == 0 { 0 } else { 1 }
+    }};
+}
+
 pub mod compute_gpu;
 pub mod compute_lir;
 pub mod compute_lower;

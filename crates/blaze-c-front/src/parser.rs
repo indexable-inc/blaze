@@ -9,13 +9,13 @@ use blaze_c::{CDialect, CSafetyMode, FrontState, NONE};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, Refused};
 
-use crate::ast::{
+use super::ast::{
     Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange,
     UnaryOp,
 };
-use crate::lex::{Keyword as K, Lang, TokenKind as T};
-use crate::pp::{PpError, PpToken, Preprocessor, Sym};
-use crate::source::Span;
+use super::lex::{Keyword as K, Lang, TokenKind as T};
+use super::pp::{PpError, PpToken, Preprocessor, Sym};
+use super::source::Span;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ParseError {
@@ -117,9 +117,9 @@ struct Parser<'a> {
 const QUALIFIERS: u16 = DeclFlags::CONST | DeclFlags::VOLATILE | DeclFlags::RESTRICT;
 const COMMA: u8 = 1;
 const ASSIGNMENT: u8 = 2;
-pub(crate) const CONDITIONAL: u8 = 3;
+pub(super) const CONDITIONAL: u8 = 3;
 
-pub(crate) fn infix(kind: T) -> Option<(BinaryOp, u8)> {
+pub(super) fn infix(kind: T) -> Option<(BinaryOp, u8)> {
     use BinaryOp as B;
     Some(match kind {
         T::Comma => (B::Comma, COMMA),
@@ -190,7 +190,7 @@ enum DeclaratorMode {
 
 // A parenthesized expression keeps several production frames live at
 // once. Keep this stack budget separate from the iterative AST walk.
-pub(crate) const MAX_PARSE_DEPTH: usize = 64;
+pub(super) const MAX_PARSE_DEPTH: usize = 64;
 
 fn check_depth(depth: usize) -> Result<(), ParseError> {
     if depth > MAX_PARSE_DEPTH {

@@ -361,7 +361,7 @@ impl IrTy {
                     if !shared && offset % alignment != 0 {
                         return Err(fmt::Error);
                     }
-                    offset.div_ceil(alignment).checked_mul(alignment).ok_or(fmt::Error)
+                    crate::ceil_div(offset, alignment).checked_mul(alignment).ok_or(fmt::Error)
                 };
                 for (i, field) in fields.iter().enumerate() {
                     if !shared && matches!(field.ty, Self::Vec3 | Self::IVec3 | Self::UVec3) {
@@ -1125,7 +1125,7 @@ fn inspect_body(
                 let (stride, align) = elem_ty.buffer_layout(structs, AddressLayout::Workgroup)?;
                 let bytes = stride.checked_mul(*len).ok_or(fmt::Error)?;
                 // Bound each function's static allocations. Device limits depend on the target.
-                *shared_bytes = (*shared_bytes).div_ceil(align).checked_mul(align)
+                *shared_bytes = crate::ceil_div(*shared_bytes, align).checked_mul(align)
                     .and_then(|start| start.checked_add(bytes)).ok_or(fmt::Error)?;
                 false
             }

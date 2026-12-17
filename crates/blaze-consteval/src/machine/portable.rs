@@ -139,7 +139,7 @@ pub(super) fn intern_portable_args<A: Allocator + Copy>(
             }
         };
         if order.is_empty() {
-            order.resize(args.len().div_ceil(32), 0u32);
+            order.resize(args.len() / 32 + usize::from(args.len() % 32 != 0), 0u32);
         }
         let word = order.get_mut(i / 32).ok_or(Refusal::Malformed { what: "a short argument order bitmap" })?;
         *word |= 1u32 << (i % 32);
