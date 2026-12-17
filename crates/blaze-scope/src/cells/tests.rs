@@ -531,7 +531,7 @@ fn the_counters_on_the_largest_case() {
     let mut largest: Option<CellStats> = None;
     blaze_sim::check(Config::cases(CASES), |tape| {
         let (s, _) = case(tape)?;
-        if largest.is_none_or(|l| (s.items, s.cells) > (l.items, l.cells)) {
+        if largest.map_or(true, |l| (s.items, s.cells) > (l.items, l.cells)) {
             largest = Some(s);
         }
         Ok::<(), Broke>(())

@@ -557,7 +557,7 @@ pub(crate) fn dep_may_shadow(built: &Built<'_, '_>, key: ItemKey, ns: Namespace,
     if let Some(s) = dep.scope(key) {
         return !s.globs().is_empty() || s.get(ns, name).is_some();
     }
-    dep.enum_of(key).is_none_or(|v| v.find(name).is_some_and(|hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
+    dep.enum_of(key).map_or(true, |v| v.find(name).is_some_and(|hit| ns == Namespace::Types || (ns == Namespace::Values && !hit.record)))
 }
 
 /// A glob source must be readable for lookup, but its own public bindings can
@@ -1153,7 +1153,7 @@ struct Queue<'a> {
 
 impl<'a> Queue<'a> {
     fn fail(&mut self, pos: usize, at: usize, error: CrateScopeError<'a>) {
-        if self.failed.as_ref().is_none_or(|(p, _, _)| pos < *p) {
+        if self.failed.as_ref().map_or(true, |(p, _, _)| pos < *p) {
             self.failed = Some((pos, at, error));
         }
     }
@@ -1441,7 +1441,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     }
                     let names = if k.keeps_names() {
                         par.stage(crate::task::Stage::NamesRecord);
-                        Some(crate::names_record::encode(blaze_own::Arena::of(bump), done.names)
+                        Some(done.names.frozen().encode_names(blaze_own::Arena::of(bump))
                             .map_err(|error| write_error("names record", &error))?)
                     } else {
                         None
@@ -1449,7 +1449,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                     #[cfg(feature = "records")]
                     let items = if k.keeps_items() {
                         par.stage(crate::task::Stage::ItemsRecord);
-                        Some(crate::items_record::encode(done.names, alloc)
+                        Some(done.names.frozen().encode_items(true, &crate::items_record::SerialItemsPar, alloc)
                             .map_err(|error| write_error("items record", &error))?)
                     } else {
                         None

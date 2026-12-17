@@ -64,7 +64,7 @@ impl<'n> MainCall<'n> {
             if src.module != c.root || src.owner.is_some() || src.depth != 0 || !takes_root_main(c, src) {
                 continue;
             }
-            if found.is_none_or(|(least, _)| *call < least) {
+            if found.map_or(true, |(least, _)| *call < least) {
                 found = Some((*call, src));
             }
         }

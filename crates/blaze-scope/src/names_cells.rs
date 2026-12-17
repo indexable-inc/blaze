@@ -1490,7 +1490,7 @@ fn binding_filter(view: &ScopeView<'_>, module: ItemKey) -> Option<ItemKey> {
 }
 
 fn included_binding(filter: Option<ItemKey>, binding: Binding) -> bool {
-    filter.is_none_or(|module| is_exported_vis(module, binding.vis))
+    filter.map_or(true, |module| is_exported_vis(module, binding.vis))
 }
 
 // The local use ordinal is not observable by importers.

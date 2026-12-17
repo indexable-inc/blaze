@@ -70,8 +70,7 @@ const COL_MARK: usize = blaze_expand::origin_column::MARK;
 const COL_ROW: usize = blaze_expand::origin_column::ROW;
 
 fn zigzag_enc(v: u32) -> u32 {
-    let s = v.cast_signed();
-    ((s << 1) ^ (s >> 31)).cast_unsigned()
+    (v << 1) ^ 0u32.wrapping_sub(v >> 31)
 }
 
 fn zigzag_dec(v: u32) -> u32 {
@@ -975,7 +974,7 @@ impl<'s> Directory<'s> {
             if end as usize != blob.len() {
                 return Err(ExpansionRecordsError::Short { what: "a crate's call parts", len: blob.len(), want: end as usize });
             }
-            let used: usize = seen[..slots.div_ceil(64)].iter().map(|word| word.count_ones() as usize).sum();
+            let used: usize = seen[..blaze_ids::bits::words_for(slots)].iter().map(|word| word.count_ones() as usize).sum();
             if used != slots {
                 return Err(ExpansionRecordsError::Short { what: "referenced expansion record keys in window", len: used, want: slots });
             }

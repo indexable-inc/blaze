@@ -163,7 +163,7 @@ impl ValueTable {
             return Ok(None);
         }
         if crate::names_record::padded_end(previous_end) != Some(base)
-            || bytes.get(previous_end..base).is_none_or(|padding| padding.iter().any(|&byte| byte != 0))
+            || bytes.get(previous_end..base).map_or(true, |padding| padding.iter().any(|&byte| byte != 0))
         {
             return Err(short());
         }
@@ -207,7 +207,7 @@ impl<'a> ItemsRecord<'a> {
         let r = base + lo * VALUE_ROW;
         debug_assert_eq!(key_at(self.bytes, r), item);
         let (state, start, len) = (self.bytes[r + 33], le32(self.bytes, r + 36) as usize, le32(self.bytes, r + 40) as usize);
-        if start.checked_add(len).is_none_or(|end| end > text_len) {
+        if start.checked_add(len).map_or(true, |end| end > text_len) {
             return Err(ItemsRecordError::Short { what: "a value row's text", at: lo });
         }
         let bytes = &self.bytes[text_at + start..text_at + start + len];

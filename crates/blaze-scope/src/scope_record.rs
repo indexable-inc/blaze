@@ -269,7 +269,7 @@ fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut Vec<u128>) ->
     let view = if scope.as_ptr().align_offset(ALIGN) == 0 {
         ScopeView::read(scope)
     } else {
-        let words = scope.len().div_ceil(16);
+        let words = scope.chunks(16).len();
         scratch.clear();
         scratch.resize(words, 0u128);
         let buf = blaze_own::pod::as_bytes_slice_mut(scratch.as_mut_slice());
@@ -505,7 +505,7 @@ pub(crate) fn peek_reaches(bytes: &[u8]) -> Result<(CrateItemKey, &[[u8; KEY]]),
     let field = field_of(REACHES);
     let (count, at) = (le32(bytes, field) as usize, le32(bytes, field + 4) as usize);
     let keys = count.checked_mul(KEY).and_then(|len| bytes.get(at..at.checked_add(len)?)).ok_or(RecordRead::Past { table: "reaches", at: field })?;
-    Ok((CrateItemKey(key_at(bytes, 8).0), keys.as_chunks::<KEY>().0))
+    Ok((CrateItemKey(key_at(bytes, 8).0), blaze_own::pod::must_cast_slice(keys)))
 }
 
 /// A record's crate key and name, read from its head in place and bounds-checked (the name's
@@ -556,7 +556,7 @@ fn flag(bytes: &[u8], at: usize, what: &'static str) -> Result<bool, RecordRead>
 impl Head {
     /// The header of `bytes` (16-aligned), every section's place checked: O(1).
     fn read(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
-        if !(bytes.as_ptr() as usize).is_multiple_of(ALIGN) {
+        if bytes.as_ptr().align_offset(ALIGN) != 0 {
             return Err(RecordRead::Unaligned);
         }
         Self::layout(bytes, holds)
@@ -605,7 +605,7 @@ impl Head {
             return Err(RecordRead::BadByte { at: field_of(DECLARATIONS), what: "declarations in an error record" });
         }
         let name = (le32(bytes, NAME_AT) as usize, le32(bytes, NAME_AT + 4) as usize);
-        if name.0.checked_add(name.1).is_none_or(|e| e > sections[STRINGS].0) {
+        if name.0.checked_add(name.1).map_or(true, |e| e > sections[STRINGS].0) {
             return Err(RecordRead::Past { table: "crate name", at: NAME_AT });
         }
         let proc = CrateItemKey(key_at(bytes, PROC_AT).0);
@@ -1030,7 +1030,7 @@ impl<'a> DepRecord<'a> {
             return strings.get(at..at.checked_add(len)?);
         }
         let (strings_len, strings_at) = self.head.sections[STRINGS];
-        if at.checked_add(len).is_none_or(|end| end > strings_len) {
+        if at.checked_add(len).map_or(true, |end| end > strings_len) {
             return None;
         }
         let start = strings_at.checked_add(at)?;
@@ -1047,7 +1047,7 @@ impl<'a> DepRecord<'a> {
     pub fn reaches(&self) -> Reaches<'a> {
         let bytes: &'a [u8] = self.bytes;
         let (count, at) = self.head.sections[REACHES];
-        Reaches::Words(bytes[at..at + count * KEY].as_chunks::<KEY>().0)
+        Reaches::Words(blaze_own::pod::must_cast_slice(&bytes[at..at + count * KEY]))
     }
 
     /// The row of `key` in `section`: where it starts in the bytes.
@@ -1065,7 +1065,7 @@ impl<'a> DepRecord<'a> {
         let row = at + idx * MODULE_ROW;
         let rel = le32(bytes, row + 32) as usize;
         let len = le32(bytes, row + 36) as usize;
-        if rel.checked_add(len).is_none_or(|end| end > self.head.sections[BLOB].0) {
+        if rel.checked_add(len).map_or(true, |end| end > self.head.sections[BLOB].0) {
             return None;
         }
         let start = self.head.sections[BLOB].1.checked_add(rel)?;
@@ -1121,12 +1121,12 @@ impl<'a> DepRecord<'a> {
         }
         let first = usize::try_from(first).ok()?;
         let len = usize::try_from(le32(bytes, row + 44)).ok()?;
-        if first.checked_add(len).is_none_or(|end| end > self.head.sections[CHAINS].0) {
+        if first.checked_add(len).map_or(true, |end| end > self.head.sections[CHAINS].0) {
             return None;
         }
         let start = self.head.sections[CHAINS].1.checked_add(first.checked_mul(KEY)?)?;
         let slice = bytes.get(start..start.checked_add(len.checked_mul(KEY)?)?)?;
-        Some(ItemKey::slice_of(slice.as_chunks::<KEY>().0))
+        Some(ItemKey::slice_of(blaze_own::pod::must_cast_slice(slice)))
     }
 
     /// An enum's variants as rows of the record, or `None` when `owner` is no enum it holds.
@@ -1146,7 +1146,7 @@ impl<'a> DepRecord<'a> {
                 flag(bytes, v + 40, "variant record flag").ok()?;
                 let at = le32(bytes, v + 32) as usize;
                 let len = le32(bytes, v + 36) as usize;
-                if at.checked_add(len).is_none_or(|end| end > strings_len) {
+                if at.checked_add(len).map_or(true, |end| end > strings_len) {
                     return None;
                 }
                 let start = strings_at.checked_add(at)?;

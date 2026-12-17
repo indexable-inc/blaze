@@ -618,7 +618,7 @@ impl<'a> ItemsRecord<'a> {
     /// A fixed-width table of this section: its offset and row count, checked to lie in the record.
     fn bucket_table(&self, what: &'static str, at: usize, count: usize, width: usize) -> Result<(usize, usize), ItemsRecordError> {
         let (base, count) = (self.field(at) as usize, self.field(count) as usize);
-        if count.checked_mul(width).and_then(|len| base.checked_add(len)).is_none_or(|end| end > self.bytes.len()) {
+        if count.checked_mul(width).and_then(|len| base.checked_add(len)).map_or(true, |end| end > self.bytes.len()) {
             return Err(ItemsRecordError::Short { what, at: base });
         }
         Ok((base, count))

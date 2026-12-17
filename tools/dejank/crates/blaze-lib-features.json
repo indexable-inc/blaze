@@ -1,11 +1,11 @@
 {
   "crate": "blaze-lib-features",
   "status": "clean",
-  "wave": 3,
-  "last_pr": null,
+  "wave": 4,
+  "last_pr": 4122,
   "fixed": [
     {
-      "pr": null,
+      "pr": 4052,
       "lane": "H191",
       "severity": "P1",
       "summary": "Bound feature discovery and validate lexer and UTF-8 boundaries",
@@ -28,6 +28,7 @@
     "blaze-own supplies explicit allocation, blaze-memchr supplies vector searches and blaze-expand decodes Rust string literals with default features disabled.",
     "blaze-scope transfers FeatureNames storage into GuardedVec without copying. Both crate roots export the same GuardedString, so with_capacity_in, new_in, truncate, clear and push are public through both paths.",
     "The scalar and vector tests compare both listings and scan errors. The blaze-scope test uses blaze-lib-features as a dependency, so ScanError needs PartialEq outside cfg(test).",
-    "H191 retains forbid(unsafe_code). The scanner matches the Rust keyword in string literals. Iterative token and attribute walks retain the 512-level limit. Added regression tests for cycles, depth, invalid search offsets and UTF-8 truncation. Validation was source-only."
+    "H191 retains forbid(unsafe_code). The scanner matches the Rust keyword in string literals. Iterative token and attribute walks retain the 512-level limit. Added regression tests for cycles, depth, invalid search offsets and UTF-8 truncation. Validation was source-only.",
+    "H259 reviewed blaze-expand literal decoding, blaze-memchr searches, blaze-own buffers, blaze-sim tests and blaze-scope's FeatureSources, FeatureCfg and listing adapter against origin/main. No signature mismatch or requested Stage-0 pattern was found. No scanner source change, compilation or test execution."
   ]
 }

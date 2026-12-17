@@ -1153,7 +1153,7 @@ fn beginnings<'a>(all: &[&'a CrateNames<'a>], alloc: Alloc<'a>) -> Result<HashMa
             match by.get(&first) {
                 Some(&held) if held != key => {
                     let pair = if held < key { (held, key) } else { (key, held) };
-                    if clash.is_none_or(|least| pair < least) {
+                    if clash.map_or(true, |least| pair < least) {
                         clash = Some(pair);
                     }
                 }
@@ -1909,7 +1909,7 @@ impl<'a> AlignedBuf<'a> {
 /// copying into `alloc` only when unaligned.
 #[inline]
 pub fn aligned_ref<'a>(bytes: &'a [u8], alloc: Bump<'a>) -> &'a [u8] {
-    if bytes.is_empty() || (bytes.as_ptr() as usize).is_multiple_of(16) {
+    if bytes.is_empty() || bytes.as_ptr().align_offset(16) == 0 {
         bytes
     } else {
         aligned(bytes, alloc)
@@ -8516,7 +8516,7 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
         let mut stack: GuardedVec<'w, EagerFrame<'w>> = GuardedVec::new_in(alloc);
         loop {
             // The top frame, once its nested calls are answered (or before it asked): expanded.
-            if let Some(top) = stack.last_mut().filter(|top| top.nested.as_ref().is_none_or(|n| top.answers.len() == n.len())) {
+            if let Some(top) = stack.last_mut().filter(|top| top.nested.as_ref().map_or(true, |n| top.answers.len() == n.len())) {
                 let (key, result) = {
                     let mut refs: GuardedVec<'_, &TokenStream<'_>> = GuardedVec::with_capacity_in(top.answers.len(), alloc);
                     refs.extend(top.answers.iter());
@@ -8964,9 +8964,30 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
 pub struct FrozenCrateNames<'a>(&'a CrateNames<'a>);
 
 impl<'a> FrozenCrateNames<'a> {
-    /// Borrow for section encoding only. On workers, read the existing slices
-    /// and supply worker-local scratch to encoders. Even cloning a GuardedVec
-    /// may allocate through the original, single-threaded frame.
+    /// Encode the names section into the worker's arena. Only the output
+    /// borrows the arena. No source collection or allocator leaves the encoder.
+    #[inline]
+    pub fn encode_names<'b>(&self, arena: Arena<'b>) -> Result<blaze_surface::RecordBytes<'b>, crate::names_record::NamesRecordError> {
+        crate::names_record::encode(arena, self.0)
+    }
+
+    /// Encode the items section with worker-local storage. The driver only
+    /// receives the encoder's Send tasks, never the full crate.
+    #[cfg(feature = "records")]
+    #[inline]
+    pub fn encode_items<'b>(
+        &self,
+        include_grain: bool,
+        par: &impl crate::items_record::ItemsPar,
+        alloc: Alloc<'b>,
+    ) -> Result<blaze_surface::RecordBytes<'b>, crate::items_record::ItemsRecordError> {
+        crate::items_record::encode_for_par(self.0, include_grain, par, alloc)
+    }
+
+    /// Legacy CLI access. A scoped callback taking the full crate would still
+    /// allow cloning a GuardedVec through its single-threaded source frame.
+    /// Use the section encoders on workers. Run test findings and native link
+    /// encoding on the owner with its original CrateNames borrow.
     #[inline]
     pub fn get(&self) -> &CrateNames<'a> {
         self.0
@@ -9367,8 +9388,20 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                         assert!(par.two_call_waves.load(Ordering::Relaxed) > 0, "the two derives must run in a single batch");
                     }
                 }
-                let names_bytes = crate::names_record::encode(Arena::of(bump), &names).expect("names record");
-                let items_bytes = crate::items_record::encode(&names, alloc).expect("items record");
+                // Compare the worker-facing API with the direct serial encoders
+                // on both cold and reused expansions below.
+                let (names_bytes, items_bytes) = if workers > 1 {
+                    let frozen = names.frozen();
+                    (
+                        frozen.encode_names(Arena::of(bump)).expect("frozen names record"),
+                        frozen.encode_items(true, &crate::items_record::SerialItemsPar, alloc).expect("frozen items record"),
+                    )
+                } else {
+                    (
+                        crate::names_record::encode(Arena::of(bump), &names).expect("names record"),
+                        crate::items_record::encode(&names, alloc).expect("items record"),
+                    )
+                };
                 let kept_bytes = kept.record(alloc).expect("kept record");
                 if fixture == MIXED {
                     assert!(names.expansions.iter().any(|(_, expansion)| {

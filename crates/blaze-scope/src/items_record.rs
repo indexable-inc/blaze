@@ -850,7 +850,7 @@ impl<'b, 's> Strings<'b, 's> {
             return Ok(*at);
         }
         let at = (u32_of(self.bytes.len(), "items strings")?, u32_of(s.len(), "a string")?);
-        if at.0.checked_add(at.1).is_none_or(|end| end as usize > isize::MAX as usize) {
+        if at.0.checked_add(at.1).map_or(true, |end| end as usize > isize::MAX as usize) {
             return Err(ItemsRecordError::TooBig { what: "items strings" });
         }
         self.bytes.extend_from_slice(s.as_bytes());
@@ -1119,7 +1119,11 @@ fn has_leading_inner_sans_io<'t>(
 /// starts with `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
 fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     let limit = target_offset.min(text.len());
-    if sans_io::first_marker_end(&text[..text.floor_char_boundary(limit)]).is_none() {
+    let mut boundary = limit;
+    while !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    if sans_io::first_marker_end(&text[..boundary]).is_none() {
         return false;
     }
     sans_io::record_scan(limit);
@@ -1959,7 +1963,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             }
             {
                 let rows = work.0.as_mut_slice();
-                let mut chunks = guard(Vec::with_capacity(rows.len().div_ceil(CHUNK)), alloc);
+                let mut chunks = guard(Vec::with_capacity(rows.chunks(CHUNK).len()), alloc);
                 for rows in rows.chunks_mut(CHUNK) {
                     let weight = rows.iter().map(|row| row.it.text.len()).fold(0usize, usize::saturating_add);
                     chunks.0.push((core::cmp::Reverse(weight), rows));
@@ -2493,7 +2497,7 @@ fn key_at(bytes: &[u8], at: usize) -> ItemKey {
 
 /// The standard-library coherence opt-in is a property of the crate root's attributes.
 pub fn root_may_write_incoherent(names: &CrateNames<'_>) -> bool {
-    names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().is_none_or(|file| {
+    names.crate_root.0.features.contains(&"rustc_attrs") || names.files.first().map_or(true, |file| {
         file.outline.file_attrs().iter().any(|attr| {
             attr.range.get(file.text).is_some_and(|text| crate::task::strip_attr(text) == "rustc_coherence_is_core")
         })
@@ -2955,10 +2959,9 @@ impl Iterator for FileItemIndices<'_> {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        let end = self.at.checked_add(4)?;
-        let chunk = self.bytes.get(self.at..end)?.first_chunk::<4>()?;
-        self.at = end;
-        usize::try_from(u32::from_le_bytes(*chunk)).ok()
+        let index = le32_checked(self.bytes, self.at)?;
+        self.at += 4;
+        usize::try_from(index).ok()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -2972,8 +2975,8 @@ impl ExactSizeIterator for FileItemIndices<'_> {}
 #[inline]
 fn le32_checked(bytes: &[u8], at: usize) -> Option<u32> {
     let end = at.checked_add(4)?;
-    let chunk = bytes.get(at..end)?.first_chunk::<4>()?;
-    Some(u32::from_le_bytes(*chunk))
+    let chunk = bytes.get(at..end)?;
+    Some(le32(chunk, 0))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3026,7 +3029,7 @@ impl<'a> ItemsCols<'a> {
             let Some(head_bytes) = n_files.checked_add(1).and_then(|n| n.checked_mul(4)) else {
                 return Err(ItemsRecordError::Short { what: "item file index", at: base });
             };
-            if n_files == 0 || c12.len() < head_bytes || !(c12.len() - head_bytes).is_multiple_of(4) {
+            if n_files == 0 || c12.len() < head_bytes || (c12.len() - head_bytes) % 4 != 0 {
                 return Err(ItemsRecordError::Short { what: "item file index", at: base });
             }
         }
@@ -3194,7 +3197,7 @@ impl<'a> VerifiedItems<'a> {
     }
 
     fn check_inner(bytes: &'a [u8], eager_utf8: bool) -> Result<VerifiedItems<'a>, ItemsRecordError> {
-        if !bytes.as_ptr().addr().is_multiple_of(ALIGN) {
+        if bytes.as_ptr().align_offset(ALIGN) != 0 {
             return Err(ItemsRecordError::Unaligned);
         }
         if bytes.len() < HEADER || bytes.get(..4) != Some(MAGIC.as_slice()) || le32(bytes, 4) != VERSION {
@@ -3215,7 +3218,7 @@ impl<'a> VerifiedItems<'a> {
             Some(_) | None => Err(ItemsRecordError::Short { what, at }),
         };
         for i in 0..TABLES {
-            if offsets[i] < HEADER || !offsets[i].is_multiple_of(ALIGN) || offsets[i] > offsets[i + 1] {
+            if offsets[i] < HEADER || offsets[i] % ALIGN != 0 || offsets[i] > offsets[i + 1] {
                 return Err(ItemsRecordError::Short { what: WHAT[i], at: offsets[i] });
             }
             if WIDTHS[i] > 0 {
@@ -3249,7 +3252,7 @@ impl<'a> VerifiedItems<'a> {
             let rows_end = counts[T_ITEMS].checked_mul(grain::GRAIN_ROW)
                 .and_then(|len| grain_at.checked_add(len)).and_then(crate::names_record::padded_end);
             if grain_at != strings_end || rows_end.and_then(|end| owners_at.checked_sub(end))
-                .is_none_or(|len| !len.is_multiple_of(32) || len / 32 > counts[T_ITEMS])
+                .map_or(true, |len| len % 32 != 0 || len / 32 > counts[T_ITEMS])
             {
                 return Err(ItemsRecordError::Short { what: "item grain section", at: grain_at });
             }
@@ -3260,7 +3263,7 @@ impl<'a> VerifiedItems<'a> {
         let owned_len = f(owners::F_OWNED_COUNT).checked_mul(owners::OWNED_ROW);
         if owned_len.and_then(|len| owners_at.checked_add(len)).and_then(crate::names_record::padded_end) != Some(variants_at)
             || variants_at > buckets_at || buckets_at > unfiled_at
-            || !buckets_at.is_multiple_of(ALIGN) || !unfiled_at.is_multiple_of(ALIGN)
+            || buckets_at % ALIGN != 0 || unfiled_at % ALIGN != 0
         {
             return Err(ItemsRecordError::Short { what: "items tail offsets", at: owners_at });
         }
@@ -4818,11 +4821,11 @@ extern "system" { pub fn host_call(); }
     /// The twin of `find`: the binary search it was, word first, over `count` rows of `WIDTH`.
     fn find_by_halving(bytes: &[u8], count: usize, key: &[u8; 32]) -> Option<usize> {
         let (mut lo, mut hi) = (0usize, count);
-        let want = u64::from_be_bytes(*key.first_chunk::<8>().expect("32 bytes"));
+        let want = u64::from_be_bytes(key[..8].try_into().expect("32 bytes"));
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let row = mid * WIDTH;
-            let word = u64::from_be_bytes(*bytes[row..].first_chunk::<8>().expect("a row is 80 bytes"));
+            let word = u64::from_be_bytes(bytes[row..row + 8].try_into().expect("a row is 80 bytes"));
             match word.cmp(&want).then_with(|| bytes[row + 8..row + 32].cmp(&key[8..])) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,

@@ -250,7 +250,7 @@ impl<'a> CompactSymbolIndex<'a> {
             }
         }
 
-        let count = (n as u64 * 5).div_ceil(16) as usize;
+        let count = ((n as u64 * 5 + 15) / 16) as usize;
         let mut members = GuardedVec::with_capacity_in(n, scratch);
         let mut buckets = GuardedVec::with_capacity_in(count, scratch);
         let mut pilots = GuardedVec::with_capacity_in(count, scratch);
@@ -267,7 +267,7 @@ impl<'a> CompactSymbolIndex<'a> {
             }
             if place(&mut members, &mut buckets, &mut pilots, &mut owners) {
                 let escapes = pilots.iter().filter(|&&p| p >= u32::from(ESCAPE)).count();
-                let groups = if escapes == 0 { 0 } else { count.div_ceil(GROUP) };
+                let groups = if escapes == 0 { 0 } else { pilots.chunks(GROUP).len() };
                 // The mandatory columns consume 19 bytes per key. Only commit
                 // to the output arena once the remaining byte covers all pilots.
                 if escapes + groups <= (n - count) / 4 {
@@ -440,7 +440,7 @@ mod tests {
                 assert_eq!((e.row.kind(), e.row.visibility(), e.row.edition(), e.row.flags()),
                     (e.item_id as u8, 2, 3, 0x81));
             }
-            let bytes = 19 * n as usize + (5 * n as usize).div_ceil(16)
+            let bytes = 19 * n as usize + (5 * n as usize + 15) / 16
                 + 4 * (index.prefixes.len() + index.seeds.len());
             assert_eq!(index.memory_bytes(), bytes);
             assert!(bytes <= n as usize * 20);

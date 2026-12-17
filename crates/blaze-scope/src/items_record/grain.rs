@@ -69,7 +69,7 @@ impl<'a> ItemsRecord<'a> {
     /// Item row `i`'s chain, read directly from the grain section without opening its source file.
     pub fn chain_at(&self, i: usize) -> Result<ContentId, ItemsRecordError> {
         let short = ItemsRecordError::Short { what: "an item grain row", at: i };
-        if self.counts.get(T_ITEMS).is_none_or(|&n| i >= n) {
+        if self.counts.get(T_ITEMS).map_or(true, |&n| i >= n) {
             return Err(short);
         }
         let Ok(base) = usize::try_from(self.field(F_GRAIN_AT)) else {
@@ -95,7 +95,7 @@ impl<'a> ItemsRecord<'a> {
     /// Item row `i`'s pieces, as the solve saw them.
     pub fn pieces_at(&self, i: usize) -> Result<ItemPieces, ItemsRecordError> {
         let short = ItemsRecordError::Short { what: "an item grain row", at: i };
-        if self.counts.get(T_ITEMS).is_none_or(|&n| i >= n) {
+        if self.counts.get(T_ITEMS).map_or(true, |&n| i >= n) {
             return Err(short);
         }
         let Ok(base) = usize::try_from(self.field(F_GRAIN_AT)) else {
@@ -119,7 +119,7 @@ impl<'a> ItemsRecord<'a> {
                 let offset = offset as usize;
                 let limit = self.field(super::owners::F_OWNED_AT) as usize;
                 let hashes = self.counts[T_ITEMS].checked_mul(GRAIN_ROW).and_then(|n| base.checked_add(n)).ok_or(short)?;
-                let pos = hashes.checked_add(offset).filter(|n| offset.is_multiple_of(32) && n.checked_add(32).is_some_and(|end| end <= limit))
+                let pos = hashes.checked_add(offset).filter(|n| offset % 32 == 0 && n.checked_add(32).is_some_and(|end| end <= limit))
                     .ok_or(ItemsRecordError::Short { what: "an expansion item hash", at: offset })?;
                 id_at(self.bytes, pos)
             }

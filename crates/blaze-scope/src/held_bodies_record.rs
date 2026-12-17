@@ -330,7 +330,7 @@ struct Head {
 
 impl Head {
     fn read(bytes: &[u8]) -> Result<Head, HeldBodiesError> {
-        if !bytes.as_ptr().addr().is_multiple_of(ALIGN) {
+        if bytes.as_ptr().align_offset(ALIGN) != 0 {
             return Err(HeldBodiesError::Unaligned);
         }
         if bytes.len() < HEADER || bytes.get(..4) != Some(MAGIC.as_slice()) || le32(bytes, 4) != VERSION {
