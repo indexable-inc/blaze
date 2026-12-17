@@ -885,9 +885,7 @@ mod macos {
 
         /// Disarms automatic deallocation once ownership transfers into [`super::Code`].
         pub(super) fn disarm(self) -> u64 {
-            let address = self.address;
-            core::mem::forget(self);
-            address
+            core::mem::ManuallyDrop::new(self).address
         }
     }
 
@@ -1216,9 +1214,7 @@ mod linux_map {
 
         /// Disarms automatic `munmap` once ownership transfers into [`super::Code`].
         pub(super) fn disarm(self) -> NonNull<u8> {
-            let base = self.base;
-            core::mem::forget(self);
-            base
+            core::mem::ManuallyDrop::new(self).base
         }
     }
 
@@ -1381,9 +1377,7 @@ impl Code {
         struct ViewGuard(NonNull<core::ffi::c_void>);
         impl ViewGuard {
             fn into_inner(self) -> NonNull<core::ffi::c_void> {
-                let base = self.0;
-                core::mem::forget(self);
-                base
+                core::mem::ManuallyDrop::new(self).0
             }
         }
         impl Drop for ViewGuard {

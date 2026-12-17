@@ -1,5 +1,9 @@
 {
   "crate": "blaze-run",
+  "lane": "H457",
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 5,
   "last_pr": 4015,
@@ -158,6 +162,41 @@
         "crates/blaze-run/src/wire.rs",
         "crates/blaze-run/src/zygote.rs"
       ]
+    },
+    {
+      "lane": "H457",
+      "severity": "P2",
+      "summary": "Make guarded removals fallible and port test storage to capability containers.",
+      "mechanism": "GuardedVec::remove_shift and remove_swap return Option. Removed unused insert_shift, GuardedString's Deref and the release function pointer cast. Replaced standard test vectors, legacy path formatting and Alloc::global() with arrays, guarded capability storage and the test heap.",
+      "files": [
+        "crates/blaze-run/src/guarded.rs",
+        "crates/blaze-run/src/head.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/offer_tests.rs",
+        "crates/blaze-run/src/oscall.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/result.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs",
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/first_call.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/judge.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/plan.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/property.rs",
+        "crates/blaze-run/src/sim/registry.rs",
+        "crates/blaze-run/src/sim/report.rs",
+        "crates/blaze-run/src/sim/result.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/steps.rs",
+        "crates/blaze-run/src/sim/suite.rs",
+        "crates/blaze-run/src/sim/toggle.rs",
+        "crates/blaze-run/src/sim/zygote.rs",
+        "crates/blaze-run/src/tapes.rs",
+        "crates/blaze-run/src/warm_reuse.rs",
+        "crates/blaze-run/src/zygote.rs"
+      ]
     }
   ],
   "open": [
@@ -170,6 +209,30 @@
         "crates/blaze-run/src/zygote.rs"
       ],
       "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "GuardedVec still implements Deref and DerefMut at guarded.rs:129,137. The CLI uses slice operations through both traits in crates/blaze-cli/src/code_store.rs:337,341,343,358,362, crates/blaze-cli/src/build/lto.rs:144,176 and crates/blaze-cli/src/not_checked/tasks.rs:46,47.",
+      "files": [
+        "crates/blaze-run/src/guarded.rs"
+      ],
+      "blocked_by": "Port all CLI consumers together. Under crates/blaze-cli/src/ these are not_checked/items.rs:21, not_checked/tasks.rs:13, test_loop.rs:41, test_drive.rs:61, own_process.rs:110,8851,8914, print.rs:9, fix.rs:25, build/walk.rs:27, build/mod.rs:238,1563, build/jit.rs:14,547,551,1654, build/lto.rs:24, pgo_store.rs:37, code_store.rs:40 and tests/test_loop_tests.rs:33."
+    },
+    {
+      "severity": "P2",
+      "summary": "Imported macros remain in production (soa! in parent.rs:299, registry.rs:43, slots.rs:249 and tier.rs:42, record! in events.rs:24) and tests (plants! in jit_sched.rs:2001, pgo_warmup.rs:181, warm_reuse.rs:582 and serve_loop_tests.rs:89). No local macro definitions remain.",
+      "files": [
+        "crates/blaze-run/src/parent.rs",
+        "crates/blaze-run/src/registry.rs",
+        "crates/blaze-run/src/slots.rs",
+        "crates/blaze-run/src/tier.rs",
+        "crates/blaze-run/src/events.rs",
+        "crates/blaze-run/src/jit_sched.rs",
+        "crates/blaze-run/src/pgo_warmup.rs",
+        "crates/blaze-run/src/warm_reuse.rs",
+        "crates/blaze-run/src/serve_loop_tests.rs"
+      ],
+      "blocked_by": "Edition migration of generated tables, wire records and simulation fixtures."
     }
   ],
   "placement": {
@@ -185,6 +248,7 @@
     "H182 source review covered 31 production files, including property.rs under property-sim. sim and both standalone test modules are cfg(test). The unsafe prohibition and generative allocator scopes remain intact. No production let-chains, precise captures, allow attributes or finite-enum catch-all arms found after edits.",
     "H182 hardened record sizes, event status decoding and batch offsets, slot words and tables, worker and deadline handling, and frame and ask ranges. No remaining P0/P1 issues identified by manual review. Compilation and tests were excluded.",
     "H195 source audit traced JIT waiter transfer, publication before wake, epoch retirement, the one-thread fork gate, child setup and reaping. The sans-IO machines delegate ARM64 atomic operations, locks, signal handling and descriptor ownership to the runtime.",
-    "H378 source review found no callers of tapes::encode outside blaze-run in the repository. Its output parameter now takes GuardedVec. No builds or tests ran."
+    "H378 source review found no callers of tapes::encode outside blaze-run in the repository. Its output parameter now takes GuardedVec. No builds or tests ran.",
+    "H457 static audit of #4291 found no definite regression in blaze-run. Production uses no_std and tests use std. No expression casts remain. GuardedVec slice coercions still require a CLI port. No local builds, checks or tests ran."
   ]
 }

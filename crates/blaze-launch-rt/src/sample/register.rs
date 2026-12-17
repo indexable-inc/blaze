@@ -32,7 +32,7 @@ pub trait Register: Sync {
 }
 
 #[cfg(target_os = "macos")]
-impl<A: core::alloc::Allocator + Sync> Register for Native<A> {
+impl Register for Native<'_> {
     fn enter(&self, index: u32) -> Result<Ticket, SampleError> {
         self.register_current(index)
     }
@@ -43,7 +43,7 @@ impl<A: core::alloc::Allocator + Sync> Register for Native<A> {
 }
 
 #[cfg(target_os = "linux")]
-impl<A: core::alloc::Allocator + Clone + Sync + 'static> Register for Native<A> {
+impl Register for Native {
     fn enter(&self, index: u32) -> Result<Ticket, SampleError> {
         self.register_current(index)
     }
@@ -191,9 +191,8 @@ pub fn enter(thread: u64) -> Option<Entered> {
 /// Registers the main thread for the life of the process: its registration is never given back
 /// (the main thread ends with the process).
 pub fn enter_main(thread: u64) {
-    if let Some(entered) = enter(thread) {
-        core::mem::forget(entered);
-    }
+    // Tickets carry no destructor. Only an explicit leave returns the slot.
+    let _registration = enter(thread);
 }
 
 /// The calling thread ends: its registration is given back.

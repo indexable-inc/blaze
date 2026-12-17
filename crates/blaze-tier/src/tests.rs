@@ -3,6 +3,14 @@
 
 use crate::{ARM64, Emitted, Live, LoopHeader, Place, Reg, RegSet, TierError, TierName};
 
+#[test]
+fn feature_union_requires_the_same_architecture() {
+    let arm = crate::Features::empty(crate::Arch::Arm64);
+    let x86 = crate::Features::empty(crate::Arch::X86_64);
+    assert_eq!(arm.union(x86), None);
+    assert_eq!(arm.union(arm), Some(arm));
+}
+
 /// The arm64 description's sets do not overlap where they must not: nothing allocatable is
 /// scratch, an argument register, x18 (Apple's platform register), x29, x30 or 31 (sp/xzr).
 /// Expected: passes. Fails if a mask is mistyped (each bit is named here).
@@ -85,7 +93,8 @@ fn outside_rejects_a_conflicting_spelling_on_both_lookup_paths() {
 #[test]
 fn errors_name_the_tier() {
     let error = TierError::Refused { tier: TierName::Fast, inst: Some(7), what: "a vector shuffle" };
-    let rendered = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "{error}");
+    let mut rendered = blaze_own::FixedString::<64>::new();
+    assert!(core::fmt::write(&mut rendered, format_args!("{error}")).is_ok());
     assert_eq!(rendered.as_str(), "the fast tier refused instruction 7: a vector shuffle");
 }
 

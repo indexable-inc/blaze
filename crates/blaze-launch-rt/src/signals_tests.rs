@@ -20,7 +20,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use blaze_launch::Slot;
-use blaze_sys::posix::{io, signal as os, types::sighandler_t};
+use blaze_sys::posix::{io, signal as os};
 
 use super::{Path, ProgramAction, install, own, sigaction};
 use crate::retired::{Retired, Table};
@@ -46,7 +46,7 @@ fn no_access_page() -> usize {
     // SAFETY: a fresh private anonymous mapping that nothing else names.
     let at = unsafe { io::mmap(None, page(), io::Prot::NONE, io::MapFlags::PRIVATE | io::MapFlags::ANONYMOUS, None, 0) }
         .expect("mmap of a PROT_NONE page");
-    at.as_ptr() as usize
+    at.as_ptr().expose_provenance()
 }
 
 /// The launcher's code area for a child: a reserved page apart from every page a case faults on.
@@ -76,7 +76,9 @@ fn program_handler() {
     for sig in [os::SIGSEGV, os::SIGBUS] {
         // SAFETY: an all-zero `sigaction` is a valid value of the C struct.
         let mut h: ProgramAction = unsafe { core::mem::zeroed() };
-        h.sa_sigaction = exit_42 as extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void) as sighandler_t;
+        let handler: extern "C" fn(c_int, *mut os::siginfo_t, *mut c_void) = exit_42;
+        // SAFETY: handler is a thin C function pointer.
+        h.sa_sigaction = unsafe { crate::fn_raw_ptr(handler) }.expose_provenance();
         h.sa_flags = os::SA_SIGINFO | os::SA_ONSTACK;
         let mut old = h;
         old.sa_sigaction = 7;
@@ -126,7 +128,7 @@ fn child() {
             // SAFETY: this isolated child's only installation, with a static table.
             unsafe { install(&TABLE, area()) }.expect("install");
             // SAFETY: clobber is a permanent one-argument signal-safe C handler.
-            let old = unsafe { super::signal(os::SIGBUS, clobber as *const () as sighandler_t) };
+            let old = unsafe { super::signal(os::SIGBUS, crate::fn_raw_ptr::<extern "C" fn(c_int)>(clobber).expose_provenance()) };
             assert_eq!(old, os::SIG_DFL);
             super::set_errno(37);
             let sent = os::raise_signal(os::SIGBUS);
@@ -226,7 +228,7 @@ fn native_mask() {
 fn osr_reads_only_the_fast_frame_and_spills_only_off_the_signal_stack() {
     use crate::poll::StackMemory;
     let mut words = [1u64, 2, 3, 4, 5, 6];
-    let base = words.as_mut_ptr() as u64;
+    let base = crate::wide(words.as_mut_ptr().expose_provenance());
     let mut stack = super::SignalStack { new_sp: base, sp: base + 16, fp: base + 32 };
     assert_eq!(stack.read(base + 8), None);
     assert_eq!(stack.read(base + 16), Some(3));
@@ -239,7 +241,7 @@ fn osr_reads_only_the_fast_frame_and_spills_only_off_the_signal_stack() {
 
     let mut alt = os::stack_t::DISABLED;
     alt.ss_flags = 0;
-    alt.ss_sp = 0x8000 as *mut c_void;
+    alt.ss_sp = ptr::without_provenance_mut(0x8000);
     alt.ss_size = 0x1000;
     let mut stack = super::SignalStack { new_sp: 0x2010, sp: 0x2020, fp: 0x2100 };
     assert!(stack.can_spill(0x8100, &alt));
@@ -328,9 +330,11 @@ fn with_no_program_handler_a_fault_ends_by_the_native_signal() {
 fn own_binds_pthread_create_only_on_the_launcher_path() {
     assert!(own("pthread_create", Path::Launcher).is_some());
     assert_eq!(own("pthread_create", Path::InProcess), None);
-    let ours = sigaction as unsafe extern "C" fn(c_int, *const ProgramAction, *mut ProgramAction) -> c_int;
+    let ours: unsafe extern "C" fn(c_int, *const ProgramAction, *mut ProgramAction) -> c_int = sigaction;
+    // SAFETY: ours is a thin C function pointer.
+    let address = unsafe { crate::fn_address(ours) };
     for path in [Path::Launcher, Path::InProcess] {
-        assert_eq!(own("sigaction", path), Some(ours as *const () as u64));
+        assert_eq!(own("sigaction", path), Some(address));
         assert!(own("signal", path).is_some());
         assert!(own("__dso_handle", path).is_some());
         assert_eq!(own("malloc", path), None);

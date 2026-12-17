@@ -236,10 +236,8 @@ unsafe impl<T: Send> Send for Mapped<T> {}
 // SAFETY: shared access exposes only a shared slice and keeps the owner borrowed.
 unsafe impl<T: Sync> Sync for Mapped<T> {}
 
-impl<T> core::ops::Deref for Mapped<T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
+impl<T> Mapped<T> {
+    fn as_slice(&self) -> &[T] {
         // SAFETY: reserve initialized this aligned slice in a single mapping. The borrow
         // prevents teardown and all mutations are through the elements' atomic fields.
         unsafe { self.0.as_ref() }
@@ -267,13 +265,13 @@ struct RingRefused;
 
 impl Ring {
     fn capacity(&self) -> u64 {
-        crate::wide(self.cells.len())
+        crate::wide(self.cells.as_slice().len())
     }
 
     /// The cell of position `pos`.
     fn cell(&self, pos: u64) -> &Cell {
         // `capacity` is not zero (a `NonZeroU32` of rows), and the remainder is below it.
-        match self.cells.get(usize::from_ne_bytes((pos % self.capacity()).to_ne_bytes())) {
+        match self.cells.as_slice().get(usize::from_ne_bytes((pos % self.capacity()).to_ne_bytes())) {
             Some(cell) => cell,
             None => Line::new().text("blaze: invalid waiter ring position ").number(pos).text("\n").stop(),
         }
@@ -653,7 +651,7 @@ impl Waiters {
 
     /// Row `row`: one the table has, or the process stops naming it.
     fn row(&self, row: u32) -> &Row {
-        match self.rows.get(blaze_own::blaze_int::idx(row)) {
+        match self.rows.as_slice().get(blaze_own::blaze_int::idx(row)) {
             Some(at) => at,
             None => fault(row, "is past the table's end", u64::from(self.most())),
         }

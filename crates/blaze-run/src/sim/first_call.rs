@@ -53,12 +53,12 @@ enum Thread {
 }
 
 struct World {
-    words: Vec<Word>,
+    words: GuardedVec<'static, Word>,
     /// The symbol each slot was numbered for.
-    symbols: Vec<u64>,
-    threads: Vec<Thread>,
-    asks: Vec<u32>,
-    publishes: Vec<u32>,
+    symbols: GuardedVec<'static, u64>,
+    threads: GuardedVec<'static, Thread>,
+    asks: GuardedVec<'static, u32>,
+    publishes: GuardedVec<'static, u32>,
     /// Publishes asked for and not yet carried.
     placing: VecDeque<SlotId>,
     /// Asks the parent has not answered, with the symbol asked for.
@@ -159,11 +159,11 @@ fn run(tape: &Tape, slip: Slip) -> Result<(), Broke> {
     core.slip = slip;
     let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
     let mut world = World {
-        words: Vec::new(),
-        symbols: Vec::new(),
-        threads: vec![Thread::Running; THREADS],
-        asks: Vec::new(),
-        publishes: Vec::new(),
+        words: GuardedVec::default(),
+        symbols: GuardedVec::default(),
+        threads: GuardedVec::from_iter([Thread::Running; THREADS]),
+        asks: GuardedVec::default(),
+        publishes: GuardedVec::default(),
         placing: VecDeque::new(),
         parent: VecDeque::new(),
     };
@@ -281,7 +281,7 @@ fn a_wake_before_the_store_is_caught() {
 fn duplicate_fires_share_capacity_and_only_unanswered_slots_expire_in_slot_order() {
     let config = Config { most_slots: 3, most_waiters: 3, ask_bound: BOUND };
     let mut core = FirstCall::new(config, blaze_own::testing::heap().alloc());
-    let mut out = Vec::new();
+    let mut out = GuardedVec::default();
     for n in 0..3 {
         core.slot_of(symbol(n), &mut out).expect("numbered");
     }

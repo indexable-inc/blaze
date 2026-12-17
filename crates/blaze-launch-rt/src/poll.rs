@@ -110,8 +110,8 @@ pub struct Resume {
 }
 
 impl Resume {
-    pub fn moves(&self) -> &[Move] {
-        &self.moves[..self.len]
+    pub fn moves(&self) -> Result<&[Move], PollError> {
+        self.moves.get(..self.len).ok_or(PollError::TooManyMoves)
     }
 
     fn push(&mut self, m: Move) -> Result<(), PollError> {
@@ -364,14 +364,15 @@ fn plan_moves(
 /// Performs `resume`'s moves on the stopped thread: every source read, then every destination
 /// written. Stops at the first address `mem` refuses.
 pub fn apply<M: StackMemory>(resume: &Resume, regs: &mut ThreadRegs, mem: &mut M) -> Result<(), PollError> {
+    let moves = resume.moves()?;
     let mut words = [0u64; MAX_MOVES];
-    for (m, word) in resume.moves().iter().zip(&mut words) {
+    for (m, word) in moves.iter().zip(&mut words) {
         *word = match m.from {
             Src::Word(word) => word,
             Src::Stack(at) => mem.read(at).ok_or(PollError::Stack { at })?,
         };
     }
-    for (m, &word) in resume.moves().iter().zip(&words) {
+    for (m, &word) in moves.iter().zip(&words) {
         match m.to {
             Dst::X(n) => *regs.x.get_mut(usize::from(n))
                 .ok_or(PollError::SavedRegister { dwarf: u16::from(n) })? = word,
@@ -843,14 +844,15 @@ mod osr_registry_tests {
     impl StackMemory for ModelStack {
         fn read(&self, at: u64) -> Option<u64> {
             let off = at.checked_sub(STACK_LO)?;
-            (off % 8 == 0 && (off / 8) < STACK_WORDS as u64).then(|| self.words[(off / 8) as usize])
+            if off % 8 != 0 { return None; }
+            self.words.get(usize::try_from(off / 8).ok()?).copied()
         }
         fn write(&mut self, at: u64, word: u64) -> Option<()> {
             let off = at.checked_sub(STACK_LO)?;
-            if off % 8 != 0 || (off / 8) >= STACK_WORDS as u64 {
+            if off % 8 != 0 {
                 return None;
             }
-            self.words[(off / 8) as usize] = word;
+            *self.words.get_mut(usize::try_from(off / 8).ok()?)? = word;
             Some(())
         }
     }
@@ -884,7 +886,7 @@ mod osr_registry_tests {
             }
             let sealed = seal(e).expect("structurally valid record");
             let bytes = encoded(&sealed, alloc);
-            assert!(registry.register_fast_record(base, 32, std::vec::Vec::from(bytes.as_slice()).leak()));
+            assert!(registry.register_fast_record(base, 32, Box::leak(Box::<[u8]>::from(bytes.as_slice()))));
             assert!(registry.register_variant(base, 0, 0x2000));
             let mut regs = ThreadRegs { sp: start, pc: base + 12, ..ThreadRegs::default() };
             regs.x[29] = start + 32;
@@ -915,7 +917,7 @@ mod osr_registry_tests {
             }
             let sealed = seal(e).expect("seal fast record");
             let bytes = encoded(&sealed, alloc);
-            assert!(registry.register_fast_record(base, 32, std::vec::Vec::from(bytes.as_slice()).leak()));
+            assert!(registry.register_fast_record(base, 32, Box::leak(Box::<[u8]>::from(bytes.as_slice()))));
             assert!(registry.register_variant(base, 0, 0x2000));
             let mut regs = ThreadRegs { sp: STACK_LO + 512, pc: base + 12, ..ThreadRegs::default() };
             regs.x[29] = regs.sp + 32;
@@ -952,7 +954,7 @@ mod osr_registry_tests {
         }
         let sealed = seal(e).expect("seal fast record");
         let buf = encoded(&sealed, alloc);
-        let static_bytes: &'static [u8] = std::vec::Vec::from(buf.as_slice()).leak();
+        let static_bytes: &'static [u8] = Box::leak(Box::<[u8]>::from(buf.as_slice()));
 
         let fast_base = 0x1000_0000u64;
         let variant_entry = 0x2000_0000u64;
@@ -1020,7 +1022,7 @@ mod osr_registry_tests {
         let page = crate::sys::page().expect("page size");
         let code = crate::sys::Code::map_with_data(page, page).expect("code with poll page");
         let poll_addr = use_reserved_poll_page(code.data_base(), page).expect("protect reserved poll page");
-        assert_eq!(poll_addr, code.data_base() as u64);
+        assert_eq!(poll_addr, crate::wide(code.data_base()));
         assert_eq!(poll_page_addr(), poll_addr);
         assert!(is_poll_page_addr(code.data_base()));
         // Never replace a working page with an unaligned range.
@@ -1030,7 +1032,7 @@ mod osr_registry_tests {
         assert_eq!(poll_page_addr(), poll_addr);
         assert!(is_poll_page_addr(code.data_base() + page - 1));
         assert!(
-            blaze_code::a64::adrp_to(0x9000_0010, code.base() as u64, poll_addr).is_ok(),
+            blaze_code::a64::adrp_to(0x9000_0010, crate::wide(code.base()), poll_addr).is_ok(),
             "reserved poll page must always be within AArch64 ADRP ±4 GiB reach"
         );
         arm_poll_page().expect("arm reserved poll page");

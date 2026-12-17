@@ -23,6 +23,8 @@
 use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use blaze_own::{SharedAlloc, cap::Vec};
+
 use crate::shm_jit_ring::{
     DonePushStatus, DrainReport, EnqueueStatus, PromoteDone, PromoteKind, PromoteReq,
     ShmPromoteRing, ShmRingConfig, ShmRingError,
@@ -318,28 +320,39 @@ impl DispatchMetrics {
 }
 
 /// 1-process lock-free Tier-0 interpreter dispatch table + shared-memory async promotion ring.
-pub struct Tier0DispatchRuntime {
+pub struct Tier0DispatchRuntime<'a> {
+    alloc: SharedAlloc<'a>,
     ring: ShmPromoteRing,
     native_base: usize,
     config: Tier0DispatchConfig,
-    slot_words: Box<[AtomicUsize]>,
-    slot_meta: Box<[SlotPromoteMeta]>,
+    slot_words: Vec<AtomicUsize>,
+    slot_meta: Vec<SlotPromoteMeta>,
     metrics: DispatchMetrics,
 }
 
-impl Tier0DispatchRuntime {
+impl Drop for Tier0DispatchRuntime<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            self.slot_words.clear_and_free();
+            self.slot_meta.clear_and_free();
+        }
+    }
+}
+
+impl<'a> Tier0DispatchRuntime<'a> {
     /// Creates a new [`Tier0DispatchRuntime`] backed by an anonymous shared-memory promotion ring.
     pub fn try_new(
         ring_config: ShmRingConfig,
         native_base: usize,
         dispatch_config: Tier0DispatchConfig,
+        alloc: SharedAlloc<'a>,
     ) -> Result<Self, DispatchInitError> {
         dispatch_config.validate()?;
         if native_base == 0 {
             return Err(DispatchInitError::ZeroNativeBase);
         }
         let ring = ShmPromoteRing::create_anonymous(ring_config).map_err(DispatchInitError::Ring)?;
-        Self::try_from_ring(ring, native_base, dispatch_config)
+        Self::try_from_ring(ring, native_base, dispatch_config, alloc)
     }
 
     /// Creates a [`Tier0DispatchRuntime`] over an existing [`ShmPromoteRing`] (for example, one
@@ -348,6 +361,7 @@ impl Tier0DispatchRuntime {
         ring: ShmPromoteRing,
         native_base: usize,
         dispatch_config: Tier0DispatchConfig,
+        alloc: SharedAlloc<'a>,
     ) -> Result<Self, DispatchInitError> {
         dispatch_config.validate()?;
         if native_base == 0 {
@@ -355,24 +369,28 @@ impl Tier0DispatchRuntime {
         }
         let slot_count = blaze_own::blaze_int::idx(ring.slot_count());
         // The validated ring bounds this count by the launcher slot limit.
-        let mut words = Vec::new();
-        let mut meta = Vec::new();
-        words.try_reserve_exact(slot_count)
-            .map_err(|_| DispatchInitError::Allocation { what: "dispatch words", slots: slot_count })?;
-        meta.try_reserve_exact(slot_count)
-            .map_err(|_| DispatchInitError::Allocation { what: "promotion metadata", slots: slot_count })?;
-        for _ in 0..slot_count {
-            words.push(AtomicUsize::new(0));
-            meta.push(SlotPromoteMeta::cold());
-        }
-        Ok(Self {
+        // Install the owner before the first reservation so both failure paths
+        // release the ring and any storage already allocated.
+        let mut runtime = Self {
+            alloc,
             ring,
             native_base,
             config: dispatch_config,
-            slot_words: words.into_boxed_slice(),
-            slot_meta: meta.into_boxed_slice(),
+            slot_words: Vec::new(),
+            slot_meta: Vec::new(),
             metrics: DispatchMetrics::new(),
-        })
+        };
+        with alloc = alloc.local() {
+            runtime.slot_words.try_reserve_exact(slot_count)
+                .map_err(|_| DispatchInitError::Allocation { what: "dispatch words", slots: slot_count })?;
+            runtime.slot_meta.try_reserve_exact(slot_count)
+                .map_err(|_| DispatchInitError::Allocation { what: "promotion metadata", slots: slot_count })?;
+            for _ in 0..slot_count {
+                runtime.slot_words.push(AtomicUsize::new(0));
+                runtime.slot_meta.push(SlotPromoteMeta::cold());
+            }
+        }
+        Ok(runtime)
     }
 
     /// Borrows the underlying lock-free shared-memory promotion ring for background workers.
@@ -387,7 +405,7 @@ impl Tier0DispatchRuntime {
     #[inline]
     #[must_use]
     pub fn slot_table(&self) -> &[AtomicUsize] {
-        &self.slot_words
+        self.slot_words.as_slice()
     }
 
     /// Returns the configured promotion thresholds and drain batch bound.
@@ -410,8 +428,8 @@ impl Tier0DispatchRuntime {
     #[must_use]
     pub fn slot_epoch(&self, slot_idx: u32) -> Option<u32> {
         let idx = usize::try_from(slot_idx).ok()?;
-        let word = self.slot_words.get(idx)?;
-        let meta = self.slot_meta.get(idx)?;
+        let word = self.slot_words.as_slice().get(idx)?;
+        let meta = self.slot_meta.as_slice().get(idx)?;
         // Acquire on `slot_words[idx]` pairs with `drain_ready_slots`'s `Release`, guaranteeing
         // `meta.epoch` written in `before_swap` is visible whenever `slot_word != 0`.
         if word.load(Ordering::Acquire) == 0 {
@@ -426,15 +444,15 @@ impl Tier0DispatchRuntime {
     #[must_use]
     pub fn slot_promote_attempts(&self, slot_idx: u32) -> Option<u32> {
         let idx = usize::try_from(slot_idx).ok()?;
-        Some(self.slot_meta.get(idx)?.promote_attempts.load(Ordering::Relaxed))
+        Some(self.slot_meta.as_slice().get(idx)?.promote_attempts.load(Ordering::Relaxed))
     }
 
     /// Returns the current typed [`SlotRuntimeState`] for `slot_idx`, or `None` if out of range.
     #[must_use]
     pub fn slot_state(&self, slot_idx: u32) -> Option<SlotRuntimeState> {
         let idx = usize::try_from(slot_idx).ok()?;
-        let word = self.slot_words.get(idx)?;
-        let meta = self.slot_meta.get(idx)?;
+        let word = self.slot_words.as_slice().get(idx)?;
+        let meta = self.slot_meta.as_slice().get(idx)?;
 
         // A drainer publishes the native word before clearing pending. Sample
         // pending first so that observing the clear also makes the word visible.
@@ -457,14 +475,14 @@ impl Tier0DispatchRuntime {
     #[must_use]
     pub fn drain_ready_slots(&self) -> DrainReport {
         let report = self.ring.drain_checked(
-            &self.slot_words,
+            self.slot_words.as_slice(),
             self.native_base,
             self.config.drain_batch_limit,
             |done, _native_addr| {
                 // Written BEFORE `slot_words[slot_idx].store(addr, Release)` so any reader
                 // observing `slot_word != 0` via `Acquire` is guaranteed to see `done.epoch`.
                 let Ok(idx) = usize::try_from(done.slot_idx) else { return false };
-                let Some(meta) = self.slot_meta.get(idx) else { return false };
+                let Some(meta) = self.slot_meta.as_slice().get(idx) else { return false };
                 meta.epoch.store(done.epoch, Ordering::Relaxed);
                 true
             },
@@ -505,7 +523,7 @@ impl Tier0DispatchRuntime {
                 slot_count: self.ring.slot_count(),
             });
         };
-        let (Some(slot_word), Some(meta)) = (self.slot_words.get(idx), self.slot_meta.get(idx))
+        let (Some(slot_word), Some(meta)) = (self.slot_words.as_slice().get(idx), self.slot_meta.as_slice().get(idx))
         else {
             return Err(DispatchError::SlotOutOfRange {
                 slot_idx,
@@ -568,7 +586,7 @@ impl Tier0DispatchRuntime {
         let Ok(idx) = usize::try_from(slot_idx) else {
             return OsrPollOutcome::SlotOutOfRange { slot_idx, slot_count: self.ring.slot_count() };
         };
-        let (Some(slot_word), Some(meta)) = (self.slot_words.get(idx), self.slot_meta.get(idx))
+        let (Some(slot_word), Some(meta)) = (self.slot_words.as_slice().get(idx), self.slot_meta.as_slice().get(idx))
         else {
             return OsrPollOutcome::SlotOutOfRange { slot_idx, slot_count: self.ring.slot_count() };
         };
@@ -1104,6 +1122,7 @@ mod tests {
             ShmRingConfig { req_capacity: 8, done_capacity: 8, slot_count: 64 },
             TEST_NATIVE_BASE,
             Tier0DispatchConfig::DEFAULT,
+            blaze_own::testing::heap().shared(),
         )
         .expect("tier0 dispatch runtime");
 
@@ -1151,6 +1170,7 @@ mod tests {
             ShmRingConfig { req_capacity: 8, done_capacity: 8, slot_count: 64 },
             TEST_NATIVE_BASE,
             Tier0DispatchConfig::DEFAULT,
+            blaze_own::testing::heap().shared(),
         )
         .expect("tier0 dispatch runtime");
 
@@ -1248,6 +1268,7 @@ mod tests {
                 osr_backedge_threshold: 16,
                 drain_batch_limit: 8,
             },
+            blaze_own::testing::heap().shared(),
         )
         .expect("second process runtime");
         let service2 = BackgroundPromoteService::new(runtime2.ring(), &store, &compiler);
@@ -1283,6 +1304,7 @@ mod tests {
             ShmRingConfig { req_capacity: 2, done_capacity: 2, slot_count: 1 },
             TEST_NATIVE_BASE,
             Tier0DispatchConfig::DEFAULT,
+            blaze_own::testing::heap().shared(),
         ).expect("dispatch runtime");
         let key = item_key_for(0);
         let hits = runtime.config().osr_backedge_threshold;
@@ -1318,6 +1340,7 @@ mod tests {
                 osr_backedge_threshold: 8,
                 drain_batch_limit: 4,
             },
+            blaze_own::testing::heap().shared(),
         )
         .expect("tiny-ring dispatch runtime");
         let interp = DeterministicInterp::new();
@@ -1377,6 +1400,7 @@ mod tests {
                 osr_backedge_threshold: 32,
                 drain_batch_limit: 4,
             },
+            blaze_own::testing::heap().shared(),
         )
         .expect("osr runtime");
         let store = AtomicTestCodeStore::new();
@@ -1411,6 +1435,7 @@ mod tests {
                 osr_backedge_threshold: 16,
                 drain_batch_limit: 8,
             },
+            blaze_own::testing::heap().shared(),
         )
         .expect("concurrent runtime");
         let interp = DeterministicInterp::new();

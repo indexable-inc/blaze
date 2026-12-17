@@ -44,7 +44,9 @@ impl RecordSource for OneFile {
 /// Record `n`'s bytes: distinct per `n`, of a length that takes several parts of `part`.
 fn record<'a>(n: u8, len: usize) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
     let mut bytes = guard(cap::Vec::with_capacity(len), alloc);
-    bytes.extend_from_iter((0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(n)));
+    bytes.get_mut().0.extend_from_iter((0..len).map(|i| {
+        blaze_own::blaze_int::Cast::<usize, u8>::truncate(i).wrapping_mul(31).wrapping_add(n)
+    }));
     bytes
 }
 
@@ -54,9 +56,9 @@ fn id_of(bytes: &[u8]) -> RecordId {
 
 /// `bytes` sent as record `record` in parts of `part` bytes.
 fn send(received: &mut Received<'_>, record: RecordId, bytes: &[u8], part: usize) -> Result<(), RunModeError> {
-    let total = bytes.len() as u64;
+    let total = crate::wide(bytes.len());
     for (i, chunk) in bytes.chunks(part).enumerate() {
-        received.part(record, (i * part) as u64, total, chunk)?;
+        received.part(record, crate::wide(i * part), total, chunk)?;
     }
     Ok(())
 }
@@ -79,7 +81,7 @@ fn n_records_are_held_as_their_ids_name_with_no_file() {
     let records = with alloc = allocator {
         let mut records = guard(cap::Vec::with_capacity(12), allocator);
         for n in 0..12u8 {
-            records.push(record(n, 100 + 37 * usize::from(n)));
+            records.get_mut().0.push(record(n, 100 + 37 * usize::from(n)));
         }
         records
     };
@@ -88,14 +90,14 @@ fn n_records_are_held_as_their_ids_name_with_no_file() {
         send(&mut received, id_of(bytes), bytes, 64).expect("a record sent in order is held");
         assert!(received.assembling().is_none(), "a whole record is not being assembled");
     }
-    let mut scratch = std::vec::Vec::new();
+    let mut scratch = guard(cap::Vec::new(), alloc());
     for bytes in records.get().0.iter() {
         let bytes = bytes.get().0.as_slice();
         let got = received.bytes_of(id_of(bytes), &NoFiles, &mut scratch).expect("a sent record is read with no file");
         assert_eq!(got, &bytes[..], "the bytes held are the bytes sent");
         assert_eq!(id_of(got), id_of(bytes), "they hash to the id the child asks by");
     }
-    assert!(scratch.is_empty(), "no file was read");
+    assert!(scratch.as_slice().is_empty(), "no file was read");
     let never = id_of(b"a record never sent");
     assert_eq!(refusal(received.bytes_of(never, &NoFiles, &mut scratch).expect_err("a record never sent")), (never, SentRefused::NotSent));
     assert_eq!(refusal(received.again(never, &NoFiles, &[]).expect_err("a record never sent, the second read")), (never, SentRefused::NotSent));
@@ -165,12 +167,12 @@ fn each_breach_is_refused_by_name() {
 #[test]
 fn a_run_reads_its_records_one_way() {
     let bytes = with alloc = alloc() { record(3, 90) };
-    let file = OneFile { id: id_of(&bytes), bytes };
+    let file = OneFile { id: id_of(bytes.as_slice()), bytes };
     let bytes = file.bytes.as_slice();
     let mut received = Received::new(alloc());
-    let mut scratch = std::vec::Vec::new();
+    let mut scratch = guard(cap::Vec::new(), alloc());
     assert_eq!(received.bytes_of(file.id, &file, &mut scratch).expect("the file path reads"), &bytes[..]);
-    assert_eq!(received.again(file.id, &file, &scratch).expect("and reads again"), &bytes[..]);
+    assert_eq!(received.again(file.id, &file, scratch.as_slice()).expect("and reads again"), &bytes[..]);
     assert_eq!(refusal(received.part(file.id, 0, 90, &bytes).expect_err("bytes after files")), (file.id, SentRefused::AfterFiles));
 }
 
@@ -181,30 +183,31 @@ fn a_run_reads_its_records_one_way() {
 /// more. Expected: passes with no output.
 #[test]
 fn the_wire_refuses_a_record_cut_short_and_takes_a_whole_one() {
-    let part = BYTES_PART_MOST as usize;
+    let part = usize::try_from(BYTES_PART_MOST).expect("part length");
     let bytes = with alloc = alloc() { record(7, 2 * part + 5) };
     let bytes = bytes.as_slice();
     let id = id_of(&bytes);
-    let total = bytes.len() as u64;
+    let total = crate::wide(bytes.len());
     let pairs = [Declared { symbol: WireSymbol([4; 32]), slot: Slot(2) }];
     let mut acts = guard(cap::Vec::new(), alloc());
 
-    let mut cut = std::vec::Vec::new();
-    Down::Bytes { record: id, at: 0, total, part: &bytes[..part] }.encode(1, &mut cut).expect("part 1 encodes");
-    Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut cut).expect("Declare encodes");
+    let allocator = alloc();
+    let mut cut = guard(cap::Vec::new(), allocator);
+    Down::Bytes { record: id, at: 0, total, part: &bytes[..part] }.encode(1, &mut (&mut cut.get_mut().0, allocator)).expect("part 1 encodes");
+    Down::Declare { pairs: List::of(&pairs) }.encode(2, &mut (&mut cut.get_mut().0, allocator)).expect("Declare encodes");
     let mut mode = RunMode::new(alloc());
-    let error = mode.on(Event::Frame(&cut), &mut acts).expect_err("a record cut short");
-    assert_eq!(refusal(error), (id, SentRefused::Partial { got: part as u64, total }));
+    let error = mode.on(Event::Frame(cut.as_slice()), &mut acts).expect_err("a record cut short");
+    assert_eq!(refusal(error), (id, SentRefused::Partial { got: crate::wide(part), total }));
 
-    let mut whole = std::vec::Vec::new();
+    let mut whole = guard(cap::Vec::new(), allocator);
     for (i, chunk) in bytes.chunks(part).enumerate() {
-        Down::Bytes { record: id, at: (i * part) as u64, total, part: chunk }.encode(1 + i as u64, &mut whole).expect("a part encodes");
+        Down::Bytes { record: id, at: crate::wide(i * part), total, part: chunk }.encode(1 + crate::wide(i), &mut (&mut whole.get_mut().0, allocator)).expect("a part encodes");
     }
-    Down::Declare { pairs: List::of(&pairs) }.encode(9, &mut whole).expect("Declare encodes");
-    Down::Publish { slot: Slot(2), tier: Tier::Zero, record: id }.encode(10, &mut whole).expect("Publish encodes");
+    Down::Declare { pairs: List::of(&pairs) }.encode(9, &mut (&mut whole.get_mut().0, allocator)).expect("Declare encodes");
+    Down::Publish { slot: Slot(2), tier: Tier::Zero, record: id }.encode(10, &mut (&mut whole.get_mut().0, allocator)).expect("Publish encodes");
     let mut mode = RunMode::new(alloc());
-    acts.clear();
-    mode.on(Event::Frame(&whole), &mut acts).expect("whole parts, then the record's publication");
-    let mut scratch = std::vec::Vec::new();
+    acts.get_mut().0.clear();
+    mode.on(Event::Frame(whole.as_slice()), &mut acts).expect("whole parts, then the record's publication");
+    let mut scratch = guard(cap::Vec::new(), alloc());
     assert_eq!(mode.received.bytes_of(id, &NoFiles, &mut scratch).expect("held"), &bytes[..]);
 }

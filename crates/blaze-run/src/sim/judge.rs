@@ -16,6 +16,7 @@ use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
 use super::{harness, key, oracle};
+use crate::guarded::GuardedVec;
 use crate::head::{Head, HeadRow, ReadDigest, encode};
 use crate::judge::{
     Budget, Change, JudgeFinding, JudgeRecordError, JudgeRow, Kind, RECORD, TestItem, judge, open,
@@ -155,8 +156,8 @@ impl Drawn {
         row(item(self.i), test, ignore, PANICS[panics], own(self.i), budget)
     }
 
-    fn asks(&self) -> Vec<Ask> {
-        let mut asks = vec![Ask::Fn(own(self.i))];
+    fn asks(&self) -> GuardedVec<'static, Ask> {
+        let mut asks = GuardedVec::from_iter([Ask::Fn(own(self.i))]);
         asks.extend((0..CODE).filter(|k| bit(self.entered, *k)).map(|k| Ask::Fn(code(k))));
         asks.extend((0..READS).filter(|k| bit(self.reads, *k)).map(|k| Ask::Read(read(k))));
         asks
@@ -164,7 +165,7 @@ impl Drawn {
 
     /// The model (D, as judge.rs's module documentation states it): the kinds this test must be
     /// reported for, in kind code order.
-    fn want(&self, code_moved: u64, reads_moved: u64, out: &mut Vec<(TestId, Kind)>) {
+    fn want(&self, code_moved: u64, reads_moved: u64, out: &mut GuardedVec<'static, (TestId, Kind)>) {
         let test = base_id(self.i);
         if self.deleted {
             out.push((test, Kind::TestDeleted));
@@ -202,13 +203,13 @@ enum Pairing {
 
 fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
     let n = tape.range(1..8, "base tests");
-    let drawn: Vec<Drawn> = (0..n).map(|i| Drawn::draw(tape, i)).collect();
+    let drawn: GuardedVec<'static, Drawn> = (0..n).map(|i| Drawn::draw(tape, i)).collect();
     let added_last = tape.bool("a test is added after the last");
     let code_moved = tape.below(1 << CODE, "the functions the change moved");
     let reads_moved = tape.below(1 << READS, "the expectations the change moved");
 
-    let base: Vec<JudgeRow<'static>> = drawn.iter().map(Drawn::base_row).collect();
-    let mut tree = Vec::new();
+    let base: GuardedVec<'static, JudgeRow<'static>> = drawn.iter().map(Drawn::base_row).collect();
+    let mut tree = GuardedVec::default();
     for one in &drawn {
         if one.added_before {
             // An odd item: between the one before and this one.
@@ -222,8 +223,8 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         tree.push(row(TestItem(key(2 * n + 1)), TestId(key(250)), None, ShouldPanic::No, FnName(key(59)), None));
     }
 
-    let asks: Vec<(&Drawn, Vec<Ask>)> = drawn.iter().filter(|one| one.has_head).map(|one| (one, one.asks())).collect();
-    let rows: Vec<HeadRow<'_>> = asks
+    let asks: GuardedVec<'static, (&Drawn, GuardedVec<'static, Ask>)> = drawn.iter().filter(|one| one.has_head).map(|one| (one, one.asks())).collect();
+    let rows: GuardedVec<'static, HeadRow<'_>> = asks
         .iter()
         .map(|(one, asks)| {
             let i = one.i;
@@ -232,17 +233,17 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
         })
         .collect();
     let asked_reads = drawn.iter().filter(|one| one.has_head).fold(0, |all, one| all | one.reads);
-    let reads: Vec<(ReadName, ReadDigest)> =
+    let reads: GuardedVec<'static, (ReadName, ReadDigest)> =
         (0..READS).filter(|k| bit(asked_reads, *k)).map(|k| (read(k), ReadDigest(key(80 + k)))).collect();
     let head_bytes = encode(&rows, &reads, blaze_own::testing::heap().alloc()).map_err(harness)?;
     let head = Head::open(head_bytes.as_slice()).map_err(harness)?;
 
-    let mut moved: Vec<FnName> = (0..CODE).filter(|k| bit(code_moved, *k)).map(code).collect();
+    let mut moved: GuardedVec<'static, FnName> = (0..CODE).filter(|k| bit(code_moved, *k)).map(code).collect();
     moved.extend(drawn.iter().filter(|one| one.own_moved || one.deleted).map(|one| own(one.i)));
     moved.sort();
-    let expectations: Vec<ReadName> = (0..READS).filter(|k| bit(reads_moved, *k)).map(read).collect();
+    let expectations: GuardedVec<'static, ReadName> = (0..READS).filter(|k| bit(reads_moved, *k)).map(read).collect();
 
-    let paired: Vec<JudgeRow<'static>> = match pairing {
+    let paired: GuardedVec<'static, JudgeRow<'static>> = match pairing {
         Pairing::ByItem => tree.clone(),
         Pairing::ByPosition => tree.iter().zip(&base).map(|(t, b)| JudgeRow { item: b.item, ..*t }).collect(),
     };
@@ -258,9 +259,9 @@ fn run(tape: &Tape, pairing: Pairing) -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<JudgeFinding>| values.drop_with(alloc));
     with alloc = alloc { judge(&change, &mut out).map_err(harness)?; }
-    let got: Vec<(TestId, Kind)> = out.as_slice().iter().map(|finding| (finding.test, finding.kind())).collect();
+    let got: GuardedVec<'static, (TestId, Kind)> = out.as_slice().iter().map(|finding| (finding.test, finding.kind())).collect();
 
-    let mut want = Vec::new();
+    let mut want = GuardedVec::default();
     for one in &drawn {
         one.want(code_moved, reads_moved, &mut want);
     }
@@ -308,9 +309,9 @@ fn a_judge_pairing_by_position_misses_a_deletion_then_an_addition() {
 /// refused by name.
 #[test]
 fn each_kind_says_its_words_and_round_trips() {
-    let base: Vec<JudgeRow<'static>> =
+    let base: GuardedVec<'static, JudgeRow<'static>> =
         (0..8).map(|i| row(item(i), base_id(i), None, ShouldPanic::No, own(i), Some(BUDGET))).collect();
-    let mut tree = Vec::new();
+    let mut tree = GuardedVec::default();
     for (i, base_row) in (0u64..).zip(&base) {
         let mut now = *base_row;
         match i {
@@ -330,16 +331,16 @@ fn each_kind_says_its_words_and_round_trips() {
         }
     }
     // Test 7 has no head row; test 4 read two expectations.
-    let asks: Vec<Vec<Ask>> = (0..7)
+    let asks: GuardedVec<'static, GuardedVec<'static, Ask>> = (0..7)
         .map(|i| {
-            let mut asks = vec![Ask::Fn(code(0)), Ask::Fn(own(i))];
+            let mut asks = GuardedVec::from_iter([Ask::Fn(code(0)), Ask::Fn(own(i))]);
             if i == 4 {
                 asks.extend([Ask::Read(read(0)), Ask::Read(read(1))]);
             }
             asks
         })
         .collect();
-    let rows: Vec<HeadRow<'_>> = (0u64..).zip(&asks)
+    let rows: GuardedVec<'static, HeadRow<'_>> = (0u64..).zip(&asks)
         .map(|(i, asks)| {
             let last = if i == 0 { Last::Failed } else { Last::Passed { address: Address(key(200 + i)) } };
             HeadRow { test: base_id(i), last, micros: 1, asks }
@@ -348,7 +349,7 @@ fn each_kind_says_its_words_and_round_trips() {
     let reads = [(read(0), ReadDigest(key(80))), (read(1), ReadDigest(key(81)))];
     let head_bytes = encode(&rows, &reads, blaze_own::testing::heap().alloc()).expect("the head encodes");
     let head = Head::open(head_bytes.as_slice()).expect("the head opens");
-    let mut moved = vec![code(0), own(0), own(5)];
+    let mut moved = GuardedVec::from_iter([code(0), own(0), own(5)]);
     moved.sort();
     let expectations = [read(0), read(1)];
     let change = Change {
@@ -379,8 +380,8 @@ fn each_kind_says_its_words_and_round_trips() {
          test 6900000000000000's own body moved in the change that moved function 0a00000000000000 it entered\n\
          test 6b00000000000000 gained #[ignore] in a change the head cannot place: it has no last run of the test\n"
     );
-    let rules: Vec<u16> = out.as_slice().iter().map(JudgeFinding::rule).collect();
-    assert_eq!(rules, [0xC0FA_u16, 0xC0FB, 0xC0FC, 0xC0FD, 0xC0FE, 0xC101, 0xC0FB]);
+    let rules: GuardedVec<'static, u16> = out.as_slice().iter().map(JudgeFinding::rule).collect();
+    assert_eq!(rules.as_slice(), &[0xC0FA_u16, 0xC0FB, 0xC0FC, 0xC0FD, 0xC0FE, 0xC101, 0xC0FB]);
 
     let record = out.as_slice()[0].encode();
     assert_eq!(open(&record[..RECORD - 1]), Err(JudgeRecordError::Length { len: RECORD - 1 }));

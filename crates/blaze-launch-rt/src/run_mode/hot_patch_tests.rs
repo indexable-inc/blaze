@@ -44,7 +44,7 @@ const LDP_FP_LR_POST: u32 = 0xA8C1_7BFD;
 const MOV_W1_W0: u32 = 0x2A00_03E1;
 
 const fn movz_w0(imm16: u16) -> u32 {
-    0x5280_0000 | ((imm16 as u32) << 5)
+    0x5280_0000 | (blaze_own::blaze_int::Cast::<u16, u32>::widen(imm16) << 5)
 }
 
 const ENTRY_SYM: CodeSymbol = CodeSymbol([0xA1; 32]);
@@ -61,7 +61,7 @@ fn encode_const_fn(val: u16, alloc: Alloc<'static>) -> (RecordId, Guarded<'stati
     }
     let sealed = seal(r).expect("seal const fn");
     let bytes = with alloc = alloc { encoded_record(&sealed) };
-    let id = RecordId(blaze_blake3::hash(&bytes));
+    let id = RecordId(blaze_blake3::hash(bytes.as_slice()));
     (id, bytes)
 }
 
@@ -78,7 +78,7 @@ fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Ve
         push_inst(&mut r, MOV_FP_SP);
 
         for stage in 1u16..=3 {
-            let call_callee_at = r.code.len() as u32;
+            let call_callee_at = u32::try_from(r.code.len()).expect("tiny code fixture");
             push_inst(&mut r, ADRP_X16);
             push_inst(&mut r, LDR_X16_X16);
             push_inst(&mut r, BLR_X16);
@@ -86,7 +86,7 @@ fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Ve
             r.relocs.push(Reloc { at: call_callee_at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: callee_target, addend: 0 });
             push_inst(&mut r, MOV_W1_W0);
             push_inst(&mut r, movz_w0(stage));
-            let call_cp_at = r.code.len() as u32;
+            let call_cp_at = u32::try_from(r.code.len()).expect("tiny code fixture");
             push_inst(&mut r, ADRP_X16);
             push_inst(&mut r, LDR_X16_X16);
             push_inst(&mut r, BLR_X16);
@@ -101,7 +101,7 @@ fn encode_entry_fn(alloc: Alloc<'static>) -> (RecordId, Guarded<'static, cap::Ve
     declare(&mut r, &BasicDeclares).expect("declare entry fn");
     let sealed = seal(r).expect("seal entry fn");
     let bytes = with alloc = alloc { encoded_record(&sealed) };
-    let id = RecordId(blaze_blake3::hash(&bytes));
+    let id = RecordId(blaze_blake3::hash(bytes.as_slice()));
     (id, bytes)
 }
 
@@ -133,7 +133,8 @@ struct TestBind;
 impl Bind for TestBind {
     fn address(&mut self, name: &str, _cname: &CStr) -> Result<u64, BindError> {
         if name == CHECKPOINT_NAME {
-            Ok(test_hot_checkpoint as *const () as usize as u64)
+            // SAFETY: the checkpoint is a thin C function pointer.
+            Ok(unsafe { crate::fn_address::<extern "C" fn(c_int, c_int) -> c_int>(test_hot_checkpoint) })
         } else {
             Err(BindError::NotFound)
         }
@@ -164,10 +165,10 @@ static LIVE_PID_CHECK: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn test_hot_checkpoint(stage: c_int, val: c_int) -> c_int {
     let pid = blaze_sys::posix::thread::getpid().cast_unsigned();
-    let stage_u = stage as u32;
+    let stage_u = stage.cast_unsigned();
     let mut guard = LIVE_GATE.mu.lock().expect("lock gate");
     if (1..=3).contains(&stage_u) {
-        guard.observed[(stage_u - 1) as usize] = (pid, val);
+        guard.observed[blaze_own::blaze_int::idx(stage_u - 1)] = (pid, val);
     }
     guard.reached_stage = stage_u;
     LIVE_PID_CHECK.store(pid, Ordering::Release);
@@ -194,14 +195,17 @@ fn write_all_fd(fd: i32, mut bytes: &[u8]) {
     }
 }
 
-fn recv_one_frame(fd: i32, inbox: &mut std::vec::Vec<u8>) -> std::vec::Vec<u8> {
+fn recv_one_frame<'a>(fd: i32, inbox: &mut Guarded<'a, cap::Vec<u8>>) -> Guarded<'a, cap::Vec<u8>> {
+    let alloc = inbox.get().1;
     let f = blaze_sys::Fd::new(fd);
     let mut tmp = [0u8; 4096];
     let timeout = blaze_sys::Timespec::from_duration(Duration::from_secs(5));
     loop {
-        if let Some((item, took)) = split(inbox).expect("split frame") {
-            let owned = item.to_vec();
-            inbox.drain(..took);
+        if let Some((item, took)) = split(inbox.as_slice()).expect("split frame") {
+            let owned = guard(with alloc = alloc { cap::Vec::from_slice(item) }, alloc);
+            let remaining = inbox.as_slice().len() - took;
+            inbox.as_mut_slice().copy_within(took.., 0);
+            inbox.get_mut().0.truncate(remaining);
             return owned;
         }
         let mut pfd = [blaze_sys::posix::io::PollFd::new(f, blaze_sys::posix::io::PollEvents::IN)];
@@ -209,7 +213,7 @@ fn recv_one_frame(fd: i32, inbox: &mut std::vec::Vec<u8>) -> std::vec::Vec<u8> {
         assert!(ready > 0, "timed out waiting for child wire frame");
         let n = blaze_sys::posix::io::read(f, &mut tmp).expect("read parent");
         assert!(n > 0, "child closed socket unexpectedly");
-        inbox.extend_from_slice(&tmp[..n]);
+        with alloc = alloc { inbox.get_mut().0.extend_from_slice(&tmp[..n]); }
     }
 }
 
@@ -222,13 +226,13 @@ fn recv_one_frame(fd: i32, inbox: &mut std::vec::Vec<u8>) -> std::vec::Vec<u8> {
 /// 5. `Down::UpdateBlob` atomically swaps a live blob readable in-process.
 #[test]
 fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let (entry_id, entry_bytes) = encode_entry_fn(alloc);
     let (v1_id, v1_bytes) = encode_const_fn(11, alloc);
     let (v2_id, v2_bytes) = encode_const_fn(42, alloc);
     let (v3_id, v3_bytes) = encode_const_fn(99, alloc);
 
-    let mut records = super::HashIndexMap::new_in(Alloc::global());
+    let mut records = super::HashIndexMap::new_in(alloc);
     for (id, bytes) in [(entry_id, entry_bytes), (v1_id, v1_bytes), (v2_id, v2_bytes), (v3_id, v3_bytes)] {
         records.insert(id.0, bytes);
     }
@@ -260,30 +264,30 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
                 Handed::Unit,
                 TestBind,
                 End::Return,
-                blaze_own::SharedAlloc::global(),
+                blaze_own::testing::heap().shared(),
             )
             .expect("live run_mode::run")
         });
 
         // Pre-declare entry (slot 0) and callee (slot 1), register callee's FnSigHash, and
         // publish entry + callee v1!
-        let mut init = std::vec::Vec::new();
+        let mut init = guard(cap::Vec::new(), alloc);
         let decls = [
             Declared { symbol: WireSymbol(ENTRY_SYM.0), slot: Slot(0) },
             Declared { symbol: WireSymbol(CALLEE_SYM.0), slot: Slot(1) },
         ];
-        Down::Declare { pairs: List::of(&decls) }.encode(1, &mut init).expect("enc declare");
+        Down::Declare { pairs: List::of(&decls) }.encode(1, &mut (&mut init.get_mut().0, alloc)).expect("enc declare");
         let sigs = [SlotSig { slot: Slot(1), sig_hash: sig_v1 }];
-        Down::SlotSig { pairs: List::of(&sigs) }.encode(2, &mut init).expect("enc sig");
+        Down::SlotSig { pairs: List::of(&sigs) }.encode(2, &mut (&mut init.get_mut().0, alloc)).expect("enc sig");
         Down::Publish { slot: Slot(1), tier: Tier::Zero, record: v1_id }
-            .encode(3, &mut init)
+            .encode(3, &mut (&mut init.get_mut().0, alloc))
             .expect("enc pub callee v1");
         Down::Publish { slot: Slot(0), tier: Tier::Zero, record: entry_id }
-            .encode(4, &mut init)
+            .encode(4, &mut (&mut init.get_mut().0, alloc))
             .expect("enc pub entry");
-        write_all_fd(parent_raw, &init);
+        write_all_fd(parent_raw, init.as_slice());
 
-        let mut inbox = std::vec::Vec::new();
+        let mut inbox = guard(cap::Vec::new(), alloc);
 
         // Wait until live guest reaches checkpoint 1 after calling `callee()` -> must return v1 (11)!
         let pid_stage1 = {
@@ -298,25 +302,25 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
         };
 
         // Send `Down::PatchSlot` to swap callee v1 -> v2 (42) with matching FnSigHash while alive!
-        let mut patch1 = std::vec::Vec::new();
+        let mut patch1 = guard(cap::Vec::new(), alloc);
         let binds1 = [PatchBind { slot: Slot(1), record: v2_id, sig_hash: sig_v1 }];
         Down::PatchSlot { txn: Txn(1), binds: List::of(&binds1), together: false }
-            .encode(10, &mut patch1)
+            .encode(10, &mut (&mut patch1.get_mut().0, alloc))
             .expect("enc patch1");
-        write_all_fd(parent_raw, &patch1);
+        write_all_fd(parent_raw, patch1.as_slice());
 
         // Drain any early `Up::Need` frames if entry fired before `Publish`, until `HotPatchAck`.
         loop {
             let item = recv_one_frame(parent_raw, &mut inbox);
-            if is_hot_patch_frame(&item) {
-                let (_, reply) = HotPatchUp::decode(&item).expect("decode ack");
+            if is_hot_patch_frame(item.as_slice()) {
+                let (_, reply) = HotPatchUp::decode(item.as_slice()).expect("decode ack");
                 assert_eq!(
                     reply,
                     HotPatchUp::HotPatchAck { txn: Txn(1), generation: 1, patched: 1, retreated: 0 }
                 );
                 break;
             } else {
-                let (_, up) = Up::decode(&item).expect("decode up");
+                let (_, up) = Up::decode(item.as_slice()).expect("decode up");
                 assert!(matches!(up, Up::Need { .. }), "unexpected up: {up:?}");
             }
         }
@@ -336,20 +340,20 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
         }
 
         // Now send `Down::PatchSlot` with MISMATCHED FnSigHash (`v3 = 99`) -> must REFUSE loudly!
-        let mut patch_bad = std::vec::Vec::new();
+        let mut patch_bad = guard(cap::Vec::new(), alloc);
         let binds_bad = [PatchBind { slot: Slot(1), record: v3_id, sig_hash: sig_bad }];
         Down::PatchSlot { txn: Txn(2), binds: List::of(&binds_bad), together: false }
-            .encode(11, &mut patch_bad)
+            .encode(11, &mut (&mut patch_bad.get_mut().0, alloc))
             .expect("enc bad patch");
-        write_all_fd(parent_raw, &patch_bad);
+        write_all_fd(parent_raw, patch_bad.as_slice());
 
         let item = recv_one_frame(parent_raw, &mut inbox);
-        assert!(is_hot_patch_frame(&item));
+        assert!(is_hot_patch_frame(item.as_slice()));
         assert_eq!(
-            HotPatchUp::decode(&item),
+            HotPatchUp::decode(item.as_slice()),
             Ok((
                 // next_id starts at 1, ack was 1 (or after Need), just check body:
-                HotPatchUp::decode(&item).unwrap().0,
+                HotPatchUp::decode(item.as_slice()).unwrap().0,
                 HotPatchUp::HotPatchRefused {
                     txn: Txn(2),
                     slot: Slot(1),
@@ -359,14 +363,14 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
         );
 
         // Also send `Down::UpdateBlob` to live-swap a GPU shader/comptime blob!
-        let mut blob_msg = std::vec::Vec::new();
+        let mut blob_msg = guard(cap::Vec::new(), alloc);
         Down::UpdateBlob { asset_id: 9001, bytes: b"live_shader_v2" }
-            .encode(12, &mut blob_msg)
+            .encode(12, &mut (&mut blob_msg.get_mut().0, alloc))
             .expect("enc blob");
-        write_all_fd(parent_raw, &blob_msg);
+        write_all_fd(parent_raw, blob_msg.as_slice());
         let blob_item = recv_one_frame(parent_raw, &mut inbox);
-        assert!(is_hot_patch_frame(&blob_item));
-        let (_, blob_reply) = HotPatchUp::decode(&blob_item).expect("decode blob reply");
+        assert!(is_hot_patch_frame(blob_item.as_slice()));
+        let (_, blob_reply) = HotPatchUp::decode(blob_item.as_slice()).expect("decode blob reply");
         assert!(matches!(blob_reply, HotPatchUp::BlobUpdated { asset_id: 9001, generation } if generation >= 1));
         assert_eq!(LIVE_BLOBS.read(9001).map(|v| v.bytes), Some(&b"live_shader_v2"[..]));
 
@@ -400,7 +404,7 @@ use blaze_run::SlotId;
 /// pinning.
 #[test]
 fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let (a_v1, a_v1_bytes) = encode_const_fn(10, alloc);
     let (b_v1, b_v1_bytes) = encode_const_fn(20, alloc);
     let (a_v2, a_v2_bytes) = encode_const_fn(100, alloc);
@@ -408,7 +412,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let (caller_fast, caller_fast_bytes) = encode_const_fn(1, alloc);
     let (caller_opt, caller_opt_bytes) = encode_const_fn(2, alloc);
 
-    let mut records = super::HashIndexMap::new_in(Alloc::global());
+    let mut records = super::HashIndexMap::new_in(alloc);
     for (id, bytes) in [
         (a_v1, a_v1_bytes),
         (b_v1, b_v1_bytes),
@@ -421,7 +425,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     }
     let store = MemStore { records };
 
-    let shared_alloc = blaze_own::SharedAlloc::global();
+    let shared_alloc = blaze_own::testing::heap().shared();
     let reg = crate::unwind_reg::RunRegistry::install(256, shared_alloc).expect("reg");
     let unwind = reg.writer().expect("unwind writer");
     let mut mem = NativeMemory::new(TestBind, alloc, shared_alloc, unwind).expect("native mem");
@@ -439,13 +443,13 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         mem.commit_gate(unpublished),
         Err(RunModeError::DataPast { at, len: 8 }) if at == unpublished
     ));
-    let body = mem.reserve(8, crate::arch::GATE_ALIGN as usize).expect("aligned body");
+    let body = mem.reserve(8, usize::try_from(crate::arch::GATE_ALIGN).expect("gate alignment")).expect("aligned body");
     assert!(matches!(mem.commit_gate(body), Err(RunModeError::DataPast { at, len: 8 }) if at == body));
     assert!(matches!(mem.write(body, &[1; 8]), Err(RunModeError::DataPast { at, len: 8 }) if at == body));
     let mut entries = guard(cap::Vec::new(), alloc);
-    let gate = with alloc = alloc { mem.install_gate(&[(body, body)], &mut entries) };
+    let gate = with alloc = alloc { mem.install_gate(&[(body, body)], &mut entries.get_mut().0) };
     let gate = gate.expect("gate");
-    assert!(mem.commit_gate(entries[0]).is_err());
+    assert!(mem.commit_gate(entries.as_slice()[0]).is_err());
     assert!(mem.write(gate, &[1; 8]).is_err());
     mem.commit_gate(gate).expect("first commit");
     assert!(mem.commit_gate(gate).is_err());
@@ -453,40 +457,40 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     let mut acts = guard(cap::Vec::new(), alloc);
 
     let _entry = mode.start(ENTRY_SYM, &mut acts).expect("start");
-    for act in acts.iter() {
+    for act in acts.as_slice().iter() {
         if let Act::Stub { slot } = *act {
             mem.stub(slot).expect("stub");
         }
     }
-    acts.clear();
+    acts.get_mut().0.clear();
 
     let sig_a = FnSigHash([0x11; 32]);
     let sig_b = FnSigHash([0x22; 32]);
-    let mut wire = std::vec::Vec::new();
+    let mut wire = guard(cap::Vec::new(), alloc);
     let decls = [
         Declared { symbol: WireSymbol(ENTRY_SYM.0), slot: Slot(0) },
         Declared { symbol: WireSymbol(CALLEE_SYM.0), slot: Slot(1) },
         Declared { symbol: WireSymbol(CALLEE2_SYM.0), slot: Slot(2) },
     ];
-    Down::Declare { pairs: List::of(&decls) }.encode(1, &mut wire).unwrap();
+    Down::Declare { pairs: List::of(&decls) }.encode(1, &mut (&mut wire.get_mut().0, alloc)).unwrap();
     let sigs = [
         SlotSig { slot: Slot(1), sig_hash: sig_a },
         SlotSig { slot: Slot(2), sig_hash: sig_b },
     ];
-    Down::SlotSig { pairs: List::of(&sigs) }.encode(2, &mut wire).unwrap();
-    Down::Publish { slot: Slot(0), tier: Tier::Zero, record: caller_fast }.encode(3, &mut wire).unwrap();
-    Down::Publish { slot: Slot(1), tier: Tier::Zero, record: a_v1 }.encode(4, &mut wire).unwrap();
-    Down::Publish { slot: Slot(2), tier: Tier::Zero, record: b_v1 }.encode(5, &mut wire).unwrap();
+    Down::SlotSig { pairs: List::of(&sigs) }.encode(2, &mut (&mut wire.get_mut().0, alloc)).unwrap();
+    Down::Publish { slot: Slot(0), tier: Tier::Zero, record: caller_fast }.encode(3, &mut (&mut wire.get_mut().0, alloc)).unwrap();
+    Down::Publish { slot: Slot(1), tier: Tier::Zero, record: a_v1 }.encode(4, &mut (&mut wire.get_mut().0, alloc)).unwrap();
+    Down::Publish { slot: Slot(2), tier: Tier::Zero, record: b_v1 }.encode(5, &mut (&mut wire.get_mut().0, alloc)).unwrap();
     // Promote caller (slot 0) to opt having inlined callee A (slot 1)!
     let inlined = [Slot(1)];
     Down::Promote { slot: Slot(0), record: caller_opt, inlined: List::of(&inlined), values: &[] }
-        .encode(6, &mut wire)
+        .encode(6, &mut (&mut wire.get_mut().0, alloc))
         .unwrap();
 
-    mode.on(Event::Frame(&wire), &mut acts).expect("init frame");
+    mode.on(Event::Frame(wire.as_slice()), &mut acts).expect("init frame");
     let mut next = 0;
-    while next < acts.len() {
-        match acts[next] {
+    while next < acts.as_slice().len() {
+        match acts.as_slice()[next] {
             Act::Stub { slot } => mem.stub(slot).unwrap(),
             Act::Place { slot, record } => mode.place(slot, record, &store, &mut mem, Plant::None, &mut acts).unwrap(),
             Act::Promote { slot, record } => mode.promote(slot, record, &store, &mut mem, Plant::None).unwrap(),
@@ -494,7 +498,7 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
         }
         next += 1;
     }
-    acts.clear();
+    acts.get_mut().0.clear();
     mode.sent();
 
     let call_thunk = |memory: &NativeMemory<'_, TestBind>, slot: SlotId| -> i32 {
@@ -513,15 +517,15 @@ fn transactional_together_gate_retreats_opt_inliner_and_pins_retired_pages() {
     assert_eq!(call_thunk(&mem, SlotId(2)), 20, "callee B is v1 (20)");
 
     // Transactional multi-function hot-patch (`together: true`) swapping A -> 100 and B -> 200!
-    wire.clear();
+    wire.get_mut().0.clear();
     let binds = [
         PatchBind { slot: Slot(1), record: a_v2, sig_hash: sig_a },
         PatchBind { slot: Slot(2), record: b_v2, sig_hash: sig_b },
     ];
     Down::PatchSlot { txn: Txn(9), binds: List::of(&binds), together: true }
-        .encode(7, &mut wire)
+        .encode(7, &mut (&mut wire.get_mut().0, alloc))
         .unwrap();
-    mode.on(Event::Frame(&wire), &mut acts).expect("patch frame");
+    mode.on(Event::Frame(wire.as_slice()), &mut acts).expect("patch frame");
     assert_eq!(acts.as_slice(), &[Act::HotPatch]);
     mode.apply_hot_patch(&store, &mut mem, Plant::None).expect("apply together patch");
 

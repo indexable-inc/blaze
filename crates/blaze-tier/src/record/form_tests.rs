@@ -148,12 +148,17 @@ fn every_section_round_trips_to_equal_bytes() {
     assert_eq!(view.word(0), Word { at: 0, target: view.word(0).target, addend: 4 }, "words sorted by offset");
     assert_eq!(view.lives(), 3);
     assert_eq!(view.live(2).place, Place::Slot { sp_offset: 32 });
-    assert_eq!(view.inline_frame(1).instance, InstanceKey([8; 32]));
-    assert_eq!(view.read_row(1), Read { fact: [3; 32], digest: [4; 32] });
+    assert_eq!(view.inline_frame(1).map(|row| row.instance), Some(InstanceKey([8; 32])));
+    assert_eq!(view.read_row(1), Some(Read { fact: [3; 32], digest: [4; 32] }));
+    assert_eq!(view.inline_frame(view.inline_frames()), None);
+    assert_eq!(view.read_row(view.reads()), None);
+    assert_eq!(view.position(view.positions()), None);
+    assert_eq!(view.name_row(view.names()), None);
+    assert_eq!(view.trap(usize::MAX), None);
     assert_eq!(view.unwind_frame(), Some(Frame::PLAIN));
     assert_eq!((view.code_align(), view.relro_align()), (6, 4), "the parts' alignments");
     assert_eq!(view.traps(), 2);
-    assert_eq!(view.trap(0), TrapRow { at: 40, kind: TrapKind::BodyEnd, site: None, held: Held::Stack(24), subject: None }, "trap rows by offset");
+    assert_eq!(view.trap(0), Some(TrapRow { at: 40, kind: TrapKind::BodyEnd, site: None, held: Held::Stack(24), subject: None }), "trap rows by offset");
     let subject = view.trap_at(44).and_then(|t| t.subject);
     assert_eq!(subject.map(|s| s.discriminants), Some([1, 5, 0, 0, 0, 0, 0, 0]), "the subject, zeroed past its count");
     assert_eq!(view.trap_at(44).map(|t| (t.site, t.held)), Some((Some((0x55, 7)), Held::Reg(3))));
@@ -367,7 +372,7 @@ fn bzcode10_carries_alignments_traps_and_places_position_slots() {
         let view = read(new_bytes.as_slice()).unwrap();
         assert_eq!((view.code_align(), view.relro_align()), (5, 4), "the alignments carried");
         assert_eq!(view.traps(), 1);
-        assert_eq!(view.trap(0), trap, "the trap row carried whole, its subject too");
+        assert_eq!(view.trap(0), Some(trap), "the trap row carried whole, its subject too");
         assert_eq!(view.position_slots(), 2);
         let mut code = [0u8; 44];
         let mut relro = [0u8; 32];
@@ -488,7 +493,7 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         assert_eq!(view.loop_header(0).at, 5);
         assert_eq!(view.poll(0).at, 11);
         assert_eq!(view.unwind_row(0), Row { start: 5, len: 6, landing: 13, action: Action::Cleanup });
-        assert_eq!(view.trap(0).at, 19);
+        assert_eq!(view.trap(0).map(|row| row.at), Some(19));
 
         // Canonical round-trip encodes to byte-identical output.
         let again = seal(view.to_emitted(alloc)).expect("re-sealing decoded x86-64 record must succeed");
@@ -503,7 +508,7 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
         let leaf_bytes = encoded(&leaf_sealed, alloc);
         let leaf_view = read(leaf_bytes.as_slice()).expect("zero-reloc x86-64 leaf must read back");
         assert!(leaf_view.is_x86_64());
-        assert_eq!(leaf_view.trap(0).at, 5);
+        assert_eq!(leaf_view.trap(0).map(|row| row.at), Some(5));
         let resealed = seal(leaf_sealed.into_record()).expect("extracting a leaf must preserve its architecture");
         assert_eq!(encoded(&resealed, alloc).as_slice(), leaf_bytes.as_slice());
 

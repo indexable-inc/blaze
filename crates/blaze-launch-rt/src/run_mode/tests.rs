@@ -31,18 +31,18 @@ const G: Symbol = Symbol([2; 32]);
 
 #[test]
 fn close_refuses_a_partial_frame_or_record_even_without_waiters() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut acts = guard(cap::Vec::new(), alloc);
     let id = RecordId([7; 32]);
-    let mut wire = std::vec::Vec::new();
-    Down::Bytes { record: id, at: 0, total: 2, part: &[1] }.encode(1, &mut wire).unwrap();
+    let mut wire = guard(cap::Vec::new(), alloc);
+    Down::Bytes { record: id, at: 0, total: 2, part: &[1] }.encode(1, &mut (&mut wire.get_mut().0, alloc)).unwrap();
     let mut partial = RunMode::new(alloc);
-    let cut = wire.len() - 1;
-    partial.on(Event::Frame(&wire[..cut]), &mut acts).unwrap();
+    let cut = wire.as_slice().len() - 1;
+    partial.on(Event::Frame(&wire.as_slice()[..cut]), &mut acts).unwrap();
     assert_eq!(partial.on(Event::Closed, &mut acts), Err(RunModeError::Wire(super::WireError::Short { at: cut })));
 
     let mut mode = RunMode::new(alloc);
-    mode.on(Event::Frame(&wire), &mut acts).unwrap();
+    mode.on(Event::Frame(wire.as_slice()), &mut acts).unwrap();
     assert_eq!(mode.on(Event::Closed, &mut acts), Err(RunModeError::Sent {
         record: id,
         why: super::SentRefused::Partial { got: 1, total: 2 },
@@ -51,7 +51,7 @@ fn close_refuses_a_partial_frame_or_record_even_without_waiters() {
 
 #[test]
 fn slot_signature_replay_cannot_change_the_live_abi() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut acts = guard(cap::Vec::new(), alloc);
     let mut mode = RunMode::new(alloc);
     let slot = Slot(7);
@@ -70,13 +70,14 @@ fn slot_signature_replay_cannot_change_the_live_abi() {
 #[test]
 fn pending_statics_preserve_order_and_detect_duplicates_across_frames_after_growth() {
     use blaze_launch::wire::data::Datum;
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut acts = guard(cap::Vec::new(), alloc);
     let mut mode = RunMode::new(alloc);
     let data: [Datum; 40] = core::array::from_fn(|i| {
         let mut symbol = [0; 32];
-        symbol[31] = i as u8; // shared prefix forces collisions during growth
-        Datum { symbol: WireSymbol(symbol), record: RecordId([i as u8; 32]) }
+        let byte = u8::try_from(i).expect("40 fixture rows");
+        symbol[31] = byte; // shared prefix forces collisions during growth
+        Datum { symbol: WireSymbol(symbol), record: RecordId([byte; 32]) }
     });
     mode.down(Down::Data { data: List::of(&data) }, &mut acts).unwrap();
     for (i, row) in data.iter().enumerate() {
@@ -90,15 +91,15 @@ fn pending_statics_preserve_order_and_detect_duplicates_across_frames_after_grow
 
 #[test]
 fn promotion_clear_deduplicates_only_until_drain() {
-    let mut mode = RunMode::new(Alloc::global());
+    let mut mode = RunMode::new(blaze_own::testing::heap().alloc());
     let slots = [Slot(64), Slot(63), Slot(super::MOST_SLOTS - 1), Slot(0)];
     for _ in 0..2 {
         for slot in slots {
             mode.record_cleared_promote_slot(slot);
             mode.record_cleared_promote_slot(slot);
         }
-        let mut drained = std::vec::Vec::new();
-        mode.drain_cleared_promote_slots(|slot| drained.push(slot));
+        let mut drained = guard(cap::Vec::new(), blaze_own::testing::heap().alloc());
+        mode.drain_cleared_promote_slots(|slot| drained.extend([slot]));
         assert_eq!(drained.as_slice(), &slots);
     }
 }
@@ -120,7 +121,7 @@ fn osr_publishes_before_arming_and_forwards_the_arm_failure() {
 
 #[test]
 fn patch_cancels_queued_osr_before_copy_and_blocks_requests_for_retired_layout() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
     let mut writes = guard(cap::Vec::new(), alloc);
@@ -138,7 +139,7 @@ fn patch_cancels_queued_osr_before_copy_and_blocks_requests_for_retired_layout()
     assert!(!mode.request_osr(local, 0, 1, 1).unwrap());
     mode.install_osr(local, 0, source.id, &source, &mut memory).unwrap();
     assert!(mode.position_inputs.get().0.is_empty());
-    assert!(memory.log.is_empty());
+    assert!(memory.log.as_slice().is_empty());
 }
 
 pub(super) fn encoded_record<'a>(sealed: &Sealed<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
@@ -238,8 +239,8 @@ impl Memory for Sim {
     }
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-        let at = self.next.next_multiple_of(align as u64);
-        self.next = at + len as u64;
+        let at = self.next.next_multiple_of(crate::wide(align));
+        self.next = at + crate::wide(len);
         Ok(at)
     }
 
@@ -308,8 +309,8 @@ fn carry(
     woken: &mut Guarded<'static, cap::Vec<(Thread, SlotId, bool)>>,
 ) {
     let mut next = 0;
-    while next < acts.len() {
-        let act = acts[next];
+    while next < acts.as_slice().len() {
+        let act = acts.as_slice()[next];
         next += 1;
         match act {
             Act::Stub { slot } => memory.stub(slot).expect("a stub"),
@@ -331,16 +332,16 @@ fn carry(
             Act::UpdateBlob => mode.apply_update_blob(memory).expect("update blob"),
         }
     }
-    acts.clear();
+    acts.get_mut().0.clear();
 }
 
 /// Two threads fire `f`'s stub; the fake parent declares `f` as its slot 7 and publishes the
 /// record, its bytes split across two reads.
 fn scenario(plant: Plant) -> Seen {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let bytes = record(alloc);
     let source = One {
-        id: RecordId(blaze_blake3::hash(&bytes)),
+        id: RecordId(blaze_blake3::hash(bytes.as_slice())),
         bytes,
     };
     let mut memory = Sim::new(alloc);
@@ -367,13 +368,13 @@ fn scenario(plant: Plant) -> Seen {
     assert!(up.is_empty(), "the outbox holds whole frames");
     mode.sent();
 
-    let mut down = std::vec::Vec::new();
+    let mut down = guard(cap::Vec::new(), alloc);
     let pairs = [Declared { symbol: WireSymbol(F.0), slot: Slot(7) }];
-    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare encodes");
-    Down::Publish { slot: Slot(7), tier: Tier::Zero, record: source.id }.encode(2, &mut down).expect("Publish encodes");
-    let half = down.len() / 2;
-    mode.on(Event::Frame(&down[..half]), &mut acts).expect("the first half");
-    mode.on(Event::Frame(&down[half..]), &mut acts).expect("the second half");
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut (&mut down.get_mut().0, alloc)).expect("Declare encodes");
+    Down::Publish { slot: Slot(7), tier: Tier::Zero, record: source.id }.encode(2, &mut (&mut down.get_mut().0, alloc)).expect("Publish encodes");
+    let half = down.as_slice().len() / 2;
+    mode.on(Event::Frame(&down.as_slice()[..half]), &mut acts).expect("the first half");
+    mode.on(Event::Frame(&down.as_slice()[half..]), &mut acts).expect("the second half");
     carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
 
     let copies = memory.log.get().0.iter().filter(|&&(slot, step)| slot == entry && step == Step::Copy).count();
@@ -430,7 +431,7 @@ impl core::fmt::Debug for CaptureMem {
 
 impl CaptureMem {
     fn new(base: u64) -> Self {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         Self { next: base, code: guard(cap::Vec::new(), alloc), code_at: 0, relro: guard(cap::Vec::new(), alloc), relro_at: 0, eh: guard(cap::Vec::new(), alloc) }
     }
 }
@@ -442,8 +443,8 @@ impl Memory for CaptureMem {
     fn thunk(&self, slot: SlotId) -> u64 { THUNKS + u64::from(slot.0) * 16 }
     fn outside(&mut self, _: RecordId, _: Symbol, _: &str, _: bool) -> Result<Outside, RunModeError> { unreachable!() }
     fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-        let at = self.next.next_multiple_of(align as u64);
-        self.next = at + len as u64;
+        let at = self.next.next_multiple_of(crate::wide(align));
+        self.next = at + crate::wide(len);
         Ok(at)
     }
     fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> { self.reserve(len, align) }
@@ -471,7 +472,7 @@ impl Memory for CaptureMem {
 /// refusal when the code area exceeds ±2 GiB from the slot word table.
 #[test]
 fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_overflow() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // x86-64 function body:
     //   0: 55                      push rbp
     //   1: 48 89 E5                mov rbp, rsp
@@ -501,7 +502,7 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
     }
     declare(&mut e, &BasicDeclares).expect("declare x86_64 record");
     let bytes = with alloc = alloc { encoded_record(&seal(e).expect("seal x86_64 record")) };
-    let id = RecordId(blaze_blake3::hash(&bytes));
+    let id = RecordId(blaze_blake3::hash(bytes.as_slice()));
     let source = One {
         id,
         bytes,
@@ -512,20 +513,20 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
         let mut acts = guard(cap::Vec::new(), alloc);
         let mut mem = CaptureMem::new(base);
         let entry = mode.start(F, &mut acts)?;
-        for &act in &acts[..] {
+        for &act in acts.as_slice() {
             if let Act::Stub { slot } = act { mem.stub(slot)?; }
         }
-        acts.clear();
+        acts.get_mut().0.clear();
         mode.on(Event::Fired { thread: Thread(1), slot: entry }, &mut acts)?;
-        acts.clear();
-        let mut down = std::vec::Vec::new();
+        acts.get_mut().0.clear();
+        let mut down = guard(cap::Vec::new(), alloc);
         let pairs = [Declared { symbol: WireSymbol(F.0), slot: Slot(7) }];
-        Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut down).expect("Declare");
-        Down::Publish { slot: Slot(7), tier: Tier::Zero, record: id }.encode(2, &mut down).expect("Publish");
-        mode.on(Event::Frame(&down), &mut acts)?;
+        Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut (&mut down.get_mut().0, alloc)).expect("Declare");
+        Down::Publish { slot: Slot(7), tier: Tier::Zero, record: id }.encode(2, &mut (&mut down.get_mut().0, alloc)).expect("Publish");
+        mode.on(Event::Frame(down.as_slice()), &mut acts)?;
         let mut next = 0;
-        while next < acts.len() {
-            let act = acts[next];
+        while next < acts.as_slice().len() {
+            let act = acts.as_slice()[next];
             next += 1;
             if let Act::Place { slot, record } = act {
                 mode.place(slot, record, &source, &mut mem, Plant::None, &mut acts)?;
@@ -548,7 +549,7 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
     assert_eq!(relro_word, mem.thunk(g_slot), "relro word must hold G's entry thunk");
     assert!(!mem.eh.get().0.is_empty(), "System V AMD64 eh_frame entry must be emitted");
     // CIE layout: 0..4 id (0), 4 version (1), 5..8 "zR\0", 8 code_align (1), 9 data_align (-8), 10 ret_reg (RIP=16).
-    let cie_len = u32::from_le_bytes(mem.eh.get().0[0..4].try_into().unwrap()) as usize;
+    let cie_len = blaze_own::blaze_int::idx(u32::from_le_bytes(mem.eh.as_slice()[0..4].try_into().unwrap()));
     let cie = &mem.eh.get().0[4..4 + cie_len];
     assert_eq!(cie[10], 16, "x86-64 CIE return-address register must be DWARF RIP (16)");
 

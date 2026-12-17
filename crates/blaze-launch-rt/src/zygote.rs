@@ -482,15 +482,15 @@ fn grace_decision_retires_a_pipe_even_without_eof() {
         for (row, child, fd) in [(4, ChildId(24), output), (5, ChildId(25), other)] {
             pool.forked(row, child, Nanos(0)).unwrap();
             pool.closed(child, Stream::Report, Nanos(1)).unwrap();
-            pipes.push(Pipes { row, child, report: None, output: Some(fd) });
+            pipes.get_mut().0.push(Pipes { row, child, report: None, output: Some(fd) });
         }
         pool.exited(ChildId(24), Status::Exited { code: 0 }, Nanos(2), &mut effects).unwrap();
         pool.tick(Nanos(2).after(blaze_run::zygote::GRACE), &mut effects);
         let finished = pool.next_finished().unwrap();
-        Pipes::retire(&mut pipes, finished.row);
-        assert_eq!(pipes.len(), 1);
-        assert_eq!(pipes[0].child, ChildId(25));
-        assert_eq!(pipes[0].streams().count(), 1);
+        Pipes::retire(&mut pipes.get_mut().0, finished.row);
+        assert_eq!(pipes.as_slice().len(), 1);
+        assert_eq!(pipes.as_slice()[0].child, ChildId(25));
+        assert_eq!(pipes.as_slice()[0].streams().count(), 1);
     }
 }
 
@@ -601,18 +601,18 @@ pub fn run<'s, S: Suite>(
         let now = read_clock(clock)?;
         pool.tick(now, &mut effects);
         pool.pump(&mut effects);
-        for &effect in effects.iter() {
+        for &effect in effects.as_slice().iter() {
             match effect {
                 Effect::Fork { row } => {
                     let (made, child) = fork_one(suite, row, &mut gate, alloc)?;
                     // The pool routes bytes by pid, even while draining a
                     // reaped child's remaining pipes during its grace period.
-                    if pipes.iter().any(|old| old.child == made.child) {
+                    if pipes.as_slice().iter().any(|old| old.child == made.child) {
                         return Err(sys_err("fork reused a draining child's pid", Errno::Busy, Some(row)));
                     }
-                    children.push(child);
+                    children.get_mut().0.push(child);
                     pool.forked(row, made.child, read_clock(clock)?).map_err(DriverError::Pool)?;
-                    pipes.push(made);
+                    pipes.get_mut().0.push(made);
                 }
                 Effect::Stacks { child } => {
                     // Signal to a child of ours; ESRCH (already gone) changes nothing.
@@ -629,24 +629,24 @@ pub fn run<'s, S: Suite>(
                 }
             }
         }
-        effects.clear();
+        effects.get_mut().0.clear();
         while let Some(finished) = pool.next_finished() {
-            Pipes::retire(&mut pipes, finished.row);
+            Pipes::retire(&mut pipes.get_mut().0, finished.row);
             sink(&finished);
         }
         if pool.idle() {
             return Ok(());
         }
 
-        polled.clear();
-        sources.clear();
-        polled.push(io::PollFd::new(wake, io::PollEvents::IN));
-        sources.push(None);
+        polled.get_mut().0.clear();
+        sources.get_mut().0.clear();
+        polled.get_mut().0.push(io::PollFd::new(wake, io::PollEvents::IN));
+        sources.get_mut().0.push(None);
         // Pipe indices stay valid until compaction after this poll batch.
-        for (index, one) in pipes.iter().enumerate() {
+        for (index, one) in pipes.as_slice().iter().enumerate() {
             for (stream, fd) in one.streams() {
-                polled.push(io::PollFd::new(fd, io::PollEvents::IN));
-                sources.push(Some((index, stream)));
+                polled.get_mut().0.push(io::PollFd::new(fd, io::PollEvents::IN));
+                sources.get_mut().0.push(Some((index, stream)));
             }
         }
         let until = pool.next_wake();
@@ -670,7 +670,7 @@ pub fn run<'s, S: Suite>(
             Err(err) => return Err(sys_err("poll", err, None)),
         }
         let now = read_clock(clock)?;
-        for (slot, &source) in polled.iter().zip(sources.iter()) {
+        for (slot, &source) in polled.as_slice().iter().zip(sources.as_slice().iter()) {
             if slot.found() == io::PollEvents::NONE {
                 continue;
             }
@@ -690,7 +690,7 @@ pub fn run<'s, S: Suite>(
                 }
             })?;
         }
-        pipes.retain_mut(|pipe| pipe.report.is_some() || pipe.output.is_some());
+        pipes.get_mut().0.retain_mut(|pipe| pipe.report.is_some() || pipe.output.is_some());
         // bytes and exited can both request group kills. Dispatch those
         // before waitpid releases the leader's pid for reuse by another
         // process group, even if the clock or another callback fails.
@@ -708,7 +708,7 @@ pub fn run<'s, S: Suite>(
             pending.clear();
             Ok(())
         };
-        flush_kills(&mut effects)?;
+        flush_kills(&mut effects.get_mut().0)?;
         // A callback's unrelated child belongs to its own waiter.
         let mut at = 0;
         while let Some(child) = children.as_mut_slice().get_mut(at) {
@@ -731,9 +731,9 @@ pub fn run<'s, S: Suite>(
             // timestamp and its deadline. Give the pool the observation time.
             let pid = u32::try_from(exited.pid).map_err(|_| sys_err("waitid pid", Errno::Overflow, None))?;
             pool.exited(ChildId(pid), status, read_clock(clock)?, &mut effects).map_err(DriverError::Pool)?;
-            flush_kills(&mut effects)?;
+            flush_kills(&mut effects.get_mut().0)?;
             child.reap().map_err(|err| sys_err("waitpid", err, None))?;
-            drop(children.remove_swap(at));
+            drop(children.get_mut().0.remove_swap(at));
         }
     }
     }
@@ -999,7 +999,7 @@ fn write_report(running: &mut Running<'_, '_, '_>, ending: Ending<'_>) -> i32 {
     // exit_now skips destructors, so finish the scratch scope before either exit.
     let report = with alloc = running.alloc {
         let mut entered = guard(cap::Vec::new(), running.alloc);
-        running.suite.entered(&mut entered);
+        running.suite.entered(&mut entered.get_mut().0);
         running.child.report(ending, entered.as_mut_slice(), running.alloc)
     };
     match report {
@@ -1141,7 +1141,7 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
         };
         let mut list = guard(cap::Vec::with_capacity(room), alloc);
         for _ in 0..room {
-            list.push(thread::proc_fdinfo { proc_fd: -1, proc_fdtype: 0 });
+            list.get_mut().0.push(thread::proc_fdinfo { proc_fd: -1, proc_fdtype: 0 });
         }
         let got = match thread::proc_list_fds(pid, list.as_mut_slice()) {
             Ok(n) => n,
@@ -1150,7 +1150,7 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
         if got >= room {
             return Some(i32::from(Errno::Overflow.raw()));
         }
-        for one in list.iter().take(got) {
+        for one in list.as_slice().iter().take(got) {
             if one.proc_fd > 3 {
                 // SAFETY: the single-threaded child owns each listed fd
                 // once. Signals have been reset, and ExitOnUnwind prevents
@@ -1206,14 +1206,14 @@ fn environment<'a>(
             return Some(i32::from(Errno::Overflow.raw()));
         };
         let mut line = guard(cap::Vec::with_capacity(size), alloc);
-        line.extend_from_slice(name.as_bytes());
-        line.push(b'=');
-        line.extend_from_slice(value.as_bytes());
-        line.push(0);
-        texts.push(line.as_mut_ptr().cast::<c_char>());
+        line.get_mut().0.extend_from_slice(name.as_bytes());
+        line.get_mut().0.push(b'=');
+        line.get_mut().0.extend_from_slice(value.as_bytes());
+        line.get_mut().0.push(0);
+        texts.get_mut().0.push(line.get_mut().0.as_mut_ptr().cast::<c_char>());
         lines.get_mut().0.push(line);
     }
-    texts.push(core::ptr::null_mut());
+    texts.get_mut().0.push(core::ptr::null_mut());
     let kept = keep.insert(Environment { _lines: lines, texts });
     let table = kept.texts.get_mut().0.as_mut_ptr();
     #[cfg(target_os = "macos")]

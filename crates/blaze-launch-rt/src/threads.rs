@@ -89,7 +89,7 @@ pub(crate) const ROUNDS: u8 = 4;
 
 /// Scoped primary-thread adoption handle returned by [`adopt_scoped`]: leaves the sampler
 /// strictly before dropping its [`Mutator`] (matching [`ended`]), or keeps both alive until
-/// process exit when forgotten via `core::mem::forget` (`End::Exit`).
+/// the non-returning process exit path completes (`End::Exit`).
 pub struct AdoptedMain {
     #[cfg(unix)]
     run: Option<RunScope>,
@@ -225,11 +225,8 @@ pub fn adopt_scoped(shared: &Arc<Shared>) -> Result<AdoptedMain, i32> {
 /// process ends. Called once, before any of the program's code runs.
 #[cfg(unix)]
 pub fn adopt(shared: &Arc<Shared>) -> Result<Mutator, i32> {
-    let (me, sampled) = adopt_parts(shared)?;
-    // The main thread is sampled for the life of the process (D100 point 4).
-    if let Some(entered) = sampled {
-        core::mem::forget(entered);
-    }
+    // Only an explicit register::leave gives the ticket back. Main stays registered.
+    let (me, _sampled) = adopt_parts(shared)?;
     Ok(me)
 }
 
@@ -381,7 +378,7 @@ pub unsafe extern "C" fn create(
 #[cfg(all(test, unix))]
 #[test]
 fn inherited_run_outlives_parent_until_child_teardown() {
-    let run = crate::unwind_reg::RunRegistry::install(1, blaze_own::SharedAlloc::global()).expect("run");
+    let run = crate::unwind_reg::RunRegistry::install(1, blaze_own::testing::heap().shared()).expect("run");
     let weak = Arc::downgrade(&run);
     let parent = RunScope::enter(run);
     // The child has been announced but has not begun when the parent returns.
@@ -425,7 +422,7 @@ fn concurrent_launchers_share_one_tls_key() {
         assert_eq!(other.join().expect("concurrent launcher"), key);
         key
     });
-    assert_eq!(slot.load(Ordering::Acquire), key as usize + 1);
+    assert_eq!(slot.load(Ordering::Acquire), usize::try_from(key).expect("published key fits") + 1);
     #[cfg(target_os = "macos")]
     thread::key_delete(key).expect("delete test key");
     #[cfg(not(target_os = "macos"))]

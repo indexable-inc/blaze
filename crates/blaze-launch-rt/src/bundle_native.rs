@@ -797,7 +797,7 @@ mod tests {
             payload,
         }];
         let mut wire = guard(cap::Vec::new(), alloc);
-        encode_into(boot, &input, &mut (&mut *wire, alloc)).expect("encode archive");
+        encode_into(boot, &input, &mut (&mut wire.get_mut().0, alloc)).expect("encode archive");
 
         let view = BundleArchiveView::decode(wire.as_slice()).expect("decode archive");
         let entry = view.native(0).expect("native entry");
@@ -844,7 +844,7 @@ mod tests {
         // Same-length cached-file substitution attack: modifying the cached file (even restoring
         // exact length and 0500 mode) MUST be caught by cache-hit BLAKE3 verification.
         std::fs::set_permissions(on_disk, std::fs::Permissions::from_mode(0o700)).expect("chmod rw");
-        let mut substituted = payload.to_vec();
+        let mut substituted = *payload;
         substituted[6] ^= 0x01;
         std::fs::write(on_disk, &substituted).expect("write substituted bytes");
         std::fs::set_permissions(on_disk, std::fs::Permissions::from_mode(0o500)).expect("restore 0500");
@@ -873,12 +873,12 @@ mod tests {
 
         // Tamper test + planted-bug control (Rule 23):
         // Flip 1 bit in the embedded native payload inside the archive.
-        let mut tampered = with alloc = alloc { guard(wire.clone_in(), alloc) };
-        let pos = tampered
+        let mut tampered = with alloc = alloc { guard(wire.get().0.clone_in(), alloc) };
+        let pos = tampered.as_slice()
             .windows(payload.len())
             .position(|w| w == payload)
             .expect("find payload in archive");
-        tampered[pos + 4] ^= 0x80;
+        tampered.as_mut_slice()[pos + 4] ^= 0x80;
         let bad_view = BundleArchiveView::decode(tampered.as_slice()).expect("decode tampered structure");
         let bad_entry = bad_view.native(0).expect("tampered entry");
 
@@ -1031,13 +1031,13 @@ mod tests {
             (Region::ThreadZero, ZERO_AT, 0, 0),
             (Region::Zero, ZERO_AT, 16, 3),
         ].map(|(region, at, len, align_log2)| Placed { region, at, len, align_log2 });
-        let mut bytes = with alloc = alloc { cap::Vec::from_elem(0u8, (ZERO_AT - START) as usize) };
+        let mut bytes = with alloc = alloc { cap::Vec::from_elem(0u8, usize::from_ne_bytes((ZERO_AT - START).to_ne_bytes())) };
         let put32 = |buf: &mut [u8], at: u64, v: u32| {
-            let i = (at - START) as usize;
+            let i = usize::from_ne_bytes((at - START).to_ne_bytes());
             buf[i..i + 4].copy_from_slice(&v.to_le_bytes());
         };
         let put64 = |buf: &mut [u8], at: u64, v: u64| {
-            let i = (at - START) as usize;
+            let i = usize::from_ne_bytes((at - START).to_ne_bytes());
             buf[i..i + 8].copy_from_slice(&v.to_le_bytes());
         };
         // c_seven at START: mov w0, #7; ret
@@ -1114,7 +1114,7 @@ mod tests {
             }, alloc)
         };
         let mut bnl2_file = guard(cap::Vec::new(), alloc);
-        with alloc = alloc { write_bnl2(&image, IDENT, &mut bnl2_file) }.expect("write synthetic BNL2");
+        with alloc = alloc { write_bnl2(&image.get().0, IDENT, &mut bnl2_file.get_mut().0) }.expect("write synthetic BNL2");
 
         let target = host_target_triple();
         let archive_name = if cfg!(target_os = "macos") {
@@ -1132,7 +1132,7 @@ mod tests {
             payload: bnl2_file.as_slice(),
         }];
         let mut archive_bytes = guard(cap::Vec::new(), alloc);
-        encode_into(b"BZEX01\0\0placeholder", &inputs, &mut (&mut *archive_bytes, alloc)).expect("encode BZBA01");
+        encode_into(b"BZEX01\0\0placeholder", &inputs, &mut (&mut archive_bytes.get_mut().0, alloc)).expect("encode BZBA01");
 
         let view = BundleArchiveView::decode(archive_bytes.as_slice()).expect("decode BZBA01");
         let entry = view.native(0).expect("bnl2 entry");
@@ -1190,7 +1190,7 @@ mod tests {
         let loaded = NativeLoad::start(LIBRARY, &word_slots, &mut natives, &mut SlotsOnly)
             .expect("NativeLoad::start reuses pre-opened handle and fills word 0");
         assert_eq!((loaded.record, loaded.inits), (LIBRARY, 1));
-        let zero = core::ptr::with_exposed_provenance::<u32>((loaded.base + ZERO_AT) as usize);
+        let zero = core::ptr::with_exposed_provenance::<u32>(usize::from_ne_bytes((loaded.base + ZERO_AT).to_ne_bytes()));
         // SAFETY: ZERO_AT starts the fixture's 16-byte zero region at an
         // eight-byte boundary. The image remains loaded and no initializer runs
         // concurrently with this four-byte read.
@@ -1202,7 +1202,7 @@ mod tests {
         let after_init = unsafe { zero.read_volatile() };
         assert_eq!(after_init, 0x1337, "rebased C initializer must execute and write sentinel");
 
-        let word = core::ptr::with_exposed_provenance::<u64>((loaded.base + WORDS_AT) as usize);
+        let word = core::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes((loaded.base + WORDS_AT).to_ne_bytes()));
         // SAFETY: WORDS_AT names the fixture's eight-byte aligned slot.
         // NativeLoad::start initialized it and the test still owns the image.
         let written_word = unsafe { word.read() };
@@ -1211,7 +1211,7 @@ mod tests {
         let addr = native_lib::bind(Some(&mut natives), LIBRARY, CodeSymbol([0x77; 32]), "c_seven", false)
             .expect("dlsym c_seven through bundle native handle");
         assert_ne!(addr, 0);
-        let entry = core::ptr::with_exposed_provenance::<()>(addr as usize);
+        let entry = core::ptr::with_exposed_provenance::<()>(usize::from_ne_bytes(addr.to_ne_bytes()));
         // SAFETY: the live image exports c_seven at the fixture's executable
         // entry. It takes no arguments and returns an i32 in w0 per the C ABI.
         let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(entry) };
@@ -1223,7 +1223,7 @@ mod tests {
     #[test]
     fn native_pointer_cell_in_packed_data_preserves_neighbors() {
         let mut storage = [0xa5a5_a5a5_a5a5_a5a5u64; 2];
-        let cell = storage.as_mut_ptr().expose_provenance() as u64 + 1;
+        let cell = crate::wide(storage.as_mut_ptr().expose_provenance()) + 1;
         let value = 0x1234_5678_aabb_ccddu64;
         // SAFETY: storage is exclusively owned, and the packed eight-byte cell at
         // byte offset one fits in its sixteen initialized bytes.

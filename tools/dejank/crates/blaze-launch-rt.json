@@ -1,5 +1,9 @@
 {
   "crate": "blaze-launch-rt",
+  "lane": "H457",
+  "edition_2026_11_ready": false,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4015,
@@ -341,9 +345,132 @@
         "crates/blaze-launch-rt/src/waits.rs",
         "crates/blaze-launch-rt/src/zygote.rs"
       ]
+    },
+    {
+      "lane": "H457",
+      "severity": "P1",
+      "summary": "Validate launcher entry points and pair capability buffers with their cleanup owners.",
+      "mechanism": "Bound the #4291 pointer helpers to FnPtr. Removed the redundant c_variadic gate because the pinned language surface accepts C variadics. Aligned Darwin execvP argv with the vendored declaration. Replaced implicit guard dereferences, sampler Slots storage, explicit forget calls, test casts and test globals. Made recorder, sampler, symbol, JIT, polling, slot and image errors explicit. Checked x86-64 stub alignment and extent before publication.",
+      "files": [
+        "crates/blaze-launch-rt/src/bundle_mmap.rs",
+        "crates/blaze-launch-rt/src/bundle_native.rs",
+        "crates/blaze-launch-rt/src/bzex.rs",
+        "crates/blaze-launch-rt/src/drive.rs",
+        "crates/blaze-launch-rt/src/embed.rs",
+        "crates/blaze-launch-rt/src/guarded.rs",
+        "crates/blaze-launch-rt/src/hot_blob.rs",
+        "crates/blaze-launch-rt/src/jit_debug.rs",
+        "crates/blaze-launch-rt/src/jit_debug_tests.rs",
+        "crates/blaze-launch-rt/src/jit_telemetry.rs",
+        "crates/blaze-launch-rt/src/lib.rs",
+        "crates/blaze-launch-rt/src/libc_interpose.rs",
+        "crates/blaze-launch-rt/src/observe.rs",
+        "crates/blaze-launch-rt/src/overlay.rs",
+        "crates/blaze-launch-rt/src/perf_map.rs",
+        "crates/blaze-launch-rt/src/poll.rs",
+        "crates/blaze-launch-rt/src/poll_tests.rs",
+        "crates/blaze-launch-rt/src/records.rs",
+        "crates/blaze-launch-rt/src/retired/tests.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/bin_remap.rs",
+        "crates/blaze-launch-rt/src/run_mode/bind.rs",
+        "crates/blaze-launch-rt/src/run_mode/bind_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/entry_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/fault_report.rs",
+        "crates/blaze-launch-rt/src/run_mode/fault_walk_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/fault_wire_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/hot_patch_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process.rs",
+        "crates/blaze-launch-rt/src/run_mode/personality_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/received.rs",
+        "crates/blaze-launch-rt/src/run_mode/received_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/statics_tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/tests.rs",
+        "crates/blaze-launch-rt/src/run_mode/thread_locals.rs",
+        "crates/blaze-launch-rt/src/sample.rs",
+        "crates/blaze-launch-rt/src/sample/attribute.rs",
+        "crates/blaze-launch-rt/src/sample/attribute_tests.rs",
+        "crates/blaze-launch-rt/src/sample/linux.rs",
+        "crates/blaze-launch-rt/src/sample/macos.rs",
+        "crates/blaze-launch-rt/src/sample/register.rs",
+        "crates/blaze-launch-rt/src/sample/ring.rs",
+        "crates/blaze-launch-rt/src/sample/ring_wait.rs",
+        "crates/blaze-launch-rt/src/sample/tests.rs",
+        "crates/blaze-launch-rt/src/shm_jit_ring.rs",
+        "crates/blaze-launch-rt/src/signals_tests.rs",
+        "crates/blaze-launch-rt/src/stub_wait.rs",
+        "crates/blaze-launch-rt/src/stub_wait_tests.rs",
+        "crates/blaze-launch-rt/src/symbols.rs",
+        "crates/blaze-launch-rt/src/sys.rs",
+        "crates/blaze-launch-rt/src/sys/tests.rs",
+        "crates/blaze-launch-rt/src/table.rs",
+        "crates/blaze-launch-rt/src/telemetry.rs",
+        "crates/blaze-launch-rt/src/tests.rs",
+        "crates/blaze-launch-rt/src/threads.rs",
+        "crates/blaze-launch-rt/src/tier0_dispatch.rs",
+        "crates/blaze-launch-rt/src/tls.rs",
+        "crates/blaze-launch-rt/src/unwind.rs",
+        "crates/blaze-launch-rt/src/unwind_pairs_tests.rs",
+        "crates/blaze-launch-rt/src/unwind_reg.rs",
+        "crates/blaze-launch-rt/src/unwind_reg_tests.rs",
+        "crates/blaze-launch-rt/src/viewer.rs",
+        "crates/blaze-launch-rt/src/viewer/procfd.rs",
+        "crates/blaze-launch-rt/src/viewer/pump.rs",
+        "crates/blaze-launch-rt/src/viewer/pump_tests.rs",
+        "crates/blaze-launch-rt/src/viewer/resources.rs",
+        "crates/blaze-launch-rt/src/viewer/resources_tests.rs",
+        "crates/blaze-launch-rt/src/waits/tests.rs",
+        "crates/blaze-launch-rt/src/zygote.rs"
+      ]
     }
   ],
   "open": [
+    {
+      "lane": "H457",
+      "severity": "P2",
+      "summary": "Two external contracts retain allocator-backed vectors. The launcher uses std for OS threads, process integration, synchronization and owned diagnostics. TLS destructor tests exercise std::thread_local! in run_mode/in_process.rs:1015 and run_mode/in_process/entry_thread.rs:30.",
+      "files": [
+        "crates/blaze-launch-rt/src/drive.rs",
+        "crates/blaze-launch-rt/src/records.rs",
+        "crates/blaze-launch-rt/src/tests.rs",
+        "crates/blaze-launch-rt/src/embed.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process/entry_thread.rs"
+      ],
+      "blocked_by": "The external implementation and caller must migrate with their interfaces. The destructor tests require actual thread-exit destructors.",
+      "external_callers": {
+        "Records::code (std Vec), including driver scratch and test implementations": [
+          "crates/blaze-ladder/src/place.rs:448,457"
+        ],
+        "InProcessBridge::recv_into (blaze_own::Vec)": [
+          "crates/blaze-cli/src/own_process.rs:5570"
+        ],
+        "InProcessBridge::take_runtime_error (std String)": [
+          "crates/blaze-cli/src/own_process.rs:5432"
+        ]
+      }
+    },
+    {
+      "lane": "H457",
+      "severity": "P2",
+      "summary": "Natives::pointer_row and write_word retain checked preconditions with assertions at native_lib.rs:842-862. Native layout and instruction encoding still use indexing. BZEX row readers retain their existing out-of-range sentinels.",
+      "files": [
+        "crates/blaze-launch-rt/src/native_lib.rs",
+        "crates/blaze-launch-rt/src/bzex.rs"
+      ],
+      "blocked_by": "Changing these traits and record interfaces requires a simultaneous port outside src.",
+      "external_callers": {
+        "Natives::pointer_row, write_word": [
+          "crates/blaze-launch-rt/tests/native_lib.rs:106,115,119"
+        ],
+        "BzexView::slot, tls_var, unwind_span": [
+          "crates/blaze-cli/src/boot_image.rs:659,714,726"
+        ],
+        "BzexError exhaustive conversion": [
+          "crates/blaze-cli/src/boot_image.rs:542"
+        ]
+      }
+    },
     {
       "severity": "P2",
       "summary": "Promotion replies lack an originating edit generation and blaze-cli hot_reload derives some ABI hashes from symbol identity",
@@ -365,6 +492,7 @@
     "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880).",
     "Full 86/86 file audit complete with icache/unwind publication order, AArch64 LDAR, telemetry ring lifetime/CAS safety, OSR/signal/sampling hardening, and O(N^2) removal (#3921).",
     "Cross-crate JIT seam audit with blaze-run and blaze-tier complete: SHM ring layout/masking/Acquire-Release pairing verified and rollover/retry-claim races fixed; FirstCall wake draining, stale promotion rejection, executing-ISA/overlay/record-pool/OSR-home/outside-symbol/BZEX-unwind validation, and observe/zygote callback safety enforced (#3956).",
-    "Miri-grade line-by-line unsafe audit complete across all 55 unsafe-bearing files (1,089 unsafe lines): fixed atexit ABI, lazy native-init synchronization, GOT mprotect restoration, anonymous immutable bundle snapshots, bounded DWARF CFI validation, Darwin sigaltstack OSR bounds, x86-64 observe stub stack invariance, atomic SHM/telemetry cell projections, pending gate tracking, TLS write scoping, bin_remap provenance, fault_report self-interruption vs contention, and SAFETY documentation across all modules (#4015)."
+    "Miri-grade line-by-line unsafe audit complete across all 55 unsafe-bearing files (1,089 unsafe lines): fixed atexit ABI, lazy native-init synchronization, GOT mprotect restoration, anonymous immutable bundle snapshots, bounded DWARF CFI validation, Darwin sigaltstack OSR bounds, x86-64 observe stub stack invariance, atomic SHM/telemetry cell projections, pending gate tracking, TLS write scoping, bin_remap provenance, fault_report self-interruption vs contention, and SAFETY documentation across all modules (#4015).",
+    "H457 static audit only. No local builds, compiler checks or tests ran. All pointer helper callers supply function pointers. The Blaze solver accepts variadic function pointers. The Darwin execvP call casts the argv vector to the declared pointer type. No as casts, Deref implementations, mem::forget calls, macro definitions, manual Future implementations, ambient test allocators or allow attributes remain. External vector signatures and host dependencies keep edition readiness false."
   ]
 }

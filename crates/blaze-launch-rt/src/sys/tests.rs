@@ -11,44 +11,45 @@ use super::retry_interrupted;
 
 /// The code of `extern "C" fn() -> u32 { n }`: `mov w0, #n; ret`.
 #[cfg(target_arch = "aarch64")]
-fn returns(n: u16) -> Vec<u8> {
+fn returns(n: u16) -> [u8; 8] {
     let mov = 0x5280_0000u32 | (u32::from(n) << 5);
     let ret = 0xd65f_03c0u32;
-    [mov.to_le_bytes(), ret.to_le_bytes()].concat()
+    let [a, b, c, d] = mov.to_le_bytes();
+    let [e, f, g, h] = ret.to_le_bytes();
+    [a, b, c, d, e, f, g, h]
 }
 
 /// The code of `extern "C" fn() -> u32 { n }`: `mov eax, n; ret`.
 #[cfg(target_arch = "x86_64")]
-fn returns(n: u16) -> Vec<u8> {
-    let mut code = vec![0xb8];
-    code.extend_from_slice(&u32::from(n).to_le_bytes());
-    code.push(0xc3);
-    code
+fn returns(n: u16) -> [u8; 6] {
+    let [a, b, c, d] = u32::from(n).to_le_bytes();
+    [0xb8, a, b, c, d, 0xc3]
 }
 
 /// The code, placed at `at`, of a function returning the `u32` at `data`, which it reaches
 /// PC-relatively.
-fn loads(at: usize, data: usize) -> Vec<u8> {
-    let (at, data) = (at as i64, data as i64);
+fn loads(at: usize, data: usize) -> [u8; 12] {
+    let (at, data) = (i128::from(crate::wide(at)), i128::from(crate::wide(data)));
     #[cfg(target_arch = "x86_64")]
     {
         // mov eax, [rip + disp32]; ret
         let disp = i32::try_from(data - (at + 6)).expect("the data in reach");
-        let mut code = vec![0x8b, 0x05];
-        code.extend_from_slice(&disp.to_le_bytes());
-        code.push(0xc3);
-        code
+        let [a, b, c, d] = disp.to_le_bytes();
+        [0x8b, 0x05, a, b, c, d, 0xc3, 0, 0, 0, 0, 0]
     }
     #[cfg(target_arch = "aarch64")]
     {
         // adrp x1, data; ldr w0, [x1, #lo12]; ret
         let pages = (data >> 12) - (at >> 12);
         assert!((-(1 << 20)..1 << 20).contains(&pages), "the data in reach");
-        let pages = pages as u32;
+        let pages = i32::try_from(pages).expect("signed page offset").cast_unsigned();
         let adrp = 0x9000_0001 | ((pages & 3) << 29) | (((pages >> 2) & 0x7_ffff) << 5);
-        let lo12 = (data & 0xfff) as u32;
+        let lo12 = u32::try_from(data & 0xfff).expect("twelve bits");
         let ldr = 0xb940_0020 | ((lo12 / 4) << 10);
-        [adrp, ldr, 0xd65f_03c0].into_iter().flat_map(u32::to_le_bytes).collect()
+        let [a, b, c, d] = adrp.to_le_bytes();
+        let [e, f, g, h] = ldr.to_le_bytes();
+        let [i, j, k, l] = 0xd65f_03c0u32.to_le_bytes();
+        [a, b, c, d, e, f, g, h, i, j, k, l]
     }
 }
 
@@ -64,7 +65,7 @@ fn call(at: usize) -> u32 {
 fn code_written_through_one_view_runs_through_the_other_and_is_rewritten() {
     let page = page().expect("a page size");
     let mut code = Code::map(page).expect("a mapping");
-    assert_ne!(code.write.as_ptr() as usize, code.base(), "two views, at two addresses");
+    assert_ne!(code.write.addr().get(), code.base(), "two views, at two addresses");
     code.write(0, &returns(42)).expect("the first body");
     assert_eq!(call(code.base()), 42);
     // Rewritten in place, after it ran: the cache maintenance of `write` is what makes the
@@ -74,7 +75,7 @@ fn code_written_through_one_view_runs_through_the_other_and_is_rewritten() {
     // A word stored through the write view is read through the run view.
     code.store(64, 0x5eed).expect("a word");
     // SAFETY: offset 64 of the run view, mapped readable, 8-aligned, never unmapped.
-    let word = unsafe { core::ptr::read_volatile((code.base() + 64) as *const u64) };
+    let word = unsafe { core::ptr::read_volatile(core::ptr::with_exposed_provenance::<u64>(code.base() + 64)) };
     assert_eq!(word, 0x5eed);
 }
 
@@ -114,7 +115,7 @@ fn the_data_follows_the_code_in_pc_relative_reach() {
     assert_eq!(call(code.base()), 0, "the data starts zeroed");
     // SAFETY: `at` is 4-aligned and inside the data, which is readable and writable and never
     // unmapped; the only reader is the call below, on this thread.
-    unsafe { core::ptr::write_volatile(at as *mut u32, 0x5eed_f00d) };
+    unsafe { core::ptr::write_volatile(core::ptr::with_exposed_provenance_mut::<u32>(at), 0x5eed_f00d) };
     assert_eq!(call(code.base()), 0x5eed_f00d);
     assert!(code.write(page, &[0; 4]).is_err(), "the data is not code: a write is refused");
 }
@@ -275,7 +276,7 @@ fn a_forked_child_runs_its_code_and_holds_no_write_view() {
             signal::exit_now(200);
         }
         let got = call(run);
-        signal::exit_now(got as i32);
+        signal::exit_now(got.cast_signed());
     }
     // Close the writer even on failure so the child sees EOF instead of
     // waiting forever. Reap before reporting any parent-side failure.

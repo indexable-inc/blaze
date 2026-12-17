@@ -10,7 +10,6 @@ use core::fmt;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::boxed::Box;
-use std::vec::Vec;
 
 use blaze_launch::wire::hot_patch::MAX_HOT_BLOB_BYTES;
 
@@ -130,9 +129,7 @@ impl HotBlobTable {
             }
         };
 
-        let mut owned = Vec::with_capacity(bytes.len());
-        owned.extend_from_slice(bytes);
-        let leaked_slice: &'static [u8] = Box::leak(owned.into_boxed_slice());
+        let leaked_slice: &'static [u8] = Box::leak(Box::from(bytes));
         let mut view = Box::new(BlobView { generation: 0, bytes: leaked_slice });
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         view.generation = next_gen;

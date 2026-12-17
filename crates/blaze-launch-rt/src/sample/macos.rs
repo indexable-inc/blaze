@@ -21,7 +21,7 @@
 //! why, and sample/tests.rs resolves each at run time. The launcher is an arm64 process, not
 //! arm64e, so the registers `thread_get_state` gives carry no pointer signature.
 
-use core::alloc::Allocator;
+use blaze_own::{LinearGuard, SharedAlloc};
 use core::ffi::{CStr, c_int};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -122,9 +122,9 @@ struct Slot {
 }
 
 /// The program threads the control thread samples: a fixed table, allocated once.
-pub struct Threads<A: Allocator> {
+pub struct Threads<'a> {
     id: u64,
-    slots: super::Slots<Slot, A>,
+    slots: super::Slots<'a, Slot>,
     cursor: AtomicUsize,
 }
 
@@ -147,13 +147,13 @@ fn current_port(thread: u32) -> Result<Port, SampleError> {
     Ok(port)
 }
 
-impl<A: Allocator> Threads<A> {
+impl<'a> Threads<'a> {
     /// A table for at most `capacity` live threads, allocated now in `alloc`.
-    pub fn try_new_in(capacity: u32, alloc: A) -> Result<Threads<A>, SampleError> {
+    pub fn try_new_in(capacity: u32, alloc: SharedAlloc<'a>) -> Result<Threads<'a>, SampleError> {
         if capacity == 0 {
             return Err(SampleError::Zero { what: "the sampler's thread table" });
         }
-        let slots = super::Slots::try_new(capacity, "the sampler's thread table", alloc, || {
+        let slots = super::slots(capacity, "the sampler's thread table", alloc, || {
             Ok(Slot {
                 phase: AtomicU32::new(FREE),
                 port: AtomicU32::new(0),
@@ -172,10 +172,10 @@ impl<A: Allocator> Threads<A> {
     pub fn register_current(&self, index: u32) -> Result<Ticket, SampleError> {
         let (low, high) = crate::sys::stack()
             .map_err(|error| SampleError::Kernel { call: error.call, code: error.errno, thread: index })?;
-        let Some((at, slot)) = super::claim_slot(&self.slots, &self.cursor, |slot| {
+        let Some((at, slot)) = super::claim_slot(self.slots.0.as_slice(), &self.cursor, |slot| {
             slot.phase.compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Relaxed).is_ok()
         }) else {
-            return Err(self.slots.full());
+            return Err(super::full(self.slots.0.len()));
         };
         let port = current_port(index).inspect_err(|_| slot.phase.store(FREE, Ordering::Release))?;
         slot.port.store(port, Ordering::Relaxed);
@@ -195,7 +195,7 @@ impl<A: Allocator> Threads<A> {
         if ticket.table != self.id {
             return Err(SampleError::WrongTable);
         }
-        let Some(slot) = self.slots.get(ticket.slot) else { return Err(SampleError::WrongTable) };
+        let Some(slot) = self.slots.0.as_slice().get(ticket.slot) else { return Err(SampleError::WrongTable) };
         if slot.phase.swap(GONE, Ordering::AcqRel) == LIVE {
             self.reap(slot)?;
         }
@@ -207,7 +207,7 @@ impl<A: Allocator> Threads<A> {
         at: usize,
         read: impl FnOnce(Port, Bounds, u32) -> Result<T, SampleError>,
     ) -> Result<Option<T>, SampleError> {
-        let Some(slot) = self.slots.get(at) else { return Ok(None) };
+        let Some(slot) = self.slots.0.as_slice().get(at) else { return Ok(None) };
         if slot.phase.compare_exchange(LIVE, PINNED, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return Ok(None);
         }
@@ -232,11 +232,11 @@ impl<A: Allocator> Threads<A> {
     }
 }
 
-impl<A: Allocator> Drop for Threads<A> {
+impl Drop for Threads<'_> {
     fn drop(&mut self) {
         // Exclusive access rules out a concurrent pass or registration. A
         // ticket can outlive a non-static table, so reclaim live ports too.
-        for slot in self.slots.iter() {
+        for slot in self.slots.0.as_slice().iter() {
             if slot.phase.load(Ordering::Acquire) == LIVE {
                 super::register::record_leave(self.reap(slot));
             }
@@ -264,37 +264,29 @@ fn release_port(port: Port, thread: u32) -> Result<(), SampleError> {
     Ok(())
 }
 
-/// The caller-supplied clock can unwind while the control pass owns its right.
-struct ControlPort(Port);
-
-impl Drop for ControlPort {
-    fn drop(&mut self) {
-        super::register::record_leave(release_port(self.0, u32::MAX));
-    }
-}
-
 /// The control thread's sampling: passes over `threads` at `plan`'s period, pushing into `ring`,
 /// until `plan`'s deadline or maximum. Runs on the calling thread, which must not be registered in
 /// `threads` (it is skipped by port if it is) and is `ring`'s only producer.
-pub fn run<A: Allocator, R: Allocator, C: Clock>(
-    threads: &Threads<A>,
-    ring: &Ring<R>,
+pub fn run<C: Clock>(
+    threads: &Threads<'_>,
+    ring: &Ring<'_>,
     code: CodeRange,
     plan: Plan,
     clock: &C,
 ) -> Result<Summary, SampleError> {
     let plan = plan.checked()?;
-    let me = ControlPort(current_port(u32::MAX)?);
-    let summary = passes(threads, ring, code, plan, clock, me.0)?;
-    let port = me.0;
-    core::mem::forget(me);
-    release_port(port, u32::MAX)?;
+    // A failing or unwinding clock must also return the control thread's right.
+    let me = LinearGuard::new(current_port(u32::MAX)?, |port| {
+        super::register::record_leave(release_port(port, u32::MAX));
+    });
+    let summary = passes(threads, ring, code, plan, clock, *me)?;
+    release_port(LinearGuard::dismiss(me), u32::MAX)?;
     Ok(summary)
 }
 
-fn passes<A: Allocator, R: Allocator, C: Clock>(
-    threads: &Threads<A>,
-    ring: &Ring<R>,
+fn passes<C: Clock>(
+    threads: &Threads<'_>,
+    ring: &Ring<'_>,
     code: CodeRange,
     plan: Plan,
     clock: &C,
@@ -310,7 +302,7 @@ fn passes<A: Allocator, R: Allocator, C: Clock>(
             Step::Sleep { until_ns } => clock.sleep_until_ns(until_ns)?,
             Step::Sample { budget } => {
                 let mut count = 0u64;
-                for at in rotation.pass(threads.slots.len()) {
+                for at in rotation.pass(threads.slots.0.len()) {
                     if count >= budget {
                         rotation.resume_at(at);
                         break;
@@ -345,37 +337,12 @@ const fn gone(code: c_int) -> bool {
     matches!(code, KERN_TERMINATED | KERN_INVALID_ARGUMENT | MACH_SEND_INVALID_DEST)
 }
 
-/// A thread this control thread suspended: resumed by [`Stopped::resume`], or on unwinding by its
-/// drop.
-struct Stopped {
-    port: Port,
-}
-
-impl Stopped {
-    fn resume(self) -> c_int {
-        let port = self.port;
-        core::mem::forget(self);
-        // SAFETY: `port` names the thread this guard suspended (see `sample_one`); one resume for
-        // its one suspend.
-        unsafe { thread_resume(port) }
-    }
-}
-
-impl Drop for Stopped {
-    fn drop(&mut self) {
-        // SAFETY: only an outstanding suspension reaches Drop, since
-        // resume consumes the guard. The sampler still pins the port.
-        unsafe { thread_resume(self.port) };
-    }
-}
-
-/// One sample of one thread: suspend, read, capture, resume, push.
-fn sample_one<R: Allocator>(
+fn sample_one(
     port: Port,
     bounds: Bounds,
     code: CodeRange,
     thread: u32,
-    ring: &Ring<R>,
+    ring: &Ring<'_>,
 ) -> Result<Sampled, SampleError> {
     let state_words = size_of::<State>() / size_of::<u32>();
     let Ok(words) = u32::try_from(state_words) else {
@@ -395,7 +362,11 @@ fn sample_one<R: Allocator>(
         return Err(SampleError::Kernel { call: "thread_suspend", code: suspended, thread });
     }
     // From here to the resume: no lock, no allocation, no early return, nothing that can panic.
-    let stopped = Stopped { port };
+    let stopped = LinearGuard::new(port, |suspended| {
+        // SAFETY: unwinding leaves this thread suspended and the port pinned.
+        // No second resume is safe if the kernel reports an error.
+        let _ = unsafe { thread_resume(suspended) };
+    });
     let mut state: State = [0; size_of::<State>() / size_of::<u64>()];
     let mut count = words;
     // SAFETY: the pinned port is suspended. The architecture's state flavor
@@ -411,7 +382,9 @@ fn sample_one<R: Allocator>(
     } else {
         None
     };
-    let resumed = stopped.resume();
+    // SAFETY: the pinned port has exactly one outstanding suspend. Dismiss
+    // before resuming so that an error cannot trigger a second resume.
+    let resumed = unsafe { thread_resume(LinearGuard::dismiss(stopped)) };
     if resumed != KERN_SUCCESS && !gone(resumed) {
         return Err(SampleError::Kernel { call: "thread_resume", code: resumed, thread });
     }

@@ -745,7 +745,7 @@ impl fmt::Display for NotKeptWords {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::Alloc;
+    use blaze_own::testing::heap;
 
     use super::{
         AtAddress, Captured, Ended, FLAKY_RULE, Failed, Filing, PASS_LEN, PASS_OUTPUT_LEN, Passed, ResultError, Slot, VERSION, Verdict,
@@ -771,8 +771,8 @@ mod tests {
             kept: Ok(()),
             output: None,
         });
-        let Ok(bytes_a) = pass_wt_a.encode(Alloc::global()) else { panic!("wt_a pass must encode") };
-        let Ok(bytes_b) = pass_wt_b.encode(Alloc::global()) else { panic!("wt_b pass must encode") };
+        let Ok(bytes_a) = pass_wt_a.encode(heap().alloc()) else { panic!("wt_a pass must encode") };
+        let Ok(bytes_b) = pass_wt_b.encode(heap().alloc()) else { panic!("wt_b pass must encode") };
 
         assert_eq!(bytes_a.len(), PASS_LEN);
         assert_eq!(PASS_LEN, 16);
@@ -799,8 +799,8 @@ mod tests {
         ] {
             let v1 = Verdict::Pass(Passed { run: CheckoutKey([0x11; 32]), micros: 10, kept: Err(why), output: None });
             let v2 = Verdict::Pass(Passed { run: CheckoutKey([0x22; 32]), micros: 99, kept: Err(why), output: None });
-            let Ok(b1) = v1.encode(Alloc::global()) else { panic!("v1 encode") };
-            let Ok(b2) = v2.encode(Alloc::global()) else { panic!("v2 encode") };
+            let Ok(b1) = v1.encode(heap().alloc()) else { panic!("v1 encode") };
+            let Ok(b2) = v2.encode(heap().alloc()) else { panic!("v2 encode") };
             assert_eq!(b1.len(), 16);
             assert_eq!(b1.as_slice(), b2.as_slice());
             assert_eq!(open(b1.as_slice()), Ok(Verdict::Pass(Passed::canonical(Err(why)))));
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn bztr_pass_validates_prefixes_padding_tags_and_length() {
-        let Ok(pass) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else { panic!("encode pass") };
+        let Ok(pass) = Verdict::Pass(Passed::KEPT).encode(heap().alloc()) else { panic!("encode pass") };
         let slice = pass.as_slice();
         for len in 0..slice.len() {
             assert_eq!(open(&slice[..len]), Err(ResultError::Short { len, least: 16 }));
@@ -853,7 +853,7 @@ mod tests {
         let test = TestId([0x0B; 32]);
         let address = Address([0x2A; 32]);
         let Ok(pass_bytes) = Verdict::Pass(Passed { run: CheckoutKey([0x11; 32]), micros: 55, kept: Ok(()), output: None })
-            .encode(Alloc::global())
+            .encode(heap().alloc())
         else {
             panic!("pass encode");
         };
@@ -866,7 +866,7 @@ mod tests {
             ended: Ended::Panicked { message: "boom", at: None },
             output: Captured::of([0x33; 32], b"stderr"),
         };
-        let Ok(fail_bytes) = Verdict::Fail(fail).encode(Alloc::global()) else { panic!("fail encode") };
+        let Ok(fail_bytes) = Verdict::Fail(fail).encode(heap().alloc()) else { panic!("fail encode") };
         assert_eq!(open(fail_bytes.as_slice()), Ok(Verdict::Fail(fail)));
 
         let at = AtAddress { pass: Some(decoded_pass), failure: None };
@@ -882,7 +882,7 @@ mod tests {
     fn bztr_pass_round_trips_capture_digest_and_refuses_truncation() {
         let output = [0x81; 32];
         let verdict = Verdict::Pass(Passed { output: Some(output), ..Passed::KEPT });
-        let Ok(bytes) = verdict.encode(Alloc::global()) else { panic!("encode captured pass") };
+        let Ok(bytes) = verdict.encode(heap().alloc()) else { panic!("encode captured pass") };
         assert_eq!(bytes.len(), PASS_OUTPUT_LEN);
         assert_eq!(&bytes.as_slice()[PASS_LEN..], &output);
         assert_eq!(open(bytes.as_slice()), Ok(verdict));
@@ -892,7 +892,7 @@ mod tests {
             kept: Ok(()),
             output: Some(output),
         });
-        let Ok(other_bytes) = other_checkout.encode(Alloc::global()) else { panic!("encode other checkout") };
+        let Ok(other_bytes) = other_checkout.encode(heap().alloc()) else { panic!("encode other checkout") };
         assert_eq!(other_bytes.as_slice(), bytes.as_slice());
         assert_eq!(
             open(&bytes[..bytes.len() - 1]),
@@ -904,7 +904,7 @@ mod tests {
     /// [`ResultError::NotThisRecord`] (rule persisted-state-round-trips).
     #[test]
     fn rejects_previous_version() {
-        let Ok(mut bytes) = Verdict::Pass(Passed::KEPT).encode(Alloc::global()) else {
+        let Ok(mut bytes) = Verdict::Pass(Passed::KEPT).encode(heap().alloc()) else {
             panic!("encode pass");
         };
         assert_eq!(bytes.len(), PASS_LEN);

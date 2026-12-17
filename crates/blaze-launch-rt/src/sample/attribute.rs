@@ -37,7 +37,7 @@
 use core::fmt;
 
 use blaze_code::record::Symbol;
-use blaze_own::{Alloc, cap};
+use blaze_own::{Alloc, AllocFailure, cap};
 use blaze_tier::sample::{EdgeRow, Profile, ProfileRow, SampleEntry, Startup};
 
 use crate::guarded::{Guarded, guard};
@@ -176,15 +176,15 @@ pub(crate) fn attribute_with<'a>(
 ) -> Result<(Profile<'a>, Summary), AttributeError> {
     with alloc = alloc {
     let mut summary = Summary::default();
-    let mut leaves = guard(cap::Vec::with_capacity(entries.len()), alloc);
-    let mut pairs = guard(cap::Vec::with_capacity(entries.len()), alloc);
+    let mut leaves = guard(cap::Vec::try_with_capacity(entries.len()).map_err(AttributeError::Alloc)?, alloc);
+    let mut pairs = guard(cap::Vec::try_with_capacity(entries.len()).map_err(AttributeError::Alloc)?, alloc);
     for entry in entries {
         let Some(leaf) = placed.find(entry.pc) else {
             summary.outside += 1;
             continue;
         };
         summary.attributed += 1;
-        leaves.push(leaf.symbol);
+        leaves.get_mut().0.push(leaf.symbol);
         let ret = match caller_from_with(entry, leaf, plant) {
             CallerFrom::Lr => entry.lr,
             CallerFrom::Frame => entry.frame_ret,
@@ -196,24 +196,24 @@ pub(crate) fn attribute_with<'a>(
         match ret.checked_sub(WORD).and_then(|pc| placed.find(pc)) {
             Some(caller) => {
                 summary.edges += 1;
-                pairs.push((caller.symbol, leaf.symbol));
+                pairs.get_mut().0.push((caller.symbol, leaf.symbol));
             }
             None => summary.caller_outside += 1,
         }
     }
     let mut profile = Profile::new_in(alloc);
-    leaves.sort_unstable();
-    for run in leaves.chunk_by(|a, b| a == b) {
+    leaves.as_mut_slice().sort_unstable();
+    for run in leaves.as_slice().chunk_by(|a, b| a == b) {
         if let Some(&symbol) = run.first() {
             let samples = count(run.len(), symbol, None)?;
-            profile.rows.push(ProfileRow { symbol, samples });
+            profile.rows.try_push(ProfileRow { symbol, samples }).map_err(|err| AttributeError::Alloc(err.why))?;
         }
     }
-    pairs.sort_unstable();
-    for run in pairs.chunk_by(|a, b| a == b) {
+    pairs.as_mut_slice().sort_unstable();
+    for run in pairs.as_slice().chunk_by(|a, b| a == b) {
         if let Some(&(caller, callee)) = run.first() {
             let samples = count(run.len(), callee, Some(caller))?;
-            profile.edges.push(EdgeRow { caller, callee, samples });
+            profile.edges.try_push(EdgeRow { caller, callee, samples }).map_err(|err| AttributeError::Alloc(err.why))?;
         }
     }
     Ok((profile, summary))
@@ -241,16 +241,19 @@ impl<'a> FirstCalls<'a> {
 
     /// `symbol` was called for the first time in this run, as far as the caller knows; a symbol
     /// already recorded is nothing, and so is any call after [`FirstCalls::close`].
-    pub fn called(&mut self, symbol: Symbol) {
-        if self.closed {
-            return;
+    pub fn called(&mut self, symbol: Symbol) -> Result<(), AllocFailure> {
+        if self.closed || self.seen.get().0.contains_key(&symbol) {
+            return Ok(());
         }
         let (seen, alloc) = self.seen.get_mut();
         with alloc = *alloc {
-            if seen.insert(symbol, ()).is_none() {
+            // Reserve before inserting. Either failure must leave the symbol retryable.
+            self.startup.order.try_reserve(1)?;
+            if seen.try_insert(symbol, ()).map_err(|err| err.why)?.is_none() {
                 self.startup.order.push(symbol);
             }
         }
+        Ok(())
     }
 
     /// The program's entry returned control: later first calls are not startup.
@@ -267,6 +270,7 @@ impl<'a> FirstCalls<'a> {
 /// Why attribution refused, naming the thing (rule 19); the design point is D100 point 4.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttributeError {
+    Alloc(AllocFailure),
     /// A placed range of no bytes.
     EmptyRange { symbol: Symbol, low: u64, high: u64 },
     /// Two placed ranges overlap: `second` begins at `at`, inside `first`.
@@ -278,6 +282,7 @@ pub enum AttributeError {
 impl fmt::Display for AttributeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            AttributeError::Alloc(error) => write!(f, "sample attribution allocation failed: {error}"),
             AttributeError::EmptyRange { symbol, low, high } => write!(
                 f,
                 "attribution (D100 point 4): the placed range of {:02x?} is empty ({low:#x}..{high:#x})",

@@ -519,15 +519,15 @@ pub fn build_gdb_jit_elf_object(
 /// registers it into the process's single canonical [`crate::jit_debug::__jit_debug_descriptor`]
 /// (calling `__jit_debug_register_code` so GDB and LLDB resolve every JIT PC to its exact Blaze
 /// symbol name).
-pub fn register_gdb_jit_batch<'j, 'a>(
+pub fn register_gdb_jit_batch<'j>(
     jit: &'j Jit,
     entries: &[PerfMapEntry],
     arch: Arch,
-    alloc: Alloc<'a>,
-) -> Result<Registered<'j, 'a>, JitError> {
+    alloc: Alloc<'_>,
+) -> Result<Registered<'j>, JitError> {
     with alloc = alloc {
         let elf = build_gdb_jit_elf_object(entries, arch)?;
-        Ok(jit.register(elf))
+        jit.register(elf)
     }
 }
 
@@ -624,10 +624,11 @@ mod tests {
             PerfMapEntry::new(0x70_0200_0000, 0x100, 1, 1024, "blaze::alpha"),
             PerfMapEntry::new(0x70_0200_0200, 0x200, 2, 512, "blaze::beta"),
         ];
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let elf = with alloc = alloc {
             crate::guarded::guard(build_gdb_jit_elf_object(&entries, Arch::Arm64).expect("build ELF64 symbol object"), alloc)
         };
+        let elf = elf.as_slice();
         assert!(elf.len() > 64, "ELF64 object too short");
         assert_eq!(&elf[..4], b"\x7fELF", "missing ELF magic");
         assert!(

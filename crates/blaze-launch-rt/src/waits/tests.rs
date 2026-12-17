@@ -39,8 +39,8 @@ fn table(region: &mut Region) -> Waits<'_> {
 
 const EMPTY: Row = Row { slot: 0, thread: Thread(0), what: What::Code, arg: 0, since: 0 };
 
-fn waiting(waits: &Waits<'_>, now: u64, bound: u64) -> (Snapshot, [Row; ROWS as usize]) {
-    let mut out = [EMPTY; ROWS as usize];
+fn waiting(waits: &Waits<'_>, now: u64, bound: u64) -> (Snapshot, [Row; blaze_own::blaze_int::idx(ROWS)]) {
+    let mut out = [EMPTY; blaze_own::blaze_int::idx(ROWS)];
     let found = waits.snapshot(now, bound, &mut out);
     (found, out)
 }
@@ -88,14 +88,15 @@ fn the_guard_clears_on_unwind() {
 fn rows_are_claimed_and_given_back() {
     let mut region = Region::new();
     let waits = table(&mut region);
-    let mut slots: Vec<_> =
-        (0..ROWS).map(|i| waits.claim(Thread(u64::from(i))).expect("a free row")).collect();
+    let [mut first, mut second, third, mut fourth] =
+        [0u32, 1, 2, 3].map(|i| waits.claim(Thread(u64::from(i))).expect("a free row"));
     assert_eq!(waits.claim(Thread(99)).err(), Some(TableFull { thread: Thread(99), rows: ROWS }));
-    let given_back = slots.remove(2).slot();
+    let given_back = third.slot();
+    drop(third);
     let again = waits.claim(Thread(99)).expect("the row given back");
     assert_eq!(again.slot(), given_back);
     // More rows past the bound than `out` holds: counted, not dropped.
-    let guards: Vec<_> = slots.iter_mut().map(|it| it.enter(What::Join, 0, 0)).collect();
+    let guards = [&mut first, &mut second, &mut fourth].map(|it| it.enter(What::Join, 0, 0));
     let mut out = [EMPTY; 1];
     let found = waits.snapshot(10, 0, &mut out);
     assert_eq!(found, Snapshot { listed: 1, not_listed: 2, ..Snapshot::default() });
@@ -148,7 +149,7 @@ fn interleave(checked: bool, reads: usize, stop_at_first: bool) -> usize {
             }
         });
         let mut torn = 0;
-        let mut out = [EMPTY; ROWS as usize];
+        let mut out = [EMPTY; blaze_own::blaze_int::idx(ROWS)];
         for _ in 0..reads {
             assert!(Instant::now() < deadline, "the interleaving ran past its 20 s");
             let found = if checked {
