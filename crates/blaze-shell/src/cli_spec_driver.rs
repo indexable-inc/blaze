@@ -20,6 +20,7 @@ use blaze_cli_spec::man_parser::{
 use blaze_cli_spec::manual::manual_spec_in;
 use blaze_cli_spec::{CliSpec, SpecSource, is_unsafe_to_exec_help};
 use blaze_own::{Alloc, DropWith};
+use crate::prompt::read_text_limited;
 use crate::{CaptureLimit, capture_command};
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -71,6 +72,7 @@ const MAX_CACHED_MAN_SUMMARIES: usize = 512;
 const MAN_SUMMARY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Keep the first 64 KiB of the page for its leading `NAME` section while draining the rest.
 const MAN_SUMMARY_MAX_BYTES: usize = 64 * 1024;
+const MAX_SPEC_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 fn probe_names<'a>(cmd: &'a str, subcmd: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
     let base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
@@ -409,7 +411,7 @@ fn load_fish_file<'a>(cmd: &str, home: Option<&str>, alloc: Alloc<'a>) -> Option
     }
     let filename = format!("{cmd}.fish");
     for dir in dirs {
-        if let Ok(src) = fs::read_to_string(dir.join(&filename)) {
+        if let Ok(src) = read_text_limited(dir.join(&filename), MAX_SPEC_FILE_BYTES) {
             let spec = parse_fish_completions_in(cmd, &src, alloc);
             if !spec.is_empty() {
                 return Some(spec);
@@ -531,7 +533,7 @@ fn load_disk_cache<'a>(
     alloc: Alloc<'a>,
 ) -> Option<CliSpec<'a>> {
     let path = cache_file_path(home, cmd, subcmd)?;
-    let raw = fs::read_to_string(&path).ok()?;
+    let raw = read_text_limited(&path, MAX_SPEC_FILE_BYTES).ok()?;
     decode_cache_in(cmd, &raw, bin_mtime, bin_len, alloc)
 }
 

@@ -170,7 +170,7 @@ pub fn sqrt(mut x: f64) -> f64 {
         scale_back = TWO_POW_NEG_27;
     }
     let bits = x.to_bits();
-    let mut g = f64::from_bits((bits >> 1).wrapping_add(0x1ff8_0000_0000_0000));
+    let mut g = f64::from_bits((bits >> 1).saturating_add(0x1ff8_0000_0000_0000));
     let mut iter = 0u8;
     while iter < 7 {
         g = 0.5 * (g + x / g);

@@ -283,8 +283,8 @@ impl InterleavedBench {
                 batch_iters = batch_iters.saturating_mul(4).min(self.config.max_batch_iters);
             } else {
                 // Scale proportionally with 25% safety headroom, always at least doubling.
-                let needed = target_sample_ns.saturating_mul(5).div_ceil(min_dt.saturating_mul(4));
-                let factor = if needed < 2 { 2 } else { needed };
+                let needed = (u128::from(target_sample_ns) * 5).div_ceil(u128::from(min_dt) * 4);
+                let factor = u64::try_from(needed).unwrap_or(u64::MAX).max(2);
                 batch_iters = batch_iters.saturating_mul(factor).min(self.config.max_batch_iters);
             }
         }

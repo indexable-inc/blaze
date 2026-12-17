@@ -395,7 +395,7 @@ pub(crate) fn fold_hanzi(ch: char) -> char {
 /// Folds Japanese Katakana (`U+30A1..=U+30F6`, `ヽ`, `ヾ`) to Hiragana (`U+3041..=U+3096`, `ゝ`, `ゞ`).
 #[inline]
 pub(crate) fn fold_kana(ch: char) -> char {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     if (0x30A1..=0x30F6).contains(&cp) {
         char::from_u32(cp - 0x60).unwrap_or(ch)
     } else if cp == 0x30FD {
@@ -410,7 +410,7 @@ pub(crate) fn fold_kana(ch: char) -> char {
 /// Returns true if `ch` is a Unicode combining diacritical mark stripped during Latin/Greek/Cyrillic folding.
 #[inline]
 fn is_combining_mark(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     blaze_unicode::combining_class(ch) != 0
         || (0x0300..=0x036F).contains(&cp)
         || (0x1AB0..=0x1AFF).contains(&cp)
@@ -422,7 +422,7 @@ fn is_combining_mark(ch: char) -> bool {
 /// Normalizes fullwidth ASCII (`U+FF01..=U+FF5E`) and compatibility spaces into ASCII.
 #[inline]
 fn fold_nfkc_compat(ch: char) -> char {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     if (0xFF01..=0xFF5E).contains(&cp) {
         char::from_u32(cp - 0xFEE0).unwrap_or(ch)
     } else if cp == 0x3000 || cp == 0x00A0 {
@@ -621,13 +621,13 @@ enum RawRunKind {
 
 #[inline]
 fn is_hiragana(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     (0x3040..=0x309F).contains(&cp)
 }
 
 #[inline]
 fn is_katakana(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     (0x30A0..=0x30FF).contains(&cp)
         || (0x31F0..=0x31FF).contains(&cp)
         || (0xFF65..=0xFF9F).contains(&cp)

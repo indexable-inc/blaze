@@ -5,7 +5,7 @@
 //! - Every external IO / clock / process / Rust-cell request yields [`Step::Need`] and resumes
 //!   after [`Machine::answer`].
 //! - Incremental output (`print`) yields [`Step::Stream`].
-//! - Suspension and resumption work seamlessly at arbitrary depth inside `if`, `for`, `while`,
+//! - Suspension and resumption work within the nesting budget inside `if`, `for`, `while`,
 //!   `loop`, `match`, `try/catch`, `def`, closures (`each`/`where`/`filter`/`reduce`), and
 //!   multi-stage pipelines.
 //! - Errors automatically roll back `EngineState` transactionally to the pre-line snapshot.
@@ -16,7 +16,7 @@ use core::fmt::Write as _;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{ARc, Alloc, Rc, Share};
 
-use crate::Scoped;
+use crate::{MAX_BYTES, MAX_DEPTH, MAX_ITEMS, Scoped};
 
 use crate::ast::{
     AssignOp, AssignTarget, BinaryOp, Block, CallArg, CallExpr, Expr, ExprKind, InterpPart,
@@ -33,7 +33,7 @@ use crate::span::Span;
 use crate::state::{DefData, EngineState, VarSlot};
 use crate::value::{
     Bytes, ClosureData, CommandOutput, DateTime, Nanos, OutputChunk, OutputStream, PathMember,
-    RangeVal, Record, Table, Value,
+    RangeVal, Record, Table, VALUE_SLOT, Value,
 };
 
 /// Default execution fuel per `Machine::step` evaluation pass (rule 18: bounded progress).
@@ -41,12 +41,6 @@ pub const DEFAULT_FUEL: u32 = 200_000;
 
 /// Maximum number of host request/answer round-trips per submitted line (rule 18).
 const MAX_ANSWERS: usize = 4096;
-
-/// Count live expressions across calls, including argument and default evaluation.
-const MAX_EVAL_DEPTH: u32 = 64;
-
-/// Maximum nested alias expansion depth (rule 18).
-const MAX_ALIAS_DEPTH: u32 = 32;
 
 /// Maximum string repetition length for `"a" * n` (rule 18).
 const MAX_STRING_REPEAT: usize = 1 << 20;
@@ -62,8 +56,21 @@ pub(crate) enum Control<'a> {
 }
 
 impl<'a> ExternalResult<'a> {
+    fn capture_bytes(&self) -> usize {
+        if self.chunks.len() > MAX_ITEMS {
+            return usize::MAX;
+        }
+        let buffered = self.stdout.len().saturating_add(self.stderr.len());
+        self.chunks.iter().fold(buffered, |n, chunk| n.saturating_add(chunk.bytes.len()))
+    }
+
     /// Preserve ordered capture chunks or synthesize them from buffered output.
     pub fn into_output(self, alloc: Alloc<'a>) -> Value<'a> {
+        if self.capture_bytes() > MAX_BYTES {
+            return Value::error(ShellError::new(
+                ErrorKind::Budget, Span::ZERO, "external capture limit exceeded", alloc,
+            ), alloc);
+        }
         let mut chunks = PVec::new(alloc);
         if !self.chunks.is_empty() {
             for ch in self.chunks.iter() {
@@ -97,13 +104,46 @@ impl<'a> ExternalResult<'a> {
     }
 }
 
+// Replay clones the reply on every pass. Count the retained payload before storing
+// it, including the space occupied by vectors of many tiny host records.
+fn answer_bytes(answer: &Answer<'_>) -> usize {
+    match answer {
+        Answer::DirEntries(entries) => {
+            if entries.len() > MAX_ITEMS {
+                return usize::MAX;
+            }
+            entries.iter().fold(core::mem::size_of_val(entries.as_slice()), |n, e| {
+                n.saturating_add(e.name.len()).saturating_add(e.analysis.as_ref().map_or(0, |s| s.len()))
+            })
+        }
+        Answer::Stat(e) => e.name.len().saturating_add(e.analysis.as_ref().map_or(0, |s| s.len())),
+        Answer::Processes(entries) => {
+            if entries.len() > MAX_ITEMS {
+                return usize::MAX;
+            }
+            entries.iter().fold(core::mem::size_of_val(entries.as_slice()), |n, e| {
+                n.saturating_add(e.name.len()).saturating_add(e.status.len())
+            })
+        }
+        Answer::FileBytes(bytes) => bytes.len(),
+        Answer::Ok | Answer::Now(_) | Answer::FoundPath(None) => 0,
+        Answer::ChangedDir(s) | Answer::FoundPath(Some(s)) | Answer::Forked(s) => s.len(),
+        Answer::Sys(s) => s.host.len().saturating_add(s.os.len()).saturating_add(s.arch.len()),
+        Answer::External(res) => res.capture_bytes().saturating_add(core::mem::size_of_val(res.chunks.as_slice())),
+        Answer::Rust(res) => res.stdout.len().saturating_add(res.stderr.len())
+            .saturating_add(res.output_json.as_ref().map_or(0, |s| s.len())),
+        Answer::Err(err) => err.message.len().saturating_add(err.help.as_ref().map_or(0, |s| s.len())),
+    }
+}
+
 /// Sans-IO resumable execution machine for one submitted shell command line.
 pub struct Machine<'a> {
     parsed: Result<Block<'a>, ShellError<'a>>,
     initial_state: EngineState<'a>,
     // Replay the failure status together with its answer, including across a catch.
-    answers: Scoped<'a, Vec<(Answer<'a>, i32)>>,
-    emitted_streams: usize,
+    answers: Scoped<'a, Vec<(Answer<'a>, i32, usize)>>,
+    answer_bytes_left: usize,
+    emitted_streams: Scoped<'a, Vec<usize>>,
     fuel_limit: u32,
     replay_remaining: u64,
     done: bool,
@@ -126,7 +166,8 @@ impl<'a> Machine<'a> {
             parsed,
             initial_state: state,
             answers: Scoped::new(Vec::new(), alloc),
-            emitted_streams: 0,
+            answer_bytes_left: MAX_BYTES,
+            emitted_streams: Scoped::new(Vec::new(), alloc),
             fuel_limit: fuel,
             replay_remaining: u64::from(fuel) * 64,
             done: false,
@@ -165,7 +206,16 @@ impl<'a> Machine<'a> {
 
     fn record_answer(&mut self, answer: Answer<'a>, failure_code: i32) {
         if self.pending_state.take().is_some() {
-            with alloc = self.initial_state.alloc() { self.answers.push((answer, failure_code)); }
+            let alloc = self.initial_state.alloc();
+            let bytes = answer_bytes(&answer);
+            let entry = if let Some(left) = self.answer_bytes_left.checked_sub(bytes) {
+                self.answer_bytes_left = left;
+                (answer, failure_code, bytes)
+            } else {
+                let err = ShellError::new(ErrorKind::Budget, Span::ZERO, "host reply budget exceeded", alloc);
+                (Answer::Err(err), 1, 0)
+            };
+            with alloc = alloc { self.answers.push(entry); }
         }
     }
 
@@ -176,6 +226,7 @@ impl<'a> Machine<'a> {
             // A finished machine will never replay the host's buffers again.
             self.pending_state = None;
             self.answers = Scoped::new(Vec::new(), self.initial_state.alloc());
+            self.emitted_streams = Scoped::new(Vec::new(), self.initial_state.alloc());
         }
         step
     }
@@ -227,14 +278,16 @@ impl<'a> Machine<'a> {
             state: self.initial_state.fork(),
             answers: self.answers.as_slice(),
             answer_cursor: 0,
-            emitted_streams: self.emitted_streams,
+            emitted_streams: self.emitted_streams.as_slice(),
             stream_cursor: 0,
             fuel: self.fuel_limit,
+            copy_bytes_left: 4 * MAX_BYTES,
+            cells_left: 4 * MAX_ITEMS,
+            alias_bytes_left: MAX_ITEMS,
             alloc,
             row_ctx: None,
             current_input: Value::Nothing,
             eval_depth: 0,
-            alias_depth: 0,
             terminal_passthrough: false,
             external_exit_set: false,
             forked_label: None,
@@ -255,6 +308,7 @@ impl<'a> Machine<'a> {
         }
         let Evaluator {
             state: mut eval_state,
+            stream_cursor,
             terminal_passthrough,
             external_exit_set,
             forked_label,
@@ -298,7 +352,7 @@ impl<'a> Machine<'a> {
                 Step::Need(req)
             }
             Err(Control::Stream(chunk)) => {
-                self.emitted_streams += 1;
+                with alloc = alloc { self.emitted_streams.push(stream_cursor); }
                 Step::Stream(chunk)
             }
             Err(Control::Break(span)) => {
@@ -351,16 +405,18 @@ impl<'a> Machine<'a> {
 
 pub(crate) struct Evaluator<'a, 'm> {
     state: EngineState<'a>,
-    answers: &'m [(Answer<'a>, i32)],
+    answers: &'m [(Answer<'a>, i32, usize)],
     answer_cursor: usize,
-    emitted_streams: usize,
+    emitted_streams: &'m [usize],
     stream_cursor: usize,
     fuel: u32,
+    copy_bytes_left: usize,
+    cells_left: usize,
+    alias_bytes_left: usize,
     alloc: Alloc<'a>,
     row_ctx: Option<Value<'a>>,
     current_input: Value<'a>,
-    eval_depth: u32,
-    alias_depth: u32,
+    eval_depth: usize,
     terminal_passthrough: bool,
     external_exit_set: bool,
     forked_label: Option<ARc<'a, str>>,
@@ -399,15 +455,28 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 
     // Charge copied payloads in 64-byte units. A loop can double its output
     // each iteration even when the syntax tree and loop body are tiny.
-    fn charge_bytes(&mut self, bytes: usize, span: Span) -> Result<(), Control<'a>> {
+    pub(crate) fn charge_bytes(&mut self, bytes: usize, span: Span) -> Result<(), Control<'a>> {
+        if bytes > MAX_BYTES {
+            return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "byte limit exceeded", self.alloc)));
+        }
+        self.copy_bytes_left = self.copy_bytes_left.checked_sub(bytes).ok_or_else(|| {
+            Control::Error(ShellError::new(ErrorKind::Budget, span, "copy budget exceeded", self.alloc))
+        })?;
         let cost = u32::try_from(bytes.div_ceil(64)).map_err(|_| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "output exceeds execution fuel", self.alloc))
         })?;
         self.charge(cost, span)
     }
 
-    fn charge_cells(&mut self, columns: usize, rows: usize, span: Span) -> Result<(), Control<'a>> {
-        let cells = u32::try_from(columns.saturating_mul(rows)).map_err(|_| {
+    pub(crate) fn charge_cells(&mut self, columns: usize, rows: usize, span: Span) -> Result<(), Control<'a>> {
+        let count = columns.saturating_mul(rows);
+        if count > MAX_ITEMS || columns > MAX_ITEMS || rows > MAX_ITEMS {
+            return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "collection limit exceeded", self.alloc)));
+        }
+        self.cells_left = self.cells_left.checked_sub(count).ok_or_else(|| {
+            Control::Error(ShellError::new(ErrorKind::Budget, span, "cell budget exceeded", self.alloc))
+        })?;
+        let cells = u32::try_from(count).map_err(|_| {
             Control::Error(ShellError::new(ErrorKind::Budget, span, "table exceeds execution fuel", self.alloc))
         })?;
         self.charge(cells, span)
@@ -419,10 +488,13 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         span: Span,
     ) -> Result<Answer<'a>, Control<'a>> {
         self.charge(1, span)?;
-        if let Some((ans, failure_code)) = self.answers.get(self.answer_cursor).cloned() {
+        let answers = self.answers;
+        if let Some((answer, failure_code, bytes)) = answers.get(self.answer_cursor) {
             self.answer_cursor += 1;
+            self.charge_bytes(*bytes, span)?;
+            let ans = answer.clone();
             if let Answer::Err(mut err) = ans {
-                self.state.last_exit = failure_code;
+                self.state.last_exit = *failure_code;
                 self.external_exit_set = true;
                 if err.span == Span::ZERO {
                     err.span = span;
@@ -438,13 +510,20 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
     }
 
-    pub(crate) fn emit_stream(&mut self, chunk: impl FnOnce() -> StreamChunk<'a>) -> Result<(), Control<'a>> {
-        if self.stream_cursor < self.emitted_streams {
-            self.stream_cursor += 1;
-            Ok(())
-        } else {
-            Err(Control::Stream(chunk()))
+    pub(crate) fn emit_stream(
+        &mut self,
+        chunk: impl FnOnce() -> Result<StreamChunk<'a>, Control<'a>>,
+    ) -> Result<(), Control<'a>> {
+        // A failed print may have been caught before a later successful print.
+        // Replay failures and skip only the positions that actually emitted.
+        self.stream_cursor += 1;
+        if let Some((&position, rest)) = self.emitted_streams.split_first() {
+            if position == self.stream_cursor {
+                self.emitted_streams = rest;
+                return Ok(());
+            }
         }
+        Err(Control::Stream(chunk()?))
     }
 
     fn eval_block_top_level(&mut self, block: &Block<'a>) -> Result<Value<'a>, Control<'a>> {
@@ -458,12 +537,26 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         Ok(last)
     }
 
+    // Count scoped loop bodies too. A function can recurse through a sequence of
+    // nested statements without keeping any of the loop conditions on the stack.
+    fn enter_eval(&mut self, span: Span) -> Result<(), Control<'a>> {
+        if self.eval_depth >= MAX_DEPTH {
+            return Err(Control::Error(ShellError::new(
+                ErrorKind::Budget, span, "maximum evaluation depth exceeded", self.alloc,
+            )));
+        }
+        self.eval_depth += 1;
+        Ok(())
+    }
+
     fn eval_block_scoped(
         &mut self,
         block: &Block<'a>,
         input: Value<'a>,
         extra_bindings: &[(&str, Value<'a>)],
     ) -> Result<Value<'a>, Control<'a>> {
+        self.charge_cells(self.state.vars.len(), 1, block.span)?;
+        self.enter_eval(block.span)?;
         let alloc = self.alloc;
         let saved_vars = self.state.vars.fork();
         let saved_input = core::mem::replace(&mut self.current_input, input.share());
@@ -499,6 +592,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         });
         self.state.vars = restored;
         self.current_input = saved_input;
+        self.eval_depth -= 1;
         outcome
     }
 
@@ -621,6 +715,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             Value::Table(t) => {
                 for r in 0..t.nrows() {
                     self.charge(1, span)?;
+                    self.charge_cells(t.ncols(), 1, span)?;
                     let item = Value::Record(t.require_row(r, span).map_err(Control::Error)?);
                     match self.eval_block_scoped(body, Value::Nothing, &[(var, item)]) {
                         Ok(_) => {}
@@ -735,6 +830,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         let updated = if target.path.is_empty() {
             self.apply_assign_op(op, root, rhs, span)?
         } else {
+            if target.path.len() > MAX_DEPTH.saturating_sub(self.eval_depth) {
+                return Err(Control::Error(ShellError::new(
+                    ErrorKind::Budget, span, "assignment path too deep", alloc,
+                )));
+            }
             self.assign_at_path(root, target.path.as_slice(), op, rhs, span)?
         };
         // Compound and path assignments can add nesting outside eval_expr_inner.
@@ -814,6 +914,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 Ok(Value::List(items))
             }
             (PathKey::Index(row), Value::Table(mut table)) => {
+                self.charge_cells(table.ncols(), 1, first.span)?;
                 let rec = table.require_row(*row, first.span).map_err(Control::Error)?;
                 let updated_rec = if rest.is_empty() {
                     self.apply_assign_op(op, Value::Record(rec), rhs, span)?
@@ -887,12 +988,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         input: Option<Value<'a>>,
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
-        if self.eval_depth >= MAX_EVAL_DEPTH {
-            return Err(Control::Error(ShellError::new(
-                ErrorKind::Budget, expr.span, "maximum evaluation depth exceeded", self.alloc,
-            )));
-        }
-        self.eval_depth += 1;
+        self.enter_eval(expr.span)?;
         let result = self.eval_expr_body(expr, input, interactive_tail);
         self.eval_depth -= 1;
         let value = result?;
@@ -901,10 +997,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         if matches!(&expr.kind,
             ExprKind::List(_) | ExprKind::Record(_) | ExprKind::Table { .. }
             | ExprKind::Closure { .. } | ExprKind::Project { .. } | ExprKind::Call(_)
-            | ExprKind::Flatten { .. } | ExprKind::RustCell { .. }
+            | ExprKind::Flatten { .. } | ExprKind::RustCell { .. } | ExprKind::Interpolated(_)
+            | ExprKind::CellPath { .. } | ExprKind::BarePath(_) | ExprKind::IndexSlice { .. }
+            | ExprKind::Filter { .. }
             | ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Append, .. }
         ) {
-            value.check_structure(expr.span, self.alloc).map_err(Control::Error)?;
+            let bytes = value.structure_bytes(expr.span, self.alloc).map_err(Control::Error)?;
+            // A small loop can retain many fresh builtin results (for example
+            // serialized tables) before the enclosing collection is checked.
+            if matches!(&expr.kind, ExprKind::Call(_)) {
+                self.charge_bytes(bytes.saturating_sub(VALUE_SLOT), expr.span)?;
+            }
         }
         Ok(value)
     }
@@ -938,7 +1041,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             )))?;
                         }
                     }
-                    self.charge_bytes(out.len() - before, expr.span)?;
+                    if out.len() > MAX_BYTES {
+                        return Err(Control::Error(ShellError::new(
+                            ErrorKind::Budget, expr.span, "interpolated string too large", alloc,
+                        )));
+                    }
+                    self.charge_bytes(out.len().saturating_sub(before), expr.span)?;
                 }
                 Ok(Value::string(out.as_str(), alloc))
             }
@@ -966,6 +1074,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 let mut table = Table::new(cols, alloc);
                 for row_exprs in rows.iter() {
+                    self.charge_cells(row_exprs.len(), 1, expr.span)?;
                     let mut vals = Scoped::new(with alloc = alloc { Vec::with_capacity(row_exprs.len()) }, alloc);
                     for cell in row_exprs.iter() {
                         let value = self.eval_expr_inner(cell, None, false)?;
@@ -976,6 +1085,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 Ok(Value::Table(table))
             }
             ExprKind::Closure { params, body } => {
+                self.charge_cells(self.state.vars.len(), 1, expr.span)?;
                 let captured = self.state.capture_vars();
                 let data = ClosureData {
                     params: params.clone(),
@@ -1013,7 +1123,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             PathMember::Index { index: *index, optional: step.optional }
                         }
                     };
-                    cur = cur.follow_member(&member, step.span, alloc).map_err(Control::Error)?;
+                    cur = self.eval_member(&cur, &member, step.span)?;
                 }
                 Ok(cur)
             }
@@ -1035,6 +1145,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 self.eval_project(val, fields.as_slice(), expr.span)
             }
             ExprKind::BarePath(steps) => {
+                self.charge_cells(steps.len(), 1, expr.span)?;
                 if let Some(row) = self.row_ctx.as_ref().map(Share::share) {
                     let mut cur = row;
                     for step in steps.iter() {
@@ -1046,7 +1157,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                                 PathMember::Index { index: *index, optional: step.optional }
                             }
                         };
-                        cur = cur.follow_member(&member, step.span, alloc).map_err(Control::Error)?;
+                        cur = self.eval_member(&cur, &member, step.span)?;
                     }
                     Ok(cur)
                 } else {
@@ -1150,7 +1261,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 let val = self.eval_expr_inner(scrutinee, None, false)?;
                 for arm in arms.iter() {
                     self.charge(1, arm.span)?;
-                    if let Some(binding) = self.match_pattern(&arm.pattern, &val)? {
+                    if let Some(binding) = self.match_pattern(&arm.pattern, &val, arm.span)? {
                         let saved_vars = self.state.vars.fork();
                         if let Some((name, value)) = &binding {
                             self.state.set_var(name.as_ref(), value.share(), false);
@@ -1221,8 +1332,38 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
     }
 
-    fn eval_var(&self, name: &str, span: Span) -> Result<Value<'a>, Control<'a>> {
+    fn eval_member(
+        &mut self,
+        value: &Value<'a>,
+        member: &PathMember<'a>,
+        span: Span,
+    ) -> Result<Value<'a>, Control<'a>> {
+        // A path can materialize a stream or column even when a subsequent
+        // suffix selects just one cell. Account for intermediate values too.
+        if let PathMember::Field { name, .. } = member {
+            if let Value::Output(output) = value {
+                self.charge_cells(output.chunks.len(), 1, span)?;
+                match name.as_ref() {
+                    "stdout" => self.charge_bytes(output.stdout_len(), span)?,
+                    "stderr" => self.charge_bytes(output.stderr_len(), span)?,
+                    "events" | "chunks" | "streams" => {
+                        self.charge_cells(3, output.chunks.len(), span)?;
+                        self.charge_bytes(output.stdout_len().saturating_add(output.stderr_len()), span)?;
+                    }
+                    _ => {}
+                }
+            } else if let Value::List(items) = value {
+                self.charge_cells(items.len(), 1, span)?;
+            }
+        } else if let Value::Table(table) = value {
+            self.charge_cells(table.ncols(), 1, span)?;
+        }
+        value.follow_member(member, span, self.alloc).map_err(Control::Error)
+    }
+
+    fn eval_var(&mut self, name: &str, span: Span) -> Result<Value<'a>, Control<'a>> {
         if name == "env" {
+            self.charge_cells(self.state.env.len().saturating_add(1), 1, span)?;
             return Ok(Value::Record(self.state.env_record()));
         }
         if name == "in" {
@@ -1244,6 +1385,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     /// `base[]`: flatten one level and drop nulls (`Value::Nothing`).
     fn eval_flatten(&mut self, val: Value<'a>, span: Span) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
+        // Host variables can contain a small shared DAG whose flattened rows
+        // would exceed both the input's physical size and the output budget.
+        let bytes = val.structure_bytes(span, alloc).map_err(Control::Error)?;
+        self.charge_bytes(bytes.saturating_sub(VALUE_SLOT), span)?;
         match val {
             Value::Nothing => Ok(Value::List(PVec::new(alloc))),
             Value::List(items) => {
@@ -1261,11 +1406,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             }
                         }
                         Value::Table(t) => {
+                            self.charge_cells(t.ncols(), t.nrows(), span)?;
                             for r in 0..t.nrows() {
                                 self.charge(1, span)?;
-                                if let Some(rec) = t.row_record(r) {
-                                    out.push(Value::Record(rec));
-                                }
+                                out.push(Value::Record(t.require_row(r, span).map_err(Control::Error)?));
                             }
                         }
                         other => out.push(other.share()),
@@ -1278,12 +1422,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
             }
             Value::Table(t) => {
+                self.charge_cells(t.ncols(), t.nrows(), span)?;
                 let mut out = PVec::new(alloc);
                 for r in 0..t.nrows() {
                     self.charge(1, span)?;
-                    if let Some(rec) = t.row_record(r) {
-                        out.push(Value::Record(rec));
-                    }
+                    out.push(Value::Record(t.require_row(r, span).map_err(Control::Error)?));
                 }
                 Ok(Value::List(out))
             }
@@ -1319,7 +1462,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         match index {
             Value::String(k) => {
                 let member = PathMember::Field { name: k, optional: false };
-                val.follow_member(&member, span, alloc).map_err(Control::Error)
+                self.eval_member(&val, &member, span)
             }
             Value::Int(i) => {
                 let resolve_idx = |len: usize| -> Result<usize, Control<'a>> {
@@ -1341,6 +1484,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     }
                     Value::Table(t) => {
                         let idx = resolve_idx(t.nrows())?;
+                        self.charge_cells(t.ncols(), 1, span)?;
                         t.require_row(idx, span).map(Value::Record).map_err(Control::Error)
                     }
                     Value::String(s) => {
@@ -1370,8 +1514,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             excl.clamp(0, n)
                         }
                     };
-                    let s = start_i as usize;
-                    let e = (end_i as usize).max(s);
+                    let s = usize::try_from(start_i).unwrap_or(len);
+                    let e = usize::try_from(end_i).unwrap_or(len).max(s);
                     (s, e)
                 };
                 match val {
@@ -1386,10 +1530,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     }
                     Value::Table(t) => {
                         let (s, e) = clamp_bounds(t.nrows());
+                        self.charge_cells(t.ncols(), e.saturating_sub(s).max(1), span)?;
                         let mut out = t.empty_like();
                         for idx in s..e {
                             self.charge(1, span)?;
-                            out.push_record(&t.require_row(idx, span).map_err(Control::Error)?);
+                            out.try_push_record(&t.require_row(idx, span).map_err(Control::Error)?, span)
+                                .map_err(Control::Error)?;
                         }
                         Ok(Value::Table(out))
                     }
@@ -1427,13 +1573,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         let alloc = self.alloc;
         match val {
             Value::Table(t) => {
+                self.charge_cells(t.ncols(), t.nrows().max(1), span)?;
                 let mut out = t.empty_like();
                 for r in 0..t.nrows() {
                     self.charge(1, span)?;
                     let rec = t.require_row(r, span).map_err(Control::Error)?;
                     let keep = self.eval_expr_with_row(pred, Value::Record(rec.share()))?;
                     if keep.is_truthy() {
-                        out.push_record(&rec);
+                        out.try_push_record(&rec, span).map_err(Control::Error)?;
                     }
                 }
                 Ok(Value::Table(out))
@@ -1474,7 +1621,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Some(e) => this.eval_expr_with_row(e, row.share())?,
                     None => {
                         let member = PathMember::Field { name: name.share(), optional: true };
-                        row.follow_member(&member, span, alloc).map_err(Control::Error)?
+                        this.eval_member(&row, &member, span)?
                     }
                 };
                 rec.insert(name.share(), v);
@@ -1485,6 +1632,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         match val {
             Value::Record(r) => Ok(Value::Record(eval_one_row(self, Value::Record(r))?)),
             Value::Table(t) => {
+                self.charge_cells(t.ncols(), t.nrows(), span)?;
+                self.charge_cells(fields.len(), 1, span)?;
                 let mut cols = PVec::new(alloc);
                 for (name, _) in fields {
                     cols.push(name.share());
@@ -1494,11 +1643,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     self.charge(1, span)?;
                     let row = Value::Record(t.require_row(r, span).map_err(Control::Error)?);
                     let projected = eval_one_row(self, row)?;
-                    out.push_record(&projected);
+                    out.try_push_record(&projected, span).map_err(Control::Error)?;
                 }
                 Ok(Value::Table(out))
             }
             Value::List(items) => {
+                self.charge_cells(fields.len(), 1, span)?;
                 let mut cols = PVec::new(alloc);
                 for (name, _) in fields {
                     cols.push(name.share());
@@ -1508,7 +1658,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     self.charge(1, span)?;
                     let item = value.share();
                     let projected = eval_one_row(self, item)?;
-                    out.push_record(&projected);
+                    out.try_push_record(&projected, span).map_err(Control::Error)?;
                 }
                 Ok(Value::Table(out))
             }
@@ -1590,13 +1740,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     Ok(with alloc = alloc { concat_text(a.as_ref(), b.as_ref()) })
                 }
-                (Value::List(mut a), Value::List(b)) => {
-                    for item in b.iter() {
-                        self.charge(1, span)?;
-                        a.push(item.share());
-                    }
-                    Ok(Value::List(a))
-                }
+                (Value::List(a), Value::List(b)) => self.concat_lists(a, b, span),
                 (a, b) => binary_type_err("+", &a, &b, span, alloc),
             },
             BinaryOp::Sub => match (lhs, rhs) {
@@ -1661,7 +1805,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Ok(Value::Duration(Nanos(n)))
                 }
                 (Value::String(s), Value::Int(n)) => {
-                    if n <= 0 {
+                    if n <= 0 || s.is_empty() {
                         return Ok(Value::string("", alloc));
                     }
                     let count = usize::try_from(n).map_err(|_| {
@@ -1942,6 +2086,13 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         alloc,
                     );
                 };
+                // A byte of pattern can become a full regex term, even on empty
+                // text. Bound the compiled representation separately from DP work.
+                if pat.len() > MAX_ITEMS {
+                    return Err(Control::Error(ShellError::new(
+                        ErrorKind::Budget, span, "pattern too large", alloc,
+                    )));
+                }
                 self.charge_bytes(text.len().max(1).saturating_mul(pat.len().max(1)), span)?;
                 let matched = with alloc = alloc { match_pattern_str(text, pat, span) }?;
                 Ok(Value::Bool(if op == BinaryOp::RegexMatch { matched } else { !matched }))
@@ -1969,7 +2120,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             let mut hit = false;
                             for row in 0..t.nrows() {
                                 self.charge(1, span)?;
-                                if t.row_record(row).as_ref() == Some(r) {
+                                self.charge_cells(t.ncols(), 1, span)?;
+                                if &t.require_row(row, span).map_err(Control::Error)? == r {
                                     hit = true;
                                     break;
                                 }
@@ -2023,14 +2175,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 (None, Some(_) | None) | (Some(_), None) => binary_type_err("ends-with", &lhs, &rhs, span, alloc),
             },
             BinaryOp::Append => match (lhs, rhs) {
-                (Value::List(mut a), Value::List(b)) => {
-                    for item in b.iter() {
-                        self.charge(1, span)?;
-                        a.push(item.share());
-                    }
-                    Ok(Value::List(a))
-                }
+                (Value::List(a), Value::List(b)) => self.concat_lists(a, b, span),
                 (Value::List(mut a), val) => {
+                    if a.len() >= MAX_ITEMS {
+                        return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "list too long", alloc)));
+                    }
                     a.push(val);
                     Ok(Value::List(a))
                 }
@@ -2042,7 +2191,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     }
                     for r in 0..b.nrows() {
                         self.charge(1, span)?;
-                        a.push_record(&b.require_row(r, span).map_err(Control::Error)?);
+                        a.try_push_record(&b.require_row(r, span).map_err(Control::Error)?, span)
+                            .map_err(Control::Error)?;
                     }
                     Ok(Value::Table(a))
                 }
@@ -2050,7 +2200,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     let new_cols = r.iter().filter(|(key, _)| a.col_index(key).is_none()).count();
                     self.charge_cells(new_cols, a.nrows(), span)?;
                     self.charge_cells(a.ncols().saturating_add(new_cols), 1, span)?;
-                    a.push_record(&r);
+                    a.try_push_record(&r, span).map_err(Control::Error)?;
                     Ok(Value::Table(a))
                 }
                 (Value::String(a), Value::String(b)) => {
@@ -2060,7 +2210,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 (Value::Binary(a), Value::Binary(b)) => {
                     self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     with alloc = alloc {
-                        let mut out = Scoped::new(Vec::with_capacity(a.len() + b.len()), alloc);
+                        let mut out = Scoped::new(Vec::with_capacity(a.len().saturating_add(b.len())), alloc);
                         out.extend_from_slice(a.as_ref());
                         out.extend_from_slice(b.as_ref());
                         Ok(Value::binary(out.as_slice(), alloc))
@@ -2074,11 +2224,29 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
     }
 
+    fn concat_lists(
+        &mut self,
+        mut a: PVec<'a, Value<'a>>,
+        b: PVec<'a, Value<'a>>,
+        span: Span,
+    ) -> Result<Value<'a>, Control<'a>> {
+        if a.len().saturating_add(b.len()) > MAX_ITEMS {
+            return Err(Control::Error(ShellError::new(ErrorKind::Budget, span, "list too long", self.alloc)));
+        }
+        self.charge_cells(b.len(), 1, span)?;
+        for item in b.iter() {
+            a.push(item.share());
+        }
+        Ok(Value::List(a))
+    }
+
     fn match_pattern(
         &mut self,
         pat: &Pattern<'a>,
         val: &Value<'a>,
+        span: Span,
     ) -> Result<Option<Option<(ARc<'a, str>, Value<'a>)>>, Control<'a>> {
+        self.charge(1, span)?;
         match pat {
             Pattern::Wildcard => Ok(Some(None)),
             Pattern::Binding(name) => Ok(Some(Some((name.share(), val.share())))),
@@ -2101,7 +2269,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             Pattern::Or(pats) => {
                 for p in pats.iter() {
-                    if let Some(b) = self.match_pattern(p, val)? {
+                    self.enter_eval(span)?;
+                    let matched = self.match_pattern(p, val, span);
+                    self.eval_depth -= 1;
+                    if let Some(b) = matched? {
                         return Ok(Some(b));
                     }
                 }
@@ -2127,9 +2298,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         closure: &ClosureData<'a>,
         args: &[Value<'a>],
         input: Value<'a>,
-        _span: Span,
+        span: Span,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
+        self.charge_cells(closure.captured.len().saturating_add(closure.params.len()), 1, span)?;
         let saved_vars = self.state.vars.fork();
         let saved_input = core::mem::replace(&mut self.current_input, input.share());
         let next_row = if closure.params.is_empty() && !matches!(input, Value::Nothing) {
@@ -2154,7 +2326,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         self.state.vars = saved_vars;
         self.current_input = saved_input;
         self.row_ctx = saved_row;
-        res
+        let value = res?;
+        value.check_structure(span, alloc).map_err(Control::Error)?;
+        Ok(value)
     }
 
     fn eval_call(
@@ -2164,6 +2338,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
+        self.charge_cells(call.args.len(), 1, call.head_span)?;
         if !call.forced_external {
             // 1. Check aliases.
             if let Some(expansion) = self.state.aliases.get(call.head.as_ref()).map(Share::share) {
@@ -2191,6 +2366,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     with alloc = alloc { ext_args.push(arg); }
                 }
                 CallArg::Flag { name, short, value, .. } => {
+                    self.charge_bytes(name.len().saturating_add(2), call.head_span)?;
                     let mut flag = with alloc = alloc {
                         let mut flag = Scoped::new(String::from_str(if *short { "-" } else { "--" }), alloc);
                         flag.push_str(name.as_ref());
@@ -2215,18 +2391,27 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         let stdin = match input.as_ref() {
             None => None,
             Some(Value::Nothing) => Some(Scoped::new(Vec::new(), alloc)),
-            Some(Value::Binary(b)) => Some(Scoped::new(with alloc = alloc { Vec::from_slice(b.as_ref()) }, alloc)),
-            Some(Value::Output(o)) => Some(o.stdout_bytes(alloc)),
-            Some(Value::String(s)) => Some(Scoped::new(with alloc = alloc { Vec::from_slice(s.as_bytes()) }, alloc)),
+            Some(Value::Binary(b)) => {
+                self.charge_bytes(b.len(), call.head_span)?;
+                Some(Scoped::new(with alloc = alloc { Vec::from_slice(b.as_ref()) }, alloc))
+            }
+            Some(Value::Output(o)) => {
+                self.charge_bytes(o.stdout_len(), call.head_span)?;
+                Some(o.stdout_bytes(alloc))
+            }
+            Some(Value::String(s)) => {
+                self.charge_bytes(s.len(), call.head_span)?;
+                Some(Scoped::new(with alloc = alloc { Vec::from_slice(s.as_bytes()) }, alloc))
+            }
             Some(other) => {
                 let text = to_text_string(other, call.head_span, alloc).map_err(Control::Error)?;
+                self.charge_bytes(text.len(), call.head_span)?;
                 Some(Scoped::new(with alloc = alloc { Vec::from_slice(text.as_bytes()) }, alloc))
             }
         };
 
-        if let Some(bytes) = &stdin {
-            self.charge_bytes(bytes.len(), call.head_span)?;
-        }
+        self.charge_bytes(call.head.len().saturating_add(self.state.cwd.len()), call.head_span)?;
+        self.charge_cells(self.state.env.len(), 1, call.head_span)?;
         let mut env_pairs = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len()) }, alloc);
         with alloc = alloc { self.state.env.collect_entries(&mut env_pairs); }
         env_pairs.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
@@ -2277,14 +2462,22 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
-        if self.alias_depth >= MAX_ALIAS_DEPTH {
-            return Err(Control::Error(ShellError::new(
-                ErrorKind::Budget,
-                call.head_span,
-                "alias expansion recursion limit exceeded",
-                alloc,
-            )));
-        }
+        // Each alias call already holds an eval depth slot. Additionally debit
+        // reparsed source and cloned argument subtrees across the entire pass.
+        let bytes = call.args.iter().fold(expansion.len(), |n, arg| {
+            let span = match arg {
+                CallArg::Positional(e) => e.span,
+                CallArg::Flag { span, value: Some(e), .. } => span.merge(e.span),
+                CallArg::Flag { span, value: None, .. } => *span,
+            };
+            n.saturating_add(usize::try_from(span.len()).unwrap_or(usize::MAX).max(1))
+        });
+        self.alias_bytes_left = self.alias_bytes_left.checked_sub(bytes).ok_or_else(|| {
+            Control::Error(ShellError::new(
+                ErrorKind::Budget, call.head_span, "alias expansion budget exceeded", alloc,
+            ))
+        })?;
+        self.charge_bytes(bytes, call.head_span)?;
         let mut parsed = crate::parse::parse(expansion, alloc).map_err(Control::Error)?;
         // Append invocation args onto the expanded head call if applicable.
         if !call.args.is_empty() {
@@ -2304,29 +2497,21 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
             }
         }
-        self.alias_depth += 1;
         let mut last = Value::Nothing;
-        let mut res = Ok(Value::Nothing);
         let n = parsed.stmts.len();
         for (i, stmt) in parsed.stmts.iter().enumerate() {
-            let st_val = match stmt {
+            last = match stmt {
                 Stmt::Expr(e) => self.eval_expr_inner(
                     e,
                     if i == 0 { input.as_ref().map(Share::share) } else { None },
                     interactive_tail && i + 1 == n,
                 ),
-                other => self.eval_stmt(other, false, None),
-            };
-            match st_val {
-                Ok(v) => last = v,
-                Err(e) => {
-                    res = Err(e);
-                    break;
-                }
-            }
+                other @ (Stmt::Let { .. } | Stmt::Assign { .. } | Stmt::Def { .. }
+                | Stmt::Alias { .. } | Stmt::For { .. } | Stmt::While { .. } | Stmt::Loop { .. }
+                | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return { .. }) => self.eval_stmt(other, false, None),
+            }?;
         }
-        self.alias_depth -= 1;
-        if res.is_ok() { Ok(last) } else { res }
+        Ok(last)
     }
 
     fn invoke_def(
@@ -2410,7 +2595,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         rest.push(value.share());
                         pos_idx += 1;
                     }
-                    Value::List(rest)
+                    let value = Value::List(rest);
+                    value.check_structure(call.head_span, alloc).map_err(Control::Error)?;
+                    value
                 }
                 ParamKind::Flag => {
                     let present = flag_vals.iter().any(|(fname, is_short, _, _)| {
@@ -2471,6 +2658,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
         let input_json = to_json_string(&input, true, span, alloc).map_err(Control::Error)?;
+        self.charge_bytes(input_json.len(), span)?;
+        self.charge_bytes(code.len().saturating_add(self.state.cwd.len()), span)?;
+        self.charge_cells(self.state.rust_cells.len(), 1, span)?;
         let mut prior_cells = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.rust_cells.len()) }, alloc);
         for cell in self.state.rust_cells.iter() {
             with alloc = alloc { prior_cells.push(cell.code.share()); }
@@ -2545,7 +2735,7 @@ fn scale_unit<'a>(
 }
 
 fn concat_text<'a>(left: &str, right: &str) -> Value<'a> using alloc: Alloc<'a> {
-    let mut out = Scoped::new(String::with_capacity(left.len() + right.len()), alloc);
+    let mut out = Scoped::new(String::with_capacity(left.len().saturating_add(right.len())), alloc);
     out.push_str(left);
     out.push_str(right);
     Value::string(out.as_str(), alloc)

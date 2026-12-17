@@ -288,7 +288,8 @@ impl<A: Allocator + Clone> SignalLedger<A> {
                 sum += w * decay;
             }
         }
-        (sum as f32).clamp(-NAVBOOST_MAX_ABS, NAVBOOST_MAX_ABS)
+        let limit = f64::from(NAVBOOST_MAX_ABS);
+        sum.clamp(-limit, limit) as f32
     }
 
     /// Encodes the ledger into the compact `BSG1` binary format with a trailing 32-byte
@@ -300,10 +301,12 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     /// Encodes the ledger into the compact `BSG1` binary format in `alloc`.
     pub fn encode_bsg1_in<B: Allocator>(&self, alloc: B) -> Vec<u8, B> {
         let count = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
-        let emit_events = self.events.get(..count as usize).unwrap_or(&[]);
-        let total_len = BSG1_HEADER_LEN
-            + emit_events.len() * BSG1_RECORD_LEN
-            + blaze_blake3::OUT_LEN;
+        let emit_len = usize::try_from(count).expect("count is bounded by events.len()");
+        let emit_events = &self.events[..emit_len];
+        let total_len = emit_len
+            .checked_mul(BSG1_RECORD_LEN)
+            .and_then(|n| n.checked_add(BSG1_HEADER_LEN + blaze_blake3::OUT_LEN))
+            .expect("BSG1 records are smaller than the resident events");
         let mut out = Vec::with_capacity_in(total_len, alloc);
 
         out.extend_from_slice(&BSG1_MAGIC);
@@ -361,7 +364,8 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         if version != 1 && version != BSG1_VERSION {
             return Err(LedgerError::UnsupportedVersion(version));
         }
-        let count = read_u32_le(bytes, 8).ok_or(LedgerError::Truncated)? as usize;
+        let count = usize::try_from(read_u32_le(bytes, 8).ok_or(LedgerError::Truncated)?)
+            .map_err(|_| LedgerError::Truncated)?;
         let payload_len = count
             .checked_mul(BSG1_RECORD_LEN)
             .and_then(|n| n.checked_add(BSG1_HEADER_LEN))
@@ -385,7 +389,10 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         }
 
         let mut ledger = Self::new_in(alloc);
-        ledger.events.reserve_exact(count);
+        // A decoded event is larger than its wire record. Check addressability
+        // and limit speculative space until record tags and v1 filtering are known.
+        core::alloc::Layout::array::<SignalEvent>(count).map_err(|_| LedgerError::Truncated)?;
+        ledger.events.reserve_exact(count.min(4096));
         let records = body.get(BSG1_HEADER_LEN..).ok_or(LedgerError::Truncated)?;
         for chunk in records.chunks_exact(BSG1_RECORD_LEN) {
             let ts_ms = read_u64_le(chunk, 0).ok_or(LedgerError::Truncated)?;
@@ -428,21 +435,21 @@ impl<A: Allocator + Clone> SignalLedger<A> {
 
 #[inline]
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice = bytes.get(offset..offset + 2)?;
+    let slice = bytes.get(offset..offset.checked_add(2)?)?;
     let arr: [u8; 2] = slice.try_into().ok()?;
     Some(u16::from_le_bytes(arr))
 }
 
 #[inline]
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice = bytes.get(offset..offset + 4)?;
+    let slice = bytes.get(offset..offset.checked_add(4)?)?;
     let arr: [u8; 4] = slice.try_into().ok()?;
     Some(u32::from_le_bytes(arr))
 }
 
 #[inline]
 fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
-    let slice = bytes.get(offset..offset + 8)?;
+    let slice = bytes.get(offset..offset.checked_add(8)?)?;
     let arr: [u8; 8] = slice.try_into().ok()?;
     Some(u64::from_le_bytes(arr))
 }

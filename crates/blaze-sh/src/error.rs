@@ -8,6 +8,20 @@ use blaze_own::cap::String;
 use crate::Scoped;
 use crate::span::{Span, line_col};
 
+// Diagnostics can quote entire input tokens, including a rejected script.
+const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+
+struct Diagnostic<'s, 'a>(&'s mut Scoped<'a, String>);
+
+impl fmt::Write for Diagnostic<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if text.len() > MAX_DIAGNOSTIC_BYTES.saturating_sub(self.0.len()) {
+            return Err(fmt::Error);
+        }
+        fmt::Write::write_str(self.0, text)
+    }
+}
+
 /// Category of a shell error, used for structured rendering and `try { } catch {|e| }`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ErrorKind {
@@ -63,6 +77,11 @@ pub struct ShellError<'a> {
 
 impl<'a> ShellError<'a> {
     pub fn new(kind: ErrorKind, span: Span, message: &str, alloc: Alloc<'a>) -> ShellError<'a> {
+        let message = if message.len() > MAX_DIAGNOSTIC_BYTES {
+            "shell diagnostic exceeds display limit"
+        } else {
+            message
+        };
         ShellError {
             kind,
             message: Scoped::new(with alloc = alloc { String::from_str(message) }, alloc),
@@ -78,33 +97,50 @@ impl<'a> ShellError<'a> {
         alloc: Alloc<'a>,
     ) -> Self {
         let mut message = Scoped::new(String::new(), alloc);
-        if fmt::write(&mut message, args).is_err() {
-            return Self::new(ErrorKind::Format, span, "formatting a shell diagnostic failed", alloc);
+        if fmt::write(&mut Diagnostic(&mut message), args).is_err() {
+            return Self::new(kind, span, "shell diagnostic could not be displayed within its limit", alloc);
         }
         Self { kind, message, span, help: None }
     }
 
     pub fn with_help(mut self, help: &str, alloc: Alloc<'a>) -> ShellError<'a> {
+        let help = if help.len() > MAX_DIAGNOSTIC_BYTES { "help exceeds display limit" } else { help };
         self.help = Some(Scoped::new(with alloc = alloc { String::from_str(help) }, alloc));
         self
     }
 
     /// Format a single-line summary plus source underline into `out` for plain-text consumers.
     pub fn format_with_source(&self, src: &str, out: &mut impl fmt::Write) -> fmt::Result {
-        let lc = line_col(src, self.span.start);
         writeln!(out, "error[{}]: {}", self.kind.as_str(), self.message.as_str())?;
-        if !src.is_empty() {
-            let line_text = &src[lc.line_start..lc.line_end];
+        if src.len() > crate::MAX_BYTES {
+            writeln!(out, "  --> byte {} (source too large to display)", self.span.start)?;
+        } else if !src.is_empty() {
+            let lc = line_col(src, self.span.start);
+            // Keep the location in the original source, but underline only the visible window.
+            let mut at = usize::try_from(self.span.start).unwrap_or(src.len()).min(src.len());
+            while !src.is_char_boundary(at) {
+                at -= 1;
+            }
+            let mut start = at.saturating_sub(128).max(lc.line_start);
+            while !src.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = at.saturating_add(256).min(lc.line_end);
+            while !src.is_char_boundary(end) {
+                end -= 1;
+            }
+            let prefix = if start > lc.line_start { "..." } else { "" };
+            let suffix = if end < lc.line_end { "..." } else { "" };
+            let line_text = &src[start..end];
             writeln!(out, "  --> line {}:{}", lc.line, lc.col)?;
             writeln!(out, "   |")?;
-            writeln!(out, "{:>2} | {}", lc.line, line_text)?;
+            writeln!(out, "{:>2} | {prefix}{line_text}{suffix}", lc.line)?;
             write!(out, "   | ")?;
-            let col0 = lc.col.saturating_sub(1) as usize;
+            let col0 = prefix.len() + src[start..at].chars().count();
             for _ in 0..col0 {
                 out.write_char(' ')?;
             }
-            let raw_len = self.span.end.saturating_sub(self.span.start) as usize;
-            let caret_len = raw_len.min(lc.line_end.saturating_sub(lc.line_start + col0)).max(1);
+            let caret_len = self.span.slice(&src[..end]).chars().count().max(1);
             for _ in 0..caret_len {
                 out.write_char('^')?;
             }

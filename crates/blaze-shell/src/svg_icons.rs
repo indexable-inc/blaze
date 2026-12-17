@@ -500,7 +500,14 @@ const KAPPA: f64 = 0.552_284_749_830_793_4;
 /// Parse the SVG subset these icons are written in (`<svg viewBox>`, `<path>`, `<rect>`,
 /// `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, fills, strokes, opacities)
 /// into `alloc`. Other elements are skipped; a malformed one is an [`SvgError`] naming it.
+/// Inputs larger than 2 MiB are refused before allocating geometry.
 pub fn parse_svg<'s, 'a>(svg: &'s str) -> Result<Scoped<'a, SvgArt>, SvgError<'s>> using alloc: Alloc<'a> {
+    if svg.len() > 2 * 1024 * 1024 {
+        return Err(SvgError::Alloc(AllocFailure::Refused {
+            what: "SVG geometry (2 MiB source limit)",
+            layout: core::alloc::Layout::for_value(svg.as_bytes()),
+        }));
+    }
     let mut view = None;
     let mut root_fill = Some([0.0, 0.0, 0.0, 1.0]);
     let mut layers = LinearGuard::new(cap::Vec::<Layer>::new(), |layers| layers.drop_with_alloc_elems(alloc));
@@ -968,7 +975,7 @@ fn arc_cubics(
     } else if sweep && dt < 0.0 {
         dt += core::f64::consts::TAU;
     }
-    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0).min(4.0) as usize;
     let step = dt / n as f64;
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     let at = |t: f64| {
@@ -1069,7 +1076,7 @@ impl IconAtlas {
         &mut self,
         quads: &[crate::view::IconQuad],
     ) -> Vec<blaze_ui::shaders::GlyphInst> {
-        let mut out = Vec::with_capacity(quads.len());
+        let mut out = Vec::with_capacity(quads.len().min(4096));
         for q in quads {
             let Some(slot) = self.slot(q.name) else {
                 continue;
@@ -1176,6 +1183,9 @@ impl IconAtlas {
     }
 
     fn enqueue(&mut self, w_px: usize, h_px: usize, rgba: Vec<u8>) -> Option<IconSlot> {
+        if w_px == 0 || h_px == 0 || w_px.checked_mul(h_px)?.checked_mul(4)? != rgba.len() {
+            return None;
+        }
         let step_w = w_px.checked_add(2)?;
         let step_h = h_px.checked_add(2)?;
         if step_w > ICON_ATLAS_SIZE || step_h > ICON_ATLAS_SIZE {

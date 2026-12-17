@@ -23,6 +23,11 @@ use core::ops::{Deref, DerefMut};
 use blaze_own::{Alloc, DropWith, take_option};
 use blaze_own::cap::{Box, String, Vec};
 
+// Shared ceilings for shell-produced collections, buffers and nested expansions.
+pub(crate) const MAX_ITEMS: usize = 65_536;
+pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_DEPTH: usize = 32;
+
 /// Bind a capability owner to the shell lifetime when it crosses a context-free
 /// boundary (Clone, fmt::Write, or the last release of a shared syntax node).
 /// Each nested owner has its own guard, so ordinary element destruction also

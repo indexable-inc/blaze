@@ -568,7 +568,7 @@ pub fn extract_visual_lines(runs: &[TextRun], m: CellMetrics, min_y: f32, max_y:
             grouped.push((run.y, vec![run]));
         }
     }
-    let mut out = Vec::with_capacity(grouped.len());
+    let mut out = Vec::with_capacity(grouped.len().min(4096));
     for (ly, mut row) in grouped {
         row.sort_by(|a, b| a.x.total_cmp(&b.x));
         let mut chars: Vec<(f32, char)> = Vec::new();
@@ -785,20 +785,16 @@ pub fn select_at_point(
         return Some(TextSelection { anchor: [min_x, ly], head: [max_x, ly] });
     }
     for run in row {
-        let chars: Vec<char> = run.text.chars().collect();
-        let run_x1 = run.x + chars.len() as f32 * m.cw;
-        if x >= run.x - m.cw * 0.25 && x <= run_x1 + m.cw * 0.25 && !chars.is_empty() {
-            let idx = (((x - run.x) / m.cw).floor().max(0.0) as usize).min(chars.len() - 1);
+        let count = run.text.chars().count();
+        let run_x1 = run.x + count as f32 * m.cw;
+        if x >= run.x - m.cw * 0.25 && x <= run_x1 + m.cw * 0.25 && count > 0 {
+            let idx = (((x - run.x) / m.cw).floor().max(0.0) as usize).min(count - 1);
             let is_word = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';');
-            let want_word = is_word(chars[idx]);
-            let mut s = idx;
-            while s > 0 && is_word(chars[s - 1]) == want_word {
-                s -= 1;
-            }
-            let mut e = idx + 1;
-            while e < chars.len() && is_word(chars[e]) == want_word {
-                e += 1;
-            }
+            let (byte, ch) = run.text.char_indices().nth(idx)?;
+            let want_word = is_word(ch);
+            let same = |c: &char| is_word(*c) == want_word;
+            let s = idx - run.text[..byte].chars().rev().take_while(same).count();
+            let e = idx + run.text[byte..].chars().take_while(same).count();
             return Some(TextSelection {
                 anchor: [run.x + s as f32 * m.cw, ly],
                 head: [run.x + e as f32 * m.cw, ly],
@@ -1024,7 +1020,16 @@ impl Scene {
 
     /// Push a rounded-rect clip region and return its GPU table index (`clip_id`).
     pub fn push_clip(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> u32 {
-        let id = self.clips.len() as u32;
+        // Reserve the final ID for a zero-area clip so exhaustion never reveals
+        // content outside a pane or aliases an earlier clip.
+        const EMPTY_CLIP: u32 = 65_535;
+        let id = u32::try_from(self.clips.len()).unwrap_or(u32::MAX);
+        if id >= EMPTY_CLIP {
+            if id == EMPTY_CLIP {
+                self.clips.push(ClipRectGpu { rect: [0.0; 4], params: [0.0; 4] });
+            }
+            return EMPTY_CLIP;
+        }
         self.clips.push(ClipRectGpu {
             rect: [x0, y0, x1, y1],
             params: [radius, 0.0, 0.0, 0.0],
@@ -1268,8 +1273,8 @@ impl Scene {
         );
         let pane_clip = self.push_clip(pane_rect.x0, pane_rect.y0, pane_rect.x1, pane_rect.y1, radius);
 
-        let mut clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len());
-        let mut overlay_clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len());
+        let mut clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len().min(4096));
+        let mut overlay_clip_map: Vec<u32> = Vec::with_capacity(sub.clips.len().min(4096));
         for (i, c) in sub.clips.iter().enumerate() {
             if i == 0 {
                 clip_map.push(pane_clip);
@@ -1469,22 +1474,19 @@ pub fn truncate_middle(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
+    if s.chars().nth(max_chars).is_none() {
         return s.to_owned();
     }
     if max_chars <= 3 {
         return truncate_chars(s, max_chars);
     }
-    let keep_tail = ((max_chars - 1) * 2 / 3).max(4).min(max_chars - 2);
+    let keep_tail = ((max_chars - 1).saturating_mul(2) / 3).max(4).min(max_chars - 2);
     let keep_head = max_chars - 1 - keep_tail;
-    let mut out = String::with_capacity(s.len());
-    for &c in &chars[..keep_head] {
-        out.push(c);
-    }
+    let mut out = String::with_capacity(max_chars.min(4096));
+    out.extend(s.chars().take(keep_head));
     out.push('…');
-    for &c in &chars[chars.len() - keep_tail..] {
-        out.push(c);
+    if let Some((tail, _)) = s.char_indices().rev().nth(keep_tail - 1) {
+        out.push_str(&s[tail..]);
     }
     out
 }
@@ -1494,8 +1496,7 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
+    if s.chars().nth(max_chars).is_none() {
         return s.to_owned();
     }
     if max_chars == 1 {

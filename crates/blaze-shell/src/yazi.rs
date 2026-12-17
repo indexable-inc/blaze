@@ -29,6 +29,7 @@ use crate::view::{
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_DIR_ENTRIES: usize = 512;
+const MAX_TABLE_COLUMNS: usize = 128;
 
 const YAZI_PREVIEW_LIMITS: PreviewLimits = PreviewLimits {
     max_rows: 512,
@@ -37,7 +38,8 @@ const YAZI_PREVIEW_LIMITS: PreviewLimits = PreviewLimits {
     max_cell_chars: 64,
 };
 
-fn format_size_bytes(bytes: i64) -> String {
+fn format_size_bytes(bytes: u64) -> String {
+    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
     let mut s = String::new();
     let _ = blaze_sh::Value::Size(blaze_sh::Bytes(bytes)).format_cell(&mut s);
     s
@@ -174,7 +176,7 @@ impl YaziState {
         }
         if x >= self.preview_split_x {
             let next = if delta_rows > 0 {
-                self.preview_scroll.saturating_add(delta_rows as usize)
+                self.preview_scroll.saturating_add(delta_rows.unsigned_abs())
             } else {
                 self.preview_scroll.saturating_sub(delta_rows.unsigned_abs())
             }
@@ -188,7 +190,7 @@ impl YaziState {
                 return false;
             }
             let next = if delta_rows > 0 {
-                self.selected.saturating_add(delta_rows as usize).min(vis_len - 1)
+                self.selected.saturating_add(delta_rows.unsigned_abs()).min(vis_len - 1)
             } else {
                 self.selected.saturating_sub(delta_rows.unsigned_abs())
             };
@@ -251,7 +253,7 @@ impl YaziState {
                 return YaziAction::Continue;
             }
             "Down" => {
-                if self.selected + 1 < vis_len {
+                if self.selected.saturating_add(1) < vis_len {
                     self.selected += 1;
                     self.refresh_preview();
                 }
@@ -280,7 +282,7 @@ impl YaziState {
             Some('q') => YaziAction::ExitAndCd(self.cwd.clone()),
             Some('Q') => YaziAction::ExitCancel,
             Some('j') => {
-                if self.selected + 1 < vis_len {
+                if self.selected.saturating_add(1) < vis_len {
                     self.selected += 1;
                     self.refresh_preview();
                 }
@@ -294,7 +296,7 @@ impl YaziState {
                 YaziAction::Continue
             }
             Some('J') => {
-                self.preview_scroll = (self.preview_scroll + 4).min(self.preview_max_scroll);
+                self.preview_scroll = self.preview_scroll.saturating_add(4).min(self.preview_max_scroll);
                 YaziAction::Continue
             }
             Some('K') => {
@@ -360,12 +362,15 @@ impl YaziState {
 
 fn load_rich_preview(path: &Path, name: &str, size: u64) -> YaziPreview {
     use std::io::Read as _;
-    let Ok(mut f) = fs::File::open(path) else {
-        return YaziPreview::Error("permission denied".to_owned());
+    let f = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return YaziPreview::Error(format!("{}: {error}", path.display())),
     };
-    let mut buf = vec![0u8; (size as usize).min(MAX_PREVIEW_BYTES)];
-    let n = f.read(&mut buf).unwrap_or(0);
-    buf.truncate(n);
+    let limit = usize::try_from(size).unwrap_or(usize::MAX).min(MAX_PREVIEW_BYTES);
+    let mut buf = Vec::with_capacity(limit);
+    if let Err(error) = f.take(limit as u64).read_to_end(&mut buf) {
+        return YaziPreview::Error(format!("{}: {error}", path.display()));
+    }
     let alloc = Alloc::global();
     let doc = with alloc = alloc { build_preview(name, &buf, size, YAZI_PREVIEW_LIMITS) };
     YaziPreview::Rich(blaze_sh::Scoped::new(doc, alloc))
@@ -392,7 +397,7 @@ pub fn load_hover_preview(
                 let size_label = if e.is_dir {
                     String::new()
                 } else {
-                    format_size_bytes(e.size as i64)
+                    format_size_bytes(e.size)
                 };
                 DirPreviewEntry {
                     name: e.name,
@@ -441,10 +446,14 @@ pub fn load_change_preview(
     if path.is_dir() {
         return load_hover_preview(path, name, icon, max_lines);
     }
-    let Some(mut git_diff) = crate::prompt::git_file_diff_command(path) else {
+    let Some(git_diff) = crate::prompt::git_file_diff_command(path) else {
         return load_hover_preview(path, name, icon, max_lines);
     };
-    let diff = match git_diff.output() {
+    let diff = match crate::capture_command(
+        git_diff,
+        std::time::Duration::from_secs(5),
+        crate::CaptureLimit::Complete(4 * 1024 * 1024),
+    ) {
         // Git can emit a partial patch before failing. Only display a complete diff.
         Ok(out) if !out.status.success() => return load_hover_preview(path, name, icon, max_lines),
         Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -525,7 +534,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
         YaziPreview::Rich(doc) => {
             let mut kind_lbl = String::new();
             let _ = doc.sniff.format_label(&mut kind_lbl);
-            let meta_str = format!("{kind_lbl} · {}", format_size_bytes(size as i64));
+            let meta_str = format!("{kind_lbl} · {}", format_size_bytes(size));
             match &doc.body {
                 PreviewBody::Table(t) => {
                     let mut lines = Vec::new();
@@ -599,7 +608,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
                         MdStyle::Plain => (theme::INK_2, false, false),
                     };
                     let styled_line = |spans: &[MdSpan], prefix: Option<(String, [f32; 4])>| {
-                        let mut out = Vec::with_capacity(spans.len() + usize::from(prefix.is_some()));
+                        let mut out = Vec::with_capacity(spans.len().min(4096) + usize::from(prefix.is_some()));
                         if let Some((text, color)) = prefix {
                             out.push(PreviewSpan { text, color, bold: true, italic: false });
                         }
@@ -719,7 +728,7 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
         }
         YaziPreview::Error(e) => ("error".to_owned(), vec![plain(e, theme::DANGER, false)], false),
         YaziPreview::Empty | YaziPreview::Directory { .. } => (
-            format_size_bytes(size as i64),
+            format_size_bytes(size),
             vec![plain("(empty)".to_owned(), theme::INK_4, true)],
             false,
         ),
@@ -937,7 +946,7 @@ fn layout_yazi_inner(
         }
         if yazi.selected < yazi.scroll {
             yazi.scroll = yazi.selected;
-        } else if yazi.selected >= yazi.scroll + max_vis_rows {
+        } else if yazi.selected >= yazi.scroll.saturating_add(max_vis_rows) {
             yazi.scroll = yazi.selected + 1 - max_vis_rows;
         }
         for (slot, &eidx) in vis.iter().enumerate().skip(yazi.scroll).take(max_vis_rows) {
@@ -950,7 +959,7 @@ fn layout_yazi_inner(
             }
             let ty = ry + (row_h - m.ch) * 0.5;
             scene.svg_icon(col2_x0 + 14.0, ty + (m.ch - icon_s) * 0.5, icon_s, entry.icon, clip2);
-            let sz_lbl = if entry.is_dir { String::new() } else { format_size_bytes(entry.size as i64) };
+            let sz_lbl = if entry.is_dir { String::new() } else { format_size_bytes(entry.size) };
             let sz_w = if sz_lbl.is_empty() { 0.0 } else { sz_lbl.len() as f32 * m.cw + 10.0 };
             if !sz_lbl.is_empty() {
                 scene.text(col2_x1 - 12.0 - sz_lbl.len() as f32 * m.cw, ty, &sz_lbl, theme::INK_4, false, false, clip2);
@@ -1010,7 +1019,7 @@ fn layout_yazi_inner(
                         scene.ui_small(kx, ty, truncate_chars(kind_lbl, 14), theme::INK_4, false, false, clip3);
                     }
                     if !sub.is_dir {
-                        let sz = format_size_bytes(sub.size as i64);
+                        let sz = format_size_bytes(sub.size);
                         let sw = sz.chars().count() as f32 * m.cw;
                         scene.text(col3_x1 - 18.0 - sw, ty, sz, theme::INK_3, false, false, clip3);
                     }
@@ -1198,7 +1207,7 @@ fn render_rich_preview_scrolled(
         PreviewBody::Code { lang, lines, truncated } => {
             let mut y = y0;
             scene.text(x0, y, *lang, theme::INK_3, true, false, clip);
-            let sz = format_size_bytes(doc.file_size as i64);
+            let sz = format_size_bytes(doc.file_size);
             scene.text(x0 + w - sz.len() as f32 * m.cw, y, sz, theme::INK_4, false, false, clip);
             y += m.ch + 6.0;
             scene.line(x0, y, x0 + w, y, 1.0, theme::LINE_FAINT, clip);
@@ -1265,12 +1274,12 @@ fn render_preview_table(
     scene.line(x0, y, x0 + w, y, 1.0, theme::LINE_FAINT, clip);
     y += 7.0;
 
-    let ncols = tbl.headers.len().max(1);
+    let ncols = tbl.headers.len().clamp(1, MAX_TABLE_COLUMNS);
     let idx_w = 3.5 * m.cw;
     let inner_w = (w - idx_w - 8.0).max(80.0);
     let col_gap = 14.0;
     let mut widths = vec![0usize; ncols];
-    for (c, h) in tbl.headers.iter().enumerate() {
+    for (c, h) in tbl.headers.iter().take(ncols).enumerate() {
         widths[c] = h.chars().count().max(4);
     }
     for row in tbl.rows.iter().take(128) {
@@ -1285,7 +1294,7 @@ fn render_preview_table(
     // Sticky header row
     scene.text(x0, y, "#", theme::INK_4, false, false, clip);
     let mut cx = x0 + idx_w;
-    for (c, h) in tbl.headers.iter().enumerate() {
+    for (c, h) in tbl.headers.iter().take(ncols).enumerate() {
         let max_c = ((col_px[c] - 6.0) / m.cw).floor().max(3.0) as usize;
         scene.text(cx, y, truncate_chars(h.as_str(), max_c), theme::INK_3, false, false, clip);
         cx += col_px[c];
@@ -1836,7 +1845,8 @@ fn render_md_table(
     let ncols = tbl
         .headers
         .len()
-        .max(tbl.rows.iter().map(|r| r.len()).max().unwrap_or(0));
+        .max(tbl.rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .min(MAX_TABLE_COLUMNS);
     if ncols == 0 {
         return y0;
     }
@@ -1975,7 +1985,7 @@ fn span_face_bold(style: MdStyle, force_bold: bool, prose_face: TextFace) -> (Te
 struct ShapedToken {
     text: String,
     style: MdStyle,
-    href: Option<String>,
+    href: Option<std::rc::Rc<str>>,
     width: f32,
     pad_l: f32,
     pad_r: f32,
@@ -1983,7 +1993,7 @@ struct ShapedToken {
     is_chip: bool,
 }
 
-type ShapeCacheKey = (usize, usize, u8, bool, u32, u32, u32);
+type ShapeCacheKey = (usize, usize, u8, bool, u32, u32, usize);
 
 fn shape_md_spans(
     spans: &[MdSpan],
@@ -1991,11 +2001,11 @@ fn shape_md_spans(
     prose_face: TextFace,
     m: CellMetrics,
 ) -> Vec<ShapedToken> {
-    let mut out = Vec::with_capacity(spans.len() * 4);
+    let mut out = Vec::with_capacity(spans.len().min(1024) * 4);
     for sp in spans {
         let is_chip = matches!(sp.style, MdStyle::Code | MdStyle::Kbd);
         let (face, bold) = span_face_bold(sp.style, force_bold, prose_face);
-        let sp_href = sp.href.as_ref().map(|h| h.as_str().to_owned());
+        let sp_href = sp.href.as_ref().map(|h| std::rc::Rc::<str>::from(h.as_str()));
         if is_chip {
             let sw = m.measure_styled(sp.text.as_str(), face, bold);
             out.push(ShapedToken {
@@ -2057,14 +2067,14 @@ fn with_shaped_md_spans<R>(
         TextFace::Heading => 3,
         TextFace::Chrome => 4,
     };
-    let first_len = spans.first().map_or(0, |s| s.text.len()) as u32;
+    let first_len = spans.first().map_or(0, |s| s.text.len());
     let key: ShapeCacheKey = (
         spans.as_ptr() as usize,
         spans.len(),
         face_id,
         force_bold,
         m.cw.to_bits(),
-        m.ui_adv[b'n' as usize - 32].to_bits(),
+        m.ui_adv[usize::from(b'n') - 32].to_bits(),
         first_len,
     );
     CACHE.with(|cell| {

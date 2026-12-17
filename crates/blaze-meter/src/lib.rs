@@ -956,9 +956,9 @@ pub fn add(count: Count, by: u64) {
 
 /// The size class of an allocation of `bytes`.
 #[inline(always)]
-const fn size_class(bytes: usize) -> usize {
-    let class = (usize::BITS - 1).saturating_sub(bytes.leading_zeros()) as usize;
-    if class < SIZES { class } else { SIZES - 1 }
+fn size_class(bytes: usize) -> usize {
+    let class = (usize::BITS - 1).saturating_sub(bytes.leading_zeros());
+    usize::try_from(class).unwrap_or(usize::MAX).min(SIZES - 1)
 }
 
 /// The global heap handed out `bytes` on this thread: two adds.

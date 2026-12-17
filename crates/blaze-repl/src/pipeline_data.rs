@@ -85,7 +85,7 @@ impl CrateRecord {
         has_lib: bool,
         deps: &[&str],
     ) -> Self using alloc: Alloc<'_> {
-        let mut dep_vec = CompactVec::with_capacity(deps.len());
+        let mut dep_vec = CompactVec::with_capacity(deps.len().min(MAX_CATALOG_CRATES));
         let mut seen = BTreeSet::new();
         for &d in deps {
             push_unique_ustr(&mut dep_vec, &mut seen, d);
@@ -440,12 +440,17 @@ impl CrateSet {
         catalog: &WorkspaceCatalog,
         names: &[&str],
     ) -> Self using alloc: Alloc<'_> {
-        let mut raw = CompactVec::with_capacity(names.len());
+        let mut raw = CompactVec::with_capacity(names.len().min(catalog.len()));
+        // Small inputs already fit the catalog budget; normalize those below.
+        let mut seen = BTreeSet::new();
         for &name in names {
             if let Some(idx) = catalog.index_of(name) {
-                raw.push(idx);
+                if names.len() <= catalog.len() || seen.insert(idx) {
+                    raw.push(idx);
+                }
             }
         }
+        seen.free();
         Self::from_indices_topo(catalog, raw)
     }
 
@@ -1437,6 +1442,9 @@ impl TableValue {
         &self,
         col_names: &[&str],
     ) -> Option<Self> using alloc: Alloc<'_> {
+        if col_names.len() > self.columns.len() {
+            return None;
+        }
         let mut col_indices = CompactVec::with_capacity(col_names.len());
         let mut remaining = BTreeMap::new();
         for (idx, name) in self.columns.iter().enumerate().rev() {
@@ -1489,7 +1497,14 @@ impl TableValue {
             return None;
         }
 
-        let mut columns = CompactVec::with_capacity(self.columns.len() + other.columns.len());
+        let shared_key = left_col == right_col;
+        let right_count = other.columns.len() - usize::from(shared_key);
+        let column_count = self.columns.len().checked_add(right_count)?;
+        let prefix_count = other.rows.len().checked_add(1)?;
+        let mut columns = match CompactVec::try_with_capacity(column_count) {
+            Ok(columns) => columns,
+            Err(_) => return None,
+        };
         let mut names = BTreeSet::new();
         for c in self.columns.iter() {
             if !names.insert(c.as_str()) {
@@ -1502,8 +1517,6 @@ impl TableValue {
         }
         // Give each right-hand column a stable slot so the name index borrows
         // the final spelling and never takes ownership of a linear string.
-        let shared_key = left_col == right_col;
-        let right_count = other.columns.len() - usize::from(shared_key);
         for _ in 0..right_count {
             columns.push(CompactString::new());
         }
@@ -1547,7 +1560,14 @@ impl TableValue {
         }
         right.as_mut_slice().sort_unstable();
         // Prefix sums price each matching range without expanding the product.
-        let mut prefix = CompactVec::with_capacity(right.len() + 1);
+        let mut prefix = match CompactVec::try_with_capacity(prefix_count) {
+            Ok(prefix) => prefix,
+            Err(_) => {
+                right.free();
+                columns.drop_with_alloc_elems(alloc);
+                return None;
+            }
+        };
         let mut total = 0usize;
         prefix.push(total);
         for &(_, idx) in right.iter() {
@@ -1609,7 +1629,7 @@ impl TableValue {
     pub fn to_data_value<B: Allocator + Clone>(&self, alloc: B) -> Value<B> {
         let mut list = DataVec::with_capacity_in(self.rows.len(), alloc.clone());
         for r in self.rows.iter() {
-            let mut map = Map::with_capacity_in(self.columns.len(), alloc.clone());
+            let mut map = Map::with_capacity_in(self.columns.len().min(r.len()), alloc.clone());
             for (c, cell) in self.columns.iter().zip(r.iter()) {
                 map.insert(
                     DataString::from_str_in(c.as_str(), alloc.clone()),
@@ -1666,12 +1686,11 @@ impl TableValue {
         let mut formatted_rows: CompactVec<CompactVec<CompactString>> =
             CompactVec::with_capacity(self.rows.len());
         for r in self.rows.iter() {
-            let mut frow = CompactVec::with_capacity(ncols);
-            for col in 0..ncols {
+            // Keep missing trailing cells implicit until emission on ragged rows.
+            let mut frow = CompactVec::with_capacity(ncols.min(r.len()));
+            for (col, cell) in r.iter().take(ncols).enumerate() {
                 let mut s = CompactString::new();
-                if let Some(cell) = r.as_slice().get(col) {
-                    cell.format_plain_in(&mut s);
-                }
+                cell.format_plain_in(&mut s);
                 let w = s.as_str().chars().take(MAX_ALIGNMENT).count();
                 if w > widths[col] {
                     widths.as_mut_slice()[col] = w;
@@ -1711,13 +1730,14 @@ impl TableValue {
         } else {
             for r in formatted_rows.iter() {
                 out.push('\n');
-                for (i, cell) in r.iter().enumerate() {
+                for (i, &width) in widths.iter().enumerate() {
                     if i > 0 {
                         out.push_str("  ");
                     }
-                    out.push_str(cell.as_str());
+                    let text = r.as_slice().get(i).map_or("", |cell| cell.as_str());
+                    out.push_str(text);
                     if i + 1 < ncols {
-                        let pad = widths[i].saturating_sub(cell.as_str().chars().count());
+                        let pad = width.saturating_sub(text.chars().take(width).count());
                         for _ in 0..pad {
                             out.push(' ');
                         }

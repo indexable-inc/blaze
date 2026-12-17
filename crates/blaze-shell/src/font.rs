@@ -30,6 +30,9 @@ fn is_ligature_op(b: u8) -> bool {
 }
 
 pub const ATLAS: usize = 2048;
+// Successful entries consume atlas texels. Failed lookups need their own shared bound.
+const MAX_CACHED_MISSES: usize = 65_536;
+const MAX_GLYPHS_PER_LAYER: usize = 1 << 20;
 
 /// Primary monospace cell metrics in device pixels.
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +96,7 @@ struct Fonts {
 
 /// Row packer for the one 2048×2048 alpha texture every [`Fonts`] set of a [`FontBook`] shares.
 struct GlyphAtlas {
+    cached_misses: usize,
     next_x: usize,
     next_y: usize,
     row_h: usize,
@@ -101,31 +105,45 @@ struct GlyphAtlas {
 }
 
 impl GlyphAtlas {
+    fn cache_slot(&mut self, slot: Option<Slot>) -> bool {
+        if slot.is_some() {
+            return true;
+        }
+        if self.cached_misses >= MAX_CACHED_MISSES {
+            return false;
+        }
+        self.cached_misses += 1;
+        true
+    }
+
     fn new() -> Self {
-        Self { next_x: 0, next_y: 0, row_h: 0, pending: Vec::new() }
+        Self { cached_misses: 0, next_x: 0, next_y: 0, row_h: 0, pending: Vec::new() }
     }
 
     /// Where a `w`×`h` bitmap would go, wrapping to a new row first; `None` when the atlas is full.
     /// The space is only taken by [`GlyphAtlas::take`].
-    fn reserve(&mut self, w: usize, h: usize) -> Option<(usize, usize)> {
+    fn reserve(&self, w: usize, h: usize) -> Option<(usize, usize)> {
         if w == 0 || h == 0 || w > ATLAS || h > ATLAS {
             return None;
         }
-        if self.next_x + w > ATLAS {
-            self.next_x = 0;
-            self.next_y += self.row_h.max(h) + 1;
-            self.row_h = 0;
+        if w > ATLAS.saturating_sub(self.next_x) {
+            let next_y = self.next_y.checked_add(self.row_h)?.checked_add(1)?;
+            if h > ATLAS.saturating_sub(next_y) {
+                return None;
+            }
+            return Some((0, next_y));
         }
-        if self.next_y + h > ATLAS {
+        if h > ATLAS.saturating_sub(self.next_y) {
             return None;
         }
-        self.row_h = self.row_h.max(h);
         Some((self.next_x, self.next_y))
     }
 
     /// Take the space [`GlyphAtlas::reserve`] returned for `slot`; its texels go on `pending`.
     fn take(&mut self, slot: Slot) {
-        self.next_x += slot.w + 1;
+        self.next_x = slot.x + slot.w + 1;
+        self.row_h = if slot.y == self.next_y { self.row_h.max(slot.h) } else { slot.h };
+        self.next_y = slot.y;
     }
 }
 
@@ -164,14 +182,16 @@ fn pick_ui_font(px: f64, bold: bool) -> CFRetained<CTFont> {
 
 fn glyph_of(f: &CTFont, ch: char) -> Option<u16> {
     let mut units = [0u16; 2];
-    let n = ch.encode_utf16(&mut units).len();
+    let Ok(n) = isize::try_from(ch.encode_utf16(&mut units).len()) else {
+        return None;
+    };
     let mut glyphs = [0u16; 2];
     // SAFETY: both buffers hold two UTF-16/glyph slots; at most `n <= 2` are read/written.
     let found = unsafe {
         f.glyphs_for_characters(
             NonNull::from(&mut units).cast(),
             NonNull::from(&mut glyphs).cast(),
-            n as isize,
+            n,
         )
     };
     if found && glyphs[0] != 0 { Some(glyphs[0]) } else { None }
@@ -189,13 +209,13 @@ fn advance_of(f: &CTFont, g: u16) -> f64 {
             1,
         );
     }
-    adv.width.max(1.0)
+    adv.width.max(1.0).min(ATLAS as f64)
 }
 
 fn measure_face_metrics(f: &CTFont, mono_cell_h: usize, mono_baseline: f64) -> FaceMetrics {
     // SAFETY: plain metric getters on a live `CTFont`.
     let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
-    let h = (ascent + descent + leading).ceil().max(1.0) as usize;
+    let h = (ascent + descent + leading).ceil().max(1.0).min(ATLAS as f64) as usize;
     let baseline = (ascent + leading / 2.0).round();
     let space_adv = glyph_of(f, ' ')
         .map(|g| advance_of(f, g) as f32)
@@ -267,7 +287,7 @@ impl Fonts {
         let (ascent, descent, leading) = unsafe { (f.ascent(), f.descent(), f.leading()) };
         let g = glyph_of(f, 'M').unwrap_or(0);
         let cell_w = advance_of(f, g).round().max(1.0) as usize;
-        let cell_h = (ascent + descent + leading).ceil().max(1.0) as usize;
+        let cell_h = (ascent + descent + leading).ceil().max(1.0).min(ATLAS as f64) as usize;
         let baseline = (ascent + leading / 2.0).round();
         let metrics = Metrics { cell_w, cell_h, baseline };
 
@@ -310,7 +330,7 @@ impl Fonts {
         let mut ui_bold_adv_px = [0.0f32; 95];
         for code in 32u8..=126u8 {
             let ch = code as char;
-            let idx = (code - 32) as usize;
+            let idx = usize::from(code - 32);
             ui_adv_px[idx] = glyph_of(&ui[0], ch)
                 .map(|g| advance_of(&ui[0], g) as f32)
                 .unwrap_or(ui_m.space_adv);
@@ -368,18 +388,23 @@ impl Fonts {
         }
         let mut arr = [0u8; 4];
         arr[..seq.len()].copy_from_slice(seq);
-        let key = LigatureKey { style, len: seq.len() as u8, bytes: arr };
+        let Ok(len) = u8::try_from(seq.len()) else {
+            return None;
+        };
+        let key = LigatureKey { style, len, bytes: arr };
         if let Some(&cached) = self.ligatures.get(&key) {
             return cached;
         }
         let rastered = self.raster_ligature(atlas, style, seq);
-        self.ligatures.insert(key, rastered);
+        if atlas.cache_slot(rastered) {
+            self.ligatures.insert(key, rastered);
+        }
         rastered
     }
 
     fn raster_ligature(&mut self, atlas: &mut GlyphAtlas, style: u8, seq: &[u8]) -> Option<Slot> {
         let text = core::str::from_utf8(seq).ok()?;
-        let font = self.mono[(style as usize) & 3].clone();
+        let font = self.mono[usize::from(style) & 3].clone();
 
         let mut plain_gids = [0u16; 4];
         for (idx, &b) in seq.iter().enumerate() {
@@ -413,11 +438,13 @@ impl Fonts {
             return *s;
         }
         let s = self.raster(atlas, key);
-        self.slots.insert(key, s);
+        if atlas.cache_slot(s) {
+            self.slots.insert(key, s);
+        }
         s
     }
 
-    /// Hand `emit` the GPU [`GlyphInst`] quads of the visible [`TextRun`]s drawn in font set `set`,
+    /// Append the GPU [`GlyphInst`] quads of the visible [`TextRun`]s drawn in font set `set`,
     /// culling offscreen runs outside `[0, viewport_h]` so tall rendered documents scroll at
     /// locked 120fps.
     fn rasterize_runs(
@@ -427,7 +454,7 @@ impl Fonts {
         set: FontSetId,
         scale: f64,
         viewport_h: f32,
-        emit: &mut impl FnMut(GlyphInst),
+        glyphs: &mut Vec<GlyphInst>,
     ) {
         let inv_atlas = 1.0 / ATLAS as f32;
         let inv_scale = 1.0 / (scale as f32).max(1.0);
@@ -500,7 +527,7 @@ impl Fonts {
                     let gw = s.w as f32 * inv_scale;
                     let gh = s.h as f32 * inv_scale;
                     let draw_x = x + s.x_off * inv_scale;
-                    emit(GlyphInst {
+                    glyphs.push(GlyphInst {
                         rect: [draw_x, y, draw_x + gw, y + gh],
                         uv: [
                             s.x as f32 * inv_atlas,
@@ -511,6 +538,9 @@ impl Fonts {
                         color: run.color,
                         clip_info: [run.clip_id, 0, 0, 0],
                     });
+                    if glyphs.len() >= MAX_GLYPHS_PER_LAYER {
+                        return;
+                    }
                     x += s.advance * inv_scale;
                 } else {
                     x += if wide { cw * 2.0 } else { space_adv };
@@ -625,8 +655,10 @@ impl FontBook {
     /// After all 256 ids are taken, new sizes render with the window's font.
     pub fn set_id(&mut self, points: f64) -> FontSetId {
         let bits = points.to_bits();
-        if let Some(idx) = self.sets.iter().position(|(b, _)| *b == bits) {
-            return FontSetId(idx as u8);
+        for (id, (stored, _)) in (0u8..=u8::MAX).zip(&self.sets) {
+            if *stored == bits {
+                return FontSetId(id);
+            }
         }
         let Ok(id) = u8::try_from(self.sets.len()) else {
             use std::io::Write;
@@ -650,18 +682,21 @@ impl FontBook {
     }
 
     /// Convert visible [`TextRun`]s into GPU [`GlyphInst`] quads, each in the set its
-    /// [`TextRun::font`] names.
+    /// [`TextRun::font`] names. Stop at one million quads per layer.
     pub fn rasterize_runs(&mut self, runs: &[TextRun], viewport_h: f32) -> Vec<GlyphInst> {
         let mut glyphs = Vec::with_capacity(runs.len().min(256) * 12);
-        for (idx, (_, set)) in self.sets.iter_mut().enumerate() {
+        for (id, (_, set)) in (0u8..=u8::MAX).zip(&mut self.sets) {
             set.rasterize_runs(
                 &mut self.atlas,
                 runs,
-                FontSetId(idx as u8),
+                FontSetId(id),
                 self.scale,
                 viewport_h,
-                &mut |glyph| glyphs.push(glyph),
+                &mut glyphs,
             );
+            if glyphs.len() >= MAX_GLYPHS_PER_LAYER {
+                break;
+            }
         }
         glyphs
     }
@@ -675,7 +710,7 @@ impl FontBook {
 }
 
 fn is_wide_char(ch: char) -> bool {
-    let cp = ch as u32;
+    let cp = u32::from(ch);
     (0x1100..=0x115F).contains(&cp)
         || (0x2E80..=0xA4CF).contains(&cp)
         || (0xAC00..=0xD7A3).contains(&cp)

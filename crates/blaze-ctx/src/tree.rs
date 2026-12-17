@@ -23,7 +23,7 @@ pub const SCHEMA_VERSION: u32 = 3;
 
 // As in blaze-cbor, cap reservations until elements are validated. A list of nulls
 // costs one encoded byte per item but would reserve a full node for each.
-const MAX_CACHE_RESERVE: usize = 4096;
+pub(crate) const MAX_CACHE_RESERVE: usize = 4096;
 
 /// Maximum exported items stored per crate entry file.
 const MAX_EXPORTS_PER_CRATE: usize = 64;
@@ -739,11 +739,11 @@ impl<'a> CtxIndex<'a> {
             );
 
             let stats = IndexStats {
-                total_domains: domains.len() as u32,
-                total_crates: crates.len() as u32,
-                total_docs: docs.len() as u32,
-                total_notes: notes.len() as u32,
-                total_edges: edges.len() as u32,
+                total_domains: u32::try_from(domains.len()).unwrap_or(u32::MAX),
+                total_crates: u32::try_from(crates.len()).unwrap_or(u32::MAX),
+                total_docs: u32::try_from(docs.len()).unwrap_or(u32::MAX),
+                total_notes: u32::try_from(notes.len()).unwrap_or(u32::MAX),
+                total_edges: u32::try_from(edges.len()).unwrap_or(u32::MAX),
                 reused,
                 reindexed,
                 removed,
@@ -821,7 +821,9 @@ impl<'a> CtxIndex<'a> {
                 notes.push(note_from_value(item)?);
             }
             let ids = embedding_inputs(crates.as_slice(), docs.as_slice(), notes.as_slice(), alloc);
-            if ids.len() != crates.len() + docs.len() + notes.len() {
+            let node_count = crates.len().checked_add(docs.len()).and_then(|n| n.checked_add(notes.len()))
+                .ok_or_else(|| CacheError::Malformed(Text::from_str("node count overflow")))?;
+            if ids.len() != node_count {
                 return Err(CacheError::Malformed(Text::from_str("duplicate canonical node ID")));
             }
             drop(ids);
@@ -1295,7 +1297,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     for l in text.lines() {
         lines.push(l);
     }
-    let line_count = (lines.len() as u32).max(1);
+    let line_count = u32::try_from(lines.len().max(1)).unwrap_or(u32::MAX);
 
     let mut status = DocStatus::Unmarked;
     let mut phase: Option<Text<'a>> = None;
@@ -1377,7 +1379,7 @@ fn parse_doc<'a>(snap: &FileSnapshot<'_>, hash: [u8; 32]) -> DocNode<'a> using a
     let mut body_terms = Text::new();
 
     for (idx, &raw_line) in lines.as_slice().iter().enumerate().skip(body_start) {
-        let line_no = (idx + 1) as u32;
+        let line_no = u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX);
         let trimmed = raw_line.trim();
 
         // Check code fence toggle (``` or ~~~).
@@ -1555,18 +1557,19 @@ fn count_yaml_unbuilt_inline(raw: &str) -> u32 {
 
 fn parse_md_heading(trimmed: &str) -> Option<(u8, &str)> {
     let bytes = trimmed.as_bytes();
-    let mut hashes = 0usize;
-    while hashes < bytes.len() && hashes < 6 && bytes[hashes] == b'#' {
-        hashes += 1;
+    let mut level = 0u8;
+    while level < 6 && bytes.get(usize::from(level)) == Some(&b'#') {
+        level += 1;
     }
-    if hashes == 0 || hashes >= bytes.len() || bytes[hashes] != b' ' {
+    let hashes = usize::from(level);
+    if level == 0 || bytes.get(hashes) != Some(&b' ') {
         return None;
     }
     let text = trimmed[hashes..].trim().trim_end_matches('#').trim();
     if text.is_empty() {
         return None;
     }
-    Some((hashes as u8, text))
+    Some((level, text))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1653,7 +1656,7 @@ fn parse_kb_jsonl<'a>(
     };
 
     for (idx, raw_line) in text.lines().enumerate() {
-        let line_no = (idx + 1) as u32;
+        let line_no = idx.saturating_add(1);
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1857,7 +1860,7 @@ fn parse_kb_jsonl<'a>(
             fresh,
             paths,
             symbols,
-            line: line_no,
+            line: u32::try_from(line_no).unwrap_or(u32::MAX),
             hash: file_hash,
         });
     }
@@ -2027,11 +2030,11 @@ fn build_domains<'a>(
 
         out.push(DomainSummary {
             domain,
-            crate_count: acc.crates.len() as u32,
+            crate_count: u32::try_from(acc.crates.len()).unwrap_or(u32::MAX),
             live_crates: acc.live,
             parked_crates: acc.parked,
             experimental_crates: acc.experimental,
-            doc_count: acc.docs.len() as u32,
+            doc_count: u32::try_from(acc.docs.len()).unwrap_or(u32::MAX),
             note_count: acc.note_count,
             kb_fresh: acc.kb_fresh,
             key_crates,
@@ -2444,7 +2447,7 @@ fn crate_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<CrateNode<'a>, CacheErro
     let status = CrateStatus::from_label(status_s.as_str())
         .ok_or_else(|| CacheError::Malformed(Text::formatted(format_args!("bad crate status '{}'", status_s.as_str()))))?;
     let exps_raw = req_list(m, "exports")?;
-    let mut exports = Scratch::with_capacity(exps_raw.len().min(MAX_CACHE_RESERVE));
+    let mut exports = Scratch::with_capacity(exps_raw.len().min(MAX_EXPORTS_PER_CRATE));
     for item in exps_raw {
         let Value::Map(em) = item else {
             return Err(CacheError::Malformed(Text::from_str("export entry is not a map")));
@@ -2498,14 +2501,15 @@ fn doc_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<DocNode<'a>, CacheError<'a
         let Value::Map(hm) = item else {
             return Err(CacheError::Malformed(Text::from_str("heading entry is not a map")));
         };
-        let level = req_u32(hm, "level")?;
+        let level = u8::try_from(req_u32(hm, "level")?)
+            .map_err(|_| CacheError::Malformed(Text::from_str("invalid heading level or line span")))?;
         let start_line = req_u32(hm, "start_line")?;
         let end_line = req_u32(hm, "end_line")?;
         if !(1..=6).contains(&level) || start_line == 0 || start_line > end_line || end_line > line_count {
             return Err(CacheError::Malformed(Text::from_str("invalid heading level or line span")));
         }
         headings.push(HeadingSlice {
-            level: level as u8,
+            level,
             title: req_text(hm, "title")?,
             start_line,
             end_line,

@@ -792,12 +792,12 @@ fn f64_ln(x: f64) -> f64 {
     }
     // Extract binary exponent: x = m * 2^e with m in [1, 2).
     let bits = x.to_bits();
-    let e_raw = ((bits >> 52) & 0x7ff) as i32;
+    let e_raw = i32::try_from((bits >> 52) & 0x7ff).expect("11-bit exponent");
     let (m, e) = if e_raw == 0 {
         // Subnormal: scale up by 2^54.
         let scaled = x * 18_014_398_509_481_984.0;
         let sb = scaled.to_bits();
-        let se = ((sb >> 52) & 0x7ff) as i32 - 1023 - 54;
+        let se = i32::try_from((sb >> 52) & 0x7ff).expect("11-bit exponent") - 1023 - 54;
         let sm = f64::from_bits((sb & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
         (sm, se)
     } else {
@@ -829,8 +829,10 @@ fn f64_exp(x: f64) -> f64 {
     if x < -745.133_219_101_941_2 {
         return 0.0;
     }
-    let k = f64_round(x / core::f64::consts::LN_2) as i32;
-    let r = x - (k as f64) * core::f64::consts::LN_2;
+    // The finite bounds above restrict this integral exponent to -1075..=1024.
+    let rounded = f64_round(x / core::f64::consts::LN_2);
+    let k = checked_integer(rounded).expect("bounded binary exponent");
+    let r = x - rounded * core::f64::consts::LN_2;
     let mut term = 1.0f64;
     let mut sum = 1.0f64;
     for i in 1..=20 {
@@ -839,15 +841,15 @@ fn f64_exp(x: f64) -> f64 {
     }
     // Scale by 2^k safely.
     if k >= -1022 && k <= 1023 {
-        let scale = f64::from_bits(((k + 1023) as u64) << 52);
+        let scale = f64::from_bits(u64::try_from(k + 1023).expect("positive exponent field") << 52);
         sum * scale
     } else if k < -1022 {
-        let s1 = f64::from_bits(((k + 512 + 1023).max(1) as u64) << 52);
-        let s2 = f64::from_bits(((-512 + 1023) as u64) << 52);
+        let s1 = f64::from_bits(u64::try_from(k + 512 + 1023).expect("positive exponent field") << 52);
+        let s2 = f64::from_bits((1023u64 - 512) << 52);
         sum * s1 * s2
     } else {
-        let s1 = f64::from_bits(((k - 512 + 1023).min(2046) as u64) << 52);
-        let s2 = f64::from_bits(((512 + 1023) as u64) << 52);
+        let s1 = f64::from_bits(u64::try_from(k - 512 + 1023).expect("positive exponent field") << 52);
+        let s2 = f64::from_bits((1023u64 + 512) << 52);
         sum * s1 * s2
     }
 }
@@ -876,7 +878,7 @@ pub(crate) fn f64_powf(base: f64, exp: f64) -> f64 {
 
 pub(crate) fn str_to_lowercase<'a>(s: &str, alloc: Alloc<'a>) -> Scoped<'a, String> {
     with alloc = alloc {
-        let mut out = Scoped::new(String::with_capacity(s.len()), alloc);
+        let mut out = Scoped::new(String::with_capacity(s.len().min(crate::MAX_BYTES)), alloc);
         for ch in s.chars() {
             for lc in ch.to_lowercase() {
                 out.push(lc);
@@ -888,7 +890,7 @@ pub(crate) fn str_to_lowercase<'a>(s: &str, alloc: Alloc<'a>) -> Scoped<'a, Stri
 
 pub(crate) fn str_to_uppercase<'a>(s: &str, alloc: Alloc<'a>) -> Scoped<'a, String> {
     with alloc = alloc {
-        let mut out = Scoped::new(String::with_capacity(s.len()), alloc);
+        let mut out = Scoped::new(String::with_capacity(s.len().min(crate::MAX_BYTES)), alloc);
         for ch in s.chars() {
             for uc in ch.to_uppercase() {
                 out.push(uc);
@@ -898,9 +900,22 @@ pub(crate) fn str_to_uppercase<'a>(s: &str, alloc: Alloc<'a>) -> Scoped<'a, Stri
     }
 }
 
-fn str_replace_in<'a>(s: &str, find: &str, repl: &str, all: bool, alloc: Alloc<'a>) -> Scoped<'a, String> {
+fn budget_err<'a>(span: Span, message: &str, alloc: Alloc<'a>) -> ShellError<'a> {
+    ShellError::new(ErrorKind::Budget, span, message, alloc)
+}
+
+fn str_replace_in<'a>(
+    s: &str, find: &str, repl: &str, all: bool, span: Span, alloc: Alloc<'a>,
+) -> Result<Scoped<'a, String>, ShellError<'a>> {
+    // Empty patterns match at every UTF-8 boundary, including the end.
+    let matches = if all { s.matches(find).count() } else { usize::from(s.contains(find)) };
+    let size = s.len().saturating_sub(find.len().saturating_mul(matches))
+        .saturating_add(repl.len().saturating_mul(matches));
+    if size > crate::MAX_BYTES {
+        return Err(budget_err(span, "replacement exceeds byte limit", alloc));
+    }
     with alloc = alloc {
-        let mut out = Scoped::new(String::with_capacity(s.len()), alloc);
+        let mut out = Scoped::new(String::with_capacity(size), alloc);
         if find.is_empty() {
             if all {
                 out.push_str(repl);
@@ -912,7 +927,7 @@ fn str_replace_in<'a>(s: &str, find: &str, repl: &str, all: bool, alloc: Alloc<'
                 out.push_str(repl);
                 out.push_str(s);
             }
-            return out;
+            return Ok(out);
         }
         let mut rest = s;
         while let Some(pos) = rest.find(find) {
@@ -924,7 +939,7 @@ fn str_replace_in<'a>(s: &str, find: &str, repl: &str, all: bool, alloc: Alloc<'
             }
         }
         out.push_str(rest);
-        out
+        Ok(out)
     }
 }
 
@@ -952,53 +967,39 @@ pub(crate) fn resolve_path<'a>(
     alloc: Alloc<'a>,
 ) -> Scoped<'a, String> {
     with alloc = alloc {
-        let mut combined = String::new();
-        if raw == "~" {
-            combined.push_str(home.unwrap_or(cwd));
+        let (base, suffix) = if raw == "~" {
+            (home.unwrap_or(cwd), "")
         } else if let Some(rest) = raw.strip_prefix("~/") {
-            if let Some(h) = home {
-                combined.push_str(h);
-                combined.push('/');
-                combined.push_str(rest);
-            } else {
-                combined.push_str(cwd);
-                combined.push('/');
-                combined.push_str(raw);
+            match home {
+                Some(h) => (h, rest),
+                None => (cwd, raw),
             }
         } else if raw.starts_with('/') {
-            combined.push_str(raw);
-        } else if raw.is_empty() {
-            combined.push_str(cwd);
+            ("", raw)
         } else {
-            combined.push_str(cwd);
-            if !cwd.ends_with('/') {
-                combined.push('/');
-            }
-            combined.push_str(raw);
-        }
+            (cwd, raw)
+        };
 
-        let mut parts = Vec::new();
-        for seg in combined.as_str().split('/') {
+        // Pop directly from the normalized path, avoiding a vector per component.
+        let mut out = Scoped::new(String::new(), alloc);
+        for seg in base.split('/').chain(suffix.split('/')) {
             match seg {
                 "" | "." => {}
                 ".." => {
-                    parts.pop();
+                    if let Some(end) = out.as_str().rfind('/') {
+                        out.truncate(end);
+                    }
                 }
-                other => parts.push(other),
+                other => {
+                    out.push('/');
+                    out.push_str(other);
+                }
             }
         }
 
-        let mut out = Scoped::new(String::with_capacity(combined.len().max(1)), alloc);
-        if parts.is_empty() {
+        if out.is_empty() {
             out.push('/');
-        } else {
-            for seg in parts.iter() {
-                out.push('/');
-                out.push_str(seg);
-            }
         }
-        parts.free();
-        combined.free();
         out
     }
 }
@@ -1030,6 +1031,9 @@ pub(crate) fn to_json_string<'a>(
             alloc,
         )
     })?;
+    if out.len() > crate::MAX_BYTES {
+        return Err(budget_err(span, "JSON output exceeds byte limit", alloc));
+    }
     Ok(Scoped::new(with alloc = alloc { String::from_str(out.as_str()) }, alloc))
 }
 
@@ -1038,13 +1042,33 @@ pub(crate) fn from_json_bytes<'a>(
     span: Span,
     alloc: Alloc<'a>,
 ) -> Result<Value<'a>, ShellError<'a>> {
-    let data = blaze_json::read_in(bytes, blaze_json::Limits::SHIPPED, alloc).map_err(|e| {
+    let mut remaining = crate::MAX_ITEMS;
+    from_json_bytes_counted(bytes, span, alloc, &mut remaining)
+}
+
+fn from_json_bytes_counted<'a>(
+    bytes: &[u8],
+    span: Span,
+    alloc: Alloc<'a>,
+    remaining: &mut usize,
+) -> Result<Value<'a>, ShellError<'a>> {
+    let limits = blaze_json::Limits { most_bytes: crate::MAX_BYTES, ..blaze_json::Limits::SHIPPED };
+    let invalid = |e: blaze_json::Error| {
         ShellError::formatted(
             ErrorKind::Format, span,
             format_args!("invalid JSON at byte {}: {}", e.at, e.what),
             alloc,
         )
-    })?;
+    };
+    // A compact array can contain millions of values. Count before building the tree.
+    let mut reader = blaze_json::Reader::new_in(bytes, limits, alloc).map_err(invalid)?;
+    while let Some(item) = reader.next().map_err(invalid)? {
+        if !matches!(item.event, blaze_json::Event::Key(_) | blaze_json::Event::EndList | blaze_json::Event::EndMap) {
+            *remaining = remaining.checked_sub(1)
+                .ok_or_else(|| budget_err(span, "JSON exceeds value limit", alloc))?;
+        }
+    }
+    let data = blaze_json::read_in(bytes, limits, alloc).map_err(invalid)?;
     Value::try_from_blaze_data(&data, span, alloc)
 }
 
@@ -1053,7 +1077,14 @@ pub(crate) fn from_toml_str<'a>(
     span: Span,
     alloc: Alloc<'a>,
 ) -> Result<Value<'a>, ShellError<'a>> {
-    let data = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+    let limits = blaze_toml::Limits {
+        most_bytes: crate::MAX_BYTES,
+        most_nodes: crate::MAX_ITEMS,
+        most_depth: crate::MAX_DEPTH,
+        most_key_parts: crate::MAX_DEPTH,
+        ..blaze_toml::Limits::SHIPPED
+    };
+    let data = blaze_toml::Document::with_parsed(text, limits, alloc, |doc| {
         doc.to_value_in(alloc)
     })
     .map_err(|e| {
@@ -1080,6 +1111,16 @@ pub(crate) fn to_toml_string<'a>(
             alloc,
         ));
     };
+    // CARGO style repeats the root key in every [[array-of-tables]] header.
+    let mut header_bytes = crate::MAX_BYTES;
+    for (key, value) in map.iter() {
+        if let Some(items) = value.as_list() {
+            if items.iter().all(|v| v.as_map().is_some()) {
+                header_bytes = header_bytes.checked_sub(key.len().saturating_mul(items.len()))
+                    .ok_or_else(|| budget_err(span, "TOML table headers exceed byte limit", alloc))?;
+            }
+        }
+    }
     // The TOML writer still requires an allocator-bearing output buffer.
     let mut out = blaze_own::String::new_in(alloc);
     blaze_toml::write_document(&map, &mut out, blaze_toml::DocumentOptions::CARGO).map_err(
@@ -1091,6 +1132,9 @@ pub(crate) fn to_toml_string<'a>(
             )
         },
     )?;
+    if out.len() > crate::MAX_BYTES {
+        return Err(budget_err(span, "TOML output exceeds byte limit", alloc));
+    }
     Ok(Scoped::new(with alloc = alloc { String::from_str(out.as_str()) }, alloc))
 }
 
@@ -1099,9 +1143,14 @@ pub(crate) fn parse_csv<'a>(
     text: &str,
     no_headers: bool,
     sep: char,
+    span: Span,
     alloc: Alloc<'a>,
-) -> Table<'a> {
+) -> Result<Table<'a>, ShellError<'a>> {
+    if text.len() > crate::MAX_BYTES {
+        return Err(budget_err(span, "CSV input exceeds byte limit", alloc));
+    }
     with alloc = alloc {
+        let mut fields_left = crate::MAX_ITEMS;
         let mut rows: Scoped<'a, Vec<Scoped<'a, Vec<Scoped<'a, String>>>>> = Scoped::new(Vec::new(), alloc);
         let mut cur_row: Scoped<'a, Vec<Scoped<'a, String>>> = Scoped::new(Vec::new(), alloc);
         let mut field = Scoped::new(String::new(), alloc);
@@ -1110,6 +1159,10 @@ pub(crate) fn parse_csv<'a>(
         let mut at_field_start = true;
 
         while let Some(ch) = chars.next() {
+            if !in_quotes && (ch == sep || ch == '\r' || ch == '\n') {
+                fields_left = fields_left.checked_sub(1)
+                    .ok_or_else(|| budget_err(span, "CSV exceeds field limit", alloc))?;
+            }
             if in_quotes {
                 if ch == '"' {
                     if chars.peek() == Some(&'"') {
@@ -1149,12 +1202,15 @@ pub(crate) fn parse_csv<'a>(
             }
         }
         if !at_field_start || !cur_row.is_empty() || !field.is_empty() {
+            if fields_left == 0 {
+                return Err(budget_err(span, "CSV exceeds field limit", alloc));
+            }
             cur_row.push(field);
             rows.push(cur_row);
         }
 
         if rows.is_empty() {
-            return Table::new(PVec::new(alloc), alloc);
+            return Ok(Table::new(PVec::new(alloc), alloc));
         }
 
         let (headers, data_start) = if no_headers {
@@ -1174,6 +1230,10 @@ pub(crate) fn parse_csv<'a>(
             (h, 1usize)
         };
 
+        // Ragged rows cost the full rectangular shape once missing cells are padded.
+        if headers.len().saturating_mul(rows.len() - data_start) > crate::MAX_ITEMS {
+            return Err(budget_err(span, "CSV exceeds table cell limit", alloc));
+        }
         let mut table = Table::new(headers, alloc);
         for row in rows.iter().skip(data_start) {
             let mut vals = Vec::with_capacity(row.len());
@@ -1183,24 +1243,40 @@ pub(crate) fn parse_csv<'a>(
             table.push_row_values(vals.as_slice());
             vals.free();
         }
-        table
+        Ok(table)
     }
 }
 
-fn write_csv_field(s: &str, out: &mut String) using alloc: Alloc<'_> {
+struct BoundedWriter<'s, 'a>(&'s mut Scoped<'a, String>);
+
+impl core::fmt::Write for BoundedWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        if self.0.len().saturating_add(text.len()) > crate::MAX_BYTES {
+            return Err(core::fmt::Error);
+        }
+        self.0.write_str(text)
+    }
+}
+
+fn write_csv_field(s: &str, out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let needs_quote = s.bytes().any(|b| b == b',' || b == b'"' || b == b'\n' || b == b'\r');
     if !needs_quote {
-        out.push_str(s);
-        return;
+        return out.write_str(s);
     }
-    out.push('"');
+    out.write_char('"')?;
     for ch in s.chars() {
         if ch == '"' {
-            out.push('"');
+            out.write_char('"')?;
         }
-        out.push(ch);
+        out.write_char(ch)?;
     }
-    out.push('"');
+    out.write_char('"')
+}
+
+fn write_csv_cell(cell: &Value<'_>, out: &mut impl core::fmt::Write, alloc: Alloc<'_>) -> core::fmt::Result {
+    let mut text = Scoped::new(String::new(), alloc);
+    cell.format_cell(&mut BoundedWriter(&mut text))?;
+    write_csv_field(text.as_str(), out)
 }
 
 pub(crate) fn to_csv_string<'a>(
@@ -1209,29 +1285,31 @@ pub(crate) fn to_csv_string<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Scoped<'a, String>, ShellError<'a>> {
     with alloc = alloc {
-        let mut out = Scoped::new(String::new(), alloc);
+        let mut buffer = Scoped::new(String::new(), alloc);
+        let mut out = BoundedWriter(&mut buffer);
+        let too_large = |_: core::fmt::Error| budget_err(span, "formatted output exceeds byte limit", alloc);
         match val {
             Value::Table(t) => {
                 for (c, element) in t.columns.iter().enumerate() {
                     if c > 0 {
-                        out.push(',');
+                        out.write_char(',').map_err(too_large)?;
                     }
-                    write_csv_field(element.as_ref(), &mut out);
+                    write_csv_field(element.as_ref(), &mut out).map_err(too_large)?;
                 }
-                out.push('\n');
+                out.write_char('\n').map_err(too_large)?;
                 for r in 0..t.nrows() {
                     for c in 0..t.ncols() {
                         if c > 0 {
-                            out.push(',');
+                            out.write_char(',').map_err(too_large)?;
                         }
                         let cell = t.cell(r, c).ok_or_else(|| {
                             ShellError::new(ErrorKind::Format, span, "missing table cell in CSV output", alloc)
-                        })?.to_display_string(alloc);
-                        write_csv_field(cell.as_str(), &mut out);
+                        })?;
+                        write_csv_cell(cell, &mut out, alloc).map_err(too_large)?;
                     }
-                    out.push('\n');
+                    out.write_char('\n').map_err(too_large)?;
                 }
-                Ok(out)
+                Ok(buffer)
             }
             Value::Record(rec) => {
                 if rec.keys.len() != rec.values.len() {
@@ -1244,36 +1322,37 @@ pub(crate) fn to_csv_string<'a>(
                 }
                 for (i, element) in rec.keys.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.write_char(',').map_err(too_large)?;
                     }
-                    write_csv_field(element.as_ref(), &mut out);
+                    write_csv_field(element.as_ref(), &mut out).map_err(too_large)?;
                 }
-                out.push('\n');
+                out.write_char('\n').map_err(too_large)?;
                 for (i, element) in rec.values.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.write_char(',').map_err(too_large)?;
                     }
-                    let cell = element.to_display_string(alloc);
-                    write_csv_field(cell.as_str(), &mut out);
+                    write_csv_cell(element, &mut out, alloc).map_err(too_large)?;
                 }
-                out.push('\n');
-                Ok(out)
+                out.write_char('\n').map_err(too_large)?;
+                Ok(buffer)
             }
             Value::List(items) => {
                 if let Some(table) = Table::try_from_list(items, alloc) {
                     return to_csv_string(&Value::Table(table), span, alloc);
                 }
                 for element in items.iter() {
-                    let cell = element.to_display_string(alloc);
-                    write_csv_field(cell.as_str(), &mut out);
-                    out.push('\n');
+                    write_csv_cell(element, &mut out, alloc).map_err(too_large)?;
+                    out.write_char('\n').map_err(too_large)?;
                 }
-                Ok(out)
+                Ok(buffer)
             }
-            other => {
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)
+            | Value::Output(_) | Value::Binary(_) => {
                 Err(ShellError::formatted(
                     ErrorKind::Type, span,
-                    format_args!("cannot convert {} to CSV", other.type_name()),
+                    format_args!("cannot convert {} to CSV", val.type_name()),
                     alloc,
                 ))
             }
@@ -1287,20 +1366,22 @@ pub(crate) fn to_text_string<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Scoped<'a, String>, ShellError<'a>> {
     with alloc = alloc {
-        let mut out = Scoped::new(String::new(), alloc);
+        let mut buffer = Scoped::new(String::new(), alloc);
+        let mut out = BoundedWriter(&mut buffer);
+        let too_large = |_: core::fmt::Error| budget_err(span, "formatted output exceeds byte limit", alloc);
         match val {
             Value::Table(t) => {
                 for (c, element) in t.columns.iter().enumerate() {
                     if c > 0 {
-                        out.push('\t');
+                        out.write_char('\t').map_err(too_large)?;
                     }
-                    out.push_str(element.as_ref());
+                    out.write_str(element.as_ref()).map_err(too_large)?;
                 }
-                out.push('\n');
+                out.write_char('\n').map_err(too_large)?;
                 for r in 0..t.nrows() {
                     for c in 0..t.ncols() {
                         if c > 0 {
-                            out.push('\t');
+                            out.write_char('\t').map_err(too_large)?;
                         }
                         let cell = t.cell(r, c).ok_or_else(|| {
                             ShellError::new(
@@ -1310,9 +1391,9 @@ pub(crate) fn to_text_string<'a>(
                                 alloc,
                             )
                         })?;
-                        let _ = cell.format_cell(&mut out);
+                        cell.format_cell(&mut out).map_err(too_large)?;
                     }
-                    out.push('\n');
+                    out.write_char('\n').map_err(too_large)?;
                 }
             }
             Value::Record(rec) => {
@@ -1325,36 +1406,33 @@ pub(crate) fn to_text_string<'a>(
                     ));
                 }
                 for (k, v) in rec.iter() {
-                    out.push_str(k);
-                    out.push_str(": ");
-                    let _ = v.format_cell(&mut out);
-                    out.push('\n');
+                    out.write_str(k).map_err(too_large)?;
+                    out.write_str(": ").map_err(too_large)?;
+                    v.format_cell(&mut out).map_err(too_large)?;
+                    out.write_char('\n').map_err(too_large)?;
                 }
             }
             Value::List(items) => {
                 for (i, element) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push('\n');
+                        out.write_char('\n').map_err(too_large)?;
                     }
-                    let _ = element.format_cell(&mut out);
+                    element.format_cell(&mut out).map_err(too_large)?;
                 }
             }
             Value::Binary(b) => match core::str::from_utf8(b.as_ref()) {
-                Ok(s) => out.push_str(s),
+                Ok(s) => out.write_str(s).map_err(too_large)?,
                 Err(_) => {
-                    let _ = val.format_cell(&mut out);
+                    val.format_cell(&mut out).map_err(too_large)?;
                 }
             },
-            Value::Output(o) => {
-                return Ok(o.stdout_string(alloc));
-            }
-            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
+            Value::Output(_) | Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
             | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
             | Value::Range(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
-                let _ = val.format_cell(&mut out);
+                val.format_cell(&mut out).map_err(too_large)?;
             }
         }
-        Ok(out)
+        Ok(buffer)
     }
 }
 
@@ -1478,11 +1556,31 @@ impl<'a> EvalArgs<'a> {
 fn value_as_word<'a>(v: &Value<'a>, alloc: Alloc<'a>) -> Option<Scoped<'a, String>> {
     with alloc = alloc {
         match v {
-            Value::String(s) | Value::Path { path: s, .. } => Some(Scoped::new(String::from_str(s.as_ref()), alloc)),
-            Value::Output(o) => Some(o.stdout_string(alloc)),
+            Value::String(s) | Value::Path { path: s, .. } => {
+                if s.len() > crate::MAX_BYTES {
+                    return None;
+                }
+                Some(Scoped::new(String::from_str(s.as_ref()), alloc))
+            }
+            Value::Output(o) => {
+                if !o.fits_capture() {
+                    return None;
+                }
+                Some(o.stdout_string(alloc))
+            }
             Value::CellPath(path) => {
+                if path.len() > crate::MAX_ITEMS {
+                    return None;
+                }
                 let mut out = Scoped::new(String::new(), alloc);
                 for (i, m) in path.iter().enumerate() {
+                    let width = match m {
+                        PathMember::Field { name, .. } => name.len(),
+                        PathMember::Index { .. } => 20,
+                    };
+                    if out.len().checked_add(usize::from(i > 0))?.checked_add(width)? > crate::MAX_BYTES {
+                        return None;
+                    }
                     if i > 0 {
                         out.push('.');
                     }
@@ -1504,25 +1602,32 @@ fn value_as_word<'a>(v: &Value<'a>, alloc: Alloc<'a>) -> Option<Scoped<'a, Strin
 }
 
 fn value_as_col_name<'a>(v: &Value<'a>, span: Span, alloc: Alloc<'a>) -> Result<Scoped<'a, String>, ShellError<'a>> {
-    match v {
-        Value::String(s) => Ok(Scoped::new(with alloc = alloc { String::from_str(s.as_ref()) }, alloc)),
+    let name: &str = match v {
+        Value::String(s) => s.as_ref(),
         Value::CellPath(path) if path.len() == 1 => match &path[0] {
-            PathMember::Field { name, .. } => Ok(Scoped::new(with alloc = alloc { String::from_str(name.as_ref()) }, alloc)),
-            PathMember::Index { .. } => Err(ShellError::new(
+            PathMember::Field { name, .. } => name.as_ref(),
+            PathMember::Index { .. } => return Err(ShellError::new(
                 ErrorKind::Type,
                 span,
                 "expected a column name, got an integer index",
                 alloc,
             )),
         },
-        other => {
-            Err(ShellError::formatted(
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Path { .. }
+        | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
+        | Value::Output(_) | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => {
+            return Err(ShellError::formatted(
                 ErrorKind::Type, span,
-                format_args!("expected a column name, got {}", other.type_name()),
+                format_args!("expected a column name, got {}", v.type_name()),
                 alloc,
-            ))
+            ));
         }
+    };
+    if name.len() > crate::MAX_BYTES {
+        return Err(budget_err(span, "column name exceeds byte limit", alloc));
     }
+    Ok(Scoped::new(with alloc = alloc { String::from_str(name) }, alloc))
 }
 
 fn require_string<'a>(
@@ -1542,16 +1647,14 @@ fn require_string<'a>(
 }
 
 fn require_int<'a>(v: &Value<'a>, what: &str, span: Span, alloc: Alloc<'a>) -> Result<i64, ShellError<'a>> {
-    match v {
-        Value::Int(n) => Ok(*n),
-        other => {
-            Err(ShellError::formatted(
-                ErrorKind::Type, span,
-                format_args!("expected int for {what}, got {}", other.type_name()),
-                alloc,
-            ))
-        }
+    if let Value::Int(n) = v {
+        return Ok(*n);
     }
+    Err(ShellError::formatted(
+        ErrorKind::Type, span,
+        format_args!("expected int for {what}, got {}", v.type_name()),
+        alloc,
+    ))
 }
 
 fn require_closure<'a>(
@@ -1560,16 +1663,14 @@ fn require_closure<'a>(
     span: Span,
     alloc: Alloc<'a>,
 ) -> Result<ARc<'a, ClosureData<'a>>, ShellError<'a>> {
-    match v {
-        Value::Closure(c) => Ok(c.share()),
-        other => {
-            Err(ShellError::formatted(
-                ErrorKind::Type, span,
-                format_args!("`{cmd}` expects a closure, got {}", other.type_name()),
-                alloc,
-            ))
-        }
+    if let Value::Closure(c) = v {
+        return Ok(c.share());
     }
+    Err(ShellError::formatted(
+        ErrorKind::Type, span,
+        format_args!("`{cmd}` expects a closure, got {}", v.type_name()),
+        alloc,
+    ))
 }
 
 fn arity_err<'a>(cmd: &str, expected: &str, span: Span, alloc: Alloc<'a>) -> Control<'a> {
@@ -1602,6 +1703,9 @@ pub(crate) fn dispatch_builtin<'a>(
     with alloc = alloc {
         let head = call.head.as_ref();
         let span = call.head_span;
+        if call.args.len() > crate::MAX_ITEMS {
+            return Err(Control::Error(budget_err(span, "too many command arguments", alloc)));
+        }
 
         // `where` needs raw AST expressions so bare predicates like `where size > 1mb` work!
         if head == "where" {
@@ -1690,7 +1794,7 @@ pub(crate) fn dispatch_builtin<'a>(
             // Core / Meta / Session
             "schema" | "describe" => builtin_schema(eval, &args, input, span)?,
             "echo" => builtin_echo(eval, args),
-            "print" => builtin_print(eval, args, input)?,
+            "print" => builtin_print(eval, args, input, span)?,
             "do" => builtin_do(eval, args, input, span)?,
             "ignore" => Value::Nothing,
             "help" => builtin_help(eval, args, span)?,
@@ -1775,6 +1879,7 @@ fn builtin_ls<'a>(
             alloc,
         )));
     };
+    eval.charge_cells(if long { 5 } else { 4 }, entries.len(), span)?;
     let mut table = if long {
         Table::from_col_names(&["name", "type", "size", "modified", "readonly"], alloc)
     } else {
@@ -1812,7 +1917,6 @@ fn builtin_ls<'a>(
     });
     for &idx in order.iter() {
         let e = &entries[idx];
-        eval.charge(1, span)?;
         let type_str = e
             .analysis
             .as_ref()
@@ -1848,6 +1952,8 @@ const TREE_MAX_ENTRIES: usize = 500;
 struct TreeWalkCtx<'a> {
     table: Table<'a>,
     max_depth: usize,
+    remaining_entries: usize,
+    remaining_path_bytes: usize,
     show_hidden: bool,
     dirs_only: bool,
     span: Span,
@@ -1876,7 +1982,8 @@ fn builtin_tree<'a>(
             | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
             | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => require_int(&val, "depth", span, alloc).map_err(Control::Error)?,
         };
-        n.clamp(TREE_MIN_DEPTH, TREE_MAX_DEPTH) as usize
+        usize::try_from(n.clamp(TREE_MIN_DEPTH, TREE_MAX_DEPTH))
+            .map_err(|_| type_err("tree depth out of range", span, alloc))?
     } else if args.has_flag("depth", "L") {
         return Err(arity_err("tree", "`-L`/`--depth` requires an integer depth", span, alloc));
     } else {
@@ -1905,7 +2012,11 @@ fn builtin_tree<'a>(
     table.hide_col_by_name("tree_prefix");
     table.hide_col_by_name("depth");
 
-    let mut ctx = TreeWalkCtx { table, max_depth, show_hidden, dirs_only, span };
+    let mut ctx = TreeWalkCtx {
+        table, max_depth, show_hidden, dirs_only, span,
+        remaining_entries: crate::MAX_ITEMS,
+        remaining_path_bytes: crate::MAX_BYTES,
+    };
     tree_walk(eval, &mut ctx, root_abs.as_str(), "", "", 0)?;
     Ok(Value::Table(ctx.table))
 }
@@ -1918,9 +2029,11 @@ fn tree_walk<'a>(
     ancestor_prefix: &str,
     depth: usize,
 ) -> Result<(), Control<'a>> using alloc: Alloc<'a> {
-    if ctx.table.nrows() >= TREE_MAX_ENTRIES {
+    if depth >= ctx.max_depth || ctx.table.nrows() >= TREE_MAX_ENTRIES {
         return Ok(());
     }
+    ctx.remaining_path_bytes = ctx.remaining_path_bytes.checked_sub(dir_abs.len())
+        .ok_or_else(|| Control::Error(budget_err(ctx.span, "tree path budget exceeded", alloc)))?;
     let ans = eval.request(
         Request::ReadDir {
             path: Scoped::new(String::from_str(dir_abs), alloc),
@@ -1937,6 +2050,8 @@ fn tree_walk<'a>(
         )));
     };
 
+    ctx.remaining_entries = ctx.remaining_entries.checked_sub(entries.len())
+        .ok_or_else(|| Control::Error(budget_err(ctx.span, "too many directory entries for tree", alloc)))?;
     let mut order: Scoped<'a, Vec<usize>> = Scoped::new(Vec::with_capacity(entries.len()), alloc);
     for (i, e) in entries.iter().enumerate() {
         if !ctx.show_hidden && e.name.as_str().starts_with('.') {
@@ -1972,7 +2087,10 @@ fn tree_walk<'a>(
         let is_last = pos + 1 == total;
         let is_dir = matches!(e.kind, crate::protocol::FileKind::Dir);
 
-        let mut rel = Scoped::new(String::with_capacity(dir_rel.len() + 1 + e.name.len()), alloc);
+        let rel_len = dir_rel.len().saturating_add(1).saturating_add(e.name.len());
+        ctx.remaining_path_bytes = ctx.remaining_path_bytes.checked_sub(rel_len)
+            .ok_or_else(|| Control::Error(budget_err(ctx.span, "tree path budget exceeded", alloc)))?;
+        let mut rel = Scoped::new(String::with_capacity(rel_len), alloc);
         if !dir_rel.is_empty() {
             rel.push_str(dir_rel);
             rel.push('/');
@@ -1992,12 +2110,16 @@ fn tree_walk<'a>(
             Value::string(type_str, alloc),
             Value::string(rel.as_str(), alloc),
             Value::string(prefix.as_str(), alloc),
-            Value::Int(depth as i64),
+            Value::Int(i64::try_from(depth).map_err(|_| type_err("tree depth out of range", ctx.span, alloc))?),
         ];
         ctx.table.push_row_values(&row);
 
         if is_dir && depth + 1 < ctx.max_depth && ctx.table.nrows() < TREE_MAX_ENTRIES {
-            let mut child_abs = Scoped::new(String::with_capacity(dir_abs.len() + 1 + e.name.len()), alloc);
+            let child_len = dir_abs.len().saturating_add(1).saturating_add(e.name.len());
+            if child_len > ctx.remaining_path_bytes {
+                return Err(Control::Error(budget_err(ctx.span, "tree path budget exceeded", alloc)));
+            }
+            let mut child_abs = Scoped::new(String::with_capacity(child_len), alloc);
             child_abs.push_str(dir_abs);
             if !dir_abs.ends_with('/') {
                 child_abs.push('/');
@@ -2097,10 +2219,12 @@ fn read_json_lines<'a>(
     let text = core::str::from_utf8(bytes).map_err(|err| {
         ShellError::formatted(ErrorKind::Format, span, format_args!("invalid JSONL: {err}"), alloc)
     })?;
+    // One shared budget across the file, even for many individually small lines.
+    let mut remaining_items = crate::MAX_ITEMS;
     let mut list = PVec::new(alloc);
     for (i, line) in text.lines().take(lines).enumerate() {
         if !line.trim().is_empty() {
-            let value = from_json_bytes(line.as_bytes(), span, alloc).map_err(|err| {
+            let value = from_json_bytes_counted(line.as_bytes(), span, alloc, &mut remaining_items).map_err(|err| {
                 ShellError::formatted(
                     err.kind, span, format_args!("JSONL line {}: {}", i + 1, err.message.as_str()), alloc,
                 )
@@ -2127,8 +2251,6 @@ fn builtin_open<'a>(
     let cwd = eval.state().cwd.share();
     let home = eval.state().get_env("HOME");
     let path = resolve_path(cwd.as_ref(), raw_path.as_str(), home, alloc);
-    let ext = ext_lowercase(path.as_str(), alloc);
-
     let path_for_sniff = path.clone();
     let ans = eval.request(Request::ReadFile { path }, span)?;
     let Answer::FileBytes(bytes) = ans else {
@@ -2140,42 +2262,14 @@ fn builtin_open<'a>(
         )));
     };
 
+    if bytes.len() > crate::MAX_BYTES {
+        return Err(Control::Error(budget_err(span, "file exceeds open byte limit", alloc)));
+    }
     if !raw_mode {
-        let sniff = blaze_sniff::sniff_file(path_for_sniff.as_str(), bytes.as_slice());
-        match sniff.label {
-            "JSON" | "Node manifest" | "TS config" | "Nix lock" => {
-                return from_json_bytes(bytes.as_slice(), span, alloc).map_err(Control::Error);
-            }
-            "JSONL" => {
-                return read_json_lines(bytes.as_slice(), usize::MAX, span, alloc).map_err(Control::Error);
-            }
-            "TOML" | "Cargo manifest" | "Cargo lock" | "uv lock" | "Blaze lock"
-            | "Clippy config" | "Rustfmt config" | "Python proj" | "Rust pin" => {
-                let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| {
-                    Control::Error(ShellError::new(
-                        ErrorKind::Format,
-                        span,
-                        "TOML file is not valid UTF-8",
-                        alloc,
-                    ))
-                })?;
-                return from_toml_str(text, span, alloc).map_err(Control::Error);
-            }
-            "CSV" | "TSV" => {
-                let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| {
-                    Control::Error(ShellError::new(
-                        ErrorKind::Format,
-                        span,
-                        "delimited file is not valid UTF-8",
-                        alloc,
-                    ))
-                })?;
-                let sep = if sniff.label == "TSV" { '\t' } else { ',' };
-                return Ok(Value::Table(parse_csv(text, false, sep, alloc)));
-            }
-            _ => {
-                let _ = &ext;
-            }
+        let parsed = parse_structured_file(path_for_sniff.as_str(), bytes.as_slice(), usize::MAX, span, alloc)
+            .map_err(Control::Error)?;
+        if let Some(value) = parsed {
+            return Ok(value);
         }
     }
 
@@ -2189,25 +2283,44 @@ fn builtin_open<'a>(
 /// TOML / `Cargo.toml` / `Cargo.lock`, CSV, TSV), used for zero-Tab live autocomplete in
 /// pipelines like `open Cargo.lock | .package.version`.
 pub fn parse_open_preview<'a>(path: &str, bytes: &[u8], alloc: Alloc<'a>) -> Option<Value<'a>> {
-    let span = Span::new(0, 0);
+    // Invalid or over-budget data has no completion preview. `open` reports the error.
+    match parse_structured_file(path, bytes, 64, Span::ZERO, alloc) {
+        Ok(value) => value,
+        Err(_) => None,
+    }
+}
+
+fn parse_structured_file<'a>(
+    path: &str,
+    bytes: &[u8],
+    lines: usize,
+    span: Span,
+    alloc: Alloc<'a>,
+) -> Result<Option<Value<'a>>, ShellError<'a>> {
+    if bytes.len() > crate::MAX_BYTES || path.len() > crate::MAX_BYTES {
+        return Err(budget_err(span, "file or path exceeds open byte limit", alloc));
+    }
     let sniff = blaze_sniff::sniff_file(path, bytes);
-    match sniff.label {
-        "JSON" | "Node manifest" | "TS config" | "Nix lock" => {
-            from_json_bytes(bytes, span, alloc).ok()
-        }
-        "JSONL" => read_json_lines(bytes, 64, span, alloc).ok(),
+    let value = match sniff.label {
+        "JSON" | "Node manifest" | "TS config" | "Nix lock" => from_json_bytes(bytes, span, alloc)?,
+        "JSONL" => read_json_lines(bytes, lines, span, alloc)?,
         "TOML" | "Cargo manifest" | "Cargo lock" | "uv lock" | "Blaze lock"
         | "Clippy config" | "Rustfmt config" | "Python proj" | "Rust pin" => {
-            let text = core::str::from_utf8(bytes).ok()?;
-            from_toml_str(text, span, alloc).ok()
+            let text = core::str::from_utf8(bytes).map_err(|_| {
+                ShellError::new(ErrorKind::Format, span, "TOML file is not valid UTF-8", alloc)
+            })?;
+            from_toml_str(text, span, alloc)?
         }
         "CSV" | "TSV" => {
-            let text = core::str::from_utf8(bytes).ok()?;
+            let text = core::str::from_utf8(bytes).map_err(|_| {
+                ShellError::new(ErrorKind::Format, span, "delimited file is not valid UTF-8", alloc)
+            })?;
             let sep = if sniff.label == "TSV" { '\t' } else { ',' };
-            Some(Value::Table(parse_csv(text, false, sep, alloc)))
+            Value::Table(parse_csv(text, false, sep, span, alloc)?)
         }
-        _ => None,
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
 }
 
 fn builtin_save<'a>(
@@ -2228,8 +2341,18 @@ fn builtin_save<'a>(
     let ext = ext_lowercase(path.as_str(), alloc);
 
     let bytes = match &input {
-        Value::Binary(b) => Scoped::new(Vec::from_slice(b.as_ref()), alloc),
-        Value::Output(o) => o.stdout_bytes(alloc),
+        Value::Binary(b) => {
+            if b.len() > crate::MAX_BYTES {
+                return Err(Control::Error(budget_err(span, "binary exceeds save byte limit", alloc)));
+            }
+            Scoped::new(Vec::from_slice(b.as_ref()), alloc)
+        }
+        Value::Output(o) => {
+            if !o.fits_capture() {
+                return Err(Control::Error(budget_err(span, "output exceeds save limit", alloc)));
+            }
+            o.stdout_bytes(alloc)
+        }
         Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
         | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
         | Value::Date(_) | Value::Range(_) | Value::List(_) | Value::Record(_)
@@ -2244,10 +2367,14 @@ fn builtin_save<'a>(
             } else {
                 to_text_string(&input, span, alloc).map_err(Control::Error)?
             };
+            if text.len() > crate::MAX_BYTES {
+                return Err(Control::Error(budget_err(span, "text exceeds save byte limit", alloc)));
+            }
             Scoped::new(Vec::from_slice(text.as_bytes()), alloc)
         }
     };
 
+    eval.charge_bytes(bytes.len(), span)?;
     let ans = eval.request(Request::WriteFile { path, bytes, append }, span)?;
     match ans {
         Answer::Ok => Ok(Value::Nothing),
@@ -2263,7 +2390,7 @@ fn builtin_save<'a>(
 }
 
 fn resolve_arg_path<'a>(
-    eval: &Evaluator<'a, '_>,
+    eval: &mut Evaluator<'a, '_>,
     val: &Value<'a>,
     span: Span,
 ) -> Result<Scoped<'a, String>, Control<'a>> {
@@ -2271,7 +2398,9 @@ fn resolve_arg_path<'a>(
     let raw = require_string(val, "path", span, alloc).map_err(Control::Error)?;
     let cwd = eval.state().cwd.as_ref();
     let home = eval.state().get_env("HOME");
-    Ok(resolve_path(cwd, raw.as_str(), home, alloc))
+    let path = resolve_path(cwd, raw.as_str(), home, alloc);
+    eval.charge_bytes(path.len(), span)?;
+    Ok(path)
 }
 
 fn builtin_cp<'a>(
@@ -2383,10 +2512,12 @@ fn builtin_sleep<'a>(
                 alloc,
             ))
         })?,
-        other => {
+        Value::Nothing | Value::Bool(_) | Value::Path { .. } | Value::Size(_) | Value::Date(_)
+        | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+        | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
             return Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, *vspan,
-                format_args!("`sleep` expects a duration, got {}", other.type_name()),
+                format_args!("`sleep` expects a duration, got {}", val.type_name()),
                 alloc,
             )));
         }
@@ -2411,9 +2542,13 @@ fn builtin_which<'a>(
     if args.pos.is_empty() {
         return Err(arity_err("which", "expected command name", span, alloc));
     }
+    eval.charge_cells(3, args.pos.len(), span)?;
     let mut table = Table::from_col_names(&["command", "path", "type"], alloc);
+    let mut remaining_bytes = crate::MAX_BYTES;
     for (v, s) in args.pos.iter() {
         let name = require_string(v, "command", *s, alloc).map_err(Control::Error)?;
+        remaining_bytes = remaining_bytes.checked_sub(name.len())
+            .ok_or_else(|| Control::Error(budget_err(*s, "which command names exceed byte limit", alloc)))?;
         if let Some(exp) = eval.state().aliases.get(name.as_str()) {
             let row = [
                 Value::string(name.as_str(), alloc),
@@ -2461,13 +2596,13 @@ fn builtin_ps<'a>(eval: &mut Evaluator<'a, '_>, span: Span) -> Result<Value<'a>,
             alloc,
         )));
     };
+    eval.charge_cells(6, procs.len(), span)?;
     let mut table = Table::from_col_names(&["pid", "ppid", "name", "status", "cpu", "mem"], alloc);
     table.set_col_display("name", crate::value::ColDisplay::Process);
     table.set_col_display("status", crate::value::ColDisplay::Status);
     table.set_col_display("cpu", crate::value::ColDisplay::Percent);
     table.set_col_display("mem", crate::value::ColDisplay::FileSize);
     for p in procs.iter() {
-        eval.charge(1, span)?;
         let row = [
             Value::Int(i64::from(p.pid)),
             Value::Int(i64::from(p.ppid)),
@@ -2601,7 +2736,7 @@ fn builtin_where<'a>(
                 eval.charge(1, span)?;
                 let rec = t.require_row(r, span).map_err(Control::Error)?;
                 if eval_where_pred(eval, &pred, Value::Record(rec.share()), span)? {
-                    out.push_record(&rec);
+                    out.try_push_record(&rec, span).map_err(Control::Error)?;
                 }
             }
             Ok(Value::Table(out))
@@ -2618,7 +2753,7 @@ fn builtin_where<'a>(
             Ok(Value::List(out))
         }
         Value::Range(range) => {
-            let items = range.collect_bounded(65_536, alloc).map_err(Control::Error)?;
+            let items = range.collect_bounded(crate::MAX_ITEMS, alloc).map_err(Control::Error)?;
             let mut out = PVec::new(alloc);
             for element in items.iter() {
                 eval.charge(1, span)?;
@@ -2629,7 +2764,10 @@ fn builtin_where<'a>(
             }
             Ok(Value::List(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`where` expects a table, list, or range, got {}", other.type_name()),
@@ -2652,6 +2790,7 @@ fn builtin_select<'a>(
     if all_ints {
         return match input {
             Value::Table(t) => {
+                eval.charge_cells(t.ncols(), args.pos.len(), span)?;
                 let mut out = t.empty_like();
                 for (v, s) in args.pos.iter() {
                     let idx = require_int(v, "index", *s, alloc).map_err(Control::Error)?;
@@ -2664,7 +2803,7 @@ fn builtin_select<'a>(
                         ))
                     })?;
                     let rec = t.require_row(index, *s).map_err(Control::Error)?;
-                    out.push_record(&rec);
+                    out.try_push_record(&rec, span).map_err(Control::Error)?;
                 }
                 Ok(Value::Table(out))
             }
@@ -2678,7 +2817,10 @@ fn builtin_select<'a>(
                 }
                 Ok(Value::List(out))
             }
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot select row indices from {}", other.type_name()),
@@ -2690,7 +2832,9 @@ fn builtin_select<'a>(
 
     let mut names = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
     for (v, s) in args.pos.iter() {
-        names.push(value_as_col_name(v, *s, alloc).map_err(Control::Error)?);
+        let name = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+        eval.charge_bytes(name.len(), *s)?;
+        names.push(name);
     }
     let mut name_refs = Scoped::new(Vec::with_capacity(names.len()), alloc);
     for n in names.iter() {
@@ -2721,6 +2865,9 @@ fn builtin_select<'a>(
         Value::Output(o) => {
             let mut out = Record::new(alloc);
             for &n in name_refs.iter() {
+                if out.contains_key(n) {
+                    continue;
+                }
                 let val = match n {
                     "stdout" => o.stdout_value(alloc),
                     "stderr" => o.stderr_value(alloc),
@@ -2740,6 +2887,7 @@ fn builtin_select<'a>(
             Ok(Value::Record(out))
         }
         Value::List(items) => {
+            eval.charge_cells(name_refs.len(), items.len(), span)?;
             let mut table = Table::from_col_names(name_refs.as_slice(), alloc);
             for element in items.iter() {
                 eval.charge(1, span)?;
@@ -2761,7 +2909,10 @@ fn builtin_select<'a>(
             }
             Ok(Value::Table(table))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`select` expects a table, record, or list, got {}", other.type_name()),
@@ -2784,7 +2935,11 @@ fn builtin_reject<'a>(
     if all_ints {
         let mut drops = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
         for (v, s) in args.pos.iter() {
-            drops.push(require_int(v, "index", *s, alloc).map_err(Control::Error)?);
+            let index = require_int(v, "index", *s, alloc).map_err(Control::Error)?;
+            // Unrepresentable indices cannot designate an existing row.
+            if let Ok(index) = usize::try_from(index) {
+                drops.push(index);
+            }
         }
         drops.sort_unstable();
         return match input {
@@ -2792,8 +2947,8 @@ fn builtin_reject<'a>(
                 let mut out = t.empty_like();
                 for r in 0..t.nrows() {
                     eval.charge(1, span)?;
-                    if drops.binary_search(&(r as i64)).is_err() {
-                        out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                    if drops.binary_search(&r).is_err() {
+                        out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
                     }
                 }
                 Ok(Value::Table(out))
@@ -2802,13 +2957,16 @@ fn builtin_reject<'a>(
                 let mut out = PVec::new(alloc);
                 for (i, element) in items.iter().enumerate() {
                     eval.charge(1, span)?;
-                    if drops.binary_search(&(i as i64)).is_err() {
+                    if drops.binary_search(&i).is_err() {
                         out.push(element.share());
                     }
                 }
                 Ok(Value::List(out))
             }
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot reject row indices from {}", other.type_name()),
@@ -2820,39 +2978,47 @@ fn builtin_reject<'a>(
 
     let mut names = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
     for (v, s) in args.pos.iter() {
-        names.push(value_as_col_name(v, *s, alloc).map_err(Control::Error)?);
+        let name = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+        eval.charge_bytes(name.len(), *s)?;
+        names.push(name);
     }
     let mut name_refs = Scoped::new(Vec::with_capacity(names.len()), alloc);
     for n in names.iter() {
         name_refs.push(n.as_str());
     }
 
+    name_refs.sort_unstable();
+    let project = |rec: &Record<'a>| {
+        let mut out = Record::new(alloc);
+        for (key, value) in rec.keys.iter().zip(rec.values.iter()) {
+            if name_refs.binary_search(&key.as_ref()).is_err() {
+                out.insert(key.share(), value.share());
+            }
+        }
+        out
+    };
     match input {
         Value::Table(t) => Ok(Value::Table(t.reject_columns(name_refs.as_slice()))),
-        Value::Record(mut rec) => {
-            for &n in name_refs.iter() {
-                rec = rec.without(n);
-            }
-            Ok(Value::Record(rec))
-        }
+        Value::Record(rec) => Ok(Value::Record(project(&rec))),
         Value::List(items) => {
             let mut out = PVec::new(alloc);
             for element in items.iter() {
                 eval.charge(1, span)?;
                 match element {
-                    Value::Record(r) => {
-                        let mut nr = r.share();
-                        for &n in name_refs.iter() {
-                            nr = nr.without(n);
-                        }
-                        out.push(Value::Record(nr));
-                    }
-                    other => out.push(other.share()),
+                    Value::Record(r) => out.push(Value::Record(project(r))),
+                    other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                        | Value::List(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+                        | Value::Error(_)) => out.push(other.share()),
                 }
             }
             Ok(Value::List(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`reject` expects a table, record, or list, got {}", other.type_name()),
@@ -2894,6 +3060,7 @@ fn builtin_get<'a>(
                         if seg.is_empty() {
                             continue;
                         }
+                        eval.charge(1, *s)?;
                         let (clean, seg_opt) = match seg.strip_suffix('?') {
                             Some(s) => (s, true),
                             None => (seg, false),
@@ -2909,24 +3076,20 @@ fn builtin_get<'a>(
                 }
             }
             Value::Int(idx) => {
-                if *idx < 0 {
-                    if optional {
-                        cur = Value::Nothing;
-                    } else {
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::IndexOutOfBounds,
-                            *s,
-                            "negative index in `get`",
-                            alloc,
-                        )));
-                    }
-                } else {
-                    let member = PathMember::Index { index: *idx as usize, optional };
+                if let Ok(index) = usize::try_from(*idx) {
+                    let member = PathMember::Index { index, optional };
                     cur = cur.follow_member(&member, *s, alloc).map_err(Control::Error)?;
+                } else if optional {
+                    cur = Value::Nothing;
+                } else {
+                    return Err(Control::Error(ShellError::new(
+                        ErrorKind::IndexOutOfBounds, *s, "index out of bounds in `get`", alloc,
+                    )));
                 }
             }
             Value::CellPath(path) => {
                 for m in path.iter() {
+                    eval.charge(1, *s)?;
                     let m = match m {
                         PathMember::Field { name, optional: mo } => {
                             PathMember::Field { name: name.share(), optional: *mo || optional }
@@ -2938,7 +3101,10 @@ fn builtin_get<'a>(
                     cur = cur.follow_member(&m, *s, alloc).map_err(Control::Error)?;
                 }
             }
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
+                | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+                | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+                | Value::Table(_) | Value::Closure(_) | Value::Error(_)) => {
                 return Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, *s,
                     format_args!("`get` expects a field, index, or cell-path, got {}", other.type_name()),
@@ -2950,12 +3116,10 @@ fn builtin_get<'a>(
     Ok(cur)
 }
 
-fn compare_values_for_sort<'a>(a: &Value<'a>, b: &Value<'a>, ignore_case: bool, alloc: Alloc<'a>) -> Ordering {
+fn compare_values_for_sort<'a>(a: &Value<'a>, b: &Value<'a>, ignore_case: bool, _alloc: Alloc<'a>) -> Ordering {
     if ignore_case {
         if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
-            let la = str_to_lowercase(sa, alloc);
-            let lb = str_to_lowercase(sb, alloc);
-            return la.as_str().cmp(lb.as_str());
+            return sa.chars().flat_map(char::to_lowercase).cmp(sb.chars().flat_map(char::to_lowercase));
         }
     }
     if let (Value::Float(fa), Value::Float(fb)) = (a, b) {
@@ -3011,6 +3175,7 @@ fn builtin_sort_by<'a>(
                 return Err(arity_err("sort-by", "expected column name (`col` or `-col`) or closure for table", span, alloc));
             }
             let n = t.nrows();
+            check_collection_size(n, span, alloc)?;
             let mut keys: Scoped<'a, Vec<(usize, Scoped<'a, Vec<Value<'a>>>)>> = Scoped::new(Vec::with_capacity(n), alloc);
             let mut col_dirs: Scoped<'a, Vec<bool>> = Scoped::new(Vec::new(), alloc);
             let mut first_sort_col: Option<(usize, bool)> = None;
@@ -3029,6 +3194,7 @@ fn builtin_sort_by<'a>(
                 let mut col_specs: Scoped<'a, Vec<(usize, bool)>> = Scoped::new(Vec::new(), alloc);
                 for (v, s) in args.pos.iter() {
                     let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+                    eval.charge_bytes(cname.len(), *s)?;
                     let (raw_col, col_desc) = match cname.as_str().strip_prefix('-') {
                         Some(stripped) if !stripped.is_empty() => (stripped, !reverse),
                         Some(_) | None => (cname.as_str(), reverse),
@@ -3045,6 +3211,7 @@ fn builtin_sort_by<'a>(
                 for &(ci, desc) in desc_flag_cols.iter() {
                     col_specs.push((ci, desc));
                 }
+                eval.charge_cells(col_specs.len(), n, span)?;
                 first_sort_col = col_specs.first().copied();
                 for &(_, desc) in col_specs.iter() {
                     col_dirs.push(desc);
@@ -3074,12 +3241,13 @@ fn builtin_sort_by<'a>(
             out.initial_sort = first_sort_col;
             for (r, _) in keys.iter() {
                 eval.charge(1, span)?;
-                out.push_record(&t.require_row(*r, span).map_err(Control::Error)?);
+                out.try_push_record(&t.require_row(*r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
         Value::List(items) => {
             let n = items.len();
+            check_collection_size(n, span, alloc)?;
             let mut keyed: Scoped<'a, Vec<(usize, Value<'a>)>> = Scoped::new(Vec::with_capacity(n), alloc);
             if args.pos.is_empty() {
                 for (i, element) in items.iter().enumerate() {
@@ -3123,7 +3291,10 @@ fn builtin_sort_by<'a>(
             }
             Ok(Value::List(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`sort-by` expects a table or list, got {}", other.type_name()),
@@ -3143,7 +3314,7 @@ fn builtin_reverse<'a>(
             let mut out = t.empty_like();
             for r in (0..t.nrows()).rev() {
                 eval.charge(1, span)?;
-                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
@@ -3157,6 +3328,7 @@ fn builtin_reverse<'a>(
             Ok(Value::List(out))
         }
         Value::String(s) => {
+            eval.charge_bytes(s.len(), span)?;
             let mut out = String::with_capacity(s.len());
             for ch in s.as_ref().chars().rev() {
                 out.push(ch);
@@ -3165,7 +3337,10 @@ fn builtin_reverse<'a>(
             out.free();
             Ok(reversed)
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`reverse` expects a table, list, or string, got {}", other.type_name()),
@@ -3205,6 +3380,7 @@ fn take_range_n<'a>(
                 break;
             }
         }
+        check_collection_size(out.len().saturating_add(1), span, alloc)?;
         eval.charge(1, span)?;
         out.push(Value::Int(cur));
         match cur.checked_add(range.step) {
@@ -3269,7 +3445,10 @@ fn builtin_first<'a>(
                 alloc,
             ))),
         },
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Output(_) | Value::Record(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`first` expects a table, list, or range, got {}", other.type_name()),
@@ -3291,7 +3470,7 @@ fn take_n<'a>(
             let mut out = t.empty_like();
             for r in 0..count {
                 eval.charge(1, span)?;
-                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
@@ -3307,13 +3486,18 @@ fn take_n<'a>(
         Value::Range(r) => Ok(Value::List(take_range_n(eval, r, n, span)?)),
         Value::Binary(b) => {
             let count = n.min(b.len());
+            eval.charge_bytes(count, span)?;
             Ok(Value::binary(&b.as_ref()[..count], alloc))
         }
         Value::String(s) => {
             let end = s.char_indices().nth(n).map_or(s.len(), |(offset, _)| offset);
+            eval.charge_bytes(end, span)?;
             Ok(Value::string(&s[..end], alloc))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Output(_) | Value::Record(_) | Value::Closure(_) | Value::CellPath(_)
+            | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`take` expects a table, list, or range, got {}", other.type_name()),
@@ -3338,7 +3522,7 @@ fn builtin_last<'a>(
                 let mut out = t.empty_like();
                 for r in start..t.nrows() {
                     eval.charge(1, span)?;
-                    out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                    out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
                 }
                 Ok(Value::Table(out))
             }
@@ -3352,7 +3536,10 @@ fn builtin_last<'a>(
                 }
                 Ok(Value::List(out))
             }
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("`last` expects a table or list, got {}", other.type_name()),
@@ -3382,7 +3569,10 @@ fn builtin_last<'a>(
                 alloc,
             ))),
         },
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`last` expects a table or list, got {}", other.type_name()),
@@ -3409,7 +3599,7 @@ fn builtin_skip<'a>(
             let mut out = t.empty_like();
             for r in n.min(t.nrows())..t.nrows() {
                 eval.charge(1, span)?;
-                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
@@ -3433,7 +3623,10 @@ fn builtin_skip<'a>(
             }
             Ok(Value::Range(r))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`skip` expects a table, list, or range, got {}", other.type_name()),
@@ -3556,7 +3749,9 @@ fn count_values<'a>(
                 while let Some(i) = candidate {
                     eval.charge(1, span)?;
                     if seen[i].value == value {
-                        seen[i].count += 1;
+                        seen[i].count = seen[i].count.checked_add(1).ok_or_else(|| {
+                            Control::Error(ShellError::new(ErrorKind::Overflow, span, "count exceeds i64", alloc))
+                        })?;
                         return Ok(());
                     }
                     candidate = seen[i].next;
@@ -3567,6 +3762,7 @@ fn count_values<'a>(
                 let _ = chains.insert(key, (index, index));
             }
         }
+        check_collection_size(seen.len().saturating_add(1), span, alloc)?;
         seen.push(CountedValue { value, count: 1, next: None });
         Ok(())
     };
@@ -3581,7 +3777,10 @@ fn count_values<'a>(
                 add(Value::Record(table.require_row(row, span).map_err(Control::Error)?))?;
             }
         }
-        other => return Err(Control::Error(ShellError::formatted(
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => return Err(Control::Error(ShellError::formatted(
             ErrorKind::Type, span, format_args!("`uniq` expects a list or table, got {}", other.type_name()), alloc,
         ))),
     }
@@ -3596,6 +3795,7 @@ fn builtin_uniq<'a>(
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let seen = count_values(eval, &input, span)?;
     if args.has_flag("count", "c") {
+        eval.charge_cells(2, seen.len(), span)?;
         let mut table = Table::from_col_names(&["value", "count"], alloc);
         for entry in seen.iter() {
             table.push_row_values(&[entry.value.share(), Value::Int(entry.count)]);
@@ -3607,7 +3807,7 @@ fn builtin_uniq<'a>(
             let Value::Record(row) = &entry.value else {
                 return Err(type_err("expected a record in table output", span, alloc));
             };
-            out.push_record(row);
+            out.try_push_record(row, span).map_err(Control::Error)?;
         }
         Ok(Value::Table(out))
     } else {
@@ -3639,13 +3839,18 @@ fn builtin_length<'a>(
     } else {
         input
     };
+    let length = |n: usize| {
+        i64::try_from(n).map(Value::Int).map_err(|_| {
+            Control::Error(ShellError::new(ErrorKind::Overflow, span, "length exceeds i64", alloc))
+        })
+    };
     match input {
-        Value::Table(t) => Ok(Value::Int(t.nrows() as i64)),
-        Value::List(l) => Ok(Value::Int(l.len() as i64)),
-        Value::Record(r) => Ok(Value::Int(r.len() as i64)),
-        Value::String(s) => Ok(Value::Int(s.as_ref().chars().count() as i64)),
-        Value::Binary(b) => Ok(Value::Int(b.len() as i64)),
-        Value::Output(o) => Ok(Value::Int(o.stdout_len() as i64)),
+        Value::Table(t) => length(t.nrows()),
+        Value::List(l) => length(l.len()),
+        Value::Record(r) => length(r.len()),
+        Value::String(s) => length(s.as_ref().chars().count()),
+        Value::Binary(b) => length(b.len()),
+        Value::Output(o) => length(o.stdout_len()),
         Value::Range(r) => {
             let Some(end) = r.end else {
                 return Err(Control::Error(ShellError::new(
@@ -3667,13 +3872,13 @@ fn builtin_length<'a>(
                 if (r.inclusive && r.start > end) || (!r.inclusive && r.start >= end) {
                     0
                 } else {
-                    let span_len = (end as i128) - (r.start as i128) + if r.inclusive { 0 } else { -1 };
+                    let span_len = i128::from(end) - i128::from(r.start) + if r.inclusive { 0 } else { -1 };
                     span_len / i128::from(r.step) + 1
                 }
             } else if (r.inclusive && r.start < end) || (!r.inclusive && r.start <= end) {
                 0
             } else {
-                let span_len = (r.start as i128) - (end as i128) + if r.inclusive { 0 } else { -1 };
+                let span_len = i128::from(r.start) - i128::from(end) + if r.inclusive { 0 } else { -1 };
                 span_len / -i128::from(r.step) + 1
             };
             i64::try_from(count).map(Value::Int).map_err(|_| {
@@ -3681,7 +3886,9 @@ fn builtin_length<'a>(
             })
         }
         Value::Nothing => Ok(Value::Int(0)),
-        other => {
+        other @ (Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Path { .. }
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("cannot take `length` of {}", other.type_name()),
@@ -3712,6 +3919,7 @@ fn builtin_compact<'a>(
             let mut col_idxs = Scoped::new(Vec::new(), alloc);
             for (v, s) in args.pos.iter() {
                 let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+                eval.charge_bytes(cname.len(), *s)?;
                 let Some(ci) = t.col_index(cname.as_str()) else {
                     return Err(Control::Error(ShellError::formatted(
                         ErrorKind::MissingColumn, *s,
@@ -3721,6 +3929,8 @@ fn builtin_compact<'a>(
                 };
                 col_idxs.push(ci);
             }
+            let width = if col_idxs.is_empty() { t.ncols() } else { col_idxs.len() };
+            eval.charge_cells(width, t.nrows(), span)?;
             let mut out = t.empty_like();
             for r in 0..t.nrows() {
                 eval.charge(1, span)?;
@@ -3730,12 +3940,15 @@ fn builtin_compact<'a>(
                     col_idxs.iter().all(|&c| !matches!(t.cell(r, c), Some(Value::Nothing)))
                 };
                 if keep {
-                    out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                    out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
                 }
             }
             Ok(Value::Table(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`compact` expects a list or table, got {}", other.type_name()),
@@ -3749,16 +3962,22 @@ fn flatten_list_into<'a>(
     eval: &mut Evaluator<'a, '_>,
     items: &PVec<'a, Value<'a>>,
     recursive: bool,
+    depth: usize,
     out: &mut PVec<'a, Value<'a>>,
     span: Span,
 ) -> Result<(), Control<'a>> {
+    let child_depth = depth.checked_sub(1).ok_or_else(|| {
+        Control::Error(ShellError::new(ErrorKind::Budget, span, "flatten nesting limit exceeded", eval.alloc()))
+    })?;
+    let alloc = eval.alloc();
     for element in items.iter() {
         eval.charge(1, span)?;
         match element {
             Value::List(inner) => {
                 if recursive {
-                    flatten_list_into(eval, inner, true, out, span)?;
+                    flatten_list_into(eval, inner, true, child_depth, out, span)?;
                 } else {
+                    check_collection_size(out.len().saturating_add(inner.len()), span, alloc)?;
                     for element in inner.iter() {
                         eval.charge(1, span)?;
                         out.push(element.share());
@@ -3766,12 +3985,19 @@ fn flatten_list_into<'a>(
                 }
             }
             Value::Table(t) => {
+                check_collection_size(out.len().saturating_add(t.nrows()), span, alloc)?;
                 for r in 0..t.nrows() {
                     eval.charge(1, span)?;
                     out.push(Value::Record(t.require_row(r, span).map_err(Control::Error)?));
                 }
             }
-            other => out.push(other.share()),
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
+                check_collection_size(out.len().saturating_add(1), span, alloc)?;
+                out.push(other.share());
+            }
         }
     }
     Ok(())
@@ -3788,7 +4014,7 @@ fn builtin_flatten<'a>(
     match input {
         Value::List(items) => {
             let mut out = PVec::new(alloc);
-            flatten_list_into(eval, &items, all, &mut out, span)?;
+            flatten_list_into(eval, &items, all, crate::MAX_DEPTH, &mut out, span)?;
             if let Some(table) = Table::try_from_list(&out, alloc) {
                 Ok(Value::Table(table))
             } else {
@@ -3802,6 +4028,7 @@ fn builtin_flatten<'a>(
             let mut cur = t;
             for (v, s) in args.pos.iter() {
                 let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+                eval.charge_bytes(cname.len(), *s)?;
                 let Some(ci) = cur.col_index(cname.as_str()) else {
                     return Err(Control::Error(ShellError::formatted(
                         ErrorKind::MissingColumn, *s,
@@ -3809,32 +4036,45 @@ fn builtin_flatten<'a>(
                         alloc,
                     )));
                 };
+                eval.charge_cells(cur.ncols(), cur.nrows().max(1), span)?;
                 let mut next = Table::new(cur.columns.share(), alloc);
                 for r in 0..cur.nrows() {
                     eval.charge(1, span)?;
                     let rec = cur.require_row(r, span).map_err(Control::Error)?;
                     match cur.cell(r, ci).ok_or_else(|| type_err("missing table cell", span, alloc))? {
                         Value::List(inner) => {
+                            eval.charge_cells(cur.ncols(), inner.len(), span)?;
+                            let key = cur.columns.get(ci).ok_or_else(|| type_err("missing table column", span, alloc))?;
                             for element in inner.iter() {
                                 eval.charge(1, span)?;
                                 let mut expanded = rec.share();
-                                expanded.insert_str(cname.as_str(), element.share());
-                                next.push_record(&expanded);
+                                expanded.insert(key.share(), element.share());
+                                next.try_push_record(&expanded, span).map_err(Control::Error)?;
                             }
                         }
                         Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
                         | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
                         | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
                         | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
-                        | Value::Error(_) => next.push_record(&rec),
+                        | Value::Error(_) => next.try_push_record(&rec, span).map_err(Control::Error)?,
                     }
                 }
                 cur = next;
             }
             Ok(Value::Table(cur))
         }
-        other => Ok(other),
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => Ok(other),
     }
+}
+
+fn check_collection_size<'a>(count: usize, span: Span, alloc: Alloc<'a>) -> Result<(), Control<'a>> {
+    if count > crate::MAX_ITEMS {
+        return Err(Control::Error(budget_err(span, "collection exceeds element budget", alloc)));
+    }
+    Ok(())
 }
 
 fn builtin_enumerate<'a>(
@@ -3846,28 +4086,34 @@ fn builtin_enumerate<'a>(
     let mut table = Table::from_col_names(&["index", "item"], alloc);
     match input {
         Value::List(items) => {
+            eval.charge_cells(2, items.len(), span)?;
             for (i, element) in items.iter().enumerate() {
-                eval.charge(1, span)?;
-                table.push_row_values(&[Value::Int(i as i64), element.share()]);
+                let index = i64::try_from(i).map_err(|_| list_index_err(span, alloc))?;
+                table.push_row_values(&[Value::Int(index), element.share()]);
             }
             Ok(Value::Table(table))
         }
         Value::Table(t) => {
+            eval.charge_cells(t.ncols().saturating_add(2), t.nrows(), span)?;
             for r in 0..t.nrows() {
-                eval.charge(1, span)?;
-                table.push_row_values(&[Value::Int(r as i64), Value::Record(t.require_row(r, span).map_err(Control::Error)?)]);
+                let index = i64::try_from(r).map_err(|_| list_index_err(span, alloc))?;
+                table.push_row_values(&[Value::Int(index), Value::Record(t.require_row(r, span).map_err(Control::Error)?)]);
             }
             Ok(Value::Table(table))
         }
         Value::Range(r) => {
-            let items = r.collect_bounded(65_536, alloc).map_err(Control::Error)?;
+            let items = r.collect_bounded(crate::MAX_ITEMS / 2, alloc).map_err(Control::Error)?;
+            eval.charge_cells(2, items.len(), span)?;
             for (i, element) in items.iter().enumerate() {
-                eval.charge(1, span)?;
-                table.push_row_values(&[Value::Int(i as i64), element.share()]);
+                let index = i64::try_from(i).map_err(|_| list_index_err(span, alloc))?;
+                table.push_row_values(&[Value::Int(index), element.share()]);
             }
             Ok(Value::Table(table))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`enumerate` expects a list, table, or range, got {}", other.type_name()),
@@ -3883,24 +4129,28 @@ fn builtin_transpose<'a>(
     input: Value<'a>,
     span: Span,
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
+    check_collection_size(args.pos.len(), span, alloc)?;
     let mut custom_names = Scoped::new(Vec::with_capacity(args.pos.len()), alloc);
     for (v, s) in args.pos.iter() {
-        custom_names.push(value_as_col_name(v, *s, alloc).map_err(Control::Error)?);
+        let name = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+        eval.charge_bytes(name.len(), *s)?;
+        custom_names.push(name);
     }
 
     match input {
         Value::Record(rec) => {
+            eval.charge_cells(2, rec.len(), span)?;
             let c0 = custom_names.first().map(|s| s.as_str()).unwrap_or("column0");
             let c1 = custom_names.get(1).map(|s| s.as_str()).unwrap_or("column1");
             let mut table = Table::from_col_names(&[c0, c1], alloc);
-            for (k, v) in rec.iter() {
-                eval.charge(1, span)?;
-                table.push_row_values(&[Value::string(k, alloc), v.share()]);
+            for (k, v) in rec.keys.iter().zip(rec.values.iter()) {
+                table.push_row_values(&[Value::String(k.share()), v.share()]);
             }
             Ok(Value::Table(table))
         }
         Value::Table(t) => {
-            let total_cols = 1 + t.nrows();
+            let total_cols = t.nrows().saturating_add(1);
+            eval.charge_cells(total_cols, t.ncols().max(1), span)?;
             let mut headers = PVec::new(alloc);
             for i in 0..total_cols {
                 if let Some(custom) = custom_names.get(i) {
@@ -3913,7 +4163,6 @@ fn builtin_transpose<'a>(
             }
             let mut out = Table::new(headers, alloc);
             for (c, element) in t.columns.iter().enumerate() {
-                eval.charge(1, span)?;
                 let mut row = Scoped::new(Vec::with_capacity(total_cols), alloc);
                 row.push(Value::String(element.share()));
                 for r in 0..t.nrows() {
@@ -3923,7 +4172,10 @@ fn builtin_transpose<'a>(
             }
             Ok(Value::Table(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`transpose` expects a table or record, got {}", other.type_name()),
@@ -3943,14 +4195,15 @@ fn builtin_headers<'a>(
             if t.nrows() == 0 {
                 return Ok(Value::Table(t));
             }
+            eval.charge_cells(t.ncols().max(1), t.nrows(), span)?;
             let mut headers = PVec::new(alloc);
             for c in 0..t.ncols() {
                 let h = t.cell(0, c).ok_or_else(|| type_err("missing table cell", span, alloc))?.to_display_string(alloc);
+                eval.charge_bytes(h.len(), span)?;
                 headers.push(Rc::from_str_in(h.as_str(), alloc));
             }
             let mut out = Table::new(headers, alloc);
             for r in 1..t.nrows() {
-                eval.charge(1, span)?;
                 let mut row = Scoped::new(Vec::with_capacity(t.ncols()), alloc);
                 for c in 0..t.ncols() {
                     row.push(t.cell(r, c).ok_or_else(|| type_err("missing table cell", span, alloc))?.share());
@@ -3966,19 +4219,22 @@ fn builtin_headers<'a>(
             let Some(Value::List(first_row)) = rows.first() else {
                 return Err(type_err("`headers` on a list expects a list of lists", span, alloc));
             };
+            // A single wide header would otherwise pad every short row to its width.
+            eval.charge_cells(first_row.len().max(1), rows.len(), span)?;
             let mut headers = PVec::new(alloc);
             for element in first_row.iter() {
                 let h = element.to_display_string(alloc);
+                eval.charge_bytes(h.len(), span)?;
                 headers.push(Rc::from_str_in(h.as_str(), alloc));
             }
             let mut out = Table::new(headers, alloc);
             for element in rows.iter().skip(1) {
-                eval.charge(1, span)?;
                 let Value::List(cells) = element else {
                     return Err(type_err("`headers` expects all rows to be lists", span, alloc));
                 };
-                let mut vals = Vec::with_capacity(cells.len());
-                for element in cells.iter() {
+                let width = cells.len().min(first_row.len());
+                let mut vals = Vec::with_capacity(width);
+                for element in cells.iter().take(width) {
                     vals.push(element.share());
                 }
                 out.push_row_values(vals.as_slice());
@@ -3986,7 +4242,10 @@ fn builtin_headers<'a>(
             }
             Ok(Value::Table(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`headers` expects a table or list of lists, got {}", other.type_name()),
@@ -4024,7 +4283,10 @@ fn builtin_columns<'a>(
             }
             Ok(Value::List(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::List(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`columns` expects a table or record, got {}", other.type_name()),
@@ -4049,7 +4311,10 @@ fn builtin_values<'a>(
             }
             Ok(Value::List(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`values` expects a record or table, got {}", other.type_name()),
@@ -4071,6 +4336,7 @@ fn builtin_append<'a>(
     };
     match (input, rhs) {
         (Value::List(mut items), Value::List(more)) => {
+            check_collection_size(items.len().saturating_add(more.len()), span, alloc)?;
             for element in more.iter() {
                 eval.charge(1, span)?;
                 items.push(element.share());
@@ -4078,17 +4344,19 @@ fn builtin_append<'a>(
             Ok(Value::List(items))
         }
         (Value::List(mut items), other) => {
+            check_collection_size(items.len().saturating_add(1), span, alloc)?;
             items.push(other.share());
             Ok(Value::List(items))
         }
         (Value::Table(mut t), Value::Record(r)) => {
-            t.push_record(r);
+            t.try_push_record(r, span).map_err(Control::Error)?;
             Ok(Value::Table(t))
         }
         (Value::Table(mut t), Value::Table(other)) => {
             for r in 0..other.nrows() {
                 eval.charge(1, span)?;
-                t.push_record(&other.require_row(r, span).map_err(Control::Error)?);
+                t.try_push_record(&other.require_row(r, span).map_err(Control::Error)?, span)
+                    .map_err(Control::Error)?;
             }
             Ok(Value::Table(t))
         }
@@ -4096,7 +4364,9 @@ fn builtin_append<'a>(
             let mut out = PVec::new(alloc);
             out.push(lhs);
             if let Value::List(more) = rhs {
+                check_collection_size(more.len().saturating_add(1), span, alloc)?;
                 for element in more.iter() {
+                    eval.charge(1, span)?;
                     out.push(element.share());
                 }
             } else {
@@ -4119,6 +4389,7 @@ fn builtin_prepend<'a>(
     };
     match (lhs, input) {
         (Value::List(front), Value::List(back)) => {
+            check_collection_size(front.len().saturating_add(back.len()), span, alloc)?;
             let mut out = front.share();
             for element in back.iter() {
                 eval.charge(1, span)?;
@@ -4127,6 +4398,7 @@ fn builtin_prepend<'a>(
             Ok(Value::List(out))
         }
         (val, Value::List(back)) => {
+            check_collection_size(back.len().saturating_add(1), span, alloc)?;
             let mut out = PVec::new(alloc);
             out.push(val.share());
             for element in back.iter() {
@@ -4136,11 +4408,13 @@ fn builtin_prepend<'a>(
             Ok(Value::List(out))
         }
         (Value::Record(r), Value::Table(back)) => {
+            check_collection_size(back.ncols(), span, alloc)?;
             let mut out = Table::new(back.columns.share(), alloc);
-            out.push_record(r);
+            out.try_push_record(r, span).map_err(Control::Error)?;
             for i in 0..back.nrows() {
                 eval.charge(1, span)?;
-                out.push_record(&back.require_row(i, span).map_err(Control::Error)?);
+                out.try_push_record(&back.require_row(i, span).map_err(Control::Error)?, span)
+                    .map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
@@ -4148,7 +4422,8 @@ fn builtin_prepend<'a>(
             let mut out = front.share();
             for i in 0..back.nrows() {
                 eval.charge(1, span)?;
-                out.push_record(&back.require_row(i, span).map_err(Control::Error)?);
+                out.try_push_record(&back.require_row(i, span).map_err(Control::Error)?, span)
+                    .map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
@@ -4168,17 +4443,23 @@ fn iter_to_pvec<'a>(
 ) -> Result<PVec<'a, Value<'a>>, Control<'a>> {
     let alloc = eval.alloc();
     match v {
-        Value::List(l) => Ok(l),
+        Value::List(l) => {
+            check_collection_size(l.len(), span, alloc)?;
+            Ok(l)
+        }
         Value::Table(t) => {
+            eval.charge_cells(t.ncols().max(1), t.nrows(), span)?;
             let mut out = PVec::new(alloc);
             for r in 0..t.nrows() {
-                eval.charge(1, span)?;
                 out.push(Value::Record(t.require_row(r, span).map_err(Control::Error)?));
             }
             Ok(out)
         }
-        Value::Range(r) => r.collect_bounded(65_536, alloc).map_err(Control::Error),
-        other => {
+        Value::Range(r) => r.collect_bounded(crate::MAX_ITEMS, alloc).map_err(Control::Error),
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("expected a list, table, or range, got {}", other.type_name()),
@@ -4224,10 +4505,13 @@ fn builtin_each<'a>(
     let closure = require_closure(cval, "each", *cspan, alloc).map_err(Control::Error)?;
     let items = iter_to_pvec(eval, input, span)?;
     let mut out = PVec::new(alloc);
+    let mut remaining = crate::MAX_BYTES;
     for element in items.iter() {
         eval.charge(1, span)?;
         let item = element.share();
         let res = eval.invoke_closure(&closure, core::slice::from_ref(&item), item.share(), span)?;
+        remaining = remaining.checked_sub(res.structure_bytes(span, alloc).map_err(Control::Error)?)
+            .ok_or_else(|| Control::Error(budget_err(span, "each results exceed byte budget", alloc)))?;
         out.push(res);
     }
     if let Some(table) = Table::try_from_list(&out, alloc) {
@@ -4257,12 +4541,16 @@ fn builtin_filter<'a>(
                 let rv = Value::Record(rec.share());
                 let res = eval.invoke_closure(&closure, core::slice::from_ref(&rv), rv.share(), span)?;
                 if res.is_truthy() {
-                    out.push_record(&rec);
+                    out.try_push_record(&rec, span).map_err(Control::Error)?;
                 }
             }
             Ok(Value::Table(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Closure(_) | Value::CellPath(_)
+            | Value::Error(_)) => {
             let items = iter_to_pvec(eval, other, span)?;
             let mut out = PVec::new(alloc);
             for element in items.iter() {
@@ -4325,6 +4613,7 @@ fn builtin_group_by<'a>(
             let Some((arg, aspan)) = args.pos.first() else {
                 return Err(arity_err("group-by", "expected column name or closure", span, alloc));
             };
+            eval.charge_cells(t.ncols().max(1), t.nrows(), span)?;
             let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
             let mut groups: Scoped<'a, Vec<(ARc<'a, str>, Table<'a>)>> = Scoped::new(Vec::new(), alloc);
             let col_idx = if matches!(arg, Value::Closure(_)) {
@@ -4352,11 +4641,12 @@ fn builtin_group_by<'a>(
                     Value::Nothing
                 };
                 let key_str = key_val.to_display_string(alloc);
+                eval.charge_bytes(key_str.len(), span)?;
                 if let Some(&pos) = positions.get(key_str.as_str()) {
-                    groups[pos].1.push_record(&rec);
+                    groups[pos].1.try_push_record(&rec, span).map_err(Control::Error)?;
                 } else {
                     let mut gt = Table::new(t.columns.share(), alloc);
-                    gt.push_record(&rec);
+                    gt.try_push_record(&rec, span).map_err(Control::Error)?;
                     let key = Rc::from_str_in(key_str.as_str(), alloc);
                     positions.insert(key.share(), groups.len());
                     groups.push((key, gt));
@@ -4372,6 +4662,7 @@ fn builtin_group_by<'a>(
         Value::List(items) => {
             let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
             let mut groups: Scoped<'a, Vec<(ARc<'a, str>, PVec<'a, Value<'a>>)>> = Scoped::new(Vec::new(), alloc);
+            check_collection_size(items.len(), span, alloc)?;
             for element in items.iter() {
                 eval.charge(1, span)?;
                 let item = element.share();
@@ -4382,6 +4673,7 @@ fn builtin_group_by<'a>(
                     }
                     Some((v, s)) => {
                         let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
+                        eval.charge_bytes(cname.len(), *s)?;
                         let member = PathMember::Field {
                             name: Rc::from_str_in(cname.as_str(), alloc),
                             optional: false,
@@ -4390,6 +4682,7 @@ fn builtin_group_by<'a>(
                     }
                 };
                 let key_str = key_val.to_display_string(alloc);
+                eval.charge_bytes(key_str.len(), span)?;
                 if let Some(&pos) = positions.get(key_str.as_str()) {
                     groups[pos].1.push(item);
                 } else {
@@ -4407,7 +4700,10 @@ fn builtin_group_by<'a>(
             }
             Ok(Value::Record(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`group-by` expects a table or list, got {}", other.type_name()),
@@ -4445,6 +4741,9 @@ fn builtin_insert_update_upsert<'a>(
 
     match input {
         Value::Record(mut rec) => {
+            if !rec.contains_key(cname.as_str()) {
+                check_collection_size(rec.len().saturating_add(1), span, alloc)?;
+            }
             if mode == UpsertMode::Update && !rec.contains_key(cname.as_str()) {
                 return Err(Control::Error(ShellError::formatted(
                     ErrorKind::MissingColumn, args.pos[0].1,
@@ -4464,6 +4763,8 @@ fn builtin_insert_update_upsert<'a>(
         }
         Value::Table(mut t) => {
             let existing = t.col_index(cname.as_str());
+            let width = if existing.is_some() { t.ncols() } else { t.ncols().saturating_add(1) };
+            check_collection_size(width.saturating_mul(t.nrows().max(1)), span, alloc)?;
             if mode == UpsertMode::Update && existing.is_none() {
                 return Err(Control::Error(ShellError::formatted(
                     ErrorKind::MissingColumn, args.pos[0].1,
@@ -4494,7 +4795,10 @@ fn builtin_insert_update_upsert<'a>(
             }
             Ok(Value::Table(t))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`{cmd}` expects a record or table, got {}", other.type_name()),
@@ -4547,7 +4851,10 @@ fn builtin_rename<'a>(
             }
             Ok(Value::Record(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`rename` expects a table or record, got {}", other.type_name()),
@@ -4603,6 +4910,7 @@ fn builtin_math<'a>(
     if matches!(sub, "abs" | "round" | "floor" | "ceil") {
         return match input {
             Value::List(items) => {
+                check_collection_size(items.len(), span, alloc)?;
                 let mut out = PVec::new(alloc);
                 for element in items.iter() {
                     eval.charge(1, span)?;
@@ -4610,14 +4918,24 @@ fn builtin_math<'a>(
                 }
                 Ok(Value::List(out))
             }
-            scalar => math_unary_scalar(sub, &scalar, span, alloc),
+            scalar @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+                | Value::Error(_)) => math_unary_scalar(sub, &scalar, span, alloc),
         };
     }
 
     let items = match input {
-        Value::List(l) => l,
-        Value::Range(r) => r.collect_bounded(65_536, alloc).map_err(Control::Error)?,
-        other => {
+        Value::List(l) => {
+            check_collection_size(l.len(), span, alloc)?;
+            l
+        }
+        Value::Range(r) => r.collect_bounded(crate::MAX_ITEMS, alloc).map_err(Control::Error)?,
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             return Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`math {sub}` expects a list or range, got {}", other.type_name()),
@@ -4626,6 +4944,17 @@ fn builtin_math<'a>(
         }
     };
 
+    let mean = |total: i128, count: usize| -> Result<i64, Control<'a>> {
+        let n = i128::try_from(count).map_err(|_| {
+            Control::Error(ShellError::new(ErrorKind::Overflow, span, "mean count too large", alloc))
+        })?;
+        let avg = total.checked_div(n).ok_or_else(|| {
+            Control::Error(ShellError::new(ErrorKind::DivisionByZero, span, "empty mean", alloc))
+        })?;
+        i64::try_from(avg).map_err(|_| {
+            Control::Error(ShellError::new(ErrorKind::Overflow, span, "integer mean overflow", alloc))
+        })
+    };
     match sub {
         "sum" => {
             let Some(first) = items.first() else {
@@ -4703,7 +5032,6 @@ fn builtin_math<'a>(
                     alloc,
                 )));
             };
-            let n = items.len() as i64;
             match first {
                 Value::Size(_) => {
                     let mut total = 0i128;
@@ -4714,7 +5042,7 @@ fn builtin_math<'a>(
                         };
                         total += i128::from(*x);
                     }
-                    Ok(Value::Size(Bytes((total / i128::from(n)) as i64)))
+                    Ok(Value::Size(Bytes(mean(total, items.len())?)))
                 }
                 Value::Duration(_) => {
                     let mut total = 0i128;
@@ -4725,7 +5053,7 @@ fn builtin_math<'a>(
                         };
                         total += i128::from(*x);
                     }
-                    Ok(Value::Duration(Nanos((total / i128::from(n)) as i64)))
+                    Ok(Value::Duration(Nanos(mean(total, items.len())?)))
                 }
                 Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
                 | Value::String(_) | Value::Path { .. } | Value::Date(_) | Value::Range(_)
@@ -4795,10 +5123,10 @@ fn builtin_math<'a>(
                         Ok(Value::Float((i128::from(*a) + i128::from(*b)) as f64 * 0.5))
                     }
                     (Value::Size(Bytes(a)), Value::Size(Bytes(b))) => {
-                        Ok(Value::Size(Bytes(((i128::from(*a) + i128::from(*b)) / 2) as i64)))
+                        Ok(Value::Size(Bytes(mean(i128::from(*a) + i128::from(*b), 2)?)))
                     }
                     (Value::Duration(Nanos(a)), Value::Duration(Nanos(b))) => {
-                        Ok(Value::Duration(Nanos(((i128::from(*a) + i128::from(*b)) / 2) as i64)))
+                        Ok(Value::Duration(Nanos(mean(i128::from(*a) + i128::from(*b), 2)?)))
                     }
                     (a, b) => match (a.as_float(), b.as_float()) {
                         (Some(fa), Some(fb)) => {
@@ -4840,16 +5168,26 @@ fn map_str_or_list<'a>(
         }
         Value::List(items) => {
             let mut out = PVec::new(alloc);
+            let mut remaining = crate::MAX_BYTES;
             for element in items.iter() {
                 eval.charge(1, span)?;
                 let Some(s) = element.as_str() else {
                     return Err(type_err("expected string elements in list", span, alloc));
                 };
-                out.push(f(s, alloc)?);
+                let value = f(s, alloc)?;
+                if let Value::String(text) = &value {
+                    remaining = remaining.checked_sub(text.len()).ok_or_else(|| {
+                        Control::Error(budget_err(span, "string list exceeds byte limit", alloc))
+                    })?;
+                }
+                out.push(value);
             }
             Ok(Value::List(out))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+            | Value::Binary(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("expected string or list of strings, got {}", other.type_name()),
@@ -4897,7 +5235,7 @@ fn builtin_str<'a>(
             let find = require_string(&args.pos[0].0, "find", args.pos[0].1, alloc).map_err(Control::Error)?;
             let repl = require_string(&args.pos[1].0, "replace", args.pos[1].1, alloc).map_err(Control::Error)?;
             map_str_or_list(eval, input, span, |s, a| {
-                let r = str_replace_in(s, find.as_str(), repl.as_str(), all, a);
+                let r = str_replace_in(s, find.as_str(), repl.as_str(), all, span, a).map_err(Control::Error)?;
                 Ok(Value::string(r.as_str(), a))
             })
         }
@@ -4912,6 +5250,9 @@ fn builtin_str<'a>(
             let mut out = PVec::new(alloc);
             for part in text.split(sep.as_str()) {
                 eval.charge(1, span)?;
+                if out.len() >= crate::MAX_ITEMS {
+                    return Err(Control::Error(budget_err(span, "too many string fields", alloc)));
+                }
                 out.push(Value::string(part, alloc));
             }
             Ok(Value::List(out))
@@ -4926,9 +5267,13 @@ fn builtin_str<'a>(
             for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
                 if i > 0 {
-                    out.push_str(sep.as_str());
+                    BoundedWriter(&mut out).write_str(sep.as_str()).map_err(|_| {
+                        Control::Error(budget_err(span, "joined string exceeds byte limit", alloc))
+                    })?;
                 }
-                let _ = element.format_cell(&mut out);
+                element.format_cell(&mut BoundedWriter(&mut out)).map_err(|_| {
+                    Control::Error(budget_err(span, "joined string exceeds byte limit", alloc))
+                })?;
             }
             Ok(Value::string(out.as_str(), alloc))
         }
@@ -4970,7 +5315,9 @@ fn builtin_str<'a>(
             let suffix = require_string(v, "suffix", *s, alloc).map_err(Control::Error)?;
             map_str_or_list(eval, input, span, |s, _| Ok(Value::Bool(s.ends_with(suffix.as_str()))))
         }
-        "length" => map_str_or_list(eval, input, span, |s, _| Ok(Value::Int(s.chars().count() as i64))),
+        "length" => map_str_or_list(eval, input, span, |s, _| {
+            Ok(Value::Int(i64::try_from(s.chars().count()).unwrap_or(i64::MAX)))
+        }),
         "substring" => {
             if args.pos.is_empty() {
                 return Err(arity_err("str substring", "expected range or <start> <end>", span, alloc));
@@ -4984,7 +5331,10 @@ fn builtin_str<'a>(
                     };
                     (*st, en, false)
                 }
-                other => {
+                other @ (Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::String(_)
+                    | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                    | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+                    | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                     return Err(Control::Error(ShellError::formatted(
                         ErrorKind::Type, args.pos[0].1,
                         format_args!("`str substring` expects a range or ints, got {}", other.type_name()),
@@ -4993,14 +5343,15 @@ fn builtin_str<'a>(
                 }
             };
             map_str_or_list(eval, input, span, |s, a| {
-                let total = s.chars().count() as i64;
-                let s_idx = if start < 0 { (total + start).max(0) } else { start.min(total) } as usize;
+                let total = i64::try_from(s.chars().count()).unwrap_or(i64::MAX);
+                let index = |n: i64| usize::try_from(n.clamp(0, total)).unwrap_or(s.len());
+                let s_idx = index(if start < 0 { total.saturating_add(start) } else { start });
                 let e_idx = match end {
-                    None => total as usize,
+                    None => index(total),
                     Some(e) => {
-                        let norm = if e < 0 { total + e } else { e };
+                        let norm = if e < 0 { total.saturating_add(e) } else { e };
                         let excl = if inclusive { norm.saturating_add(1) } else { norm };
-                        excl.clamp(0, total) as usize
+                        index(excl)
                     }
                 };
                 if s_idx >= e_idx {
@@ -5018,7 +5369,7 @@ fn builtin_str<'a>(
             let needle = require_string(v, "substring", *s, alloc).map_err(Control::Error)?;
             map_str_or_list(eval, input, span, |s, _| {
                 let idx = match s.find(needle.as_str()) {
-                    Some(byte_pos) => s[..byte_pos].chars().count() as i64,
+                    Some(byte_pos) => i64::try_from(s[..byte_pos].chars().count()).unwrap_or(i64::MAX),
                     None => -1,
                 };
                 Ok(Value::Int(idx))
@@ -5055,6 +5406,9 @@ fn builtin_lines<'a>(
     let mut out = PVec::new(alloc);
     for line in text.lines() {
         eval.charge(1, span)?;
+        if out.len() >= crate::MAX_ITEMS {
+            return Err(Control::Error(budget_err(span, "too many string fields", alloc)));
+        }
         out.push(Value::string(line, alloc));
     }
     Ok(Value::List(out))
@@ -5086,6 +5440,9 @@ fn builtin_split_row<'a>(
     let mut out = PVec::new(alloc);
     for part in text.split(sep.as_str()) {
         eval.charge(1, span)?;
+        if out.len() >= crate::MAX_ITEMS {
+            return Err(Control::Error(budget_err(span, "too many string fields", alloc)));
+        }
         out.push(Value::string(part, alloc));
     }
     Ok(Value::List(out))
@@ -5101,9 +5458,14 @@ fn builtin_split_column<'a>(
         return Err(arity_err("split column", "expected <separator> [col_names...]", span, alloc));
     };
     let sep = require_string(v, "separator", *s, alloc).map_err(Control::Error)?;
+    if args.pos.len().saturating_sub(1) > crate::MAX_ITEMS {
+        return Err(Control::Error(budget_err(span, "too many column names", alloc)));
+    }
     let mut custom_cols = Scoped::new(Vec::new(), alloc);
     for (cv, cs) in args.pos.iter().skip(1) {
-        custom_cols.push(value_as_col_name(cv, *cs, alloc).map_err(Control::Error)?);
+        let name = value_as_col_name(cv, *cs, alloc).map_err(Control::Error)?;
+        eval.charge_bytes(name.len(), *cs)?;
+        custom_cols.push(name);
     }
 
     let mut lines: Scoped<'a, Vec<Scoped<'a, String>>> = Scoped::new(Vec::new(), alloc);
@@ -5111,16 +5473,25 @@ fn builtin_split_column<'a>(
         Value::String(text) => {
             for line in text.as_ref().lines() {
                 eval.charge(1, span)?;
+                if lines.len() >= crate::MAX_ITEMS {
+                    return Err(Control::Error(budget_err(span, "too many split rows", alloc)));
+                }
                 lines.push(Scoped::new(String::from_str(line), alloc));
             }
         }
         Value::List(items) => {
             for element in items.iter() {
                 eval.charge(1, span)?;
+                if lines.len() >= crate::MAX_ITEMS {
+                    return Err(Control::Error(budget_err(span, "too many split rows", alloc)));
+                }
                 lines.push(element.to_display_string(alloc));
             }
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             return Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`split column` expects a string or list, got {}", other.type_name()),
@@ -5131,10 +5502,19 @@ fn builtin_split_column<'a>(
 
     let mut split_rows: Scoped<'a, Vec<Scoped<'a, Vec<Value<'a>>>>> = Scoped::new(Vec::with_capacity(lines.len()), alloc);
     let mut max_cols = custom_cols.len();
+    // A single wide row forces every short row to be padded to that width.
+    let width_limit = crate::MAX_ITEMS / lines.len().max(1);
+    if max_cols > width_limit {
+        return Err(Control::Error(budget_err(span, "split table exceeds cell limit", alloc)));
+    }
     for line in lines.iter() {
         eval.charge(1, span)?;
+        eval.charge_bytes(sep.len(), span)?;
         let mut row = Scoped::new(Vec::new(), alloc);
         for part in line.as_str().split(sep.as_str()) {
+            if row.len() >= width_limit {
+                return Err(Control::Error(budget_err(span, "split table exceeds cell limit", alloc)));
+            }
             row.push(Value::string(part, alloc));
         }
         if row.len() > max_cols {
@@ -5143,6 +5523,7 @@ fn builtin_split_column<'a>(
         split_rows.push(row);
     }
 
+    eval.charge_cells(max_cols, lines.len(), span)?;
     let mut headers = PVec::new(alloc);
     for i in 0..max_cols {
         if let Some(c) = custom_cols.get(i) {
@@ -5203,6 +5584,9 @@ fn compile_parse_template<'a>(
                         "invalid `{field}` capture in `parse` template",
                         alloc,
                     ));
+                }
+                if cols.len() >= crate::MAX_ITEMS {
+                    return Err(budget_err(span, "too many parse captures", alloc));
                 }
                 cols.push(Rc::from_str_in(name.as_str(), alloc));
                 tokens.push(ParseToken::Capture);
@@ -5273,12 +5657,20 @@ fn builtin_parse<'a>(
     };
     let pattern = require_string(v, "template", *s, alloc).map_err(Control::Error)?;
     let (tokens, cols) = compile_parse_template(pattern.as_str(), *s, alloc).map_err(Control::Error)?;
+    // Count failed matches too. They may allocate all but the final capture.
+    let width = cols.len().max(1);
+    let mut attempts = crate::MAX_ITEMS / width;
     let mut table = Table::new(cols, alloc);
 
     match input {
         Value::String(text) => {
             for line in text.as_ref().lines() {
                 eval.charge(1, span)?;
+                eval.charge_cells(width, 1, span)?;
+                eval.charge_bytes(pattern.len(), span)?;
+                attempts = attempts.checked_sub(1).ok_or_else(|| {
+                    Control::Error(budget_err(span, "parse exceeds capture limit", alloc))
+                })?;
                 if let Some(row) = match_parse_line(line, tokens.as_slice(), alloc) {
                     table.push_row_values(row.as_slice());
                 }
@@ -5289,13 +5681,21 @@ fn builtin_parse<'a>(
             for element in items.iter() {
                 eval.charge(1, span)?;
                 let line = element.to_display_string(alloc);
+                eval.charge_cells(width, 1, span)?;
+                eval.charge_bytes(pattern.len(), span)?;
+                attempts = attempts.checked_sub(1).ok_or_else(|| {
+                    Control::Error(budget_err(span, "parse exceeds capture limit", alloc))
+                })?;
                 if let Some(row) = match_parse_line(line.as_str(), tokens.as_slice(), alloc) {
                     table.push_row_values(row.as_slice());
                 }
             }
             Ok(Value::Table(table))
         }
-        other => {
+        other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
                 format_args!("`parse` expects a string or list of strings, got {}", other.type_name()),
@@ -5406,11 +5806,11 @@ fn parse_duration_str<'a>(s: &str, alloc: Alloc<'a>) -> Option<Nanos> {
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    era * 146_097 + doe - 719_468
 }
 
 fn parse_iso_datetime(s: &str) -> Option<DateTime> {
@@ -5475,8 +5875,8 @@ fn parse_iso_datetime(s: &str) -> Option<DateTime> {
                 return None;
             }
             let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let oh = digits(&rest[1..3])? as i32;
-            let om = digits(&rest[4..6])? as i32;
+            let oh = i32::try_from(digits(&rest[1..3])?).ok()?;
+            let om = i32::try_from(digits(&rest[4..6])?).ok()?;
             if oh > 23 || om > 59 {
                 return None;
             }
@@ -5512,7 +5912,9 @@ fn convert_into_scalar<'a>(
                     alloc,
                 ))
             }),
-            other => {
+            other @ (Value::Nothing | Value::Path { .. } | Value::Range(_) | Value::Binary(_)
+                | Value::Output(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into int", other.type_name()),
@@ -5531,7 +5933,10 @@ fn convert_into_scalar<'a>(
                     alloc,
                 ))
             }),
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Path { .. } | Value::Size(_)
+                | Value::Duration(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
+                | Value::Output(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into float", other.type_name()),
@@ -5551,7 +5956,10 @@ fn convert_into_scalar<'a>(
                         alloc,
                     ))
                 }),
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                | Value::Range(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+                | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 let s = other.to_display_string(alloc);
                 Ok(Value::string(s.as_str(), alloc))
             }
@@ -5568,7 +5976,10 @@ fn convert_into_scalar<'a>(
                     alloc,
                 ))
             }),
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Path { .. } | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+                | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into size", other.type_name()),
@@ -5589,7 +6000,10 @@ fn convert_into_scalar<'a>(
                     ))
                 })
             }
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
+                | Value::Size(_) | Value::Date(_) | Value::Range(_) | Value::Binary(_)
+                | Value::Output(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into duration", other.type_name()),
@@ -5611,7 +6025,10 @@ fn convert_into_scalar<'a>(
                     alloc,
                 ))),
             },
-            other => {
+            other @ (Value::Nothing | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+                | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into bool", other.type_name()),
@@ -5623,7 +6040,10 @@ fn convert_into_scalar<'a>(
             Value::Binary(b) => Ok(Value::Binary(b.share())),
             Value::String(s) => Ok(Value::binary(s.as_bytes(), alloc)),
             Value::Int(n) => Ok(Value::binary(&n.to_le_bytes(), alloc)),
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
+                | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+                | Value::Output(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into binary", other.type_name()),
@@ -5642,7 +6062,10 @@ fn convert_into_scalar<'a>(
                     alloc,
                 ))
             }),
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
+                | Value::Size(_) | Value::Duration(_) | Value::Range(_) | Value::Binary(_)
+                | Value::Output(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("cannot convert {} into datetime", other.type_name()),
@@ -5730,7 +6153,10 @@ fn builtin_from<'a>(
                 let raw = o.stdout_bytes(alloc);
                 from_json_bytes(raw.as_slice(), span, alloc).map_err(Control::Error)
             }
-            other => {
+            other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                | Value::Range(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                 Err(Control::Error(ShellError::formatted(
                     ErrorKind::Type, span,
                     format_args!("`from json` expects string or binary, got {}", other.type_name()),
@@ -5754,7 +6180,10 @@ fn builtin_from<'a>(
                     owned_out = o.stdout_string(alloc);
                     owned_out.as_str()
                 }
-                other => {
+                other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                    | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                    | Value::Range(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                    | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                     return Err(Control::Error(ShellError::formatted(
                         ErrorKind::Type, span,
                         format_args!("`from toml` expects string or binary, got {}", other.type_name()),
@@ -5788,7 +6217,10 @@ fn builtin_from<'a>(
                     owned_out = o.stdout_string(alloc);
                     owned_out.as_str()
                 }
-                other => {
+                other @ (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                    | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                    | Value::Range(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+                    | Value::Closure(_) | Value::CellPath(_) | Value::Error(_)) => {
                     return Err(Control::Error(ShellError::formatted(
                         ErrorKind::Type, span,
                         format_args!("`from csv` expects string or binary, got {}", other.type_name()),
@@ -5796,7 +6228,7 @@ fn builtin_from<'a>(
                     )));
                 }
             };
-            Ok(Value::Table(parse_csv(text, no_headers, sep, alloc)))
+            Ok(Value::Table(parse_csv(text, no_headers, sep, span, alloc).map_err(Control::Error)?))
         }
         "lines" => builtin_lines(eval, input, span),
         _ => {
@@ -5834,6 +6266,9 @@ fn builtin_top<'a>(
     match input {
         Value::Table(t) => {
             let n = t.nrows();
+            if n > crate::MAX_ITEMS {
+                return Err(Control::Error(budget_err(span, "too many rows to sort", alloc)));
+            }
             let mut rows_ord: Scoped<'a, Vec<usize>> = Scoped::new(Vec::with_capacity(n), alloc);
             for r in 0..n {
                 rows_ord.push(r);
@@ -5868,12 +6303,15 @@ fn builtin_top<'a>(
             out.initial_sort = sort_col.map(|ci| (ci, true));
             for &r in rows_ord.iter().take(limit) {
                 eval.charge(1, span)?;
-                out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
             }
             Ok(Value::Table(out))
         }
         Value::List(items) => {
             let n = items.len();
+            if n > crate::MAX_ITEMS {
+                return Err(Control::Error(budget_err(span, "too many items to sort", alloc)));
+            }
             let mut keyed: Scoped<'a, Vec<(usize, Value<'a>)>> = Scoped::new(Vec::with_capacity(n), alloc);
             for (i, element) in items.iter().enumerate() {
                 eval.charge(1, span)?;
@@ -5935,7 +6373,9 @@ fn builtin_freq<'a>(
     let mut counts = Scoped::new(Vec::new(), alloc);
     for (index, entry) in entries.iter().enumerate() {
         let mut label = Scoped::new(String::new(), alloc);
-        let _ = entry.value.format_cell(&mut label);
+        entry.value.format_cell(&mut BoundedWriter(&mut label)).map_err(|_| {
+            Control::Error(budget_err(span, "frequency label exceeds byte limit", alloc))
+        })?;
         counts.push((index, label, entry.count));
     }
     // Display text only breaks frequency ties. Distinct values can render identically.
@@ -5943,6 +6383,7 @@ fn builtin_freq<'a>(
         b.2.cmp(&a.2).then_with(|| a.1.as_str().cmp(b.1.as_str())).then_with(|| a.0.cmp(&b.0))
     });
 
+    eval.charge_cells(3, counts.len(), span)?;
     let mut cols = PVec::new(alloc);
     cols.push(Rc::from_str_in("value", alloc));
     cols.push(Rc::from_str_in("count", alloc));
@@ -5988,7 +6429,9 @@ fn builtin_find<'a>(
                 for c in 0..t.ncols() {
                     cell_buf.clear();
                     if let Some(v) = t.cell(r, c) {
-                        let _ = v.format_cell(&mut cell_buf);
+                        v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(|_| {
+                            Control::Error(budget_err(span, "search cell exceeds byte limit", alloc))
+                        })?;
                         if contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc) {
                             matched = true;
                             break;
@@ -5996,7 +6439,7 @@ fn builtin_find<'a>(
                     }
                 }
                 if matched {
-                    out.push_record(&t.require_row(r, span).map_err(Control::Error)?);
+                    out.try_push_record(&t.require_row(r, span).map_err(Control::Error)?, span).map_err(Control::Error)?;
                 }
             }
             Ok(Value::Table(out))
@@ -6006,7 +6449,9 @@ fn builtin_find<'a>(
             for v in items.iter() {
                 eval.charge(1, span)?;
                 cell_buf.clear();
-                let _ = v.format_cell(&mut cell_buf);
+                v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(|_| {
+                    Control::Error(budget_err(span, "search cell exceeds byte limit", alloc))
+                })?;
                 if contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc) {
                     out.push(v.share());
                 }
@@ -6018,7 +6463,9 @@ fn builtin_find<'a>(
             for (k, v) in r.iter() {
                 eval.charge(1, span)?;
                 cell_buf.clear();
-                let _ = v.format_cell(&mut cell_buf);
+                v.format_cell(&mut BoundedWriter(&mut cell_buf)).map_err(|_| {
+                    Control::Error(budget_err(span, "search cell exceeds byte limit", alloc))
+                })?;
                 if contains_ci(k, needle_lower.as_str(), alloc)
                     || contains_ci(cell_buf.as_str(), needle_lower.as_str(), alloc)
                 {
@@ -6032,6 +6479,9 @@ fn builtin_find<'a>(
             for line in s.as_ref().lines() {
                 eval.charge(1, span)?;
                 if contains_ci(line, needle_lower.as_str(), alloc) {
+                    if out.len() >= crate::MAX_ITEMS {
+                        return Err(Control::Error(budget_err(span, "too many string fields", alloc)));
+                    }
                     out.push(Value::string(line, alloc));
                 }
             }
@@ -6087,25 +6537,25 @@ fn builtin_print<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
     input: Value<'a>,
+    span: Span,
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     eval.emit_stream(|| {
-        let text = if args.pos.is_empty() {
-            input.to_display_string(alloc)
-        } else {
-            let mut text = Scoped::new(String::new(), alloc);
-            for (i, (v, _)) in args.pos.iter().enumerate() {
-                if i > 0 {
-                    with alloc = alloc { text.push(' '); }
-                }
-                if v.format_cell(&mut text).is_err() {
-                    text.clear();
-                    with alloc = alloc { text.push_str("<print argument formatting failed>"); }
-                    break;
-                }
-            }
-            text
+        let mut text = Scoped::new(String::new(), alloc);
+        let mut out = BoundedWriter(&mut text);
+        let too_large = |_: core::fmt::Error| {
+            Control::Error(budget_err(span, "print output exceeds byte limit", alloc))
         };
-        StreamChunk::Text { text, newline: !args.has_flag("no-newline", "n") }
+        if args.pos.is_empty() {
+            input.format_cell(&mut out).map_err(too_large)?;
+        } else {
+            for (i, (value, _)) in args.pos.iter().enumerate() {
+                if i > 0 {
+                    out.write_char(' ').map_err(too_large)?;
+                }
+                value.format_cell(&mut out).map_err(too_large)?;
+            }
+        }
+        Ok(StreamChunk::Text { text, newline: !args.has_flag("no-newline", "n") })
     })?;
     Ok(Value::Nothing)
 }
@@ -6120,6 +6570,9 @@ fn builtin_do<'a>(
         return Err(arity_err("do", "expected a closure", span, alloc));
     };
     let closure = require_closure(cval, "do", *cspan, alloc).map_err(Control::Error)?;
+    if args.pos.len().saturating_sub(1) > crate::MAX_ITEMS {
+        return Err(Control::Error(budget_err(span, "too many closure arguments", alloc)));
+    }
     let mut call_args = Vec::with_capacity(args.pos.len().saturating_sub(1));
     for (v, _) in args.pos.iter().skip(1) {
         call_args.push(v.share());
@@ -6153,7 +6606,9 @@ fn builtin_help<'a>(
         if i > 0 {
             name.push(' ');
         }
-        name.push_str(w.as_str());
+        BoundedWriter(&mut name).write_str(w.as_str()).map_err(|_| {
+            Control::Error(budget_err(span, "command name exceeds byte limit", alloc))
+        })?;
     }
 
     if let Some(spec) = find_spec(name.as_str()) {

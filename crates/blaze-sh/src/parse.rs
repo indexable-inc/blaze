@@ -15,8 +15,12 @@ use crate::error::{ErrorKind, ShellError};
 use crate::lex::{Keyword, LexInterpPart, TokKind, Token, tokenize};
 use crate::span::Span;
 
-/// Maximum recursion depth for nested expressions, blocks, calls, and patterns.
+/// Depth budget for nested expressions, blocks, calls, and patterns.
 pub const MAX_PARSE_DEPTH: usize = 128;
+
+// A full expression keeps the entire precedence ladder on the stack while
+// parsing a nested primary (including a projection's field expressions).
+const EXTRA_EXPR_DEPTH: usize = 3;
 
 const MAX_STMTS: usize = 65_536;
 const MAX_PIPELINE_STAGES: usize = 1_024;
@@ -136,7 +140,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     #[inline]
     fn peek_at(&self, offset: usize) -> Option<&'t Token<'a>> {
-        match self.tokens.get(self.pos + offset) {
+        match self.tokens.get(self.pos.checked_add(offset)?) {
             Some(tok) if !matches!(tok.kind, TokKind::Eof) => Some(tok),
             Some(_) | None => None,
         }
@@ -1401,7 +1405,11 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
 
     fn parse_expr(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         let span = self.cur_span();
-        self.nested(span, |p| p.parse_or())
+        let parent = self.depth;
+        self.depth = parent.saturating_add(EXTRA_EXPR_DEPTH);
+        let result = self.nested(span, |p| p.parse_or());
+        self.depth = parent;
+        result
     }
 
     fn parse_or(&mut self) -> Result<Expr<'a>, ShellError<'a>> using alloc: Alloc<'a> {
@@ -1903,7 +1911,7 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
                 };
                 self.pos += 1;
                 let span = base.span.merge(close);
-                if is_filter_expr(&inner) {
+                if is_filter_expr(&inner, MAX_PARSE_DEPTH)? {
                     self.charge_fold(span)?;
                     base = Expr {
                         kind: ExprKind::Filter {
@@ -2303,6 +2311,9 @@ impl<'s, 't, 'a> Parser<'s, 't, 'a> {
         match &tok.kind {
             TokKind::Str(s) => Ok(Expr { kind: ExprKind::String(s.share()), span }),
             TokKind::Interp(raw_parts) => {
+                if raw_parts.len() > MAX_CONTAINER_ITEMS {
+                    return Err(self.err_budget(span, "string interpolation part limit exceeded"));
+                }
                 let mut parts = Scoped::new(Vec::with_capacity(raw_parts.len()), alloc);
                 for part in raw_parts.as_slice() {
                     match part {
@@ -3056,11 +3067,16 @@ fn is_structured_data_ext(ext: &str) -> bool {
 
 /// Distinguish an inline row-filter predicate (`[source == null]`, `[size > 1mb]`, `[.active]`)
 /// from an index/slice expression (`[0]`, `[-1]`, `[0..10]`, `["key"]`, `[$i]`).
-fn is_filter_expr(expr: &Expr<'_>) -> bool {
-    match &expr.kind {
+fn is_filter_expr<'a>(expr: &Expr<'a>, remaining: usize) -> Result<bool, ShellError<'a>>
+using alloc: Alloc<'a>
+{
+    let Some(next) = remaining.checked_sub(1) else {
+        return Err(ShellError::new(ErrorKind::Budget, expr.span, "filter expression depth exceeded", alloc));
+    };
+    Ok(match &expr.kind {
         ExprKind::BarePath(_) | ExprKind::DotSubject => true,
         ExprKind::Unary { op: UnaryOp::Not, .. } => true,
-        ExprKind::Unary { expr: inner, .. } => is_filter_expr(inner),
+        ExprKind::Unary { op: UnaryOp::Neg, expr: inner } => is_filter_expr(inner, next)?,
         ExprKind::Binary { op, left, right } => {
             matches!(
                 op,
@@ -3079,14 +3095,14 @@ fn is_filter_expr(expr: &Expr<'_>) -> bool {
                     | BinaryOp::And
                     | BinaryOp::Or
                     | BinaryOp::Xor
-            ) || is_filter_expr(left)
-                || is_filter_expr(right)
+            ) || is_filter_expr(left, next)?
+                || is_filter_expr(right, next)?
         }
         ExprKind::CellPath { base, .. }
         | ExprKind::Flatten { base }
         | ExprKind::IndexSlice { base, .. }
         | ExprKind::Filter { base, .. }
-        | ExprKind::Project { base, .. } => is_filter_expr(base),
+        | ExprKind::Project { base, .. } => is_filter_expr(base, next)?,
         ExprKind::Nothing | ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Float(_)
         | ExprKind::String(_) | ExprKind::Size(_) | ExprKind::Duration(_)
         | ExprKind::Interpolated(_) | ExprKind::List(_) | ExprKind::Record(_)
@@ -3094,5 +3110,5 @@ fn is_filter_expr(expr: &Expr<'_>) -> bool {
         | ExprKind::Range { .. } | ExprKind::Pipeline(_) | ExprKind::Call(_)
         | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Try { .. }
         | ExprKind::Block(_) | ExprKind::RustCell { .. } => false,
-    }
+    })
 }

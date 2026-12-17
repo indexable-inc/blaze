@@ -70,6 +70,8 @@ const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 4;
 const TIOCSWINSZ: u64 = 0x8008_7467;
+const MAX_EXEC_BYTES: usize = 1024 * 1024;
+const E2BIG: c_int = 7;
 const ERANGE: c_int = 34;
 const EINVAL: c_int = 22;
 const ENOENT: c_int = 2;
@@ -98,7 +100,7 @@ pub fn login_shell() -> Option<String> {
         };
         if rc == ERANGE {
             let len = buffer.len().checked_mul(2)?;
-            if buffer.try_reserve_exact(buffer.len()).is_err() {
+            if len > 1024 * 1024 || buffer.try_reserve_exact(buffer.len()).is_err() {
                 return None;
             }
             buffer.resize(len, 0);
@@ -193,7 +195,7 @@ fn pump_input(
     bytes: &[u8],
     mut send: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> io::Result<()> {
-    if bytes.len() > MAX_PENDING - pending.len() {
+    if bytes.len() > MAX_PENDING.saturating_sub(pending.len()) {
         return Err(io::Error::new(io::ErrorKind::WouldBlock, "PTY input queue full"));
     }
     pending.extend(bytes.iter().copied());
@@ -224,8 +226,13 @@ impl Pty {
         }
         // execvp may consult locked process state after fork. Snapshot raw Unix
         // environment bytes here so both spawn paths can use execve exclusively.
+        let mut remaining = MAX_EXEC_BYTES;
         let mut entries = Vec::new();
         for (key, value) in std::env::vars_os() {
+            remaining = remaining.checked_sub(key.len())
+                .and_then(|n| n.checked_sub(value.len()))
+                .and_then(|n| n.checked_sub(2))
+                .ok_or(PtyError::Forkpty { errno: E2BIG })?;
             let mut entry = key.into_vec();
             entry.push(b'=');
             entry.extend(value.into_vec());
@@ -250,7 +257,9 @@ impl Pty {
         if argv.is_empty() {
             return Err(PtyError::EmptyArgv.to_string());
         }
-        let mut entries = Vec::with_capacity(env.len() + 1);
+        let mut remaining = MAX_EXEC_BYTES.checked_sub(dir.len())
+            .ok_or("PTY working directory exceeds launch budget")?;
+        let mut entries = Vec::with_capacity(env.len().min(1024));
         let mut path = None;
         for (index, (key, value)) in env.iter().enumerate() {
             if key.is_empty() || key.contains('=') {
@@ -260,6 +269,10 @@ impl Pty {
                 path = Some(value.as_str());
             }
             if key != "PWD" {
+                remaining = remaining.checked_sub(key.len())
+                    .and_then(|n| n.checked_sub(value.len()))
+                    .and_then(|n| n.checked_sub(2))
+                    .ok_or("PTY environment exceeds launch budget")?;
                 entries.push(CString::new(format!("{key}={value}")).map_err(|_| {
                     format!("invalid PTY environment entry {index}")
                 })?);
@@ -288,6 +301,10 @@ impl Pty {
         if argv.is_empty() {
             return Err(PtyError::EmptyArgv);
         }
+        let too_large = PtyError::Forkpty { errno: E2BIG };
+        argv.iter().try_fold(MAX_EXEC_BYTES.checked_sub(dir.len()).ok_or(too_large)?, |left, arg| {
+            left.checked_sub(arg.len())?.checked_sub(1)
+        }).ok_or(too_large)?;
         let args: Vec<CString> = argv
             .iter()
             .enumerate()
@@ -303,8 +320,9 @@ impl Pty {
         let search: &[u8] = if program.contains(&b'/') { &[] } else { path };
         // Reuse one path buffer. Even an enormous PATH of empty components
         // must never multiply the storage for a long program name.
-        let start = search.len() + 1;
-        let mut file = vec![0u8; start + program.len()];
+        let start = search.len().checked_add(1).ok_or(too_large)?;
+        let len = start.checked_add(program.len()).ok_or(too_large)?;
+        let mut file = vec![0u8; len];
         file[start..].copy_from_slice(program);
         envp.extend(entries.iter().map(|entry| entry.as_ptr()));
         envp.push(core::ptr::null());
@@ -380,7 +398,7 @@ impl Pty {
     /// OS process ID of the spawned child process.
     #[inline]
     pub fn pid(&self) -> u32 {
-        self.pid.max(0) as u32
+        u32::try_from(self.pid).unwrap_or(0)
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Read {

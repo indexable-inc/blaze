@@ -1,7 +1,7 @@
 {
   "crate": "blaze-shell-config",
   "status": "clean",
-  "wave": 1,
+  "wave": 3,
   "last_pr": 3898,
   "fixed": [
     {
@@ -10,6 +10,15 @@
       "severity": "P1",
       "summary": "Prevent deadline overflow and avoid retaining ignored TOML data",
       "mechanism": "Restricted capture_deadline_secs to 1..=u32::MAX and retained diagnostics for invalid values. Read typed TOML nodes directly, resolved symbol aliases before allocation and accepted only strings for command text.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H190",
+      "severity": "P2",
+      "summary": "Make Unicode scalar conversion explicit.",
+      "mechanism": "Use u32::from(ch) when counting grapheme clusters in symbols.",
       "files": [
         "crates/blaze-shell-config/src/lib.rs"
       ]
@@ -22,6 +31,7 @@
     "notes": "Typed TOML extraction and option bounds belong in the configuration crate. The host reports rejected settings."
   },
   "conclusions": [
-    "H40 added regression coverage for retained buffers and the distinction between TOML dates and quoted command strings (#3898)."
+    "H40 added regression coverage for retained buffers and the distinction between TOML dates and quoted command strings (#3898).",
+    "H190 verified the TOML limits of 64 levels and 64 MiB. No P0 or P1 findings remain."
   ]
 }

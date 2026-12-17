@@ -843,17 +843,45 @@ pub fn resolve_blaze_home_dir(blaze_home: &str) -> &str {
 }
 
 /// Parse compiler/runtime diagnostic lines emitted by `blaze` (e.g. `src/cell_1.rs:10:5: error[E0308]: ...`
-/// or `error: ...`) into [`EvalDiagnostic`] records.
+/// or `error: ...`) into [`EvalDiagnostic`] records. Keep complete lines from at most
+/// [`MAX_MESSAGE_BYTES`] of output and report truncation as a final warning.
 pub fn parse_blaze_diagnostics(text: &str) -> CompactVec<EvalDiagnostic> using alloc: Alloc<'_> {
+    // Match blaze-repl's MAX_SESSION_DIAGNOSTICS, including the truncation warning.
+    const MAX_DIAGNOSTICS: usize = 16_384;
     let mut out = CompactVec::new();
-    for raw_line in text.lines() {
+    let mut truncated = text.len() > MAX_MESSAGE_BYTES;
+    let complete = if truncated {
+        let prefix = &text[..text.floor_char_boundary(MAX_MESSAGE_BYTES)];
+        prefix.rsplit_once('\n').map_or("", |(lines, _)| lines)
+    } else {
+        text
+    };
+    for raw_line in complete.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         if let Some(diag) = parse_single_diag_line(line) {
+            if out.len() == MAX_DIAGNOSTICS {
+                diag.free();
+                truncated = true;
+                break;
+            }
             out.push(diag);
         }
+    }
+    if truncated {
+        if out.len() == MAX_DIAGNOSTICS {
+            out.pop().drop_with(alloc);
+        }
+        out.push(EvalDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            code: None,
+            message: CompactString::from_str("diagnostic output truncated at byte or record limit"),
+            file: None,
+            line: None,
+            column: None,
+        });
     }
     out
 }

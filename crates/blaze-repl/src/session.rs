@@ -30,7 +30,7 @@ use crate::syntax::{
 };
 use crate::{ReplEdition, ReplError};
 
-fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
+pub(super) fn push_u64(out: &mut CompactString, mut n: u64) using alloc: Alloc<'_> {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     loop {

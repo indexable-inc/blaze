@@ -42,8 +42,8 @@ impl Span {
     /// Borrow the covered slice of `src`, clamped safely to UTF-8 boundaries.
     pub fn slice<'s>(self, src: &'s str) -> &'s str {
         let len = src.len();
-        let mut s = (self.start as usize).min(len);
-        let mut e = (self.end as usize).min(len);
+        let mut s = usize::try_from(self.start).unwrap_or(len).min(len);
+        let mut e = usize::try_from(self.end).unwrap_or(len).min(len);
         if e < s {
             e = s;
         }
@@ -68,7 +68,7 @@ pub struct LineCol {
 
 /// Compute 1-based line/column and enclosing line byte range for `offset` inside `src`.
 pub fn line_col(src: &str, offset: u32) -> LineCol {
-    let mut target = (offset as usize).min(src.len());
+    let mut target = usize::try_from(offset).unwrap_or(src.len()).min(src.len());
     while !src.is_char_boundary(target) {
         target -= 1;
     }
@@ -87,6 +87,8 @@ pub fn line_col(src: &str, offset: u32) -> LineCol {
         .find('\n')
         .map(|rel| line_start + rel)
         .unwrap_or(src.len());
-    let col = (src[line_start..target].chars().count() as u32).saturating_add(1);
+    let col = u32::try_from(src[line_start..target].chars().count())
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
     LineCol { line, col, line_start, line_end }
 }

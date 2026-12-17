@@ -6,7 +6,7 @@
 
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith};
-use blaze_sh::lex::{HighlightSpan, highlight};
+use blaze_sh::lex::highlight;
 use blaze_sh::{
     Bytes, ColDisplay, DateTime, PathKind, Record, Scoped, ShellError, Table, Value, format_relative_time,
     line_col,
@@ -44,6 +44,9 @@ const OUTER_PAD_X: f32 = 16.0;
 const BLOCK_PAD_Y: f32 = 6.0;
 const TABLE_ROW_PAD_Y: f32 = 2.5;
 const SIZE_BAR_W: f32 = 42.0;
+const MAX_LAYOUT_ROWS: usize = 65_536;
+const MAX_LAYOUT_COLS: usize = 1_024;
+const MAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
 
 impl Scene {
     fn fill_rect(&mut self, [x0, y0, x1, y1]: [f32; 4], radius: f32, color: [f32; 4], clip_id: u32) {
@@ -609,6 +612,15 @@ pub fn collect_branch_tree(store: &BlockStore) -> Vec<SidebarBranchNode> {
         return Vec::new();
     }
     let active_id = store.active_branch_id();
+    // Bound the quadratic parent/child scans while keeping the active branch in view.
+    const MAX_BRANCHES: usize = 4_096;
+    let start = if branches.len() > MAX_BRANCHES {
+        branches.iter().position(|b| b.id == active_id).unwrap_or(0)
+            .saturating_sub(MAX_BRANCHES / 2).min(branches.len() - MAX_BRANCHES)
+    } else {
+        0
+    };
+    let branches = &branches[start..][..branches.len().min(MAX_BRANCHES)];
     let mut visited = vec![false; branches.len()];
     let mut out = Vec::with_capacity(branches.len());
 
@@ -2029,11 +2041,9 @@ fn layout_block(
 
     let cmd_x = x0 + 1.8 * m.cw;
     let cmd_max_x = (rx - 8.0).max(cmd_x + 100.0);
-    let spans = highlight(&block.source, Alloc::global());
     let cmd_h = layout_highlighted_source(
         scene,
         &block.source,
-        &spans,
         None,
         None,
         None,
@@ -2158,7 +2168,6 @@ fn layout_block(
 fn layout_highlighted_source(
     scene: &mut Scene,
     source: &str,
-    spans: &[HighlightSpan],
     abbrevs: Option<&std::collections::BTreeMap<String, String>>,
     cwd: Option<&str>,
     live_cursor: Option<usize>,
@@ -2175,8 +2184,14 @@ fn layout_highlighted_source(
     let max_cols = ((x1 - x0) / m.cw).floor().max(10.0) as usize;
     let line_step = m.ch + 4.0;
 
+    // Per-byte colors and hover coordinates amplify large pasted commands.
+    if source.len() > MAX_HIGHLIGHT_BYTES {
+        scene.text(x0, y0, "Command too large to highlight", theme::INK_4, false, true, clip_id);
+        return m.ch;
+    }
     let mut byte_colors: Vec<[f32; 4]> = vec![theme::INK_1; source.len()];
-    for sp in spans {
+    let spans = highlight(source, Alloc::global());
+    for sp in spans.iter() {
         let s = source.floor_char_boundary(sp.span.start as usize);
         let e = source.floor_char_boundary(sp.span.end as usize).max(s);
         let col = if sp.kind == blaze_sh::lex::HighlightKind::Command && s < e {
@@ -2262,10 +2277,13 @@ fn layout_highlighted_source(
     }
 
     // Record hoverable command-token spans for live man-page / `--help` explain-on-hover!
-    let cmd_tokens = blaze_cli_spec::explain::tokenize_command_spans(
-        source,
-        blaze_own::Alloc::global(),
-    );
+    // Each token owns copies of the command and subcommand. Bound the input
+    // before tokenization as well as the per-hover copies below.
+    if source.len() > 4096 {
+        return (cur_y - y0 - 4.0).max(m.ch);
+    }
+    let alloc = Alloc::global();
+    let cmd_tokens = Scoped::new(blaze_cli_spec::explain::tokenize_command_spans(source, alloc), alloc);
     if !cmd_tokens.is_empty() {
         // Compute (line_y, col) for every byte index in `source` matching the wrap layout above.
         let mut byte_pos_xy: Vec<Option<(f32, f32)>> = vec![None; source.len()];
@@ -2286,7 +2304,9 @@ fn layout_highlighted_source(
             b_off = (b_off + raw_line.len() + 1).min(source.len());
             ly += line_step;
         }
-        for tok in cmd_tokens.iter() {
+        // Each hover owns the entire source. Bound the aggregate copied bytes per command.
+        let max_hovers = (4 * 1024 * 1024 / source.len()).min(4096);
+        for tok in cmd_tokens.iter().take(max_hovers) {
             if tok.start >= tok.end || tok.end > source.len() {
                 continue;
             }
@@ -2626,6 +2646,10 @@ fn layout_file_grid(
         total
     };
 
+    if visible_scan > MAX_LAYOUT_ROWS {
+        scene.text(x0, y0, "Directory exceeds grid display limit", theme::INK_4, false, true, clip_id);
+        return m.ch;
+    }
     let icon_s = m.icon_md();
     let icon_gap = (m.cw * 0.7).round().max(5.0);
     let col_gap = (m.cw * 1.8).round().max(14.0);
@@ -2872,6 +2896,10 @@ fn layout_table(
     }
 
     let total_rows = table.nrows();
+    if total_rows > MAX_LAYOUT_ROWS || ncols > MAX_LAYOUT_COLS {
+        scene.text(x0, y0, "Table exceeds display limits", theme::INK_4, false, true, clip_id);
+        return m.ch;
+    }
     let row_h_est = m.ch + 7.0;
     let pane_h = scene
         .clips
@@ -3020,6 +3048,11 @@ fn layout_table(
     };
     let is_scrollable = depth <= 1 && block.folded && disp_rows > fold_rows;
     let visible_rows = if is_scrollable { fold_rows } else { disp_rows };
+
+    if visible_rows.saturating_mul(ncols) > 1_048_576 {
+        scene.text(x0, y0, "Too many cells to display", theme::INK_4, false, true, clip_id);
+        return m.ch;
+    }
 
     let mut hidden_col_names: Vec<&str> = (0..ncols)
         .filter(|&c| table.is_col_hidden(c))
@@ -4544,6 +4577,12 @@ fn split_git_tree_path<'p>(path: &'p str) -> CapVec<&'p str> using alloc: Alloc<
     for (i, b) in body.bytes().enumerate() {
         if b == b'/' {
             if i > start {
+                // Keep the remaining suffix as one leaf. Every recursive call advances
+                // at least one segment, so this also bounds the git tree stack.
+                const MAX_TREE_DEPTH: usize = 64;
+                if segs.len() == MAX_TREE_DEPTH {
+                    break;
+                }
                 segs.push(&body[start..i]);
             }
             start = i + 1;
@@ -4560,14 +4599,14 @@ fn split_git_tree_path<'p>(path: &'p str) -> CapVec<&'p str> using alloc: Alloc<
 /// collapsed into one row (`crates/blaze-shell/src/`), and leaves showing their last segment.
 fn git_status_tree_rows<'a>(entries: &[(usize, &str)]) -> Scoped<'a, CapVec<GitTreeRow>>
 using alloc: Alloc<'a> {
-    let mut items = CapVec::with_capacity(entries.len());
+    let mut items = CapVec::with_capacity(entries.len().min(MAX_LAYOUT_ROWS));
     for &(row, path) in entries {
         items.push((row, split_git_tree_path(path)));
     }
     crate::sort_owned_rows(items.as_mut_slice(), |a, b| {
         a.1.as_slice().cmp(b.1.as_slice()).then(a.0.cmp(&b.0))
     });
-    let mut out = CapVec::with_capacity(items.len() * 2);
+    let mut out = CapVec::with_capacity(items.len().saturating_mul(2).min(MAX_LAYOUT_ROWS));
     let mut rails = CapVec::new();
     push_git_tree_level(&items, 0, true, &mut rails, &mut out);
     rails.free();
@@ -4710,8 +4749,8 @@ fn draw_dataframe_tree_guides(
     };
 
     // Continuous pass-through vertical ancestor rails spanning the exact full row height.
-    for lvl in 0..pass_through_end {
-        if lvl < 64 && ((continuing_mask >> lvl) & 1) != 0 {
+    for lvl in 0..pass_through_end.min(64) {
+        if ((continuing_mask >> lvl) & 1) != 0 {
             let sx = (rx + 6.0 + lvl as f32 * TREE_STEP).round();
             scene.fill_rect([sx - 0.5, cur_y, sx + 0.5, row_y1], 0.0, guide_col, clip_id);
         }
@@ -4946,8 +4985,29 @@ fn layout_command_output(
     // render with full terminal colors!
     let mut lines: Vec<(i64, blaze_sh::OutputStream, String)> = Vec::new();
     let mut prev_ended_nl = true;
-    for ch in out.chunks.iter() {
-        let text = String::from_utf8_lossy(ch.bytes.as_ref());
+    // Help recognizes at most 500 lines and the plain view draws at most 400.
+    let mut remaining = 1024 * 1024usize;
+    let mut truncated = false;
+    'chunks: for ch in out.chunks.iter() {
+        let bytes: &[u8] = ch.bytes.as_ref();
+        let take = bytes.len().min(remaining);
+        remaining -= take;
+        truncated |= take < bytes.len();
+        // A preview boundary can bisect a valid UTF-8 scalar. Keep lossy decoding
+        // for invalid output, but don't manufacture a replacement character here.
+        let mut end = take;
+        if truncated {
+            for start in take.saturating_sub(3)..take {
+                let mut chunks = bytes[start..bytes.len().min(take + 3)].utf8_chunks();
+                if let Some(chunk) = chunks.next() {
+                    if chunk.valid().chars().next().is_some_and(|c| c.len_utf8() > take - start) {
+                        end = start;
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&bytes[..end]);
         let ends_nl = text.ends_with('\n');
         let mut first_seg = true;
         for seg in text.split('\n') {
@@ -4959,6 +5019,10 @@ fn layout_command_output(
                     continue;
                 }
             }
+            if lines.len() >= 501 {
+                truncated = true;
+                break 'chunks;
+            }
             lines.push((ch.at.0, ch.stream, s.to_owned()));
             first_seg = false;
         }
@@ -4966,6 +5030,9 @@ fn layout_command_output(
             lines.pop();
         }
         prev_ended_nl = ends_nl;
+        if truncated {
+            break;
+        }
     }
     while lines.last().is_some_and(|l| l.2.is_empty()) {
         lines.pop();
@@ -4973,7 +5040,9 @@ fn layout_command_output(
 
     if lines.is_empty() {
         draw_meta_pill(scene, y0, 0.0);
-        let empty_msg = if out.exit_code != 0 {
+        let empty_msg = if truncated {
+            "(preview truncated, inspect .events)".to_owned()
+        } else if out.exit_code != 0 {
             format!("(exited with code {}, no stdout/stderr)", out.exit_code)
         } else {
             "(no stdout/stderr)".to_owned()
@@ -4985,7 +5054,7 @@ fn layout_command_output(
     // Structured interactive CLI Help / Man-Page rendering (`git --help`, `rg --help`,
     // `blaze --help`, `man ...`, etc.) with syntax-highlighted Usage, runnable Examples,
     // categorized subcommand/flag tables, inline Markdown chips, and one-click drill-down.
-    if lines.len() <= 500 {
+    if !truncated && lines.len() <= 500 {
         let all_refs: Vec<&str> = lines.iter().map(|(_, _, s)| s.as_str()).collect();
         let help_h = with_cached_help_doc(
             block_id,
@@ -5119,8 +5188,7 @@ fn layout_command_output(
                         }
                     }
                     let take = max_cols - col;
-                    let total_chars = rest.chars().count();
-                    let (chunk, next_rest) = if total_chars <= take {
+                    let (chunk, next_rest) = if rest.chars().nth(take).is_none() {
                         (rest, "")
                     } else {
                         // Prefer breaking at the last space within `take` so words never split mid-word!
@@ -5187,11 +5255,15 @@ fn layout_command_output(
         );
         li += 1;
     }
-    if lines.len() > max_display_lines {
+    if truncated || lines.len() > max_display_lines {
         scene.text(
             x0,
             cur_y,
-            format!("… {} more lines (inspect via `.events` or `.stdout`)", lines.len() - max_display_lines),
+            if truncated {
+                "… preview truncated (inspect via `.events` or `.stdout`)".to_owned()
+            } else {
+                format!("… {} more lines (inspect via `.events` or `.stdout`)", lines.len() - max_display_lines)
+            },
             theme::INK_4,
             false,
             true,
@@ -5248,6 +5320,10 @@ fn ansi_256_color(n: u8) -> [f32; 4] {
 fn apply_sgr_params(params: &str, style: &mut AnsiStyle) {
     if params.is_empty() {
         *style = AnsiStyle::default();
+        return;
+    }
+    // Ignore an oversized control sequence as a unit, without applying a partial style.
+    if params.len() > 1024 {
         return;
     }
     let nums: Vec<u16> = params
@@ -6596,7 +6672,8 @@ fn layout_inline_prompt(
     // Line 2+: `❯` prompt + editable syntax-highlighted text + Fish ghost text directly inline.
     let input_y = y0 + cap_h + 4.0;
     let line_step = m.ch + 2.0;
-    let num_lines = editor.text.split('\n').count().max(1);
+    let oversized = editor.text.len() > MAX_HIGHLIGHT_BYTES;
+    let num_lines = if oversized { 1 } else { editor.text.split('\n').count() };
     let text_h = (num_lines as f32 * line_step - 2.0).max(m.ch);
 
     // Subtle inline drop halo ONLY when dragging an item (`Cargo.lock`, etc.) into the prompt.
@@ -6635,6 +6712,13 @@ fn layout_inline_prompt(
     );
     scene.composer_text_origin = [text_x, input_y];
 
+    // The preview replaces the entire command, including its selection and cursor.
+    if oversized {
+        scene.cursor_rect = None;
+        scene.text(text_x, input_y, "Command too large to highlight", theme::INK_4, false, true, clip_id);
+        return input_y + text_h - y0 + 2.0;
+    }
+
     if let Some((sel_s, sel_e)) = editor.selection_range() {
         let mut line_start_b = 0usize;
         for (li, line) in editor.text.split('\n').enumerate() {
@@ -6656,11 +6740,9 @@ fn layout_inline_prompt(
     let rendered_h = if editor.text.is_empty() {
         m.ch
     } else {
-        let spans = editor.highlight_spans();
         let h = layout_highlighted_source(
             scene,
             &editor.text,
-            &spans,
             Some(&editor.abbreviations),
             Some(prompt.cwd.as_str()),
             Some(editor.cursor),
@@ -9532,7 +9614,13 @@ fn layout_active_popover(
                 );
                 scene.overlay_ui_small(kill_x0 + 6.0, ty1, kill_lbl, theme::DANGER, true, false, 0);
 
-                let (act_lbl, act_fg, act_bg, action) = if let Some(sp) = item.shell_pane {
+                let target = item.shell_pane.and_then(|sp| {
+                    match u32::try_from(sp.pane_id) {
+                        Ok(id) => Some((sp, PaneId(id))),
+                        Err(_) => None,
+                    }
+                });
+                let (act_lbl, act_fg, act_bg, action) = if let Some((sp, pane)) = target {
                     let lbl = if sp.is_alt_screen {
                         format!("Pane {} · TUI ↗", sp.pane_number)
                     } else {
@@ -9543,7 +9631,7 @@ fn layout_active_popover(
                         theme::rgb(0x8c, 0xc2, 0xff),
                         theme::rgba(0x58, 0x9d, 0xf6, 0.18),
                         HitAction::FocusPaneBlock {
-                            pane: crate::tiling::PaneId(sp.pane_id as u32),
+                            pane,
                             block: crate::blocks::BlockId(sp.block_id),
                         },
                     )
@@ -9559,7 +9647,7 @@ fn layout_active_popover(
                 let act_x1 = kill_x0 - 6.0;
                 let act_x0 = act_x1 - act_w;
                 scene.overlay_fill_rect([act_x0, ty1 - 1.5, act_x1, ty1 + m.ch + 1.5], 4.5, act_bg, 0);
-                scene.overlay_ui_small(act_x0 + 6.0, ty1, &act_lbl, act_fg, item.shell_pane.is_some(), false, 0);
+                scene.overlay_ui_small(act_x0 + 6.0, ty1, &act_lbl, act_fg, target.is_some(), false, 0);
 
                 let mut rx = act_x0 - 8.0;
                 let max_mem = summary

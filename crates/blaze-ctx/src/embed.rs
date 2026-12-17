@@ -156,7 +156,7 @@ impl<'a> EmbeddingStore<'a> {
         root.field("dim", Value::Int(Int::from_u64(self.dim as u64)), alloc);
         let mut vecs = Map::with_capacity_in(self.vectors.len(), alloc);
         for (k, v) in self.vectors.iter() {
-            let mut bytes = DataVec::with_capacity_in(v.len() * 4, alloc);
+            let mut bytes = DataVec::with_capacity_in(core::mem::size_of_val(v.as_slice()), alloc);
             for &f in v.as_slice() {
                 bytes.extend_from_slice(&f.to_le_bytes());
             }
@@ -195,11 +195,14 @@ impl<'a> EmbeddingStore<'a> {
                 return Err(EmbedError::DimensionMismatch { expected: dim, found });
             }
             with alloc = alloc {
-                let mut floats = Scratch::with_capacity(found);
-                for chunk in raw.as_slice().chunks_exact(4) {
-                    floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                let mut floats = Scratch::with_capacity(found.min(crate::tree::MAX_CACHE_RESERVE));
+                for (index, chunk) in raw.as_slice().chunks_exact(4).enumerate() {
+                    let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if !value.is_finite() {
+                        return Err(EmbedError::NonFiniteValue { index });
+                    }
+                    floats.push(value);
                 }
-                store.validate_query(floats.as_slice())?;
                 store.vectors.insert(Text::from_str(k), floats);
             }
         }

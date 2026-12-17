@@ -52,6 +52,18 @@ fn hash_key<Q: Hash + ?Sized>(key: &Q) -> u64 {
     h.finish()
 }
 
+// Distinct hashes diverge by shift 60 at the latest. Equal hashes share
+// a collision node, so every HAMT walk crosses at most 13 branches.
+#[inline]
+fn branch_bit(hash: u64, shift: u32) -> u32 {
+    1u32 << ((hash >> shift) & ((1u64 << BITS) - 1))
+}
+
+#[inline]
+fn child_index(bitmap: u32, bit: u32) -> usize {
+    usize::try_from((bitmap & (bit - 1)).count_ones()).expect("at most 31 preceding branches")
+}
+
 // =============================================================================
 // PMap: Persistent HAMT
 // =============================================================================
@@ -154,11 +166,11 @@ impl<'a, K: Eq + Hash + Clone, V: Clone> PMap<'a, K, V> {
                     return None;
                 }
                 MapNode::Branch { bitmap, children } => {
-                    let bit = 1u32 << ((hash >> shift) as usize & MASK);
+                    let bit = branch_bit(hash, shift);
                     if bitmap & bit == 0 {
                         return None;
                     }
-                    let idx = (bitmap & (bit - 1)).count_ones() as usize;
+                    let idx = child_index(*bitmap, bit);
                     node = children.get(idx)?.as_ref();
                     shift += BITS;
                 }
@@ -314,8 +326,8 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
             }
         }
         MapNode::Branch { bitmap, children } => {
-            let bit = 1u32 << ((hash >> shift) as usize & MASK);
-            let idx = (*bitmap & (bit - 1)).count_ones() as usize;
+            let bit = branch_bit(hash, shift);
+            let idx = child_index(*bitmap, bit);
             if *bitmap & bit != 0 {
                 insert_node(&mut children[idx], hash, shift + BITS, key, val)
             } else {
@@ -335,13 +347,11 @@ fn merge_two_leaves<'a, K: Clone, V: Clone>(
     n2: ARc<'a, MapNode<'a, K, V>>,
     shift: u32,
 ) -> MapNode<'a, K, V> using alloc: Alloc<'a> {
-    let i1 = (h1 >> shift) as usize & MASK;
-    let i2 = (h2 >> shift) as usize & MASK;
-    if i1 != i2 {
-        let b1 = 1u32 << i1;
-        let b2 = 1u32 << i2;
+    let b1 = branch_bit(h1, shift);
+    let b2 = branch_bit(h2, shift);
+    if b1 != b2 {
         let mut children = Scoped::new(Vec::with_capacity(2), alloc);
-        if i1 < i2 {
+        if b1 < b2 {
             children.push(n1);
             children.push(n2);
         } else {
@@ -353,7 +363,7 @@ fn merge_two_leaves<'a, K: Clone, V: Clone>(
         let sub = merge_two_leaves(h1, n1, h2, n2, shift + BITS);
         let mut children = Scoped::new(Vec::with_capacity(1), alloc);
         children.push(Rc::new_in(sub, alloc));
-        MapNode::Branch { bitmap: 1u32 << i1, children }
+        MapNode::Branch { bitmap: b1, children }
     }
 }
 
@@ -408,11 +418,11 @@ where
             }
         }
         MapNode::Branch { bitmap, children } => {
-            let bit = 1u32 << ((hash >> shift) as usize & MASK);
+            let bit = branch_bit(hash, shift);
             if bitmap & bit == 0 {
                 return (None, None);
             }
-            let idx = (bitmap & (bit - 1)).count_ones() as usize;
+            let idx = child_index(*bitmap, bit);
             // Quick existence check before calling make_mut on the branch.
             if !exists_in_node(&children[idx], hash, shift + BITS, key) {
                 return (None, None);
@@ -459,11 +469,11 @@ where
             *eh == hash && entries.iter().any(|(k, _)| k.borrow() == key)
         }
         MapNode::Branch { bitmap, children } => {
-            let bit = 1u32 << ((hash >> shift) as usize & MASK);
+            let bit = branch_bit(hash, shift);
             if bitmap & bit == 0 {
                 return false;
             }
-            let idx = (bitmap & (bit - 1)).count_ones() as usize;
+            let idx = child_index(*bitmap, bit);
             exists_in_node(&children[idx], hash, shift + BITS, key)
         }
     }

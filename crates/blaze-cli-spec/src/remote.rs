@@ -691,7 +691,7 @@ fn detect_blaze<'s>(
     if !active_text.contains(':') {
         return None;
     }
-    let mut words = Vec::with_capacity(completed.len() + 1);
+    let mut words = Vec::with_capacity(completed.len().checked_add(1)?);
     for token in completed {
         words.push(crate::explain::strip_outer_quotes(token.raw));
     }
@@ -768,11 +768,11 @@ fn push_percent_encoded(out: &mut String, s: &str) using alloc: Alloc<'_> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
+            out.push(char::from(b));
         } else {
             out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
         }
     }
 }
@@ -1264,8 +1264,8 @@ impl<'b> JsonScanner<'b> {
                                 if let Some(low) = self.parse_hex4().filter(|low| (0xDC00..=0xDFFF).contains(low))
                                 {
                                     let combined = 0x10000
-                                        + (((code as u32) - 0xD800) << 10)
-                                        + ((low as u32) - 0xDC00);
+                                        + ((u32::from(code) - 0xD800) << 10)
+                                        + (u32::from(low) - 0xDC00);
                                     char::from_u32(combined)?
                                 } else {
                                     self.pos = saved;
@@ -1277,7 +1277,7 @@ impl<'b> JsonScanner<'b> {
                         } else if (0xDC00..=0xDFFF).contains(&code) {
                             '\u{FFFD}'
                         } else {
-                            char::from_u32(code as u32)?
+                            char::from_u32(u32::from(code))?
                         }
                     }
                     _ => return None,
@@ -1299,9 +1299,9 @@ impl<'b> JsonScanner<'b> {
         let mut val = 0u16;
         for &b in self.input.get(self.pos..end)? {
             let digit = match b {
-                b'0'..=b'9' => (b - b'0') as u16,
-                b'a'..=b'f' => (b - b'a' + 10) as u16,
-                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
                 _ => return None,
             };
             val = (val << 4) | digit;

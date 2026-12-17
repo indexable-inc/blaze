@@ -441,8 +441,8 @@ fn add_weighted_tokens<'a>(
 fn prepare_corpus<'a, 'idx, 'storage>(
     index: &'idx CtxIndex<'storage>,
 ) -> Scratch<'a, PreparedDoc<'a, 'idx, 'storage>> using alloc: Alloc<'a> {
-    let total = index.crates.len() + index.docs.len() + index.notes.len();
-    let mut corpus = Scratch::with_capacity(total);
+    let total = index.crates.len().saturating_add(index.docs.len()).saturating_add(index.notes.len());
+    let mut corpus = Scratch::with_capacity(total.min(crate::tree::MAX_CACHE_RESERVE));
 
     for c in index.crates.as_slice() {
         let mut tf = ABTreeMap::new_in(alloc);
@@ -1040,7 +1040,7 @@ fn pack_to_budget<'a>(
     // additional row costs more than the possible one-digit decrease in omitted.
     let mut primary_count = kept_primary.len();
     let mut last_fit = 0;
-    let mut first_over = primary_count + 1;
+    let mut first_over = primary_count.checked_add(1).ok_or(SearchError::BudgetRender)?;
     loop {
         let hits = merge_ranked_hits(&kept_primary.as_slice()[..primary_count], kept_kb.as_slice());
         let mut probe = SearchResult {
@@ -1060,8 +1060,8 @@ fn pack_to_budget<'a>(
         // The probe rendered a single '0'. Account for the extra decimal digits
         // until writing the count no longer changes its own token estimate.
         loop {
-            let extra = probe.used_tokens.max(1).ilog10() as usize;
-            let actual = (rendered.len() + extra).div_ceil(4);
+            let extra = usize::try_from(probe.used_tokens.max(1).ilog10()).map_err(|_| SearchError::BudgetRender)?;
+            let actual = rendered.len().checked_add(extra).ok_or(SearchError::BudgetRender)?.div_ceil(4);
             if actual == probe.used_tokens {
                 break;
             }
@@ -1108,7 +1108,8 @@ fn merge_ranked_hits<'a>(
     primary: &[SearchHit<'_>],
     kb: &[SearchHit<'_>],
 ) -> Scratch<'a, SearchHit<'a>> using alloc: Alloc<'a> {
-    let mut out = Scratch::with_capacity(primary.len() + kb.len());
+    let total = primary.len().saturating_add(kb.len());
+    let mut out = Scratch::with_capacity(total.min(crate::tree::MAX_CACHE_RESERVE));
     for h in primary.iter().chain(kb.iter()) {
         out.push(clone_hit(h));
     }
@@ -1118,7 +1119,7 @@ fn merge_ranked_hits<'a>(
             .then_with(|| a.id.as_str().cmp(b.id.as_str()))
     });
     for (i, h) in out.as_mut_slice().iter_mut().enumerate() {
-        h.rank = (i + 1) as u32;
+        h.rank = u32::try_from(i.saturating_add(1)).unwrap_or(u32::MAX);
         // Display precision must not turn a close result into an ID tie.
         h.score = round3(h.score);
     }

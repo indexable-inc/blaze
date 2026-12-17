@@ -20,6 +20,7 @@ use blaze_cli_spec::remote::{RemoteProvider, build_endpoint, parse_response};
 use blaze_own::Alloc;
 use blaze_sh::Scoped;
 
+use crate::{CaptureLimit, capture_command};
 use crate::git_meta_driver::avatar_cache_dir;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +45,7 @@ const GH_TOKEN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const MIN_IMAGE_BYTES: usize = 101;
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CANDIDATES: usize = 10; // Requested page size for each search endpoint.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SANITIZED_LOGIN_LEN: usize = 64;
 
@@ -228,6 +230,9 @@ fn is_query_still_current(my_gen: u64, cache_key: &str) -> bool {
 /// - On cache miss, debounces for 120ms and spawns a bounded background fetch worker that updates
 ///   the cache, prefetches top-8 org/owner avatars, and bumps [`remote_complete_revision`].
 pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> RemotePoll {
+    if query.len() > 4096 {
+        return RemotePoll::Failed { why: "remote query exceeds 4096 bytes".to_owned() };
+    }
     let Some(endpoint) = build_endpoint(provider.clone(), query, Alloc::global()) else {
         return RemotePoll::Idle;
     };
@@ -323,8 +328,25 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
                                 return;
                             }
                         };
-                        let mut out = Vec::with_capacity(parsed.len());
-                        for cand in parsed.as_slice() {
+                        let mut out = Vec::with_capacity(parsed.len().min(MAX_CANDIDATES));
+                        // Bound retained string data as well as the number of entries.
+                        let mut remaining = 128 * 1024usize;
+                        for cand in parsed.as_slice().iter().take(MAX_CANDIDATES) {
+                            let bytes = cand.label.as_str().len()
+                                .saturating_add(cand.insert.as_str().len())
+                                .saturating_add(cand.detail.as_str().len())
+                                .saturating_add(cand.doc.as_str().len())
+                                .saturating_add(cand.owner_login.as_ref().map_or(0, |s| s.as_str().len()))
+                                .saturating_add(cand.avatar_url.as_ref().map_or(0, |s| s.as_str().len()));
+                            let Some(left) = remaining.checked_sub(bytes) else {
+                                if let Ok(mut map) = cache.lock() {
+                                    map.insert_failed(key_bg, "remote results exceed cache budget".to_owned(), Instant::now());
+                                }
+                                drop(guard);
+                                REVISION.fetch_add(1, Ordering::Relaxed);
+                                return;
+                            };
+                            remaining = left;
                             out.push(CachedCandidate {
                                 label: cand.label.as_str().to_owned(),
                                 insert: cand.insert.as_str().to_owned(),
@@ -408,17 +430,19 @@ fn fetch_remote_body(provider: RemoteProvider, url: &str) -> Option<Vec<u8>> {
         }
     }
 
-    let out = cmd
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > MAX_RESPONSE_BYTES {
-        return None;
-    }
-    Some(out.stdout)
+    curl_body(cmd, url, MAX_RESPONSE_BYTES)
+}
+
+fn curl_body(mut cmd: Command, url: &str, limit: usize) -> Option<Vec<u8>> {
+    cmd.arg("--").arg(url).stdin(Stdio::null());
+    let out = match capture_command(cmd, Duration::from_secs(5), CaptureLimit::Complete(limit)) {
+        Ok(out) => out,
+        Err(error) => {
+            eprintln!("blaze-shell: curl capture failed: {error}");
+            return None;
+        }
+    };
+    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
 
 fn cached_github_token() -> Option<&'static str> {
@@ -438,44 +462,20 @@ fn cached_github_token() -> Option<&'static str> {
 }
 
 fn fetch_gh_auth_token(timeout: Duration) -> Option<String> {
-    let mut child = Command::new("gh")
-        .args(["auth", "token"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let out = child.wait_with_output().ok()?;
-                let raw = String::from_utf8_lossy(&out.stdout);
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
-                    return None;
-                }
-                return Some(trimmed.to_owned());
-            }
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token"]).stdin(Stdio::null());
+    let Ok(out) = capture_command(cmd, timeout, CaptureLimit::Complete(16 * 1024)) else {
+        return None;
+    };
+    if !out.status.success() {
+        return None;
     }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Sanitize a GitHub owner/org login into lowercase ASCII `[a-z0-9_-]` suitable for a flat
@@ -520,7 +520,7 @@ fn is_fresh_avatar_file(path: &Path, now: SystemTime, max_age: Duration) -> bool
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() < MIN_IMAGE_BYTES as u64 {
+    if !meta.is_file() || !(MIN_IMAGE_BYTES as u64..=MAX_IMAGE_BYTES as u64).contains(&meta.len()) {
         return false;
     }
     let Ok(modified) = meta.modified() else {
@@ -585,7 +585,7 @@ pub fn lookup_or_fetch_org_avatar(owner_login: &str, avatar_url: Option<&str>) -
     }
 
     let url = avatar_url?.trim();
-    if !url.starts_with("https://") {
+    if url.len() > 8192 || !url.starts_with("https://") {
         return None;
     }
 
@@ -641,27 +641,19 @@ fn fetch_org_avatar_bg(sanitized: &str, url: &str, dir: &Path) -> bool {
     let tmp_path = dir.join(format!("org_{sanitized}.{pid}.{seq}.tmp"));
     let final_path = dir.join(format!("org_{sanitized}.img"));
 
-    let ok = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--max-time",
-            "4",
-            "--connect-timeout",
-            "3",
-            "-H",
-            "User-Agent: blaze-shell/0.1",
-            "-o",
-        ])
-        .arg(&tmp_path)
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-
-    let valid = ok && fs::read(&tmp_path).is_ok_and(|bytes| is_valid_image_bytes(&bytes));
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "4",
+        "--connect-timeout",
+        "3",
+        "-H",
+        "User-Agent: blaze-shell/0.1",
+    ]);
+    let valid = curl_body(cmd, url, MAX_IMAGE_BYTES).is_some_and(|bytes| {
+        is_valid_image_bytes(&bytes) && fs::write(&tmp_path, bytes).is_ok()
+    });
     if valid && fs::rename(&tmp_path, &final_path).is_ok() {
         record_org_avatar_mem(
             sanitized.to_owned(),

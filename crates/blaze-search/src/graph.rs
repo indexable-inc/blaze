@@ -11,6 +11,10 @@ use crate::model::{DocId, Edge, EdgeKind};
 /// so a massive refactor commit cannot cause $O(N^2)$ edge blowup.
 pub const MAX_COCHANGE_GROUP: usize = 32;
 
+// The dense rank, next, teleport and outgoing-weight arrays share a 256 MiB budget.
+const MAX_RANK_DOCS: usize = (256 * 1024 * 1024)
+    / (2 * core::mem::size_of::<f32>() + 2 * core::mem::size_of::<f64>());
+
 /// Log-compressed authority contribution `ln(1 + max(0, pagerank))` for ranking fusion.
 #[inline]
 pub fn authority_boost(pagerank: f32) -> f32 {
@@ -84,7 +88,11 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         if n < 2 {
             return;
         }
-        let pair_weight = weight / f64::from(u32::try_from(n - 1).unwrap_or(1)) as f32;
+        // Divide by the peer count before rounding the finite result to edge precision.
+        let pair_weight = (f64::from(weight) / (n - 1) as f64) as f32;
+        if pair_weight == 0.0 {
+            return;
+        }
         for (i, &src) in capped.iter().enumerate() {
             for &dst in capped.iter().skip(i + 1) {
                 if src != dst {
@@ -107,7 +115,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
 
     /// Computes deterministic global PageRank over `0..doc_count`, normalized so the mean
     /// authority across all documents is `1.0`. Returns an empty vector if the count
-    /// exceeds the document ID space or the addressable working array length.
+    /// would require over 256 MiB of dense working arrays.
     pub fn compute_pagerank(
         &self,
         doc_count: usize,
@@ -123,7 +131,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
     ///
     /// When `seeds` is empty (or has zero valid positive weight), falls back to uniform
     /// teleportation (standard PageRank). Returns an empty vector if the count
-    /// exceeds the document ID space or the addressable working array length.
+    /// would require over 256 MiB of dense working arrays.
     pub fn personalized_pagerank(
         &self,
         doc_count: usize,
@@ -132,10 +140,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         max_iters: usize,
         eps: f32,
     ) -> Vec<f32, A> {
-        if doc_count == 0
-            || u32::try_from(doc_count - 1).is_err()
-            || core::alloc::Layout::array::<f64>(doc_count).is_err()
-        {
+        if doc_count == 0 || doc_count > MAX_RANK_DOCS {
             return Vec::new_in(self.alloc.clone());
         }
         let mut rank = Vec::with_capacity_in(doc_count, self.alloc.clone());

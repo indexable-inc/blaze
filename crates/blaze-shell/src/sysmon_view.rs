@@ -1705,7 +1705,7 @@ fn draw_process_cell(
         };
         let chev_col = if selected { theme::INK_1 } else { theme::INK_2 };
 
-        let depth = (row.depth as usize).min(TREE_MAX_VISUAL_DEPTH);
+        let depth = usize::from(row.depth).min(TREE_MAX_VISUAL_DEPTH);
         let stem_x = |lvl: usize| (x0 + TREE_BASE_X + lvl as f32 * TREE_INDENT).round();
         let cy = (ry0 + ROW_H * 0.5).round();
         let my_x = stem_x(depth);

@@ -128,7 +128,7 @@ impl<'a> EngineState<'a> {
     }
 
     pub fn push_rust_cell(&mut self, code: &str) -> u64 {
-        let id = self.rust_cells.len() as u64 + 1;
+        let id = u64::try_from(self.rust_cells.len()).unwrap_or(u64::MAX).saturating_add(1);
         self.rust_cells.push(RustCell { id, code: Rc::from_str_in(code, self.alloc) });
         self.generation = self.generation.wrapping_add(1);
         id
@@ -139,7 +139,7 @@ impl<'a> EngineState<'a> {
     pub fn env_record(&self) -> Record<'a> {
         let alloc = self.alloc;
         let mut pairs = LinearGuard::new(
-            with alloc = alloc { Vec::with_capacity(self.env.len() + 1) },
+            with alloc = alloc { Vec::with_capacity(self.env.len().saturating_add(1).min(crate::MAX_ITEMS)) },
             |v| v.drop_with(alloc),
         );
         self.env.for_each(&mut |k, v| {

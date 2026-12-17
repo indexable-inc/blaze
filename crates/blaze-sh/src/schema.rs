@@ -35,6 +35,15 @@ pub const MAX_DEPTH: usize = 4;
 pub const MAX_FIELDS: usize = 128;
 const MAX_SAMPLE_ROWS: usize = 4096;
 const MAX_DISTINCT_TRACK: usize = 256;
+// Paths are executable queries. Omit oversized keys instead of truncating
+// them into a different, possibly valid key.
+const MAX_KEY_BYTES: usize = 1024;
+const MAX_PATTERN_BYTES: usize = 4096;
+const MAX_RECORD_KEYS: usize = 48;
+
+fn profile_count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
 
 #[blaze::linear]
 struct FieldRow {
@@ -76,7 +85,7 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
 
     match value {
         Value::Record(rec) => {
-            root_count = rec.len() as i64;
+            root_count = profile_count(rec.len());
             let _ = write!(
                 Writer(&mut summary, alloc),
                 "record · {} {}",
@@ -86,7 +95,7 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
             profile_record_fields(rec, "", 0, &mut rows);
         }
         Value::Table(tbl) => {
-            root_count = tbl.nrows() as i64;
+            root_count = profile_count(tbl.nrows());
             let _ = write!(
                 Writer(&mut summary, alloc),
                 "table · {} {} × {} {}",
@@ -98,7 +107,7 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
             profile_table_columns(tbl, "", 0, &mut rows);
         }
         Value::List(items) => {
-            root_count = items.len() as i64;
+            root_count = profile_count(items.len());
             let _ = write!(
                 Writer(&mut summary, alloc),
                 "list · {} {}",
@@ -117,7 +126,11 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
             );
             profile_output_fields(out, "", 0, &mut rows);
         }
-        scalar => {
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => {
+            let scalar = value;
             root_count = 1;
             let mut val_preview = String::new();
             format_compact_value(scalar, 64, &mut val_preview);
@@ -181,7 +194,7 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
 }
 
 fn push_child_path(parent: &str, key: &str) -> String using alloc: Alloc<'_> {
-    let mut p = String::with_capacity(parent.len() + key.len() + 2);
+    let mut p = String::new();
     p.push_str(parent);
     p.push('.');
     p.push_str(key);
@@ -197,7 +210,7 @@ fn profile_record_fields<'a>(
     if depth >= MAX_DEPTH {
         return;
     }
-    for (k, v) in rec.iter() {
+    for (k, v) in rec.iter().take(MAX_FIELDS).filter(|(k, _)| k.len() <= MAX_KEY_BYTES) {
         if rows.len() >= MAX_FIELDS {
             break;
         }
@@ -211,7 +224,7 @@ fn profile_record_fields<'a>(
                     if i > 0 {
                         sample.push_str(", ");
                     }
-                    sample.push_str(sk);
+                    sample.push_str(truncate_prefix_display(sk, 52));
                 }
                 if sub.len() > 4 {
                     let _ = write!(Writer(&mut sample, alloc), ", +{}", sub.len() - 4);
@@ -219,7 +232,7 @@ fn profile_record_fields<'a>(
                 rows.push(FieldRow {
                     path: String::from_str(path.as_str()),
                     name: String::from_str(k),
-                    depth: depth as i64,
+                    depth: profile_count(depth),
                     ty,
                     pattern: String::new(),
                     present: 1,
@@ -239,12 +252,12 @@ fn profile_record_fields<'a>(
                 rows.push(FieldRow {
                     path: String::from_str(path.as_str()),
                     name: String::from_str(k),
-                    depth: depth as i64,
+                    depth: profile_count(depth),
                     ty,
                     pattern: String::new(),
                     present: 1,
                     total: 1,
-                    unique: tbl.nrows() as i64,
+                    unique: profile_count(tbl.nrows()),
                     sample,
                     hist: String::new(),
                 });
@@ -266,12 +279,12 @@ fn profile_record_fields<'a>(
                     rows.push(FieldRow {
                         path: String::from_str(path.as_str()),
                         name: String::from_str(k),
-                        depth: depth as i64,
+                        depth: profile_count(depth),
                         ty,
                         pattern: String::new(),
                         present: 1,
                         total: 1,
-                        unique: items.len() as i64,
+                        unique: profile_count(items.len()),
                         sample,
                         hist: String::new(),
                     });
@@ -286,7 +299,7 @@ fn profile_record_fields<'a>(
                     rows.push(FieldRow {
                         path,
                         name: String::from_str(k),
-                        depth: depth as i64,
+                        depth: profile_count(depth),
                         ty,
                         pattern: String::new(),
                         present: 1,
@@ -303,7 +316,7 @@ fn profile_record_fields<'a>(
                 rows.push(FieldRow {
                     path: String::from_str(path.as_str()),
                     name: String::from_str(k),
-                    depth: depth as i64,
+                    depth: profile_count(depth),
                     ty: String::from_str("output"),
                     pattern: String::new(),
                     present: 1,
@@ -315,7 +328,11 @@ fn profile_record_fields<'a>(
                 profile_output_fields(out, path.as_str(), depth + 1, rows);
                 path.free();
             }
-            scalar => {
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_) => {
+                let scalar = v;
                 let mut sample = String::new();
                 let mut pat = String::new();
                 if matches!(scalar, Value::Nothing) {
@@ -334,7 +351,7 @@ fn profile_record_fields<'a>(
                 rows.push(FieldRow {
                     path,
                     name: String::from_str(k),
-                    depth: depth as i64,
+                    depth: profile_count(depth),
                     ty: String::from_str(scalar.type_name()),
                     pattern: pat,
                     present: i64::from(!matches!(scalar, Value::Nothing)),
@@ -359,7 +376,10 @@ fn profile_table_columns<'a>(
     }
     let total = tbl.nrows();
     let scan_n = total.min(MAX_SAMPLE_ROWS);
-    for (name, col) in tbl.columns.iter().zip(tbl.cols.iter()) {
+    for (name, col) in tbl.columns.iter().zip(tbl.cols.iter())
+        .take(MAX_FIELDS)
+        .filter(|(name, _)| name.len() <= MAX_KEY_BYTES)
+    {
         if rows.len() >= MAX_FIELDS {
             break;
         }
@@ -433,20 +453,20 @@ fn profile_list_of_records<'a>(
     depth: usize,
     rows: &mut Vec<FieldRow>,
 ) using alloc: Alloc<'a> {
-    if depth >= MAX_DEPTH {
+    if depth >= MAX_DEPTH || rows.len() >= MAX_FIELDS {
         return;
     }
     let total = items.len();
     let scan_n = total.min(MAX_SAMPLE_ROWS);
     let mut keys = Vec::new();
     let mut seen = BTreeSet::new();
-    for i in 0..scan_n {
+    'records: for i in 0..scan_n {
         if let Some(Value::Record(r)) = items.get(i) {
-            for (k, _) in r.iter() {
+            for (k, _) in r.iter().take(MAX_RECORD_KEYS).filter(|(k, _)| k.len() <= MAX_KEY_BYTES) {
                 if seen.insert(k) {
                     keys.push(k);
-                    if keys.len() >= 48 {
-                        break;
+                    if keys.len() >= MAX_RECORD_KEYS {
+                        break 'records;
                     }
                 }
             }
@@ -486,7 +506,7 @@ fn profile_output_fields<'a>(
     depth: usize,
     rows: &mut Vec<FieldRow>,
 ) using alloc: Alloc<'a> {
-    if depth >= MAX_DEPTH {
+    if depth >= MAX_DEPTH || rows.len() >= MAX_FIELDS {
         return;
     }
     let mut exit_s = String::new();
@@ -494,7 +514,7 @@ fn profile_output_fields<'a>(
     rows.push(FieldRow {
         path: push_child_path(parent_path, "exit_code"),
         name: String::from_str("exit_code"),
-        depth: depth as i64,
+        depth: profile_count(depth),
         ty: String::from_str("int"),
         pattern: String::from_str("const"),
         present: 1,
@@ -503,12 +523,15 @@ fn profile_output_fields<'a>(
         sample: exit_s,
         hist: String::new(),
     });
+    if rows.len() >= MAX_FIELDS {
+        return;
+    }
     let mut dur_s = String::new();
     let _ = Value::Duration(out.duration).format_cell(&mut Writer(&mut dur_s, alloc));
     rows.push(FieldRow {
         path: push_child_path(parent_path, "duration"),
         name: String::from_str("duration"),
-        depth: depth as i64,
+        depth: profile_count(depth),
         ty: String::from_str("duration"),
         pattern: String::new(),
         present: 1,
@@ -517,12 +540,15 @@ fn profile_output_fields<'a>(
         sample: dur_s,
         hist: String::new(),
     });
+    if rows.len() >= MAX_FIELDS {
+        return;
+    }
     let mut out_s = String::new();
     let _ = write!(Writer(&mut out_s, alloc), "{} bytes", out.stdout_len());
     rows.push(FieldRow {
         path: push_child_path(parent_path, "stdout"),
         name: String::from_str("stdout"),
-        depth: depth as i64,
+        depth: profile_count(depth),
         ty: String::from_str("string"),
         pattern: String::new(),
         present: i64::from(out.stdout_len() > 0),
@@ -531,12 +557,15 @@ fn profile_output_fields<'a>(
         sample: out_s,
         hist: String::new(),
     });
+    if rows.len() >= MAX_FIELDS {
+        return;
+    }
     let mut err_s = String::new();
     let _ = write!(Writer(&mut err_s, alloc), "{} bytes", out.stderr_len());
     rows.push(FieldRow {
         path: push_child_path(parent_path, "stderr"),
         name: String::from_str("stderr"),
-        depth: depth as i64,
+        depth: profile_count(depth),
         ty: String::from_str("string"),
         pattern: String::new(),
         present: i64::from(out.stderr_len() > 0),
@@ -560,7 +589,7 @@ fn profile_value_series<'a>(
     let mut list_elem_ty: Option<&'static str> = None;
     let mut list_min_len = usize::MAX;
     let mut list_max_len = 0usize;
-    let mut list_sum_len = 0usize;
+    let mut list_sum_len = 0u128;
     let mut list_count = 0usize;
 
     // Numeric tracking (int, float, size, duration)
@@ -568,6 +597,11 @@ fn profile_value_series<'a>(
     let mut num_min = f64::INFINITY;
     let mut num_max = f64::NEG_INFINITY;
     let mut num_sum = 0.0f64;
+    // Keep integer endpoints exact beyond 2^53. At most MAX_SAMPLE_ROWS
+    // signed 64-bit values contribute to the sum.
+    let mut int_min = i64::MAX;
+    let mut int_max = i64::MIN;
+    let mut int_sum = 0i128;
 
     // Distinct value frequency tracking (bounded cleanly)
     let mut counts: BTreeMap<Scoped<'_, String>, u32> = BTreeMap::new();
@@ -602,7 +636,11 @@ fn profile_value_series<'a>(
         }
 
         match v {
-            Value::Int(n) => {
+            Value::Int(n) | Value::Size(crate::value::Bytes(n))
+            | Value::Duration(crate::value::Nanos(n)) => {
+                int_min = int_min.min(*n);
+                int_max = int_max.max(*n);
+                int_sum += i128::from(*n);
                 let f = *n as f64;
                 nums.push(f);
                 num_min = num_min.min(f);
@@ -615,24 +653,12 @@ fn profile_value_series<'a>(
                 num_max = num_max.max(*f);
                 num_sum += *f;
             }
-            Value::Size(b) => {
-                let f = b.0 as f64;
-                nums.push(f);
-                num_min = num_min.min(f);
-                num_max = num_max.max(f);
-                num_sum += f;
-            }
-            Value::Duration(d) => {
-                let f = d.0 as f64;
-                nums.push(f);
-                num_min = num_min.min(f);
-                num_max = num_max.max(f);
-                num_sum += f;
-            }
             Value::String(s) => {
                 let st = s.as_ref();
                 str_count += 1;
-                if is_semver(st) {
+                if st.len() > MAX_PATTERN_BYTES {
+                    common_prefix = Some("");
+                } else if is_semver(st) {
                     fmt_semver += 1;
                 } else if is_uuid(st) {
                     fmt_uuid += 1;
@@ -664,7 +690,7 @@ fn profile_value_series<'a>(
                 let len = items.len();
                 list_min_len = list_min_len.min(len);
                 list_max_len = list_max_len.max(len);
-                list_sum_len += len;
+                list_sum_len += len as u128;
                 let lf = len as f64;
                 nums.push(lf);
                 num_min = num_min.min(lf);
@@ -701,7 +727,9 @@ fn profile_value_series<'a>(
     let scaled_present = if samples.len() == total || samples.is_empty() {
         present
     } else {
-        (present * total) / samples.len()
+        // The quotient is at most total, but the product can exceed usize.
+        usize::try_from((present as u128 * total as u128) / samples.len() as u128)
+            .unwrap_or(total)
     };
     let nullable = present < samples.len();
 
@@ -792,10 +820,14 @@ fn profile_value_series<'a>(
     let mut hist = String::new();
     if !nums.is_empty() && num_max > num_min {
         let mut bins = [0u32; 8];
-        let span = num_max - num_min;
+        // Opposite finite extremes can overflow the subtraction.
+        let scale = if (num_max - num_min).is_finite() { 1.0 } else { 0.5 };
+        let low = num_min * scale;
+        let span = num_max * scale - low;
+        let edges = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
         for &v in nums.iter() {
-            let norm = ((v - num_min) / span).clamp(0.0, 1.0);
-            let idx = ((norm * 8.0) as usize).min(7);
+            let norm = (v * scale - low) / span;
+            let idx = edges.partition_point(|edge| *edge <= norm);
             bins[idx] = bins[idx].saturating_add(1);
         }
         hist.push_str("num:");
@@ -816,7 +848,7 @@ fn profile_value_series<'a>(
             let _ = write!(Writer(&mut hist, alloc), "{c}");
         }
         let top_sum: u32 = distinct.iter().take(take_n).map(|(_, c)| *c).sum();
-        let rest = (present as u32).saturating_sub(top_sum);
+        let rest = u32::try_from(present).unwrap_or(u32::MAX).saturating_sub(top_sum);
         if rest > 0 {
             let _ = write!(Writer(&mut hist, alloc), ",{rest}");
         }
@@ -826,30 +858,41 @@ fn profile_value_series<'a>(
     let mut sample = String::new();
     if present == 0 {
         sample.push_str("all null");
-    } else if !nums.is_empty() && matches!(primary_ty, Some("int" | "float" | "size" | "duration")) {
-        let mean = num_sum / (nums.len() as f64);
+    } else if !mixed_types && !nums.is_empty()
+        && matches!(primary_ty, Some("int" | "float" | "size" | "duration"))
+    {
+        let mean = if primary_ty == Some("int") {
+            int_sum as f64 / nums.len() as f64
+        } else if num_sum.is_finite() {
+            num_sum / (nums.len() as f64)
+        } else {
+            let scale = num_min.abs().max(num_max.abs());
+            let normalized = nums.iter().map(|n| *n / scale).sum::<f64>();
+            (normalized / nums.len() as f64).clamp(-1.0, 1.0) * scale
+        };
         match primary_ty {
             Some("size") => {
-                let _ = Value::Size(crate::value::Bytes(num_min as i64)).format_cell(&mut Writer(&mut sample, alloc));
-                if num_max > num_min {
+                let _ = Value::Size(crate::value::Bytes(int_min)).format_cell(&mut Writer(&mut sample, alloc));
+                if int_max > int_min {
                     sample.push_str(" .. ");
-                    let _ = Value::Size(crate::value::Bytes(num_max as i64)).format_cell(&mut Writer(&mut sample, alloc));
+                    let _ = Value::Size(crate::value::Bytes(int_max)).format_cell(&mut Writer(&mut sample, alloc));
                     sample.push_str(" · avg ");
-                    let _ = Value::Size(crate::value::Bytes(mean as i64)).format_cell(&mut Writer(&mut sample, alloc));
+                    let avg = i64::try_from(int_sum / nums.len() as i128).unwrap_or(int_max);
+                    let _ = Value::Size(crate::value::Bytes(avg)).format_cell(&mut Writer(&mut sample, alloc));
                 }
             }
             Some("duration") => {
-                let _ = Value::Duration(crate::value::Nanos(num_min as i64)).format_cell(&mut Writer(&mut sample, alloc));
-                if num_max > num_min {
+                let _ = Value::Duration(crate::value::Nanos(int_min)).format_cell(&mut Writer(&mut sample, alloc));
+                if int_max > int_min {
                     sample.push_str(" .. ");
-                    let _ = Value::Duration(crate::value::Nanos(num_max as i64)).format_cell(&mut Writer(&mut sample, alloc));
+                    let _ = Value::Duration(crate::value::Nanos(int_max)).format_cell(&mut Writer(&mut sample, alloc));
                 }
             }
             Some("int") => {
-                if (num_max - num_min).abs() < f64::EPSILON {
-                    let _ = write!(Writer(&mut sample, alloc), "= {}", num_min as i64);
+                if int_min == int_max {
+                    let _ = write!(Writer(&mut sample, alloc), "= {int_min}");
                 } else {
-                    let _ = write!(Writer(&mut sample, alloc), "{} .. {} · avg {:.1}", num_min as i64, num_max as i64, mean);
+                    let _ = write!(Writer(&mut sample, alloc), "{int_min} .. {int_max} · avg {mean:.1}");
                 }
             }
             Some(_) | None => {
@@ -908,12 +951,12 @@ fn profile_value_series<'a>(
     FieldRow {
         path: String::from_str(path),
         name: String::from_str(name),
-        depth: depth as i64,
+        depth: profile_count(depth),
         ty,
         pattern,
-        present: scaled_present as i64,
-        total: total as i64,
-        unique: unique_count as i64,
+        present: profile_count(scaled_present),
+        total: profile_count(total),
+        unique: profile_count(unique_count),
         sample,
         hist,
     }
@@ -935,6 +978,42 @@ fn infer_list_elem_type<'a>(items: &PVec<'a, Value<'a>>) -> &'static str {
     ty.unwrap_or("any")
 }
 
+// Stop the formatter at the first character beyond the preview, even when a
+// single write contains a multi-megabyte string or a path has many segments.
+struct Preview<'s, 'a> {
+    writer: Writer<'s, 'a>,
+    remaining: usize,
+}
+
+impl core::fmt::Write for Preview<'_, '_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let prefix = truncate_prefix_display(text, self.remaining);
+        self.writer.write_str(prefix)?;
+        self.remaining -= prefix.chars().count();
+        if prefix.len() < text.len() {
+            return Err(core::fmt::Error);
+        }
+        Ok(())
+    }
+}
+
+fn preview_cell(v: &Value<'_>, max_chars: usize, out: &mut String) using alloc: Alloc<'_> {
+    // Output formatting can concatenate the whole stream before writing.
+    if let Value::Output(output) = v {
+        if output.chunks.len() > 256 || output.stdout_len() > 256 {
+            let _ = write!(Writer(out, alloc), "<output exit {}>", output.exit_code);
+            return;
+        }
+    }
+    let mut preview = Preview {
+        writer: Writer(out, alloc),
+        remaining: max_chars.saturating_add(1),
+    };
+    if v.format_cell(&mut preview).is_err() && preview.remaining > 0 {
+        out.push('…');
+    }
+}
+
 fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) using alloc: Alloc<'_> {
     match v {
         Value::List(items) => {
@@ -943,7 +1022,7 @@ fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) u
                 if i > 0 {
                     out.push_str(", ");
                 }
-                let _ = it.format_cell(&mut Writer(out, alloc));
+                preview_cell(it, max_chars, out);
                 if out.len() >= max_chars {
                     break;
                 }
@@ -958,7 +1037,7 @@ fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) u
             | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
             | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
             | Value::Error(_) => {
-            let _ = v.format_cell(&mut Writer(out, alloc));
+            preview_cell(v, max_chars, out);
         }
     }
     if out.chars().count() > max_chars {
@@ -973,7 +1052,9 @@ fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) u
 }
 
 fn detect_string_format(s: &str) -> Option<&'static str> {
-    if is_semver(s) {
+    if s.len() > MAX_PATTERN_BYTES {
+        None
+    } else if is_semver(s) {
         Some("x.y.z")
     } else if is_uuid(s) {
         Some("uuid")
@@ -1074,9 +1155,6 @@ fn common_char_prefix_len(a: &str, b: &str) -> usize {
 }
 
 fn truncate_prefix_display(s: &str, max_chars: usize) -> &str {
-    if s.chars().count() <= max_chars {
-        return s;
-    }
     s.char_indices()
         .nth(max_chars)
         .map(|(i, _)| &s[..i])

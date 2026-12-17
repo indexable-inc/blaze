@@ -765,7 +765,8 @@ pub fn curated_examples_for_in(command: &str) -> Vec<HelpExample> using alloc: A
 pub fn promote_single_quoted_commands_in(text: &str, root_cmd: &str, alloc: Alloc<'_>) -> String {
     with alloc = alloc {
         let root = root_cmd.split_whitespace().next().unwrap_or(root_cmd);
-        let mut out = String::with_capacity(text.len() + 16);
+        // Replacing single quotes with backticks preserves the byte length.
+        let mut out = String::with_capacity(text.len());
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
