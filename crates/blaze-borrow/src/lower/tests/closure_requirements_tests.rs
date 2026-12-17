@@ -189,15 +189,18 @@ fn a_closure_requirement_is_the_owners_finding_at_the_closure() {
         heads.func(f, head);
         let got = findings(&fx, &b, f, root, &facts, &heads, Plant::None);
         std::println!("requirement {}: {got:?}", if stated { "stated" } else { "unstated" });
-        let got = got.expect("lowered");
+        let got = crate::must_ok(got, "lowered");
         if stated {
             assert!(got.is_empty(), "{got:?}");
             continue;
         }
         let range = crate::lower::range_of(&b.view(f, root), cl);
         let mut at: blaze_own::FixedString<64> = blaze_own::FixedString::new();
-        core::fmt::Write::write_fmt(&mut at, format_args!("span: Span {{ lo: {}, hi: {} }}", range.start, range.end)).expect("fits");
-        let at = at.text().expect("fits");
+        crate::must_ok(
+            core::fmt::Write::write_fmt(&mut at, format_args!("span: Span {{ lo: {}, hi: {} }}", range.start, range.end)),
+            "fits",
+        );
+        let at = crate::must_ok(at.text(), "fits");
         assert!(got.iter().any(|l| l.starts_with("borrow UnprovenOutlives") && l.contains(at)), "{got:?}; the closure at {at}");
         let planted = findings(&fx, &b, f, root, &facts, &heads, Plant::NoRequirements);
         std::println!("requirement unstated, planted NoRequirements: {planted:?}");
@@ -225,11 +228,11 @@ fn only_signature_requirements_force_an_impl_proof_for_wrapped_closures() {
     let mut ck = checked(&fx, &view);
     let f = ck.expr_ty[closure.ix()];
     let iter = ck.expr_ty[a.ix()];
-    let args = ck.types.intern_list(&[iter, f]).expect("map arguments");
-    let map = ck.types.intern(PNode::Adt(ItemKey(11), args)).expect("map");
-    let args = ck.types.intern_list(&[map]).expect("rows argument");
-    let rows = ck.types.intern(PNode::Adt(ItemKey(12), args)).expect("rows");
-    let borrowed = ck.types.intern(PNode::Ref(Mutbl::Not, rows)).expect("borrow");
+    let args = crate::must_ok(ck.types.intern_list(&[iter, f]), "map arguments");
+    let map = crate::must_ok(ck.types.intern(PNode::Adt(ItemKey(11), args)), "map");
+    let args = crate::must_ok(ck.types.intern_list(&[map]), "rows argument");
+    let rows = crate::must_ok(ck.types.intern(PNode::Adt(ItemKey(12), args)), "rows");
+    let borrowed = crate::must_ok(ck.types.intern(PNode::Ref(Mutbl::Not, rows)), "borrow");
     const RETURN: [Requirement; 1] = [Requirement { from: Need::Capture(0), into: Need::Sig(0) }];
     for (needs, proof) in [(&RETURN, true), (&A_STATIC, false)] {
         let facts = ClosureFacts(closure, needs);
@@ -237,9 +240,9 @@ fn only_signature_requirements_force_an_impl_proof_for_wrapped_closures() {
         assert_eq!(lower.needs_closure_sig_tie(borrowed, closure), Ok(proof));
         let result = lower.closure_sig_kept(borrowed, closure);
         if proof {
-            assert_eq!(result.expect_err("unproved erasure").form, Form::ClosureSigErased);
+            assert_eq!(crate::must_err(result, "unproved erasure").form, Form::ClosureSigErased);
         } else {
-            result.expect("a capture-only obligation is already emitted at construction");
+            crate::must_ok(result, "a capture-only obligation is already emitted at construction");
         }
     }
 }

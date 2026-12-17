@@ -892,9 +892,9 @@ mod tests {
             for at in (0..text.len()).filter(|&at| text.is_char_boundary(at)) {
                 let Some((kind, len)) = special(text, at, &mut classes) else { continue };
                 let rest = &text[at..];
-                let reference = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
-                    .next()
-                    .expect("a token where text is left");
+                let Some(reference) = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No).next() else {
+                    panic!("expected a token at {at}");
+                };
                 let mut conv = Converter::new(Edition::CURRENT, rest);
                 conv.extend_token(&reference.kind, &rest[..crate::wide(reference.len)]);
                 assert!(

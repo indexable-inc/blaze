@@ -231,32 +231,23 @@ pub(super) fn digits_value(text: &str, radix: u32) -> Result<u128, ParseIntError
     let mut digits = text.bytes().filter(|&b| b != b'_').peekable();
     let signed = digits.next_if_eq(&b'+').is_some();
     if digits.peek().is_none() {
-        return Err(if signed { invalid_digit() } else { empty() });
+        return if signed { "z".parse() } else { "".parse() };
     }
     let mut value: u128 = 0;
     for byte in digits {
-        let digit = char::from(byte).to_digit(radix).ok_or_else(invalid_digit)?;
-        value = value
+        let Some(digit) = char::from(byte).to_digit(radix) else {
+            return "z".parse();
+        };
+        let Some(next) = value
             .checked_mul(u128::from(radix))
             .and_then(|it| it.checked_add(u128::from(digit)))
-            .ok_or_else(pos_overflow)?;
+        else {
+            // Parse 2^128 to obtain the standard positive overflow error.
+            return "340282366920938463463374607431768211456".parse();
+        };
+        value = next;
     }
     Ok(value)
-}
-
-#[cold]
-fn empty() -> ParseIntError {
-    "".parse::<u128>().expect_err("an empty string is no number")
-}
-
-#[cold]
-fn invalid_digit() -> ParseIntError {
-    "z".parse::<u128>().expect_err("`z` is no decimal digit")
-}
-
-#[cold]
-fn pos_overflow() -> ParseIntError {
-    "340282366920938463463374607431768211456".parse::<u128>().expect_err("2^128 overflows u128")
 }
 
 impl<'t> ast::FloatNumber<'t> {

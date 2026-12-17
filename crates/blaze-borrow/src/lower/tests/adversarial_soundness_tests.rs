@@ -236,7 +236,7 @@ fn shared_container_view_shortens_elements_only_in_covariant_storage() {
     let value = b.local(x);
     let root = b.block(&[], Some(value));
     let check = |owner, facts: &AdvFacts| {
-        findings(&fx, &b, owner, root, facts, &decls, Plant::None).expect("storage view lowered")
+        crate::must_ok(findings(&fx, &b, owner, root, facts, &decls, Plant::None), "storage view lowered")
     };
     let owned = AdvFacts { covariant_adt: Some(storage), ..Default::default() };
     let cell = AdvFacts { cell_adt: Some(storage), ..Default::default() };
@@ -245,8 +245,7 @@ fn shared_container_view_shortens_elements_only_in_covariant_storage() {
     assert!(has_unproven_outlives(&check(shorten, &cell)));
     // An unknown variance makes the relation coarse. A finding then refuses
     // the body instead of reporting a definitive lifetime error.
-    let refusal = findings(&fx, &b, shorten, root, &AdvFacts::default(), &decls, Plant::None)
-        .expect_err("missing storage variance cannot prove shortening");
+    let refusal = crate::must_err(findings(&fx, &b, shorten, root, &AdvFacts::default(), &decls, Plant::None), "missing storage variance cannot prove shortening");
     assert!(matches!(refusal.form, crate::lower::Form::Unified {
         why: crate::lower::Unified::VarianceUnknown { adt }
     } if adt == storage));
@@ -353,25 +352,25 @@ fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
         findings(&fx, &b, f, root, &facts, &decls, Plant::None)
     };
 
-    let mut_res = run_id(f_mut_cov).expect("mut_cov lowered");
+    let mut_res = crate::must_ok(run_id(f_mut_cov), "mut_cov lowered");
     assert!(
         has_unproven_outlives(&mut_res),
         "covariant &mut T misuse MUST be rejected with UnprovenOutlives, got {mut_res:?}"
     );
 
-    let cell_res = run_id(f_cell_cov).expect("cell_cov lowered");
+    let cell_res = crate::must_ok(run_id(f_cell_cov), "cell_cov lowered");
     assert!(
         has_unproven_outlives(&cell_res),
         "covariant Cell<T>/UnsafeCell<T> misuse MUST be rejected with UnprovenOutlives, got {cell_res:?}"
     );
 
-    let fn_bad = run_id(f_fn_cov).expect("fn_cov lowered");
+    let fn_bad = crate::must_ok(run_id(f_fn_cov), "fn_cov lowered");
     assert!(
         has_unproven_outlives(&fn_bad),
         "covariant fn(&'b S) -> fn(&'a S) lifetime laundering MUST be rejected, got {fn_bad:?}"
     );
 
-    let fn_ok = run_id(f_fn_contra).expect("fn_contra lowered");
+    let fn_ok = crate::must_ok(run_id(f_fn_contra), "fn_contra lowered");
     assert!(fn_ok.is_empty(), "contravariant fn(&'a S) -> fn(&'b S) must be accepted, got {fn_ok:?}");
 
     let out_bad = {
@@ -385,9 +384,8 @@ fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
         let st = b.semi(asgn);
         let lx2 = b.local(x);
         let root = b.block(&[st], Some(lx2));
-        findings(&fx, &b, f_out_cov, root, &facts, &decls, Plant::None)
-    }
-    .expect("out_cov lowered without Form::Malformed");
+        crate::must_ok(findings(&fx, &b, f_out_cov, root, &facts, &decls, Plant::None), "out_cov lowered without Form::Malformed")
+    };
     assert!(
         has_unproven_outlives(&out_bad),
         "covariant &out &'b S -> &out &'a S MUST be rejected with UnprovenOutlives, got {out_bad:?}"
@@ -491,7 +489,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let fn_t = b.path(&["take_mut_s"]);
         let arg = b.call(fn_t, &[mv2]);
         let call = b.method(v1, "push", &[arg]);
-        let fs = findings(&fx, &b, f_two_phase, call, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_two_phase, call, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "two-phase borrow aliasing `v.push(take_mut_s(&mut v))` MUST be rejected, got {fs:?}"
@@ -506,7 +504,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let d1 = b.deref_expr(lr);
         let d2 = b.deref_expr(d1);
         let rb = b.borrow(Mutbl::Mut, d2);
-        let fs = findings(&fx, &b, f_reborrow, rb, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_reborrow, rb, &facts, &decls, Plant::None), "lowered");
         assert!(
             has_unproven_outlives(&fs),
             "reborrow `&mut **r` outliving parent `'b` MUST fail with UnprovenOutlives, got {fs:?}"
@@ -527,7 +525,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let c2 = b.call(f2, &[p2]);
         let s2 = b.semi(c2);
         let root = b.block(&[s1, s2], None);
-        let fs = findings(&fx, &b, f_partial, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_partial, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "partial move `use_s(p.a); use_pair(p);` MUST be rejected, got {fs:?}"
@@ -554,7 +552,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let c_ref = b.call(f_ref, &[lr]);
         let s3 = b.semi(c_ref);
         let root = b.block(&[s1, s2, s3], None);
-        let fs = findings(&fx, &b, f_deref_mut, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_deref_mut, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "DerefMut while shared ref `&*bx` is live MUST be rejected, got {fs:?}"
@@ -584,7 +582,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let c_call = b.call(lc, &[]);
         let s3 = b.semi(c_call);
         let root = b.block(&[s1, s2, s3], None);
-        let fs = findings(&fx, &b, f_closure, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_closure, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "closure holding `&mut s.a` while outer uses `&s.a` MUST be rejected, got {fs:?}"
@@ -612,7 +610,7 @@ fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_un
         let call_u = b.call(us, &[lx2]);
         let s3 = b.semi(call_u);
         let root = b.block(&[s1, s2, s3], None);
-        let fs = findings(&fx, &b, f_uninit, root, &facts, &decls, Plant::None).expect("lowered");
+        let fs = crate::must_ok(findings(&fx, &b, f_uninit, root, &facts, &decls, Plant::None), "lowered");
         assert!(
             !fs.is_empty(),
             "reading possibly-uninitialized local `x` after branch merge MUST be rejected, got {fs:?}"
@@ -719,7 +717,7 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+        match crate::must_ok(check_linear(&view, &ck, &with, &lin, None, alloc), "check_linear") {
             LinearOutcome::Checked(fs) => {
                 assert!(fs.iter().all(|f| f.must_handle == (mark == Mark::MustHandle)));
                 fs.iter().map(|f| f.kind).collect()
@@ -1174,7 +1172,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 UsingParam { name: Name::of("alloc"), param_index: 2, mutbl: Mutbl::Not },
             ]);
         } else if using_alloc && !matches!(action, LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling | RefContext) {
-            fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: u32::try_from(n - 1).unwrap(), mutbl: Mutbl::Not }]);
+            fx.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), param_index: crate::must_ok(u32::try_from(n - 1), "fixture index fits u32"), mutbl: Mutbl::Not }]);
         }
         if action == RefContext {
             decls.func(owner, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs, output: unit, slots: &[P0] });
@@ -1185,7 +1183,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
     });
     fx.finish();
     for (owner, (name, ty, using_alloc, action, expected)) in owners.into_iter().zip(cases) {
-        let heads = Heads { using_params: fx.sig_of(owner).expect("owner signature").using_params, ..heads };
+        let heads = Heads { using_params: crate::must_some(fx.sig_of(owner), "owner signature").using_params, ..heads };
         let generic = if action == WrappedCapture || ty == plain_vec {
             wrapper
         } else if matches!(action, ConstructGuarded | ConstructAndSink) || ty == guarded_vec || ty == guarded_row {
@@ -1277,7 +1275,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             }
             LocalCopy | WithAlias | WithCopies | ChainedCopies | CopiesAndSibling => {
                 let alias = b.bind("alloc");
-                let init = b.local(context.expect("handle argument"));
+                let init = b.local(crate::must_some(context, "handle argument"));
                 let binding = b.let_(alias, None, init);
                 if action != LocalCopy {
                     b.mark_with(binding);
@@ -1290,7 +1288,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
                 } else {
                     // Exercise both a chain and two copies of the original handle.
                     let inner = b.bind("alloc");
-                    let init = b.local(if action == ChainedCopies { alias } else { context.expect("handle argument") });
+                    let init = b.local(if action == ChainedCopies { alias } else { crate::must_some(context, "handle argument") });
                     let second = b.let_(inner, None, init);
                     b.mark_with(second);
                     b.block(&[second], Some(call))
@@ -1357,7 +1355,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             }
             Overwrite => {
                 let lhs = b.local(x);
-                let rhs = b.local(other.expect("second CapVec"));
+                let rhs = b.local(crate::must_some(other, "second CapVec"));
                 b.assign_expr(lhs, rhs)
             }
         };
@@ -1372,7 +1370,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let outcome = check_linear(&view, &ck, &with, &heads, None, heap).expect("check_linear");
+        let outcome = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, heap), "check_linear");
         if action != ReplaceField && (ty == guarded_vec || ty == guarded_option || ty == guarded_row) {
             assert!(matches!(outcome, LinearOutcome::NoLinear), "{name} inherited its guarded field");
         } else {
@@ -1427,7 +1425,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         let facts = AdvFacts { copy_adts: [alloc].into(), ..AdvFacts::default() };
         let with = WithRegions { base: &facts, regions: &regions };
         let heap = blaze_own::testing::heap().alloc();
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("region flow") else {
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, heap), "region flow") else {
             panic!("skipped region flow");
         };
         if pin_x && replacement != Some(false) {
@@ -1504,7 +1502,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let facts = AdvFacts { copy_adts: [alloc].into(), ..AdvFacts::default() };
         let with = WithRegions { base: &facts, regions: &regions };
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, heap).expect("closure flow") else {
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, heap), "closure flow") else {
             panic!("skipped linear closure body");
         };
         assert!(fs.iter().map(|f| f.kind).eq(expected), "{maker} captures={captures:?} pass={pass}: expected {expected:?}, got {fs:?}");
@@ -1581,7 +1579,7 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let ks: vec::Vec<LinearKind> = match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+        let ks: vec::Vec<LinearKind> = match crate::must_ok(check_linear(&view, &ck, &with, &lin, None, alloc), "check_linear") {
             LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
             LinearOutcome::NoLinear => panic!("expected linear check to run for linear type param"),
         };
@@ -1602,7 +1600,7 @@ fn linear_union_and_linear_type_param_drops_are_caught() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let ks: vec::Vec<LinearKind> = match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+        let ks: vec::Vec<LinearKind> = match crate::must_ok(check_linear(&view, &ck, &with, &lin, None, alloc), "check_linear") {
             LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
             LinearOutcome::NoLinear => panic!("expected linear check to run for union holding linear token"),
         };
@@ -1705,7 +1703,7 @@ fn linear_enum_temporary_requires_full_by_value_destructuring() {
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
         let heap = blaze_own::testing::heap().alloc();
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
             panic!("marked SolveResult was skipped");
         };
         let expected = (!bind_steps || !take_order).then_some(LinearKind::Dropped);
@@ -1818,7 +1816,7 @@ fn a_captured_empty_variant_stays_empty_only_across_unrelated_calls() {
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
         let lin = SlotFacts { slot, test, on_true };
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
             panic!("marked slot was skipped");
         };
         let expected = (on_true != 0 || reaches).then_some(LinearKind::BehindRef);
@@ -1912,7 +1910,7 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let exprs = build_and_patch(&mut b, f_uam, root, brk, s_brk, blk);
         let mut view = b.view(f_uam, root);
         view.exprs = exprs.as_slice();
-        let run = super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None).expect("lowered");
+        let run = crate::must_ok(super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None), "lowered");
         assert!(
             run.lines.iter().any(|l| l.contains("UseOfMoved")),
             "use-after-move through labeled block without tail (`'blk: {{ break 'blk s; }}`) MUST report UseOfMoved, got {:?}",
@@ -1937,7 +1935,7 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
             panic!("linear token was skipped");
         };
         assert!(
@@ -1964,12 +1962,12 @@ fn labeled_block_without_tail_break_value_moves_and_tracks_linear() {
         let exprs = build_and_patch(&mut b, f_ok, root, brk, s_brk, blk);
         let mut view = b.view(f_ok, root);
         view.exprs = exprs.as_slice();
-        let run = super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None).expect("lowered");
+        let run = crate::must_ok(super::region_fixture::run(&fx, &view, &facts, &decls, Plant::None), "lowered");
         assert!(run.lines.is_empty(), "clean move through tail-less labeled block must pass borrowck: {:?}", run.lines);
         let mut ck = checked(&fx, &view);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let with = WithRegions { base: &facts, regions: &regions };
-        let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &lin, None, heap).expect("check_linear") else {
+        let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &lin, None, heap), "check_linear") else {
             panic!("linear token was skipped");
         };
         assert!(fs.is_empty(), "consumed linear value through tail-less labeled block must pass linear: {fs:?}");

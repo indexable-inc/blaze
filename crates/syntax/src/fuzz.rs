@@ -58,8 +58,10 @@ impl CheckReparse {
 
     pub fn run(&self) {
         let parse = SourceFile::parse(&self.text, Edition::CURRENT);
-        let new_parse = parse.reparse(self.delete, &self.insert, Edition::CURRENT)
-            .expect("from_data validated the edit");
+        let new_parse = match parse.reparse(self.delete, &self.insert, Edition::CURRENT) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("reparse rejected an edit validated by from_data: {error:?}"),
+        };
         check_file_invariants(&new_parse);
         assert_eq!(new_parse.root().text(), self.edited_text);
         let full_reparse = SourceFile::parse(&self.edited_text, Edition::CURRENT);

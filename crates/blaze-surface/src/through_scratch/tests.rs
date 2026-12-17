@@ -14,6 +14,7 @@ use blaze_sim::{Broke, Config, Tape};
 use super::{ThroughScratch, through_in};
 use crate::kind::{AmbiguityKind, BindingState, Def, Visibility};
 use crate::module_scope::{GlobEdge, Globs};
+use crate::tests::small;
 use crate::through::{Asker, Node, Passed, SeenFrom, Sources, Through, merge};
 
 pub(super) const K1: CrateItemKey = CrateItemKey(ContentId([1; 32]));
@@ -210,14 +211,14 @@ pub(super) fn draw(tape: &Tape) -> ScratchVec<'static, Spec> {
 }
 
 fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'static> {
-    let n = 1 + u32::try_from(tape.below(300, "sources")).unwrap();
+    let n = 1 + small(tape, 300, "sources");
     let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
     for i in 0..n {
         let kind = if i == 0 { 9 } else { tape.below(10, "kind") };
         let spec = match kind {
             0 => Spec::Value(None),
             1 | 2 => {
-                let def = Def::module(item(200_000 + u32::try_from(tape.below(3, "def")).unwrap()));
+                let def = Def::module(item(200_000 + small(tape, 3, "def")));
                 let state = if tape.coin("ambiguous") {
                     BindingState::Ambiguous(AmbiguityKind::GlobVsGlob)
                 } else {
@@ -229,7 +230,7 @@ fn draw_graph(tape: &Tape) -> ScratchVec<'static, Spec> using alloc: Alloc<'stat
             _ => {
                 let mut edges = ScratchVec::new_in(alloc);
                 for _ in 0..tape.below(6, "edges") {
-                    let to = u32::try_from(tape.below(u64::from(n), "edge to")).unwrap();
+                    let to = small(tape, n, "edge to");
                     edges.push(GlobEdge { source: Def::module(item(to)), vis: vis(tape), expansion: 0 });
                 }
                 let mut chain = ScratchVec::new_in(alloc);

@@ -618,8 +618,13 @@ mod tests {
     fn literal(text: &str) -> SyntaxToken {
         assert_eq!(text.trim(), text);
         let parse = SourceFile::parse(&format!("fn f() {{ let _ = {text}; }}"), Edition::CURRENT);
-        let lit = parse.tree().syntax().descendants().find_map(ast::Literal::cast).unwrap();
-        lit.syntax().first_child_or_token().unwrap().into_token().unwrap()
+        let Some(lit) = parse.tree().syntax().descendants().find_map(ast::Literal::cast) else {
+            panic!("missing literal for {text}");
+        };
+        let Some(token) = lit.syntax().first_child_or_token().and_then(|it| it.into_token()) else {
+            panic!("missing literal token for {text}");
+        };
+        token
     }
 
     fn check_float_suffix<'a>(lit: &str, expected: impl Into<Option<&'a str>>) {
@@ -632,7 +637,10 @@ mod tests {
 
     // FIXME(#17451) Use `expected: f128` once `f128` is stabilised.
     fn check_float_value(lit: &str, expected: &str) {
-        let expected = Some(expected.parse::<f128>().unwrap());
+        let Ok(value) = expected.parse::<f128>() else {
+            panic!("invalid expected float {expected}");
+        };
+        let expected = Some(value);
         assert_eq!(
             FloatNumber { syntax: literal(lit) }.value_string().parse::<f128>().ok(),
             expected
@@ -667,7 +675,9 @@ mod tests {
     #[test]
     fn closing_delimiter_excludes_literal_suffix() {
         for (text, close) in [("\"é\"λ", "\""), ("cr##\"猫\"##λ", "\"##")] {
-            let offsets = super::QuoteOffsets::new(text).unwrap();
+            let Some(offsets) = super::QuoteOffsets::new(text) else {
+                panic!("missing quote offsets for {text}");
+            };
             assert_eq!(&text[offsets.quotes.1], close);
             assert_eq!(&text[usize::from(offsets.quotes.1.end())..], "λ");
         }

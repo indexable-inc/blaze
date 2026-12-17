@@ -54,7 +54,7 @@ pub(crate) fn witness_differs<A: Allocator + Copy>(
         return report(format_args!("statement {i}: {:?} vs {:?}", pf.stmts[i], wf.stmts[i]));
     }
     for i in 0..pf.stmts.len() {
-        let s = blaze_flow::flow::Stmt(u32::try_from(i).unwrap());
+        let s = blaze_flow::flow::Stmt(crate::must_ok(u32::try_from(i), "statement index fits u32"));
         if pf.raw_address(s) != wf.raw_address(s) {
             return report(format_args!("raw address at {i}: {:?} vs {:?}", pf.raw_address(s), wf.raw_address(s)));
         }

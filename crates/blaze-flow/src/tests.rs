@@ -9,6 +9,7 @@ use std::vec::Vec;
 use blaze_own::{Alloc, cap};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
+use crate::{must_ok, must_some};
 use crate::flow::{BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, Point, Proj, Span, Stmt, StmtKind};
 use crate::loans::{BorrowFinding, Kept, LoanParts, TierOne, facts, tier_one, tier_two};
 use crate::moves::{DropKind, MoveFindingKind, MoveOut, check_moves, check_moves_planted, drop_kind, inits, move_out};
@@ -42,15 +43,15 @@ fn raw_address_saves_the_base_only_for_its_current_storage_lifetime() {
             b.ret(S);
             b.start(cancel);
             b.stmt(StmtKind::Unreachable, S);
-            let flow = b.finish().expect("raw pointer flow");
+            let flow = must_ok(b.finish(), "raw pointer flow");
             assert_eq!(flow.raw_address(addr), Some((source, mutable)));
             let StmtKind::Assign { dest: Place(2), value: crate::Value::Aggregate(ops) } = flow.stmt(addr).kind else {
                 panic!("linear reachability requires an aggregate");
             };
             assert_eq!(flow.ops(ops), &[Operand::Copy(source)]);
             assert!(flow.loans.is_empty());
-            let saved = crate::saved(&flow, a).expect("saved locals");
-            let plan = crate::saved_plan(&flow, a).expect("storage conflicts");
+            let saved = must_ok(crate::saved(&flow, a), "saved locals");
+            let plan = must_ok(crate::saved_plan(&flow, a), "storage conflicts");
             assert_eq!(saved.is_saved(Local(1)), !ended);
             assert!(saved.is_saved(Local(2)));
             assert_eq!(plan.locals.contains(&Local(1)), !ended);
@@ -76,7 +77,7 @@ fn raw_address_preserves_the_linear_obligation_until_a_move() {
         let exit = b.ret(S);
         let flow = finish(b);
         let mut text = String::new();
-        flow.print(&mut text).expect("print raw address");
+        must_ok(flow.print(&mut text), "print raw address");
         assert!(text.contains("_2 = &raw const _1\n"));
         let cert = with alloc = alloc { certify_flow_with_linear(&flow, &[Local(1)]) };
         if consume {
@@ -99,8 +100,8 @@ fn raw_address_requires_initialized_pointer_prefixes_only() {
             let source = if indirect { b.project(Place(1), Proj::Deref) } else { Place(1) };
             b.raw_address(Place(0), source, mutable, S);
             b.ret(S);
-            let flow = b.finish().expect("address of uninitialized storage");
-            let findings = check_moves(&flow, a).expect("move check");
+            let flow = must_ok(b.finish(), "address of uninitialized storage");
+            let findings = must_ok(check_moves(&flow, a), "move check");
             assert_eq!(findings.is_empty(), !indirect);
             let cert = with alloc = a { crate::cert::certify_flow(&flow) };
             assert_eq!(cert.is_ok(), !indirect);
@@ -145,7 +146,7 @@ fn raw_address_only_shallow_reads_dereferenced_pointers() {
                 } else {
                     assert_eq!(accesses, [(Place(3), true, false)]);
                 }
-                let rec = check_body(&flow, alloc).expect("borrow check");
+                let rec = must_ok(check_body(&flow, alloc), "borrow check");
                 assert!(rec.moves.is_empty());
                 let cert = with alloc = alloc { certify_flow(&flow) };
                 let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
@@ -154,7 +155,7 @@ fn raw_address_only_shallow_reads_dereferenced_pointers() {
                         at: Point::start(addr), loan, span: S, returned: false,
                     }]);
                     assert_eq!(cert.err(), Some(FlowCertError::LoanConflict { point: addr.0, loan: loan.0 }));
-                    assert!(matches!(ub.expect("pointer read").kind, UbKind::MutAliasing { stmt, .. } if stmt == addr));
+                    assert!(matches!(must_some(ub, "pointer read").kind, UbKind::MutAliasing { stmt, .. } if stmt == addr));
                 } else {
                     assert!(rec.borrows.is_empty());
                     assert!(cert.is_ok());
@@ -211,7 +212,7 @@ fn raw_address_at_an_overlapping_index_requires_the_box_but_not_its_contents() {
             } else {
                 assert_eq!(kinds(&flow), [(addr, pointer, MoveFindingKind::UseOfMoved)]);
                 assert_eq!(cert.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: addr.0, local: 1 }));
-                assert_eq!(ub.expect("index may be zero").kind,
+                assert_eq!(must_some(ub, "index may be zero").kind,
                     UbKind::UseAfterMoveOrUninit { stmt: addr, local: Local(1), cell: 0 });
             }
         }
@@ -291,7 +292,7 @@ fn raw_address_at_an_overlapping_index_conflicts_only_with_a_mutable_loan_of_the
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
         let flow = finish(b);
-        let rec = check_body(&flow, alloc).expect("borrow check");
+        let rec = must_ok(check_body(&flow, alloc), "borrow check");
         assert!(rec.moves.is_empty());
         let cert = with alloc = alloc { certify_flow(&flow) };
         let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
@@ -304,7 +305,7 @@ fn raw_address_at_an_overlapping_index_conflicts_only_with_a_mutable_loan_of_the
                 at: Point::start(addr), loan, span: S, returned: false,
             }]);
             assert_eq!(cert.err(), Some(FlowCertError::LoanConflict { point: addr.0, loan: loan.0 }));
-            assert!(matches!(ub.expect("index may be zero").kind, UbKind::MutAliasing { stmt, .. } if stmt == addr));
+            assert!(matches!(must_some(ub, "index may be zero").kind, UbKind::MutAliasing { stmt, .. } if stmt == addr));
         }
     }
 }
@@ -313,8 +314,8 @@ fn raw_address_at_an_overlapping_index_conflicts_only_with_a_mutable_loan_of_the
 
 /// A random small flow: up to 5 locals, 4 projections, 4 origins, 5 blocks of up to 4 rows.
 fn random_flow(t: &Tape) -> Flow<blaze_own::Alloc<'static>> {
-    let locals = 2 + u32::try_from(t.below(4, "locals")).unwrap();
-    let args = u32::try_from(t.below(u64::from(locals), "args")).unwrap();
+    let locals = 2 + must_ok(u32::try_from(t.below(4, "locals")), "bounded draw fits u32");
+    let args = must_ok(u32::try_from(t.below(u64::from(locals), "args")), "bounded draw fits u32");
     let mut b = FlowBuilder::new_in(locals, args, crate::test_alloc());
     let mut places: Vec<Place> = (0..locals).map(Place).collect();
     for _ in 0..t.below(5, "projections") {
@@ -381,7 +382,10 @@ fn random_flow(t: &Tape) -> Flow<blaze_own::Alloc<'static>> {
                     b.subset(x, y);
                 }
                 5 => {
-                    let l = crate::flow::Local(u32::try_from(t.below(u64::from(locals), "storage")).unwrap());
+                    let l = crate::flow::Local(must_ok(
+                        u32::try_from(t.below(u64::from(locals), "storage")),
+                        "bounded draw fits u32",
+                    ));
                     let kind = if t.coin("dead") { StmtKind::StorageDead(l) } else { StmtKind::StorageLive(l) };
                     b.stmt(kind, S);
                 }
@@ -1549,13 +1553,13 @@ fn large_flow_stress_and_equivalence() {
     assert!(flow.stmts.len() >= 2000);
     assert_eq!(flow.loans.len(), crate::wide(n_groups * 2));
 
-    let rec = check_body(&flow, crate::test_alloc()).expect("large stress flow converges");
+    let rec = must_ok(check_body(&flow, crate::test_alloc()), "large stress flow converges");
     assert!(rec.moves.is_empty(), "expected no move findings, got {:?}", &rec.moves[..rec.moves.len().min(5)]);
     assert!(rec.borrows.is_empty(), "expected no borrow findings, got {:?}", &rec.borrows[..rec.borrows.len().min(5)]);
     assert_eq!(rec.proof.map(|p| p.tier()), Some(1), "clean large flow should be accepted by tier one");
 
     // Verify drop_kind & drop_may_run match brute-force `is_prefix` check stepped from block entry on all 200 drops.
-    let st = inits(&flow, Plant::None, crate::test_alloc()).expect("inits converges");
+    let st = must_ok(inits(&flow, Plant::None, crate::test_alloc()), "inits converges");
     assert_eq!(st.reached.len(), flow.blocks.len());
     let w = crate::bits::words_for(flow.places.len());
     let mut cur_init = std::vec![0u64; w];
@@ -1937,8 +1941,8 @@ fn destination_prefix_must_survive_operand_moves() {
         };
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
-        let flow = b.finish().expect("destination with a moved prefix");
-        let findings = check_moves(&flow, alloc).expect("move check");
+        let flow = must_ok(b.finish(), "destination with a moved prefix");
+        let findings = must_ok(check_moves(&flow, alloc), "move check");
         let (place, kind) = if through_pointer {
             (root, MoveFindingKind::UseOfMoved)
         } else {
@@ -2036,7 +2040,7 @@ fn block_grain_moves_equals_statement_level_oracle() {
     let flow = finish(b);
 
     for plant in [Plant::None, Plant::MovesIntersect, Plant::OperandsAtEntry] {
-        let got_moves = check_moves_planted(&flow, plant, crate::test_alloc()).expect("block-grain moves converges");
+        let got_moves = must_ok(check_moves_planted(&flow, plant, crate::test_alloc()), "block-grain moves converges");
         let exp_moves = stmt_level_check_moves_oracle(&flow, plant);
         assert_eq!(
             got_moves.as_slice(),
@@ -2044,7 +2048,7 @@ fn block_grain_moves_equals_statement_level_oracle() {
             "check_moves_planted mismatch under {plant:?}"
         );
 
-        let st = inits(&flow, plant, crate::test_alloc()).expect("block-grain inits converges");
+        let st = must_ok(inits(&flow, plant, crate::test_alloc()), "block-grain inits converges");
         let (o_init, o_uninit, o_reached) = stmt_level_inits_oracle(&flow, plant);
         assert_eq!(st.reached.len(), flow.blocks.len());
 
@@ -2082,9 +2086,9 @@ fn block_grain_moves_equals_statement_level_oracle() {
     }
 
     // Sanity-check that the planted controls actually differ from `Plant::None` on this fixture.
-    let clean = check_moves_planted(&flow, Plant::None, crate::test_alloc()).expect("clean");
-    let intersect = check_moves_planted(&flow, Plant::MovesIntersect, crate::test_alloc()).expect("intersect");
-    let at_entry = check_moves_planted(&flow, Plant::OperandsAtEntry, crate::test_alloc()).expect("at_entry");
+    let clean = must_ok(check_moves_planted(&flow, Plant::None, crate::test_alloc()), "clean");
+    let intersect = must_ok(check_moves_planted(&flow, Plant::MovesIntersect, crate::test_alloc()), "intersect");
+    let at_entry = must_ok(check_moves_planted(&flow, Plant::OperandsAtEntry, crate::test_alloc()), "at_entry");
     assert_ne!(clean.as_slice(), intersect.as_slice(), "fixture must distinguish MovesIntersect");
     assert_ne!(clean.as_slice(), at_entry.as_slice(), "fixture must distinguish OperandsAtEntry");
 }
@@ -2142,13 +2146,13 @@ fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
         }
     }
 
-    let flow = b.finish().expect("synthetic flow builds");
+    let flow = must_ok(b.finish(), "synthetic flow builds");
     assert_eq!(flow.places.len(), 1_000);
     assert_eq!(flow.blocks.len(), 200);
     assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
 
     let after_build = arena.used();
-    let st = inits(&flow, Plant::None, alloc).expect("inits converges within bounded bump");
+    let st = must_ok(inits(&flow, Plant::None, alloc), "inits converges within bounded bump");
     let after_inits = arena.used();
     let inits_bytes = after_inits - after_build;
 
@@ -2158,11 +2162,11 @@ fn large_synthetic_flow_fits_in_small_bounded_bump_frame() {
         assert!(st.drop_may_run(&flow, d, p));
     }
 
-    let moves = check_moves(&flow, alloc).expect("check_moves converges within bounded bump");
+    let moves = must_ok(check_moves(&flow, alloc), "check_moves converges within bounded bump");
     assert!(moves.is_empty(), "expected clean synthetic flow, got {} findings", moves.len());
     let after_moves = arena.used();
 
-    let rec = check_body(&flow, alloc).expect("full check converges within bounded bump");
+    let rec = must_ok(check_body(&flow, alloc), "full check converges within bounded bump");
     assert!(rec.moves.is_empty());
     assert!(rec.borrows.is_empty());
     assert_eq!(rec.proof.map(|p| p.tier()), Some(1));
@@ -2292,7 +2296,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
     b.stmt(StmtKind::Unreachable, S);
 
     let flow = finish(b);
-    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
 
     // --- Statement-level brute-force oracle for `live` and `active` ---
     let n = flow.stmts.len();
@@ -2553,7 +2557,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
         Plant::MovesIntersect,
         Plant::OperandsAtEntry,
     ] {
-        let rec = check_planted(&flow, plant, crate::test_alloc()).expect("check_planted converges");
+        let rec = must_ok(check_planted(&flow, plant, crate::test_alloc()), "check_planted converges");
         let inv_count = rec
             .borrows
             .iter()
@@ -2567,8 +2571,8 @@ fn block_grain_facts_equals_statement_level_oracle() {
     }
     // Verify `KnownIgnored` actually produces an `UnprovenOutlives` finding for `(ph_a, ph_b)`
     // while `Plant::None` does NOT (since `ph_a: ph_b` is known!).
-    let clean = check_planted(&flow, Plant::None, crate::test_alloc()).expect("clean");
-    let ignored = check_planted(&flow, Plant::KnownIgnored, crate::test_alloc()).expect("known_ignored");
+    let clean = must_ok(check_planted(&flow, Plant::None, crate::test_alloc()), "clean");
+    let ignored = must_ok(check_planted(&flow, Plant::KnownIgnored, crate::test_alloc()), "known_ignored");
     assert!(
         !clean.borrows.iter().any(|f| matches!(f, BorrowFinding::UnprovenOutlives { .. })),
         "known bound should produce no UnprovenOutlives: {:?}",
@@ -2695,18 +2699,18 @@ fn large_synthetic_borrow_flow_fits_in_small_bounded_bump_frame() {
             }
         }
 
-        let flow = b.finish().expect("synthetic borrow flow builds");
+        let flow = must_ok(b.finish(), "synthetic borrow flow builds");
         assert_eq!(flow.blocks.len(), N_BLOCKS);
         assert_eq!(flow.stmts.len(), N_BLOCKS * STMTS_PER_BLOCK);
         assert_eq!(crate::wide(flow.origins), N_ORIGINS);
         assert_eq!(flow.loans.len(), N_LOANS);
 
         let after_build = arena.used();
-        let f = facts(&flow, alloc).expect("facts converge inside bounded bump");
+        let f = must_ok(facts(&flow, alloc), "facts converge inside bounded bump");
         let after_facts = arena.used();
         let facts_bytes = after_facts - after_build;
 
-        let rec = check_body(&flow, alloc).expect("full check converges inside bounded bump");
+        let rec = must_ok(check_body(&flow, alloc), "full check converges inside bounded bump");
         let total_used = arena.used();
 
         std::println!(
@@ -2757,11 +2761,11 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
     let check_case = |t: &Tape, plant: Plant| -> Result<(), Broke> {
         let wide = t.one_in(6, "wide_places");
         let locals = if wide {
-            66 + u32::try_from(t.below(10, "extra_locals")).unwrap()
+            66 + must_ok(u32::try_from(t.below(10, "extra_locals")), "bounded draw fits u32")
         } else {
-            2 + u32::try_from(t.below(6, "locals")).unwrap()
+            2 + must_ok(u32::try_from(t.below(6, "locals")), "bounded draw fits u32")
         };
-        let args = u32::try_from(t.below(u64::from(locals.min(5)), "args")).unwrap();
+        let args = must_ok(u32::try_from(t.below(u64::from(locals.min(5)), "args")), "bounded draw fits u32");
         let alloc = crate::test_alloc();
         let mut b = FlowBuilder::new_in(locals, args, alloc);
         let mut places = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(crate::wide(locals) + 8)) };
@@ -2782,7 +2786,7 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
                 with alloc = alloc { places.push(p); }
             }
         }
-        let n_blocks = 1 + usize::try_from(t.below(7, "blocks")).unwrap();
+        let n_blocks = 1 + must_ok(usize::try_from(t.below(7, "blocks")), "bounded draw fits usize");
         let mut bbs = with alloc = alloc { crate::guarded(cap::Vec::with_capacity(n_blocks)) };
         with alloc = alloc { bbs.extend_from_iter((0..n_blocks).map(|_| b.block())); }
         let pick_place = |t: &Tape, label| {
@@ -2823,7 +2827,10 @@ fn sparse_and_filtered_inits_match_dense_oracle() {
                         b.stmt(StmtKind::Drop(p), S);
                     }
                     5 => {
-                        let l = Local(u32::try_from(t.below(u64::from(locals.min(10)), "stor")).unwrap());
+                        let l = Local(must_ok(
+                            u32::try_from(t.below(u64::from(locals.min(10)), "stor")),
+                            "bounded draw fits u32",
+                        ));
                         let kind = if t.coin("dead") {
                             StmtKind::StorageDead(l)
                         } else {
@@ -2983,7 +2990,7 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
 
     // Convert each half exactly before rounding the combined value to f64.
     let mib = |bytes: usize| {
-        let high = u32::try_from(crate::count64(bytes) >> 32).unwrap();
+        let high = must_ok(u32::try_from(crate::count64(bytes) >> 32), "high word fits u32");
         f64::from(high) * 4096.0 + f64::from(crate::low32(bytes)) / 1_048_576.0
     };
 
@@ -3046,13 +3053,13 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
 
-        let flow = b.finish().expect("20k-branch Shape A flow builds");
+        let flow = must_ok(b.finish(), "20k-branch Shape A flow builds");
         assert_eq!(flow.blocks.len(), N_BRANCHES * 4 + 1);
         assert_eq!(flow.places.len(), crate::wide(locals));
 
         let after_build = arena.used();
         let t0 = std::time::Instant::now();
-        let st = inits(&flow, Plant::None, alloc).expect("20k-branch Shape A inits converges");
+        let st = must_ok(inits(&flow, Plant::None, alloc), "20k-branch Shape A inits converges");
         let inits_elapsed = t0.elapsed();
         let after_inits = arena.used();
         let inits_bytes = after_inits - after_build;
@@ -3069,11 +3076,11 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
             assert_eq!(st.block_entry_state(&flow, b_cond[i + 1], p_cond), (false, true));
         }
 
-        let moves = check_moves(&flow, alloc).expect("20k-branch Shape A check_moves converges");
+        let moves = must_ok(check_moves(&flow, alloc), "20k-branch Shape A check_moves converges");
         let after_moves = arena.used();
         assert!(moves.is_empty(), "expected clean 20k-branch flow, got {} findings", moves.len());
 
-        let rec = check_body(&flow, alloc).expect("20k-branch Shape A full check converges");
+        let rec = must_ok(check_body(&flow, alloc), "20k-branch Shape A full check converges");
         let after_check = arena.used();
         let check_bytes = after_check - after_moves;
         assert!(rec.moves.is_empty());
@@ -3136,16 +3143,16 @@ fn twenty_thousand_branch_flow_stays_under_32_mib() {
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
 
-        let flow = b.finish().expect("20k-branch Shape B flow builds");
+        let flow = must_ok(b.finish(), "20k-branch Shape B flow builds");
         let after_build = arena.used();
         let t0 = std::time::Instant::now();
-        let st = inits(&flow, Plant::None, alloc).expect("20k-branch Shape B inits converges");
+        let st = must_ok(inits(&flow, Plant::None, alloc), "20k-branch Shape B inits converges");
         let inits_elapsed = t0.elapsed();
         let after_inits = arena.used();
         let inits_bytes = after_inits - after_build;
 
         assert_eq!(st.tracked_places(), 0, "Class-1 single-block escape must track 0 cross-block columns");
-        let moves = check_moves(&flow, alloc).expect("20k-branch Shape B check_moves converges");
+        let moves = must_ok(check_moves(&flow, alloc), "20k-branch Shape B check_moves converges");
         assert!(moves.is_empty());
         assert_eq!(st.block_entry_state(&flow, b_cond[0], Place(3)), (false, true));
         assert_eq!(st.block_entry_state(&flow, b_then[0], Place(3)), (true, false));
@@ -3179,8 +3186,8 @@ fn future_out_borrow_does_not_retarget_a_parameter() {
     b.assign(Place(0), Operand::Copy(x), S);
     b.borrow(r, BorrowKind::Out, x, origin, S);
     b.ret(S);
-    let flow = b.finish().expect("valid parameter flow");
-    let findings = check_moves(&flow, a).expect("move check");
+    let flow = must_ok(b.finish(), "valid parameter flow");
+    let findings = must_ok(check_moves(&flow, a), "move check");
     assert!(findings.iter().any(|f| f.kind == MoveFindingKind::UseOfMoved && f.place == x));
 }
 
@@ -3198,8 +3205,8 @@ fn parameter_copy_invalidates_a_local_out_target() {
     b.call(&[Operand::Move(r)], Place(4), S);
     b.assign(Place(0), Operand::Copy(x), S);
     b.ret(S);
-    let flow = b.finish().expect("valid copy flow");
-    let findings = check_moves(&flow, a).expect("move check");
+    let flow = must_ok(b.finish(), "valid copy flow");
+    let findings = must_ok(check_moves(&flow, a), "move check");
     assert!(findings.iter().any(|f| f.kind == MoveFindingKind::UseOfMoved && f.place == x));
 }
 
@@ -3228,8 +3235,8 @@ fn out_borrow_reaches_the_end_of_a_reverse_order_alias_chain() {
         b.goto(next, S);
         next = block;
     }
-    let flow = b.finish().expect("valid alias chain");
-    let findings = check_moves(&flow, a).expect("move check");
+    let flow = must_ok(b.finish(), "valid alias chain");
+    let findings = must_ok(check_moves(&flow, a), "move check");
     assert!(findings.is_empty(), "unexpected move findings: {findings:?}");
 }
 
@@ -3308,12 +3315,12 @@ fn out_parameter_requires_initialization_on_every_return_path() {
         }
         b.start(join);
         let ret = b.ret(S);
-        let flow = b.finish().expect("out parameter branches");
-        let findings = check_moves(&flow, alloc).expect("move check");
+        let flow = must_ok(b.finish(), "out parameter branches");
+        let findings = must_ok(check_moves(&flow, alloc), "move check");
         let cert = with alloc = alloc { certify_flow(&flow) };
         if valid {
             assert!(findings.is_empty(), "{project} {left:?} {right:?}: {findings:?}");
-            let (_witness, _proof) = cert.expect("both arms initialize the pointee");
+            let (_witness, _proof) = must_ok(cert, "both arms initialize the pointee");
         } else {
             assert!(
                 findings.iter().any(|f| f.at == Point::start(ret)
@@ -3355,8 +3362,8 @@ fn moving_an_out_pointer_preserves_the_pointee_state() {
             write
         };
         b.ret(S);
-        let flow = b.finish().expect("moved out pointer");
-        let findings = check_moves(&flow, alloc).expect("move check");
+        let flow = must_ok(b.finish(), "moved out pointer");
+        let findings = must_ok(check_moves(&flow, alloc), "move check");
         let cert = with alloc = alloc { certify_flow(&flow) };
         if read_first {
             assert!(findings.iter().any(|f| f.at == Point::start(access)
@@ -3364,7 +3371,7 @@ fn moving_an_out_pointer_preserves_the_pointee_state() {
             assert_eq!(cert.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: access.0, local: 2 }));
         } else {
             assert!(findings.is_empty(), "{findings:?}");
-            let (_witness, _proof) = cert.expect("write through y initializes caller storage");
+            let (_witness, _proof) = must_ok(cert, "write through y initializes caller storage");
         }
     }
 }
@@ -3386,12 +3393,12 @@ fn ending_out_parameter_storage_preserves_the_callers_obligation() {
         }
         let dead = b.stmt(StmtKind::StorageDead(Local(1)), S);
         let ret = b.ret(S);
-        let flow = b.finish().expect("out parameter scope exit");
-        let findings = check_moves(&flow, alloc).expect("move check");
+        let flow = must_ok(b.finish(), "out parameter scope exit");
+        let findings = must_ok(check_moves(&flow, alloc), "move check");
         let cert = with alloc = alloc { certify_flow(&flow) };
         if write {
             assert!(findings.is_empty(), "{findings:?}");
-            let (mut witness, _proof) = cert.expect("caller storage survives the parameter");
+            let (mut witness, _proof) = must_ok(cert, "caller storage survives the parameter");
             assert!(witness.is_place_uninit(ret, Place(1)));
             witness.set_place_uninit(ret, Place(1), false);
             assert_eq!(
@@ -3419,12 +3426,12 @@ fn return_witness_cannot_claim_an_omitted_out_write() {
         b.assign(Place(0), Operand::Const, S);
         let last = b.assign(if write { p } else { Place(2) }, Operand::Const, S);
         let ret = b.ret(S);
-        (b.finish().expect("same dimensions"), p, last, ret)
+        (must_ok(b.finish(), "same dimensions"), p, last, ret)
     };
     let (good, p, last, ret) = build(true);
     let (bad, _, _, _) = build(false);
     // Replaying the good witness claims a cleared pointee bit at Return on the bad edge.
-    let (witness, _proof) = with alloc = alloc { certify_flow(&good) }.expect("out write");
+    let (witness, _proof) = must_ok(with alloc = alloc { certify_flow(&good) }, "out write");
     assert!(witness.is_place_uninit(last, p));
     assert!(!witness.is_place_uninit(ret, p));
     assert_eq!(
@@ -3459,11 +3466,11 @@ fn sequential_out_calls_use_the_definition_reaching_each_call() {
             b.assign(Place(0), Operand::Copy(y), S);
         }
         b.ret(S);
-        let flow = b.finish().expect("sequential out calls");
-        let st = inits(&flow, Plant::None, a).expect("initialization states");
+        let flow = must_ok(b.finish(), "sequential out calls");
+        let st = must_ok(inits(&flow, Plant::None, a), "initialization states");
         assert_eq!(st.place_state_at(&flow, entry, between, x), (true, false));
         assert_eq!(st.place_state_at(&flow, entry, between, y), (false, true));
-        let findings = check_moves(&flow, a).expect("move check");
+        let findings = must_ok(check_moves(&flow, a), "move check");
         assert!(findings.is_empty(), "{findings:?}");
     }
 }
@@ -3497,8 +3504,8 @@ fn conflicting_out_targets_do_not_initialize_either_place() {
         b.assign(Place(0), Operand::Copy(x), S);
         b.assign(Place(0), Operand::Copy(y), S);
         b.ret(S);
-        let flow = b.finish().expect("merged out calls");
-        let findings = check_moves(&flow, a).expect("move check");
+        let flow = must_ok(b.finish(), "merged out calls");
+        let findings = must_ok(check_moves(&flow, a), "move check");
         for p in [x, y] {
             assert!(findings.iter().any(|f| f.kind == MoveFindingKind::UseOfMoved && f.place == p));
         }
@@ -3520,8 +3527,8 @@ fn mutably_borrowing_an_out_reference_invalidates_its_call_target() {
         b.call(&[Operand::Move(r)], Place(0), S);
         b.assign(Place(0), Operand::Copy(x), S);
         b.ret(S);
-        let flow = b.finish().expect("escaped out reference");
-        let findings = check_moves(&flow, a).expect("move check");
+        let flow = must_ok(b.finish(), "escaped out reference");
+        let findings = must_ok(check_moves(&flow, a), "move check");
         assert!(findings.iter().any(|f| f.kind == MoveFindingKind::UseOfMoved && f.place == x));
     }
 }
@@ -3628,7 +3635,7 @@ fn reborrowed_out_call_reinitializes_the_original_alias() {
         let cert = with alloc = alloc { certify_flow(&flow) };
         if reinit {
             assert!(kinds(&flow).is_empty());
-            let (_witness, _proof) = cert.expect("the call initialized x through s");
+            let (_witness, _proof) = must_ok(cert, "the call initialized x through s");
         } else {
             assert_eq!(kinds(&flow), [(read, star, MoveFindingKind::UseOfMoved)]);
             assert_eq!(cert.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: read.0, local: 2 }));
@@ -3658,14 +3665,14 @@ fn dropping_an_aliased_field_preserves_its_sibling() {
         let whole = b.stmt(StmtKind::Drop(x), S);
         b.ret(S);
         let flow = finish(b);
-        let st = inits(&flow, Plant::None, alloc).expect("initialization states");
+        let st = must_ok(inits(&flow, Plant::None, alloc), "initialization states");
         assert_eq!(st.place_state_at(&flow, entry, whole, x), (true, false));
         assert_eq!(st.place_state_at(&flow, entry, whole, sibling), (true, false));
         let cert = with alloc = alloc { certify_flow(&flow) };
         if let Some(first) = first {
             assert_eq!(drop_kind(&flow, &st, whole, x), DropKind::Open);
             assert!(kinds(&flow).is_empty());
-            let (witness, _proof) = cert.expect("sibling remains initialized");
+            let (witness, _proof) = must_ok(cert, "sibling remains initialized");
             assert!(witness.is_place_uninit(whole, first));
             assert!(!witness.is_place_uninit(whole, sibling));
             assert!(!witness.is_place_uninit(whole, x));
@@ -3844,7 +3851,7 @@ fn out_writes_create_linear_obligations_and_reject_overwrites() {
                 let point = if overwrite { write.0 } else { next.0 };
                 assert_eq!(cert.err(), Some(FlowCertError::LinearLeakAtExit { point, local: 1 }));
             } else {
-                let (mut witness, _proof) = cert.expect("consumed output");
+                let (mut witness, _proof) = must_ok(cert, "consumed output");
                 assert!(witness.is_linear_live(next, Local(1)));
                 witness.set_linear_live(next, Local(1), false);
                 assert_eq!(
@@ -3881,7 +3888,7 @@ fn fresh_storage_for_an_escaped_reference_can_initialize_an_out_target() {
     b.ret(S);
     let flow = finish(b);
     assert!(kinds(&flow).is_empty());
-    let (_witness, _proof) = with alloc = alloc { certify_flow(&flow) }.expect("fresh reference");
+    let (_witness, _proof) = must_ok(with alloc = alloc { certify_flow(&flow) }, "fresh reference");
 }
 
 #[test]
@@ -3902,8 +3909,8 @@ fn out_ref_caller_and_callee_definite_init_moves() {
         b.assign(Place(0), Operand::Move(Place(1)), S); // use(x) succeeds!
         b.stmt(StmtKind::StorageDead(Local(1)), S);
         b.ret(S);
-        let flow = b.finish().expect("valid caller flow");
-        let findings = crate::moves::check_moves(&flow, a).expect("move check");
+        let flow = must_ok(b.finish(), "valid caller flow");
+        let findings = must_ok(crate::moves::check_moves(&flow, a), "move check");
         assert!(findings.is_empty(), "caller `&out x` init must have zero move findings, got: {findings:?}");
     }
 
@@ -3921,8 +3928,8 @@ fn out_ref_caller_and_callee_definite_init_moves() {
         b.assign(star_dst, Operand::Const, S); // *dst = v2
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
-        let flow = b.finish().expect("valid callee flow");
-        let st = crate::moves::inits(&flow, crate::record::Plant::None, a).expect("inits");
+        let flow = must_ok(b.finish(), "valid callee flow");
+        let st = must_ok(crate::moves::inits(&flow, crate::record::Plant::None, a), "inits");
         assert_eq!(
             crate::moves::drop_kind(&flow, &st, first_drop, star_dst),
             crate::moves::DropKind::Nothing,
@@ -3944,8 +3951,8 @@ fn out_ref_caller_and_callee_definite_init_moves() {
         b.start(bb0);
         b.assign(Place(0), Operand::Copy(star_dst), S);
         b.ret(S);
-        let flow = b.finish().expect("valid bad callee flow");
-        let findings = crate::moves::check_moves(&flow, a).expect("move check");
+        let flow = must_ok(b.finish(), "valid bad callee flow");
+        let findings = must_ok(crate::moves::check_moves(&flow, a), "move check");
         assert!(
             findings.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved && f.place == star_dst),
             "uninit read of `*dst` must report UseOfMoved, got: {findings:?}"
@@ -3975,8 +3982,8 @@ fn polonius_proj_fields_disjoint_views_pass_and_overlapping_conflict() {
         b.assign(Place(0), Operand::Copy(Place(2)), S);
         b.assign(Place(0), Operand::Copy(Place(3)), S);
         b.ret(S);
-        let flow = b.finish().expect("valid flow");
-        crate::check(&flow, crate::test_alloc()).expect("check succeeds")
+        let flow = must_ok(b.finish(), "valid flow");
+        must_ok(crate::check(&flow, crate::test_alloc()), "check succeeds")
     };
 
     // Disjoint: `&self.{a}` (bit 0) + `&mut self.{b}` (bit 1) -> CLEAN!
@@ -4030,8 +4037,8 @@ fn constant_index_and_subslice_move_then_index_borrow_is_use_of_moved() {
         let _ = b.borrow(p_alias, BorrowKind::Mut, p_idx00, o0, sp);
         b.ret(sp);
 
-        let flow = b.finish().expect("valid flow");
-        let rec = crate::record::check(&flow, alloc).expect("check");
+        let flow = must_ok(b.finish(), "valid flow");
+        let rec = must_ok(crate::record::check(&flow, alloc), "check");
         assert!(
             rec.moves.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved),
             "ConstantIndex move followed by Index borrow MUST be rejected as UseOfMoved, got {:?}",
@@ -4061,8 +4068,8 @@ fn constant_index_and_subslice_move_then_index_borrow_is_use_of_moved() {
         let _ = b.borrow(p_alias, BorrowKind::Mut, p_idx, o0, sp);
         b.ret(sp);
 
-        let flow = b.finish().expect("valid flow");
-        let rec = crate::record::check(&flow, alloc).expect("check");
+        let flow = must_ok(b.finish(), "valid flow");
+        let rec = must_ok(crate::record::check(&flow, alloc), "check");
         assert!(
             rec.moves.iter().any(|f| f.kind == crate::moves::MoveFindingKind::UseOfMoved),
             "Subslice move followed by Index borrow MUST be rejected as UseOfMoved, got {:?}",
@@ -4094,8 +4101,8 @@ fn constant_index_and_subslice_move_then_index_borrow_is_use_of_moved() {
         let _ = b.borrow(p_alias, BorrowKind::Mut, p_ci1, o0, sp);
         b.ret(sp);
 
-        let flow = b.finish().expect("valid flow");
-        let rec = crate::record::check(&flow, alloc).expect("check");
+        let flow = must_ok(b.finish(), "valid flow");
+        let rec = must_ok(crate::record::check(&flow, alloc), "check");
         assert!(
             rec.moves.is_empty(),
             "disjoint ConstantIndex[0] move and ConstantIndex[1] borrow must remain clean, got {:?}",
@@ -4213,10 +4220,13 @@ fn tcb_verifier_catches_planted_bug_in_untrusted_analyzer() {
     // Double-move in a single statement: `_0 = (move _1, move _1)`.
     b.aggregate(Place(0), &[Operand::Move(Place(1)), Operand::Move(Place(1))], sp);
     b.ret(sp);
-    let flow = b.finish().expect("valid flow");
+    let flow = must_ok(b.finish(), "valid flow");
 
     // 1. With Plant::OperandsAtEntry, the untrusted analyzer misses the double-move.
-    let planted_rec = crate::record::check_planted(&flow, crate::record::Plant::OperandsAtEntry, alloc).expect("check");
+    let planted_rec = must_ok(
+        crate::record::check_planted(&flow, crate::record::Plant::OperandsAtEntry, alloc),
+        "check",
+    );
     assert!(planted_rec.moves.is_empty(), "planted control hides finding in untrusted moves.rs");
 
     // 2. The independent TCB verifier STILL catches it — proving moves.rs is NOT in the TCB!
@@ -4226,7 +4236,7 @@ fn tcb_verifier_catches_planted_bug_in_untrusted_analyzer() {
     );
 
     // 3. Normal `check` rejects it AND never mints `Checked`.
-    let real_rec = crate::record::check(&flow, alloc).expect("check");
+    let real_rec = must_ok(crate::record::check(&flow, alloc), "check");
     assert!(!real_rec.moves.is_empty());
     assert!(real_rec.proof.is_none());
 }
@@ -4273,8 +4283,8 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
     b.start(bb1);
     b.ret(sp);
 
-    let flow = b.finish().expect("valid large flow");
-    let rec = crate::record::check(&flow, alloc).expect("large body borrow check converges");
+    let flow = must_ok(b.finish(), "valid large flow");
+    let rec = must_ok(crate::record::check(&flow, alloc), "large body borrow check converges");
     assert!(rec.moves.is_empty(), "expected 0 move errors");
     assert!(rec.borrows.is_empty(), "expected 0 borrow errors");
 
@@ -4302,7 +4312,7 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
         }
         true
     });
-    table.clear_slot(1, mut_slot.expect("mut slot"));
+    table.clear_slot(1, must_some(mut_slot, "mut slot"));
     let mut after_clear = 0usize;
     table.for_each_candidate(1, false, |_, _| {
         after_clear += 1;
@@ -4340,10 +4350,10 @@ fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
             mb.ret(sp);
         }
     }
-    let mflow = mb.finish().expect("valid multi-block flow");
-    let minits = crate::moves::inits(&mflow, crate::record::Plant::None, alloc).expect("multi-block inits");
+    let mflow = must_ok(mb.finish(), "valid multi-block flow");
+    let minits = must_ok(crate::moves::inits(&mflow, crate::record::Plant::None, alloc), "multi-block inits");
     assert!(minits.tracked_places() >= NDL, "drop-origin locals with Drop must stay in BlockBits, never Class-1");
-    let mrec = crate::record::check(&mflow, alloc).expect("multi-block borrow check converges");
+    let mrec = must_ok(crate::record::check(&mflow, alloc), "multi-block borrow check converges");
     assert!(mrec.moves.is_empty());
     assert!(mrec.borrows.is_empty());
 }
@@ -4385,8 +4395,8 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
         b.assign(cb_deref, Operand::Const, sp);
         b.assign(Place(0), Operand::Const, sp);
         b.ret(sp);
-        let flow = b.finish().expect("valid positive flow");
-        let rec = crate::record::check(&flow, alloc).expect("check");
+        let flow = must_ok(b.finish(), "valid positive flow");
+        let rec = must_ok(crate::record::check(&flow, alloc), "check");
         assert!(
             rec.moves.is_empty() && rec.borrows.is_empty(),
             "POSITIVE: ref mut + &shallow guard must pass: moves={:?} borrows={:?}",
@@ -4411,8 +4421,8 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
         b.assign(Place(2), Operand::Copy(Place(2)), sp);
         b.assign(Place(0), Operand::Const, sp);
         b.ret(sp);
-        let flow = b.finish().expect("valid negative1 flow");
-        let rec = crate::record::check(&flow, alloc).expect("check");
+        let flow = must_ok(b.finish(), "valid negative1 flow");
+        let rec = must_ok(crate::record::check(&flow, alloc), "check");
         assert!(!rec.borrows.is_empty(), "NEGATIVE 1: writing scrutinee while &shallow is live must fail");
         assert!(with alloc = alloc { crate::cert::certify_flow(&flow).is_err() }, "NEGATIVE 1: TCB verifier must reject");
     }
@@ -4435,8 +4445,8 @@ fn shallow_fake_borrow_allows_pattern_ref_mut_but_blocks_guard_writes() {
         b.assign(cb_deref, Operand::Const, sp);
         b.assign(Place(0), Operand::Const, sp);
         b.ret(sp);
-        let flow = b.finish().expect("valid negative2 flow");
-        let rec = crate::record::check(&flow, alloc).expect("check");
+        let flow = must_ok(b.finish(), "valid negative2 flow");
+        let rec = must_ok(crate::record::check(&flow, alloc), "check");
         assert!(!rec.borrows.is_empty(), "NEGATIVE 2: Switch on *self while payload is mutably borrowed must fail");
         assert!(with alloc = alloc { crate::cert::certify_flow(&flow).is_err() }, "NEGATIVE 2: TCB verifier must reject");
     }
@@ -4458,10 +4468,10 @@ fn flow_certificate_requires_a_write_before_reading_an_out_pointee() {
         }
         let read = b.assign(Place(0), Operand::Copy(pointee), S);
         b.ret(S);
-        let flow = b.finish().expect("valid out parameter flow");
+        let flow = must_ok(b.finish(), "valid out parameter flow");
         let result = with alloc = alloc { certify_flow(&flow) };
         if write_first {
-            let (mut witness, _proof) = result.expect("write initializes the pointee");
+            let (mut witness, _proof) = must_ok(result, "write initializes the pointee");
             assert!(!witness.is_place_uninit(flow.entry(), Place(1)));
             assert!(witness.is_place_uninit(flow.entry(), pointee));
             assert!(!witness.is_place_uninit(read, pointee));
@@ -4494,9 +4504,9 @@ fn flow_certificate_applies_storage_dead_after_all_places_are_initialized() {
     let dead = b.ret(S);
     b.start(bb2);
     let live = b.ret(S);
-    let flow = b.finish().expect("valid branching flow");
+    let flow = must_ok(b.finish(), "valid branching flow");
 
-    let (witness, proof) = with alloc = alloc { certify_flow(&flow) }.expect("both branches certify");
+    let (witness, proof) = must_ok(with alloc = alloc { certify_flow(&flow) }, "both branches certify");
     assert!(witness.is_place_uninit(dead, Place(1)));
     assert!(!witness.is_place_uninit(live, Place(1)));
     assert_eq!(verify_safety_witness(&flow, &witness), Ok(proof));

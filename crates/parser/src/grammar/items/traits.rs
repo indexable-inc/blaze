@@ -19,7 +19,7 @@ pub(super) fn trait_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
         // trait Z<U> = T<U> where U: Copy;
         // trait Z<U> = where Self: T<U>;
         generic_params::opt_where_clause(p);
-        p.expect(T![;]);
+        p.expect_token(T![;]);
         m.complete(p, TRAIT);
         return;
     }
@@ -157,7 +157,7 @@ fn assoc_items_with_mode<S: Sink>(p: &mut Parser<'_, S>, is_in_trait: bool, is_t
         }
         item_or_macro(p, true, false, false);
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, ASSOC_ITEM_LIST);
 }
 
@@ -206,12 +206,12 @@ fn trait_law_item_here<S: Sink>(p: &mut Parser<'_, S>) {
     } else {
         p.error("expected `(` for trait law parameter list");
     }
-    p.expect(T![:]);
+    p.expect_token(T![:]);
     // Laws are part of the trait's verified specification: parse in full even in outline mode.
     p.in_full(|p| {
         expressions::expr(p);
     });
-    p.expect(T![;]);
+    p.expect_token(T![;]);
     m.complete(p, SPEC_CLAUSE);
 }
 
@@ -233,7 +233,7 @@ fn impl_proof_item_here<S: Sink>(p: &mut Parser<'_, S>) {
     // Contextual `proof` lead identifier (verified as exact `"proof"` during ZIR extraction).
     p.bump(IDENT);
     name(p);
-    p.expect(T![=]);
+    p.expect_token(T![=]);
     if p.at(IDENT) && p.nth_at(1, T![:]) && !p.nth_at(1, T![::]) {
         // External proof reference, e.g. `lean:BlazeLir.LawfulTraits.nat_ord_refl`.
         p.bump(IDENT);
@@ -254,7 +254,7 @@ fn impl_proof_item_here<S: Sink>(p: &mut Parser<'_, S>) {
             expressions::expr(p);
         });
     }
-    p.expect(T![;]);
+    p.expect_token(T![;]);
     m.complete(p, SPEC_CLAUSE);
 }
 
@@ -278,7 +278,7 @@ fn comptime_for_assoc_item_here<S: Sink>(p: &mut Parser<'_, S>) {
     } else {
         p.error("expected loop binding identifier after `comptime for`");
     }
-    p.expect(T![in]);
+    p.expect_token(T![in]);
     p.in_full(expressions::expr_no_struct);
     if p.at(T!['{']) {
         p.with_comptime_for(|p| assoc_items_with_mode(p, false, false));
@@ -373,7 +373,9 @@ mod tests {
     fn reparse_laws_in_traits_and_proofs_with_the_impl_header() {
         use crate::{Reparser, Step, SyntaxKind::*};
 
-        let list = Reparser::for_node(ASSOC_ITEM_LIST, Some(L_CURLY), Some(TRAIT)).unwrap();
+        let Some(list) = Reparser::for_node(ASSOC_ITEM_LIST, Some(L_CURLY), Some(TRAIT)) else {
+            panic!("missing trait item list reparser");
+        };
         assert!(Reparser::for_node(ASSOC_ITEM_LIST, Some(L_CURLY), Some(IMPL)).is_none());
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         for (entry, src) in [

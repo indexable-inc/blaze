@@ -358,6 +358,13 @@ mod tests {
 
     #[test]
     fn parser_prefix_splits_change_the_visible_close() {
+        fn first_close(body: &str) -> usize {
+            let Some(close) = body.find('}') else {
+                panic!("missing closing brace in {body:?}");
+            };
+            close
+        }
+
         let forced = r#"{k#r"\"}" }"#;
         let lifetime = r#"{'r#r"\"}" }"#;
         let guarded = r#"{#"}" }"#;
@@ -365,16 +372,16 @@ mod tests {
         let paired = r#"{##"}" }"#;
         for cpu in Cpu::BASELINE.and_narrower() {
             for options in [SkipOptions::RUST_2015, SkipOptions::RUST_2021, SkipOptions::CURRENT] {
-                assert_eq!(skip_body_with(cpu, forced, options), Ok(forced.find('}').unwrap()));
+                assert_eq!(skip_body_with(cpu, forced, options), Ok(first_close(forced)));
                 let close = if options == SkipOptions::RUST_2015 {
-                    lifetime.find('}').unwrap()
+                    first_close(lifetime)
                 } else {
                     lifetime.len() - 1
                 };
                 assert_eq!(skip_body_with(cpu, lifetime, options), Ok(close));
                 for body in [guarded, after_ident] {
                     let close = if options == SkipOptions::CURRENT {
-                        body.find('}').unwrap()
+                        first_close(body)
                     } else {
                         body.len() - 1
                     };

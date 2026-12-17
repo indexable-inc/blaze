@@ -709,8 +709,8 @@ pub(crate) fn lower<F: LowerFacts>(fx: &Fx, view: &BodyView<'_>, c: &mut Checked
     let with = WithRegions { base: facts, regions: &regions };
     let lowered = crate::lower::lower_planted(view, c, &with, plant, alloc())?;
     let mut flow = String::new();
-    lowered.flow.print(&mut flow).expect("print");
-    let rec = check(&lowered.flow, alloc()).expect("bounded");
+    crate::must_ok(lowered.flow.print(&mut flow), "print");
+    let rec = crate::must_ok(check(&lowered.flow, alloc()), "bounded");
     // STRICT RELATIONS REFUSE ONLY ON A FINDING (`Lowered::coarse`), as blaze-ladder's
     // borrows.rs applies it: a region finding (any borrow finding; a move reads no region)
     // under a stricter relation refuses the body by that relation's name.
@@ -764,11 +764,13 @@ mod checks {
         // A node of the record's own before the import: the two tables' numberings differ.
         let _ = into.intern(PNode::Bool);
         let regions = decls.lay(fx.t.view(), &mut into);
-        let sig = regions.sig(pick).expect("laid");
+        let sig = crate::must_ok(regions.sig(pick), "laid");
         assert_eq!(sig.col.as_slice(), &[P0, P1, P0]);
         assert_eq!((sig.params.count(), sig.params.is_late(0).ok(), sig.params.is_late(1).ok()), (2, Some(true), Some(true)));
-        let PNode::FnPtr(l, _) = into.view().node(sig.col.ty()).expect("in the record's table") else { panic!("not a signature") };
-        let kids = into.view().list(l).expect("a list");
+        let PNode::FnPtr(l, _) = crate::must_ok(into.view().node(sig.col.ty()), "in the record's table") else {
+            panic!("not a signature");
+        };
+        let kids = crate::must_ok(into.view().list(l), "a list");
         assert!(matches!(into.view().node(kids[0]), Ok(PNode::Ref(Mutbl::Not, _))), "{kids:?}");
         // An item with no declared head: `NoHead`, never a guess.
         assert_eq!(regions.sig(s).map(|r| r.col.len()), Err(RegionsUnread { item: s, why: UnreadWhy::NoHead }));

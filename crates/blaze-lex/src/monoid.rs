@@ -472,11 +472,21 @@ mod tests {
     use crate::{SkipError, skip_body};
     use rustc_lexer::FrontmatterAllowed as ReferenceFrontmatter;
 
+    fn fixture_text(bytes: &[u8]) -> &str {
+        match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => panic!("invalid UTF-8 fixture: {error}"),
+        }
+    }
+
     #[test]
     fn checked_counts_distinguish_overflow_from_cancellation_and_closure() {
         let mut s = StackMonoid::OPEN;
         for _ in 0..31 {
-            s = s.checked_combine(s).expect("up to 2^31 opens");
+            let Ok(doubled) = s.checked_combine(s) else {
+                panic!("up to 2^31 opens must fit");
+            };
+            s = doubled;
         }
         assert_eq!(s.checked_combine(s), Err(StackOverflow));
         let closes = StackMonoid { close: u32::MAX, open: 0 };
@@ -493,7 +503,7 @@ mod tests {
             let mut bytes = [b' '; STACK_CAPACITY + 16 + 32];
             let end = lane + STACK_CAPACITY + 1;
             bytes[lane..end].fill(b'(');
-            let text = core::str::from_utf8(&bytes).expect("ASCII");
+            let text = fixture_text(&bytes);
             let short = scan_brackets_checked(Cpu::SCALAR, &text[..end]);
             assert_eq!(short.error, Some(BracketScanError::NestingLimit { at: end - 1 }));
             assert_eq!(idx(short.result.summary.paren.open), STACK_CAPACITY);
@@ -509,15 +519,14 @@ mod tests {
             group.copy_from_slice(b"())(");
         }
         fixture[64 + 4 * 256..].fill(b')');
-        let CheckedBracketScan { result, error } =
-            scan_brackets_checked(Cpu::SCALAR, core::str::from_utf8(&fixture).expect("ASCII"));
+        let CheckedBracketScan { result, error } = scan_brackets_checked(Cpu::SCALAR, fixture_text(&fixture));
         assert_eq!(error, None);
         assert!(result.balanced);
         assert_eq!(result.matched, 64 + 2 * 256);
         assert_eq!(result.max_depths, [0, 65, 0]);
 
         let opens = [b'['; STACK_CAPACITY + 16];
-        let text = core::str::from_utf8(&opens).expect("ASCII");
+        let text = fixture_text(&opens);
         assert_eq!(scan_brackets_checked(Cpu::SCALAR, &text[..STACK_CAPACITY]).error, None);
         for extra in [1, 16] {
             let scan = scan_brackets_checked(Cpu::SCALAR, &text[..STACK_CAPACITY + extra]);
@@ -629,7 +638,7 @@ mod tests {
             source[0] = b'{';
             source[1 + lane] = b'}';
             source[17 + lane] = b'}';
-            let text = core::str::from_utf8(&source).expect("ASCII fixture");
+            let text = fixture_text(&source);
             assert_eq!(skip_body(Cpu::BASELINE, text), Ok(1 + lane));
         }
     }
@@ -728,7 +737,7 @@ mod tests {
                 fixture[start..end].copy_from_slice(piece.as_bytes());
                 let suffix = b" } } ([)]";
                 fixture[end..end + suffix.len()].copy_from_slice(suffix);
-                assert_parity(core::str::from_utf8(&fixture[..end + suffix.len()]).expect("UTF-8 fixture"));
+                assert_parity(fixture_text(&fixture[..end + suffix.len()]));
             }
         }
     }
@@ -748,7 +757,7 @@ mod tests {
             for chunk in closing.chunks_exact_mut(3) {
                 chunk.copy_from_slice(suffix);
             }
-            assert_parity(core::str::from_utf8(&fixture).expect("ASCII fixture"));
+            assert_parity(fixture_text(&fixture));
         }
     }
 }

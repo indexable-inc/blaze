@@ -1104,13 +1104,13 @@ mod tests {
             let def = Def { key: module(9), kind: DefKind::Other };
             b.def(cell(3), Namespace::Types, "Three", def, Visibility::Public, Origin::Declared, 0);
             let mut b = LinearGuard::new(with_local_name(LinearGuard::dismiss(b), "one"), |table| table.drop_with(alloc));
-            let bytes = b.write(alloc).expect("the record");
-            let view = LinksView::open(&bytes).expect("opens");
-            view.check().expect("sorted");
-            let row = view.get(cell(3)).expect("reads").expect("found");
+            let Ok(bytes) = b.write(alloc) else { panic!("failed to write links") };
+            let Ok(view) = LinksView::open(&bytes) else { panic!("failed to open links") };
+            assert_eq!(view.check(), Ok(()));
+            let Ok(Some(row)) = view.get(cell(3)) else { panic!("expected link in cell 3") };
             assert_eq!(links_part(&bytes, cell(3)), Ok(CellSeen::Is(row.digest)));
             assert!(matches!(row.to, TargetView::Def(d) if d == def));
-            let one = view.get(cell(1)).expect("reads").expect("found");
+            let Ok(Some(one)) = view.get(cell(1)) else { panic!("expected link in cell 1") };
             let TargetView::Path { kind, segments } = one.to else { panic!("a path link") };
             assert_eq!((kind, segments.len(), segments.get(1)), (PathKind::SelfMod, 2, Ok("one")));
             assert_eq!(links_part(&bytes, cell(2)), Ok(CellSeen::Absent));
@@ -1122,8 +1122,8 @@ mod tests {
             assert_eq!(links_part(&bytes[..10], cell(3)), Err(refused("a record shorter than its head (torn)")));
             // With a glob link, a missing cell is the glob links' digest.
             b.glob_path(PathKind::Super(1), [], Visibility::Public, 0);
-            let with_glob = b.write(alloc).expect("the record");
-            let CellSeen::Is(globs) = links_part(&with_glob, cell(2)).expect("reads") else { panic!("the globs' digest") };
+            let Ok(with_glob) = b.write(alloc) else { panic!("failed to write links with a glob") };
+            let Ok(CellSeen::Is(globs)) = links_part(&with_glob, cell(2)) else { panic!("the globs' digest") };
             assert_ne!(globs, row.digest);
             assert_eq!(links_part(&with_glob, cell(3)), Ok(CellSeen::Is(row.digest)), "a found cell is unmoved by a glob");
             // Two rows of one cell are refused.
@@ -1141,9 +1141,9 @@ mod tests {
         b.trait_in_scope(module(7));
         b.glob_source(module(8));
         b.finding(1, 0, Unresolved::NotFound);
-        let bytes = b.write(alloc).expect("the record");
-        let view = ImportsView::open(&bytes).expect("opens");
-        let row = view.get(cell(5)).expect("reads").expect("found");
+        let Ok(bytes) = b.write(alloc) else { panic!("failed to write imports") };
+        let Ok(view) = ImportsView::open(&bytes) else { panic!("failed to open imports") };
+        let Ok(Some(row)) = view.get(cell(5)) else { panic!("expected import in cell 5") };
         assert_eq!(imports_part(&bytes, cell(5)), Ok(CellSeen::Is(row.digest)));
         assert_eq!(imports_part(&bytes, cell(6)), Ok(CellSeen::Absent));
         assert!(matches!(imports_part(&bytes, TRAITS_CELL), Ok(CellSeen::Is(_))));

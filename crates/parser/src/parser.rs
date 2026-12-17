@@ -937,7 +937,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// structured errors with spans and notes, like rustc
     /// does.
     ///
-    /// A failed [`Parser::expect`] and every path of [`Parser::err_recover`] come through
+    /// A failed [`Parser::expect_token`] and every path of [`Parser::err_recover`] come through
     /// here, so each counts as a step.
     /// A fixed message is kept borrowed; only a formatted one is an owned `String`.
     pub(crate) fn error<T: Into<Message>>(&mut self, message: T) {
@@ -951,7 +951,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// trees alike when their inner delimiters were all balanced.
     pub(crate) fn close_token_tree_root(&mut self, kind: SyntaxKind) {
         if self.at(EOF) && self.last_unwind_error_pos != Some(self.pos) {
-            self.expect(kind);
+            self.expect_token(kind);
         } else {
             self.unwind_closer(kind);
         }
@@ -969,7 +969,7 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Consume the next token if it is `kind` or emit an error
     /// otherwise.
-    pub(crate) fn expect(&mut self, kind: SyntaxKind) -> bool {
+    pub(crate) fn expect_token(&mut self, kind: SyntaxKind) -> bool {
         if self.eat(kind) {
             return true;
         }
@@ -1251,8 +1251,11 @@ mod tests {
         parser.err_and_bump("bad group");
         assert_eq!(parser.token_index(), 4);
 
-        let tree = crate::grammar::reparser::<EventSink>(SyntaxKind::TOKEN_TREE, Some(T!['{']), None)
-            .expect("braced token tree reparser");
+        let Some(tree) =
+            crate::grammar::reparser::<EventSink>(SyntaxKind::TOKEN_TREE, Some(T!['{']), None)
+        else {
+            panic!("braced token tree reparser");
+        };
         let mut parser = Parser::new_outline(Tokens::new(&words, false));
         tree(&mut parser);
         assert_eq!(parser.token_index(), 1);
@@ -1327,9 +1330,12 @@ mod tests {
     fn failing_to_expect_is_stuck() {
         let input = input(&[T![;]]);
         let mut p = Parser::new(&input);
-        p.steps = u32::try_from(PARSER_STEP_LIMIT).unwrap() - 1;
-        assert!(!p.expect(T![,]));
-        p.expect(T![,]);
+        let Ok(limit) = u32::try_from(PARSER_STEP_LIMIT) else {
+            panic!("parser step limit exceeds u32");
+        };
+        p.steps = limit - 1;
+        assert!(!p.expect_token(T![,]));
+        p.expect_token(T![,]);
     }
 
     #[test]
@@ -1337,7 +1343,10 @@ mod tests {
     fn recovering_at_the_recovery_set_is_stuck() {
         let input = input(&[T![;]]);
         let mut p = Parser::new(&input);
-        p.steps = u32::try_from(PARSER_STEP_LIMIT).unwrap() - 1;
+        let Ok(limit) = u32::try_from(PARSER_STEP_LIMIT) else {
+            panic!("parser step limit exceeds u32");
+        };
+        p.steps = limit - 1;
         assert!(p.err_recover("x", TokenSet::new(&[T![;]])));
         p.err_recover("x", TokenSet::new(&[T![;]]));
     }

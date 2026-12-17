@@ -322,6 +322,18 @@ impl Ref {
     }
 
     #[inline]
+    fn tree_top(&self) -> SyntaxNode {
+        SyntaxNode(flat_ref(owner(self.root), 0))
+    }
+
+    fn debug_cursor(&self, name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(name)
+            .field("kind", &self.kind())
+            .field("text_range", &self.text_range())
+            .finish()
+    }
+
+    #[inline]
     fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
         self.tree().next_sibling_or_token(self.at).map(|it| flat_element(self.root, it))
     }
@@ -706,6 +718,14 @@ impl SyntaxToken {
 
 impl SyntaxElement {
     #[inline]
+    fn siblings_with_tokens(self, direction: Direction) -> impl Iterator<Item = Self> {
+        iter::successors(Some(self), move |el| match direction {
+            Direction::Next => el.next_sibling_or_token(),
+            Direction::Prev => el.prev_sibling_or_token(),
+        })
+    }
+
+    #[inline]
     pub fn text_range(&self) -> TextRange {
         self.dispatch(SyntaxNode::text_range, SyntaxToken::text_range)
     }
@@ -761,93 +781,151 @@ impl SyntaxElement {
 
 // region: impls
 
-macro_rules! impl_cursor {
-    ($name:ident, $variant:ident) => {
-        impl $name {
-            #[inline]
-            pub fn kind(&self) -> SyntaxKind {
-                self.0.kind()
-            }
+impl SyntaxNode {
+    #[inline]
+    pub fn kind(&self) -> SyntaxKind {
+        self.0.kind()
+    }
 
-            #[inline]
-            pub fn text_range(&self) -> TextRange {
-                self.0.text_range()
-            }
+    #[inline]
+    pub fn text_range(&self) -> TextRange {
+        self.0.text_range()
+    }
 
-            #[inline]
-            pub fn index(&self) -> usize {
-                self.0.index()
-            }
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.0.index()
+    }
 
-            #[inline]
-            pub fn parent(&self) -> Option<SyntaxNode> {
-                self.0.parent()
-            }
+    #[inline]
+    pub fn parent(&self) -> Option<SyntaxNode> {
+        self.0.parent()
+    }
 
-            #[inline]
-            pub fn tree_top(&self) -> SyntaxNode {
-                SyntaxNode(flat_ref(owner(self.0.root), 0))
-            }
+    #[inline]
+    pub fn tree_top(&self) -> SyntaxNode {
+        self.0.tree_top()
+    }
 
-            pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
-                self.0.next_sibling_or_token()
-            }
+    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.next_sibling_or_token()
+    }
 
-            pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
-                self.0.prev_sibling_or_token()
-            }
+    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.prev_sibling_or_token()
+    }
 
-            #[inline]
-            pub fn siblings_with_tokens(
-                &self,
-                direction: Direction,
-            ) -> impl Iterator<Item = SyntaxElement> {
-                // clone: the walk's owned first cursor, a count bump
-                let me: SyntaxElement = self.clone().into();
-                iter::successors(Some(me), move |el| match direction {
-                    Direction::Next => el.next_sibling_or_token(),
-                    Direction::Prev => el.prev_sibling_or_token(),
-                })
-            }
-        }
-
-        // Identity semantics for hash & eq
-        impl PartialEq for $name {
-            #[inline]
-            fn eq(&self, other: &$name) -> bool {
-                self.0.key() == other.0.key()
-            }
-        }
-
-        impl Eq for $name {}
-
-        impl Hash for $name {
-            #[inline]
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.0.key().hash(state);
-            }
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field("kind", &self.kind())
-                    .field("text_range", &self.text_range())
-                    .finish()
-            }
-        }
-
-        impl From<$name> for SyntaxElement {
-            #[inline]
-            fn from(value: $name) -> SyntaxElement {
-                NodeOrToken::$variant(value)
-            }
-        }
-    };
+    #[inline]
+    pub fn siblings_with_tokens(
+        &self,
+        direction: Direction,
+    ) -> impl Iterator<Item = SyntaxElement> {
+        // clone: the walk's owned first cursor, a count bump
+        SyntaxElement::from(self.clone()).siblings_with_tokens(direction)
+    }
 }
 
-impl_cursor!(SyntaxNode, Node);
-impl_cursor!(SyntaxToken, Token);
+impl PartialEq for SyntaxNode {
+    #[inline]
+    fn eq(&self, other: &SyntaxNode) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for SyntaxNode {}
+
+impl Hash for SyntaxNode {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key().hash(state);
+    }
+}
+
+impl fmt::Debug for SyntaxNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.debug_cursor("SyntaxNode", f)
+    }
+}
+
+impl From<SyntaxNode> for SyntaxElement {
+    #[inline]
+    fn from(value: SyntaxNode) -> SyntaxElement {
+        NodeOrToken::Node(value)
+    }
+}
+
+impl SyntaxToken {
+    #[inline]
+    pub fn kind(&self) -> SyntaxKind {
+        self.0.kind()
+    }
+
+    #[inline]
+    pub fn text_range(&self) -> TextRange {
+        self.0.text_range()
+    }
+
+    #[inline]
+    pub fn index(&self) -> usize {
+        self.0.index()
+    }
+
+    #[inline]
+    pub fn parent(&self) -> Option<SyntaxNode> {
+        self.0.parent()
+    }
+
+    #[inline]
+    pub fn tree_top(&self) -> SyntaxNode {
+        self.0.tree_top()
+    }
+
+    pub fn next_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.next_sibling_or_token()
+    }
+
+    pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
+        self.0.prev_sibling_or_token()
+    }
+
+    #[inline]
+    pub fn siblings_with_tokens(
+        &self,
+        direction: Direction,
+    ) -> impl Iterator<Item = SyntaxElement> {
+        // clone: the walk's owned first cursor, a count bump
+        SyntaxElement::from(self.clone()).siblings_with_tokens(direction)
+    }
+}
+
+impl PartialEq for SyntaxToken {
+    #[inline]
+    fn eq(&self, other: &SyntaxToken) -> bool {
+        self.0.key() == other.0.key()
+    }
+}
+
+impl Eq for SyntaxToken {}
+
+impl Hash for SyntaxToken {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.key().hash(state);
+    }
+}
+
+impl fmt::Debug for SyntaxToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.debug_cursor("SyntaxToken", f)
+    }
+}
+
+impl From<SyntaxToken> for SyntaxElement {
+    #[inline]
+    fn from(value: SyntaxToken) -> SyntaxElement {
+        NodeOrToken::Token(value)
+    }
+}
 
 impl fmt::Display for SyntaxNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1062,8 +1140,8 @@ mod tests {
         }
         builder.finish_node();
         let root = SyntaxNode::new_flat_root(Arc::new(builder.finish()));
-        let first = root.first_token().unwrap();
-        let last = root.last_token().unwrap();
+        let Some(first) = root.first_token() else { panic!("missing first token") };
+        let Some(last) = root.last_token() else { panic!("missing last token") };
         assert_eq!((first.text(), last.text()), ("a", "b"));
         assert_eq!(first.next_token().as_ref(), Some(&last));
         assert_eq!(last.prev_token().as_ref(), Some(&first));
@@ -1096,7 +1174,9 @@ mod tests {
     /// `Arc`, so the counts show which roots live).
     #[test]
     fn a_cursor_into_a_part_keeps_its_file_and_the_last_frees_both() {
-        let mut builder = FlatTreeBuilder::sourced(String::from("ab{cd}").into()).unwrap();
+        let Ok(mut builder) = FlatTreeBuilder::sourced(String::from("ab{cd}").into()) else {
+            panic!("the six-byte source must fit in a flat tree");
+        };
         builder.start_node(FILE);
         builder.token(WORD, "ab");
         builder.lazy(BODY, 4);
@@ -1104,15 +1184,15 @@ mod tests {
         builder.expand_with(expand, 0);
         let tree = Arc::new(builder.finish());
         let root = SyntaxNode::new_flat_root(Arc::clone(&tree));
-        let body = root.first_child().unwrap();
+        let Some(body) = root.first_child() else { panic!("missing lazy body") };
         assert_eq!((body.kind(), body.is_lazy()), (BODY, true));
-        let statement = body.first_child().unwrap();
+        let Some(statement) = body.first_child() else { panic!("missing expanded statement") };
         let part = Arc::clone(tree.part(2));
         assert_eq!(Arc::strong_count(&part), 3, "the tree's, the part's root's and this one");
         drop((root, body));
         assert_eq!(statement.kind(), STATEMENT);
         assert_eq!(statement.text_range(), TextRange::new(2.into(), 6.into()));
-        let up = statement.parent().unwrap();
+        let Some(up) = statement.parent() else { panic!("statement lost its parent") };
         assert_eq!((up.kind(), up.parent().map(|it| it.kind())), (BODY, Some(FILE)));
         assert_eq!(up.first_child_token_text(), None, "the body's first child is a statement");
         assert_eq!(statement.first_child_token_text(), Some("{cd}"));

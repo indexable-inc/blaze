@@ -32,7 +32,6 @@ extern crate rustc_lexer;
 static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 mod c_string;
-mod node_schema;
 mod parsing;
 mod ptr;
 mod raw;
@@ -183,8 +182,16 @@ impl<T> Parse<T> {
         }
     }
 
+    // Only conversion to another Parse takes the tree, consuming the original parse.
+    fn syntax_tree(&self) -> &Tree {
+        let Some(tree) = &self.tree else {
+            panic!("a live parse must hold its syntax tree");
+        };
+        tree
+    }
+
     pub fn syntax_node(&self) -> SyntaxNode {
-        self.tree.as_ref().unwrap().root()
+        self.syntax_tree().root()
     }
 
     /// The heap this parse holds, in bytes, for a query that keeps parses by their bytes: the
@@ -216,7 +223,7 @@ impl<T> Parse<T> {
 
     pub fn downgrade(&self) -> WeakParse<T> {
         WeakParse {
-            tree: std::sync::Arc::downgrade(self.tree.as_ref().unwrap().flat()),
+            tree: std::sync::Arc::downgrade(self.syntax_tree().flat()),
             edition: self.edition,
             errors: self.errors.clone(),
             outline: self.outline,
@@ -277,7 +284,7 @@ impl<T> Parse<T> {
             validation::validate(root, errors);
             return;
         }
-        let tree = self.tree.as_ref().unwrap().flat();
+        let tree = self.syntax_tree().flat();
         let mut kept = LAZIES.replace(Scratch::new());
         let lazies = kept.take();
         lazies.extend(tree.lazies().map(|at| (tree.range(at), at)));
@@ -347,7 +354,10 @@ impl<T: AstNode> Parse<T> {
     /// Panics if the root node cannot be casted into the typed ast node
     /// (e.g. if it's an `ERROR` node).
     pub fn tree(&self) -> T {
-        T::cast(self.syntax_node()).unwrap()
+        let Some(root) = T::cast(self.syntax_node()) else {
+            panic!("unexpected syntax root for {}", core::any::type_name::<T>());
+        };
+        root
     }
 
     /// Converts from `Parse<T>` to [`Result<T, Vec<SyntaxError>>`].
@@ -377,7 +387,7 @@ impl<T> Parse<T> {
     fn debug_dump(&self) -> String {
         let mut buf = format!("{:#?}", self.syntax_node());
         for err in self.errors() {
-            writeln!(buf, "error {:?}: {}", err.range(), err).expect("writing to a String");
+            assert_eq!(writeln!(buf, "error {:?}: {}", err.range(), err), Ok(()));
         }
         buf
     }
@@ -402,7 +412,7 @@ impl Parse<SourceFile> {
         insert: &str,
         edition: Edition,
     ) -> Result<Parse<SourceFile>, EditError> {
-        let source = self.tree.as_ref().unwrap().flat().text();
+        let source = self.syntax_tree().flat().text();
         if delete.is_empty() && insert.is_empty() && self.edition == edition {
             if !source.is_char_boundary(usize::from(delete.start())) {
                 return Err(EditError::InvalidRange(delete));
@@ -427,7 +437,7 @@ impl Parse<SourceFile> {
             return None;
         }
         let (tree, errors, _reparsed_range) = parsing::incremental_reparse(
-            self.tree.as_ref().unwrap().flat(),
+            self.syntax_tree().flat(),
             delete,
             insert,
             text,
@@ -463,7 +473,7 @@ impl Parse<SourceFile> {
     /// one made in `edition`, as for [`Parse::reparse`].
     pub fn reparse_to(&self, text: impl Into<Text>, edition: Edition) -> Parse<SourceFile> {
         let text = text.into();
-        let tree = self.tree.as_ref().unwrap().flat();
+        let tree = self.syntax_tree().flat();
         if self.edition != edition || TextSize::try_from(text.len()).is_err() {
             return self.parse_again(text, edition);
         }
@@ -488,7 +498,7 @@ impl Parse<SourceFile> {
         if self.edition != edition {
             return self.parse_again(text, edition);
         }
-        let tree = self.tree.as_ref().unwrap().flat();
+        let tree = self.syntax_tree().flat();
         let errors = self.errors.as_deref().unwrap_or_default().iter().cloned();
         let (extensions, outline) = (self.extensions, self.outline);
         match parsing::incremental_reparse_onto(
@@ -519,7 +529,7 @@ impl Parse<SourceFile> {
         if edits.is_empty() && self.edition == edition {
             return Ok(self.clone());
         }
-        let tree = self.tree.as_ref().unwrap().flat();
+        let tree = self.syntax_tree().flat();
         let text = raw::spliced(tree.text(), edits)?;
         let errors = self.errors.as_deref().unwrap_or_default().iter().cloned();
         let reparsed = match edits.is_empty() || self.edition != edition {
@@ -715,12 +725,9 @@ fn api_walkthrough() {
 
     // `SourceFile` is the root of the syntax tree. We can iterate file's items.
     // Let's fetch the `foo` function.
-    let mut func = None;
-    for item in file.items() {
-        let ast::Item::Fn(f) = item else { unreachable!() };
-        func = Some(f);
-    }
-    let func: ast::Fn = func.unwrap();
+    let Some(ast::Item::Fn(func)) = file.items().next() else {
+        panic!("expected a function");
+    };
 
     // Each AST node has a bunch of getters for children. All getters return
     // `Option`s though, to account for incomplete code. Some getters are common
@@ -728,13 +735,13 @@ fn api_walkthrough() {
     // usually exists. By convention, all ast types should be used with `ast::`
     // qualifier.
     let name: Option<ast::Name> = func.name();
-    let name = name.unwrap();
+    let Some(name) = name else { panic!("missing function name") };
     assert_eq!(name.text(), "foo");
 
     // Let's get the `1 + 1` expression!
-    let body: ast::BlockExpr = func.body().unwrap();
-    let stmt_list: ast::StmtList = body.stmt_list().unwrap();
-    let expr: ast::Expr = stmt_list.tail_expr().unwrap();
+    let Some(body) = func.body() else { panic!("missing function body") };
+    let Some(stmt_list) = body.stmt_list() else { panic!("missing statement list") };
+    let Some(expr) = stmt_list.tail_expr() else { panic!("missing tail expression") };
 
     // Enums are used to group related ast nodes together, and can be used for
     // matching. However, because there are no public fields, it's possible to
@@ -795,8 +802,10 @@ fn api_walkthrough() {
                     NodeOrToken::Node(it) => it.text().to_string(),
                     NodeOrToken::Token(it) => it.text().to_owned(),
                 };
-                writeln!(buf, "{:indent$}{:?} {:?}", " ", text, node.kind(), indent = indent)
-                    .expect("writing to a String");
+                assert_eq!(
+                    writeln!(buf, "{:indent$}{:?} {:?}", " ", text, node.kind(), indent = indent),
+                    Ok(())
+                );
                 indent += 2;
             }
             WalkEvent::Leave(_) => indent -= 2,

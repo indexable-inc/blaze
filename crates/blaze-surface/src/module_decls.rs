@@ -21,13 +21,13 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard};
 use crate::scratch::scoped_vec;
 
 use crate::column::{
-    Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count, finish_with,
+    Column, NONE, RecordBytes, Strings, Text, at_of_record, check_text, count, finish_with,
     key_of_word, key_word, text_of, wide,
 };
 use crate::error::BuildError;
 use crate::kind::{
     CallRole, CallShape, Def, DefKind, DefKindTag, MacroShapes, Namespace, Range, WrittenVis,
-    WrittenVisTag, byte_enum,
+    WrittenVisTag, check_byte_enum,
 };
 use crate::path::{
     ExternTarget, MacroUse, MacroUseTag, NameListView, Path, PathRow, PathTable, PathView, Paths,
@@ -185,19 +185,135 @@ impl<N> DeclsBuilder<N> {
     }
 }
 
-byte_enum! {
-    /// [`UseForm`]'s byte in a record.
-    pub(crate) enum UseTag, refused as "a byte that is no use form" {
-        Named = 0 => "named",
-        Glob = 1 => "glob",
+/// [`UseForm`]'s byte in a record.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum UseTag {
+    Named = 0,
+    Glob = 1,
+}
+
+impl UseTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 2] = [Self::Named, Self::Glob];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Named),
+            1 => Some(Self::Glob),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Named => 0,
+            Self::Glob => 1,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Named => "named",
+            Self::Glob => "glob",
+        }
     }
 }
 
-byte_enum! {
-    /// [`ExternTarget`]'s byte in a record.
-    pub(crate) enum ExternTargetTag, refused as "a byte that is no extern crate target" {
-        Dep = 0 => "dependency",
-        SelfCrate = 1 => "self",
+impl fmt::Display for UseTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for UseTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for UseTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("UseTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Named"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Glob"),
+        blaze_format::Part::U64(1),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no use form")
+    }
+}
+
+/// [`ExternTarget`]'s byte in a record.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum ExternTargetTag {
+    Dep = 0,
+    SelfCrate = 1,
+}
+
+impl ExternTargetTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 2] = [Self::Dep, Self::SelfCrate];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Dep),
+            1 => Some(Self::SelfCrate),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Dep => 0,
+            Self::SelfCrate => 1,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Dep => "dependency",
+            Self::SelfCrate => "self",
+        }
+    }
+}
+
+impl fmt::Display for ExternTargetTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for ExternTargetTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for ExternTargetTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("ExternTargetTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Dep"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("SelfCrate"),
+        blaze_format::Part::U64(1),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no extern crate target")
     }
 }
 

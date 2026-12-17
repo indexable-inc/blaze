@@ -351,7 +351,9 @@ mod tests {
     fn compact_layout_and_checked_packing() {
         assert_eq!(core::mem::size_of::<CompactImplRow>(), 16);
         let max = CompactImplRow::MAX_HEADER_OFF;
-        let row = CompactImplRow::new(1, ImplRow::INHERENT_TRAIT_ID, 0, max, ImplFlags::HEADER).unwrap();
+        let Some(row) = CompactImplRow::new(1, ImplRow::INHERENT_TRAIT_ID, 0, max, ImplFlags::HEADER) else {
+            panic!("maximum header offset must fit");
+        };
         assert_eq!(row.header_off(), max);
         assert_eq!(row.header_flags(), ImplFlags::HEADER);
         assert!(CompactImplRow::new(0, 0, 0, max + 1, ImplFlags::NONE).is_none());
@@ -362,8 +364,8 @@ mod tests {
     fn compact_ranges_preserve_cold_rows_and_source_order() {
         let alloc = blaze_own::testing::heap().alloc();
         let key = |n| ItemKey(ContentId([n; 32]));
-        let rigid = SelfShape::new(crate::Shape::Bool).unwrap();
-        let other = SelfShape::new(crate::Shape::Char).unwrap();
+        let Ok(rigid) = SelfShape::new(crate::Shape::Bool) else { panic!("invalid bool shape") };
+        let Ok(other) = SelfShape::new(crate::Shape::Char) else { panic!("invalid char shape") };
         let row = |n, trait_, shape, flags| ImplRow { impl_: key(n), trait_, shape, flags, header: ContentId([255 - n; 32]) };
         let rows = [
             row(9, Some(key(2)), rigid, ImplFlags::NEGATIVE.union(ImplFlags::BARE)),
@@ -375,7 +377,7 @@ mod tests {
             row(5, None, SelfShape::BLANKET, ImplFlags::BLIND.with_why(17)),
             row(2, Some(key(2)), rigid, ImplFlags::CONST),
         ];
-        let table = ImplRow::compact_table(&rows, alloc).unwrap();
+        let Ok(table) = ImplRow::compact_table(&rows, alloc) else { panic!("failed to compact fixture rows") };
         assert_eq!(table.rows().len(), rows.len());
         for cold in &rows {
             let bucket = BucketKey::of(cold);
@@ -384,7 +386,7 @@ mod tests {
             assert_eq!(table.by_trait_and_head(first.trait_id, first.self_head_key), range);
             let mut expected = rows.iter().enumerate().filter(|(_, r)| BucketKey::of(r) == bucket);
             for hot in range {
-                let (i, original) = expected.next().unwrap();
+                let Some((i, original)) = expected.next() else { panic!("unexpected extra row in bucket") };
                 assert_eq!(wide(hot.header_off()), i);
                 assert_eq!(table.header(hot.header_off()), Some(original));
                 assert_eq!(hot.header_flags(), original.flags.intersect(ImplFlags::HEADER));
@@ -399,6 +401,7 @@ mod tests {
         assert!(table.by_bucket(BucketKey::Inherent { shape: other }).is_empty());
         assert!(table.by_trait_and_head(u32::MAX, u32::MAX).is_empty());
         assert!(table.header(u32::MAX).is_none());
-        assert!(ImplRow::compact_table(&[], alloc).unwrap().rows().is_empty());
+        let Ok(empty) = ImplRow::compact_table(&[], alloc) else { panic!("failed to compact empty table") };
+        assert!(empty.rows().is_empty());
     }
 }

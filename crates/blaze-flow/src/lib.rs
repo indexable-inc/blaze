@@ -26,6 +26,33 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+#[track_caller]
+fn must_ok<T, E: core::fmt::Debug>(result: Result<T, E>, msg: &str) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("{msg}: {error:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_err<T: core::fmt::Debug, E>(result: Result<T, E>, msg: &str) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("{msg}: unexpected success {value:?}"),
+    }
+}
+
+#[cfg(test)]
+#[track_caller]
+fn must_some<T>(value: Option<T>, msg: &str) -> T {
+    match value {
+        Some(value) => value,
+        None => panic!("{msg}"),
+    }
+}
+
 /// The tests' allocator: the test heap's handle (`blaze_own::testing`), never `Global`.
 #[cfg(test)]
 pub(crate) fn test_alloc() -> blaze_own::Alloc<'static> {

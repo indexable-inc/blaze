@@ -402,25 +402,27 @@ mod tests {
             assert_eq!(ScriptSource::parse(&crlf).is_err(), invalid_infostring, "{info:?}");
         }
         let text = "---α€\n---";
-        let error = ScriptSource::parse(text).expect_err("invalid info character");
+        let Err(error) = ScriptSource::parse(text) else { panic!("accepted invalid info character") };
         assert_eq!(&text[error.primary_span()], "€");
     }
 
     #[test]
     fn closing_fence_prefers_first_match_then_earliest_longest_short_fence() {
-        let script = ScriptSource::parse("----\r\n---\r\n----\r\nfn f() {}").expect("matching fence");
+        let Ok(script) = ScriptSource::parse("----\r\n---\r\n----\r\nfn f() {}") else {
+            panic!("expected matching fence");
+        };
         assert_eq!(script.frontmatter(), Some("---\r\n"));
         assert_eq!(script.content(), "fn f() {}");
-        let extra = ScriptSource::parse("----\n-----\n----").expect_err("extra dash");
+        let Err(extra) = ScriptSource::parse("----\n-----\n----") else { panic!("accepted extra dash") };
         assert_eq!(extra.primary_span(), 9..10);
-        let short = ScriptSource::parse("-----\n---\n----\n----").expect_err("short fences");
+        let Err(short) = ScriptSource::parse("-----\n---\n----\n----") else { panic!("accepted short fences") };
         assert_eq!(short.primary_span(), 10..14);
     }
 
     #[test]
     fn unterminated_long_fence_ignores_non_fence_dashes() {
         let text = format!("{}\n{}---\n--\n-", "-".repeat(8192), "x".repeat(8192));
-        let error = ScriptSource::parse(&text).expect_err("missing fence");
+        let Err(error) = ScriptSource::parse(&text) else { panic!("accepted missing fence") };
         assert_eq!(error.primary_span(), text.len()..text.len());
         assert!(error.message().starts_with("unclosed frontmatter"));
     }

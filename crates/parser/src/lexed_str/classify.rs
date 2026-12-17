@@ -891,7 +891,14 @@ mod tests {
     fn texts() -> Vec<Vec<u8>> {
         let mut rng = SplitMix64::new(7);
         let mut texts: Vec<Vec<u8>> = (0..300)
-            .map(|len| (0..len).map(|_| u8::try_from(rng.index(256)).unwrap()).collect())
+            .map(|len| {
+                (0..len).map(|_| {
+                    let Ok(byte) = u8::try_from(rng.index(256)) else {
+                        panic!("index outside 0..256");
+                    };
+                    byte
+                }).collect()
+            })
             .collect();
         // Every byte value at every position of a block.
         texts.push((0..=255u8).cycle().take(64 * 257).collect());

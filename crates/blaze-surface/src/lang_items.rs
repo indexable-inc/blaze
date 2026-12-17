@@ -316,16 +316,22 @@ mod tests {
     fn lookups_and_iteration_use_sorted_utf8_names() {
         let mut other = KRATE.0;
         other.0[31] = 1;
-        let a = (LangName::new("a").unwrap(), ItemKey(KRATE.0));
-        let b = (LangName::new("é").unwrap(), ItemKey(other));
-        let bytes = Aligned::copy_from(&build_lang_items(KRATE, &[b, a], heap().alloc()).unwrap());
-        let view = LangItemsView::read(&bytes).unwrap();
+        let [Ok(ascii), Ok(accented), Ok(missing)] = ["a", "é", "b"].map(LangName::new) else {
+            panic!("expected valid language item names");
+        };
+        let a = (ascii, ItemKey(KRATE.0));
+        let b = (accented, ItemKey(other));
+        let Ok(record) = build_lang_items(KRATE, &[b, a], heap().alloc()) else { panic!("build language items") };
+        let bytes = Aligned::copy_from(&record);
+        let Ok(view) = LangItemsView::read(&bytes) else { panic!("read language items") };
         assert!(view.iter().eq([a, b]));
         assert_eq!(view.get(a.0), Some(a.1));
         assert_eq!(view.get(b.0), Some(b.1));
-        assert_eq!(view.get(LangName::new("b").unwrap()), None);
-        let empty = Aligned::copy_from(&build_lang_items(KRATE, &[], heap().alloc()).unwrap());
-        assert_eq!(LangItemsView::read(&empty).unwrap().get(a.0), None);
+        assert_eq!(view.get(missing), None);
+        let Ok(record) = build_lang_items(KRATE, &[], heap().alloc()) else { panic!("build empty language items") };
+        let empty = Aligned::copy_from(&record);
+        let Ok(view) = LangItemsView::read(&empty) else { panic!("read empty language items") };
+        assert_eq!(view.get(a.0), None);
     }
 
     #[test]
@@ -352,7 +358,8 @@ mod tests {
     #[test]
     fn names_obey_lang_name_byte_limits_and_encoding() {
         let check = |bytes: &[u8]| {
-            let entry = LangEntry { item: KRATE.0, name_at: 0, name_len: u32::try_from(bytes.len()).unwrap() };
+            let Ok(name_len) = u32::try_from(bytes.len()) else { panic!("test name exceeds u32") };
+            let entry = LangEntry { item: KRATE.0, name_at: 0, name_len };
             LangItemsView::read(&record(&[entry], bytes)).is_ok()
         };
         assert!(check(&[b'a'; MAX_LANG_NAME]));
@@ -365,11 +372,14 @@ mod tests {
     #[test]
     fn names_cannot_alias_the_entry_table_even_if_the_bytes_match() {
         let bytes = record(&[LangEntry { item: KRATE.0, name_at: 0, name_len: 1 }], b"a");
-        let view = LangItemsView::read(&bytes).unwrap();
+        let Ok(view) = LangItemsView::read(&bytes) else { panic!("read language items") };
         let entry = crate::column::at_of_record(&view.entries[0], &bytes);
-        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+        let Ok(header) = blaze_format::header(&bytes) else { panic!("read language items header") };
+        let Ok(root) = usize::try_from(header.root) else { panic!("root offset exceeds usize") };
         let field = root + offset_of!(LangRoot, names);
-        let delta = i32::try_from(entry).unwrap() - i32::try_from(field).unwrap();
+        let Ok(entry) = i32::try_from(entry) else { panic!("entry offset exceeds i32") };
+        let Ok(field_at) = i32::try_from(field) else { panic!("names field offset exceeds i32") };
+        let delta = entry - field_at;
         let mut corrupt = bytes.to_vec();
         corrupt[field..field + 4].copy_from_slice(&delta.to_le_bytes());
         assert!(LangItemsView::read(&Aligned::copy_from(&corrupt)).is_err());

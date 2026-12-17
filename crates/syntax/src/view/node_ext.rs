@@ -115,10 +115,30 @@ impl<'t> From<ast::MacroDef<'t>> for Macro<'t> {
 }
 
 impl<'t> AstNode<'t> for Macro<'t> {
-    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
-        MACRO_RULES => MacroRules(MacroRules),
-        MACRO_DEF => MacroDef(MacroDef)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::MACRO_RULES | SyntaxKind::MACRO_DEF)
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::MACRO_RULES {
+            return Some(Self::MacroRules(ast::MacroRules { syntax }));
+        }
+        if kind == SyntaxKind::MACRO_DEF {
+            return Some(Self::MacroDef(ast::MacroDef { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::MacroRules(it) => it.syntax(),
+            Self::MacroDef(it) => it.syntax(),
+        }
+    }
 }
 
 impl<'t> HasName<'t> for Macro<'t> {
@@ -589,11 +609,34 @@ impl<'t> NameLike<'t> {
 }
 
 impl<'t> AstNode<'t> for NameLike<'t> {
-    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
-        NAME => Name(Name),
-        NAME_REF => NameRef(NameRef),
-        LIFETIME => Lifetime(Lifetime)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::NAME | SyntaxKind::NAME_REF | SyntaxKind::LIFETIME)
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::NAME {
+            return Some(Self::Name(ast::Name { syntax }));
+        }
+        if kind == SyntaxKind::NAME_REF {
+            return Some(Self::NameRef(ast::NameRef { syntax }));
+        }
+        if kind == SyntaxKind::LIFETIME {
+            return Some(Self::Lifetime(ast::Lifetime { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::Name(it) => it.syntax(),
+            Self::NameRef(it) => it.syntax(),
+            Self::Lifetime(it) => it.syntax(),
+        }
+    }
 }
 
 impl<'t> From<ast::NameRef<'t>> for NameLike<'t> {
@@ -630,10 +673,30 @@ impl core::fmt::Display for NameOrNameRef<'_> {
 }
 
 impl<'t> AstNode<'t> for NameOrNameRef<'t> {
-    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
-        NAME => Name(Name),
-        NAME_REF => NameRef(NameRef)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::NAME | SyntaxKind::NAME_REF)
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::NAME {
+            return Some(Self::Name(ast::Name { syntax }));
+        }
+        if kind == SyntaxKind::NAME_REF {
+            return Some(Self::NameRef(ast::NameRef { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::Name(it) => it.syntax(),
+            Self::NameRef(it) => it.syntax(),
+        }
+    }
 }
 
 impl<'t> NameOrNameRef<'t> {
@@ -837,10 +900,30 @@ impl<'t> TypeOrConstParam<'t> {
 }
 
 impl<'t> AstNode<'t> for TypeOrConstParam<'t> {
-    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
-        TYPE_PARAM => Type(TypeParam),
-        CONST_PARAM => Const(ConstParam)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::TYPE_PARAM | SyntaxKind::CONST_PARAM)
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::TYPE_PARAM {
+            return Some(Self::Type(ast::TypeParam { syntax }));
+        }
+        if kind == SyntaxKind::CONST_PARAM {
+            return Some(Self::Const(ast::ConstParam { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::Type(it) => it.syntax(),
+            Self::Const(it) => it.syntax(),
+        }
+    }
 }
 
 impl<'t> HasAttrs<'t> for TypeOrConstParam<'t> {}

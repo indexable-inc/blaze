@@ -30,7 +30,9 @@ fn recipe_of(k: &Case) -> StateRecipe<Alloc<'static>> {
 
 /// The record's type whose node is `Uint(U8)`.
 fn u8_ty(c: &blaze_typeck::Checked<'_>) -> Option<PTy> {
-    c.types.view().nodes().position(|n| matches!(*n, PNode::Uint(UintTy::U8))).map(|i| PTy(u32::try_from(i).unwrap()))
+    c.types.view().nodes()
+        .position(|n| matches!(*n, PNode::Uint(UintTy::U8)))
+        .map(|i| PTy(crate::must_ok(u32::try_from(i), "type index fits u32")))
 }
 
 /// `take(&make_rc(), ready().await)`: the `Rc<i32>` temporary is made before the `.await` and
@@ -54,7 +56,7 @@ pub(super) fn temp_across(b: &mut Bb) -> ExprId {
 fn a_local_borrowed_across_an_await_is_saved() {
     let k = case(borrow_across);
     let recipe = recipe_of(&k);
-    let u8_ = u8_ty(&k.c).expect("the fixture has u8");
+    let u8_ = crate::must_some(u8_ty(&k.c), "the fixture has u8");
     assert!(
         recipe.saved.iter().any(|s| s.ty == u8_ && s.wrap.is_none() && matches!(s.identity, Identity::Binding(_))),
         "x: u8 is borrowed across the await, so it is saved: {:?}",
@@ -122,7 +124,7 @@ fn raw_addresses_save_storage_only_until_scope_exit() {
 fn a_temporary_across_an_await_is_saved() {
     let k = case(temp_across);
     let recipe = recipe_of(&k);
-    let rc = adt_ty(&k.c, k.it.rc).expect("the fixture has Rc<i32>");
+    let rc = crate::must_some(adt_ty(&k.c, k.it.rc), "the fixture has Rc<i32>");
     assert!(
         recipe.saved.iter().any(|s| s.ty == rc && matches!(s.identity, Identity::Temp(_, Role::Value))),
         "the Rc<i32> temporary is held across the await: {:?}",

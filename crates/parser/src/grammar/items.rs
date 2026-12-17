@@ -417,7 +417,7 @@ fn extern_crate<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     // extern crate foo as bar;
     // extern crate self as bar;
     opt_rename(p);
-    p.expect(T![;]);
+    p.expect_token(T![;]);
     m.complete(p, EXTERN_CRATE);
 }
 
@@ -462,7 +462,7 @@ fn type_alias<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     // type Foo = () where Foo: Copy;
     generic_params::opt_where_clause(p);
 
-    p.expect(T![;]);
+    p.expect_token(T![;]);
     m.complete(p, TYPE_ALIAS);
 }
 
@@ -471,7 +471,7 @@ pub(crate) fn item_list<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start_list(ITEM_LIST);
     p.bump(T!['{']);
     mod_contents(p, true);
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, ITEM_LIST);
 }
 
@@ -490,7 +490,7 @@ fn comptime_for_item<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     } else {
         p.error("expected loop binding identifier after `comptime for`");
     }
-    p.expect(T![in]);
+    p.expect_token(T![in]);
     if p.at(T!['[']) {
         comptime_for_type_list(p);
     } else {
@@ -518,11 +518,11 @@ fn comptime_for_tuple_binding<S: Sink>(p: &mut Parser<'_, S>) {
             p.err_and_bump("expected type binding identifier in `comptime for` tuple pattern");
             continue;
         }
-        if !p.at(T![')']) && !p.expect(T![,]) {
+        if !p.at(T![')']) && !p.expect_token(T![,]) {
             break;
         }
     }
-    p.expect(T![')']);
+    p.expect_token(T![')']);
     m.complete(p, TUPLE_PAT);
 }
 
@@ -541,12 +541,12 @@ fn comptime_for_type_list<S: Sink>(p: &mut Parser<'_, S>) {
                 break;
             }
             types::type_(p);
-            if !p.at(T![']']) && !p.expect(T![,]) {
+            if !p.at(T![']']) && !p.expect_token(T![,]) {
                 break;
             }
         }
     });
-    p.expect(T![']']);
+    p.expect_token(T![']']);
     m.complete(p, ARRAY_EXPR);
 }
 
@@ -555,7 +555,7 @@ pub(crate) fn extern_item_list<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start_list(EXTERN_ITEM_LIST);
     p.bump(T!['{']);
     mod_contents(p, true);
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, EXTERN_ITEM_LIST);
 }
 
@@ -564,7 +564,7 @@ pub(crate) fn extern_item_list<S: Sink>(p: &mut Parser<'_, S>) {
 fn macro_rules<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     assert!(p.at_contextual_kw(T![macro_rules]));
     p.bump_remap(T![macro_rules]);
-    p.expect(T![!]);
+    p.expect_token(T![!]);
 
     name(p);
 
@@ -573,7 +573,7 @@ fn macro_rules<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
         // macro_rules! m ( ($i:ident) => {} );
         // macro_rules! m [ ($i:ident) => {} ];
         token_tree(p);
-        p.expect(T![;]);
+        p.expect_token(T![;]);
     } else if p.at(T!['{']) {
         token_tree(p);
     } else {
@@ -585,7 +585,7 @@ fn macro_rules<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 // test macro_def
 // macro m($i:ident) {}
 fn macro_def<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
-    p.expect(T![macro]);
+    p.expect_token(T![macro]);
     name_r(p, ITEM_RECOVERY_SET);
     if p.at(T!['{']) {
         // test macro_def_curly
@@ -728,7 +728,7 @@ fn machine_body<S: Sink>(p: &mut Parser<'_, S>) {
             }
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
 }
 
 fn machine_state<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
@@ -745,7 +745,7 @@ fn machine_state<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
         while !p.at(EOF) && !p.at(T!['}']) {
             machine_transition(p);
         }
-        p.expect(T!['}']);
+        p.expect_token(T!['}']);
     } else {
         p.error("expected `;` or `{`");
     }
@@ -821,7 +821,7 @@ fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                     p.error("expected `:`");
                 }
             } else {
-                p.expect(T![:]);
+                p.expect_token(T![:]);
             }
             types::type_no_bounds(p);
             pm.complete(p, USING_PARAM);
@@ -854,14 +854,14 @@ fn macro_call<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     match macro_call_after_excl(p) {
         BlockLike::Block => (),
         BlockLike::NotBlock => {
-            p.expect(T![;]);
+            p.expect_token(T![;]);
         }
     }
     m.complete(p, MACRO_CALL);
 }
 
 pub(super) fn macro_call_after_excl<S: Sink>(p: &mut Parser<'_, S>) -> BlockLike {
-    p.expect(T![!]);
+    p.expect_token(T![!]);
 
     if p.at(T!['{']) {
         token_tree(p);

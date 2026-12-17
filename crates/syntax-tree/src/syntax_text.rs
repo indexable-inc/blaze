@@ -28,10 +28,13 @@ impl SyntaxText {
 
     // All nodes, including expanded lazy parts, index one contiguous source.
     fn as_str(&self) -> &str {
-        self.node
+        let Some(text) = self.node
             .flat_tree()
             .and_then(|tree| self.range.checked_slice(tree.text()))
-            .expect("syntax text must span a valid UTF-8 slice of its tree's source")
+        else {
+            panic!("syntax text must span a valid UTF-8 slice of its tree's source");
+        };
+        text
     }
 
     pub fn contains_char(&self, c: char) -> bool {
@@ -70,8 +73,9 @@ impl SyntaxText {
         F: FnMut(T, &str) -> Result<T, E>,
     {
         self.tokens_with_ranges().try_fold(init, move |acc, (token, range)| {
-            let chunk = range.checked_slice(token.text())
-                .expect("a text chunk must span a valid UTF-8 slice of its token");
+            let Some(chunk) = range.checked_slice(token.text()) else {
+                panic!("a text chunk must span a valid UTF-8 slice of its token");
+            };
             f(acc, chunk)
         })
     }
@@ -214,7 +218,9 @@ mod tests {
     #[test]
     fn byte_offsets_in_nested_utf8_slices() {
         let text = build_tree(&["xé", "🦀", "yz"]).text();
-        let inner = text.try_slice(TextSize::from(1)..TextSize::from(8)).unwrap();
+        let Some(inner) = text.try_slice(TextSize::from(1)..TextSize::from(8)) else {
+            panic!("expected a slice across token boundaries");
+        };
         assert_eq!(inner, "é🦀y");
         assert_eq!(inner.char_at(0.into()), Some('é'));
         assert_eq!(inner.char_at(1.into()), None);
@@ -226,7 +232,9 @@ mod tests {
         assert!(inner.try_slice(..TextSize::from(8)).is_none());
         assert!(inner.try_slice(..TextSize::from(u32::MAX)).is_none());
         assert!(inner.try_slice(TextSize::from(6)..TextSize::from(2)).is_none());
-        let crab = inner.try_slice(TextSize::from(2)..TextSize::from(6)).unwrap();
+        let Some(crab) = inner.try_slice(TextSize::from(2)..TextSize::from(6)) else {
+            panic!("expected the crab at bytes 2..6");
+        };
         assert_eq!(crab, "🦀");
         assert_eq!(crab.char_at(0.into()), Some('🦀'));
         assert_eq!(crab.char_at(4.into()), None);
@@ -243,19 +251,21 @@ mod tests {
         }
         builder.finish_node();
         let text = SyntaxNode::new_flat_root(Arc::new(builder.finish())).text();
-        let inner = text.try_slice(TextSize::new(2)..).unwrap();
+        let Some(inner) = text.try_slice(TextSize::new(2)..) else {
+            panic!("expected a slice after the first character");
+        };
         assert_eq!(inner.find_char('z'), Some(TextSize::new(4)));
         assert!(inner.try_slice(..TextSize::new(6)).is_none());
-        for start in 0..=6 {
-            for end in 0..=6 {
-                let slice = inner.try_slice(TextSize::new(start)..TextSize::new(end));
-                let range = usize::try_from(start).unwrap()..usize::try_from(end).unwrap();
+        for start in 0u8..=6 {
+            for end in 0u8..=6 {
+                let slice = inner.try_slice(TextSize::new(start.into())..TextSize::new(end.into()));
+                let range = usize::from(start)..usize::from(end);
                 let expected = "🦀z".get(range);
                 assert_eq!(slice.as_ref().map(SyntaxText::as_str), expected);
                 if let Some(slice) = slice {
                     let mut chunks = String::new();
                     slice.for_each_chunk(|s| chunks.push_str(s));
-                    assert_eq!(chunks, expected.unwrap());
+                    assert_eq!(Some(chunks.as_str()), expected);
                 }
             }
         }

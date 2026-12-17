@@ -128,7 +128,7 @@ mod linear_cases {
             let mut facts = AdvFacts::default();
             facts.s_adt = Some(self.shell);
             let with = WithRegions { base: &facts, regions: &regions };
-            let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, self, None, alloc()).expect("linear flow") else {
+            let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, self, None, alloc()), "linear flow") else {
                 panic!("skipped a body containing a linear type");
             };
             assert!(fs.iter().map(|f| f.kind).eq(expected), "expected {expected:?}, got {fs:?}");
@@ -449,8 +449,8 @@ mod await_cases {
         let base = ValueFacts { future, pin: Some(pin), owned_box: Some(owned_box) };
         let facts = WithRegions { base: &base, regions: &regions };
         let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
-        let sig = facts.sig(open).expect("declared return type");
-        lower.opaque_output(sig, root).expect("readable head").map(|(_, slots)| slots.to_vec())
+        let sig = crate::must_ok(facts.sig(open), "declared return type");
+        crate::must_ok(lower.opaque_output(sig, root), "readable head").map(|(_, slots)| slots.to_vec())
     }
 
     #[test]
@@ -507,7 +507,7 @@ mod closure_cases {
         let root = b.block(&[stmt], None);
         let view = b.view(owner, root);
         let mut ck = checked(&fx, &view);
-        let field = ck.env_fields_by::<blaze_typeck::Places>(closure).next().expect("p is captured");
+        let field = crate::must_some(ck.env_fields_by::<blaze_typeck::Places>(closure).next(), "p is captured");
         assert!(field.is_whole());
         assert_eq!(field.how, if by_move { CaptureKind::ByValue } else { CaptureKind::ByRef });
 
@@ -518,19 +518,19 @@ mod closure_cases {
             heads.func(owner, FnHead { lifetimes: 1, late: &[], outlives: &[], inputs: &[declared], output: unit, slots: &[P0] });
             let regions = heads.lay(fx.t.view(), &mut ck.types);
             let facts = WithRegions { base: &AdvFacts::default(), regions: &regions };
-            let flow = lower_closure_with_kind(&view, &ck, closure, kind, &facts, alloc()).expect("lower closure");
+            let flow = crate::must_ok(lower_closure_with_kind(&view, &ck, closure, kind, &facts, alloc()), "lower closure");
             let origin = |what| flow.externals.iter().find_map(|&(o, w)| (w == what).then_some(o));
             let known = flow.lowered.flow.known.as_slice();
             let tied = |o| origin(External::OwnerParam(0)).is_some_and(|u| known.contains(&(o, u)) && known.contains(&(u, o)));
-            let value = origin(External::Capture(u32::from(!by_move))).expect("captured tuple lifetime");
+            let value = crate::must_some(origin(External::Capture(u32::from(!by_move))), "captured tuple lifetime");
             assert_eq!(tied(value), matches, "declared {declared:?}, kind {kind:?}");
             if !by_move {
-                assert!(!tied(origin(External::Capture(0)).expect("capture reference")));
+                assert!(!tied(crate::must_some(origin(External::Capture(0)), "capture reference")));
                 assert_eq!(origin(External::Env), None);
             } else if kind == ClosureKind::FnOnce {
                 assert_eq!(origin(External::Env), None);
             } else {
-                assert!(!tied(origin(External::Env).expect("environment reference")));
+                assert!(!tied(crate::must_some(origin(External::Env), "environment reference")));
             }
         }
     }
@@ -570,7 +570,7 @@ mod context_cases {
         let span = Span { lo: 0, hi: 1 };
         b.assign(Place(0), Operand::Const, span);
         b.ret(span);
-        let flow = b.finish().expect("single block");
+        let flow = crate::must_ok(b.finish(), "single block");
         assert!(DropWithFlowEnv::build_with_limit(&flow, &[], alloc, 1).is_some());
         assert!(DropWithFlowEnv::build_with_limit(&flow, &[], alloc, 0).is_none());
     }
@@ -745,8 +745,7 @@ mod context_cases {
             let with = WithRegions { base: &facts, regions: &regions };
             let heads = Heads { token, context, by_value, linear_context: case == ConditionalDrop };
             let alloc = blaze_own::testing::heap().alloc();
-            let LinearOutcome::Checked(fs) = check_linear(&view, &ck, &with, &heads, None, alloc)
-                .expect("context flow") else { panic!("unchecked context flow") };
+            let LinearOutcome::Checked(fs) = crate::must_ok(check_linear(&view, &ck, &with, &heads, None, alloc), "context flow") else { panic!("unchecked context flow") };
             if case == ConditionalDrop {
                 assert!(fs.iter().any(|f| f.kind == LinearKind::DropWithMissing), "{case:?}: {fs:?}");
                 assert!(fs.iter().any(|f| f.kind == LinearKind::Dropped), "{case:?}: {fs:?}");
@@ -804,37 +803,37 @@ mod payload_cases {
         let view = b.view(owner, root);
         let mut ck = checked(&fx, &view);
         let plain = ck.expr_ty[root.ix()];
-        let value = ck.types.intern(PNode::Adt(tok, List::EMPTY)).unwrap();
-        let args = ck.types.intern_list(&[value]).unwrap();
+        let value = crate::must_ok(ck.types.intern(PNode::Adt(tok, List::EMPTY)), "intern fixture type");
+        let args = crate::must_ok(ck.types.intern_list(&[value]), "intern fixture type list");
         let name = Name::of("Item");
-        let principal = ck.types.intern(PNode::ExTrait(key, args)).unwrap();
-        let projection = ck.types.intern(PNode::ExProj { trait_: key, name, args: List::EMPTY, term: value }).unwrap();
-        let projection_args = ck.types.intern(PNode::ExProj { trait_: key, name, args, term: plain }).unwrap();
+        let principal = crate::must_ok(ck.types.intern(PNode::ExTrait(key, args)), "intern fixture type");
+        let projection = crate::must_ok(ck.types.intern(PNode::ExProj { trait_: key, name, args: List::EMPTY, term: value }), "intern fixture type");
+        let projection_args = crate::must_ok(ck.types.intern(PNode::ExProj { trait_: key, name, args, term: plain }), "intern fixture type");
         let facts = AdvFacts::default();
         // Withhold the token's summary. Reaching it must refuse at the gate,
         // before any lowering or dependence on a synthetic signature.
         for node in [
             PNode::Opaque(key, args),
             PNode::Alias { trait_: key, name, args },
-            PNode::Dynamic(ck.types.intern_list(&[principal]).unwrap()),
-            PNode::Dynamic(ck.types.intern_list(&[projection]).unwrap()),
-            PNode::Dynamic(ck.types.intern_list(&[projection_args]).unwrap()),
+            PNode::Dynamic(crate::must_ok(ck.types.intern_list(&[principal]), "intern fixture type list")),
+            PNode::Dynamic(crate::must_ok(ck.types.intern_list(&[projection]), "intern fixture type list")),
+            PNode::Dynamic(crate::must_ok(ck.types.intern_list(&[projection_args]), "intern fixture type list")),
             PNode::Future(root, plain, value),
             PNode::Coroutine { owner: key, ordinal: 0, args },
             PNode::Closure { owner: key, ordinal: 0, args },
         ] {
-            ck.expr_ty[root.ix()] = ck.types.intern(node).unwrap();
+            ck.expr_ty[root.ix()] = crate::must_ok(ck.types.intern(node), "intern fixture type");
             assert!(matches!(check_linear(&view, &ck, &facts, &Token(None), None, alloc()),
                 Err(NotChecked::Fact { adt, .. }) if adt == tok), "{node:?}");
         }
-        ck.expr_ty[root.ix()] = ck.types.intern(PNode::Future(root, value, plain)).unwrap();
+        ck.expr_ty[root.ix()] = crate::must_ok(ck.types.intern(PNode::Future(root, value, plain)), "intern fixture type");
         assert!(matches!(check_linear(&view, &ck, &facts, &Token(None), None, alloc()),
             Ok(LinearOutcome::NoLinear)), "an output is not a capture");
 
         let mut deep = value;
         for _ in 0..129 {
-            let list = ck.types.intern_list(&[deep]).unwrap();
-            deep = ck.types.intern(PNode::Opaque(key, list)).unwrap();
+            let list = crate::must_ok(ck.types.intern_list(&[deep]), "intern fixture type list");
+            deep = crate::must_ok(ck.types.intern(PNode::Opaque(key, list)), "intern fixture type");
         }
         ck.expr_ty[root.ix()] = deep;
         assert!(matches!(check_linear(&view, &ck, &facts, &Token(Some(tok)), None, alloc()),
@@ -870,13 +869,13 @@ mod payload_cases {
             let mut ck = checked(&fx, &view);
             // Keep the source concrete and the binding unnormalized, exactly
             // where same_up_to_alias permits the lowering to emit a move.
-            let hidden = ck.types.intern(node).unwrap();
+            let hidden = crate::must_ok(ck.types.intern(node), "intern fixture type");
             ck.local_ty[y.ix()] = hidden;
             ck.pat_ty[y.ix()] = hidden;
             let regions = decls.lay(fx.t.view(), &mut ck.types);
             let facts = AdvFacts::default();
             let with = WithRegions { base: &facts, regions: &regions };
-            let result = check_linear(&view, &ck, &with, &Token(Some(tok)), None, alloc()).expect("erase");
+            let result = crate::must_ok(check_linear(&view, &ck, &with, &Token(Some(tok)), None, alloc()), "erase");
             let LinearOutcome::Checked(fs) = result else { panic!("skipped {node:?}") };
             assert!(fs.iter().any(|f| f.kind == LinearKind::Dropped), "{node:?}: {fs:?}");
         }
@@ -912,7 +911,7 @@ mod payload_cases {
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let facts = AdvFacts::default();
         let with = WithRegions { base: &facts, regions: &regions };
-        let result = check_linear(&view, &ck, &with, &Token(Some(tok)), None, alloc()).expect("tuple transfer");
+        let result = crate::must_ok(check_linear(&view, &ck, &with, &Token(Some(tok)), None, alloc()), "tuple transfer");
         let LinearOutcome::Checked(fs) = result else { panic!("skipped linear tuple") };
         assert!(fs.is_empty(), "both fields were returned: {fs:?}");
     }
@@ -951,11 +950,11 @@ mod payload_cases {
             let mut ck = checked(&fx, &b.view(owner, root));
             let mut wrapped = ck.pat_ty[x.ix()];
             let mut pat = leaf;
-            let non_binding = ck.types.intern(PNode::Error).unwrap();
+            let non_binding = crate::must_ok(ck.types.intern(PNode::Error), "intern fixture type");
             for _ in 0..33 {
                 pat = b.tuple_pat(&[pat]);
-                let elems = ck.types.intern_list(&[wrapped]).unwrap();
-                wrapped = ck.types.intern(PNode::Tuple(elems)).unwrap();
+                let elems = crate::must_ok(ck.types.intern_list(&[wrapped]), "intern fixture type list");
+                wrapped = crate::must_ok(ck.types.intern(PNode::Tuple(elems)), "intern fixture type");
                 ck.pat_ty.push(wrapped);
                 ck.local_ty.push(non_binding);
             }
@@ -973,7 +972,7 @@ mod payload_cases {
             let regions = decls.lay(fx.t.view(), &mut ck.types);
             let facts = AdvFacts::default();
             let with = WithRegions { base: &facts, regions: &regions };
-            let result = check_linear(&view, &ck, &with, &Token(Some(tok)), None, alloc()).expect("deep transfer");
+            let result = crate::must_ok(check_linear(&view, &ck, &with, &Token(Some(tok)), None, alloc()), "deep transfer");
             let LinearOutcome::Checked(fs) = result else { panic!("skipped deep projection") };
             assert!(fs.iter().any(|f| f.kind == LinearKind::Dropped), "project_source={project_source}: {fs:?}");
         }

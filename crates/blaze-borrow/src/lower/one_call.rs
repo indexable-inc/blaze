@@ -3706,7 +3706,7 @@ mod wave26c_select_keyed_tests {
 
     struct ExactArgs<'a>(&'a [PTy]);
     impl AskArgs for ExactArgs<'_> {
-        fn count(&self) -> Option<u32> { Some(u32::try_from(self.0.len()).unwrap()) }
+        fn count(&self) -> Option<u32> { Some(crate::must_ok(u32::try_from(self.0.len()), "argument count fits u32")) }
         fn compare(&self, k: u32, row_arg: PTy) -> Keyed {
             match self.0.get(crate::index32(k)) {
                 Some(&want) if want == row_arg => Keyed::Same,
@@ -3731,23 +3731,23 @@ mod wave26c_select_keyed_tests {
 
         let a = blaze_own::testing::heap().alloc();
         let mut tys = PortableTys::new_in(a);
-        let bytes_ty = tys.intern(PNode::Adt(BYTES, List::EMPTY)).expect("intern");
-        let other_ty = tys.intern(PNode::Adt(OTHER, List::EMPTY)).expect("intern");
-        let state_ty = tys.intern(PNode::Param(0)).expect("intern");
-        let marker_ty = tys.intern(PNode::Bool).expect("intern");
-        let extra_ty = tys.intern(PNode::Char).expect("intern");
-        let rej_ty = tys.intern(PNode::Tuple(List::EMPTY)).expect("intern");
-        let impl_tr_list = tys.intern_list(&[bytes_ty, state_ty, marker_ty]).expect("intern_list");
-        let impl_tr_ty = tys.intern(PNode::ExTrait(TR, impl_tr_list)).expect("intern");
-        let rpitit_args = tys.intern_list(&[bytes_ty, state_ty, marker_ty, extra_ty]).expect("intern_list");
-        let impl_args = tys.intern_list(&[state_ty]).expect("intern_list");
+        let bytes_ty = crate::must_ok(tys.intern(PNode::Adt(BYTES, List::EMPTY)), "intern");
+        let other_ty = crate::must_ok(tys.intern(PNode::Adt(OTHER, List::EMPTY)), "intern");
+        let state_ty = crate::must_ok(tys.intern(PNode::Param(0)), "intern");
+        let marker_ty = crate::must_ok(tys.intern(PNode::Bool), "intern");
+        let extra_ty = crate::must_ok(tys.intern(PNode::Char), "intern");
+        let rej_ty = crate::must_ok(tys.intern(PNode::Tuple(List::EMPTY)), "intern");
+        let impl_tr_list = crate::must_ok(tys.intern_list(&[bytes_ty, state_ty, marker_ty]), "intern_list");
+        let impl_tr_ty = crate::must_ok(tys.intern(PNode::ExTrait(TR, impl_tr_list)), "intern");
+        let rpitit_args = crate::must_ok(tys.intern_list(&[bytes_ty, state_ty, marker_ty, extra_ty]), "intern_list");
+        let impl_args = crate::must_ok(tys.intern_list(&[state_ty]), "intern_list");
 
         let arity = TestArity(TR);
         let mut head = HeadRegions::new_in(LifetimeParams::new_in(0, a), a);
-        let self_col = RegionCol::lay(&tys.view(), bytes_ty, &arity, &[], a).expect("lay self_col");
-        let trait_col = RegionCol::lay(&tys.view(), impl_tr_ty, &arity, &[], a).expect("lay trait_col");
+        let self_col = crate::must_ok(RegionCol::lay(&tys.view(), bytes_ty, &arity, &[], a), "lay self_col");
+        let trait_col = crate::must_ok(RegionCol::lay(&tys.view(), impl_tr_ty, &arity, &[], a), "lay trait_col");
         head.impl_header = Some((self_col, Some(trait_col)));
-        let assoc = RegionCol::lay(&tys.view(), rej_ty, &arity, &[], a).expect("lay assoc");
+        let assoc = crate::must_ok(RegionCol::lay(&tys.view(), rej_ty, &arity, &[], a), "lay assoc");
         let regions = TestRegions { imp: IMP, rej: REJ, head: &head, assoc: &assoc };
         let facts = TestFacts(&regions);
 

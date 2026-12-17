@@ -278,17 +278,17 @@ fn builtin_pat<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
     if p.eat_contextual_kw(T![deref]) {
         // test deref_pat
         // fn foo() { let builtin # deref(_) = 1; }
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         pattern_top_guard(p);
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         Some(m.complete(p, DEREF_PAT))
     } else if p.eat_contextual_kw(T![cfg]) {
         // test cfg_pred_pat
         // fn foo() { let builtin # cfg(any(true, x = "y")) = true; }
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         attributes::cfg_predicate(p);
         p.eat(T![,]);
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         Some(m.complete(p, CFG_PRED_PAT))
     } else {
         // Even a truncated `builtin #` must own its tokens when parsed as a root pattern.
@@ -454,7 +454,7 @@ fn tuple_pat_fields<S: Sink>(p: &mut Parser<'_, S>) {
     assert!(p.at(T!['(']));
     p.bump(T!['(']);
     pat_list(p, T![')']);
-    p.expect(T![')']);
+    p.expect_token(T![')']);
 }
 
 // test record_pat_field
@@ -519,10 +519,10 @@ fn record_pat_field_list<S: Sink>(p: &mut Parser<'_, S>) {
             m.complete(p, RECORD_PAT_FIELD);
         }
         if !p.at(T!['}']) {
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, RECORD_PAT_FIELD_LIST);
 }
 
@@ -626,10 +626,10 @@ fn tuple_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         p.with_typed_pats(true, pattern_top_guard);
         if !p.at(T![')']) {
             has_comma = true;
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T![')']);
+    p.expect_token(T![')']);
 
     m.complete(p, if !has_comma && !has_rest && has_pat { PAREN_PAT } else { TUPLE_PAT })
 }
@@ -644,7 +644,7 @@ fn slice_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     let m = p.start();
     p.bump(T!['[']);
     pat_list(p, T![']']);
-    p.expect(T![']']);
+    p.expect_token(T![']']);
     m.complete(p, SLICE_PAT)
 }
 

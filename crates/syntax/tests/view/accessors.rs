@@ -1,5 +1,6 @@
 //! Check each typed view accessor against its handle on the same node.
-//! Keep these independent comparisons in sync with `src/node_schema.rs`.
+//! Keep these independent comparisons in sync with `src/ast/generated/nodes.rs`
+//! and `src/view/generated/nodes.rs`.
 
 use syntax::{
     AstNode as _, SyntaxNode, ast,

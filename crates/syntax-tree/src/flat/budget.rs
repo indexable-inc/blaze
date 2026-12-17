@@ -66,7 +66,7 @@ mod tests {
     fn a_tree_counts_against_its_tasks_tag_until_freed() {
         let tag = Tag::Diagnostics;
         let before = live(tag);
-        let held = std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let tree = frame::task(tag, |_| {
                 let mut builder = FlatTreeBuilder::new();
                 builder.start_node(SyntaxKind(1));
@@ -76,7 +76,9 @@ mod tests {
                 builder.finish_node();
                 builder.finish()
             });
-            let size = u64::try_from(tree.block.held()).unwrap();
+            let Ok(size) = u64::try_from(tree.block.held()) else {
+                panic!("tree block size exceeds u64");
+            };
             assert!(size >= 4000, "a word a token at least");
             let made = live(tag);
             // The text's bytes, as a copy of the same text in the same tag counts them.
@@ -91,9 +93,11 @@ mod tests {
             );
             drop(tree);
             live(tag)
-        })
-        .join()
-        .expect("the thread ran");
+        });
+        let held = match worker.join() {
+            Ok(held) => held,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         assert!(held >= before, "a line never drops below what its live trees hold");
         assert_eq!(live(tag), before, "the thread's frees, folded as it ended");
     }
@@ -115,9 +119,11 @@ mod tests {
             (builder.finish(), Vec::new())
         }
         let tag = Tag::Mir;
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let tree = frame::task(tag, |_| {
-                let mut builder = FlatTreeBuilder::sourced("{body}".into()).unwrap();
+                let Ok(mut builder) = FlatTreeBuilder::sourced("{body}".into()) else {
+                    panic!("the test source must fit in a tree");
+                };
                 builder.start_node(SyntaxKind(1));
                 builder.lazy(SyntaxKind(3), 6);
                 builder.finish_node();
@@ -125,10 +131,13 @@ mod tests {
                 builder.finish()
             });
             let before = live(tag);
-            let part = u64::try_from(tree.part(1).block.held()).unwrap();
+            let Ok(part) = u64::try_from(tree.part(1).block.held()) else {
+                panic!("part block size exceeds u64");
+            };
             assert_eq!(live(tag), before + part, "the part's block, against the tree's tag");
-        })
-        .join()
-        .expect("the thread ran");
+        });
+        if let Err(payload) = worker.join() {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

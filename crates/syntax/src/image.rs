@@ -365,43 +365,32 @@ fn aligned_end(len: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeMap,
-        fs,
-        path::{Path, PathBuf},
-        sync::Arc,
-    };
+    use std::{collections::BTreeMap, fs, sync::Arc};
 
     use blaze_bytes::Bytes;
     use test_utils::repo_root;
 
-    use super::{TREE_VERSION, read, write};
-    use crate::{AstNode, Edition, Extensions, Parse, SourceFile, SyntaxNode, Text, tests::par_map};
-
-    /// The `.rs` files under `dir`, at any depth, sorted.
-    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                rust_files(&path, out);
-            } else if path.extension().is_some_and(|it| it == "rs") {
-                out.push(path);
-            }
-        }
-    }
+    use super::{ImageError, TREE_VERSION, read, write};
+    use crate::{
+        AstNode, Edition, Extensions, Parse, SourceFile, SyntaxNode, Text,
+        tests::{par_map, rust_files_under},
+    };
 
     /// The parser's test data, as paths under it and texts.
-    fn corpus() -> Vec<(String, String)> {
-        let root = repo_root().expect("locate workspace root").join("crates/parser/test_data");
+    fn corpus() -> std::io::Result<Vec<(String, String)>> {
+        let root = repo_root()?.join("crates/parser/test_data");
         let mut paths = Vec::new();
-        rust_files(&root, &mut paths);
+        rust_files_under(&root, &mut paths)?;
         paths.sort();
         assert!(paths.len() > 400, "the parser's test data: {}", paths.len());
         paths
             .into_iter()
             .map(|path| {
-                let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-                (name, fs::read_to_string(&path).unwrap())
+                let Ok(relative) = path.strip_prefix(&root) else {
+                    panic!("{} lies outside {}", path.display(), root.display());
+                };
+                let name = relative.to_string_lossy().replace('\\', "/");
+                Ok((name, fs::read_to_string(&path)?))
             })
             .collect()
     }
@@ -413,7 +402,10 @@ mod tests {
 
     fn stored(parse: &Parse<SourceFile>) -> (Bytes, usize) {
         let mut out = vec![0; 8];
-        let at = write(parse, &mut out).unwrap().start;
+        let at = match write(parse, &mut out) {
+            Ok(range) => range.start,
+            Err(error) => panic!("failed to store parse: {error}"),
+        };
         (Bytes::from(Arc::<[u8]>::from(out)), at)
     }
 
@@ -422,7 +414,9 @@ mod tests {
         let mut parse = SourceFile::parse("fn", Edition::CURRENT);
         parse.tree = None;
         let mut out = vec![1, 2, 3];
-        let error = write(&parse, &mut out).unwrap_err();
+        let Err(error) = write(&parse, &mut out) else {
+            panic!("stored a missing tree");
+        };
         assert_eq!((error.at, error.what), (8, "missing parse tree"));
         assert_eq!(out.as_slice(), &[1, 2, 3]);
     }
@@ -432,16 +426,16 @@ mod tests {
     /// before it was stored parsed, the rest not), the same errors with every body's, and the
     /// same elements walked; and a record is refused for another edition or kind of parse.
     #[test]
-    fn a_stored_parse_reads_back_as_a_fresh_parse() {
+    fn a_stored_parse_reads_back_as_a_fresh_parse() -> std::io::Result<()> {
         let edition = Edition::CURRENT;
-        par_map(&corpus(), |(name, text)| {
+        par_map(&corpus()?, |(name, text)| {
             let text = Text::from(text.as_str());
             for outline in [false, true] {
                 let parse = match outline {
                     true => SourceFile::parse_outline(text.clone(), edition),
                     false => SourceFile::parse_shared(text.clone(), edition),
                 };
-                let tree = parse.tree.as_ref().unwrap().flat().clone();
+                let tree = parse.syntax_tree().flat().clone();
                 let walked: Vec<u32> = tree.lazies().step_by(2).collect();
                 for &at in &walked {
                     let _ = tree.part(at);
@@ -449,7 +443,7 @@ mod tests {
                 let (bytes, at) = stored(&parse);
                 let read = read(&bytes, at, &text, edition, outline, Extensions::NONE)
                     .unwrap_or_else(|it| panic!("{name}: {it}"));
-                let mapped = read.tree.as_ref().unwrap().flat().clone();
+                let mapped = read.syntax_tree().flat().clone();
                 assert!(mapped.is_read_in_place(), "{name}");
                 assert!(mapped.source().ptr_eq(&text), "{name}: over the file's text");
                 assert_eq!(read, parse, "{name}");
@@ -465,6 +459,7 @@ mod tests {
                 assert_eq!(gated.err().map(|it| it.what), Some(OTHER), "{name}: under uniq");
             }
         });
+        Ok(())
     }
 
     #[test]
@@ -500,7 +495,9 @@ mod tests {
         use crate::{SyntaxKind, SyntaxTreeBuilder, TextRange, TextSize, Tree, VerificationEnabled};
 
         let text = Text::from("{}");
-        let len = TextSize::of(text.as_str()).unwrap();
+        let Ok(len) = TextSize::of(text.as_str()) else {
+            panic!("block fixture exceeds TextSize");
+        };
         let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), TextRange::up_to(len));
         builder.start_node(SyntaxKind::SOURCE_FILE);
         builder.lazy(SyntaxKind::BLOCK_EXPR, len);
@@ -513,11 +510,11 @@ mod tests {
         );
         for parsed in [false, true] {
             if parsed {
-                let _ = parse.tree.as_ref().unwrap().flat().part(1);
+                let _ = parse.syntax_tree().flat().part(1);
             }
             let (bytes, at) = stored(&parse);
             let result = read(&bytes, at, &text, edition, true, Extensions::NONE);
-            assert_eq!(result.unwrap_err().what, "lazy node is not a function body");
+            assert_eq!(result.err().map(|it| it.what), Some("lazy node is not a function body"));
         }
     }
 
@@ -525,33 +522,34 @@ mod tests {
     fn a_stored_parsed_body_still_requires_braces() {
         let edition = Edition::CURRENT;
         let parse = SourceFile::parse_outline(Text::from("fn f() {}"), edition);
-        let tree = parse.tree.as_ref().unwrap().flat();
+        let tree = parse.syntax_tree().flat();
         let _ = tree.part(tree.lazy_nodes()[0]);
         let (bytes, at) = stored(&parse);
         for source in ["fn f() [}", "fn f() {]"] {
             let text = Text::from(source);
             let result = read(&bytes, at, &text, edition, true, Extensions::NONE);
-            assert_eq!(result.unwrap_err().what, "missing lazy block delimiters");
+            assert_eq!(result.err().map(|it| it.what), Some("missing lazy block delimiters"));
         }
     }
 
     #[test]
-    fn highest_extension_survives_deferred_expansion_and_image_restore() {
+    fn highest_extension_survives_deferred_expansion_and_image_restore() -> Result<(), ImageError> {
         let edition = Edition::CURRENT;
         let text = Text::from("fn f() { let x = .Variant; }");
         let extensions = Extensions::ENUM_LITERALS;
         let parse = SourceFile::parse_outline_with(text.clone(), edition, extensions);
-        assert_eq!(parse.tree.as_ref().unwrap().flat().lazy_nodes().len(), 1);
+        assert_eq!(parse.syntax_tree().flat().lazy_nodes().len(), 1);
         let (bytes, at) = stored(&parse);
         assert!(read(&bytes, at, &text, edition, true, Extensions::NONE).is_err());
-        let restored = read(&bytes, at, &text, edition, true, extensions).unwrap();
+        let restored = read(&bytes, at, &text, edition, true, extensions)?;
         assert!(restored.errors_with_bodies().is_empty());
         let fresh = SourceFile::parse_shared_with(text, edition, extensions);
         assert_eq!(elements(&restored.syntax_node()), elements(&fresh.syntax_node()));
+        Ok(())
     }
 
     #[test]
-    fn verification_mode_round_trips_with_lazy_bodies() {
+    fn verification_mode_round_trips_with_lazy_bodies() -> Result<(), ImageError> {
         let edition = Edition::CURRENT;
         let text = Text::from("proof fn f() { ghost { let x = 1; } }");
         let enabled = crate::VerificationEnabled::Enabled;
@@ -562,10 +560,10 @@ mod tests {
         assert!(read(&bytes, at, &text, edition, true, Extensions::NONE).is_err());
         let restored = super::read_with_verification(
             &bytes, at, &text, edition, true, Extensions::NONE, enabled,
-        )
-        .unwrap();
+        )?;
         assert_eq!(restored, parse);
         assert!(restored.errors_with_bodies().is_empty());
+        Ok(())
     }
 
     /// What [`read`] says of a record of another edition, syntax extensions or kind of parse.
@@ -626,7 +624,7 @@ mod tests {
             SourceFile::parse_shared(Text::from(text), edition),
             SourceFile::parse_outline(Text::from(text), edition),
         ] {
-            let tree = parse.tree.as_ref().unwrap().flat().clone();
+            let tree = parse.syntax_tree().flat().clone();
             hasher.update(&tree.subtree_hash(0).to_le_bytes());
             for at in tree.lazies() {
                 hasher.update(&tree.part(at).subtree_hash(0).to_le_bytes());
@@ -660,7 +658,7 @@ mod tests {
     fn the_tree_version_names_the_trees_parsed() -> std::io::Result<()> {
         let path = repo_root()?.join("crates/syntax/test_data/tree_version");
         let digests: BTreeMap<String, (String, String)> =
-            par_map(&corpus(), |(name, text)| (name.clone(), (text_digest(text), digest(text))))
+            par_map(&corpus()?, |(name, text)| (name.clone(), (text_digest(text), digest(text))))
                 .into_iter()
                 .collect();
         let stored = fs::read_to_string(&path).unwrap_or_default();

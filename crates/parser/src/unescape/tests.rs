@@ -115,8 +115,8 @@ fn raw_and_c_strings_are_rustcs() {
     use EscapeError::*;
     assert_eq!(all(|f| check_raw_str("\rx", f)), [(0..1, Err(BareCarriageReturnInRawString)), (1..2, Ok('x'))]);
     assert_eq!(all(|f| check_raw_byte_str("🦀a", f)), [(0..4, Err(NonAsciiCharInByte)), (4..5, Ok(b'a'))]);
-    let high = NonZero::new(0xFFu8).expect("not zero");
-    let a = NonZero::new('a').expect("not zero");
+    let Some(high) = NonZero::new(0xFFu8) else { panic!("expected a nonzero byte") };
+    let Some(a) = NonZero::new('a') else { panic!("expected a nonzero character") };
     assert_eq!(
         all(|f| unescape_c_str(r"\xFFa\0\x00", f)),
         [(0..4, Ok(MixedUnit::HighByte(high))), (4..5, Ok(MixedUnit::Char(a))), (5..7, Err(NulInCStr)), (7..11, Err(NulInCStr))]

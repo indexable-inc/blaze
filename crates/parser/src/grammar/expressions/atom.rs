@@ -288,7 +288,7 @@ fn inferred_variant_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Com
 fn tuple_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(p.at(T!['(']));
     let m = p.start();
-    p.expect(T!['(']);
+    p.expect_token(T!['(']);
 
     let mut saw_comma = false;
     let mut saw_expr = false;
@@ -316,10 +316,10 @@ fn tuple_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 
         if !p.at(T![')']) {
             saw_comma = true;
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T![')']);
+    p.expect_token(T![')']);
     m.complete(p, if saw_expr && !saw_comma { PAREN_EXPR } else { TUPLE_EXPR })
 }
 
@@ -335,9 +335,9 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
     p.bump_remap(T![builtin]);
     p.bump(T![#]);
     if p.eat_contextual_kw(T![offset_of]) {
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         type_(p);
-        p.expect(T![,]);
+        p.expect_token(T![,]);
         // Due to our incomplete handling of macro groups, especially
         // those with empty delimiters, we wrap `expr` fragments in
         // parentheses sometimes. Since `offset_of` is a macro, and takes
@@ -359,12 +359,12 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
             }
             name_ref_mod_path_or_index(p);
             if !p.at(T![')']) {
-                p.expect(T![.]);
+                p.expect_token(T![.]);
             }
         }
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         if wrapped_in_parens {
-            p.expect(T![')']);
+            p.expect_token(T![')']);
         }
         Some(m.complete(p, OFFSET_OF_EXPR))
     } else if p.eat_contextual_kw(T![format_args]) {
@@ -372,7 +372,7 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         // fn main() {
         //     builtin#format_args("{type}", type=1);
         // }
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         expr(p);
         if p.eat(T![,]) {
             while !p.at(EOF) && !p.at(T![')']) {
@@ -388,11 +388,11 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
                 m.complete(p, FORMAT_ARGS_ARG);
 
                 if !p.at(T![')']) {
-                    p.expect(T![,]);
+                    p.expect_token(T![,]);
                 }
             }
         }
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         Some(m.complete(p, FORMAT_ARGS_EXPR))
     } else if p.eat_contextual_kw(T![asm])
         || p.eat_contextual_kw(T![global_asm])
@@ -419,18 +419,18 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         //     builtin # wrap_binder(x);
         //     builtin # unwrap_binder(x, &u32);
         // }
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         expr(p);
         if p.eat(T![,]) {
             type_(p);
         }
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         Some(m.complete(p, UNSAFE_BINDER_CAST_EXPR))
     } else if p.eat_contextual_kw(T![cfg]) {
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         attributes::cfg_predicate(p);
         p.eat(T![,]);
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         Some(m.complete(p, CFG_PRED_EXPR))
     } else {
         p.error("expected a builtin expression after `builtin #`");
@@ -451,14 +451,14 @@ fn builtin_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
 //     );
 // }
 pub(crate) fn parse_asm_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Option<CompletedMarker> {
-    p.expect(T!['(']);
+    p.expect_token(T!['(']);
     if expr(p).is_none() && !p.at(T!['}']) {
         p.err_and_bump("expected asm template");
     }
     let mut allow_templates = true;
     // A `}` here closes a block around the `asm!`: every `{` inside it is an operand's.
     while !p.at(EOF) && !p.at(T![')']) && !p.at(T!['}']) {
-        p.expect(T![,]);
+        p.expect_token(T![,]);
         // accept trailing commas
         if p.at(T![')']) || p.at(T!['}']) {
             break;
@@ -540,7 +540,7 @@ pub(crate) fn parse_asm_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Optio
             if p.at(T!['(']) {
                 p.bump(T!['(']);
                 paths::type_path(p);
-                p.expect(T![')']);
+                p.expect_token(T![')']);
             } else {
                 paths::type_path(p);
             }
@@ -582,12 +582,12 @@ pub(crate) fn parse_asm_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Optio
         };
         allow_templates = false;
     }
-    p.expect(T![')']);
+    p.expect_token(T![')']);
     Some(m.complete(p, ASM_EXPR))
 }
 
 fn parse_options<S: Sink>(p: &mut Parser<'_, S>) {
-    p.expect(T!['(']);
+    p.expect_token(T!['(']);
 
     while !p.eat(T![')']) && !p.at(EOF) && !p.at(T!['}']) {
         const OPTIONS: &[SyntaxKind] = &[
@@ -613,15 +613,15 @@ fn parse_options<S: Sink>(p: &mut Parser<'_, S>) {
         if p.eat(T![')']) {
             break;
         }
-        p.expect(T![,]);
+        p.expect_token(T![,]);
     }
 }
 
 fn parse_clobber_abi<S: Sink>(p: &mut Parser<'_, S>) {
-    p.expect(T!['(']);
+    p.expect_token(T!['(']);
 
     while !p.eat(T![')']) && !p.at(EOF) && !p.at(T!['}']) {
-        if !p.expect(T![string]) {
+        if !p.expect_token(T![string]) {
             break;
         }
 
@@ -629,12 +629,12 @@ fn parse_clobber_abi<S: Sink>(p: &mut Parser<'_, S>) {
         if p.eat(T![')']) {
             break;
         }
-        p.expect(T![,]);
+        p.expect_token(T![,]);
     }
 }
 
 fn parse_reg<S: Sink>(p: &mut Parser<'_, S>) {
-    p.expect(T!['(']);
+    p.expect_token(T!['(']);
     if p.at_ts(PATH_NAME_REF_KINDS) {
         let m = p.start();
         name_ref_mod_path(p);
@@ -648,7 +648,7 @@ fn parse_reg<S: Sink>(p: &mut Parser<'_, S>) {
     } else {
         p.err_and_bump("expected register name");
     }
-    p.expect(T![')']);
+    p.expect_token(T![')']);
 }
 
 // test array_expr
@@ -677,12 +677,12 @@ pub(in crate::grammar) fn array_expr<S: Sink>(p: &mut Parser<'_, S>) -> Complete
             expr(p);
             break;
         }
-        if !p.at(T![']']) && !p.expect(T![,]) {
+        if !p.at(T![']']) && !p.expect_token(T![,]) {
             break;
         }
         first = false;
     }
-    p.expect(T![']']);
+    p.expect_token(T![']']);
 
     m.complete(p, ARRAY_EXPR)
 }
@@ -956,7 +956,7 @@ fn with_numeric_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
             break;
         }
     }
-    p.expect(T![')']);
+    p.expect_token(T![')']);
     block_expr(p);
     m.complete(p, WITH_EXPR)
 }
@@ -1000,7 +1000,7 @@ fn with_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         {
             // Bare numeric contract flag (e.g. `with(acc = f32, reassociate) { ... }`).
         } else {
-            p.expect(T![=]);
+            p.expect_token(T![=]);
             if paren {
                 expr(p);
             } else {
@@ -1013,7 +1013,7 @@ fn with_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         }
     }
     if paren {
-        p.expect(T![')']);
+        p.expect_token(T![')']);
     }
     block_expr(p);
     m.complete(p, WITH_EXPR)
@@ -1030,13 +1030,13 @@ fn compute_index_binders<S: Sink>(p: &mut Parser<'_, S>) {
             continue;
         }
         name(p);
-        p.expect(T![:]);
+        p.expect_token(T![:]);
         expr_no_struct(p);
         if !p.eat(T![,]) {
             break;
         }
     }
-    p.expect(T![']']);
+    p.expect_token(T![']']);
 }
 
 fn at_compute_binder_expr<S: Sink>(p: &Parser<'_, S>) -> bool {
@@ -1091,7 +1091,7 @@ fn compute_index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> C
             break;
         }
     }
-    p.expect(T![']']);
+    p.expect_token(T![']']);
     m.complete(p, INDEX_EXPR)
 }
 
@@ -1118,7 +1118,7 @@ fn for_expr<S: Sink>(p: &mut Parser<'_, S>, m: Option<Marker>) -> CompletedMarke
     // feature.
     p.eat(T![const]);
     patterns::pattern(p);
-    p.expect(T![in]);
+    p.expect_token(T![in]);
     expr_no_struct(p);
     block_expr(p);
     m.complete(p, FOR_EXPR)
@@ -1133,7 +1133,7 @@ fn let_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> CompletedMarker 
     let m = p.start();
     p.bump(T![let]);
     patterns::pattern(p);
-    p.expect(T![=]);
+    p.expect_token(T![=]);
     expr_let(p, r);
     m.complete(p, LET_EXPR)
 }
@@ -1204,7 +1204,7 @@ pub(crate) fn match_arm_list<S: Sink>(p: &mut Parser<'_, S>) {
         }
         match_arm(p);
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, MATCH_ARM_LIST);
 }
 
@@ -1239,7 +1239,7 @@ fn match_arm<S: Sink>(p: &mut Parser<'_, S>) {
     if p.at(T![if]) {
         match_guard(p);
     }
-    p.expect(T![=>]);
+    p.expect_token(T![=>]);
     if p.eat(T![,]) {
         p.error("expected expression");
     } else {
@@ -1318,7 +1318,7 @@ fn stmt_list<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     let m = p.start();
     p.bump(T!['{']);
     expr_block_contents(p);
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, STMT_LIST)
 }
 

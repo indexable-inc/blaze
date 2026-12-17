@@ -52,10 +52,30 @@ impl From<ast::IfExpr> for ElseBranch {
 }
 
 impl AstNode for ElseBranch {
-    crate::node_schema::syntax_nodes!(@variants SyntaxNode, &SyntaxNode;
-        BLOCK_EXPR => Block(BlockExpr),
-        IF_EXPR => IfExpr(IfExpr)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::BLOCK_EXPR | SyntaxKind::IF_EXPR)
+    }
+
+    #[inline]
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::BLOCK_EXPR {
+            return Some(Self::Block(ast::BlockExpr { syntax }));
+        }
+        if kind == SyntaxKind::IF_EXPR {
+            return Some(Self::IfExpr(ast::IfExpr { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Self::Block(it) => it.syntax(),
+            Self::IfExpr(it) => it.syntax(),
+        }
+    }
 }
 
 impl ast::MatchExpr {
@@ -97,26 +117,21 @@ fn if_block_condition() {
         "#,
         parser::Edition::CURRENT,
     );
-    let if_ = parse.tree().syntax().descendants().find_map(ast::IfExpr::cast).unwrap();
-    assert_eq!(if_.then_branch().unwrap().syntax().text(), r#"{ "if" }"#);
-    let elif = match if_.else_branch().unwrap() {
-        ElseBranch::IfExpr(elif) => elif,
-        ElseBranch::Block(_) => panic!("should be `else if`"),
+    let Some(mut branch) = parse.tree().syntax().descendants().find_map(ast::IfExpr::cast) else {
+        panic!("expected an if expression");
     };
-    assert_eq!(elif.then_branch().unwrap().syntax().text(), r#"{ "first elif" }"#);
-    let elif = match elif.else_branch().unwrap() {
-        ElseBranch::IfExpr(elif) => elif,
-        ElseBranch::Block(_) => panic!("should be `else if`"),
-    };
-    assert_eq!(elif.then_branch().unwrap().syntax().text(), r#"{ "second elif" }"#);
-    let elif = match elif.else_branch().unwrap() {
-        ElseBranch::IfExpr(elif) => elif,
-        ElseBranch::Block(_) => panic!("should be `else if`"),
-    };
-    assert_eq!(elif.then_branch().unwrap().syntax().text(), r#"{ "third elif" }"#);
-    let else_ = match elif.else_branch().unwrap() {
-        ElseBranch::Block(else_) => else_,
-        ElseBranch::IfExpr(_) => panic!("should be `else`"),
+    let Some(then) = branch.then_branch() else { panic!("missing then block") };
+    assert_eq!(then.syntax().text(), r#"{ "if" }"#);
+    for expected in [r#"{ "first elif" }"#, r#"{ "second elif" }"#, r#"{ "third elif" }"#] {
+        let Some(ElseBranch::IfExpr(next)) = branch.else_branch() else {
+            panic!("expected else if with {expected}");
+        };
+        let Some(then) = next.then_branch() else { panic!("missing then block for {expected}") };
+        assert_eq!(then.syntax().text(), expected);
+        branch = next;
+    }
+    let Some(ElseBranch::Block(else_)) = branch.else_branch() else {
+        panic!("expected a final else block");
     };
     assert_eq!(else_.syntax().text(), r#"{ "else" }"#);
 }
@@ -132,11 +147,13 @@ fn if_condition_with_if_inside() {
         "#,
         parser::Edition::CURRENT,
     );
-    let if_ = parse.tree().syntax().descendants().find_map(ast::IfExpr::cast).unwrap();
-    assert_eq!(if_.then_branch().unwrap().syntax().text(), r#"{ "if" }"#);
-    let else_ = match if_.else_branch().unwrap() {
-        ElseBranch::Block(else_) => else_,
-        ElseBranch::IfExpr(_) => panic!("should be `else`"),
+    let Some(if_) = parse.tree().syntax().descendants().find_map(ast::IfExpr::cast) else {
+        panic!("expected an if expression");
+    };
+    let Some(then) = if_.then_branch() else { panic!("missing then block") };
+    assert_eq!(then.syntax().text(), r#"{ "if" }"#);
+    let Some(ElseBranch::Block(else_)) = if_.else_branch() else {
+        panic!("expected an else block");
     };
     assert_eq!(else_.syntax().text(), r#"{ "else" }"#);
 }
@@ -182,7 +199,9 @@ fn test_prefix_expr_with_attr() {
         "fn f(b: bool) -> bool { #[cfg(all())] !b }",
         parser::Edition::CURRENT,
     );
-    let expr = parse.tree().syntax().descendants().find_map(ast::PrefixExpr::cast).unwrap();
+    let Some(expr) = parse.tree().syntax().descendants().find_map(ast::PrefixExpr::cast) else {
+        panic!("expected a prefix expression");
+    };
     assert_eq!(expr.op_kind(), Some(UnaryOp::Not));
 }
 
@@ -394,7 +413,48 @@ impl ast::ArrayExpr {
     }
 }
 
-crate::node_schema::syntax_tokens!(@literal SyntaxToken);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LiteralKind {
+    String(ast::String),
+    FString(SyntaxToken),
+    RegexString(SyntaxToken),
+    ByteString(ast::ByteString),
+    CString(ast::CString),
+    IntNumber(ast::IntNumber),
+    FloatNumber(ast::FloatNumber),
+    Char(ast::Char),
+    Byte(ast::Byte),
+    Bool(bool),
+}
+
+impl LiteralKind {
+    fn from_token(syntax: SyntaxToken) -> Result<Self, SyntaxError> {
+        let kind = syntax.kind();
+        Ok(if kind == INT_NUMBER {
+            Self::IntNumber(ast::IntNumber { syntax })
+        } else if kind == FLOAT_NUMBER {
+            Self::FloatNumber(ast::FloatNumber { syntax })
+        } else if kind == STRING {
+            Self::String(ast::String { syntax })
+        } else if kind == F_STRING {
+            Self::FString(syntax)
+        } else if kind == REGEX_STRING {
+            Self::RegexString(syntax)
+        } else if kind == BYTE_STRING {
+            Self::ByteString(ast::ByteString { syntax })
+        } else if kind == C_STRING {
+            Self::CString(ast::CString { syntax })
+        } else if kind == CHAR {
+            Self::Char(ast::Char { syntax })
+        } else if kind == BYTE {
+            Self::Byte(ast::Byte { syntax })
+        } else if matches!(kind, TRUE_KW | FALSE_KW) {
+            Self::Bool(kind == TRUE_KW)
+        } else {
+            return Err(SyntaxError::new("Invalid literal token", syntax.text_range()));
+        })
+    }
+}
 
 impl ast::Literal {
     pub fn token(&self) -> Result<SyntaxToken, SyntaxError> {
@@ -484,8 +544,11 @@ impl ast::BlockExpr {
 fn test_literal_with_attr() {
     let parse =
         ast::SourceFile::parse(r#"const _: &str = { #[attr] "Hello" };"#, parser::Edition::CURRENT);
-    let lit = parse.tree().syntax().descendants().find_map(ast::Literal::cast).unwrap();
-    assert_eq!(lit.token().unwrap().text(), r#""Hello""#);
+    let Some(lit) = parse.tree().syntax().descendants().find_map(ast::Literal::cast) else {
+        panic!("expected a literal");
+    };
+    let Ok(token) = lit.token() else { panic!("missing literal token") };
+    assert_eq!(token.text(), r#""Hello""#);
 }
 
 impl ast::RecordExprField {
@@ -505,10 +568,30 @@ impl ast::HasAttrs for CallableExpr {}
 impl ast::HasArgList for CallableExpr {}
 
 impl AstNode for CallableExpr {
-    crate::node_schema::syntax_nodes!(@variants SyntaxNode, &SyntaxNode;
-        CALL_EXPR => Call(CallExpr),
-        METHOD_CALL_EXPR => MethodCall(MethodCallExpr)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR)
+    }
+
+    #[inline]
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::CALL_EXPR {
+            return Some(Self::Call(ast::CallExpr { syntax }));
+        }
+        if kind == SyntaxKind::METHOD_CALL_EXPR {
+            return Some(Self::MethodCall(ast::MethodCallExpr { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Self::Call(it) => it.syntax(),
+            Self::MethodCall(it) => it.syntax(),
+        }
+    }
 }
 
 impl MacroDef {

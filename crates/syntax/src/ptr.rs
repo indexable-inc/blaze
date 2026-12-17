@@ -119,8 +119,13 @@ impl<N: AstNode> From<AstPtr<N>> for SyntaxNodePtr {
 fn test_local_syntax_ptr() {
     use crate::{AstNode, SourceFile, ast};
 
-    let file = SourceFile::parse("struct Foo { f: u32, }", parser::Edition::CURRENT).ok().unwrap();
-    let field = file.syntax().descendants().find_map(ast::RecordField::cast).unwrap();
+    let file = match SourceFile::parse("struct Foo { f: u32, }", parser::Edition::CURRENT).ok() {
+        Ok(file) => file,
+        Err(errors) => panic!("invalid struct: {errors:?}"),
+    };
+    let Some(field) = file.syntax().descendants().find_map(ast::RecordField::cast) else {
+        panic!("missing record field");
+    };
     let typed = AstPtr::new(&field);
     assert_eq!(typed.try_to_node(file.syntax()).as_ref(), Some(&field));
     assert!(typed.try_to_node(field.syntax()).is_none());

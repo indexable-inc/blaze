@@ -487,6 +487,7 @@ where
 mod tests {
     use core::{
         cmp::Ordering,
+        num::TryFromIntError,
         ops::{Index, IndexMut},
     };
 
@@ -519,10 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn mutable_and_shared_slices_require_utf8_boundaries() {
+    fn mutable_and_shared_slices_require_utf8_boundaries() -> Result<(), TryFromIntError> {
         let mut text = String::from("🦀a");
         let split = TextSize::new(1);
-        let end = TextSize::of(&text).unwrap();
+        let end = TextSize::of(&text)?;
         for invalid in [
             TextRange::up_to(split),
             TextRange::new(split, end),
@@ -532,22 +533,26 @@ mod tests {
             assert!(invalid.checked_slice(&text).is_none());
             assert!(invalid.checked_slice_mut(&mut text).is_none());
         }
-        let tail = TextRange::new(TextSize::of('🦀').unwrap(), end);
+        let tail = TextRange::new(TextSize::of('🦀')?, end);
         text.index_mut(tail).make_ascii_uppercase();
         assert_eq!(text.index(tail), "A");
         assert_eq!(TextRange::empty(end).checked_slice(&text), Some(""));
+        Ok(())
     }
 
     #[test]
-    fn utf8_range_round_trips_at_the_last_byte_offset() {
+    fn utf8_range_round_trips_at_the_last_byte_offset() -> Result<(), TryFromIntError> {
         let max = TextSize::new(u32::MAX);
         let one = TextSize::new(1);
         let text = "é🦀";
-        let relative = TextRange::new(TextSize::of('é').unwrap(), TextSize::of(text).unwrap());
+        let relative = TextRange::new(TextSize::of('é')?, TextSize::of(text)?);
         let base = max - relative.end();
-        let absolute = relative.checked_add(base).unwrap();
+        let Some(absolute) = relative.checked_add(base) else {
+            panic!("range ending at u32::MAX must fit");
+        };
         assert_eq!(absolute.end(), max);
-        assert_eq!(absolute.checked_sub(base).unwrap().checked_slice(text), Some("🦀"));
+        assert_eq!(absolute.checked_sub(base), Some(relative));
+        assert_eq!(relative.checked_slice(text), Some("🦀"));
         assert_eq!(absolute.checked_add(one), None);
         assert_eq!(TextRange::checked_at(max, one), None);
         assert_eq!(TextRange::checked_at(max, TextSize::new(0)), Some(TextRange::empty(max)));
@@ -556,5 +561,6 @@ mod tests {
         if let Some(too_large) = usize::from(max).checked_add(1) {
             assert!(TextSize::try_from(too_large).is_err());
         }
+        Ok(())
     }
 }

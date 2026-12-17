@@ -411,8 +411,9 @@ mod tests {
     /// a list attribute, and `no_sanitize`, removed in 1.91, is not an attribute.
     #[test]
     fn sanitize_replaced_no_sanitize() {
-        let at = find("sanitize").expect("`sanitize` is builtin");
-        let sanitize = &INERT_ATTRIBUTES[at];
+        let Some(sanitize) = find("sanitize").and_then(|at| INERT_ATTRIBUTES.get(at)) else {
+            panic!("missing builtin attribute `sanitize`");
+        };
         assert_eq!(sanitize.name, "sanitize");
         assert!(!sanitize.template.word && sanitize.template.name_value_str.is_none());
         assert!(sanitize.template.list.is_some_and(|it| it.contains(r#"address = "on|off""#)));

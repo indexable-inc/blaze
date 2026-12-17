@@ -54,10 +54,30 @@ impl<'t> From<ast::IfExpr<'t>> for ElseBranch<'t> {
 }
 
 impl<'t> AstNode<'t> for ElseBranch<'t> {
-    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
-        BLOCK_EXPR => Block(BlockExpr),
-        IF_EXPR => IfExpr(IfExpr)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::BLOCK_EXPR | SyntaxKind::IF_EXPR)
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::BLOCK_EXPR {
+            return Some(Self::Block(ast::BlockExpr { syntax }));
+        }
+        if kind == SyntaxKind::IF_EXPR {
+            return Some(Self::IfExpr(ast::IfExpr { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::Block(it) => it.syntax(),
+            Self::IfExpr(it) => it.syntax(),
+        }
+    }
 }
 
 impl<'t> ast::MatchExpr<'t> {
@@ -204,15 +224,58 @@ impl<'t> ast::ArrayExpr<'t> {
     }
 }
 
-crate::node_schema::syntax_tokens!(@literal Token<'t>, Copy);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
+pub enum LiteralKind<'t> {
+    String(ast::String<'t>),
+    FString(Token<'t>),
+    RegexString(Token<'t>),
+    ByteString(ast::ByteString<'t>),
+    CString(ast::CString<'t>),
+    IntNumber(ast::IntNumber<'t>),
+    FloatNumber(ast::FloatNumber<'t>),
+    Char(ast::Char<'t>),
+    Byte(ast::Byte<'t>),
+    Bool(bool),
+}
+
+impl<'t> LiteralKind<'t> {
+    fn from_token(syntax: Token<'t>) -> Result<Self, SyntaxError> {
+        let kind = syntax.kind();
+        Ok(if kind == INT_NUMBER {
+            Self::IntNumber(ast::IntNumber { syntax })
+        } else if kind == FLOAT_NUMBER {
+            Self::FloatNumber(ast::FloatNumber { syntax })
+        } else if kind == STRING {
+            Self::String(ast::String { syntax })
+        } else if kind == F_STRING {
+            Self::FString(syntax)
+        } else if kind == REGEX_STRING {
+            Self::RegexString(syntax)
+        } else if kind == BYTE_STRING {
+            Self::ByteString(ast::ByteString { syntax })
+        } else if kind == C_STRING {
+            Self::CString(ast::CString { syntax })
+        } else if kind == CHAR {
+            Self::Char(ast::Char { syntax })
+        } else if kind == BYTE {
+            Self::Byte(ast::Byte { syntax })
+        } else if matches!(kind, TRUE_KW | FALSE_KW) {
+            Self::Bool(kind == TRUE_KW)
+        } else {
+            return Err(SyntaxError::new("Invalid literal token", syntax.text_range()));
+        })
+    }
+}
 
 impl<'t> ast::Literal<'t> {
     /// # Panics
     ///
     /// If a manually constructed tree omits the literal token.
     pub fn token(self) -> Token<'t> {
-        leading_token(self.syntax.children_with_tokens(), |e| e.kind())
-            .expect("a literal holds its token")
+        let Some(token) = leading_token(self.syntax.children_with_tokens(), |e| e.kind()) else {
+            panic!("a literal holds its token");
+        };
+        token
     }
 
     pub fn kind(self) -> Result<LiteralKind<'t>, SyntaxError> {
@@ -311,10 +374,30 @@ impl<'t> HasAttrs<'t> for CallableExpr<'t> {}
 impl<'t> HasArgList<'t> for CallableExpr<'t> {}
 
 impl<'t> AstNode<'t> for CallableExpr<'t> {
-    crate::node_schema::syntax_nodes!(@variants Node<'t>, Node<'t>;
-        CALL_EXPR => Call(CallExpr),
-        METHOD_CALL_EXPR => MethodCall(MethodCallExpr)
-    );
+    #[inline]
+    fn can_cast(kind: SyntaxKind) -> bool {
+        matches!(kind, SyntaxKind::CALL_EXPR | SyntaxKind::METHOD_CALL_EXPR)
+    }
+
+    #[inline]
+    fn cast(syntax: Node<'t>) -> Option<Self> {
+        let kind = syntax.kind();
+        if kind == SyntaxKind::CALL_EXPR {
+            return Some(Self::Call(ast::CallExpr { syntax }));
+        }
+        if kind == SyntaxKind::METHOD_CALL_EXPR {
+            return Some(Self::MethodCall(ast::MethodCallExpr { syntax }));
+        }
+        None
+    }
+
+    #[inline]
+    fn syntax(&self) -> Node<'t> {
+        match self {
+            Self::Call(it) => it.syntax(),
+            Self::MethodCall(it) => it.syntax(),
+        }
+    }
 }
 
 impl<'t> ast::MacroDef<'t> {

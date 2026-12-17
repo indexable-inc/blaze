@@ -294,7 +294,7 @@ fn lowered(written: Option<Region>, opaque_out: Option<Region>, touch: bool) -> 
             return (Err(r), w.open);
         }
     };
-    let rec = check(&lowered.flow, alloc).expect("bounded");
+    let rec = crate::must_ok(check(&lowered.flow, alloc), "bounded");
     if let Some(coarse) = lowered.coarse {
         if !rec.borrows.is_empty() {
             std::println!("written {written:?}: a finding under a stricter relation: refused {coarse:?}");

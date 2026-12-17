@@ -1063,7 +1063,10 @@ mod reuse_tests {
     }
 
     fn def_shape(krate: CrateItemKey, id: u8) -> SelfShape {
-        SelfShape::new(crate::shape::Shape::Def(item_in(krate, id))).expect("non-zero crate prefix")
+        let Ok(shape) = SelfShape::new(crate::shape::Shape::Def(item_in(krate, id))) else {
+            panic!("expected non-zero crate prefix");
+        };
+        shape
     }
 
     #[test]
@@ -1076,8 +1079,12 @@ mod reuse_tests {
         assert!(DirectoryView::read(&bytes).is_ok());
         assert!(DirectoryView::read(&bytes[..bytes.len() - 1]).is_err());
         // A sorted prefix still fits, but leaves an unreferenced entry before the root.
-        let root = blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA).unwrap();
-        let len = usize::try_from(at_of_record(&root.entries.len, &bytes)).unwrap();
+        let Ok(root) = blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA) else {
+            panic!("invalid directory fixture");
+        };
+        let Ok(len) = usize::try_from(at_of_record(&root.entries.len, &bytes)) else {
+            panic!("directory length offset exceeds usize");
+        };
         bytes[len..len + 4].copy_from_slice(&1u32.to_le_bytes());
         assert!(blaze_format::open_as::<DirectoryRoot>(&bytes, DIRECTORY_SCHEMA).is_ok());
         assert!(DirectoryView::read(&bytes).is_err());
@@ -1094,11 +1101,12 @@ mod reuse_tests {
             }
             Err(error) => assert!(matches!(error, ImplIndexError::ForeignImpl { krate, .. } if krate == reserved)),
         }
+        let Ok(max_rows) = u32::try_from(MAX_ROWS) else { panic!("row bound exceeds u32") };
         for entries in [
             [a, a],
             [b, a],
             [a, DirEntry { rows: 0, ..b }],
-            [a, DirEntry { rows: u32::try_from(MAX_ROWS).unwrap(), ..b }],
+            [a, DirEntry { rows: max_rows, ..b }],
             [a, DirEntry { rows: u32::MAX, ..b }],
             [a, DirEntry { kind: u32::MAX, ..b }],
             [a, DirEntry { kind: KIND_BLIND, ..b }],
@@ -1118,7 +1126,8 @@ mod reuse_tests {
             flags: ImplFlags::BLIND.with_why(7).bits(),
         };
         let bytes = write_bucket(key.hash(), key, &[stored], alloc);
-        let row = BucketView::read(&bytes).unwrap().row(0).unwrap().unwrap();
+        let Ok(view) = BucketView::read(&bytes) else { panic!("invalid bucket fixture") };
+        let Some(Ok(row)) = view.row(0) else { panic!("missing or invalid first row") };
         assert!(row.is_blanket());
         assert!(!row.is_param_self());
         // A failed trait lookup alone does not erase a known type parameter.
@@ -1135,9 +1144,13 @@ mod reuse_tests {
         let mut bytes = write_bucket(key.hash(), key, &[a, b], alloc);
         assert!(BucketView::read(&bytes).is_ok());
         assert!(BucketView::read(&bytes[..bytes.len() - 1]).is_err());
-        let root = blaze_format::open_as::<BucketRoot>(&bytes, BUCKET_SCHEMA).unwrap();
+        let Ok(root) = blaze_format::open_as::<BucketRoot>(&bytes, BUCKET_SCHEMA) else {
+            panic!("invalid bucket fixture");
+        };
         let at = blaze_format::Verified::at(root);
-        let len = usize::try_from(at_of_record(&root.rows.len, &bytes)).unwrap();
+        let Ok(len) = usize::try_from(at_of_record(&root.rows.len, &bytes)) else {
+            panic!("row count offset exceeds usize");
+        };
         bytes[len..len + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(BucketView::read(&bytes).is_err());
         bytes[len..len + 4].copy_from_slice(&2u32.to_le_bytes());
@@ -1177,10 +1190,13 @@ mod reuse_tests {
         let bytes = write_bucket(hash, key, &[stored], alloc);
         let old = ReuseBucket { hash, key, id: blaze_format::buffer_id(&bytes), rows: 1, bytes: &bytes };
         let fresh = ImplRow { impl_, trait_: None, shape, flags: ImplFlags::NONE, header: ContentId([4; 32]) };
-        let index = build_impl_index_with_reuse(krate, &[fresh], &[old], &[], alloc).unwrap();
+        let Ok(index) = build_impl_index_with_reuse(krate, &[fresh], &[old], &[], alloc) else {
+            panic!("failed to rebuild index with fresh row");
+        };
         let index = LinearGuard::new(index, |index: CrateImpls<'_>| index.drop_with(alloc));
-        let view = BucketView::read(&index.buckets[0].bytes).unwrap();
-        assert_eq!(view.find(impl_).unwrap().unwrap(), fresh);
+        let Ok(view) = BucketView::read(&index.buckets[0].bytes) else { panic!("invalid rebuilt bucket") };
+        let Some(Ok(row)) = view.find(impl_) else { panic!("missing or invalid rebuilt row") };
+        assert_eq!(row, fresh);
         let oversized = ReuseBucket { rows: u32::MAX, ..old };
         let result = build_impl_index_with_reuse(krate, &[], &[oversized], &[], alloc);
         match result {
@@ -1200,9 +1216,11 @@ mod reuse_tests {
         let mut bytes = write_no_impls(krate, &[1, 2], &[3, 4], none, alloc);
         assert!(NoImplsOfView::read(&bytes).is_ok());
         assert!(NoImplsOfView::read(&bytes[..bytes.len() - 1]).is_err());
-        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+        let Ok(header) = blaze_format::header(&bytes) else { panic!("invalid filter header") };
+        let Ok(root) = usize::try_from(header.root) else { panic!("filter root offset exceeds usize") };
         let buckets = root + offset_of!(NoImplsRoot, buckets);
-        let offset = i32::from_le_bytes(bytes[buckets..buckets + 4].try_into().unwrap());
+        let Ok(encoded) = bytes[buckets..buckets + 4].try_into() else { panic!("expected a four-byte offset") };
+        let offset = i32::from_le_bytes(encoded);
         // Both columns still increase when the second aliases the last trait.
         for invalid in [offset - 8, i32::MIN, i32::MAX] {
             bytes[buckets..buckets + 4].copy_from_slice(&invalid.to_le_bytes());
@@ -1217,9 +1235,10 @@ mod reuse_tests {
         }
         assert!(NoImplsOfView::read(&write_no_impls(krate, &[1], &[], none, alloc)).is_err());
         let missing = BucketKey::Blind.hash().mark() ^ 1;
+        let Ok(max_rows) = u32::try_from(MAX_ROWS) else { panic!("row bound exceeds u32") };
         for unread in [
             Unread { trait_: u32::MAX, blind: 1 },
-            Unread { trait_: u32::try_from(MAX_ROWS).unwrap(), blind: 0 },
+            Unread { trait_: max_rows, blind: 0 },
             Unread { trait_: 0, blind: 1 },
         ] {
             assert!(NoImplsOfView::read(&write_no_impls(krate, &[1], &[missing], unread, alloc)).is_err());
@@ -1228,18 +1247,23 @@ mod reuse_tests {
 
     fn draw_row(tape: &Tape, krate: CrateItemKey, slot: u8) -> ImplRow {
         let impl_ = item_in(krate, slot);
-        let header = ContentId([u8::try_from(tape.range(0..256, "hdr")).unwrap(); 32]);
+        let Ok(byte) = u8::try_from(tape.range(0..256, "hdr")) else { panic!("header draw exceeds u8") };
+        let header = ContentId([byte; 32]);
+        let key_index = |label: &'static str| {
+            let Ok(index) = u8::try_from(tape.index(4, label)) else { panic!("key draw exceeds u8") };
+            index
+        };
         match tape.index(5, "kind") {
             0 => ImplRow {
                 impl_,
-                trait_: Some(trait_key(u8::try_from(tape.index(4, "tr")).unwrap())),
-                shape: def_shape(krate, 100 + u8::try_from(tape.index(4, "sh")).unwrap()),
+                trait_: Some(trait_key(key_index("tr"))),
+                shape: def_shape(krate, 100 + key_index("sh")),
                 flags: ImplFlags::NONE,
                 header,
             },
             1 => ImplRow {
                 impl_,
-                trait_: Some(trait_key(u8::try_from(tape.index(4, "tr")).unwrap())),
+                trait_: Some(trait_key(key_index("tr"))),
                 shape: SelfShape::BLANKET,
                 flags: ImplFlags::NONE,
                 header,
@@ -1247,14 +1271,14 @@ mod reuse_tests {
             2 => ImplRow {
                 impl_,
                 trait_: None,
-                shape: def_shape(krate, 100 + u8::try_from(tape.index(4, "sh")).unwrap()),
+                shape: def_shape(krate, 100 + key_index("sh")),
                 flags: ImplFlags::NONE,
                 header,
             },
             3 => ImplRow {
                 impl_,
                 trait_: None,
-                shape: def_shape(krate, 100 + u8::try_from(tape.index(4, "sh")).unwrap()),
+                shape: def_shape(krate, 100 + key_index("sh")),
                 flags: ImplFlags::TRAIT_UNREAD,
                 header,
             },
@@ -1280,7 +1304,8 @@ mod reuse_tests {
         let n = 2 + tape.index(12, "rows");
         let mut before = ScratchVec::with_capacity_in(n, alloc);
         for i in 0..n {
-            before.push(draw_row(tape, krate, u8::try_from(i + 1).unwrap()));
+            let Ok(slot) = u8::try_from(i + 1) else { panic!("row slot exceeds u8") };
+            before.push(draw_row(tape, krate, slot));
         }
         let base = build_impl_index(krate, &before, alloc).map_err(|e| Broke::Oracle(std::format!("base: {e}")))?;
         let base = LinearGuard::new(base, |index: CrateImpls<'_>| index.drop_with(alloc));
@@ -1293,7 +1318,8 @@ mod reuse_tests {
         dirty.push(BucketKey::of(&after[victim]).hash());
         if tape.bool("mutate") && after.len() > 1 {
             // Mutate header or move bucket.
-            let mut mutated = draw_row(tape, krate, u8::try_from(victim + 1).unwrap());
+            let Ok(slot) = u8::try_from(victim + 1) else { panic!("victim slot exceeds u8") };
+            let mut mutated = draw_row(tape, krate, slot);
             mutated.header.0[0] ^= 0xFF;
             dirty.push(BucketKey::of(&mutated).hash());
             after[victim] = mutated;
@@ -1301,7 +1327,8 @@ mod reuse_tests {
             // Delete the victim row and optionally add a fresh row.
             after.remove_shift(victim);
             if tape.bool("add") {
-                let fresh = draw_row(tape, krate, u8::try_from(n + 20).unwrap());
+                let Ok(slot) = u8::try_from(n + 20) else { panic!("fresh slot exceeds u8") };
+                let fresh = draw_row(tape, krate, slot);
                 dirty.push(BucketKey::of(&fresh).hash());
                 after.push(fresh);
             }

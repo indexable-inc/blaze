@@ -312,10 +312,9 @@ impl<'a> LexedStr<'a> {
         }
         // Both packers append the side entry whenever they emit LONG. A missing
         // entry is an internal representation error, independent of token spelling.
-        let at = self
-            .long
-            .binary_search_by_key(&i, |&(token, _)| token)
-            .expect("a long token's length is in the side table");
+        let Ok(at) = self.long.binary_search_by_key(&i, |&(token, _)| token) else {
+            panic!("a long token's length is in the side table");
+        };
         self.long[at].1
     }
 
@@ -974,7 +973,9 @@ mod tests {
             );
             let source = format!("fn a() {{ {literal}; }} fn b() {{}}");
             for lexed in [LexedStr::new(edition, &source), LexedStr::new_outline(edition, &source)] {
-                let (index, error) = lexed.errors().next().expect("invalid literal");
+                let Some((index, error)) = lexed.errors().next() else {
+                    panic!("expected an invalid literal in {source}");
+                };
                 assert_eq!(error, message, "{source}");
                 assert_eq!(lexed.text(index), literal);
                 assert_eq!(lexed.kind(index), kind);
@@ -1037,9 +1038,11 @@ mod tests {
     #[test]
     fn nested_interpolation_limit_is_a_diagnostic() {
         let text = "f\"{".repeat(4096);
-        let (kind, error) = LexedStr::single_token(Edition::CURRENT, &text).unwrap();
+        let Some((kind, Some(error))) = LexedStr::single_token(Edition::CURRENT, &text) else {
+            panic!("expected one token with a nesting diagnostic");
+        };
         assert_eq!(kind, F_STRING);
-        assert!(error.unwrap().contains("nesting limit"));
+        assert!(error.contains("nesting limit"));
     }
 
     #[test]
@@ -1359,7 +1362,10 @@ mod tests {
                 let mut joiner = crate::Joiner::new();
                 lexed.each_input_token(edition, &mut joiner, |word, bytes, joins| {
                     if joins {
-                        *words.last_mut().expect("a token joins one given before it") |= crate::JOINT;
+                        let Some(previous) = words.last_mut() else {
+                            panic!("a token joins one given before it");
+                        };
+                        *previous |= crate::JOINT;
                     }
                     words.push(word);
                     ranges.push(bytes);

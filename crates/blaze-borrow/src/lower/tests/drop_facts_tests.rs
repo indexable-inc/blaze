@@ -140,7 +140,7 @@ fn an_unread_drop_row_refuses_by_name_on_a_finding() {
         matches!(strict_unread, Err(Refusal { form: Form::DropFactUnread { fact: DropFact::Strict, .. }, .. })),
         "an unread drop_strict row is the stricter reading (strict), noted; never glue: {strict_unread:?}"
     );
-    let answered = run_case(Some(&[true]), Some(&[false])).expect("every row answered: checked");
+    let answered = crate::must_ok(run_case(Some(&[true]), Some(&[false])), "every row answered: checked");
     assert!(!answered.is_empty(), "W drops D: the borrow of x is live across mutate");
     assert_eq!(run_case(Some(&[false]), Some(&[false])), Ok(Vec::new()), "W drops nothing of D");
 }

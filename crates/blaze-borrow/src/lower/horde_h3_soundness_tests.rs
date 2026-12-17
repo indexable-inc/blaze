@@ -245,7 +245,7 @@ mod operators {
             d.func(owner, FnHead {
                 lifetimes: u32::from(region == P0), late: &[], outlives: &[], inputs: &[t, idx], output: byte, slots: &[region],
             });
-            let run = fixture::run(&fx, &b.view(owner, root), &World::default(), &d, Plant::None).expect("selected Index impl");
+            let run = crate::must_ok(fixture::run(&fx, &b.view(owner, root), &World::default(), &d, Plant::None), "selected Index impl");
             expect_outlives(&run, region == P0);
         }
     }
@@ -281,11 +281,11 @@ mod generic_regions {
         decls.clause(owner, 0, 0, projection, &[P0, P1]);
         let regions = decls.lay(fx.t.view(), &mut ck.types);
         let facts = WithRegions { base: &World::default(), regions: &regions };
-        let t = ck.types.intern(PNode::Param(0)).unwrap();
-        let subject = ck.types.intern(PNode::Ref(Mutbl::Not, t)).unwrap();
-        let args = ck.types.intern_list(&[subject]).unwrap();
-        let alias = ck.types.intern(PNode::Alias { trait_: tr, name, args }).unwrap();
-        let reference = ck.types.intern(PNode::Ref(Mutbl::Not, alias)).unwrap();
+        let t = crate::must_ok(ck.types.intern(PNode::Param(0)), "intern fixture type");
+        let subject = crate::must_ok(ck.types.intern(PNode::Ref(Mutbl::Not, t)), "intern fixture type");
+        let args = crate::must_ok(ck.types.intern_list(&[subject]), "intern fixture type list");
+        let alias = crate::must_ok(ck.types.intern(PNode::Alias { trait_: tr, name, args }), "intern fixture type");
+        let reference = crate::must_ok(ck.types.intern(PNode::Ref(Mutbl::Not, alias)), "intern fixture type");
         for (gat, arg, matches) in [(P0, P1, true), (P2, P1, false), (P0, P2, false)] {
             // &'static <&'arg T as Project>::Value<'gat> implies U: 'static
             // only for the instance identified by the owner's equality.
@@ -294,7 +294,7 @@ mod generic_regions {
             let ga = lower.universal(gat);
             let ar = lower.universal(arg);
             lower.origs.extend_from_slice(&[st, ga, ar]);
-            lower.sig_param_bounds(TyD::of(reference), 0, root).unwrap();
+            crate::must_ok(lower.sig_param_bounds(TyD::of(reference), 0, root), "lower signature parameter bounds");
             let param = lower.param_origin(1);
             assert_eq!(lower.b.known_edges().contains(&(param, st)), matches, "{gat:?} {arg:?}");
         }
@@ -333,7 +333,11 @@ mod generic_regions {
         let world = World { holder: Some(holder), ..World::default() };
         let facts = WithRegions { base: &world, regions: &regions };
         let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
-        let bounds = lower.collect_sig_alias_outlives(ck.types.view(), regions.sig(head).unwrap().col, &[], root).unwrap();
+        let sig = crate::must_ok(regions.sig(head), "signature regions");
+        let bounds = crate::must_ok(
+            lower.collect_sig_alias_outlives(ck.types.view(), sig.col, &[], root),
+            "collect signature alias bounds",
+        );
         // Holder<'2, Value<'1>> gives Value<'1>: '2. The earlier
         // &'0 fn(Value<'1>) cannot add Value<'1>: '0.
         assert_eq!(bounds.len(), 1);
@@ -355,30 +359,30 @@ mod generic_regions {
         for nested in [false, true] {
             let mut ck = checked(&fx, &view);
             let unit = ck.expr_ty[crate::index32(root.0)];
-            let byte = ck.types.intern(PNode::Uint(blaze_typeck::UintTy::U8)).unwrap();
-            let reference = ck.types.intern(PNode::Ref(Mutbl::Not, byte)).unwrap();
+            let byte = crate::must_ok(ck.types.intern(PNode::Uint(blaze_typeck::UintTy::U8)), "intern fixture type");
+            let reference = crate::must_ok(ck.types.intern(PNode::Ref(Mutbl::Not, byte)), "intern fixture type");
             let arg = if nested {
-                let sig = ck.types.intern_list(&[reference, unit]).unwrap();
-                ck.types.intern(PNode::FnPtr(sig, FnPtrHeader::RUST)).unwrap()
+                let sig = crate::must_ok(ck.types.intern_list(&[reference, unit]), "intern fixture type list");
+                crate::must_ok(ck.types.intern(PNode::FnPtr(sig, FnPtrHeader::RUST)), "intern fixture type")
             } else {
                 reference
             };
-            let args = ck.types.intern_list(&[arg]).unwrap();
-            let tuple = ck.types.intern(PNode::Tuple(args)).unwrap();
-            let params = ck.types.intern_list(&[tuple]).unwrap();
-            let predicate = ck.types.intern(PNode::ExTrait(callable, params)).unwrap();
-            let predicates = ck.types.intern_list(&[predicate]).unwrap();
+            let args = crate::must_ok(ck.types.intern_list(&[arg]), "intern fixture type list");
+            let tuple = crate::must_ok(ck.types.intern(PNode::Tuple(args)), "intern fixture type");
+            let params = crate::must_ok(ck.types.intern_list(&[tuple]), "intern fixture type list");
+            let predicate = crate::must_ok(ck.types.intern(PNode::ExTrait(callable, params)), "intern fixture type");
+            let predicates = crate::must_ok(ck.types.intern_list(&[predicate]), "intern fixture type list");
             let mut lower = Lower::<_, _, Production>::new(&view, &ck, &world, alloc());
             lower.fresh();
             let arg_ty = TyD::of(arg);
-            let local = lower.temp(arg_ty, root).unwrap();
+            let local = crate::must_ok(lower.temp(arg_ty, root), "allocate temporary");
             let place = lower.place_of(local);
             let actual = lower.origins(place)[0];
             let value = Val { at: At::Place(place), ty: arg_ty };
-            let result = lower.temp(TyD::of(unit), root).unwrap();
+            let result = crate::must_ok(lower.temp(TyD::of(unit), root), "allocate temporary");
             let dest = lower.place_of(result);
             let slots = [Region::Static, Region::Late { binder: 3, var: 0 }];
-            assert!(lower.call_through_dyn_fn(predicates, &slots, false, &[], &[value], dest, TyD::of(unit), root).unwrap());
+            assert!(crate::must_ok(lower.call_through_dyn_fn(predicates, &slots, false, &[], &[value], dest, TyD::of(unit), root), "lower dynamic call"));
             let edges = lower.b.subset_edges();
             if nested {
                 // A fn(&'static u8) would require a rigid placeholder to
@@ -428,7 +432,7 @@ fn unused_callback_still_requires_a_universally_callable_item() {
             let root = b.block(&stmts, None);
             let named = [ClosureParamRegion {
                 closure: rhs, param: ClosureParamRegion::WRITTEN_CALLABLE,
-                path: ClosureParamRegion::push_step(ClosureParamRegion::ROOT, 0).unwrap(),
+                path: crate::must_some(ClosureParamRegion::push_step(ClosureParamRegion::ROOT, 0), "closure parameter path"),
                 own: 0, kind: WrittenRegion::Named,
             }];
             // A named target can specialize either a late-bound item or an
@@ -456,7 +460,7 @@ fn unused_callback_still_requires_a_universally_callable_item() {
                     assert!(ck.adjusts.column::<1>().iter().all(|k| *k == blaze_typeck::AdjustKind::ReifyFnPointer));
                     ck.adjusts = blaze_own::Soa::new_in(fixture::alloc());
                 }
-                let run = fixture::lower(&fx, &view, &mut ck, &World::default(), &d, Plant::None).expect("reify fn item");
+                let run = crate::must_ok(fixture::lower(&fx, &view, &mut ck, &World::default(), &d, Plant::None), "reify fn item");
                 expect_outlives(&run, static_only);
             }
         }
@@ -490,7 +494,7 @@ fn reification_checks_type_outlives_even_when_the_pointer_has_no_slots() {
         let root = b.block(&[stmt], None);
         let mut view = b.view(owner, root);
         view.types = fx.t.view();
-        let run = fixture::run(&fx, &view, &World::default(), &d, Plant::None).expect("reify require::<T>");
+        let run = crate::must_ok(fixture::run(&fx, &view, &World::default(), &d, Plant::None), "reify require::<T>");
         expect_outlives(&run, arg == param);
     }
 }
@@ -520,7 +524,7 @@ fn raw_address_preserves_the_pointees_reference() {
                 lifetimes: 1, late: if source == P0 { &[0] } else { &[] },
                 outlives: &[], inputs: &[input], output: ptr, slots: &[source, output],
             });
-            let run = fixture::run(&fx, &b.view(owner, root), &World::default(), &d, Plant::None).expect("raw address");
+            let run = crate::must_ok(fixture::run(&fx, &b.view(owner, root), &World::default(), &d, Plant::None), "raw address");
             expect_outlives(&run, rejected);
         }
     }
@@ -566,7 +570,7 @@ fn callback_field_checks_writes_and_opens_the_binder_on_reads() {
         let store = b.assign_expr(lhs, rhs);
         let stmt = b.semi(store);
         let root = b.block(&[stmt], None);
-        let bad = fixture::run(&fx, &b.view(write, root), &world, &d, Plant::None).expect("field assignment");
+        let bad = crate::must_ok(fixture::run(&fx, &b.view(write, root), &world, &d, Plant::None), "field assignment");
         expect_outlives(&bad, true);
     }
 
@@ -582,7 +586,7 @@ fn callback_field_checks_writes_and_opens_the_binder_on_reads() {
     let base = b.local(s);
     let returned = b.field_expr(base, "f");
     let root = b.block(&[stmt], Some(returned));
-    let good = fixture::run(&fx, &b.view(read, root), &world, &d, Plant::None).expect("field call and specialization");
+    let good = crate::must_ok(fixture::run(&fx, &b.view(read, root), &world, &d, Plant::None), "field call and specialization");
     expect_outlives(&good, false);
 }
 
@@ -607,13 +611,13 @@ fn missing_head_cannot_hide_an_explicit_generic_argument() {
         view.types = fx.t.view();
         let run = fixture::run(&fx, &view, &World::default(), &d, Plant::None);
         if item == generic {
-            assert!(matches!(run.expect_err("generic::<T>() needs a head").form,
+            assert!(matches!(crate::must_err(run, "generic::<T>() needs a head").form,
                 Form::RegionsUnread { item: missing, why: super::UnreadWhy::NoHead } if missing == generic));
             d.func(generic, head);
-            let known = fixture::run(&fx, &view, &World::default(), &d, Plant::None).expect("declared generic");
+            let known = crate::must_ok(fixture::run(&fx, &view, &World::default(), &d, Plant::None), "declared generic");
             expect_outlives(&known, false);
         } else {
-            expect_outlives(&run.expect("plain() is closed"), false);
+            expect_outlives(&crate::must_ok(run, "plain() is closed"), false);
         }
     }
 }
@@ -673,14 +677,14 @@ fn object_without_trait_arguments_still_checks_the_selected_impl_and_trait() {
                 lifetimes: 1, late: &[0], outlives: &[], inputs: &[input], output, slots: &[P0, inner, P0, P0],
             });
             let mut ck = fixture::checked(&fx, &view);
-            let pos = ck.adjusts.column::<1>().iter().position(|k| *k == AdjustKind::Unsize).expect("object adjustment");
+            let pos = crate::must_some(ck.adjusts.column::<1>().iter().position(|k| *k == AdjustKind::Unsize), "object adjustment");
             let expr = ck.adjusts.column::<0>()[pos];
             // Typeck can omit the marker row on an adjustment. Supply its unique
             // witness here so a refusal for a missing row cannot pass this test.
             if !ck.call_selections(expr).iter().any(|r| r.trait_ == marker) {
-                let ty = ck.types.intern(PNode::Adt(holder, List::EMPTY)).expect("holder");
-                let args = ck.types.intern_list(&[ty]).expect("marker args");
-                let at = u32::try_from(ck.call_selections(expr).len()).unwrap();
+                let ty = crate::must_ok(ck.types.intern(PNode::Adt(holder, List::EMPTY)), "holder");
+                let args = crate::must_ok(ck.types.intern_list(&[ty]), "marker args");
+                let at = crate::must_ok(u32::try_from(ck.call_selections(expr).len()), "fixture index fits u32");
                 ck.selected.push(Projected {
                     expr, at, trait_: marker, name: None,
                     args, selected: Selected::Impl { imp, args: List::EMPTY }, global_env: true,

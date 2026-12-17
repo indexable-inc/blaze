@@ -111,15 +111,15 @@ fn run_multi_spread_case(use_field_after: &str, override_x: bool) -> Result<Vec<
 #[test]
 fn multi_spread_partial_moves_only_winning_fields_and_keeps_overridden_fields_live() {
     // POSITIVE: `b.y` overrides `a.y`, so `a.y` is NOT moved by `.{ ..a, ..b }` and stays usable.
-    let kept = run_multi_spread_case("y", false).expect("borrow check runs");
+    let kept = crate::must_ok(run_multi_spread_case("y", false), "borrow check runs");
     assert!(kept.is_empty(), "overridden field `a.y` must remain usable after multi-spread: {kept:?}");
 
     // NEGATIVE CONTROL (rule 23): `a.x` WAS taken by `.{ ..a, ..b }`, so reusing `a.x` must error.
-    let moved = run_multi_spread_case("x", false).expect("borrow check runs");
+    let moved = crate::must_ok(run_multi_spread_case("x", false), "borrow check runs");
     assert!(!moved.is_empty(), "winning moved field `a.x` must be rejected on reuse");
 
     // POSITIVE: when explicit `x: mk_nc()` also overrides `a.x`, `a.x` is not moved either.
-    let explicit_override = run_multi_spread_case("x", true).expect("borrow check runs");
+    let explicit_override = crate::must_ok(run_multi_spread_case("x", true), "borrow check runs");
     assert!(
         explicit_override.is_empty(),
         "explicit field override `x: mk_nc()` must leave `a.x` unmoved: {explicit_override:?}"
@@ -180,9 +180,10 @@ fn multi_spread_preserves_lifetimes_when_spread_order_differs_from_canonical_fie
         schemas.sort_by_key(|&(id, _)| id);
         view.record_expr_schemas = &schemas;
 
-        let diags = run(&fx, &view, &MoveWorld { non_copy: ItemKey(9999) }, &decls, Plant::None)
-            .expect("borrow check runs")
-            .lines;
+        let diags = crate::must_ok(
+            run(&fx, &view, &MoveWorld { non_copy: ItemKey(9999) }, &decls, Plant::None),
+            "borrow check runs",
+        ).lines;
         assert!(
             !diags.is_empty(),
             "returning multi-spread `.{{ ..local_a, ..b }}` with a borrowed local in reversed field `z` must fail borrowck"
@@ -210,9 +211,10 @@ fn multi_spread_preserves_lifetimes_when_spread_order_differs_from_canonical_fie
         let schemas = [(rec, blaze_typeck::zir::MULTI_SPREAD_RECORD_SCHEMA)];
         view.record_expr_schemas = &schemas;
 
-        let diags = run(&fx, &view, &MoveWorld { non_copy: ItemKey(9999) }, &decls, Plant::None)
-            .expect("borrow check runs")
-            .lines;
+        let diags = crate::must_ok(
+            run(&fx, &view, &MoveWorld { non_copy: ItemKey(9999) }, &decls, Plant::None),
+            "borrow check runs",
+        ).lines;
         assert!(diags.is_empty(), "returning multi-spread with input lifetime `'0` must pass: {diags:?}");
     }
 }

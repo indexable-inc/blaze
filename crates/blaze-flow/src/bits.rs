@@ -1400,7 +1400,7 @@ mod tests {
         b.goto(bb1, Span::default());
         b.start(bb1);
         b.ret(Span::default());
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
 
         for sparse in [false, true] {
             let mut bits = if sparse {
@@ -1480,7 +1480,7 @@ mod tests {
                 b.ret(Span::default());
             }
         }
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
 
         let before = arena.used();
         let mut bits = BlockBits::new_in(&flow, N_COLS, alloc);

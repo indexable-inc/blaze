@@ -115,7 +115,7 @@ fn send_findings(inner: fn(&mut Bb) -> ExprId) -> (usize, vec::Vec<DiagCode>) {
         Ok(l) => l,
         Err(r) => panic!("lower_async refused: {r:?}"),
     };
-    let mut out = c.types.fork_in(alloc).expect("fork the record's table");
+    let mut out = crate::must_ok(c.types.fork_in(alloc), "fork the record's table");
     let exact = match interior(&lowered, &c, block, &mut out, alloc) {
         Ok(t) => t,
         Err(r) => panic!("interior refused: {r:?}"),

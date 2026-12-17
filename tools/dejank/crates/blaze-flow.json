@@ -102,6 +102,28 @@
         "crates/blaze-flow/src/suspend.rs",
         "crates/blaze-flow/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H502",
+      "severity": "P1",
+      "summary": "Removed all 296 unwrap, expect, unwrap_err and expect_err calls in scope. Found 0 macro_rules! definitions in scope.",
+      "mechanism": "Test helpers match Option and Result and preserve caller locations and failure details. The public soundness oracle handles fixture construction and formatting failures explicitly. HC12 owns crates/blaze-borrow/src/lower/linear.rs, which was excluded and untouched. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-flow/src/bits.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/dst_tests.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/lib.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/loans/components.rs",
+        "crates/blaze-flow/src/loans/solver_tests.rs",
+        "crates/blaze-flow/src/place_mark_tests.rs",
+        "crates/blaze-flow/src/semiring.rs",
+        "crates/blaze-flow/src/soundness_oracle.rs",
+        "crates/blaze-flow/src/suspend_tests.rs",
+        "crates/blaze-flow/src/tests.rs",
+        "crates/blaze-flow/src/view_borrows.rs"
+      ]
     }
   ],
   "open": [],

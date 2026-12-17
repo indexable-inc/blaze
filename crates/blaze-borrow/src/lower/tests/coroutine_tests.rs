@@ -201,7 +201,9 @@ fn checked(fx: &Fx, b: &Bb, owner: ItemKey, root: ExprId) -> Checked<'static> {
 /// The type of the record whose node is `Adt(adt, ..)` (each fixture has one instance).
 fn adt_ty(c: &Checked<'_>, adt: ItemKey) -> Option<PTy> {
     let view = c.types.view();
-    view.nodes().position(|n| matches!(*n, PNode::Adt(k, _) if k == adt)).map(|i| PTy(u32::try_from(i).unwrap()))
+    view.nodes()
+        .position(|n| matches!(*n, PNode::Adt(k, _) if k == adt))
+        .map(|i| PTy(crate::must_ok(u32::try_from(i), "type index fits u32")))
 }
 
 /// `fn owner() { spawn(async { inner }); }`: the fixture, its record, the block, the facts.
@@ -248,10 +250,10 @@ fn lowered(k: &Case) -> LoweredAsync<Alloc<'static>> {
 /// The interior's elements, under `plant`.
 fn interior_of(k: &Case, plant: InteriorPlant) -> vec::Vec<PTy> {
     let l = lowered(k);
-    let mut out = k.c.types.fork_in(blaze_own::testing::heap().alloc()).expect("fork");
-    let t = interior_planted(&l, &k.c, k.block, &mut out, plant, blaze_own::testing::heap().alloc()).expect("interior");
+    let mut out = crate::must_ok(k.c.types.fork_in(blaze_own::testing::heap().alloc()), "fork");
+    let t = crate::must_ok(interior_planted(&l, &k.c, k.block, &mut out, plant, blaze_own::testing::heap().alloc()), "interior");
     match out.view().node(t) {
-        Ok(PNode::Tuple(list)) => out.view().list(list).expect("list").to_vec(),
+        Ok(PNode::Tuple(list)) => crate::must_ok(out.view().list(list), "list").to_vec(),
         other => panic!("the interior is a tuple, got {other:?}"),
     }
 }
@@ -277,11 +279,11 @@ fn uninitialized_super_let_ends_before_the_next_statement() {
     let mut view = k.b.view(k.it.owner, k.block);
     view.super_lets = &[blaze_typeck::StmtId(0)];
     let with = WithRegions { base: &k.facts, regions: &k.regions };
-    let l = lower_async_checked(&view, &k.c, k.block, &with, alloc()).expect("super let");
-    let end = l.flow.stmts.iter().position(|row| {
+    let l = crate::must_ok(lower_async_checked(&view, &k.c, k.block, &with, alloc()), "super let");
+    let end = crate::must_some(l.flow.stmts.iter().position(|row| {
         matches!(row.kind, StmtKind::StorageDead(local) if matches!(l.identity[local.index()], Identity::Binding(_)))
-    }).expect("binding storage ends");
-    let suspend = l.flow.stmts.iter().position(|row| matches!(row.kind, StmtKind::Suspend { .. })).expect("await");
+    }), "binding storage ends");
+    let suspend = crate::must_some(l.flow.stmts.iter().position(|row| matches!(row.kind, StmtKind::Suspend { .. })), "await");
     assert!(end < suspend);
 }
 
@@ -319,7 +321,7 @@ fn cancellation_shares_one_block_per_binding_delta() {
             let mut block = cancel;
             let mut remaining = l.flow.blocks.len();
             loop {
-                remaining = remaining.checked_sub(1).expect("acyclic cancellation path");
+                remaining = crate::must_some(remaining.checked_sub(1), "acyclic cancellation path");
                 let ops = l.flow.blocks[block.index()];
                 for stmt in &l.flow.stmts[crate::index32(ops.start)..crate::index32(ops.end)] {
                     if let StmtKind::StorageDead(local) = stmt.kind {
@@ -405,7 +407,7 @@ fn live_across(b: &mut Bb) -> ExprId {
 fn a_borrow_held_across_an_await_is_accepted() {
     let k = case(borrow_across);
     let l = lowered(&k);
-    let rec = check(&l.flow, blaze_own::testing::heap().alloc()).expect("bounded");
+    let rec = crate::must_ok(check(&l.flow, blaze_own::testing::heap().alloc()), "bounded");
     let mut found: vec::Vec<String> = vec::Vec::new();
     for m in rec.moves.iter() {
         found.push(format!("move {:?} at {:?}", m.kind, m.at));
@@ -440,7 +442,7 @@ fn a_moved_local_is_not_in_the_interior() {
     assert!(rc.is_some(), "the record names Rc<i32>");
     let got = interior_of(&k, InteriorPlant::None);
     assert_eq!(rc_not_in(&got, rc), Ok(()));
-    assert_eq!(got, vec![adt_ty(&k.c, k.it.ready).expect("Ready")], "the interior is the awaited future alone");
+    assert_eq!(got, vec![crate::must_some(adt_ty(&k.c, k.it.ready), "Ready")], "the interior is the awaited future alone");
     std::println!("interior without the moved Rc: ok");
     let planted = interior_of(&k, InteriorPlant::EveryLocal);
     match rc_not_in(&planted, rc) {
@@ -459,8 +461,8 @@ fn a_moved_local_is_not_in_the_interior() {
 #[test]
 fn a_local_live_across_the_await_is_in_the_interior() {
     let k = case(live_across);
-    let rc = adt_ty(&k.c, k.it.rc).expect("the record names Rc<i32>");
-    let ready = adt_ty(&k.c, k.it.ready).expect("Ready");
+    let rc = crate::must_some(adt_ty(&k.c, k.it.rc), "the record names Rc<i32>");
+    let ready = crate::must_some(adt_ty(&k.c, k.it.ready), "Ready");
     let got = interior_of(&k, InteriorPlant::None);
     let mut want = vec![rc, ready];
     want.sort_unstable();

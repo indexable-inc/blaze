@@ -354,7 +354,9 @@ impl<'t> Tokens<'t> {
     /// `SyntaxKind` or an invalid edition. Checks all fields in one pass.
     #[inline]
     pub fn new(words: &'t [u32], fragments: bool) -> Tokens<'t> {
-        let tokens = words.len().checked_sub(PAD).expect("the parser's words end in 4 EOF words");
+        let Some(tokens) = words.len().checked_sub(PAD) else {
+            panic!("the parser's words end in 4 EOF words");
+        };
         assert!(
             words[tokens..].iter().all(|&word| word == EOF_WORD),
             "the parser's words end in 4 EOF words"
@@ -614,12 +616,18 @@ mod tests {
     impl Unpadded {
         fn kind(&self, i: usize) -> SyntaxKind {
             self.0.get(i).map_or(SyntaxKind::EOF, |&w| {
-                SyntaxKind::from(u16::try_from(w & KIND_MASK).unwrap())
+                let Ok(kind) = u16::try_from(w & KIND_MASK) else {
+                    panic!("masked kind exceeds u16");
+                };
+                SyntaxKind::from(kind)
             })
         }
         fn contextual_kind(&self, i: usize) -> SyntaxKind {
             self.0.get(i).map_or(SyntaxKind::EOF, |&w| {
-                SyntaxKind::from(u16::try_from((w >> CONTEXTUAL_SHIFT) & KIND_MASK).unwrap())
+                let Ok(kind) = u16::try_from((w >> CONTEXTUAL_SHIFT) & KIND_MASK) else {
+                    panic!("masked contextual kind exceeds u16");
+                };
+                SyntaxKind::from(kind)
             })
         }
         fn is_joint(&self, i: usize) -> bool {
@@ -644,8 +652,12 @@ mod tests {
                 let mut unpadded = Vec::new();
                 for i in 0..len {
                     let index = (i * 37 + len * 11 + round) % (usize::from(last) + 1);
-                    let raw = u16::try_from(index).unwrap();
-                    let edition = Edition::iter().nth(i % Edition::iter().count()).unwrap();
+                    let Ok(raw) = u16::try_from(index) else {
+                        panic!("syntax kind index {index} exceeds u16");
+                    };
+                    let Some(edition) = Edition::iter().nth(i % Edition::iter().count()) else {
+                        panic!("missing edition for token {i}");
+                    };
                     let mut w = if i % 4 == 0 {
                         let contextual = SyntaxKind::from(last - raw);
                         input.push_ident(contextual, edition);
@@ -762,7 +774,9 @@ mod tests {
     fn words_copied_from_a_slice_read_as_they_did() {
         let mut source = Input::with_capacity(0);
         for i in 0..50usize {
-            let raw = u16::try_from(i % (SyntaxKind::__LAST.index() + 1)).unwrap();
+            let Ok(raw) = u16::try_from(i % (SyntaxKind::__LAST.index() + 1)) else {
+                panic!("syntax kind index exceeds u16");
+            };
             source.push(SyntaxKind::from(raw), Edition::CURRENT);
             if i % 3 == 0 {
                 assert_eq!(source.was_joint(), Ok(()));
