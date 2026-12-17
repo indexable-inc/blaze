@@ -26,7 +26,9 @@
 //!   field, and a pattern that binds or tests a union field (`let U { f } = u`) reads it, where
 //!   `U { f: _ }` does not.
 //!
-//! In an `unsafe fn`'s body outside any `unsafe` block, an operation is allowed; from edition
+//! A scoped block or function grants only its listed hazards. An inner unsafe scope replaces
+//! the outer grant. In an `unsafe fn`'s body outside any `unsafe` block, an authorized operation
+//! is allowed. From edition
 //! 2024 it is the `unsafe-op-in-unsafe-fn` lint's finding (rustc's `unsafe_op_in_unsafe_fn`,
 //! warn by default there), a [`TypedFinding`] with no level (rule 81); before 2024 that lint is
 //! allowed by default, so nothing is filed.
@@ -43,11 +45,13 @@
 
 use blaze_own::{Alloc, cap::Vec};
 use blaze_ty::unsafe_cap::UnsafeCapSet;
+use blaze_zir::UnsafeHazards;
+use edition::{UnsafeHazard, UnsafeHazardSet};
 
 use crate::body::{BodyView, Expr, Pat, Stmt, UnOp};
 use crate::diag::{About, At, DiagCode, UnsafeOp};
 use crate::error::{CheckError, Limit, Malformed, Stop, table_alloc};
-use crate::ids::{Edition, ExprId, ItemKey, Mutbl, PatId, Range, Safety};
+use crate::ids::{Abi, Edition, ExprId, ItemKey, Mutbl, Name, PatId, Range, Safety};
 use crate::machine::Machine;
 use crate::rules::args_inline::TypedFinding;
 use crate::rules::target_feature::Gate;
@@ -257,6 +261,20 @@ impl Undecided {
 }
 
 impl UnsafeOp {
+    /// The source language distinguishes union reads from transmutes. The legacy capability
+    /// table below deliberately groups them together, so its bits cannot represent this check.
+    fn required_hazards(self) -> UnsafeHazardSet {
+        UnsafeHazardSet::singleton(match self {
+            Self::RawDeref => UnsafeHazard::Ptr,
+            // Reifying an item into an unsafe fn pointer erases its hazard contract.
+            Self::Call(None) => return UnsafeHazardSet::ALL,
+            Self::Call(Some(_)) | Self::ExternStatic(_) => UnsafeHazard::Ffi,
+            Self::MutStatic(_) => UnsafeHazard::Sync,
+            Self::UnionField => UnsafeHazard::UnionField,
+            Self::InlineAsm | Self::TargetFeatureCall(_) => UnsafeHazard::InlineAsm,
+        })
+    }
+
     /// Least-privilege [`UnsafeCapSet`] required to perform this unsafe operation inside a scoped
     /// `unsafe(caps) { ... }` block (`blaze_ty::unsafe_cap`).
     ///
@@ -265,10 +283,8 @@ impl UnsafeOp {
     #[inline]
     pub const fn required_cap(&self) -> UnsafeCapSet {
         match *self {
-            // Unannotated `unsafe fn` calls / `unsafe fn` pointers require `FFI` by default;
-            // callees carrying explicit capability-split contracts override this via
-            // `ScopedUnsafeOp::explicit_caps`.
-            UnsafeOp::Call(_) => UnsafeCapSet::FFI,
+            UnsafeOp::Call(None) => UnsafeCapSet::ALL,
+            UnsafeOp::Call(Some(_)) => UnsafeCapSet::FFI,
             // Calling a `#[target_feature]` fn requires machine ISA assumptions (`ASM`).
             UnsafeOp::TargetFeatureCall(_) => UnsafeCapSet::ASM,
             // Dereferencing a raw pointer `*p` requires `RAW_PTR`.
@@ -299,14 +315,23 @@ const MOST_PEELS: u32 = 256;
 enum Ctx {
     /// Nothing: an operation here is E0133.
     Safe,
-    /// The body of an `unsafe fn`, and no `unsafe` block: an operation here is allowed, and from
-    /// edition 2024 it is the `unsafe_op_in_unsafe_fn` lint's finding (the Edition Guide,
+    /// The body of an `unsafe fn`, and no `unsafe` block. From edition 2024 an authorized
+    /// operation here is the `unsafe_op_in_unsafe_fn` lint's finding (the Edition Guide,
     /// "unsafe_op_in_unsafe_fn warning": "the body of an unsafe function is no longer treated
     /// as an unsafe block"); before 2024 that lint is allowed by default and nothing is filed.
-    UnsafeFn,
-    /// An `unsafe` block carrying its granted least-privilege [`UnsafeCapSet`]
-    /// (`UnsafeCapSet::ALL` for legacy unconstrained `unsafe { ... }`).
-    Block(UnsafeCapSet),
+    UnsafeFn(UnsafeHazardSet),
+    Block(UnsafeHazardSet),
+}
+
+impl Ctx {
+    /// A grant can be skipped only when there is no 2024 lint to record either.
+    fn skips(self, edition: Edition, required: UnsafeHazardSet) -> bool {
+        match self {
+            Self::Safe => false,
+            Self::UnsafeFn(set) => edition < Edition::E2024 && required.is_subset_of(set),
+            Self::Block(set) => required.is_subset_of(set),
+        }
+    }
 }
 
 /// One expression to visit: what covers it, and whether it is the place the left side of `=`
@@ -319,6 +344,26 @@ struct Visit {
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    fn unsafe_grant(&mut self, hazards: UnsafeHazards, at: At, forbid: bool) -> UnsafeHazardSet {
+        let about = if forbid {
+            let owner = matches!(at, At::Body).then_some(self.body.owner);
+            About::Unsafe(UnsafeOp::Call(owner))
+        } else {
+            match hazards {
+                UnsafeHazards::Unscoped => return UnsafeHazardSet::ALL,
+                UnsafeHazards::Scoped(set) if self.body.package_edition().allows_scoped_unsafe_hazards() => return set,
+                UnsafeHazards::Scoped(_) => About::Rule {
+                    rule: "unsafe.hazards", says: "this edition does not permit scoped unsafe hazards",
+                },
+                UnsafeHazards::Invalid => About::Rule {
+                    rule: "unsafe.hazards", says: "invalid unsafe hazard declaration",
+                },
+            }
+        };
+        self.diag(DiagCode::RequiresUnsafe, at, about);
+        UnsafeHazardSet::EMPTY
+    }
+
     /// The unsafety pass (the module doc), after the end sequence.
     pub(crate) fn unsafety(&mut self) -> Result<(), Stop> {
         self.unsafety_with_policy(UnsafePolicy::Allow, false)
@@ -339,15 +384,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // The owner's context: an `unsafe fn`'s body ("Unsafe functions"). A const, a static,
         // or a fn with no signature in the world is a safe context.
         let owner = match self.reads.fn_sig(body.owner)? {
+            // A default expression runs outside the unsafe function body.
+            Some(_) if body.types.param_default().is_some() => Ctx::Safe,
             Some(sig) if sig.header.safety == Safety::Unsafe => {
-                if forbid_unsafe {
-                    self.diag(DiagCode::RequiresUnsafe, At::Body, About::Unsafe(UnsafeOp::Call(Some(body.owner))));
-                    Ctx::Safe
-                } else {
-                    Ctx::UnsafeFn
-                }
+                // A copied body can omit signature syntax. Neither source may widen
+                // the other's grant, including when one declaration is invalid.
+                let hazards = match (body.fn_hazards(), self.reads.fn_unsafe_hazards(body.owner)?) {
+                    (Some(UnsafeHazards::Invalid), _) | (_, Some(UnsafeHazards::Invalid)) =>
+                        UnsafeHazards::Invalid,
+                    (Some(UnsafeHazards::Scoped(a)), Some(UnsafeHazards::Scoped(b))) =>
+                        UnsafeHazards::Scoped(a.intersection(b)),
+                    (Some(UnsafeHazards::Scoped(set)), _) | (_, Some(UnsafeHazards::Scoped(set))) =>
+                        UnsafeHazards::Scoped(set),
+                    (None | Some(UnsafeHazards::Unscoped), None | Some(UnsafeHazards::Unscoped)) =>
+                        UnsafeHazards::Unscoped,
+                };
+                Ctx::UnsafeFn(self.unsafe_grant(hazards, At::Body, forbid_unsafe))
             }
-            Some(_) | None => Ctx::Safe,
+            Some(_) | None => {
+                if body.fn_hazards().is_some() {
+                    self.diag(DiagCode::RequiresUnsafe, At::Body, About::Rule {
+                        rule: "unsafe.hazards", says: "unsafe hazards require an unsafe function signature",
+                    });
+                }
+                Ctx::Safe
+            }
         };
         // The settled facts, each sorted by expression for a binary search.
         let mut union_fields = crate::scratch_vec::<ExprId>(alloc);
@@ -384,17 +445,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // frame column's (rule 18), past which the body is malformed.
             remaining = remaining.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
             let x = body.expr(e)?;
-            let ctx = if body.is_unsafe_block(e) {
-                if forbid_unsafe {
-                    self.diag(DiagCode::RequiresUnsafe, At::Expr(e), About::Unsafe(UnsafeOp::Call(None)));
-                    Ctx::Safe
-                } else {
-                    Ctx::Block(UnsafeCapSet::ALL)
-                }
+            let ctx = if let Some(hazards) = body.block_hazards(e) {
+                Ctx::Block(self.unsafe_grant(hazards, At::Expr(e), forbid_unsafe))
             } else {
                 ctx
             };
-            let open = ctx != Ctx::Block(UnsafeCapSet::ALL);
+            let open = !ctx.skips(body.edition, UnsafeHazardSet::ALL);
             let raw = raw_places.binary_search(&e).is_ok();
             match x {
                 Expr::Call { callee, .. } => match self.last_callee(e) {
@@ -431,17 +487,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Expr::Path(_) if open && !raw => {
                     if let Ok(i) = statics.binary_search_by_key(&e, |s| s.0) {
                         let &(_, k, m) = statics.get(i).ok_or(CheckError::Malformed(Malformed::Expr(e)))?;
-                        let op = if m == Mutbl::Mut {
-                            Some(UnsafeOp::MutStatic(k))
-                        } else if self.reads.fn_sig(k)?.is_some_and(|s| s.header.safety == Safety::Unsafe) {
-                            // A static of an `extern` block not written `safe`: its head's
-                            // header is `unsafe` (front2 foreign_head.rs).
-                            Some(UnsafeOp::ExternStatic(k))
-                        } else {
-                            None
-                        };
-                        if let Some(op) = op {
-                            self.refuse(ctx, At::Expr(e), op)?;
+                        // A foreign header and mutable storage impose independent obligations.
+                        let mut required = UnsafeHazardSet::EMPTY;
+                        if m == Mutbl::Mut {
+                            required = required.insert(UnsafeHazard::Sync);
+                        }
+                        if self.reads.fn_sig(k)?.is_some_and(|s| {
+                            s.header.safety == Safety::Unsafe || (m == Mutbl::Mut && s.header.abi != Abi::Rust)
+                        }) {
+                            required = required.insert(UnsafeHazard::Ffi);
+                        }
+                        if !required.is_empty() {
+                            let op = if required.contains(UnsafeHazard::Ffi) {
+                                UnsafeOp::ExternStatic(k)
+                            } else {
+                                UnsafeOp::MutStatic(k)
+                            };
+                            self.check_hazards(ctx, At::Expr(e), op, required)?;
                         }
                     }
                 }
@@ -526,23 +588,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
-    /// The operation `op` at `at`, met in `ctx`: E0133 in a safe context or in a scoped
-    /// `unsafe(caps)` block that lacks `op.required_cap()`; in an `unsafe fn`'s body from edition
+    /// The operation `op` at `at`, met in `ctx`: E0133 in a safe context or in an unsafe
+    /// scope that lacks the required hazard. In an `unsafe fn`'s body from edition
     /// 2024 the `unsafe-op-in-unsafe-fn` lint's finding (no level: rule 81), before 2024 nothing
     /// ([`Ctx::UnsafeFn`]).
     fn refuse(&mut self, ctx: Ctx, at: At, op: UnsafeOp) -> Result<(), Stop> {
+        self.check_hazards(ctx, at, op, op.required_hazards())
+    }
+
+    fn check_hazards(&mut self, ctx: Ctx, at: At, op: UnsafeOp, required: UnsafeHazardSet) -> Result<(), Stop> {
+        if ctx.skips(self.body.edition, required) {
+            return Ok(());
+        }
         match ctx {
-            Ctx::Safe => self.diag(DiagCode::RequiresUnsafe, at, About::Unsafe(op)),
-            Ctx::UnsafeFn if self.body.edition >= Edition::E2024 => {
+            Ctx::UnsafeFn(set) if required.is_subset_of(set) => {
                 let at = self.range_of(at);
                 self.typed_findings.try_push(TypedFinding::UnsafeOpInUnsafeFn { op, at }).map_err(|r| table_alloc(r.why))?;
             }
-            Ctx::UnsafeFn => {}
-            Ctx::Block(granted) => {
-                if !op.is_allowed_by(granted) {
-                    self.diag(DiagCode::RequiresUnsafe, at, About::Unsafe(op));
-                }
-            }
+            Ctx::Safe | Ctx::Block(_) | Ctx::UnsafeFn(_) =>
+                self.diag(DiagCode::RequiresUnsafe, at, About::Unsafe(op)),
         }
         Ok(())
     }
@@ -551,23 +615,39 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// fn in a body that enables none of its features, outside `unsafe`; [`Undecided`] when the
     /// body has features of its own and the outcome would be a finding.
     fn unsafe_call(&mut self, e: ExprId, k: ItemKey, ctx: Ctx) -> Result<(), Stop> {
-        // Before 2024 nothing in an `unsafe fn`'s body is filed ([`Ctx::UnsafeFn`]).
-        let files = match ctx {
-            Ctx::Safe => true,
-            Ctx::UnsafeFn => self.body.edition >= Edition::E2024,
-            Ctx::Block(granted) => !granted.contains(UnsafeCapSet::ALL),
-        };
-        if !files {
+        if ctx.skips(self.body.edition, UnsafeHazardSet::ALL) {
             return Ok(());
         }
-        let Some(sig) = self.reads.fn_sig(k)? else { return Ok(()) };
+        let (sig, intrinsic) = self.reads.fn_sig_and_intrinsic(k)?;
+        let Some(sig) = sig else { return Ok(()) };
         let attrs = self.reads.attrs(k)?;
         if sig.header.safety == Safety::Unsafe {
             if attrs.0 & crate::world::TypeAttrs::DEPRECATED_SAFE_2024 != 0 && self.body.edition < Edition::E2024 {
                 return Ok(());
             }
-            self.refuse(ctx, At::Expr(e), UnsafeOp::Call(Some(k)))?;
-            return Ok(());
+            let op = UnsafeOp::Call(Some(k));
+            let is_intrinsic = attrs.0 & crate::world::TypeAttrs::INTRINSIC != 0;
+            let declared = match self.reads.fn_unsafe_hazards(k)? {
+                Some(UnsafeHazards::Scoped(set)) if sig.header.abi != Abi::Rust =>
+                    set.insert(UnsafeHazard::Ffi),
+                Some(UnsafeHazards::Scoped(set)) => set,
+                Some(UnsafeHazards::Invalid) => UnsafeHazardSet::ALL,
+                Some(UnsafeHazards::Unscoped) | None if is_intrinsic => UnsafeHazardSet::EMPTY,
+                Some(UnsafeHazards::Unscoped) | None => op.required_hazards(),
+            };
+            if !is_intrinsic {
+                return self.check_hazards(ctx, At::Expr(e), op, declared);
+            }
+            // Missing or unclassified intrinsics remain available under plain unsafe.
+            // Never let an alias (e.g. transmute renamed slice_get_unchecked) select a grant.
+            let required = match intrinsic {
+                Some(name) if name == Name::of("transmute") || name == Name::of("transmute_unchecked") =>
+                    UnsafeHazardSet::singleton(UnsafeHazard::Transmute),
+                Some(name) if name == Name::of("slice_get_unchecked") =>
+                    UnsafeHazardSet::singleton(UnsafeHazard::Bounds),
+                Some(_) | None => UnsafeHazardSet::ALL,
+            };
+            return self.check_hazards(ctx, At::Expr(e), op, declared.union(required));
         }
         match self.feature_gate(attrs, sig.header.safety)? {
             Gate::Open => {}
@@ -614,9 +694,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// pattern of a union struct pattern that is not `_` ("Unions", "Pattern matching on
     /// unions").
     fn union_pats(&mut self, p: PatId, ctx: Ctx, stack: &mut Vec<PatId>) -> Result<(), Stop> {
-        if matches!(ctx, Ctx::Block(granted) if UnsafeOp::UnionField.is_allowed_by(granted))
-            || (ctx == Ctx::UnsafeFn && self.body.edition < Edition::E2024)
-        {
+        if ctx.skips(self.body.edition, UnsafeHazardSet::singleton(UnsafeHazard::UnionField)) {
             return Ok(());
         }
         let body = self.body;
@@ -691,11 +769,206 @@ mod tests {
     use crate::ids::ItemKey;
 
     #[test]
+    fn foreign_mutable_static_requires_both_ffi_and_sync() -> Result<(), crate::CheckError> {
+        use blaze_ty::effect_ty::EffectRow;
+        use blaze_zir::UnsafeHazards;
+        use edition::{BlazeEdition, UnsafeHazard, UnsafeHazardSet};
+        use crate::diag::{DiagCode, Node};
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::{Abi, Edition, FnPtrHeader, Mutbl, Safety};
+        use crate::world::Def;
+        use crate::{CheckError, InferCtx, Malformed, Needs, Outcome, check};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let unit = world.unit();
+        let owner = world.func("test", 0, &[], unit, [].into());
+        world.set_effect_row(owner, EffectRow::PURE);
+        let item = world.func("foreign_header", 0, &[], unit, [].into());
+        world.set_header(item, FnPtrHeader { abi: Abi::C, safety: Safety::Unsafe, ..FnPtrHeader::RUST });
+        world.use_path("STATIC", Def::Static(item, Mutbl::Mut));
+        world.finish();
+
+        let mut body = Bb::new();
+        body.body_edition(Edition::E2024);
+        body.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let access = body.path(&["STATIC"]);
+        body.clear_unsafe_blocks();
+        let root = body.block(&[], Some(access));
+        let sync = UnsafeHazardSet::singleton(UnsafeHazard::Sync);
+        let ffi = UnsafeHazardSet::singleton(UnsafeHazard::Ffi);
+        for (grant, reject) in [
+            (UnsafeHazards::Scoped(sync), true),
+            (UnsafeHazards::Scoped(ffi), true),
+            (UnsafeHazards::Scoped(sync.union(ffi)), false),
+            (UnsafeHazards::Unscoped, false),
+        ] {
+            let blocks = [(root, grant)];
+            let mut view = body.view(owner, root);
+            view.types = view.types.with_hazards(&blocks, None);
+            let mut cx = InferCtx::analysis_in(alloc);
+            let Outcome::Done(checked) = check(&view, &world, &mut cx, &Needs::new_in(alloc), alloc)? else {
+                return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+            };
+            assert_eq!(checked.diags.len(), usize::from(reject), "{grant:?}: {:?}", checked.diags);
+            assert_eq!(checked.diags.iter().any(|d| {
+                d.code == DiagCode::RequiresUnsafe && d.node == Some(Node::Expr(access))
+            }), reject);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_blocks_check_raw_deref_and_unsafe_calls() -> Result<(), crate::CheckError> {
+        use blaze_ty::effect_ty::EffectRow;
+        use blaze_zir::UnsafeHazards;
+        use edition::{BlazeEdition, UnsafeHazard, UnsafeHazardSet};
+        use crate::body::{Expr, UnOp};
+        use crate::diag::{DiagCode, Node};
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::{Abi, Edition, FnPtrHeader, Mutbl, Safety};
+        use crate::portable::PNode;
+        use crate::world::TypeAttrs;
+        use crate::{CheckError, InferCtx, Malformed, Needs, Outcome, check};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let unit = world.unit();
+        let ptr = world.ty(PNode::Ptr(Mutbl::Not, unit));
+        let owner = world.func("test", 0, &[ptr], unit, [].into());
+        world.set_effect_row(owner, EffectRow::PURE);
+        let unsafe_owner = world.func("unsafe_test", 0, &[ptr], unit, [].into());
+        world.set_header(unsafe_owner, FnPtrHeader { safety: Safety::Unsafe, ..FnPtrHeader::RUST });
+        world.set_effect_row(unsafe_owner, EffectRow::PURE);
+        let scoped = |h| UnsafeHazards::Scoped(UnsafeHazardSet::singleton(h));
+        for name in ["ffi_fn", "ptr_fn", "foreign_ptr", "transmute", "slice_get_unchecked"] {
+            let item = world.func(name, 0, &[], unit, [].into());
+            let abi = if name == "foreign_ptr" { Abi::C } else { Abi::Rust };
+            world.set_header(item, FnPtrHeader { abi, safety: Safety::Unsafe, ..FnPtrHeader::RUST });
+            world.set_effect_row(item, EffectRow::PURE);
+            if name == "ptr_fn" || name == "foreign_ptr" {
+                world.unsafe_hazards.insert(item, scoped(UnsafeHazard::Ptr));
+            } else if name != "ffi_fn" {
+                world.set_attrs(item, TypeAttrs(TypeAttrs::INTRINSIC));
+            }
+        }
+        world.finish();
+        let bounds = scoped(UnsafeHazard::Bounds);
+        let both = UnsafeHazardSet::singleton(UnsafeHazard::Ptr).insert(UnsafeHazard::Ffi);
+        for (grant, name, reject_ptr, reject_call) in [
+            (scoped(UnsafeHazard::Ffi), "foreign_ptr", true, true),
+            (scoped(UnsafeHazard::Ptr), "foreign_ptr", false, true),
+            (UnsafeHazards::Scoped(both), "foreign_ptr", false, false),
+            (scoped(UnsafeHazard::Ptr), "ptr_fn", false, false),
+            (bounds, "ptr_fn", true, true),
+            (bounds, "ffi_fn", true, true),
+            (scoped(UnsafeHazard::Ptr), "ffi_fn", false, true),
+            (scoped(UnsafeHazard::Ffi), "ffi_fn", true, false),
+            (UnsafeHazards::Unscoped, "ffi_fn", false, false),
+            (UnsafeHazards::Invalid, "ffi_fn", true, true),
+            (bounds, "transmute", true, true),
+            (bounds, "slice_get_unchecked", true, false),
+            (scoped(UnsafeHazard::Transmute), "transmute", true, false),
+        ] {
+            let mut body = Bb::new();
+            body.body_edition(Edition::E2024);
+            body.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+            let p = body.param("ptr");
+            let operand = body.local(p);
+            let deref = body.e(Expr::Unary { op: UnOp::Deref, operand });
+            let stmt = body.semi(deref);
+            let callee = body.path(&[name]);
+            let call = body.call(callee, &[]);
+            body.clear_unsafe_blocks();
+            let root = body.block(&[stmt], Some(call));
+            let blocks = [(root, grant)];
+            for item in [owner, unsafe_owner] {
+                let mut view = body.view(item, root);
+                if item == unsafe_owner {
+                    view.unsafe_blocks = &[];
+                    view.types = view.types.with_hazards(&[], Some(grant));
+                } else {
+                    view.types = view.types.with_hazards(&blocks, None);
+                }
+                let mut cx = InferCtx::analysis_in(alloc);
+                let result = check(&view, &world, &mut cx, &Needs::new_in(alloc), alloc)?;
+                let Outcome::Done(checked) = result else {
+                    return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+                };
+                let rejected = |expr| checked.diags.iter().any(|d| {
+                    d.code == DiagCode::RequiresUnsafe && d.node == Some(Node::Expr(expr))
+                });
+                assert_eq!(rejected(deref), reject_ptr, "{grant:?} {name}: {:?}", checked.diags);
+                assert_eq!(rejected(call), reject_call, "{grant:?} {name}: {:?}", checked.diags);
+                assert_eq!(rejected(root), item == owner && grant == UnsafeHazards::Invalid);
+                assert_eq!(checked.diags.len(), usize::from(reject_ptr) + usize::from(reject_call)
+                    + usize::from(grant == UnsafeHazards::Invalid), "{:?}", checked.diags);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn owner_grants_intersect_and_pointer_calls_require_all_hazards() -> Result<(), crate::CheckError> {
+        use blaze_ty::effect_ty::{EffectRow, EffectRowSet};
+        use blaze_zir::UnsafeHazards;
+        use edition::{BlazeEdition, UnsafeHazard, UnsafeHazardSet};
+        use crate::diag::{DiagCode, Node};
+        use crate::fixture::{Bb, Fx};
+        use crate::ids::{Edition, FnPtrHeader, Safety};
+        use crate::portable::PNode;
+        use crate::{CheckError, InferCtx, Malformed, Needs, Outcome, check};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let unit = world.unit();
+        let io = world.list(&[unit]);
+        let header = FnPtrHeader { safety: Safety::Unsafe, ..FnPtrHeader::RUST };
+        let ptr = world.ty(PNode::FnPtr(io, header));
+        let scoped = world.func("scoped", 0, &[ptr], unit, [].into());
+        let plain = world.func("plain", 0, &[ptr], unit, [].into());
+        for owner in [scoped, plain] {
+            world.set_header(owner, header);
+            world.set_effect_row(owner, EffectRow::PURE);
+            let slot = (blaze_ty::CallableCapture::None, EffectRowSet::PURE);
+            world.param_callables.insert(owner, std::vec![Some(slot)]);
+        }
+        let ffi = UnsafeHazards::Scoped(UnsafeHazardSet::singleton(UnsafeHazard::Ffi));
+        world.unsafe_hazards.insert(scoped, ffi);
+        world.finish();
+        let mut body = Bb::new();
+        body.body_edition(Edition::E2024);
+        body.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+        let param = body.param("callback");
+        let callee = body.local(param);
+        let call = body.call(callee, &[]);
+        body.clear_unsafe_blocks();
+        for (owner, written, reject) in [
+            (scoped, None, true),
+            (scoped, Some(UnsafeHazards::Unscoped), true),
+            (plain, Some(ffi), true),
+            (plain, None, false),
+        ] {
+            let mut view = body.view(owner, call);
+            view.types = view.types.with_hazards(&[], written);
+            let mut cx = InferCtx::analysis_in(alloc);
+            let Outcome::Done(checked) = check(&view, &world, &mut cx, &Needs::new_in(alloc), alloc)? else {
+                return Err(CheckError::Malformed(Malformed::HoleInAnswer));
+            };
+            assert_eq!(checked.diags.len(), usize::from(reject), "{:?}", checked.diags);
+            assert_eq!(checked.diags.iter().any(|d| {
+                d.code == DiagCode::RequiresUnsafe && d.node == Some(Node::Expr(call))
+            }), reject);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unsafe_op_maps_to_least_privilege_capabilities() {
         let item = ItemKey(0xDEAD_BEEF);
 
         assert_eq!(UnsafeOp::Call(Some(item)).required_cap(), UnsafeCapSet::FFI);
-        assert_eq!(UnsafeOp::Call(None).required_cap(), UnsafeCapSet::FFI);
+        assert_eq!(UnsafeOp::Call(None).required_cap(), UnsafeCapSet::ALL);
         assert_eq!(UnsafeOp::TargetFeatureCall(item).required_cap(), UnsafeCapSet::ASM);
         assert_eq!(UnsafeOp::RawDeref.required_cap(), UnsafeCapSet::RAW_PTR);
         assert_eq!(UnsafeOp::MutStatic(item).required_cap(), UnsafeCapSet::STATIC_MUT);

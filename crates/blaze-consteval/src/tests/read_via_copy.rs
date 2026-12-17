@@ -17,8 +17,8 @@ use crate::{Intrinsic, Refusal};
 #[test]
 fn relocations_follow_the_target_pointer_width() -> Result<(), Refusal<'static>> {
     use crate::mem::{Memory, Origin, Pointer, Scalar};
-    let mut mem = Memory::new_in(8, blaze_own::testing::heap().alloc());
-    mem.ptr_bytes = 4;
+    let layout = crate::TargetLayout::new(crate::PtrBytes::B4);
+    let mut mem = Memory::new_for_layout_in(8, layout, blaze_own::testing::heap().alloc());
     let id = mem.allocate(8, 2, true, Origin::Local)?;
     let p = Pointer { alloc: id, offset: 0 };
     let ptr = Scalar::Ptr(p.at(7));

@@ -97,6 +97,25 @@ enum Side {
 }
 
 impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
+    /// Join an open site only when one arm already admits every value of the other.
+    /// A fixed integer target uses expression coercion instead, since a literal
+    /// can belong to a refinement even when its full type does not.
+    /// For equal-width pointer and fixed integers, prefer the pointer type
+    /// independently of which arm appeared first.
+    pub(crate) fn integer_lub(&mut self, merged: Ty, ty: Ty) -> Option<Ty> {
+        if merged == ty || !self.body.package_edition().allows_pattern_widening() {
+            return None;
+        }
+        let pointer = matches!(self.view(ty),
+            TyView::Uint(crate::UintTy::Usize) | TyView::Int(crate::IntTy::Isize));
+        let (first, second) = if pointer { (ty, merged) } else { (merged, ty) };
+        if self.integer_widens(second, first) {
+            Some(first)
+        } else {
+            self.integer_widens(first, second).then_some(second)
+        }
+    }
+
     /// The fn-item case of the lub of `merged` (the site's type so far) and `ty` (source `e`'s
     /// type) at site `site`; the module doc says the order.
     pub(crate) fn fn_lub(&mut self, site: u32, e: ExprId, merged: Ty, ty: Ty) -> Result<FnLub, Stop> {
@@ -456,6 +475,92 @@ mod tests {
     use crate::ids::{ExprId, FnPtrHeader, ItemKey, Mutbl, UintTy};
     use crate::infer::InferCtx;
     use crate::portable::PNode;
+
+    #[test]
+    fn integer_coercion_and_join_use_the_target_and_every_range() -> Result<(), crate::error::Stop> {
+        use crate::machine::{Machine, Plant, Source};
+        use crate::ty::TyView;
+        use crate::world::Reads;
+        use blaze_air::checked_arith::TargetPtrBits;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let unit = fx.unit();
+        let owner = fx.func("join", 0, &[], unit, [].into());
+        use crate::pattern_domain::{BuiltinDomainKind, PatternDomainCheck, RefinedDomainTy};
+        use crate::tests::success;
+        let port = success(PatternDomainCheck::check_refinement_alias_predicate(
+            blaze_ty::pat_ty::IdxIntTy::U16,
+            RefinedDomainTy::new(BuiltinDomainKind::IntInterval, "1.."),
+            None, success(edition::PackageEdition::of_manifest("blaze-2026.11")),
+        )).lower(&mut fx.t)?;
+        fx.finish();
+        for edition in [None, Some(edition::BlazeEdition::Blaze2026_11)] {
+            let mut body = Bb::new();
+            body.blaze_edition(edition);
+            let arms = [body.int(None), body.int(None)];
+            let http = body.int_valued(None, 80);
+            let https = body.int_valued(None, 443);
+            let invalid = body.int_valued(None, 0);
+            let root = body.bool();
+            let mut cx = InferCtx::new_in(alloc);
+            let mut m = Machine::new_in(body.view(owner, root), Reads::new_in(&fx, alloc), &mut cx, Plant::None, alloc)?;
+            let word = m.mk(TyView::Uint(UintTy::Usize))?;
+            let small = m.mk(TyView::Uint(UintTy::U32))?;
+            let big = m.mk(TyView::Uint(UintTy::U64))?;
+            let byte = m.mk(TyView::Uint(UintTy::U8))?;
+            let signed = m.mk(TyView::Int(crate::IntTy::I32))?;
+            let port = m.lower_sig_ty(fx.t.view(), port, crate::Cause::Body)?;
+            let literal = m.fresh_int()?;
+            assert_eq!(m.coerce(Some(http), literal, port, false)?, edition.is_some());
+            assert!(!m.coerce(Some(invalid), literal, port, false)?);
+            assert_eq!(m.coerce(None, port, small, false)?, edition.is_some());
+            assert!(!m.coerce(None, port, byte, false)?);
+            if edition.is_some() {
+                let base = m.mk(TyView::Uint(UintTy::U16))?;
+                for (next, expected) in [(https, port), (invalid, m.common.err)] {
+                    let site = m.new_coerce_many(port)?;
+                    m.coerce_many_push(site, Source::Expr(http), base)?;
+                    m.coerce_many_push(site, Source::Expr(next), base)?;
+                    assert_eq!(m.coerce_many_complete(site)?, expected);
+                }
+            }
+            let mut range = |ty, lo, hi| -> Result<_, crate::error::Stop> {
+                let a = m.mk(TyView::ConstValue { ty, bits: lo })?;
+                let b = m.mk(TyView::ConstValue { ty, bits: hi })?;
+                let list = m.mk_list(&[a, b])?;
+                m.mk(TyView::Pat(ty, list))
+            };
+            let valid = range(signed, 0, 255)?;
+            let bad = range(signed, u128::from(u32::MAX), 255)?;
+            let bounded = range(word, 0, u128::from(u32::MAX))?;
+            let tag = m.mk(TyView::Never)?;
+            let digest = m.mk_list(&[tag, valid])?;
+            let set = m.mk(TyView::Pat(signed, digest))?;
+            assert!(!m.coerce(None, set, byte, false)?);
+            assert!(!m.coerce(None, bad, byte, false)?);
+            for bits in [Some(TargetPtrBits::Bits32), Some(TargetPtrBits::Bits64), None] {
+                m.target_ptr_bits = bits;
+                assert_eq!(m.coerce(None, small, word, false)?, edition.is_some());
+                assert_eq!(m.coerce(None, bounded, small, false)?, edition.is_some());
+                assert_eq!(m.coerce(None, valid, byte, false)?, edition.is_some());
+                assert_eq!(m.coerce(None, big, word, false)?,
+                    edition.is_some() && bits == Some(TargetPtrBits::Bits64));
+                if edition.is_some() {
+                    for order in [[small, word], [word, small], [bounded, small], [small, bounded]] {
+                        let hint = m.fresh()?;
+                        let site = m.new_coerce_many(hint)?;
+                        for (arm, ty) in arms.into_iter().zip(order) {
+                            m.coerce_many_push(site, Source::Expr(arm), ty)?;
+                        }
+                        let expected = if order.contains(&bounded) { small } else { word };
+                        assert_eq!(m.coerce_many_complete(site)?, expected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn pointer_and_item_effect_joins_ignore_arm_order() -> Result<(), crate::error::Stop> {

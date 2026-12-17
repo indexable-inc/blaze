@@ -7,6 +7,7 @@ use blaze_own::cap::Vec as Column;
 
 use super::Remap;
 use crate::error::table_alloc;
+use crate::portable::BodyMetadata;
 use crate::table_index as index;
 use crate::zir::{Guarded, InlineForKind, InlineForSite, PathNs, TypeckBody, push_run};
 use crate::{
@@ -571,6 +572,34 @@ pub(super) fn compact<'a>(
         out: out.value_mut(),
     }.copy_nodes()?;
     side_columns(body, &ids, out.value_mut())?;
+    // Only occurrence IDs change. Keep the source table available to verification.
+    let types = body.types;
+    if types.fn_hazards.is_some() || !types.param_callables.is_empty() || !types.block_hazards.is_empty()
+        || !types.callables.is_empty() || !types.is_patterns.is_empty()
+    {
+        let mut rows = BodyMetadata::new_in(alloc);
+        rows.fn_hazards = body.fn_hazards();
+        rows.param_callables.try_extend_from_slice(types.param_callables).map_err(table_alloc)?;
+        for &(old, hazards) in types.block_hazards {
+            if let Some(id) = ids.operation(old)? {
+                rows.block_hazards.try_push((id, hazards)).map_err(|r| table_alloc(r.why))?;
+            }
+        }
+        for &(old, contract) in types.callables {
+            if let Some(id) = ids.operation(old)? {
+                rows.callables.try_push((id, contract)).map_err(|r| table_alloc(r.why))?;
+            }
+        }
+        for &(old, origin) in types.is_patterns {
+            if let Some(id) = ids.operation(old)? {
+                let scrutinee = ids.expr(origin.scrutinee)?.ok_or(CheckError::Malformed(Malformed::Expr(origin.scrutinee)))?;
+                let pat = ids.pat(origin.pat)?.ok_or(CheckError::Malformed(Malformed::Pat(origin.pat)))?;
+                let mapped = blaze_zir::body::view::IsPatternExpr { scrutinee, pat, ..origin };
+                rows.is_patterns.try_push((id, mapped)).map_err(|r| table_alloc(r.why))?;
+            }
+        }
+        out.projected = Some(blaze_own::Box::try_new_in(rows, alloc).map_err(|r| table_alloc(r.why))?);
+    }
     Ok((out, ids))
 }
 
@@ -596,7 +625,9 @@ fn compact_keeps_shared_runtime_nodes_and_rebuilds_lists_in_source_order() {
     let local = b.local(param);
     let tail = b.tuple(&[local, slot, local]);
     let root = b.block(&[ghost, proof_stmt, keep], Some(tail));
-    let body = BodyView {
+    let hazards = [(root, blaze_zir::UnsafeHazards::Invalid)];
+    let mut body = BodyView {
+        unsafe_blocks: &[root],
         ghost_lets: &[ghost],
         ghost_blocks: &[slot],
         proof_blocks: &[proof],
@@ -605,8 +636,12 @@ fn compact_keeps_shared_runtime_nodes_and_rebuilds_lists_in_source_order() {
         ..b.view(ItemKey(1), root)
     };
     let alloc = blaze_own::testing::heap().alloc();
+    body.types = body.types.with_hazards(&hazards, None);
     let (result, ids) = with alloc = alloc { crate::tests::success(compact(&body, None)) };
-    let v = result.view(body.types);
+    let copy = crate::tests::success(blaze_own::CloneIn::try_clone_in(&result, alloc));
+    let v = copy.view(crate::PTys::EMPTY);
+    assert_eq!(v.block_hazards(v.root), Some(blaze_zir::UnsafeHazards::Invalid));
+    assert_eq!(body.block_hazards(root), v.block_hazards(v.root));
     assert_eq!(v.source_exprs, &[slot, value, local, tail, root]);
     assert_eq!(v.source_pats, &[param]);
     assert_eq!(ids.units.as_slice(), &[slot]);

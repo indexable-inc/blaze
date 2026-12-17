@@ -66,6 +66,7 @@ mod wave2_lints;
 mod rustc_lints;
 pub mod drop_with;
 pub(crate) mod expect_inputs;
+pub mod explicit_variance;
 pub(crate) mod fallback;
 pub(crate) mod field;
 pub mod immovable;
@@ -93,6 +94,7 @@ pub(crate) mod reify;
 pub(crate) mod row_poly;
 pub(crate) mod rpitit_use;
 pub(crate) mod self_path;
+pub mod semantic_lints;
 pub mod smartcast;
 pub mod soa_bounds;
 pub(crate) mod tail_call;
@@ -193,6 +195,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             });
         }
         let track = self.body.blaze_edition.is_some() && self.mode == FnMode::Exec;
+        if f.state == 0 && matches!(expr, Expr::Let { .. } | Expr::Match { .. })
+            && self.body.is_pattern_expr(e).is_some()
+        {
+            if !self.body.package_edition().allows_is_pattern_expr() {
+                self.diag(DiagCode::Mismatch, At::Expr(e), About::Rule {
+                    rule: "blaze.is-pattern",
+                    says: "This edition does not support expression pattern tests.",
+                });
+            }
+            // The generated true/false arms have an intrinsic result type, even
+            // when the surrounding expression expects a wider union.
+            f.expect = Expectation::HasType(self.common.bool_);
+        }
         let deferred = matches!(expr, Expr::Closure { .. } | Expr::AsyncBlock { .. } | Expr::Defer(_));
         // Deferred code may run much later or repeatedly, with different captures.
         if track && deferred && f.state == 0 {
@@ -273,6 +288,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | Expr::RawRef { mutbl: Mutbl::Mut, operand } | Expr::OutRef { operand } = expr
             {
                 self.smartcast_on_borrow(Mutbl::Mut, operand)?;
+            }
+            // Shared borrows keep the proof alive but still address the original storage.
+            if let Flow::Done(ty) = flow {
+                if matches!(expr, Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. }) {
+                    return Ok(Flow::Done(self.smartcast_value_ty(e, ty, f.expect.only_has_type())?));
+                }
             }
         }
         Ok(flow)

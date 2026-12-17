@@ -26,9 +26,10 @@ use blaze_typeck::{
 
 use super::late::Late;
 use super::portable::{Imports, ValueKind, intern_bits, intern_portable_args, intern_portable_ty, list_range, node, type_list, value_kind};
-use super::{Machine, Mode, Need, NeedKind, R, Repr, Stop, Work, int_info, malformed, mask, scratch_vec, unsupported};
+use super::{Machine, Mode, Need, NeedKind, R, Repr, Stop, Work, malformed, mask, scratch_vec, unsupported};
+use crate::arith::int_info_for_layout;
 use crate::error::Refusal;
-use crate::layout::{self, Layout};
+use crate::layout::{self, Layout, TargetLayout};
 use crate::lit;
 use crate::record::{ConstFn, ConstVtable, RecordKey};
 use crate::soft::Format;
@@ -465,7 +466,7 @@ pub(super) struct CodeTable<A: Allocator + Copy> {
     imports: Imports<A>,
     pub(super) alloc: A,
     /// Compiled operations embed the target's pointer width.
-    pub(super) ptr_bytes: Option<u64>,
+    pub(super) target: Option<TargetLayout>,
     /// The evaluations begun on this table.
     pub(super) evaluation: u64,
 }
@@ -496,7 +497,7 @@ impl<A: Allocator + Copy> Codes<A> {
                 pool: InternPool::new_in(alloc),
                 imports: Imports::new_in(alloc),
                 alloc: alloc.clone(),
-                ptr_bytes: None,
+                target: None,
                 evaluation: 0,
             },
             work: Work::new_in(alloc),
@@ -798,14 +799,15 @@ fn rows<K: Ord + Copy>(col: &[K], key: K) -> core::ops::Range<usize> {
     lo..hi
 }
 
-pub(super) fn num(n: PNode) -> Num {
+/// Resolve word-sized arithmetic without changing the portable type's identity.
+fn numeric_node(n: PNode, target: TargetLayout) -> Num {
     match n {
         PNode::Bool => Num::Bool,
         PNode::Float(FloatTy::F16) => Num::F16,
         PNode::Float(FloatTy::F32) => Num::F32,
         PNode::Float(FloatTy::F64) => Num::F64,
         PNode::Float(FloatTy::F128) => Num::F128,
-        PNode::Int(_) | PNode::Uint(_) | PNode::Char => match int_info(n) {
+        PNode::Int(_) | PNode::Uint(_) | PNode::Char => match int_info_for_layout(n, target) {
             Some((8, true)) => Num::I8,
             Some((16, true)) => Num::I16,
             Some((32, true)) => Num::I32,
@@ -1596,7 +1598,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             self.ground.intern_list(&all).map_err(super::ground_failure)?
         };
         let (item, args) = if args.len == 0 { (item, List::EMPTY) } else { self.resolve(item, args)? };
-        let key = RecordKey::for_ptr_bytes(self.instance(item, args)?, self.layout.ptr_bytes());
+        let key = RecordKey::for_target_layout(self.instance(item, args)?, self.target);
         let k = code_index(code.consts.len())?;
         with alloc = code.alloc.handle() { code.consts.try_push((item, args, key))?; }
         let dst = self.reg(cc, Kind::P);
@@ -1618,7 +1620,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
         Ok(match node {
             PNode::Bool | PNode::Char => bits,
             PNode::Int(_) | PNode::Uint(_) => {
-                let (width, _) = int_info(self.numeric_node(node)?).ok_or(malformed("a const parameter's integer type with no size"))?;
+                let (width, _) = int_info_for_layout(node, self.target).ok_or(malformed("a const parameter's integer type with no size"))?;
                 mask(bits, width)
             }
             // Under `adt_const_params` the bits are a fieldless enum's variant index, not its
@@ -2073,7 +2075,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 } else {
                     // The overflowing_literals lint is separate. The unary minus on a literal
                     // uses the target bit pattern, including the signed minimum.
-                    let (bits, _) = int_info(self.numeric_node(node)?).ok_or(malformed("an integer literal of a type that is not an integer"))?;
+                    let (bits, _) = int_info_for_layout(node, self.target).ok_or(malformed("an integer literal of a type that is not an integer"))?;
                     mask(if neg { v.wrapping_neg() } else { v }, bits)
                 }
             }
@@ -2221,7 +2223,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let Expr::Unary { op, operand } = self.expr_c(cc, e)? else { return Err(malformed("a unary task")) };
                 let t = self.final_ty_c(cc, operand)?;
                 let src = self.pop_r(cc)?;
-                let num = num(self.numeric_node(self.node(t)?)?);
+                let num = numeric_node(self.node(t)?, self.target);
                 let dst = self.reg(cc, Kind::V);
                 self.emit(code, cc, Op::Unary { dst, src, op, num });
                 with alloc = self.alloc { cc.rs.try_push(dst)?; }
@@ -2231,7 +2233,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let (lt, rt) = (self.final_ty_c(cc, lhs)?, self.final_ty_c(cc, rhs)?);
                 let r = self.pop_r(cc)?;
                 let l = self.pop_r(cc)?;
-                let (num, rnum) = (num(self.numeric_node(self.node(lt)?)?), num(self.numeric_node(self.node(rt)?)?));
+                let (num, rnum) = (numeric_node(self.node(lt)?, self.target), numeric_node(self.node(rt)?, self.target));
                 let dst = self.reg(cc, Kind::V);
                 self.emit(code, cc, Op::Binary { dst, l, r, op, num, rnum });
                 with alloc = self.alloc { cc.rs.try_push(dst)?; }
@@ -2279,7 +2281,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 let dst = self.reg(cc, Kind::V);
                 if let PNode::Adt(..) = self.node(from)? {
                     // A fieldless enum to its discriminant.
-                    let (bits, _) = int_info(self.numeric_node(self.node(to)?)?).ok_or(malformed("an enum cast to a type that is not an integer"))?;
+                    let (bits, _) = int_info_for_layout(self.node(to)?, self.target).ok_or(malformed("an enum cast to a type that is not an integer"))?;
                     let e = self.enum_facts(code, from)?;
                     let ty = self.ty(code, from)?;
                     let k = code_index(code.discr_ops.len())?;
@@ -2473,7 +2475,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         if idx_usize >= field_count || vals.iter().any(|&(f, _, _)| f == idx) {
                             return Err(malformed("a field default past its variant, or of a field the expression writes"));
                         }
-                        let key = RecordKey::for_ptr_bytes(self.instance(k, default_args)?, self.layout.ptr_bytes());
+                        let key = RecordKey::for_target_layout(self.instance(k, default_args)?, self.target);
                         with alloc = code.alloc.handle() { code.consts.try_push((k, default_args, key))?; }
                         let dst = self.reg(cc, Kind::P);
                         let ck = u32::from_usize(code.consts.len() - 1).ok_or(malformed("const table past `u32`"))?;
@@ -2781,7 +2783,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             C::AssignOp(e) => {
                 let Expr::AssignOp { op, lhs, rhs } = self.expr_c(cc, e)? else { return Err(malformed("an assign-op task")) };
                 let (lt, rt) = (self.final_ty_c(cc, lhs)?, self.final_ty_c(cc, rhs)?);
-                let (num, rnum) = (num(self.numeric_node(self.node(lt)?)?), num(self.numeric_node(self.node(rt)?)?));
+                let (num, rnum) = (numeric_node(self.node(lt)?, self.target), numeric_node(self.node(rt)?, self.target));
                 match self.reg_local(cc, lhs) {
                     Some(r) => {
                         let v = self.pop_r(cc)?;
@@ -3679,7 +3681,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 // enum's facts as `as` reads it.
                 let &(v, t) = vals.first().ok_or(malformed("`discriminant_value` argument"))?;
                 let PNode::Ref(_, et) = self.node(t)? else { return Err(malformed("`discriminant_value` of a value that is not a reference")) };
-                let (bits, _) = int_info(self.numeric_node(self.node(ret)?)?).ok_or(malformed("a discriminant that is not an integer"))?;
+                let (bits, _) = int_info_for_layout(self.node(ret)?, self.target).ok_or(malformed("a discriminant that is not an integer"))?;
                 let e = self.enum_facts(code, et)?;
                 let ty = self.ty(code, et)?;
                 let place = self.reg(cc, Kind::P);
@@ -3863,7 +3865,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 // written, a jump to `fail` on the first it is outside.
                 Pat::Range { lo, hi, inclusive } => {
                     let have = self.as_value(cc, code, pl, t)?;
-                    let n = num(self.numeric_node(node)?);
+                    let n = numeric_node(node, self.target);
                     let upper = if inclusive { BinOp::Le } else { BinOp::Lt };
                     for (bound, op) in [(lo, BinOp::Ge), (hi, upper)] {
                         let Some(b) = bound else { continue };
@@ -4080,7 +4082,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 if def.kind == AdtKind::Enum {
                     let n = code_index(def.variants.len())?;
                     let mut reads = scratch_vec::<ContentId>(self.alloc);
-                    super::discriminants_planted(self.world, self.layout, adt, n, |d| {
+                    super::discriminants_planted(self.world, self.target, adt, n, |d| {
                         with alloc = code.alloc.handle() { code.discrs.try_push(d)?; }
                         Ok(())
                     }, &mut reads, self.alloc, self.plant)?;

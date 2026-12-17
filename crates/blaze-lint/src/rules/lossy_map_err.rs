@@ -18,7 +18,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyMapErr,
     name: "lossy-map-err",
     lint: "lossy_map_err",
-    version: 46,
+    version: 48,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "map-err",
@@ -88,6 +88,8 @@ pub(crate) struct Bindings<'u> {
     controls: Map<usize, Control>,
     token_macros: Option<LocalMacros>,
     format_macros: Option<LocalMacros>,
+    alloc_failure_shadowed: Option<AllocFailureShadow>,
+    alloc_failure_locals: Vec<core::ops::Range<usize>>,
     // Innermost scope end per name. Each distinct binding saves its parent once.
     macro_shadows: Map<&'u str, usize>,
     macro_shadow_exits: Vec<(usize, &'u str, Option<usize>)>,
@@ -112,6 +114,7 @@ impl<'u> Bindings<'u> {
             checks: Vec::new(), pending: Vec::new(), stack: Vec::new(), names: Map::new(),
             locals: Vec::new(), skipped_names: Set::new(), format_labels: Set::new(),
             controls: Map::new(), token_macros: None, format_macros: None,
+            alloc_failure_shadowed: None, alloc_failure_locals: Vec::new(),
             macro_shadows: Map::new(), macro_shadow_exits: Vec::new(),
             closures: ClosureBounds::new(), refused: None,
             branches: Vec::new(), writes: Set::new(), items: Vec::new(), header_end: 0, depth: 0,
@@ -252,6 +255,29 @@ impl<'u> Bindings<'u> {
         let Some(body) = body_start(v, bar + 1, end) else { return };
         if body >= end || self.diverges(v, body, end) || self.refused.is_some() {
             return;
+        }
+        // A wildcard can re-tag a unit allocation failure. Require the path to
+        // fill the whole body so constructors and other expressions still report.
+        if stop == param + 1 && v.is_ident(param, "_")
+            && v.path_ident(end - 1) == Some("AllocFailure")
+            && super::path_end(v, body) == Some((end - 1, end))
+        {
+            if self.alloc_failure_shadowed.is_none() {
+                self.alloc_failure_shadowed = Some(shadows_alloc_failure(v, &mut self.alloc_failure_locals, &mut self.refused));
+            }
+            let bare = body == end - 1;
+            let shadowed = match self.alloc_failure_shadowed {
+                Some(AllocFailureShadow::Const) | None => true,
+                Some(AllocFailureShadow::Bare) => bare,
+                Some(AllocFailureShadow::None) => {
+                    let at = self.alloc_failure_locals.partition_point(|scope| scope.end <= body);
+                    bare && (self.visible("AllocFailure", body).is_some()
+                        || self.alloc_failure_locals.get(at).is_some_and(|scope| scope.start <= body))
+                }
+            };
+            if !shadowed {
+                return;
+            }
         }
         // A second closure can begin immediately after this parameter list.
         self.closures.body = Some(body);
@@ -907,6 +933,7 @@ impl<'u> Bindings<'u> {
         self.stack.free();
         self.names.free();
         self.locals.free();
+        self.alloc_failure_locals.free();
         self.macro_shadows.free();
         self.macro_shadow_exits.free();
         self.skipped_names.free();
@@ -927,6 +954,72 @@ impl<'u> Bindings<'u> {
             None => Ok(()),
         }
     }
+}
+
+enum AllocFailureShadow { None, Bare, Const }
+
+// Items can follow the handler. Parameters and lets can precede the first
+// tracked cause, so collect their visibility ranges once alongside the items.
+fn shadows_alloc_failure(
+    v: &View<'_, '_>, locals: &mut Vec<core::ops::Range<usize>>, refused: &mut Option<LintError>,
+) -> AllocFailureShadow using alloc: Alloc<'_> {
+    let mut shadow = AllocFailureShadow::None;
+    let mut closures = ClosureBounds::new();
+    for i in 0..v.len() {
+        if v.is_ident(i, "const") && v.path_ident(i + 1) == Some("AllocFailure") {
+            shadow = AllocFailureShadow::Const;
+            break;
+        }
+        if matches!(v.ident(i), Some("as" | "static"))
+            && v.path_ident(i + 1 + usize::from(v.is_ident(i + 1, "mut"))) == Some("AllocFailure")
+        {
+            shadow = AllocFailureShadow::Bare;
+        }
+        let mut pattern = |from, to, start, end: Option<usize>| {
+            let mut binds = false;
+            each_pattern_name(v, from, top_colon(v, from, to).unwrap_or(to), |at| {
+                binds |= v.path_ident(at) == Some("AllocFailure");
+            });
+            if binds {
+                let end = end.or_else(|| func_scan::find_enclosing_block_close(v, i)).unwrap_or(v.len());
+                with alloc = alloc { record_growth(refused, locals.try_push(start..end)); }
+            }
+        };
+        if v.is_ident(i, "fn") {
+            if let Some((open, close, body, end)) = super::find_fn_parts(v, i) {
+                each_part(v, open + 1, close, |from, to| pattern(from, to, body, Some(end)));
+            }
+        } else if v.punct(i, b'|') {
+            match closures.at(v, i, v.len()) {
+                Ok(Some((body, last))) => {
+                    each_part(v, i + 1, body - 1, |from, to| pattern(from, to, body, Some(last + 1)));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    refused.get_or_insert(error);
+                    break;
+                }
+            }
+        } else if matches!(v.ident(i), Some("if" | "while" | "match" | "for")) {
+            control_patterns(v, i, v.len(), |from, to, start, end| pattern(from, to, start, Some(end)));
+        } else if v.is_ident(i, "let") && !conditional_let(v, i) {
+            if let Some(semi) = func_scan::find_stmt_semi(v, i + 1, v.len()) {
+                if let Some(eq) = field_separator(v, i + 1, semi, b'=') {
+                    pattern(i + 1, eq, semi + 1, None);
+                }
+            }
+        }
+    }
+    closures.free();
+    // Nested patterns can end before their parent. Prefix maxima make both
+    // bounds monotone for a single binary search per handler.
+    locals.sort_unstable_by_key(|scope| scope.start);
+    let mut end = 0;
+    for scope in locals.iter_mut() {
+        end = end.max(scope.end);
+        scope.end = end;
+    }
+    shadow
 }
 
 fn is_lazy_op(v: &View<'_, '_>, i: usize, type_end: usize) -> bool {
@@ -1039,7 +1132,59 @@ pub(crate) fn captures_without_space(literal: &str) -> Result<bool, LintError> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{FILE, found, none};
-    use crate::Rule;
+    use crate::{Level, Rule, Step};
+
+    #[test]
+    fn wildcard_allocation_retag_requires_a_unit_path() {
+        for rule in [Rule::LossyMapErr, Rule::SwallowedErrorCause] {
+            none(rule, &[
+                "fn f() { r.map_err(|_| VerifyError::AllocFailure) }",
+                "fn f() { r.map_err(|_| AllocFailure) }",
+                "fn f() { r.map_err(|_| crate::Error::AllocFailure) }",
+                "fn f() { r.map_err(|_| Self::AllocFailure) }",
+            ]);
+        }
+        let rule = Rule::LossyMapErr;
+        assert_eq!(Step::Edition.levels().of(rule), Level::Error);
+        for src in [
+            "fn f() { r.map_err(|_| VerifyError::OtherUnit) }",
+            "fn f() { r.map_err(|_| boom) }",
+            r#"fn f() { r.map_err(|_| "boom") }"#,
+            "fn f() { r.map_err(|_| VerifyError::AllocFailure(42)) }",
+            "fn f() { r.map_err(|_| VerifyError::AllocFailure { bytes: 8 }) }",
+            "fn f() { r.map_err(|_| other + VerifyError::AllocFailure) }",
+        ] {
+            assert_eq!(found(rule, src, FILE.in_blaze_edition()), [("map-err", "_")], "{src}");
+        }
+        let named = "fn f() { r.map_err(|cause| VerifyError::AllocFailure) }";
+        assert_eq!(found(rule, named, FILE), [("map-err", "cause")]);
+    }
+
+    #[test]
+    fn alloc_failure_bindings_and_associated_constants() {
+        let rule = Rule::LossyMapErr;
+        for src in [
+            "use Error::Other as AllocFailure; fn f() { r.map_err(|_| AllocFailure) }",
+            "const AllocFailure: Error = Error::Payload(42); fn f() { r.map_err(|_| AllocFailure) }",
+            "fn f() { r.map_err(|_| AllocFailure) } static AllocFailure: Error = Error::Payload(42);",
+            "fn f() { let AllocFailure = Error::Payload(42); r.map_err(|_| AllocFailure) }",
+            "fn f(AllocFailure: Error) { r.map_err(|_| AllocFailure) }",
+            "fn f() { let _ = |AllocFailure: Error| r.map_err(|_| AllocFailure); }",
+            "fn f() { let _ = |AllocFailure| r.map_err(|_| AllocFailure); }",
+            "fn f() { let (AllocFailure, _) = pair; r.map_err(|_| AllocFailure) }",
+            "fn f() { if let Some(AllocFailure) = err { r.map_err(|_| AllocFailure) } }",
+            "fn f() { r.map_err(|_| Error::AllocFailure) } impl Error { const AllocFailure: Self = Self::Payload(42); }",
+        ] {
+            assert_eq!(found(rule, src, FILE.in_blaze_edition()), [("map-err", "_")], "{src}");
+        }
+        none(rule, &[
+            "use Error::Other as AllocFailure; fn f() { r.map_err(|_| VerifyError::AllocFailure) }",
+            "fn f() { let AllocFailure = Error::Payload(42); r.map_err(|_| Self::AllocFailure) }",
+            "use VerifyError::AllocFailure; fn f() { r.map_err(|_| AllocFailure) }",
+            "fn g(AllocFailure: Error) {} fn f() { r.map_err(|_| AllocFailure) }",
+            "fn f() { let _ = |AllocFailure: Error| AllocFailure; r.map_err(|_| AllocFailure) }",
+        ]);
+    }
 
     #[test]
     fn binding_growth_refusal_reaches_finish() {

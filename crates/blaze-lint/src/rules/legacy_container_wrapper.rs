@@ -1,5 +1,5 @@
-//! An unqualified Vec may already be canonical. LinearGuard is diagnostic-only.
-//! Remove the guard and rely on automatic `DropWith<Alloc<'_>>` at scope exit.
+//! An unqualified Vec may already be canonical. Keep LinearGuard outside this
+//! hard rule until Track 1B inserts `DropWith<Alloc<'_>>` at scope exit.
 use blaze_own::{Alloc, cap::Vec};
 
 use super::{
@@ -16,12 +16,12 @@ pub(crate) const RULE: Module = Module {
     template: Template::LegacyContainerWrapper,
     name: "legacy-container-wrapper",
     lint: "legacy_container_wrapper",
-    version: 22,
+    version: 23,
     exempt: TestBits::NONE,
     kinds: &[
         Kind {
-            name: "linear-guard",
-            message: "`LinearGuard` is diagnostic-only. Remove the guard and bind the value directly. Blaze 2026.11 automatically runs `DropWith<Alloc<'_>>` at scope exit.",
+            name: "allocator-vec",
+            message: "The explicit allocator belongs in `using alloc`. Use `bstd::cap::Vec<T>` in Blaze 2026.11 and remove any allocator type argument.",
         },
         Kind {
             name: "legacy-vec",
@@ -30,10 +30,6 @@ pub(crate) const RULE: Module = Module {
         Kind {
             name: "legacy-box",
             message: "Blaze 2026.11 stores zero allocator bytes in `Box<T>`. Supply `using alloc` and let `DropWith` handle teardown.",
-        },
-        Kind {
-            name: "allocator-vec",
-            message: "The explicit allocator belongs in `using alloc`. Use `bstd::cap::Vec<T>` in Blaze 2026.11 and remove any allocator type argument.",
         },
     ],
 };
@@ -65,7 +61,6 @@ impl Locals {
 
     fn key(name: Option<&str>) -> u8 {
         match name {
-            Some("LinearGuard") => 1,
             Some("GuardedVec") => 2,
             Some("CapVec") => 4,
             Some("ABox") => 8,
@@ -562,10 +557,9 @@ pub(super) fn check_at(
     view: &View<'_, '_>, cands: &mut Vec<Cand>, i: usize, in_use: bool, locals: &Locals,
 ) -> Result<(), LintError> using alloc: Alloc<'_> {
     let (kind, replacement) = match view.path_ident(i) {
-        Some("LinearGuard") => (0, None),
-        Some("GuardedVec" | "CapVec") => (1, Some("bstd::cap::Vec")),
-        Some("ABox") => (2, Some("bstd::cap::Box")),
-        Some("Vec") if owns_vec(view, i) => (3, Some("bstd::cap::Vec")),
+        Some("Vec") if owns_vec(view, i) => (0, "bstd::cap::Vec"),
+        Some("GuardedVec" | "CapVec") => (1, "bstd::cap::Vec"),
+        Some("ABox") => (2, "bstd::cap::Box"),
         Some(_) | None => return Ok(()),
     };
     let Some(tok) = view.tok(i) else { return Ok(()) };
@@ -600,7 +594,7 @@ pub(super) fn check_at(
     let plan = if in_use || !is_type || ambiguous_glob || locals.shadows(Some("bstd"), i, Namespace::Type) {
         Plan::None
     } else {
-        replacement.and_then(|text| type_plan(view, i, range, text)).unwrap_or(Plan::None)
+        type_plan(view, i, range, replacement).unwrap_or(Plan::None)
     };
     cands.try_push(Cand { template: RULE.template, range, arg: Some(Arg::Int(kind)), plan })?;
     Ok(())
@@ -609,18 +603,41 @@ pub(super) fn check_at(
 #[cfg(test)]
 mod tests {
     use crate::rules::tests::{FILE, assert_fix, found};
-    use crate::{Findings, Rule, RuleSet, Scope, Template, TestBits, Unit, lint};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     #[test]
-    fn reports_manual_guards_and_allocator_paths_even_in_tests() {
+    fn permits_manual_guards_but_reports_allocator_paths_even_in_tests() {
         let rule = Rule::LegacyContainerWrapper;
-        let src = "fn f(g: LinearGuard<T>, v: blaze_own::Vec<T, A>) {}";
+        let src = "fn f(g: LinearGuard<T>, v: blaze_own::Vec<T, A>) { blaze_own::LinearGuard::new(v, release); }";
         for scope in [FILE, Scope::file(TestBits::CFG, false, false)] {
             assert!(found(rule, src, scope).is_empty());
             assert_eq!(found(rule, src, scope.in_blaze_edition()), [
-                ("linear-guard", "LinearGuard"),
                 ("allocator-vec", "blaze_own::Vec"),
             ]);
+        }
+    }
+
+    #[test]
+    fn deleted_wrappers_remain_edition_errors_during_guard_rollout() {
+        let marks = RootMarks::NONE.with_blaze_edition(true);
+        let rules = marks.rules(Step::Rust.rules());
+        let levels = marks.levels(Step::Rust.levels());
+        let alloc = blaze_own::testing::heap().alloc();
+        let guard = Unit { text: "type G = LinearGuard<T, F>;", holes: &[], scope: marks.scope(FILE) };
+        let mut out = Findings::new_in(alloc);
+        assert!(lint(&rules, &guard, alloc, &mut out).is_ok());
+        assert!(out.list.is_empty());
+        for (text, owner) in [
+            ("type V = ABox<T>;", Template::LegacyContainerWrapper),
+            ("type V = UnmanagedVec<T>;", Template::LegacyVecInBlazeEdition),
+            ("type V = FrameVec<T>;", Template::LegacyVecInBlazeEdition),
+        ] {
+            let unit = Unit { text, holes: &[], scope: marks.scope(FILE) };
+            let mut out = Findings::new_in(alloc);
+            assert!(lint(&rules, &unit, alloc, &mut out).is_ok());
+            assert_eq!(out.list.len(), 1);
+            assert_eq!(out.list.first().map(|finding| finding.template), Some(owner));
+            assert_eq!(levels.of(owner.rule()), Level::Error);
         }
     }
 

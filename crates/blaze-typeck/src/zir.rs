@@ -14,10 +14,11 @@
 #![deny(blaze::std_use)]
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, CloneIn, DropWith, LinearGuard};
 use blaze_own::blaze_int::{Cast, idx};
 use blaze_ty::GuardedVec;
 use crate as tc;
+use crate::portable::BodyMetadata;
 use crate::{CheckError, ItemKey, Name, PTy, PTys, PortableTys};
 
 use blaze_zir::body::fmt::{Count, Presentation, fmt_spec};
@@ -131,7 +132,7 @@ pub fn lower_zir_item_to_typeck<'a>(
         return Err(ZirTypeckError::NoItem(item));
     }
     let body = zir.lower_item_body(item, cfg, values, alloc).map_err(ZirTypeckError::Lower)?;
-    typeck_item(zir, item, body.view(), owner, tys, types)
+    typeck_item(zir, item, body.view(), cfg, owner, tys, types)
 }
 
 /// As [`lower_zir_item_to_typeck`], expanding body macros through `expand`.
@@ -149,17 +150,75 @@ pub fn lower_zir_item_to_typeck_expanding<'a>(
         return Err(ZirTypeckError::NoItem(item));
     }
     let body = zir.lower_item_body_expanding(item, cfg, values, expand, alloc).map_err(ZirTypeckError::Lower)?;
-    typeck_item(zir, item, body.view(), owner, tys, types)
+    typeck_item(zir, item, body.view(), cfg, owner, tys, types)
 }
 
 fn typeck_item<'a>(
     zir: blaze_zir::ZirView<'_>,
     item: usize,
     view: ZirBodyView<'_>,
+    cfg: &mut dyn blaze_zir::body::Cfg,
     owner: ItemKey,
     tys: &mut PortableTys<'_>,
     types: &mut dyn Types,
 ) -> Result<Guarded<'a, TypeckBody>, ZirTypeckError<'a>> using alloc: Alloc<'a> {
+    check_lowering(&view)?;
+    let mut body = to_typeck(&view, owner, tys, types).map_err(ZirTypeckError::Typeck)?;
+    // Body replay skips root parameter types. Read the signature's own type
+    // IDs and row binders, then carry only the positional contracts across.
+    if !zir.extensions.is_none() && !body.params.is_empty()
+        && zir.item_kind.get(item) == Some(&blaze_zir::ItemKind::Fn.byte())
+    {
+        let lowered = zir.lower_item_signature(item, cfg, alloc).map_err(ZirTypeckError::Lower)?;
+        let signature = lowered.view();
+        check_lowering(&signature)?;
+        record_param_callables(&signature, &mut tys.body.param_callables)
+            .map_err(ZirTypeckError::Typeck)?;
+        if !tys.body.param_callables.is_empty() {
+            body.retain_occurrences(&tys.body).map_err(Refused::from).map_err(ZirTypeckError::Typeck)?;
+        }
+    }
+    if let Some((mode, _)) = verification_signature(zir, item) {
+        body.value_mut().fn_mode = mode;
+    }
+    Ok(body)
+}
+
+fn record_param_callables(
+    signature: &ZirBodyView<'_>,
+    out: &mut blaze_own::Vec<(usize, tc::effect_row::Callable), Alloc<'_>>,
+) -> Result<(), Refused> {
+    let rows = signature.fn_param_rows().ok_or(BadRow { column: "function parameters", tag: u16::MAX })?;
+    for (slot, &row) in signature.rows(rows)?.iter().enumerate() {
+        if let Some(ty) = Param::decode(row)?.ty
+            && let Some(contract) = callable_annotation(signature, ty)?
+        {
+            out.try_push((slot, contract)).map_err(|r| tc::error::table_alloc(r.why))?;
+        }
+    }
+    Ok(())
+}
+
+fn callable_annotation(view: &ZirBodyView<'_>, ty: TypeId) -> Result<Option<tc::effect_row::Callable>, Refused> {
+    use tc::effect_row::EffectRowDecodeError as Error;
+    match tc::effect_row::decode_zir_callable(view, ty) {
+        Ok(contract) => Ok(contract),
+        Err(error) => {
+            let what = match error {
+                Error::InvalidZir(error) => return Err(error.into()),
+                Error::UnknownEffect(_) => "unknown callable effect",
+                Error::RepeatedEffect(_) => "repeated callable effect",
+                Error::InvalidVariable(_) => "invalid callable effect variable",
+                Error::VariableIndex { .. } => "callable effect variable index overflow",
+                Error::MissingVariable => "missing callable effect variable",
+                Error::Row(_) => "invalid callable effect row",
+            };
+            Err(Refused::Form { what, range: view.site(view.type_range(ty)?)? })
+        }
+    }
+}
+
+pub(crate) fn check_lowering<'a>(view: &ZirBodyView<'_>) -> Result<(), ZirTypeckError<'a>> {
     // Error recovery can retain a body root. Surface lowering failures before returning
     // the converted body, which does not include the ZIR diagnostic columns.
     let site = |range| view.site(range).map_err(|error| ZirTypeckError::Typeck(error.into()));
@@ -174,11 +233,7 @@ fn typeck_item<'a>(
             range: site(form.range)?,
         });
     }
-    let mut body = to_typeck(&view, owner, tys, types).map_err(ZirTypeckError::Typeck)?;
-    if let Some((mode, _)) = verification_signature(zir, item) {
-        body.value_mut().fn_mode = mode;
-    }
-    Ok(body)
+    Ok(())
 }
 
 /// The caller's types: a written type to a portable one, an array length to its value.
@@ -622,12 +677,14 @@ pub enum PathNs {
 /// An owned conversion result paired with one teardown capability for all its columns.
 pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
     inner: LinearGuard<(T, Alloc<'a>), fn((T, Alloc<'a>))>,
+    // Cache replay can reconstruct syntax without borrowing the original type table.
+    pub(crate) projected: Option<blaze_own::Box<BodyMetadata<'a>, Alloc<'a>>>,
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
     pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
         let release: fn((T, Alloc<'a>)) = |(value, alloc)| value.drop_with(alloc);
-        Self { inner: LinearGuard::new((value, alloc), release) }
+        Self { inner: LinearGuard::new((value, alloc), release), projected: None }
     }
 
     // A public mutable reference would let callers swap storage independently of its allocator.
@@ -840,6 +897,42 @@ impl DropWith<Alloc<'_>> for TypeckBody {
     }
 }
 
+impl Guarded<'_, TypeckBody> {
+    /// A projection borrows the original type IDs with its own dense occurrence IDs.
+    pub fn view<'b>(&'b self, types: PTys<'b>) -> tc::BodyView<'b> {
+        TypeckBody::view(self, self.projected.as_ref().map_or(types, |rows| rows.view(types)))
+    }
+
+    /// Preserve a projection's occurrence IDs when changing arenas.
+    pub fn copy_in<'a>(&self) -> Guarded<'a, TypeckBody> using alloc: Alloc<'a> {
+        self.clone_in(alloc)
+    }
+
+    fn retain_occurrences(&mut self, rows: &BodyMetadata<'_>) -> Result<(), CheckError> {
+        let alloc = self.inner.1;
+        if let Some(saved) = &mut self.projected {
+            // Signature lowering supplies parameter contracts after body lowering.
+            saved.param_callables.try_extend_from_slice(&rows.param_callables).map_err(tc::error::table_alloc)?;
+        } else if rows.fn_hazards.is_some() || !rows.block_hazards.is_empty() || !rows.is_patterns.is_empty()
+            || !rows.callables.is_empty() || !rows.param_callables.is_empty()
+        {
+            let saved = rows.try_clone_in(alloc).map_err(tc::error::table_alloc)?;
+            self.projected = Some(blaze_own::Box::try_new_in(saved, alloc).map_err(|r| tc::error::table_alloc(r.why))?);
+        }
+        Ok(())
+    }
+}
+
+impl<'a> CloneIn<Alloc<'a>> for Guarded<'_, TypeckBody> {
+    type In = Guarded<'a, TypeckBody>;
+
+    fn try_clone_in(&self, alloc: Alloc<'a>) -> Result<Self::In, blaze_own::AllocFailure> {
+        let mut copy = TypeckBody::try_clone_in(self, alloc)?;
+        copy.projected = self.projected.as_ref().map(|rows| blaze_own::Box::try_clone_in(rows, alloc)).transpose()?;
+        Ok(copy)
+    }
+}
+
 impl TypeckBody {
     /// Begin an execution body or a conversion from ZIR with empty side columns.
     pub(crate) fn empty(owner: ItemKey, edition: tc::Edition, root: ExprId) -> Self {
@@ -910,70 +1003,80 @@ impl TypeckBody {
     /// Keep the converted columns after releasing the conversion arena.
     /// Type indices still refer to the caller's portable type table.
     pub fn copy_in<'a>(&self) -> Guarded<'a, TypeckBody> using alloc: Alloc<'a> {
-        Guarded::new(TypeckBody {
-            owner: self.owner,
-            fn_mode: self.fn_mode,
-            edition: self.edition,
-            params: Vec::from_slice(&self.params),
-            root: self.root,
-            exprs: Vec::from_slice(&self.exprs),
-            source_exprs: Vec::from_slice(&self.source_exprs),
-            source_pats: Vec::from_slice(&self.source_pats),
-            expr_ranges: Vec::from_slice(&self.expr_ranges),
-            pats: Vec::from_slice(&self.pats),
-            pat_ranges: Vec::from_slice(&self.pat_ranges),
-            stmts: Vec::from_slice(&self.stmts),
-            expr_lists: Vec::from_slice(&self.expr_lists),
-            pat_lists: Vec::from_slice(&self.pat_lists),
-            stmt_lists: Vec::from_slice(&self.stmt_lists),
-            arms: Vec::from_slice(&self.arms),
-            field_inits: Vec::from_slice(&self.field_inits),
-            field_pats: Vec::from_slice(&self.field_pats),
-            paths: Vec::from_slice(&self.paths),
-            path_marks: Vec::from_slice(&self.path_marks),
-            path_ns: Vec::from_slice(&self.path_ns),
-            segments: Vec::from_slice(&self.segments),
-            segment_ranges: Vec::from_slice(&self.segment_ranges),
-            type_lists: Vec::from_slice(&self.type_lists),
-            type_list_ranges: Vec::from_slice(&self.type_list_ranges),
-            method_name_ranges: Vec::from_slice(&self.method_name_ranges),
-            opt_types: Vec::from_slice(&self.opt_types),
-            fmt_uses: Vec::from_slice(&self.fmt_uses),
-            asm_pieces: Vec::from_slice(&self.asm_pieces),
-            asm_operands: Vec::from_slice(&self.asm_operands),
-            asm_clobbers: Vec::from_slice(&self.asm_clobbers),
-            asm_text: String::from_str(self.asm_text.as_str()),
-            call_arg_ints: Vec::from_slice(&self.call_arg_ints),
-            legacy_args: Vec::from_slice(&self.legacy_args),
-            unsafe_blocks: Vec::from_slice(&self.unsafe_blocks),
-            synthetic_matches: Vec::from_slice(&self.synthetic_matches),
-            expr_editions: Vec::from_slice(&self.expr_editions),
-            pat_editions: Vec::from_slice(&self.pat_editions),
-            coroutine: self.coroutine,
-            super_lets: Vec::from_slice(&self.super_lets),
-            ghost_lets: Vec::from_slice(&self.ghost_lets),
-            ghost_blocks: Vec::from_slice(&self.ghost_blocks),
-            proof_blocks: Vec::from_slice(&self.proof_blocks),
-            region_stmts: Vec::from_slice(&self.region_stmts),
-            with_stmts: Vec::from_slice(&self.with_stmts),
-            with_blocks: Vec::from_slice(&self.with_blocks),
-            pat_regions: Vec::from_slice(&self.pat_regions),
-            expr_regions: Vec::from_slice(&self.expr_regions),
-            const_gaps: Vec::from_slice(&self.const_gaps),
-            record_expr_schemas: Vec::from_slice(&self.record_expr_schemas),
-            closure_param_regions: Vec::from_slice(&self.closure_param_regions),
-            loop_marks: Vec::from_slice(&self.loop_marks),
-            for_indices_loops: Vec::from_slice(&self.for_indices_loops),
-            mut_method_bases: Vec::from_slice(&self.mut_method_bases),
-            inline_fors: Vec::from_slice(&self.inline_fors),
-            requires: Vec::from_slice(&self.requires),
-            decreases: Vec::from_slice(&self.decreases),
-            recommends: Vec::from_slice(&self.recommends),
-            ensures: Vec::from_slice(&self.ensures),
-            ensures_ret: self.ensures_ret,
-        }, alloc)
+        self.clone_in(alloc)
     }
+}
 
+impl<'a> CloneIn<Alloc<'a>> for TypeckBody {
+    type In = Guarded<'a, TypeckBody>;
+
+    fn try_clone_in(&self, alloc: Alloc<'a>) -> Result<Self::In, blaze_own::AllocFailure> {
+        let mut copy = Guarded::new(Self::empty(self.owner, self.edition, self.root), alloc);
+        let out = copy.value_mut();
+        out.fn_mode = self.fn_mode;
+        out.coroutine = self.coroutine;
+        out.ensures_ret = self.ensures_ret;
+        with alloc = alloc {
+            out.params.try_extend_from_slice(&self.params)?;
+            out.exprs.try_extend_from_slice(&self.exprs)?;
+            out.source_exprs.try_extend_from_slice(&self.source_exprs)?;
+            out.source_pats.try_extend_from_slice(&self.source_pats)?;
+            out.expr_ranges.try_extend_from_slice(&self.expr_ranges)?;
+            out.pats.try_extend_from_slice(&self.pats)?;
+            out.pat_ranges.try_extend_from_slice(&self.pat_ranges)?;
+            out.stmts.try_extend_from_slice(&self.stmts)?;
+            out.expr_lists.try_extend_from_slice(&self.expr_lists)?;
+            out.pat_lists.try_extend_from_slice(&self.pat_lists)?;
+            out.stmt_lists.try_extend_from_slice(&self.stmt_lists)?;
+            out.arms.try_extend_from_slice(&self.arms)?;
+            out.field_inits.try_extend_from_slice(&self.field_inits)?;
+            out.field_pats.try_extend_from_slice(&self.field_pats)?;
+            out.paths.try_extend_from_slice(&self.paths)?;
+            out.path_marks.try_extend_from_slice(&self.path_marks)?;
+            out.path_ns.try_extend_from_slice(&self.path_ns)?;
+            out.segments.try_extend_from_slice(&self.segments)?;
+            out.segment_ranges.try_extend_from_slice(&self.segment_ranges)?;
+            out.type_lists.try_extend_from_slice(&self.type_lists)?;
+            out.type_list_ranges.try_extend_from_slice(&self.type_list_ranges)?;
+            out.method_name_ranges.try_extend_from_slice(&self.method_name_ranges)?;
+            out.opt_types.try_extend_from_slice(&self.opt_types)?;
+            out.fmt_uses.try_extend_from_slice(&self.fmt_uses)?;
+            out.asm_pieces.try_extend_from_slice(&self.asm_pieces)?;
+            out.asm_operands.try_extend_from_slice(&self.asm_operands)?;
+            out.asm_clobbers.try_extend_from_slice(&self.asm_clobbers)?;
+            out.call_arg_ints.try_extend_from_slice(&self.call_arg_ints)?;
+            out.legacy_args.try_extend_from_slice(&self.legacy_args)?;
+            out.unsafe_blocks.try_extend_from_slice(&self.unsafe_blocks)?;
+            out.synthetic_matches.try_extend_from_slice(&self.synthetic_matches)?;
+            out.expr_editions.try_extend_from_slice(&self.expr_editions)?;
+            out.pat_editions.try_extend_from_slice(&self.pat_editions)?;
+            out.super_lets.try_extend_from_slice(&self.super_lets)?;
+            out.ghost_lets.try_extend_from_slice(&self.ghost_lets)?;
+            out.ghost_blocks.try_extend_from_slice(&self.ghost_blocks)?;
+            out.proof_blocks.try_extend_from_slice(&self.proof_blocks)?;
+            out.region_stmts.try_extend_from_slice(&self.region_stmts)?;
+            out.with_stmts.try_extend_from_slice(&self.with_stmts)?;
+            out.with_blocks.try_extend_from_slice(&self.with_blocks)?;
+            out.pat_regions.try_extend_from_slice(&self.pat_regions)?;
+            out.expr_regions.try_extend_from_slice(&self.expr_regions)?;
+            out.const_gaps.try_extend_from_slice(&self.const_gaps)?;
+            out.record_expr_schemas.try_extend_from_slice(&self.record_expr_schemas)?;
+            out.closure_param_regions.try_extend_from_slice(&self.closure_param_regions)?;
+            out.loop_marks.try_extend_from_slice(&self.loop_marks)?;
+            out.for_indices_loops.try_extend_from_slice(&self.for_indices_loops)?;
+            out.mut_method_bases.try_extend_from_slice(&self.mut_method_bases)?;
+            out.inline_fors.try_extend_from_slice(&self.inline_fors)?;
+            out.requires.try_extend_from_slice(&self.requires)?;
+            out.decreases.try_extend_from_slice(&self.decreases)?;
+            out.recommends.try_extend_from_slice(&self.recommends)?;
+            out.ensures.try_extend_from_slice(&self.ensures)?;
+            out.asm_text.try_push_str(self.asm_text.as_str())?;
+        }
+        Ok(copy)
+    }
+}
+
+impl TypeckBody {
     /// The body as blaze-typeck reads it, its types in `types` (the table [`to_typeck`] filled).
     pub fn view<'b>(&'b self, types: PTys<'b>) -> tc::BodyView<'b> {
         tc::BodyView {
@@ -1863,7 +1966,11 @@ impl Conv<'_, '_, '_, '_, '_> {
                 match kind {
                     // A `try` block is a block its `?`s break to, its tail already `Try::from_output`.
                     BlockKind::Plain | BlockKind::Try => {}
-                    BlockKind::Unsafe => self.out.unsafe_blocks.push(e),
+                    BlockKind::Unsafe => {
+                        self.out.unsafe_blocks.push(e);
+                        let hazards = self.v.block_hazards(e).unwrap_or(blaze_zir::UnsafeHazards::Invalid);
+                        self.tys.body.block_hazards.try_push((e, hazards)).map_err(|r| tc::error::table_alloc(r.why))?;
+                    }
                     BlockKind::Ghost => self.out.ghost_blocks.push(e),
                     BlockKind::Proof => self.out.proof_blocks.push(e),
                     BlockKind::Const => return Ok(tc::Expr::ConstBlock { stmts, tail, scope }),
@@ -1957,6 +2064,7 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::OutRef { operand } => tc::Expr::OutRef { operand },
             Expr::Cast { operand, ty } => {
                 self.record_expr_type_regions(e, ty)?;
+                self.record_callable(operand, ty)?;
                 tc::Expr::Cast { operand, ty: self.ty(ty)? }
             }
             Expr::Tuple { elems } => tc::Expr::Tuple { elems: self.exprs(elems)? },
@@ -2443,6 +2551,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                     self.record_pat_type_regions(pat, tid)?;
                 }
                 if let (Some(tid), Some(init_e)) = (ty, init) {
+                    self.record_callable(init_e, tid)?;
                     self.record_let_fn_ptr_regions(tid, init_e)?;
                     self.record_callable_type_regions(init_e, tid)?;
                 }
@@ -2451,6 +2560,13 @@ impl Conv<'_, '_, '_, '_, '_> {
             Stmt::Expr { expr, semi } => tc::Stmt::Expr { expr, semi },
             Stmt::Item { .. } => tc::Stmt::Item,
         })
+    }
+
+    fn record_callable(&mut self, expr: ExprId, ty: TypeId) -> Result<(), Refused> {
+        if let Some(contract) = callable_annotation(self.v, ty)? {
+            self.tys.body.callables.try_push((expr, contract)).map_err(|r| tc::error::table_alloc(r.why))?;
+        }
+        Ok(())
     }
 
     /// Records the whole region signature of a written callable type annotation (`Box<dyn Fn(..)>`,
@@ -2710,6 +2826,13 @@ pub fn to_typeck<'a>(
         3 => blaze_surface::Edition::E2024,
         tag => return Err(BadRow { column: "body edition", tag: u16::try_from(tag).unwrap_or(u16::MAX) }.into()),
     };
+    tys.body.clear();
+    tys.body.fn_hazards = view.fn_hazards().or_else(|| {
+        use blaze_zir::body::machine::sig;
+        (view.head_opt(head::SYNTAX) == Some(u32::from(u16::from(blaze_zir::SyntaxKind::FN)))
+            && view.head_opt(head::FLAGS).is_some_and(|flags| flags & sig::UNSAFE != 0))
+            .then_some(blaze_zir::UnsafeHazards::Invalid)
+    });
     let mut out = Guarded::new(TypeckBody {
         fn_mode: view.fn_mode(),
         exprs: Vec::with_capacity(view.exprs.len().min(INITIAL_ROWS)),
@@ -2794,6 +2917,9 @@ pub fn to_typeck<'a>(
         let mark = view.mark_of_expr(id)?;
         let ed = mark.map_or(body_edition, |m| edition(m.edition));
         push_run(&mut c.out.expr_editions, id, ed, body_edition);
+        if let Some(origin) = view.is_pattern_expr(id) {
+            c.tys.body.is_patterns.try_push((id, origin)).map_err(|r| tc::error::table_alloc(r.why))?;
+        }
         let e = c.expr(id, mark.is_some())?;
         c.out.exprs.push(e);
     }
@@ -2831,6 +2957,7 @@ pub fn to_typeck<'a>(
         let s = c.stmt(StmtId(len(i)?))?;
         c.out.stmts.push(s);
     }
+    c.tys.body.callables.sort_unstable_by_key(|row| row.0);
     c.out.closure_param_regions.sort_unstable();
     sort_regions(&mut c.out.pat_regions);
     sort_regions(&mut c.out.expr_regions);
@@ -2850,6 +2977,7 @@ pub fn to_typeck<'a>(
             }
         }
     }
+    out.retain_occurrences(&tys.body)?;
     Ok(out)
 }
 
@@ -3875,6 +4003,80 @@ mod record_ops_tests {
         fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
             blaze_zir::body::CfgAnswer::Yes
         }
+    }
+
+    #[test]
+    fn copied_body_keeps_scopes_and_both_is_lowerings() -> Result<(), &'static str> {
+        use blaze_zir::body::{NoModule, lower_body_with_extensions};
+        let alloc = blaze_own::testing::heap().alloc();
+        let lowered = success(lower_body_with_extensions(
+            "unsafe(ptr) fn f(cb: fn[&](u8) -> bool / e) { proof { true; } unsafe(bounds) { if x is Some(v) { v; } x is Some(y) } }",
+            blaze_surface::Edition::E2024, blaze_zir::Extensions::ALL_BLAZE, &mut TestCfg, &mut NoModule, alloc,
+        ));
+        let source = lowered.view();
+        assert!(source.diags.is_empty(), "{:?}", source.diags);
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+        let body = success(with alloc = alloc { to_typeck(&source, tc::ItemKey(1), &mut tys, &mut env) });
+        let mut copy = success(blaze_own::CloneIn::try_clone_in(&body, alloc));
+        let fork = success(tys.fork_in(alloc));
+        tys.clear();
+        assert_eq!(tys.view().fn_hazards, None);
+        let input = copy.view(fork.view());
+        assert!(matches!(input.fn_hazards(), Some(blaze_zir::UnsafeHazards::Scoped(_))));
+        assert_eq!(input.fn_hazards(), source.fn_hazards());
+        assert_eq!(input.params.len(), 1);
+        let &[block] = input.unsafe_blocks else { return Err("missing unsafe block") };
+        assert_eq!(input.block_hazards(block), source.block_hazards(block));
+        assert_ne!(input.block_hazards(block), input.fn_hazards());
+        let mut chains = 0;
+        let mut matches = 0;
+        for i in 0..source.exprs.len() {
+            let Ok(index) = u32::try_from(i) else { return Err("expression index") };
+            let id = ExprId(index);
+            assert_eq!(input.is_pattern_expr(id), source.is_pattern_expr(id));
+            if let Some(origin) = input.is_pattern_expr(id) {
+                if origin.in_condition_chain { chains += 1 } else { matches += 1 }
+            }
+        }
+        assert_eq!((chains, matches), (1, 1));
+        assert!(tc::project_owned_body(&mut copy, alloc));
+        let cached = copy.view(tc::PTys::EMPTY);
+        assert_eq!(cached.fn_hazards(), source.fn_hazards());
+        let &[runtime] = cached.unsafe_blocks else { return Err("missing projected unsafe block") };
+        assert_eq!(cached.source_expr(runtime), block);
+        assert_eq!(cached.block_hazards(runtime), source.block_hazards(block));
+        assert_eq!(cached.types.is_patterns.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn copied_item_keeps_callback_contract_from_signature() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let file = super::Guarded::new(success(with alloc = alloc {
+            blaze_zir::lower_file(
+                b"fn run(x: u8, cb: fn[&](u8) -> bool / e) / e { cb(x); }",
+                blaze_zir::Edition::Edition2024,
+                blaze_zir::Extensions::ALL_BLAZE,
+            )
+        }), alloc);
+        let view = file.view();
+        let item = (0..view.item_kind.len()).find(|&i| view.item_name_text(i) == "run").ok_or("missing run")?;
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+        let body = success(with alloc = alloc {
+            super::lower_zir_item_to_typeck(
+                view, item, tc::ItemKey(1), &mut TestCfg, &mut blaze_zir::body::NoModule, &mut tys, &mut env,
+            )
+        });
+        let copy = with alloc = alloc { body.copy_in() };
+        let kept = success(tys.keep_in(alloc));
+        tys.clear();
+        let input = copy.view(success(kept.view(&tys)));
+        let &[(1, (capture, row))] = input.types.param_callables else { return Err("missing callback") };
+        assert_eq!(capture, blaze_ty::CallableCapture::Ref);
+        assert_eq!(row.vars(), &[blaze_ty::effect_ty::EffectVar(0)]);
+        Ok(())
     }
 
     fn alias_regions<const N: usize>(src: &str, out: &mut [Name; N]) -> Result<usize, BadRow> {

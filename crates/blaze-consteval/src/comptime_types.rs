@@ -24,8 +24,115 @@ use crate::{host_count, host_index};
 use blaze_hash::cap::{Entry, Map};
 use blaze_ids::Hasher;
 use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_ty::{ComptimeArg, ComptimeValue, IntTy, LinearConstExpr, TargetLayout, Ty, UintTy};
+use blaze_typeck::ItemKey;
 
 use crate::record::RecordKey;
+
+/// Both parameter spellings share this identity within a type arena and parameter scope.
+/// Keep aggregate contents and full type keys intact beyond the scalar ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnifiedComptimeArg<'a> {
+    Type(Ty),
+    Value(ComptimeValue),
+    /// Canonical bytes of a string, byte sequence or struct in declaration order,
+    /// without padding, host addresses or uninitialized bytes.
+    Bytes { ty: Ty, bytes: &'a [u8] },
+    TypeKey(TypeKey),
+    /// A normalized array length with parameters still to substitute.
+    Linear(&'a LinearConstExpr<'a>),
+}
+
+impl From<ComptimeArg> for UnifiedComptimeArg<'_> {
+    fn from(arg: ComptimeArg) -> Self {
+        match arg {
+            ComptimeArg::Type(ty) => Self::Type(ty),
+            ComptimeArg::Value(value) => Self::Value(value),
+        }
+    }
+}
+
+impl<'a> UnifiedComptimeArg<'a> {
+    /// AIR type handles must be resolved by their owning arena. AIR integers are signed i128.
+    pub fn from_air(arg: ComptimeArgVal<'a>, resolve: impl FnOnce(ComptimeType) -> Option<Ty>) -> Option<Self> {
+        Some(match arg {
+            ComptimeArgVal::Type(handle) => Self::Type(resolve(handle)?),
+            ComptimeArgVal::Int(n) => Self::Value(ComptimeValue {
+                ty: Ty::int(IntTy::I128),
+                bits: u128::from_le_bytes(n.to_le_bytes()),
+            }),
+            ComptimeArgVal::Bool(b) => Self::Value(ComptimeValue { ty: Ty::BOOL, bits: u128::from(b) }),
+            ComptimeArgVal::Str(s) => Self::Bytes { ty: Ty::STR, bytes: s.as_bytes() },
+        })
+    }
+
+    /// Project only arguments represented losslessly by the type checker's scalar API.
+    pub fn to_comptime_arg(self) -> Option<ComptimeArg> {
+        match self {
+            Self::Type(ty) => Some(ComptimeArg::Type(ty)),
+            Self::Value(value) => Some(ComptimeArg::Value(value)),
+            Self::Bytes { .. } | Self::TypeKey(_) | Self::Linear(_) => None,
+        }
+    }
+
+    /// Cancellation can turn a symbolic length into an ordinary usize argument.
+    pub fn array_len(expr: &'a LinearConstExpr<'a>, layout: TargetLayout) -> Result<Self, ConstExprError> {
+        if expr.terms().is_empty() {
+            Self::eval_array_len(expr, &[], layout)
+        } else {
+            Ok(Self::Linear(expr))
+        }
+    }
+
+    /// LinearConstExpr represents an algebraic sum. Check the concrete target usize
+    /// bound after substitution, before converting the result to an unsigned value.
+    pub fn eval_array_len(
+        expr: &LinearConstExpr<'_>,
+        bindings: &[i128],
+        layout: TargetLayout,
+    ) -> Result<Self, ConstExprError> {
+        let n = eval_normalized_const_expr(expr, bindings)?;
+        if !layout.domain_fits_uint(n, n, UintTy::Usize) {
+            return Err(ConstExprError::OutOfRange { value: n, layout });
+        }
+        Ok(Self::Value(ComptimeValue { ty: Ty::uint(UintTy::Usize), bits: n.unsigned_abs() }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstExprError {
+    MissingBinding { param: u32 },
+    Overflow,
+    OutOfRange { value: i128, layout: TargetLayout },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnifiedEvalError {
+    Ineligible { callee: ItemKey },
+    UnsupportedArgument { index: usize },
+    Length(ConstExprError),
+    Alloc(blaze_own::AllocFailure),
+    Evaluation(ComptimeTypeError),
+}
+
+/// Substitute bindings indexed by parameter number into the canonical sum built by
+/// [`LinearConstExpr::add`], [`LinearConstExpr::sub`] and [`LinearConstExpr::scale`].
+pub fn eval_normalized_const_expr(expr: &LinearConstExpr<'_>, bindings: &[i128]) -> Result<i128, ConstExprError> {
+    let mut sum = expr.offset();
+    for term in expr.terms() {
+        let &value = bindings.get(host_index(term.param))
+            .ok_or(ConstExprError::MissingBinding { param: term.param })?;
+        let product = term.coeff.checked_mul(value).ok_or(ConstExprError::Overflow)?;
+        sum = sum.checked_add(product).ok_or(ConstExprError::Overflow)?;
+    }
+    Ok(sum)
+}
+
+/// Use the interpreter's edition, effect and capability checks for a function with a body.
+pub fn is_comptime_evaluator(world: &impl crate::ConstWorld, caller: ItemKey, callee: ItemKey) -> bool {
+    crate::call_kind(world, caller, callee) == crate::FnKind::Const
+        && world.const_unstable_denied(caller, callee).is_none()
+}
 
 /// Domain separator for [`comptime_type_record_key`].
 pub const COMPTIME_TYPE_RECORD_DOMAIN: &str = "blaze-consteval comptime-type 1";
@@ -537,6 +644,51 @@ impl ComptimeTypeEvaluator {
         }
     }
 
+    /// Invoke a resolved type function using its caller's bindings and target.
+    /// The resolver maps type-checker types into this evaluator's arena.
+    pub fn eval_unified_type_fn<'a>(
+        &mut self, world: &impl crate::ConstWorld, caller: ItemKey, callee: ItemKey,
+        function: TypeKey, args: &[UnifiedComptimeArg<'a>], bindings: &[i128],
+        layout: TargetLayout, mut resolve: impl FnMut(Ty) -> Option<ComptimeType>,
+        body: ComptimeTypeExpr<'a>, limits: ComptimeTypeLimits,
+    ) -> Result<ConstVal<'a>, UnifiedEvalError> using alloc: Alloc<'_> {
+        if !is_comptime_evaluator(world, caller, callee) {
+            return Err(UnifiedEvalError::Ineligible { callee });
+        }
+        if args.len() > limits.fuel {
+            return Err(UnifiedEvalError::Evaluation(ComptimeTypeError::FuelExhausted));
+        }
+        let mut values = LinearGuard::new(Vec::new(), move |v: Vec<ConstVal<'a>>| v.drop_with(alloc));
+        for (index, &arg) in args.iter().enumerate() {
+            let unsupported = UnifiedEvalError::UnsupportedArgument { index };
+            let concrete = if let UnifiedComptimeArg::Linear(expr) = arg {
+                UnifiedComptimeArg::eval_array_len(expr, bindings, layout).map_err(UnifiedEvalError::Length)?
+            } else {
+                arg
+            };
+            let value = match concrete {
+                UnifiedComptimeArg::Type(ty) => ConstVal::Type(resolve(ty).ok_or(unsupported)?),
+                UnifiedComptimeArg::Value(ComptimeValue { ty, bits }) if ty == Ty::BOOL && bits <= 1 =>
+                    ConstVal::Bool(bits == 1),
+                UnifiedComptimeArg::Value(ComptimeValue { ty, bits }) if ty == Ty::int(IntTy::I128) =>
+                    ConstVal::Int(i128::from_le_bytes(bits.to_le_bytes())),
+                UnifiedComptimeArg::Value(ComptimeValue { ty, bits }) if ty == Ty::uint(UintTy::Usize) => {
+                    let value = i128::try_from(bits).map_err(|_| unsupported)?;
+                    if !layout.domain_fits_uint(value, value, UintTy::Usize) {
+                        return Err(UnifiedEvalError::Length(ConstExprError::OutOfRange { value, layout }));
+                    }
+                    ConstVal::Int(value)
+                }
+                UnifiedComptimeArg::Bytes { ty, bytes } if ty == Ty::STR =>
+                    ConstVal::Str(core::str::from_utf8(bytes).map_err(|_| unsupported)?),
+                UnifiedComptimeArg::Bytes { .. } | UnifiedComptimeArg::Value(_)
+                | UnifiedComptimeArg::TypeKey(_) | UnifiedComptimeArg::Linear(_) => return Err(unsupported),
+            };
+            values.try_push(value).map_err(|err| UnifiedEvalError::Alloc(err.why))?;
+        }
+        self.eval_type_fn(function, values.as_slice(), body, limits).map_err(UnifiedEvalError::Evaluation)
+    }
+
     /// Evaluate a lowered function with a shared budget. Specialize descriptor identities
     /// by argument content, never by arena-local handle numbers.
     pub fn eval_type_fn<'a>(
@@ -722,6 +874,7 @@ impl DropWith<Alloc<'_>> for ComptimeTypeEvaluator {
 
 #[cfg(test)]
 mod tests {
+    use super::{ConstExprError, UnifiedComptimeArg, UnifiedEvalError, eval_normalized_const_expr, is_comptime_evaluator};
     use super::{
         AirBodyProvider, AirTypeExpr, CachedComptimeType, ComptimeEnumBuilder, ComptimeEvalLimits,
         ComptimeStructBuilder, ComptimeType, ComptimeTypeArena, ComptimeTypeError,
@@ -737,6 +890,125 @@ mod tests {
         self as tc, ComptimeEvalFailure as Failure, ComptimeTypeEvaluatorHook,
     };
     use blaze_zir::{Edition, Extensions};
+    use blaze_ty::{
+        ComptimeArg, ComptimeValue, IntTy, LinearConstError, LinearConstExpr, PtrBytes, TargetLayout,
+        Ty, TyCx, UintTy,
+    };
+
+    #[test]
+    fn const_and_comptime_share_typed_arguments() {
+        let mut cx = TyCx::new_in(blaze_own::testing::heap().alloc());
+        let handle = ComptimeType(37);
+        let resolve = |ty: ComptimeType| (ty == handle).then_some(Ty::CHAR);
+        for (air, typed) in [
+            (ConstVal::Type(handle), ComptimeArg::Type(Ty::CHAR)),
+            (ConstVal::Int(-1), ComptimeArg::Value(ComptimeValue { ty: Ty::int(IntTy::I128), bits: u128::MAX })),
+            (ConstVal::Bool(true), ComptimeArg::Value(ComptimeValue { ty: Ty::BOOL, bits: 1 })),
+        ] {
+            let arg = typed.to_arg_kind(&mut cx);
+            let legacy = ComptimeArg::from_arg_kind(&cx, arg).map(UnifiedComptimeArg::from);
+            assert_eq!(UnifiedComptimeArg::from_air(air, resolve), legacy);
+            assert_eq!(legacy.and_then(UnifiedComptimeArg::to_comptime_arg), Some(typed));
+        }
+        assert_eq!(UnifiedComptimeArg::from_air(ConstVal::Type(handle), |_| None), None);
+        let ch = ComptimeArg::Value(ComptimeValue { ty: Ty::CHAR, bits: u128::from(u32::from('λ')) });
+        assert_eq!(UnifiedComptimeArg::from(ch).to_comptime_arg(), Some(ch));
+        let bytes = "λ".as_bytes();
+        let text = UnifiedComptimeArg::Bytes { ty: Ty::STR, bytes };
+        assert_eq!(UnifiedComptimeArg::from_air(ConstVal::Str("λ"), resolve), Some(text));
+        let pair = cx.tys.tuple_of(&[Ty::uint(UintTy::U8), Ty::uint(UintTy::U8)]);
+        let fields = UnifiedComptimeArg::Bytes { ty: pair, bytes };
+        assert_ne!(fields, text);
+        assert_eq!(fields.to_comptime_arg(), None);
+        assert_eq!(UnifiedComptimeArg::TypeKey(TypeKey::of_named("app::Pair")).to_comptime_arg(), None);
+    }
+
+    #[test]
+    fn normalized_lengths_share_identity_and_substitute() -> Result<(), LinearConstError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let n = LinearConstExpr::param(0, alloc)?;
+        let m = LinearConstExpr::param(1, alloc)?;
+        let c = |value| LinearConstExpr::constant(value, alloc);
+        let layout = TargetLayout::new(PtrBytes::B4);
+        let sum = n.add(&m)?;
+        assert_eq!(UnifiedComptimeArg::array_len(&sum, layout), UnifiedComptimeArg::array_len(&m.add(&n)?, layout));
+        assert_eq!(n.add(&c(1))?.add(&c(2))?, n.add(&c(3))?);
+        let seven = UnifiedComptimeArg::from(ComptimeArg::Value(ComptimeValue { ty: Ty::uint(UintTy::Usize), bits: 7 }));
+        assert_eq!(UnifiedComptimeArg::eval_array_len(&sum, &[2, 5], layout), Ok(seven));
+        assert_eq!(UnifiedComptimeArg::array_len(&n.sub(&n)?.add(&c(7))?, layout), Ok(seven));
+        assert_eq!(eval_normalized_const_expr(&m.sub(&n)?.scale(3)?, &[2, 5]), Ok(9));
+        assert_eq!(eval_normalized_const_expr(&sum, &[2]), Err(ConstExprError::MissingBinding { param: 1 }));
+        assert_eq!(eval_normalized_const_expr(&sum, &[i128::MAX, 1]), Err(ConstExprError::Overflow));
+        assert_eq!(eval_normalized_const_expr(&n.scale(2)?, &[i128::MAX]), Err(ConstExprError::Overflow));
+        let wide = TargetLayout::new(PtrBytes::B8);
+        let large = 1_i128 << 32;
+        for value in [-1, large] {
+            assert_eq!(UnifiedComptimeArg::eval_array_len(&n, &[value], layout),
+                Err(ConstExprError::OutOfRange { value, layout }));
+        }
+        assert_eq!(UnifiedComptimeArg::array_len(&c(large), wide),
+            Ok(UnifiedComptimeArg::Value(ComptimeValue { ty: Ty::uint(UintTy::Usize), bits: 1_u128 << 32 })));
+        Ok(())
+    }
+
+    #[test]
+    fn unified_type_calls_check_purity_and_target_overflow() -> Result<(), LinearConstError> {
+        let mut world = crate::fixture::World::new();
+        let caller = world.konst("N", "u32", "7");
+        let plain = world.plain_fn("plain", &[], "u32", "{ 7 }");
+        let marked = world.const_fn("marked", &[], "u32", "{ 7 }");
+        let alloc = blaze_own::testing::heap().alloc();
+        let expr = LinearConstExpr::param(0, alloc)?.add(&LinearConstExpr::constant(1, alloc))?;
+        let args = [UnifiedComptimeArg::Linear(&expr)];
+        let narrow = TargetLayout::new(PtrBytes::B4);
+        let wide = TargetLayout::new(PtrBytes::B8);
+        let value = i128::from(u32::MAX) + 1;
+        with alloc = alloc {
+            let mut eval = LinearGuard::new(ComptimeTypeEvaluator::new(), move |e: ComptimeTypeEvaluator| e.drop_with(alloc));
+            let function = TypeKey::of_named("app::Sized");
+            let body = ComptimeTypeExpr::Struct(StructDesc::rust(&[]));
+            let limits = ComptimeTypeLimits::default();
+            let mut call = |callee, layout| eval.eval_unified_type_fn(
+                &world, caller, callee, function, &args, &[i128::from(u32::MAX)], layout, |_| None, body, limits,
+            );
+            assert_eq!(call(plain, wide), Err(UnifiedEvalError::Ineligible { callee: plain }));
+            assert_eq!(call(marked, narrow), Err(UnifiedEvalError::Length(
+                ConstExprError::OutOfRange { value, layout: narrow },
+            )));
+            let result = call(marked, wide);
+            assert!(matches!(result, Ok(ConstVal::Type(_))));
+            assert_eq!(result, eval.eval_type_fn(function, &[ConstVal::Int(value)], body, limits)
+                .map_err(UnifiedEvalError::Evaluation));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generic_evaluators_share_the_interpreter_purity_gate() {
+        use blaze_air::const_eval_seam::ConstUsingCaps;
+        use blaze_ty::effect_ty::EffectRow;
+        use blaze_typeck::BlazeEdition;
+        use crate::fixture::World;
+
+        let mut world = World::new();
+        let caller = world.konst("N", "u32", "7");
+        let plain = world.plain_fn("size", &[], "u32", "{ 7 }");
+        let marked = world.const_fn("read", &[], "u32", "{ 7 }");
+        world.fn_effects(plain, EffectRow::PURE, ConstUsingCaps::EMPTY);
+        assert!(!is_comptime_evaluator(&world, caller, plain));
+        world.blaze_edition(BlazeEdition::Blaze2026_11);
+        assert!(is_comptime_evaluator(&world, caller, plain));
+        world.fn_effects(plain, EffectRow::PURE, ConstUsingCaps::ALLOC);
+        assert!(is_comptime_evaluator(&world, caller, plain));
+        world.set_const_unstable(plain, "const_size", None);
+        assert!(!is_comptime_evaluator(&world, caller, plain));
+        world.allow_const_fn_unstable(caller, "const_size");
+        assert!(is_comptime_evaluator(&world, caller, plain));
+        for callee in [plain, marked] {
+            world.fn_effects(callee, EffectRow::PURE, ConstUsingCaps::FS);
+            assert!(!is_comptime_evaluator(&world, caller, callee));
+        }
+    }
 
     struct Bodies<'a>(&'a [(TypeKey, AirTypeExpr<'a>)]);
 

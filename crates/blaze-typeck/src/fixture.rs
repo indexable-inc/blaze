@@ -164,9 +164,12 @@ pub struct Fx {
     /// Declared `using` capability parameters per fn ([`Fx::set_using_params`]).
     fn_using: HashMap<ItemKey, Vec<crate::world::UsingParam>>,
     param_names: HashMap<ItemKey, Vec<Option<Name>>>,
+    param_defaults: HashMap<ItemKey, Vec<bool>>,
     param_positional_opt_out: BTreeMap<ItemKey, Vec<bool>>,
     tracks_effect_rows: bool,
+    pub(crate) param_callables: HashMap<ItemKey, Vec<Option<crate::effect_row::Callable>>>,
     effect_rows: HashMap<ItemKey, EffectRow>,
+    pub(crate) unsafe_hazards: HashMap<ItemKey, blaze_zir::UnsafeHazards>,
     tracks_using_caps: bool,
     using_caps: HashMap<ItemKey, ConstUsingCaps>,
     /// Declared return region `-> T in r` per fn ([`Fx::set_return_region`]).
@@ -369,9 +372,12 @@ impl Fx {
             param_views: Vec::new(),
             fn_using: HashMap::new(),
             param_names: HashMap::new(),
+            param_defaults: HashMap::new(),
             param_positional_opt_out: BTreeMap::new(),
             tracks_effect_rows: true,
+            param_callables: HashMap::new(),
             effect_rows: HashMap::new(),
+            unsafe_hazards: HashMap::new(),
             tracks_using_caps: true,
             using_caps: HashMap::new(),
             fn_return_region: Vec::new(),
@@ -1196,6 +1202,11 @@ impl Fx {
         self.adt_row(item).map(|a| Adt { kind: a.kind, generics: a.generics, variants: &a.variants, fields: &a.fields, types: self.t.view() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_param_defaults(&mut self, item: ItemKey, flags: &[bool]) {
+        self.param_defaults.insert(item, flags.to_vec());
+    }
+
     pub fn set_param_names(&mut self, item: ItemKey, names: &[Option<Name>]) {
         self.param_positional_opt_out.remove(&item);
         self.param_names.insert(item, names.to_vec());
@@ -1517,12 +1528,24 @@ impl World for Fx {
         Ok(self.sig_of(item))
     }
 
+    fn fn_unsafe_hazards(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_zir::UnsafeHazards>> {
+        Ok(self.unsafe_hazards.get(&item).copied())
+    }
+
     fn fn_param_names(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
         Ok(self.param_names.get(&item).map(Vec::as_slice))
     }
 
+    fn fn_param_defaults(&self, _: Seal, item: ItemKey) -> Fetch<&[bool]> {
+        Ok(self.param_defaults.get(&item).map_or(&[], Vec::as_slice))
+    }
+
     fn fn_param_positional_opt_out(&self, _: Seal, item: ItemKey) -> Fetch<Option<&[bool]>> {
         Ok(self.param_positional_opt_out.get(&item).map(Vec::as_slice))
+    }
+
+    fn fn_param_callables(&self, _: Seal, item: ItemKey) -> Fetch<&[Option<crate::effect_row::Callable>]> {
+        Ok(self.param_callables.get(&item).map_or(&[], Vec::as_slice))
     }
 
     fn tracks_effect_rows(&self, _: Seal) -> bool {
@@ -1706,6 +1729,10 @@ impl World for Fx {
     fn closure_with_captures(&self, seal: Seal, owner: ItemKey, ordinal: u32) -> Fetch<Option<(crate::world::ClosureFacts<'_>, Option<PTy>)>> {
         let env = self.closure_capture.filter(|r| r.0 == owner && r.1 == ordinal).map(|r| r.2);
         self.closure(seal, owner, ordinal).map(|row| row.map(|call| (call, env)))
+    }
+    fn intrinsic_name(&self, _: Seal, item: ItemKey) -> Fetch<Option<Name>> {
+        let intrinsic = self.attrs.iter().any(|&(key, attrs)| key == item && attrs.0 & TypeAttrs::INTRINSIC != 0);
+        Ok(self.fn_row(item).filter(|_| intrinsic).map(|row| row.name))
     }
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
         if self.withheld.contains(&crate::world::Question::Attrs(item)) {

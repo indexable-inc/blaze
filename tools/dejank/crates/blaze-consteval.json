@@ -11,6 +11,25 @@
   "last_pr": 4098,
   "fixed": [
     {
+      "lane": "H570c",
+      "pr": null,
+      "severity": "P1",
+      "summary": "Use the target pointer width throughout constant evaluation and unify const and comptime generic arguments.",
+      "mechanism": "TargetLayout supplies the pointer width for arithmetic, casts, memory, preconditions, code cache checks and record keys. UnifiedComptimeArg bridges AIR arguments and blaze_ty values. The evaluator uses the existing call purity policy and substitutes bindings into normalized LinearConstExpr array lengths with checked arithmetic.",
+      "files": [
+        "crates/blaze-consteval/src/arith.rs",
+        "crates/blaze-consteval/src/comptime_types.rs",
+        "crates/blaze-consteval/src/const_requires.rs",
+        "crates/blaze-consteval/src/layout.rs",
+        "crates/blaze-consteval/src/lib.rs",
+        "crates/blaze-consteval/src/machine.rs",
+        "crates/blaze-consteval/src/machine/code.rs",
+        "crates/blaze-consteval/src/mem.rs",
+        "crates/blaze-consteval/src/record.rs",
+        "crates/blaze-consteval/src/tests/read_via_copy.rs"
+      ]
+    },
+    {
       "lane": "H576b",
       "pr": null,
       "severity": "P2",

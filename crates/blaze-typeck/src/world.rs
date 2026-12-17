@@ -1505,12 +1505,32 @@ pub trait World {
     }
 
     fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>>;
+
+    /// Unsafe contract on the declaration. Older providers have no scoped metadata.
+    fn fn_unsafe_hazards(&self, _: Seal, _: ItemKey) -> Fetch<Option<blaze_zir::UnsafeHazards>> {
+        Ok(None)
+    }
+
+    /// Declaration name of a compiler intrinsic. A call-site alias has no authority
+    /// to choose which scoped unsafe grant covers the operation.
+    fn intrinsic_name(&self, _: Seal, _: ItemKey) -> Fetch<Option<Name>> {
+        Ok(None)
+    }
     /// Names aligned with `FnSig::inputs`, including the receiver and trailing capabilities.
     /// A missing column means labels are unavailable. Wildcards retain `_` for positional
     /// opt-out, while unnamed and destructured parameters have no name.
     fn fn_param_names(&self, _: Seal, _: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
         Ok(None)
     }
+
+    /// Declaration defaults aligned with `FnSig::inputs`. An absent slot is required.
+    /// Receivers and ambient capabilities cannot be defaulted.
+    fn fn_param_defaults(&self, _: Seal, _: ItemKey) -> Fetch<&[bool]> {
+        Ok(&[])
+    }
+
+    /// Dependencies observed while checking a declaration's default expression.
+    fn record_param_default_reads(&self, _owner: ItemKey, _slot: usize, _reads: &ReadList<'_>) {}
 
     /// Explicit positional opt-out flags (`_`-prefixed parameter names) aligned with
     /// `FnSig::inputs`. `None` means no separate opt-out column is supplied.
@@ -1538,6 +1558,12 @@ pub trait World {
     /// `None` means unavailable unless the world explicitly tracks capability summaries.
     fn fn_using_caps(&self, _: Seal, _: ItemKey) -> Fetch<Option<ConstUsingCaps>> {
         Ok(None)
+    }
+
+    /// Written callable contracts aligned to FnSig inputs, including self. Equal
+    /// pointer types can have distinct environments and tails in different slots.
+    fn fn_param_callables(&self, _: Seal, _: ItemKey) -> Fetch<&[Option<crate::effect_row::Callable>]> {
+        Ok(&[])
     }
 
     fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>>;
@@ -1838,10 +1864,14 @@ pub trait Holed {
 #[derive(Default)]
 struct FnFacts<'w> {
     sig: Option<FnSig<'w>>,
+    unsafe_hazards: Option<blaze_zir::UnsafeHazards>,
+    intrinsic_name: Option<Name>,
+    defaults: &'w [bool],
     names: Option<&'w [Option<Name>]>,
     positional_opt_out: Option<&'w [bool]>,
     effects: Option<EffectRow>,
     using_caps: Option<ConstUsingCaps>,
+    callables: &'w [Option<crate::effect_row::Callable>],
 }
 
 impl Holed for FnFacts<'_> {
@@ -3036,10 +3066,14 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         let got = world.fn_sig(Self::seal(), item).and_then(|sig| {
             Ok(FnFacts {
                 sig,
+                unsafe_hazards: world.fn_unsafe_hazards(Self::seal(), item)?,
+                intrinsic_name: world.intrinsic_name(Self::seal(), item)?,
+                defaults: world.fn_param_defaults(Self::seal(), item)?,
                 names: world.fn_param_names(Self::seal(), item)?,
                 positional_opt_out: world.fn_param_positional_opt_out(Self::seal(), item)?,
                 effects: world.fn_effect_row(Self::seal(), item)?,
                 using_caps: world.fn_using_caps(Self::seal(), item)?,
+                callables: world.fn_param_callables(Self::seal(), item)?,
             })
         });
         let tracks_effects = world.tracks_effect_rows(Self::seal());
@@ -3049,15 +3083,30 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
             // Only legacy producers without call metadata can reuse the rooted signature.
             if !tracks_effects
                 && !tracks_caps
+                && facts.unsafe_hazards.is_none()
+                && facts.intrinsic_name.is_none()
+                && facts.defaults.is_empty()
                 && facts.names.is_none()
                 && facts.positional_opt_out.is_none()
                 && facts.effects.is_none()
                 && facts.using_caps.is_none()
+                && facts.callables.is_empty()
             {
                 return Ok(Some(rooted));
             }
-            let mut hash = StableHasher::new("typeck fn signature and call metadata v4");
+            let mut hash = StableHasher::new("typeck fn signature and call metadata v6");
             hash.u64(rooted);
+            match facts.unsafe_hazards {
+                None => hash.tag(0),
+                Some(blaze_zir::UnsafeHazards::Unscoped) => hash.tag(1),
+                Some(blaze_zir::UnsafeHazards::Scoped(set)) => {
+                    hash.tag(2);
+                    hash.tag(set.bits());
+                }
+                Some(blaze_zir::UnsafeHazards::Invalid) => hash.tag(3),
+            }
+            facts.intrinsic_name.hash_into(&mut hash);
+            facts.defaults.hash_into(&mut hash);
             hash.tag(u8::from(tracks_effects));
             hash.tag(u8::from(tracks_caps));
             hash.tag(u8::from(facts.names.is_some()));
@@ -3080,6 +3129,26 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
                     hash.u32(var.0);
                 }
             }
+            for slot in facts.callables {
+                use blaze_ty::CallableCapture;
+                let Some((capture, row)) = slot else {
+                    hash.tag(0);
+                    continue;
+                };
+                hash.tag(match capture {
+                    CallableCapture::None => 1,
+                    CallableCapture::Ref => 2,
+                    CallableCapture::RefMut => 3,
+                    CallableCapture::Move => 4,
+                });
+                hash.u32(u32::from(row.base().bits()));
+                for var in row.vars() {
+                    hash.tag(1);
+                    hash.u32(var.0);
+                }
+                hash.tag(0);
+            }
+            hash.tag(5); // end of the signature's callable slots
             hash.tag(u8::from(facts.using_caps.is_some()));
             if let Some(caps) = facts.using_caps {
                 hash.u32(u32::from(caps.bits()));
@@ -3092,8 +3161,21 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         Ok(self.fn_facts(item)?.sig)
     }
 
+    pub fn fn_unsafe_hazards(&mut self, item: ItemKey) -> Result<Option<blaze_zir::UnsafeHazards>, Stop> {
+        Ok(self.fn_facts(item)?.unsafe_hazards)
+    }
+
+    pub(crate) fn fn_sig_and_intrinsic(&mut self, item: ItemKey) -> Result<(Option<FnSig<'w>>, Option<Name>), Stop> {
+        let facts = self.fn_facts(item)?;
+        Ok((facts.sig, facts.intrinsic_name))
+    }
+
     pub fn fn_param_names(&mut self, item: ItemKey) -> Result<Option<&'w [Option<Name>]>, Stop> {
         Ok(self.fn_facts(item)?.names)
+    }
+
+    pub(crate) fn fn_param_defaults(&mut self, item: ItemKey) -> Result<&'w [bool], Stop> {
+        Ok(self.fn_facts(item)?.defaults)
     }
 
     pub fn fn_param_positional_opt_out(&mut self, item: ItemKey) -> Result<Option<&'w [bool]>, Stop> {
@@ -3110,6 +3192,10 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
 
     pub fn fn_effect_row(&mut self, item: ItemKey) -> Result<Option<EffectRow>, Stop> {
         Ok(self.fn_facts(item)?.effects)
+    }
+
+    pub(crate) fn fn_param_callables(&mut self, item: ItemKey) -> Result<&'w [Option<crate::effect_row::Callable>], Stop> {
+        Ok(self.fn_facts(item)?.callables)
     }
 
     pub fn fn_using_caps(&mut self, item: ItemKey) -> Result<Option<ConstUsingCaps>, Stop> {

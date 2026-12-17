@@ -886,6 +886,12 @@ pub enum Plant {
 
 /// Extra language-trait identities provided alongside `blaze_typeck::borrow_air::Facts`.
 pub trait LowerFacts: Facts {
+    /// Body-wide metadata shared by the owner and separately lowered bodies.
+    /// Closure callers must supply the same metadata validated by the owner.
+    fn call_arguments(&self) -> (&[blaze_typeck::CallArgBinding], &[blaze_typeck::CallArgSpec]) {
+        (&[], &[])
+    }
+
     /// `core::convert::From`, when known (carries the coherent reflexive blanket
     /// `impl<T> From<T> for T`).
     fn from_trait(&self) -> Option<ItemKey> {
@@ -911,10 +917,57 @@ pub fn lower_planted<A: Allocator + Copy, F: LowerFacts>(
     plant: Plant,
     alloc: A,
 ) -> Result<Lowered<A>, Refusal> {
+    let (bindings, specs) = facts.call_arguments();
+    lower_body(body, ck, facts, plant, bindings, specs, alloc)
+}
+
+/// Lower with the successful source-to-parameter plans from type checking.
+/// Call and argument IDs must refer to this body, including after erasure.
+pub fn lower_with_bindings<A: Allocator + Copy, F: LowerFacts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    bindings: &[blaze_typeck::CallArgBinding],
+    alloc: A,
+) -> Result<Lowered<A>, Refusal> {
+    lower_body(body, ck, facts, Plant::None, bindings, &[], alloc)
+}
+
+/// Lower with the source argument metadata supplied to type checking. BodyView
+/// and Checked omit labels, so callers with named arguments must pass the specs
+/// alongside the plans, using expression IDs from the same projected body.
+pub fn lower_with_arg_specs<A: Allocator + Copy, F: LowerFacts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    bindings: &[blaze_typeck::CallArgBinding],
+    specs: &[blaze_typeck::CallArgSpec],
+    alloc: A,
+) -> Result<Lowered<A>, Refusal> {
+    if specs.is_empty() {
+        if let Some(binding) = bindings.iter().find(|binding| !binding.plan.source_order.is_empty()) {
+            return Err(Refusal { form: Form::Malformed, range: range_of(body, binding.call) });
+        }
+    }
+    lower_body(body, ck, facts, Plant::None, bindings, specs, alloc)
+}
+
+fn lower_body<A: Allocator + Copy, F: LowerFacts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    plant: Plant,
+    bindings: &[blaze_typeck::CallArgBinding],
+    specs: &[blaze_typeck::CallArgSpec],
+    alloc: A,
+) -> Result<Lowered<A>, Refusal> {
     if body.coroutine.is_some() {
         return Err(Refusal { form: Form::Coroutine, range: range_of(body, body.root) });
     }
     let mut l: blaze_own::Box<Lower<'_, '_, F, A, one_call::Production>, A> = Lower::new(body, ck, facts, alloc);
+    l.set_call_bindings(bindings, specs)?;
+    let (shared, shared_specs) = facts.call_arguments();
+    l.check_nested_plans(core::ptr::eq(shared, bindings) && shared_specs == specs)?;
     l.from_trait = facts.from_trait();
     l.plant = plant;
     l.run()?;
@@ -1127,6 +1180,7 @@ enum OriginLive {
 #[derive(Clone, Copy, Debug)]
 struct Target {
     head: Option<Block>,
+    outer_locals: usize,
     exit: Block,
     dest: Option<Local>,
     scopes: u32,
@@ -1653,6 +1707,25 @@ impl<A: Allocator> PayloadCoverage<A> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EnvTransfer {
+    Value,
+    Field(Proj),
+    Borrow(Origin),
+    CallResult,
+}
+
+/// An erased callable may own its environment even when invocation only reads it.
+#[derive(Clone)]
+struct CallableEnv<A: Allocator> {
+    path: Vec<Proj, A>,
+    origin: Origin,
+    invoke: blaze_typeck::ClosureKind,
+    non_copy: bool,
+}
+
+type CallableState<A> = BTreeMap<u32, Vec<CallableEnv<A>, A>, A>;
+
 /// One body's lowering. `R` is the call rule (rule 78, D156: one_call.rs); a lowering named
 /// without it is production's ([`one_call::Production`]).
 struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_call::Production> {
@@ -1672,6 +1745,10 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     npos_memo: ScratchVec<core::cell::Cell<u32>, A>,
     /// Relative slot starts and lengths of aggregate children, shared by all projections.
     child_slots: BTreeMap<PTy, ScratchVec<(u32, u32), A>, A>,
+    /// The portable FnPtr stores only the signature. Keep the erased environment
+    /// per relative projection, outside the signature slots and the PTy Copy cache.
+    callable_envs: CallableState<A>,
+    incoming_envs: BTreeMap<Block, CallableState<A>, A>,
     /// Original field tags shared by all residual patterns of the same union.
     union_tags: BTreeMap<PTy, BTreeMap<PTy, u32, A>, A>,
     closure_counts: core::cell::RefCell<BTreeMap<usize, Option<u32>, A>>,
@@ -1727,6 +1804,7 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     held_marks: ScratchVec<u32, A>,
     targets: BTreeMap<ExprId, Target, A>,
     two_phase: ScratchVec<Loan, A>,
+    call_bindings: &'b [blaze_typeck::CallArgBinding],
     /// Pending partial-borrow field views `(arg_expr, view)` attached to call/method arguments
     /// whose callee parameter has a non-whole `FieldView` (empty for bodies with no view calls).
     arg_views: BTreeMap<ExprId, ScratchVec<blaze_typeck::FieldView, A>, A>,
@@ -1824,6 +1902,7 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// move findings and zero loan invalidations, the body is sound under both `Copy` and `!Copy`;
     /// otherwise the body is refused with this `Form::Bound` refusal.
     copy_unknown: core::cell::Cell<Option<Refusal>>,
+    unproven_call: Option<Refusal>,
     /// Places projected from an ADT field (`(place, adt, variant, field)`), so pattern bindings
     /// extracting a fn pointer (e.g. `let Some(dup) = self.duplicator`) can trace back to the
     /// field's declared region column.
@@ -2180,6 +2259,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             drop_memo,
             npos_memo,
             child_slots: BTreeMap::new_in(alloc),
+            callable_envs: BTreeMap::new_in(alloc),
+            incoming_envs: BTreeMap::new_in(alloc),
             union_tags: BTreeMap::new_in(alloc),
             closure_counts: core::cell::RefCell::new(BTreeMap::new_in(alloc)),
             closure_depth: core::cell::Cell::new(0),
@@ -2213,6 +2294,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             held_marks: ScratchVec::new_in(alloc),
             targets: BTreeMap::new_in(alloc),
             two_phase: ScratchVec::new_in(alloc),
+            call_bindings: &[],
             arg_views: BTreeMap::new_in(alloc),
             extended: blaze_own::BTreeMap::new_in(alloc),
             super_ext: blaze_own::BTreeMap::new_in(alloc),
@@ -2254,6 +2336,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             awaited: ScratchVec::new_in(alloc),
             coarse: core::cell::Cell::new(None),
             copy_unknown: core::cell::Cell::new(None),
+            unproven_call: None,
             place_field_source: blaze_own::BTreeMap::new_in(alloc),
             local_fn_field: blaze_own::BTreeMap::new_in(alloc),
             spread_fields: blaze_own::BTreeMap::new_in(alloc),
@@ -2821,6 +2904,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// and `!Copy`; any move finding or loan invalidation refuses by name (`Form::Bound`) so we
     /// neither emit a false error nor silently accept an invalid copy/move.
     pub(crate) fn verify_copy_unknown(&self, flow: &Flow<A>) -> Result<(), Refusal> {
+        // Keep definite move diagnostics for a returned pointer. Never
+        // accept a clean flow without proof the callee preserved ownership.
+        if let Some(refusal) = self.unproven_call {
+            let Ok(record) = blaze_flow::check(flow, self.alloc) else { return Err(refusal) };
+            if record.moves.is_empty() {
+                return Err(refusal);
+            }
+        }
         let Some(refusal) = self.copy_unknown.get() else {
             return Ok(());
         };
@@ -3723,12 +3814,139 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(())
     }
 
+    // Relative paths survive whole-value moves, even for zero-slot siblings.
+    fn env_path(&self, mut p: Place) -> Vec<Proj, A> {
+        let mut path = Vec::new_in(self.alloc);
+        while let Some(proj) = self.b.proj_of(p) {
+            match proj {
+                Proj::Field(_) | Proj::Deref | Proj::DerefBox => path.push(proj),
+                Proj::Index | Proj::ConstantIndex { .. } => path.push(Proj::Index),
+                Proj::Fields(_) | Proj::Downcast(_) | Proj::Subslice { .. } => {}
+            }
+            p = Place(self.info(p).parent);
+        }
+        path.reverse();
+        path
+    }
+
+    fn value_envs(&self, p: Place) -> impl Iterator<Item = (&CallableEnv<A>, &[Proj])> + '_ {
+        let rows = self.callable_envs.get(&self.info(p).local);
+        let path = rows.map(|_| self.env_path(p));
+        rows.into_iter().flat_map(|v| v.iter()).filter_map(move |env| {
+            let rest = env.path.strip_prefix(path.as_ref()?.as_slice())?;
+            Some((env, rest))
+        })
+    }
+
+    fn owns_non_copy_env(&self, p: Place) -> bool {
+        self.value_envs(p).any(|(env, rest)| env.non_copy && !rest.contains(&Proj::Deref))
+    }
+
+    fn add_env(&mut self, local: u32, path: Vec<Proj, A>, invoke: blaze_typeck::ClosureKind, non_copy: bool) -> Origin {
+        // A returned callable has no declared environment lifetime.
+        let origin = if local == 0 { self.universal(Region::Static) } else { self.b.origin(false) };
+        self.b.mentions_no_drop(local, origin);
+        let alloc = self.alloc;
+        self.callable_envs.entry(local).or_insert_with(|| Vec::new_in(alloc))
+            .push(CallableEnv { path, origin, invoke, non_copy });
+        origin
+    }
+
+    fn transfer_callable_env(&mut self, src: Place, dst: Place, transfer: EnvTransfer) {
+        if !self.callable_envs.contains_key(&self.info(src).local) {
+            return;
+        }
+        let local = self.info(dst).local;
+        let mut prefix = self.env_path(dst);
+        match transfer {
+            EnvTransfer::Field(step) => prefix.push(step),
+            EnvTransfer::Borrow(_) => prefix.push(Proj::Deref),
+            EnvTransfer::Value | EnvTransfer::CallResult => {}
+        }
+        let mut pending = Vec::new_in(self.alloc);
+        for (env, rest) in self.value_envs(src) {
+            let mut path = prefix.clone();
+            if !matches!(transfer, EnvTransfer::CallResult) {
+                path.extend_from_slice(rest);
+            }
+            pending.push((path, env.origin, env.invoke, env.non_copy));
+        }
+        for (path, origin, invoke, non_copy) in pending {
+            let target = self.add_env(local, path, invoke, non_copy);
+            self.b.subset(origin, target);
+            if let EnvTransfer::Borrow(o) = transfer {
+                self.b.subset(origin, o);
+            }
+        }
+    }
+
+    // Keep each incoming origin at a join. A write in one arm must not
+    // erase the other arm's captures.
+    fn env_edge(&mut self, target: Block) {
+        let Some(state) = self.incoming_envs.get_mut(&target) else {
+            self.incoming_envs.insert(target, self.callable_envs.clone());
+            return;
+        };
+        for (&local, rows) in self.callable_envs.iter() {
+            let alloc = self.alloc;
+            let incoming = state.entry(local).or_insert_with(|| Vec::new_in(alloc));
+            for row in rows.iter() {
+                if !incoming.iter().any(|old| old.origin == row.origin && old.path.as_slice() == row.path.as_slice()
+                    && old.invoke == row.invoke && old.non_copy == row.non_copy)
+                {
+                    incoming.push(row.clone());
+                }
+            }
+        }
+    }
+
+    // The loop head has already been lowered. A newly captured environment
+    // reaching it would require revisiting the earlier Copy and invocation
+    // decisions. Refuse that case instead of silently dropping the back edge.
+    fn loop_back(&mut self, head: Block, outer_locals: usize, e: ExprId) -> Result<(), Refusal> {
+        let Some(entry) = self.incoming_envs.get(&head) else { return self.refuse(Form::Malformed, e) };
+        for (&local, rows) in self.callable_envs.iter() {
+            if crate::index32(local) < outer_locals && rows.iter().any(|row| {
+                !entry.get(&local).is_some_and(|old| old.iter().any(|prior| prior.origin == row.origin))
+            }) {
+                return self.refuse(Form::CalleeValueUnknown, e);
+            }
+        }
+        self.b.goto(head, self.span(e));
+        Ok(())
+    }
+
+    fn switch_with_envs(&mut self, p: Place, targets: &[Block], span: Span) -> blaze_flow::flow::Stmt {
+        for &target in targets {
+            self.env_edge(target);
+        }
+        self.b.switch(p, targets, span)
+    }
+
+    fn goto_with_envs(&mut self, target: Block, span: Span) -> blaze_flow::flow::Stmt {
+        self.env_edge(target);
+        self.b.goto(target, span)
+    }
+
+    fn start_with_envs(&mut self, block: Block) {
+        if let Some(state) = self.incoming_envs.remove(&block) {
+            self.callable_envs = state;
+        }
+        self.b.start(block);
+    }
+
     /// `dst = src` relates `src`'s type to `dst`'s at the statement just added: position by
     /// position when both are exact, each by its variance in `dst`'s type (variance.rs: the
     /// Reference's "Subtyping and Variance"; an unknown one invariant: more relations refuse
     /// more, never less); else all made equal.
     fn relate(&mut self, src: Place, dst: Place, dst_ty: TyD, e: ExprId) -> Result<(), Refusal> {
         let (s, d) = (self.info(src), self.info(dst));
+        if src != dst {
+            if self.value_envs(src).next().is_some() && self.env_path(dst).contains(&Proj::Deref) {
+                return self.refuse(Form::CalleeValueUnknown, e);
+            }
+            self.transfer_callable_env(src, dst, EnvTransfer::Value);
+        }
         if s.len == 0 || d.len == 0 || self.plant == Plant::NoRelate {
             return Ok(());
         }
@@ -3995,6 +4213,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// Promotion needs no slot counts and declines unknown proofs. Live values
     /// instead record unknowns and check by-value captures at their actual offsets.
     fn copy_with_origins(&mut self, root_ty: PTy, source: CopySource<'_>, e: ExprId) -> Result<bool, Refusal> {
+        // Two values of the same portable FnPtr can own different environments.
+        if let CopySource::Place(p) = source {
+            if self.owns_non_copy_env(p) {
+                return Ok(false);
+            }
+        }
         let promoted = matches!(source, CopySource::Static);
         match self.is_copy_pty_ans(root_ty, e)? {
             CopyAns::Copy => return Ok(true),
@@ -4184,6 +4408,25 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// `dest = v`, with its origins related.
     fn assign_val(&mut self, dest: Place, dest_ty: TyD, v: Val, e: ExprId) -> Result<(), Refusal> {
         let op = self.operand(v, e)?;
+        // Only definite writes kill a subtree. Index paths may alias.
+        let local = self.info(dest).local;
+        if self.callable_envs.contains_key(&local) && !matches!(v.at, At::Place(src) if src == dest) {
+            let path = self.env_path(dest);
+            if let At::Place(src) = v.at {
+                if self.info(src).local == local && self.env_path(src).starts_with(&path)
+                    && self.value_envs(src).next().is_some()
+                {
+                    return self.refuse(Form::CalleeValueUnknown, e);
+                }
+            }
+            if dest == self.place_of(Local(local)) {
+                self.callable_envs.remove(&local);
+            } else if !path.is_empty() && !path.contains(&Proj::Deref) && !path.contains(&Proj::Index) {
+                if let Some(rows) = self.callable_envs.get_mut(&local) {
+                    rows.retain(|env| !env.path.starts_with(&path));
+                }
+            }
+        }
         self.b.assign(dest, op, self.span(e));
         if let At::Place(p) = v.at {
             self.relate(p, dest, dest_ty, e)?;
@@ -4247,8 +4490,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn fresh(&mut self) {
+        self.callable_envs.clear();
         let b = self.b.block();
-        self.b.start(b);
+        self.start_with_envs(b);
     }
 
     /// `t = &kind p`: a loan into `t`'s first origin, `p`'s type related to `t`'s referent, and
@@ -4258,26 +4502,210 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.borrow_place(p, p, pty, kind, t, e)
     }
 
+    /// The root validates the body's plans and labels once. Nested closures
+    /// reuse those bindings without scanning the enclosing body again.
+    fn inherit_call_bindings(&mut self, bindings: &'b [blaze_typeck::CallArgBinding]) {
+        self.call_bindings = bindings;
+    }
+
+    fn set_call_bindings(
+        &mut self,
+        bindings: &'b [blaze_typeck::CallArgBinding],
+        specs: &[blaze_typeck::CallArgSpec],
+    ) -> Result<(), Refusal> {
+        if specs.windows(2).any(|pair| matches!(pair, [left, right] if left.expr >= right.expr)) {
+            return self.refuse(Form::Malformed, self.body.root);
+        }
+        let mut prev = None;
+        for binding in bindings {
+            let e = binding.call;
+            let plan = &binding.plan;
+            let (Expr::Call { args, .. } | Expr::MethodCall { args, .. }) = self.expr(e)? else {
+                return self.refuse(Form::Malformed, e);
+            };
+            let args = self.body_rows(self.body.expr_lists, args, e)?;
+            if prev.is_some_and(|id| id >= e) || args.len() != plan.source_order.len() {
+                return self.refuse(Form::Malformed, e);
+            }
+            if args.len() < plan.param_to_source.len() && !self.can_omit_call_inputs(e) {
+                return self.refuse(Form::Malformed, e);
+            }
+            prev = Some(e);
+            let mut named = false;
+            for (i, slot) in plan.source_order.iter().enumerate() {
+                if slot.source_index != i || args.get(i) != Some(&slot.expr)
+                    || plan.param_to_source.get(slot.param_index) != Some(&i)
+                    || (!slot.labeled && (named || slot.param_index != i))
+                {
+                    return self.refuse(Form::Malformed, e);
+                }
+                named |= slot.labeled;
+                // Specs cover the body, while source_index restarts at each call.
+                if !specs.is_empty() {
+                    let Ok(index) = specs.binary_search_by_key(&slot.expr, |spec| spec.expr) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    if !specs.get(index).is_some_and(|spec| spec.expr == slot.expr && spec.label.is_some() == slot.labeled) {
+                        return self.refuse(Form::Malformed, e);
+                    }
+                }
+            }
+            for (param, &source) in plan.param_to_source.iter().enumerate() {
+                if source != usize::MAX && plan.source_order.get(source).map(|slot| slot.param_index) != Some(param) {
+                    return self.refuse(Form::Malformed, e);
+                }
+            }
+        }
+        self.call_bindings = bindings;
+        // Validate before any closure tracing or positional fast path can
+        // inspect a call. Labels live in the checker's companion specs.
+        let mut labeled = blaze_own::BTreeSet::new_in(self.alloc);
+        for spec in specs {
+            if spec.label.is_some() {
+                labeled.insert(spec.expr);
+            }
+        }
+        if !labeled.is_empty() {
+            for (i, &expr) in self.body.exprs.iter().enumerate() {
+                if let Expr::Call { args, .. } | Expr::MethodCall { args, .. } = expr {
+                    let Ok(e) = u32::try_from(i).map(ExprId) else { return self.refuse(Form::Bound, self.body.root) };
+                    let ids = self.body_rows(self.body.expr_lists, args, e)?;
+                    if self.call_plan(e).is_none() && ids.iter().any(|id| labeled.contains(id)) {
+                        return self.refuse(Form::Malformed, e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Nested flows are checked separately. Never trust a positional check
+    /// for a named call when that entry point lacks the owner's plans.
+    fn check_nested_plans(&self, shared: bool) -> Result<(), Refusal> {
+        if self.call_bindings.is_empty() {
+            return Ok(());
+        }
+        let mut pending: SmallStack<ExprId, 32, A> = SmallStack::new_in(self.alloc);
+        for expr in self.body.exprs {
+            if let Expr::AsyncBlock { body, .. } = expr {
+                pending.push(*body);
+            } else if let Expr::Closure { body, .. } = expr {
+                if !shared {
+                    pending.push(*body);
+                }
+            }
+        }
+        let mut fuel = self.body.exprs.len();
+        while let Some(e) = pending.pop() {
+            let Some(next) = fuel.checked_sub(1) else { return self.refuse(Form::Bound, e) };
+            fuel = next;
+            if self.call_plan(e).is_some_and(|plan| plan.source_order.iter().any(|slot| slot.labeled)) {
+                return self.refuse(Form::Malformed, e);
+            }
+            let expr = self.expr(e)?;
+            if !matches!(expr, Expr::Closure { .. } | Expr::AsyncBlock { .. })
+                && !visit_children(self.body, expr, false, |child| pending.push(child), |_| {})
+            {
+                return self.refuse(Form::Malformed, e);
+            }
+        }
+        Ok(())
+    }
+
+    fn call_plan(&self, e: ExprId) -> Option<&blaze_typeck::ArgBindingPlan> {
+        let Ok(i) = self.call_bindings.binary_search_by_key(&e, |binding| binding.call) else { return None };
+        Some(&self.call_bindings.get(i)?.plan)
+    }
+
+    /// Both indices exclude the receiver and trailing ambient capabilities.
+    fn call_explicit_slot(&self, e: ExprId, source: usize) -> Option<usize> {
+        let Some(plan) = self.call_plan(e) else { return Some(source) };
+        Some(plan.source_order.get(source)?.param_index)
+    }
+
+    fn can_omit_call_inputs(&self, e: ExprId) -> bool {
+        self.body.package_edition().allows_fn_param_defaults() && self.ck.diags.is_empty() && self.callee_of(e).is_some()
+    }
+
+    /// Without a companion plan only positional calls can be represented. A clean
+    /// direct call has already passed typeck's default check for every omitted slot.
+    fn validate_call_slots(&self, e: ExprId, supplied: usize, formal: usize) -> Result<bool, Refusal> {
+        let plan = self.call_plan(e);
+        if supplied == formal && plan.is_none() {
+            return Ok(false);
+        }
+        let expr = self.expr(e)?;
+        let (Expr::Call { args, .. } | Expr::MethodCall { args, .. }) = expr else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let recv = usize::from(matches!(expr, Expr::MethodCall { .. }));
+        let offset = self.ck.call_using_args_of(e).len().checked_add(recv);
+        if supplied > formal || offset.and_then(|n| n.checked_add(crate::index32(args.len))) != Some(supplied)
+            || plan.is_some_and(|p| offset.and_then(|n| n.checked_add(p.param_to_source.len())) != Some(formal))
+        {
+            return self.refuse(Form::Malformed, e);
+        }
+        if supplied < formal && !self.can_omit_call_inputs(e) {
+            return self.refuse(Form::Malformed, e);
+        }
+        Ok(true)
+    }
+
+    fn call_param_slot(&self, e: ExprId, source: usize, supplied: usize, formal: usize) -> Result<usize, Refusal> {
+        if source >= supplied || supplied > formal {
+            return self.refuse(Form::Malformed, e);
+        }
+        let recv = usize::from(matches!(self.expr(e)?, Expr::MethodCall { .. }));
+        let Some(end) = supplied.checked_sub(self.ck.call_using_args_of(e).len()) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        if source >= end {
+            return Ok(formal - (supplied - source));
+        }
+        let Some(slot) = self.call_input_slot(e, source, recv) else { return self.refuse(Form::Malformed, e) };
+        if slot >= formal {
+            return self.refuse(Form::Malformed, e);
+        }
+        Ok(slot)
+    }
+
+    fn call_input_slot(&self, e: ExprId, source: usize, recv: usize) -> Option<usize> {
+        if source < recv { return Some(source) }
+        self.call_explicit_slot(e, source - recv)?.checked_add(recv)
+    }
+
     /// Register any non-whole partial-borrow `FieldView`s declared/inferred on `call_e`'s callee
     /// onto the corresponding argument expressions so their borrows emit `Proj::Fields` loans.
-    fn register_call_arg_views(&mut self, call_e: ExprId, callee_expr: Option<ExprId>, recv: Option<ExprId>, args: &[ExprId]) {
+    fn register_call_arg_views(&mut self, call_e: ExprId, callee_expr: Option<ExprId>, recv: Option<ExprId>, args: &[ExprId]) -> Result<(), Refusal> {
         let callee_key = self.callee_of(call_e).map(|(k, _)| k).or_else(|| {
             callee_expr.and_then(|ce| {
                 let Some(Def::Fn(k)) = self.expr_def(ce) else { return None };
                 Some(k)
             })
         });
-        let Some(k) = callee_key else { return };
+        let Some(k) = callee_key else { return Ok(()) };
+        let offset = usize::from(recv.is_some());
+        if self.call_plan(call_e).is_some() {
+            if let Ok(sig) = self.facts.sig(k) {
+                if !sig.well_formed() {
+                    return self.refuse(Form::Malformed, call_e);
+                }
+                let Some(n) = args.len().checked_add(offset).and_then(|v| v.checked_add(self.ck.call_using_args_of(call_e).len())) else {
+                    return self.refuse(Form::Bound, call_e);
+                };
+                self.validate_call_slots(call_e, n, crate::index32(sig.inputs()))?;
+            }
+        }
         for (j, a) in recv.into_iter().chain(args.iter().copied()).enumerate() {
-            // A parameter without a representable index needs a whole borrow.
-            // Saturating the receiver offset would reuse the preceding view.
-            let Ok(idx) = u16::try_from(j) else { break };
+            let Some(slot) = self.call_input_slot(call_e, j, offset) else { return self.refuse(Form::Malformed, call_e) };
+            let Ok(idx) = u16::try_from(slot) else { return self.refuse(Form::Bound, call_e) };
             if let Some(v) = self.facts.callee_param_view(k, idx) {
                 if !v.is_whole() {
                     self.arg_views.entry(a).or_insert_with(|| ScratchVec::new_in(self.alloc)).push(v);
                 }
             }
         }
+        Ok(())
     }
 
     /// Consume the pending `FieldView` attached to expression `e`, if any.
@@ -4372,6 +4800,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let o = self.origs[crate::index32(ti.start)];
         let loan = self.b.borrow(tp, kind, borrowed_place, o, self.span(e));
         let pi = self.info(info_place);
+        self.transfer_callable_env(info_place, tp, EnvTransfer::Borrow(o));
         if pi.len > 0 && ti.len > 1 {
             if pi.exact && pi.len == ti.len - 1 {
                 // A borrow of a trait object `dyn Tr + 'p` (its one position is the object
@@ -4793,7 +5222,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // Block 0 is the flow's entry; the return block follows it.
         let entry = self.b.block();
         self.ret_block = self.b.block();
-        self.b.start(entry);
+        self.start_with_envs(entry);
         self.scope_marks.push(0);
         self.var_tails.push(ScratchVec::new_in(self.alloc));
         self.record_scope_temps();
@@ -6289,7 +6718,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Some(mark) => self.drop_temps_from(crate::index32(mark), e)?,
             None => self.exit_drops(0, 0, e)?,
         }
-        self.b.goto(self.ret_block, self.span(e));
+        self.goto_with_envs(self.ret_block, self.span(e));
         self.fresh();
         self.push_dest(None, e)
     }
@@ -6302,6 +6731,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for i in (mark..self.temps.len()).rev() {
             let l = self.temps.local(i);
             self.drop_local(l, e)?;
+            self.callable_envs.remove(&l.0);
         }
         Ok(())
     }
@@ -6362,7 +6792,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 self.close_arm_temps(e)?;
                 let Some(&mark) = self.temp_marks.last() else { return self.refuse(Form::Malformed, e) };
                 self.drop_temps_from(crate::index32(mark), e)?;
-                self.b.goto(join, self.span(e));
+                self.goto_with_envs(join, self.span(e));
                 Ok(())
             }
             Task::OpenScope => {
@@ -6371,15 +6801,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             Task::CloseScope(e) => self.close_scope(e),
             Task::Start(b) => {
-                self.b.start(b);
+                self.start_with_envs(b);
                 Ok(())
             }
             Task::Goto(b, e) => {
-                self.b.goto(b, self.span(e));
+                self.goto_with_envs(b, self.span(e));
                 Ok(())
             }
             Task::Unreachable(b, e) => {
-                self.b.start(b);
+                self.start_with_envs(b);
                 self.b.stmt(StmtKind::Unreachable, self.span(e));
                 Ok(())
             }
@@ -6408,7 +6838,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let mark = self.pop_temp_mark(e)?;
                 if self.temps.len() == mark {
                     let p = self.as_place(v, e)?;
-                    self.b.switch(p, &[t, f], self.span(e));
+                    self.switch_with_envs(p, &[t, f], self.span(e));
                     return Ok(());
                 }
                 // Copy the boolean result out before dropping this operand's temporaries so a
@@ -6424,11 +6854,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     self.drop_local(l, e)?;
                 }
                 let (te, fe) = (self.b.block(), self.b.block());
-                self.b.switch(cp, &[te, fe], span);
+                self.switch_with_envs(cp, &[te, fe], span);
                 for (edge, target) in [(te, t), (fe, f)] {
-                    self.b.start(edge);
+                    self.start_with_envs(edge);
                     self.drop_local(c, e)?;
-                    self.b.goto(target, span);
+                    self.goto_with_envs(target, span);
                 }
                 Ok(())
             }
@@ -6436,13 +6866,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let v = self.pop(e)?;
                 let p = self.as_place(v, e)?;
                 let bind = self.b.block();
-                let switch = self.b.switch(p, &[bind, f], self.span(e));
+                let switch = self.switch_with_envs(p, &[bind, f], self.span(e));
                 if let Some(h) = self.lin.as_mut() {
                     h.let_branch(switch, pat);
                 }
-                self.b.start(bind);
+                self.start_with_envs(bind);
                 self.bind_pattern(pat, Val { at: At::Place(p), ty: v.ty })?;
-                self.b.goto(t, self.span(e));
+                self.goto_with_envs(t, self.span(e));
                 Ok(())
             }
             Task::TailStore(dest, e) => self.store_tail(dest, e),
@@ -6452,8 +6882,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     let Some(Target { head: None, exit, .. }) = self.targets.remove(&e) else {
                         return self.refuse(Form::BreakTarget, e);
                     };
-                    self.b.goto(exit, self.span(e));
-                    self.b.start(exit);
+                    self.goto_with_envs(exit, self.span(e));
+                    self.start_with_envs(exit);
                 }
                 self.push_dest(dest, e)
             }
@@ -6463,7 +6893,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 if close {
                     self.close_scope(e)?;
                 }
-                self.b.goto(join, self.span(e));
+                self.goto_with_envs(join, self.span(e));
                 Ok(())
             }
             Task::AssignConst(d, e) => {
@@ -6501,11 +6931,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Task::GuardMoves(p, v) => self.bind_walk(p, v, None, BindPass::GuardMoves),
             Task::LoopBack(e) => {
                 self.pop(e)?;
-                let Some(Target { head: Some(head), exit, dest, .. }) = self.targets.remove(&e) else {
+                let Some(Target { head: Some(head), exit, dest, outer_locals, .. }) = self.targets.remove(&e) else {
                     return self.refuse(Form::BreakTarget, e);
                 };
-                self.b.goto(head, self.span(e));
-                self.b.start(exit);
+                self.loop_back(head, outer_locals, e)?;
+                self.incoming_envs.remove(&head);
+                self.start_with_envs(exit);
                 self.push_dest(dest, e)
             }
             Task::BreakDone(e, has) => self.break_done(e, has),
@@ -6546,8 +6977,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Task::RootEnd(e) => {
                 self.store_return(e, true)?;
                 self.exit_drops(0, 0, e)?;
-                self.b.goto(self.ret_block, self.span(e));
-                self.b.start(self.ret_block);
+                self.goto_with_envs(self.ret_block, self.span(e));
+                self.start_with_envs(self.ret_block);
                 self.b.ret(self.span(e));
                 Ok(())
             }
@@ -6749,6 +7180,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         for i in (mark..self.vars.len()).rev() {
             let l = self.vars[i];
             self.drop_local(l, e)?;
+            self.callable_envs.remove(&l.0);
         }
         self.vars.truncate(mark);
         let Some(tail) = self.var_tails.pop() else { return self.refuse(Form::Malformed, e) };
@@ -6783,13 +7215,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         self.b.stmt(StmtKind::StorageDead(sink), span);
 
         let (resume, cancel) = (self.b.block(), self.b.block());
+        self.env_edge(resume);
         self.b.suspend(resume, cancel);
         self.points.push(e);
 
         self.cancel_drops(cancel, e)?;
 
         // Resume path: bind the resumed answer value.
-        self.b.start(resume);
+        self.start_with_envs(resume);
         let r = self.new_local_with(out, false, None, e)?;
         self.name_local(r, Identity::Temp(e, Role::Result));
         self.b.stmt(StmtKind::StorageLive(r), span);
@@ -6838,7 +7271,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let (Ok(scopes), Ok(temps)) = (u32::try_from(self.scope_marks.len()), u32::try_from(self.temps.len())) else {
             return self.refuse(Form::Bound, e);
         };
-        if self.targets.insert(e, Target { head, exit, dest, scopes, temps }).is_some() {
+        if self.targets.insert(e, Target { head, exit, dest, scopes, temps, outer_locals: self.local_ty.len() }).is_some() {
             return self.refuse(Form::BreakTarget, e);
         }
         Ok(())
@@ -6929,7 +7362,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         } else {
             self.tasks.push(Task::CallDone(e, n, value_callee, mark));
         }
-        self.register_call_arg_views(e, (!method).then_some(head), method.then_some(head), args);
+        self.register_call_arg_views(e, (!method).then_some(head), method.then_some(head), args)?;
         self.schedule_operands(args);
         if method {
             if !args.is_empty() {
@@ -7051,7 +7484,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Expr::Loop { body: lb } => {
                 let dest = self.dest_for(e)?;
                 let (head, exit) = (self.b.block(), self.b.block());
-                self.b.goto(head, self.span(e));
+                self.goto_with_envs(head, self.span(e));
+                // Retain the entry snapshot for checking back edges.
                 self.b.start(head);
                 self.open_target(e, Some(head), exit, dest)?;
                 self.tasks.push(Task::LoopBack(e));
@@ -7070,7 +7504,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 };
                 self.exit_drops(tg.scopes, tg.temps, e)?;
                 match tg.head {
-                    Some(h) => self.b.goto(h, self.span(e)),
+                    Some(h) => self.loop_back(h, tg.outer_locals, e)?,
                     None => return self.refuse(Form::BreakTarget, e),
                 };
                 self.fresh();
@@ -9238,6 +9672,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Some(a) => a,
             None => return self.refuse(Form::Malformed, e),
         };
+        // A repeat evaluates one operand, but may duplicate its captured environment.
+        if n == 1 && !self.callable_envs.is_empty() && matches!(self.expr(e)?, Expr::Repeat { .. })
+            && matches!(self.vals.get(at).copied(), Some(Val { at: At::Place(p), .. }) if self.owns_non_copy_env(p))
+            && !matches!(self.node(ty.ty, e)?, PNode::Array(_, len) if matches!(self.tys.value_u64(len), Some(0 | 1)))
+        {
+            return self.refuse(Form::CalleeValueUnknown, e);
+        }
         let mut vs: ScratchVec<Val, A> = ScratchVec::new_in(self.alloc);
         vs.extend_from_slice(&self.vals[at..]);
         self.vals.truncate(at);
@@ -9275,6 +9716,29 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let t = self.temp(ty, e)?;
         let tp = self.place_of(t);
         let made = self.b.aggregate(tp, &ops, self.span(e));
+        if ps.iter().any(|&p| self.callable_envs.contains_key(&self.info(p).local)) {
+            let node = self.node(ty.ty, e)?;
+            let order = if let PNode::Record(schema, _) = node {
+                self.record_operand_order(e, schema, parts.len())?
+            } else {
+                self.literal_fields(e, ty, parts.len())?.map(|(_, fields)| fields)
+            };
+            for (i, part) in parts.iter().enumerate() {
+                if let At::Place(p) = part.at {
+                    let step = if let Some(&field) = order.as_ref().and_then(|fields| fields.get(i)) {
+                        Some(Proj::Field(field))
+                    } else if matches!(node, PNode::Tuple(..) | PNode::Record(..)) {
+                        let Ok(field) = u32::try_from(i) else { return self.refuse(Form::Bound, e) };
+                        Some(Proj::Field(field))
+                    } else if matches!(node, PNode::Array(..)) {
+                        Some(Proj::Index)
+                    } else {
+                        None
+                    };
+                    self.transfer_callable_env(p, tp, step.map_or(EnvTransfer::Value, EnvTransfer::Field));
+                }
+            }
+        }
         if let Some(h) = self.lin.as_mut() {
             h.aggregate(made, e, fmt);
         }
@@ -9630,9 +10094,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         let t = self.temp(v.ty, e)?;
         let tp = self.place_of(t);
         self.b.assign(tp, op, self.span(e));
-        if n > 0 {
-            self.relate(p, tp, v.ty, e)?;
-        }
+        self.relate(p, tp, v.ty, e)?;
         Ok(Val { at: At::Place(tp), ty: v.ty })
     }
 
@@ -9651,15 +10113,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let node = self.node(c.ty.ty, e)?;
                 if let PNode::FnDef(k, l) = node {
                     by_type = Some((k, l));
-                } else if let (At::Place(p), PNode::Closure { ordinal, .. }) = (c.at, node) {
+                } else if let At::Place(p) = c.at {
+                    let mode = if let PNode::Closure { ordinal, .. } = node {
+                        let Some(&kind) = self.ck.closures.column::<1>().get(crate::index32(ordinal)) else {
+                            return self.refuse(Form::Malformed, e);
+                        };
+                        Some(kind)
+                    } else if matches!(node, PNode::FnPtr(..)) {
+                        self.value_envs(p).filter(|(_, rest)| rest.is_empty()).map(|(env, _)| env.invoke).max()
+                    } else {
+                        None
+                    };
                     // A call of a closure is a use of the closure value: by shared reference when it is
                     // `Fn`, by mutable reference when `FnMut`, by value when `FnOnce` (the Reference,
                     // "Closure types", "Call traits and coercions").
-                    let by = match self.ck.closures.column::<1>().get(crate::index32(ordinal)) {
+                    let by = match mode {
                         Some(blaze_typeck::ClosureKind::Fn) => Some((Mutbl::Not, BorrowKind::Shared)),
                         Some(blaze_typeck::ClosureKind::FnMut) => Some((Mutbl::Mut, BorrowKind::Mut)),
-                        Some(blaze_typeck::ClosureKind::FnOnce) => None,
-                        None => return self.refuse(Form::Malformed, e),
+                        Some(blaze_typeck::ClosureKind::FnOnce) | None => None,
                     };
                     if let Some((m, bk)) = by {
                         let rt = TyD { ty: c.ty.ty, wrap: Some(m) };
@@ -9708,6 +10179,22 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             self.two_phase.truncate(crate::index32(mark).min(pending));
             self.b.call(&sc.ops, tp, self.span(e));
+            // Invoking the callable itself observes its invocation mode above.
+            // Passing an erased environment as data has no such contract, even
+            // through a reference or aggregate. No signature proves no escape.
+            if !self.callable_envs.is_empty() && sc.vs.iter().skip(usize::from(value_callee)).any(|v| {
+                matches!(v.at, At::Place(p) if self.value_envs(p).next().is_some())
+            }) {
+                if ty.wrap.is_some() || !matches!(self.node(ty.ty, e)?, PNode::FnPtr(..))
+                    || !R::RELATES || self.lin.is_some()
+                {
+                    return self.refuse(Form::CalleeValueUnknown, e);
+                }
+                self.unproven_call.get_or_insert(Refusal { form: Form::CalleeValueUnknown, range: range_of(self.body, e) });
+                for &p in sc.ins.iter() {
+                    self.transfer_callable_env(p, tp, EnvTransfer::CallResult);
+                }
+            }
             let out = self.info(tp);
             let diverges = ty.wrap.is_none() && matches!(self.node(ty.ty, e)?, PNode::Never);
             if value_callee {
@@ -10094,10 +10581,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if owner != self.body.owner {
             return Ok(false);
         }
-        let Ok(row) = usize::try_from(ordinal) else { return Ok(false) };
+        let Ok(row) = usize::try_from(ordinal) else { return self.refuse(Form::Bound, e) };
+        let Some(&ce) = self.ck.closures.column::<0>().get(row) else { return self.refuse(Form::Malformed, e) };
+        let mut captures = grain::capture_fields(self.ck, ce).peekable();
+        let (si, di) = (self.info(p), self.info(tp));
+        // The closure aggregate already issued the loans and moved its owned
+        // fields. Retain the capture prefix even for a zero-slot signature or
+        // a value with owned fields but no lifetime positions.
+        if captures.peek().is_some() {
+            let non_copy = captures.any(|field| matches!(field.how,
+                blaze_typeck::CaptureKind::ByMutRef | blaze_typeck::CaptureKind::ByValue));
+            let Some(&invoke) = self.ck.closures.column::<1>().get(row) else {
+                return self.refuse(Form::Malformed, e);
+            };
+            let count = if si.exact {
+                let Some(n) = si.len.checked_sub(self.owner_sig_count(row, e)?) else {
+                    return self.refuse(Form::Malformed, e);
+                };
+                n
+            } else {
+                si.len
+            };
+            let range = self.origin_range(si.start, crate::index32(count), e)?;
+            let env = self.add_env(di.local, self.env_path(tp), invoke, non_copy);
+            for &origin in &self.origs[range] {
+                self.b.subset(origin, env);
+            }
+        }
         let mut sslots: ScratchVec<crate::lower::closure::SigSlot, A> = ScratchVec::new_in(self.alloc);
         self.sig_slots(row, e, &mut sslots)?;
-        let (si, di) = (self.info(p), self.info(tp));
         if !si.exact || !di.exact || u32::try_from(sslots.len()).ok() != Some(di.len) {
             return Ok(false);
         }
@@ -11084,7 +11596,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 } else if let Expr::Call { args, .. } | Expr::MethodCall { args, .. } = expr {
                     let receiver = if let Expr::MethodCall { receiver, .. } = expr { Some(receiver) } else { None };
                     let args = Self::indexed_slice(self.body.expr_lists, args).unwrap_or(&[]);
-                    for (slot, &arg) in (u32::from(receiver.is_some())..=u32::MAX).zip(args.iter()) {
+                    for (source, &arg) in args.iter().enumerate() {
+                        let Some(slot) = self.call_explicit_slot(id, source)
+                            .and_then(|s| s.checked_add(usize::from(receiver.is_some())))
+                        else {
+                            index.call_error.get_or_insert(Refusal { form: Form::Malformed, range: range_of(self.body, id) });
+                            break;
+                        };
+                        let Ok(slot) = u32::try_from(slot) else {
+                            index.call_error.get_or_insert(Refusal { form: Form::Bound, range: range_of(self.body, id) });
+                            break;
+                        };
                         let mut cur = arg;
                         let mut direct = receiver;
                         let mut remaining = self.body.exprs.len();
@@ -12667,7 +13189,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
         }
         self.exit_drops(tg.scopes, tg.temps, e)?;
-        self.b.goto(tg.exit, self.span(e));
+        self.goto_with_envs(tg.exit, self.span(e));
         self.fresh();
         let ty = TyD::of(self.expr_ty(e)?);
         self.vals.push(Val { at: At::Const, ty });
@@ -13038,7 +13560,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let join = self.b.block();
         let unreachable = self.b.block();
-        let switch = self.b.switch(p, &binds, self.span(e));
+        let switch = self.switch_with_envs(p, &binds, self.span(e));
         if let Some(h) = self.lin.as_mut() {
             h.match_arms(switch, e);
         }
@@ -13148,6 +13670,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     let pt = self.pattern_type(p)?;
                     let by_value = ann.by_ref.is_none() && pt == lt;
                     if by_value {
+                        if let At::Place(sp) = scrut.at {
+                            if self.owns_non_copy_env(sp) {
+                                return Ok(true);
+                            }
+                        }
                         let is_copy = match state {
                             Some((ty, start, end)) if ty.wrap.is_none() && ty.ty == lt => {
                                 let Some(slots) = origins.get(start..end) else { return self.refuse_pat(Form::Malformed, p) };
@@ -13510,11 +14037,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     continue;
                 }
                 BindItem::Start(b) => {
-                    self.b.start(b);
+                    self.start_with_envs(b);
                     continue;
                 }
                 BindItem::Goto(b, at) => {
-                    self.b.goto(b, self.pat_span(at));
+                    self.goto_with_envs(b, self.pat_span(at));
                     continue;
                 }
             };
@@ -14158,11 +14685,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let p = self.as_place(v, x)?;
                 self.extend_root(p, init)?;
                 let (bind, eb) = (self.b.block(), self.b.block());
-                let switch = self.b.switch(p, &[bind, eb], self.span(x));
+                let switch = self.switch_with_envs(p, &[bind, eb], self.span(x));
                 if let Some(h) = self.lin.as_mut() {
                     h.let_branch(switch, pat);
                 }
-                self.b.start(eb);
+                self.start_with_envs(eb);
                 // Exec: the else block (it diverges), then the bindings in `bind`.
                 self.tasks.push(Task::BindPat(pat, Val { at: At::Place(p), ty: v.ty }));
                 self.tasks.push(Task::Start(bind));

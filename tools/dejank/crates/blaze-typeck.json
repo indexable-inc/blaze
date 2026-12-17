@@ -1,6 +1,7 @@
 {
   "crate": "blaze-typeck",
   "notes": [
+    "H570c Pass A covers callable effects, scoped hazards, parameter defaults and pattern smartcasts. Pass B1 covers pattern domains, coercion, comptime types and union propagation. Pass B2 checks explicit variance on portable and ZIR declarations and adds standalone typed lints for discarded error payloads and capability generics. Static review only.",
     "H566c Round 32 checks every pattern type for POD and Zeroable, including uninitialized locals. Pattern range endpoints consume the shared layout budget on each pass. Only core Result can record automatic residual union adjustments. Local carriers retain error inference and dispatch through their selected FromResidual impl. Static review only.",
     "H566c Round 29 preserves tuple tails when a range covers a nonfinal column's entire domain and records byte literal values for range exhaustiveness and union narrowing. Static review only.",
     "H566c Round 27 propagates allocation failures when ZIR lowering records integer expressions and integer or character patterns in call_arg_ints. Static review only.",

@@ -145,8 +145,10 @@ pub use trait_bitmat::{BitMatVerdict, ObligationFilter, TraitBitMatrix, TraitBit
 pub use instance::OwnClosures;
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::{checked_arith, comptime_types, const_requires, const_try, context, effect_row, named_args};
+pub use rules::{explicit_variance, semantic_lints};
 pub use checked_arith::{CheckedArithPolicy, CheckedArithReport};
 pub use named_args::{
+    ParamDefaultError, check_zir_param_defaults,
     AdjacentSameTypeRun, ArgBindingError, ArgBindingPlan, ArgSlotMapping, CallArgSpec, NamedArgFix,
     CANONICAL_SYMMETRIC_PAIRS, bind_named_call_args, check_adjacent_same_type_positional,
     check_adjacent_same_type_positional_with_opt_outs, is_canonical_symmetric_pair, is_positional_opt_out_name,
@@ -495,6 +497,7 @@ impl CheckExtrasReport {
         ArgBindingPlan::source_to_param(self.binding_plan(call), source)
     }
 
+    /// A parameter supplied by its declaration has no source argument and returns `usize::MAX`.
     pub fn param_to_source(&self, call: ExprId, param: usize) -> usize {
         ArgBindingPlan::param_to_source(self.binding_plan(call), param)
     }

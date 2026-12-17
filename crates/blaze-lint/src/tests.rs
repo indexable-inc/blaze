@@ -1320,8 +1320,8 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 #[test]
 fn lossy_map_err_denies_discarded_bindings() {
     let rule = Rule::LossyMapErr;
-    assert_eq!(rule.version(), 46);
-    assert_eq!(Rule::SwallowedErrorCause.version(), 47);
+    assert_eq!(rule.version(), 48);
+    assert_eq!(Rule::SwallowedErrorCause.version(), 48);
     assert_eq!(Rule::DiscardedError.version(), 16);
     assert_eq!(rule.id(), 135);
     assert_eq!(Template::LossyMapErr.id(), crate::TEMPLATE_BASE + rule.id());
@@ -5827,7 +5827,7 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
             } else if rule == Rule::AmbiguousPositionalArgs {
                 27
             } else if rule == Rule::LegacyContainerWrapper {
-                22
+                23
             } else if rule == Rule::UncheckedIntArith {
                 21
             } else if rule == Rule::UncheckedIndexInProd {

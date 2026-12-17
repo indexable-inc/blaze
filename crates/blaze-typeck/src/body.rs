@@ -592,6 +592,40 @@ pub(crate) fn slice<'b, T>(column: &'static str, all: &'b [T], l: List) -> Resul
 }
 
 impl<'b> BodyView<'b> {
+    /// Package gates follow the enclosing body independently of macro marks.
+    pub fn package_edition(&self) -> edition::PackageEdition {
+        let syntax = match self.edition {
+            Edition::E2015 => edition::Edition::Edition2015,
+            Edition::E2018 => edition::Edition::Edition2018,
+            Edition::E2021 => edition::Edition::Edition2021,
+            Edition::E2024 => edition::Edition::Edition2024,
+        };
+        edition::PackageEdition { syntax, blaze: self.blaze_edition }
+    }
+
+    /// Legacy hand-built bodies supply only the unsafe block IDs.
+    pub fn block_hazards(&self, e: ExprId) -> Option<blaze_zir::UnsafeHazards> {
+        if !self.is_unsafe_block(e) {
+            return None;
+        }
+        match self.types.block_hazards.binary_search_by_key(&e, |row| row.0) {
+            Ok(i) => self.types.block_hazards.get(i).map(|row| row.1),
+            Err(_) => Some(blaze_zir::UnsafeHazards::Unscoped),
+        }
+    }
+
+    /// The unsafe declaration on the enclosing function, if present.
+    pub fn fn_hazards(&self) -> Option<blaze_zir::UnsafeHazards> {
+        self.types.fn_hazards
+    }
+
+    /// Written operands and condition-chain provenance of a validated `is` test.
+    pub fn is_pattern_expr(&self, e: ExprId) -> Option<blaze_zir::body::view::IsPatternExpr> {
+        let rows = self.types.is_patterns;
+        let Ok(i) = rows.binary_search_by_key(&e, |row| row.0) else { return None };
+        rows.get(i).map(|row| row.1)
+    }
+
     /// Whether the body contains logical syntax, independently of its owner's mode.
     pub(crate) fn needs_erasure(&self) -> bool {
         !self.ghost_lets.is_empty() || !self.ghost_blocks.is_empty() || !self.proof_blocks.is_empty()

@@ -671,7 +671,7 @@ impl<'a> UnionTy<'a> {
         }
     }
 
-    /// Canonicalizes an unordered list of member types into a [`UnionTy`], collapsing identical
+    /// Flattens nested value unions in fields, locals, or returns, collapsing identical
     /// lifetime-erased keys (`&'a str | &'b str` becomes one member) and verifying that no pair
     /// of distinct members can overlap without a `T != U` bound.
     pub fn from_members(
@@ -708,14 +708,11 @@ impl<'a> UnionTy<'a> {
 
         let members = &mut union.members;
         with alloc = alloc { members.try_reserve(raw_members.len()) }?;
-        for &ty in raw_members {
-            if ty == Ty::NEVER {
-                // `!` is the algebraic identity element of union (`A | ! == A`).
-                continue;
-            }
+        visit_union_members(cx, raw_members, policy, alloc, |cx, ty| {
             let key = erase_regions(cx, ty, alloc);
             with alloc = alloc { members.try_push(UnionMember { key, ty }) }?;
-        }
+            Ok(())
+        })?;
         // Use a deterministic representative when two members differ only by lifetime.
         members.sort_unstable_by_key(|m| (m.key, m.ty));
 
@@ -842,6 +839,16 @@ impl<'a> UnionTy<'a> {
         self.tag_of_key(key)
     }
 
+    /// Tests membership of one alternative, ignoring lifetimes.
+    pub fn contains_ty(&self, cx: &mut TyCx<'_>, ty: Ty, scratch: Alloc<'_>) -> bool {
+        self.tag_of(cx, ty, scratch).is_some()
+    }
+
+    /// Tests inclusion of every alternative, independent of local tag numbers.
+    pub fn is_subset_of(&self, target: &UnionTy<'_>) -> bool {
+        self.can_widen(target).is_ok()
+    }
+
     /// Checks whether `self` can widen by value into `target` (`self ⊆ target`) in O(N + M) time.
     pub fn can_widen(&self, target: &UnionTy<'_>) -> Result<(), UnionError> {
         self.remap(target, |_| Ok(()))
@@ -946,10 +953,10 @@ impl<'a> UnionTy<'a> {
                 let rest = self.members.get(pos + 1..).ok_or(UnionError::UnknownMember { key: erased_key })?;
                 let mut residual = Self::empty(alloc);
                 with alloc = alloc {
-                    residual.members.reserve(rem_len);
-                    residual.members.extend_from_slice(head);
-                    residual.members.extend_from_slice(rest);
-                    residual.disjoint_bounds.extend_from_slice(&self.disjoint_bounds);
+                    residual.members.try_reserve(rem_len)?;
+                    residual.members.try_extend_from_slice(head)?;
+                    residual.members.try_extend_from_slice(rest)?;
+                    residual.disjoint_bounds.try_extend_from_slice(&self.disjoint_bounds)?;
                 }
                 Ok(NarrowResult::Union(residual))
             }
@@ -958,6 +965,16 @@ impl<'a> UnionTy<'a> {
 
     /// Narrows `self` by removing a matched member `ty` (erasing lifetimes automatically).
     pub fn narrow_remove(
+        &self,
+        cx: &mut TyCx<'_>,
+        ty: Ty,
+        alloc: Alloc<'a>,
+    ) -> Result<NarrowResult<'a>, UnionError> {
+        self.narrow_without_member(cx, ty, alloc)
+    }
+
+    /// The value type remaining after a match covers `ty`. An empty result denotes `!`.
+    pub fn narrow_without_member(
         &self,
         cx: &mut TyCx<'_>,
         ty: Ty,
@@ -1240,28 +1257,34 @@ pub fn plan_try_widen_union<A: Allocator>(
     src_union.widen_tag_map(dst_union, alloc).map(TryWidenPlan::RemapTags)
 }
 
-/// An interned member list carries no disjointness evidence.
-fn raw_union_members<'a>(
-    tys: &Tys<'_>,
-    ty: Ty,
-    alloc: Alloc<'a>,
-) -> Result<crate::GuardedVec<'a, Ty>, UnionError> {
-    let TyKind::Union(list) = tys.ty_kind(ty) else {
-        let mut single = crate::GuardedVec::new_in(alloc);
-        if ty != Ty::NEVER {
-            single.try_push(ty)?;
-        }
-        return Ok(single);
-    };
-    let args = tys.list(list);
-    let mut raw = crate::GuardedVec::try_with_capacity_in(args.len(), alloc)?;
-    for &arg in args {
-        let member = arg.ty().ok_or(UnionError::UnknownMember { key: ty })?;
-        if member != Ty::NEVER {
-            raw.try_push(member)?;
+/// Expand only direct union edges. A reference or aggregate remains a single alternative.
+fn visit_union_members<'cx>(
+    cx: &mut TyCx<'cx>,
+    raw: &[Ty],
+    policy: DuplicatePolicy,
+    alloc: Alloc<'_>,
+    mut visit: impl FnMut(&mut TyCx<'cx>, Ty) -> Result<(), UnionError>,
+) -> Result<(), UnionError> {
+    let mut pending = crate::GuardedVec::new_in(alloc);
+    let mut seen = guard(cap::BTreeSet::new(), alloc);
+    let mut roots = raw.iter().copied();
+    while let Some(ty) = pending.pop().or_else(|| roots.next()) {
+        if let TyKind::Union(list) = cx.tys.ty_kind(ty) {
+            // Shared subgraphs need one visit for deduplication or two to witness
+            // duplicates. Further expansion can cost exponentially many visits.
+            let first = with alloc = alloc { seen.0.try_insert((ty, false)) }?;
+            let repeat = !first && policy == DuplicatePolicy::RejectDuplicate
+                && (with alloc = alloc { seen.0.try_insert((ty, true)) })?;
+            if first || repeat {
+                for &arg in cx.tys.list(list) {
+                    pending.try_push(arg.ty().ok_or(UnionError::UnknownMember { key: ty })?)?;
+                }
+            }
+        } else if ty != Ty::NEVER {
+            visit(cx, ty)?;
         }
     }
-    Ok(raw)
+    Ok(())
 }
 
 /// Computes the compile-time `?` widening plan for propagating `src_err` (`Result<T, src_err>?`)
@@ -1286,10 +1309,9 @@ pub fn plan_try_widen<A: Allocator>(
 
     let scratch = cx.tys.allocator();
     if let TyKind::Union(_) = cx.tys.ty_kind(src_err) {
-        let raw = raw_union_members(&cx.tys, src_err, scratch)?;
         let src_union = UnionTy::from_members_with_policy(
             cx,
-            raw.as_slice(),
+            &[src_err],
             dst_union.disjoint_bounds(),
             DuplicatePolicy::CollapseIdentical,
             scratch,
@@ -1309,8 +1331,12 @@ pub fn plan_try_widen<A: Allocator>(
     // Both reference keys already have regions erased. Their referents' member sets
     // can diagnose a strict subset, but cannot authorize a widening.
     if let TyKind::Ref(_, src, mutability) = cx.tys.ty_kind(key) {
-        let referent_keys = |ty| {
-            let mut keys = raw_union_members(&cx.tys, ty, scratch)?;
+        let referent_keys = |cx: &mut TyCx<'_>, ty| {
+            let mut keys = crate::GuardedVec::new_in(scratch);
+            visit_union_members(cx, &[ty], DuplicatePolicy::CollapseIdentical, scratch, |_, key| {
+                keys.try_push(key)?;
+                Ok(())
+            })?;
             keys.sort_unstable();
             keys.dedup_by(|a, b| *a == *b);
             Ok::<_, UnionError>(keys)
@@ -1325,9 +1351,9 @@ pub fn plan_try_widen<A: Allocator>(
             }
             let src_keys = match &source {
                 Some(keys) => keys,
-                None => source.insert(referent_keys(src)?),
+                None => source.insert(referent_keys(cx, src)?),
             };
-            let target = referent_keys(dst)?;
+            let target = referent_keys(cx, dst)?;
             let mut remaining = target.iter();
             if src_keys.len() < target.len() && src_keys.iter().all(|s| remaining.any(|t| t == s)) {
                 return Err(UnionError::RefCannotWiden);
@@ -1484,7 +1510,7 @@ pub fn check_match_exhaustiveness<A: Allocator>(
 /// Substituted form of one member during [`ParametricUnionTy::instantiate`].
 #[derive(Clone, Copy, Debug)]
 pub enum InstMember<'s> {
-    /// Substitutes to a single type (including `!`, which is dropped as union identity).
+    /// Substitutes to one interned type. Union handles flatten and `!` drops out.
     Single(Ty),
     /// Substitutes to a nested union whose concrete members flatten into the enclosing union.
     Flatten(&'s [Ty]),
@@ -1528,24 +1554,18 @@ impl<'a> ParametricUnionTy<'a> {
         mut subst: impl FnMut(Ty) -> InstMember<'s>,
         alloc: Alloc<'b>,
     ) -> Result<NarrowResult<'b>, UnionError> {
-        let mut flat = guard(with alloc = alloc { cap::Vec::with_capacity(self.members.len()) }, alloc);
+        let mut raw = crate::GuardedVec::try_with_capacity_in(self.members.len(), alloc)?;
         for &m in self.members.iter() {
             match subst(m) {
-                InstMember::Single(ty) => {
-                    if ty != Ty::NEVER {
-                        with alloc = alloc { flat.0.push(ty); }
-                    }
-                }
+                InstMember::Single(ty) => raw.try_push(ty)?,
                 InstMember::Flatten(nested) => {
-                    for &nt in nested {
-                        if nt != Ty::NEVER {
-                            with alloc = alloc { flat.0.push(nt); }
-                        }
+                    for &ty in nested {
+                        raw.try_push(ty)?;
                     }
                 }
             }
         }
-        let u = UnionTy::from_members(cx, &flat.0, alloc)?;
+        let u = UnionTy::from_members(cx, raw.as_slice(), alloc)?;
         match u.members.as_slice() {
             [] => Ok(NarrowResult::Empty),
             [sole] => Ok(NarrowResult::Single(sole.ty)),
@@ -2090,6 +2110,49 @@ mod tests {
             ad.widen_tag_map(&abc, alloc).unwrap_err(),
             UnionError::NotSubset { missing_member: d }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_value_union_deduplicates_and_narrows_by_member() -> Result<(), UnionError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let (a, b, c) = (Ty::BOOL, Ty::CHAR, Ty::uint(UintTy::U32));
+        let ab = UnionTy::from_members(&mut cx, &[b, a], alloc)?.to_ty(&mut cx);
+        let nested = cx.tys.mk_ty_list(&[ab, Ty::NEVER, c]);
+        let nested = cx.tys.union(nested);
+        let abc = UnionTy::from_members(&mut cx, &[nested, a, ab], alloc)?;
+        assert!(abc.eq_canonical(&UnionTy::from_members(&mut cx, &[a, b, c], alloc)?));
+        assert!(abc.contains_ty(&mut cx, a, alloc));
+        assert!(!abc.contains_ty(&mut cx, ab, alloc));
+        assert!(matches!(
+            UnionTy::from_members_with_policy(
+                &mut cx, &[ab, ab], &[], DuplicatePolicy::RejectDuplicate, alloc,
+            ),
+            Err(UnionError::DuplicateMember { .. })
+        ));
+
+        let NarrowResult::Union(bc) = abc.narrow_without_member(&mut cx, a, alloc)? else {
+            panic!("expected B | C");
+        };
+        assert!(bc.eq_canonical(&UnionTy::from_members(&mut cx, &[b, c], alloc)?));
+        assert!(bc.is_subset_of(&abc));
+        assert!(!abc.is_subset_of(&bc));
+        assert!(matches!(
+            bc.narrow_without_member(&mut cx, b, alloc)?,
+            NarrowResult::Single(remaining) if remaining == c
+        ));
+
+        let e = cx.tys.param(0);
+        let poly = ParametricUnionTy::from_members(&[e, c], alloc);
+        for (argument, expected) in [(b, &bc), (ab, &abc)] {
+            let result = poly.instantiate(
+                &mut cx,
+                |ty| InstMember::Single(if ty == e { argument } else { ty }),
+                alloc,
+            )?;
+            assert!(matches!(result, NarrowResult::Union(u) if u.eq_canonical(expected)));
+        }
         Ok(())
     }
 

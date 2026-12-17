@@ -39,7 +39,86 @@ enum TryFamily {
     LocalResult,
 }
 
+impl crate::BodyView<'_> {
+    /// Check a body together with its owner's original signature. Visibility
+    /// and the distinction between a written hole and an explicit union are
+    /// still available here, before the world erases the syntax.
+    pub fn check_with_zir_signature<'a, W: World>(
+        &self,
+        signature: &blaze_zir::ZirBodyView<'_>,
+        world: &W,
+        hints: &crate::Needs<'_>,
+        alloc: Alloc<'a>,
+    ) -> Result<crate::Outcome<'a>, crate::zir::ZirTypeckError<'a>> {
+        use crate::zir::{Refused, ZirTypeckError, check_lowering};
+        check_lowering(signature)?;
+        self.check_result_signature(signature).map_err(ZirTypeckError::Typeck)?;
+        crate::check_body(self, world, hints, alloc).map_err(|e| ZirTypeckError::Typeck(Refused::Check(e)))
+    }
+
+    fn check_result_signature(&self, signature: &blaze_zir::ZirBodyView<'_>) -> Result<(), crate::zir::Refused> {
+        use blaze_zir::body::{FnResultError, Vis};
+        match signature.fn_result_error()? {
+            FnResultError::Inferred { err, .. } => {
+                if signature.vis() == Vis::Pub && !self.package_edition().allows_pub_signature_inference() {
+                    return Err(crate::zir::Refused::Form {
+                        what: "public Result error inference in this edition",
+                        range: signature.site(signature.type_range(err)?)?,
+                    });
+                }
+            }
+            FnResultError::ExplicitUnion { err, .. } => {
+                // Literal alternatives are a separate column from type ids.
+                for literal in signature.union_literal_members(err)? {
+                    signature.text_at(literal?.range)?;
+                }
+            }
+            FnResultError::Explicit { .. } | FnResultError::NotResult => {}
+        }
+        Ok(())
+    }
+}
+
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    /// Parameters have already been substituted by lower_node. Flatten
+    /// direct union edges only, keeping the first occurrence's source tag.
+    /// A handle can also come from outside this lowering (a generic argument).
+    pub(crate) fn lower_union_members(&mut self, members: crate::TyList) -> Result<Ty, Stop> {
+        let mut stack = crate::scratch_vec(self.alloc);
+        let mut flat = crate::scratch_vec(self.alloc);
+        let mut seen = blaze_hash::HashSet::new_in(self.alloc);
+        let mut fuel = crate::machine::MAX_TYPE_STEPS;
+        with alloc = self.alloc { stack.try_push((members, 0u32)) }.map_err(|r| table_alloc(r.why))?;
+        while let Some((list, index)) = stack.last_mut() {
+            if *index == self.ty.list_len(*list) {
+                stack.pop();
+                continue;
+            }
+            fuel = fuel.checked_sub(1).ok_or(CheckError::Limit(Limit::Steps))?;
+            // Canonicalize bound variables even inside a member like (T,).
+            // Only a union at the member's root contributes new alternatives.
+            let ty = self.ty.resolve(self.ty.list_get(*list, *index))?;
+            *index += 1;
+            if ty == self.common.never || seen.contains(&ty) {
+                continue;
+            }
+            seen.try_get_or_insert_with(&ty, |&key| key).map_err(table_alloc)?;
+            if let TyView::Union(nested) = self.view(ty) {
+                with alloc = self.alloc { stack.try_push((nested, 0)) }.map_err(|r| table_alloc(r.why))?;
+            } else {
+                with alloc = self.alloc { flat.try_push(ty) }.map_err(|r| table_alloc(r.why))?;
+            }
+        }
+        match flat.as_slice() {
+            [] => Ok(self.common.never),
+            [only] => Ok(*only),
+            many => {
+                let list = self.mk_list(many)?;
+                self.mk(TyView::Union(list))
+            }
+        }
+    }
+
     /// `check_fn`'s start: the owner's where-clauses become assumptions, the return site is
     /// opened, and the body and then the parameter patterns are pushed (so the patterns run
     /// first). Returns the declared output.
@@ -85,8 +164,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             self.ty.assume(goal)?;
         }
-        let (inputs, output, rust_call) = match self.reads.fn_sig(owner)? {
-            Some(sig) => {
+        let (inputs, output, rust_call) = match (self.body.types.param_default(), self.reads.fn_sig(owner)?) {
+            // Defaults have the item's generic environment, but no value parameters.
+            // An input type is assumed here, never a return-position opaque to define.
+            (Some(slot), Some(sig)) => {
+                self.own_params = sig.parent_count.checked_add(sig.own_count).ok_or(CheckError::Limit(Limit::Table))?;
+                let input = sig.inputs.get(slot).filter(|_| slot < sig.explicit_input_count())
+                    .ok_or(CheckError::Malformed(Malformed::List {
+                        column: "default parameter", start: u32::try_from(slot).map_err(|_| CheckError::Limit(Limit::Table))?, len: 1,
+                    }))?;
+                let expected = self.lower_sig_ty(sig.types, *input, Cause::Body)?;
+                (crate::scratch_vec::<Ty>(self.alloc), expected, false)
+            }
+            (Some(_), None) => return Err(CheckError::Malformed(Malformed::NoRecord(crate::Question::FnSig(owner))).into()),
+            (None, Some(sig)) => {
                 self.own_params = sig.parent_count.checked_add(sig.own_count).ok_or(CheckError::Limit(Limit::Table))?;
                 // A projection's well-formedness at each signature type that mentions one: the
                 // type AS WRITTEN (an alias kept, not normalized: `Lower::Assumed`) is a
@@ -136,8 +227,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let is_result_err_infer = if let crate::PNode::Adt(k, args) = output_kind {
                     matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
                         && matches!(self.try_kind(k)?, Some(TryFamily::CoreResult | TryFamily::LocalResult))
-                } else if let crate::PNode::Union(args) = output_kind {
-                    matches!(sig.types.list(args)?, [_, err] if matches!(sig.types.node(*err)?, crate::PNode::Infer))
                 } else {
                     false
                 };
@@ -163,7 +252,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.inferred_output_ty = Some(output);
                 }
                 if is_result_err_infer {
-                    if let TyView::Adt(_, args) | TyView::Union(args) = self.view(output) {
+                    if let TyView::Adt(_, args) = self.view(output) {
                         if self.ty.list_len(args) == 2 {
                             let ev = self.ty.list_get(args, 1);
                             if self.is_ty_var(ev) {
@@ -193,7 +282,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 (inputs, output, sig.header.abi == crate::ids::Abi::RustCall)
             }
-            None => (crate::scratch_vec::<Ty>(self.alloc), self.fresh()?, false),
+            (None, None) => (crate::scratch_vec::<Ty>(self.alloc), self.fresh()?, false),
         };
         // `extern "rust-call"` (the `unboxed_closures` feature; core's `Fn*::call*` are the
         // form: `extern "rust-call" fn call(&self, args: Args)` with `Args: Tuple`): the
@@ -389,7 +478,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(true)
     }
 
-    /// Finalizes `inferred_err_var` for `Result<T, _>` / `T ! _` functions from all collected
+    /// Finalizes `inferred_err_var` for `Result<T, _>` functions from all collected
     /// `Err(...)` coercions and deferred `?` (`FromResidual`) obligations. Register the predicates
     /// before numeric fallback so trait selection can constrain the error types.
     fn resolve_inferred_err(&mut self) -> Result<(), Stop> {
@@ -527,15 +616,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let &(_, fargs, _, _) = self.deferred.try_obs.get(i).ok_or(CheckError::Limit(Limit::Table))?;
                 if self.ty.list_len(fargs) >= 2 {
                     let self_ty = self.ty.resolve(self.ty.list_get(fargs, 0))?;
-                    let matches_owner = matches!(
-                        self.view(self_ty),
-                        TyView::Adt(_, a) | TyView::Union(a)
-                            if self.ty.list_len(a) == 2 && self.ty.shallow_resolve(self.ty.list_get(a, 1)) == ev_res
-                    );
-                    if matches_owner {
+                    if let TyView::Adt(owner, a) = self.view(self_ty)
+                        && self.ty.list_len(a) == 2
+                        && self.ty.shallow_resolve(self.ty.list_get(a, 1)) == ev_res
+                    {
                         let res_ty = self.ty.resolve(self.ty.list_get(fargs, 1))?;
-                        if let TyView::Adt(_, rargs) | TyView::Union(rargs) = self.view(res_ty) {
-                            if self.ty.list_len(rargs) == 2 {
+                        if let TyView::Adt(residual, rargs) = self.view(res_ty) {
+                            if residual == owner && self.ty.list_len(rargs) == 2 {
                                 let e_ty = self.ty.list_get(rargs, 1);
                                 self.collect_inferred_err_members(e_ty, &mut members)?;
                             }
@@ -770,7 +857,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.push_pat(pat, f.t, 0)?;
                 Ok(Flow::Wait)
             }
-            _ => Ok(Flow::Done(self.common.bool_)),
+            2.. => Ok(Flow::Done(self.common.bool_)),
         }
     }
 
@@ -827,7 +914,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
             }
-            _ => {
+            3.. => {
                 if self.in_device_body {
                     self.uniformity.leave_scope();
                 }
@@ -1037,7 +1124,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.push_expr(arm.body, f.expect, Then::CoerceMany(f.b))?;
                 Ok(Flow::Wait)
             }
-            _ => {
+            4.. => {
                 // A failed pattern skips both guard and body. Retain kills from either,
                 // but never facts established only along this arm.
                 self.smartcast_exit_block(true)?;
@@ -1332,4 +1419,200 @@ fn const_try_distinguishes_registered_types_from_variant_lookalikes() -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod union_tests {
+    use blaze_zir::body::{Cfg, CfgAnswer, lower_signature_with_extensions};
+    use crate::fixture::{Bb, Fx, rung_7c};
+    use crate::{IntTy, Needs, Outcome, PNode, UintTy};
+
+    struct Config;
+    impl Cfg for Config {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+            CfgAnswer::Need
+        }
+    }
+
+    #[test]
+    fn explicit_error_union_keeps_literal_positions() -> Result<(), &'static str> {
+        use blaze_zir::body::FnResultError;
+        let alloc = blaze_own::testing::heap().alloc();
+        let edition = edition::PackageEdition {
+            syntax: edition::Edition::Edition2024,
+            blaze: Some(edition::BlazeEdition::Blaze2026_11),
+        };
+        let sig = lower_signature_with_extensions(
+            "pub fn f() -> Result<i32, bool | 1u8 | char> {}",
+            blaze_surface::Edition::E2024, edition.default_extensions(), &mut Config, alloc,
+        ).map_err(|_| "signature")?;
+        let view = sig.view();
+        let FnResultError::ExplicitUnion { err, .. } = view.fn_result_error().map_err(|_| "result")?
+            else { return Err("expected explicit union") };
+        let mut types = crate::PortableTys::new_in(alloc);
+        let union = types.lower_zir_union(
+            &view,
+            err,
+            |types, id| {
+                let name = view.text_at(view.type_range(id)?)?;
+                assert!(matches!(name, "bool" | "char"));
+                Ok(types.intern(if name == "bool" { PNode::Bool } else { PNode::Char })?)
+            },
+            |types, literal| {
+                assert_eq!(literal.position, 1);
+                assert_eq!(view.text_at(literal.range)?, "1u8");
+                let byte = types.intern(PNode::Uint(UintTy::U8))?;
+                Ok(types.pattern(byte, byte, 8, &[(1, 1)])?)
+            },
+        ).map_err(|_| "lower union")?;
+        let types = types.view();
+        let PNode::Union(list) = types.node(union).map_err(|_| "union")?
+            else { return Err("expected portable union") };
+        let [a, one, c] = types.list(list).map_err(|_| "members")?
+            else { return Err("missing member") };
+        assert_eq!(types.node(*a), Ok(PNode::Bool));
+        assert!(matches!(types.node(*one), Ok(PNode::Pat(..))));
+        assert_eq!(types.node(*c), Ok(PNode::Char));
+        Ok(())
+    }
+
+    #[test]
+    fn public_and_private_result_holes_collect_both_question_marks() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let (mut fx, items) = rung_7c();
+        let i = fx.ty(PNode::Int(IntTy::I32));
+        let a_key = fx.tuple_strukt("ErrA", 0, &[i]);
+        let b_key = fx.tuple_strukt("ErrB", 0, &[i]);
+        let a = fx.adt(a_key, &[]);
+        let b = fx.adt(b_key, &[]);
+        for (name, error) in [("first", a), ("second", b)] {
+            let output = fx.adt(items.result, &[i, error]);
+            fx.func(name, 0, &[], output, Default::default());
+        }
+        let hole = fx.ty(PNode::Infer);
+        let output = fx.adt(items.result, &[i, hole]);
+        let owner = fx.func("f", 0, &[], output, Default::default());
+        fx.finish();
+
+        let mut builder = Bb::new();
+        builder.body_edition(crate::Edition::E2024);
+        builder.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+        let first = builder.path(&["first"]);
+        let lhs = builder.call(first, &[]);
+        let first_site = builder.try_op(lhs);
+        let stmt = builder.semi(first_site);
+        let second = builder.path(&["second"]);
+        let rhs = builder.call(second, &[]);
+        let second_site = builder.try_op(rhs);
+        let ok = builder.path(&["Ok"]);
+        let tail = builder.call(ok, &[second_site]);
+        let root = builder.block(&[stmt], Some(tail));
+        let mut body = builder.view(owner, root);
+        let hints = Needs::new_in(alloc);
+        for source in ["fn f() -> Result<i32, _> {}", "pub fn f() -> Result<i32, _> {}"] {
+            let signature = lower_signature_with_extensions(
+                source, blaze_surface::Edition::E2024, body.package_edition().default_extensions(),
+                &mut Config, alloc,
+            ).map_err(|_| "signature lowering")?;
+            let view = signature.view();
+            let Outcome::Done(checked) = body.check_with_zir_signature(&view, &fx, &hints, alloc)
+                .map_err(|_| "signature check")? else { return Err("missing facts") };
+            assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+            let types = checked.types.view();
+            let output = checked.inferred_output.ok_or("missing inferred output")?;
+            let PNode::Adt(key, args) = types.node(output).map_err(|_| "output")? else {
+                return Err("expected Result");
+            };
+            assert_eq!(key, items.result);
+            let [ok, err] = types.list(args).map_err(|_| "arguments")? else { return Err("arity") };
+            assert_eq!(types.node(*ok), Ok(PNode::Int(IntTy::I32)));
+            let PNode::Union(list) = types.node(*err).map_err(|_| "error")? else {
+                return Err("expected inferred union");
+            };
+            let members = types.list(list).map_err(|_| "error alternatives")?;
+            assert_eq!(members.len(), 2);
+            for expected in [a_key, b_key] {
+                assert!(members.iter().any(|&m| matches!(types.node(m), Ok(PNode::Adt(k, _)) if k == expected)));
+            }
+            if view.vis() == blaze_zir::body::Vis::Pub {
+                body.blaze_edition = None;
+                assert!(matches!(body.check_with_zir_signature(&view, &fx, &hints, alloc),
+                    Err(crate::zir::ZirTypeckError::Typeck(crate::zir::Refused::Form { .. }))));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn machine_flattens_substituted_error_parameters() -> Result<(), crate::Stop> {
+        use crate::machine::{Lower, Plant};
+        use crate::{Cause, ItemKey, Reads, TyView};
+        let alloc = blaze_own::testing::heap().alloc();
+        let fx = Fx::new();
+        let mut builder = Bb::new();
+        let root = builder.bool();
+        let mut cx = crate::InferCtx::new_in(alloc);
+        let mut machine = crate::machine_boxed(
+            builder.view(ItemKey(42), root), Reads::new_in(&fx, alloc), &mut cx, Plant::None, alloc,
+        )?;
+        let mut types = crate::PortableTys::new_in(alloc);
+        let e = types.intern(PNode::Param(0))?;
+        let c = types.intern(PNode::Char)?;
+        let list = types.intern_list(&[e, c])?;
+        let template = types.intern(PNode::Union(list))?;
+        let (byte, character) = (machine.common.u8_, machine.common.char_);
+        let pair = machine.mk_list(&[byte, character])?;
+        let union = machine.mk(TyView::Union(pair))?;
+        for (argument, expected) in [(byte, union), (union, union), (character, character)] {
+            let args = machine.mk_list(&[argument])?;
+            assert_eq!(machine.lower(types.view(), template, Lower::Args(args), Cause::Body)?, expected);
+        }
+
+        // Both tuples exist before inference binds their differing element.
+        let variable = machine.fresh()?;
+        let inferred = machine.mk_list(&[variable])?;
+        let concrete = machine.mk_list(&[character])?;
+        let pending = machine.mk(TyView::Tuple(inferred))?;
+        let resolved = machine.mk(TyView::Tuple(concrete))?;
+        let alternatives = machine.mk_list(&[pending, resolved])?;
+        assert!(machine.unify(variable, character)?);
+        assert_eq!(machine.lower_union_members(alternatives)?, resolved);
+        Ok(())
+    }
+
+    #[test]
+    fn union_local_field_and_return_share_one_value_type() -> Result<(), crate::CheckError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let a = fx.ty(PNode::Bool);
+        let b = fx.ty(PNode::Char);
+        let c = fx.u8();
+        let list = fx.list(&[a, b, c]);
+        let union = fx.ty(PNode::Union(list));
+        fx.strukt("Holder", 0, &[("value", union)]);
+        let owner = fx.func("f", 0, &[a], union, Default::default());
+        fx.finish();
+
+        let mut builder = Bb::new();
+        let members = [builder.ty(PNode::Bool), builder.ty(PNode::Char), builder.ty(PNode::Uint(UintTy::U8))];
+        let list = builder.t.intern_list(&members)?;
+        let annotation = builder.ty(PNode::Union(list));
+        let input = builder.param("input");
+        let init = builder.local(input);
+        let binding = builder.bind("value");
+        let stmt = builder.let_(binding, Some(annotation), init);
+        let value = builder.local(binding);
+        let holder = builder.struct_lit(&["Holder"], &[("value", value)], None);
+        let field = builder.field_expr(holder, "value");
+        let root = builder.block(&[stmt], Some(field));
+        let checked = crate::check_body(&builder.view(owner, root), &fx, &Needs::new_in(alloc), alloc)?;
+        let Outcome::Done(checked) = checked else { panic!("missing fixture facts") };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert!(checked.inferred_output.is_none());
+        for expr in [value, field, root] {
+            let ty = checked.expr_ty.get(crate::u32_to_usize(expr.0)).copied();
+            assert!(matches!(ty.map(|t| checked.types.view().node(t)), Some(Ok(PNode::Union(l))) if l.len == 3));
+        }
+        Ok(())
+    }
 }

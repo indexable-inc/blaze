@@ -268,3 +268,214 @@ fn nested_wildcard_mentions_distinguish_deep_places_dereferences_and_cycles() {
     assert_eq!(crate::must_err(lower.is_uncaptured_place_no_deref(cycle), "cyclic place").form, Form::Bound);
     assert_eq!(crate::must_err(lower.is_place_expr(cycle), "cyclic expression").form, Form::Bound);
 }
+
+#[test]
+fn omitted_parameters_keep_the_supplied_reference_in_its_formal_slot() {
+    use blaze_own::{DropWith, cap};
+    use blaze_typeck::{ArgBindingPlan, ArgSlotMapping, BlazeEdition, CallArgBinding, CallArgSpec, Name};
+
+    let mut fx = Fx::new();
+    let byte = fx.u8();
+    let r = fx.r(Mutbl::Not, byte);
+    // Model the supplied arguments in the checked body and the full signature
+    // in the head, with a scalar default before or after the reference.
+    let id = fx.func("id", 0, &[r], r, Default::default());
+    let owner = fx.func("caller", 0, &[r], r, Default::default());
+    fx.finish();
+    let mut b = Bb::new();
+    b.blaze_edition(Some(BlazeEdition::Blaze2026_11));
+    let x = b.param("x");
+    let head = b.path(&["id"]);
+    let expr = b.local(x);
+    let call = b.call(head, &[expr]);
+    let body = b.view(owner, call);
+    let mut ck = checked(&fx, &body);
+    let heap = alloc();
+    for (inputs, named) in [([r, byte], false), ([byte, r], true)] {
+        let mut decls = Decls::new();
+        decls.func(owner, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[r], output: r, slots: &[P0, P0] });
+        decls.func(id, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &inputs, output: r, slots: &[P0, P0] });
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let facts = WithRegions { base: &AdvFacts::default(), regions: &regions };
+        let specs = [CallArgSpec { expr, label: Some(Name::of("value")), span_start: None }];
+        // Even a label that could be positional requires typeck's binding plan.
+        assert!(matches!(
+            crate::lower::lower_with_arg_specs(&body, &ck, &facts, &[], &specs, heap),
+            Err(Refusal { form: Form::Malformed, range }) if body.expr_ranges.get(call.ix()) == Some(&range)
+        ));
+        let result = if named {
+            let slot = ArgSlotMapping { source_index: 0, param_index: 1, expr, labeled: true };
+            let mut binding = CallArgBinding { call, plan: ArgBindingPlan {
+                source_order: crate::must_ok(with alloc = heap { cap::Vec::try_from_slice(&[slot]) }, "source"),
+                param_to_source: crate::must_ok(with alloc = heap { cap::Vec::try_from_slice(&[usize::MAX, 0]) }, "inverse"),
+            } };
+            let lower = |binding: &CallArgBinding, args: &[CallArgSpec]| crate::lower::lower_with_arg_specs(
+                &body, &ck, &facts, core::slice::from_ref(binding), args, heap,
+            );
+            let result = lower(&binding, &specs);
+            let positional = [CallArgSpec { expr, label: None, span_start: None }];
+            let stale = [CallArgSpec { expr: head, label: Some(Name::of("value")), span_start: None }];
+            for args in [&positional, &stale] {
+                assert!(matches!(lower(&binding, args), Err(Refusal { form: Form::Malformed, .. })));
+            }
+            // The inverse still agrees, but a first positional argument cannot skip slot zero.
+            *crate::must_some(binding.plan.source_order.as_mut_slice().first_mut(), "slot") =
+                ArgSlotMapping { labeled: false, ..slot };
+            assert!(matches!(lower(&binding, &positional), Err(Refusal { form: Form::Malformed, .. })));
+            *crate::must_some(binding.plan.source_order.as_mut_slice().first_mut(), "slot") =
+                ArgSlotMapping { param_index: 2, ..slot };
+            assert!(matches!(lower(&binding, &specs), Err(Refusal { form: Form::Malformed, .. })));
+            binding.drop_with(heap);
+            result
+        } else {
+            crate::lower::lower(&body, &ck, &facts, heap)
+        };
+        let lowered = crate::must_ok(result, "call with one supplied input");
+        assert_eq!(lowered.stats.calls_by_signature, 1);
+        let record = crate::must_ok(blaze_flow::record::check(&lowered.flow, heap), "reference result");
+        assert!(record.borrows.is_empty());
+    }
+}
+
+#[test]
+fn callable_copy_depends_on_the_current_projected_value() -> Result<(), Refusal> {
+    use Case::{Deref, Escape, Field, Indirect, Invoke, Join, Overwrite, Packed, Projected, Returned};
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Field(u32),
+        Projected(u32),
+        Indirect,
+        Overwrite,
+        Deref(Mutbl),
+        Returned,
+        Escape,
+        Packed,
+        Invoke,
+        Join,
+    }
+    let mut fx = Fx::new();
+    let key = fx.strukt("Token", 0, &[]);
+    let token = fx.adt(key, &[]);
+    let unit = fx.unit();
+    let sig = fx.list(&[unit]);
+    let ptr = fx.ty(PNode::FnPtr(sig, FnPtrHeader::RUST));
+    let identity = fx.func("identity", 0, &[ptr], ptr, Default::default());
+    let pair = fx.tuple(&[ptr, ptr]);
+    let pack = fx.func("pack", 0, &[ptr], pair, Default::default());
+    let owner = fx.func("owner", 0, &[token, ptr], unit, Default::default());
+    fx.finish();
+    let mut decls = Decls::new();
+    decls.func(owner, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[token, ptr], output: unit, slots: &[] });
+    decls.func(identity, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr], output: ptr, slots: &[] });
+    decls.func(pack, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ptr], output: pair, slots: &[] });
+    for case in [
+        Field(0), Field(1), Projected(0), Projected(1), Indirect, Overwrite,
+        Deref(Mutbl::Not), Deref(Mutbl::Mut), Returned, Escape, Packed, Invoke, Join,
+    ] {
+        let mut b = Bb::new();
+        let x = b.param_mut("x");
+        let plain = b.param("plain");
+        let value = b.local(x);
+        let borrow = b.borrow(Mutbl::Not, value);
+        let use_x = b.semi(borrow);
+        let body = b.block(&[use_x], None);
+        let closure = b.move_closure(&[], body);
+        let captured = b.bind("captured");
+        let mut stmts = std::vec![b.let_(captured, None, closure)];
+        let source = b.local(plain);
+        let cb = b.bind_mut("cb");
+        let init = if matches!(case, Field(_) | Projected(_)) {
+            let other = b.local(plain);
+            if matches!(case, Projected(1)) { b.tuple(&[other, source]) } else { b.tuple(&[source, other]) }
+        } else if let Indirect = case {
+            b.local(plain)
+        } else if matches!(case, Returned | Escape | Packed) {
+            let head = b.path(&[if matches!(case, Packed) { "pack" } else { "identity" }]);
+            b.call(head, &[source])
+        } else {
+            source
+        };
+        stmts.push(b.let_(cb, None, init));
+        let read_from = match case {
+            Field(_) | Returned | Escape | Packed | Invoke => cb,
+            Projected(_) => {
+                // Place the capture in each field in turn, then overwrite only field zero.
+                let base = b.local(cb);
+                let lhs = b.field_expr(base, "field");
+                *crate::must_some(b.exprs.get_mut(lhs.ix()), "field") = Expr::TupleField { base, index: 0 };
+                let rhs = b.local(plain);
+                let write = b.assign_expr(lhs, rhs);
+                stmts.push(b.semi(write));
+                cb
+            }
+            Indirect => {
+                let place = b.local(cb);
+                let reference = b.borrow(Mutbl::Mut, place);
+                let r = b.bind("r");
+                stmts.push(b.let_(r, None, reference));
+                let pointer = b.local(r);
+                let lhs = b.deref_expr(pointer);
+                let write = b.assign_expr(lhs, source);
+                stmts.push(b.semi(write));
+                cb
+            }
+            Overwrite | Join => {
+                let lhs = b.local(cb);
+                let rhs = b.local(plain);
+                let write = b.assign_expr(lhs, rhs);
+                let write = if let Join = case {
+                    let cond = b.bool();
+                    let stmt = b.semi(write);
+                    let arm = b.block(&[stmt], None);
+                    b.if_(cond, arm, None)
+                } else {
+                    write
+                };
+                stmts.push(b.semi(write));
+                cb
+            }
+            Deref(m) => {
+                let place = b.local(cb);
+                let reference = b.borrow(m, place);
+                let r = b.bind("r");
+                stmts.push(b.let_(r, None, reference));
+                r
+            }
+        };
+        let reads = if matches!(case, Escape | Packed) { 1 } else { 2 };
+        for _ in 0..reads {
+            let base = b.local(read_from);
+            let read = match case {
+                Field(index) | Projected(index) => {
+                    let field = b.field_expr(base, "field");
+                    *crate::must_some(b.exprs.get_mut(field.ix()), "field") = Expr::TupleField { base, index };
+                    field
+                }
+                Overwrite | Returned | Escape | Packed | Join | Indirect => base,
+                Invoke => b.call(base, &[]),
+                Deref(_) => b.deref_expr(base),
+            };
+            stmts.push(b.semi(read));
+        }
+        let root = b.block(&stmts, None);
+        let mut ck = checked(&fx, &b.view(owner, root));
+        // Supply the committed callable coercion after checking the downstream
+        // tuple and reference types with a plain pointer of the same signature.
+        let ty = *crate::must_some(ck.expr_ty.get(source.ix()), "pointer");
+        ck.adjusts.push((closure, blaze_typeck::AdjustKind::ClosureFnPointer, ty));
+        *crate::must_some(ck.pat_ty.get_mut(captured.ix()), "pattern") = ty;
+        *crate::must_some(ck.local_ty.get_mut(captured.ix()), "binding") = ty;
+        *crate::must_some(b.exprs.get_mut(source.ix()), "source") = Expr::Local(captured);
+        let view = b.view(owner, root);
+        let result = super::region_fixture::lower(&fx, &view, &mut ck, &AdvFacts::default(), &decls, Plant::None);
+        let expected = match case {
+            Indirect | Escape | Packed => matches!(&result, Err(Refusal { form: Form::CalleeValueUnknown, .. })),
+            Field(0) | Projected(1..) | Returned | Join =>
+                result.as_ref().is_ok_and(|run| run.lines.iter().any(|s| s.contains("UseOfMoved"))),
+            Field(1..) | Projected(0) | Overwrite | Invoke => result.as_ref().is_ok_and(|run| run.lines.is_empty()),
+            Deref(_) => result.as_ref().is_ok_and(|run| run.lines.iter().any(|s| s.contains("MoveOut(Deref)"))),
+        };
+        assert!(expected, "{case:?} {result:?}");
+    }
+    Ok(())
+}

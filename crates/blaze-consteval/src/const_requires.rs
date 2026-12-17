@@ -9,7 +9,7 @@ pub use blaze_typeck::const_requires::BuiltinRequiresOp as BuiltinPredicate;
 use blaze_typeck::const_requires::{BuiltinRequiresEvaluator, BuiltinRequiresRegistry, MAX_CONTRACT_VARS};
 use blaze_typeck::{ExprId, ItemKey};
 
-use crate::{ConstWorld, FnKind, call_kind};
+use crate::{ConstWorld, PtrBytes, TargetLayout};
 
 /// A resolved function with one parameter per binding, in binding order.
 /// The caller provides scratch storage and the target for this evaluation.
@@ -18,6 +18,22 @@ pub struct RequiresPredicate<'a> {
     pub alloc: blaze_own::Alloc<'a>,
     pub ptr_bytes: u8,
     pub arch: blaze_build::layout::LayoutArch,
+}
+
+impl RequiresPredicate<'_> {
+    /// Unsupported predicate widths have no target layout.
+    pub fn target_layout(&self) -> Option<TargetLayout> {
+        PtrBytes::from_bytes(self.ptr_bytes).map(TargetLayout::new)
+    }
+
+    /// Select a pointer width without changing the target architecture.
+    pub fn with_target_layout(mut self, layout: TargetLayout) -> Self {
+        self.ptr_bytes = match layout.ptr_bytes {
+            PtrBytes::B4 => 4,
+            PtrBytes::B8 => 8,
+        };
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,9 +86,7 @@ impl<W: ConstWorld> RequiresConstEvaluator for ConstevalRequiresEvaluator<'_, W>
 
         let callee = ItemKey(callee_key);
         if let Some(rule) = self.world.requires_predicate(callee, ExprId(pred_expr)) {
-            if call_kind(self.world, callee, rule.item) != FnKind::Const
-                || self.world.const_unstable_denied(callee, rule.item).is_some()
-            {
+            if !crate::comptime_types::is_comptime_evaluator(self.world, callee, rule.item) {
                 return RuntimeFallback;
             }
             return match crate::machine::eval_predicate(self.world, rule, args) {

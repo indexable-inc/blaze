@@ -456,6 +456,44 @@ impl EffectRow {
     }
 }
 
+/// Capture mode on the callable itself, encoded in the same order as ZIR.
+/// An outer reference such as `&fn` leaves this mode unchanged.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CallableCapture {
+    None = 0,
+    Ref = 1,
+    RefMut = 2,
+    Move = 3,
+}
+
+impl CallableCapture {
+    /// A shared borrow can use an exclusive borrow's permission. Ownership
+    /// is separate, and a captureless function needs no environment at all.
+    pub const fn compatible_with(self, expected: Self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Ref => matches!(expected, Self::Ref | Self::RefMut),
+            Self::RefMut => matches!(expected, Self::RefMut),
+            Self::Move => matches!(expected, Self::Move),
+        }
+    }
+}
+
+/// Capture and effect requirements for a callable with a given signature.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CallableSpec {
+    pub capture: CallableCapture,
+    pub effects: EffectRow,
+}
+
+impl CallableSpec {
+    /// Both the environment and the effect budget must admit this callable.
+    pub const fn compatible_with(self, expected: Self) -> bool {
+        self.capture.compatible_with(expected.capture) && self.effects.is_subrow_of(expected.effects)
+    }
+}
+
 /// Monomorphization lowering strategy chosen from an instantiated effect set.
 ///
 /// Higher-order functions whose instantiated effect set omits [`EffectSet::SUSPEND`] compile to a
@@ -1514,8 +1552,9 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::{
-        CapClassId, CapClassifier, CapClassifierError, CapFilter, DeviceMode, EffectError, EffectPolyError,
-        EffectRow, EffectRowSet, EffectSet, EffectVar, FnHeader, LoweringMode, RcapSet, ReachCap,
+        CallableCapture, CallableSpec, CapClassId, CapClassifier, CapClassifierError, CapFilter, DeviceMode,
+        EffectError, EffectPolyError, EffectRow, EffectRowSet, EffectSet, EffectVar, FnHeader, LoweringMode,
+        RcapSet, ReachCap,
         check_device_eligible, check_exact_effects, check_higher_order_call, fmt, fn_ptr_coerces, rcap_filter_check,
     };
     use crate::cx::TyCx;
@@ -1527,6 +1566,38 @@ mod tests {
         fn str(&mut self, s: &str) {
             assert!(self.0.try_push_str(s).is_ok(), "printed function exceeds buffer");
         }
+    }
+
+    #[test]
+    fn callable_capture_permissions() {
+        use super::CallableCapture::{Move, None, Ref, RefMut};
+        for (actual, allowed) in [
+            (None, [true, true, true, true]),
+            (Ref, [false, true, true, false]),
+            (RefMut, [false, false, true, false]),
+            (Move, [false, false, false, true]),
+        ] {
+            assert_eq!([None, Ref, RefMut, Move].map(|expected| actual.compatible_with(expected)), allowed);
+        }
+    }
+
+    #[test]
+    fn callable_checks_both_capture_and_effect_budget() {
+        let expected = CallableSpec {
+            capture: CallableCapture::RefMut,
+            effects: EffectRow::poly(EffectSet::STATE, EffectVar(1)),
+        };
+        let actual = CallableSpec {
+            capture: CallableCapture::Ref,
+            effects: EffectRow::poly(EffectSet::PURE, EffectVar(1)),
+        };
+        assert!(actual.compatible_with(expected));
+        let owned = CallableSpec { capture: CallableCapture::Move, ..actual };
+        assert!(!owned.compatible_with(expected));
+        let independent = CallableSpec { effects: EffectRow::poly(EffectSet::PURE, EffectVar(2)), ..actual };
+        assert!(!independent.compatible_with(expected));
+        let suspending = CallableSpec { effects: EffectRow::concrete(EffectSet::SUSPEND), ..actual };
+        assert!(!suspending.compatible_with(expected));
     }
 
     #[test]

@@ -27,6 +27,18 @@ pub(super) const MAX_PATH_ARGS: u32 = 1 << 16;
 /// The segment `Self` (`Name::of`, as the world spells every name).
 const SELF_NAME: Name = Name::of("Self");
 
+/// Written arguments whose declared types can depend on the parent substitution.
+/// Method and projection callers supply that substitution in the immediately
+/// following `concat`. Take this record before lowering can re-enter the checker.
+pub(crate) struct PendingArgs {
+    at: At,
+    seg: Segment,
+    item: ItemKey,
+    from: u32,
+    declared: u32,
+    count: u32,
+}
+
 /// Whether an inherent impl applies to a type-relative path's self type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InherentMatch {
@@ -115,13 +127,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Parentheses pass the expectation through; the parent's coercion applies to the
     /// parenthesized expression.
     pub(crate) fn expr_paren(&mut self, f: Frame, inner: ExprId) -> Result<Flow, Stop> {
-        match f.state {
-            0 => {
-                self.resume(f, 1)?;
-                self.push_expr(inner, f.expect, Then::Nothing)?;
-                Ok(Flow::Wait)
-            }
-            _ => Ok(Flow::Done(self.ret)),
+        if f.state == 0 {
+            self.resume(f, 1)?;
+            self.push_expr(inner, f.expect, Then::Nothing)?;
+            Ok(Flow::Wait)
+        } else {
+            Ok(Flow::Done(self.ret))
         }
     }
 
@@ -211,7 +222,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// declared type (the Reference, "Const generics": "the type of the const argument must
     /// match the type of the const parameter"): E0308 on a mismatch; a constant given for a
     /// type parameter, or a type for a const parameter, is E0747. Either error leaves the
-    /// argument fresh.
+    /// argument fresh. With a nonzero `from` and written arguments, immediately
+    /// pass the result to [`Self::concat`] with the parent substitution.
     pub(crate) fn explicit_args(
         &mut self,
         at: At,
@@ -260,10 +272,29 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             return self.fresh_generic_args(item, from, count);
         }
+        let args = PendingArgs { at, seg, item, from, declared, count };
+        if from != 0 && declared != 0 && self.body.package_edition().unifies_const_comptime_params() {
+            if self.pending_args.is_some() {
+                return Err(CheckError::Unported("nested explicit arguments before parent substitution").into());
+            }
+            self.pending_args = Some(args);
+            return Ok(self.common.empty);
+        }
+        self.lower_written_args(args, self.common.empty)
+    }
+
+    fn lower_written_args(&mut self, args: PendingArgs, parent: TyList) -> Result<TyList, Stop> {
+        let PendingArgs { at, seg, item, from, declared, count } = args;
+        let written = self.body.type_list(seg.generic_args)?;
         let end = from.checked_add(declared).ok_or(CheckError::Limit(Limit::Table))?;
         let consts = if count == 0 { None } else { Some(self.reads.const_params(item)?) };
         let mut v = crate::scratch_vec::<Ty>(self.alloc);
-        with alloc = self.alloc { v.try_reserve(crate::u32_to_usize(count)) }.map_err(table_alloc)?;
+        let n = self.ty.list_len(parent);
+        let total = n.checked_add(count).ok_or(CheckError::Limit(Limit::Table))?;
+        with alloc = self.alloc { v.try_reserve(crate::u32_to_usize(total).min(super::MAX_INITIAL_CAPACITY)) }.map_err(table_alloc)?;
+        for i in 0..n {
+            with alloc = self.alloc { v.try_push(self.ty.list_get(parent, i)) }.map_err(|r| table_alloc(r.why))?;
+        }
         for (param, &t) in (from..end).zip(written.iter()) {
             let declared = consts.and_then(|c| c.type_of(param).map(|d| (d, c.types)));
             if let (Some((ty, _)), Some(deferred)) = (declared, self.reads.deferred_const) {
@@ -275,7 +306,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     }
                 }
             }
-            with alloc = self.alloc { v.try_push(self.generic_arg(at, t, declared)?) }.map_err(|r| table_alloc(r.why))?;
+            let arg = self.generic_arg(at, t, declared, v.as_slice())?;
+            with alloc = self.alloc { v.try_push(arg) }.map_err(|r| table_alloc(r.why))?;
         }
         // The anonymous parameters: type parameters, inferred from the arguments.
         for _ in declared..count {
@@ -287,7 +319,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// One written generic argument `t` for a parameter whose declared type is `declared`
     /// (a const parameter) or `None` (a type parameter). An unsuffixed integer constant takes
     /// the parameter's type, as an integer literal takes its expected type.
-    fn generic_arg(&mut self, at: At, t: PTy, declared: Option<(PTy, PTys<'_>)>) -> Result<Ty, Stop> {
+    fn generic_arg(
+        &mut self, at: At, t: PTy, declared: Option<(PTy, PTys<'_>)>, prefix: &[Ty],
+    ) -> Result<Ty, Stop> {
         let node = self.body.types.node(t)?;
         let Some((d, dtypes)) = declared else {
             if let PNode::ConstValue { ty, .. } = node {
@@ -305,8 +339,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if let PNode::Infer = node {
             return self.ty.fresh(VarKind::Const).map_err(Stop::from);
         }
-        let empty = self.mk_list(&[])?;
-        let d = self.lower(dtypes, d, Lower::Args(empty), at.cause())?;
+        // A declared value type may itself refer to preceding type parameters.
+        let unified = self.body.package_edition().unifies_const_comptime_params();
+        let dependent = unified && !matches!(dtypes.node(d)?,
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_));
+        let args = if dependent { self.mk_list(prefix)? } else { self.common.empty };
+        let d = self.lower(dtypes, d, Lower::Args(args), at.cause())?;
+        let d = self.ty.shallow_resolve(d);
         if let PNode::ConstValue { ty, bits } = node {
             if let PNode::Infer = self.body.types.node(ty)? {
                 if !matches!(self.view(d), TyView::Int(_) | TyView::Uint(_)) {
@@ -318,7 +357,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         let arg = self.lower_body_ty(t, at)?;
         let view = self.view(arg);
-        let found = if let TyView::ConstValue { ty, .. } = view {
+        let found = if let TyView::ConstValue { ty, bits } = view {
+            if unified && self.comptime_value_matches(d, ty, bits) {
+                return Ok(arg);
+            }
             ty
         } else if let TyView::ConstParam(j) = view {
             let owner = self.body.owner;
@@ -327,8 +369,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let site = crate::error::ParamSite::ConstParamType { owner };
                 return Err(CheckError::Malformed(Malformed::Param { index: j, args: 0, site }).into());
             };
-            let empty = self.mk_list(&[])?;
-            self.lower(own.types, pt, Lower::Args(empty), at.cause())?
+            let mode = if unified { Lower::Assumed } else { Lower::Args(self.mk_list(&[])?) };
+            self.lower(own.types, pt, mode, at.cause())?
         } else if let TyView::ConstInfer(_) = view {
             return Ok(arg);
         } else {
@@ -343,6 +385,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// `parent` followed by `own`.
     pub(crate) fn concat(&mut self, parent: TyList, own: TyList) -> Result<TyList, Stop> {
+        if let Some(args) = self.pending_args.take() {
+            let n = self.ty.list_len(parent);
+            if own != self.common.empty || n != args.from {
+                let site = crate::error::ParamSite::ExplicitArgs { item: args.item };
+                return Err(CheckError::Malformed(Malformed::Param { index: args.from, args: n, site }).into());
+            }
+            return self.lower_written_args(args, parent);
+        }
         // Read both handles in order. An unreadable handle is recorded and reads as empty,
         // so when both lengths are zero only the interned empty list is safe to return.
         let n = self.ty.list_len(parent);
@@ -631,7 +681,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let (assoc, seg) = match segs {
             [seg] => (None, seg),
             [assoc, seg] => (Some(*assoc), seg),
-            _ => return Err(malformed()),
+            [] | [_, _, _, ..] => return Err(malformed()),
         };
         let self_ty = self.lower_body_ty(anchor.ty, at)?;
         let Some(tpath) = anchor.trait_ else {
@@ -679,8 +729,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let trait_args = match tlast.filter(|s| s.has_args) {
             // Written: exactly as written (`explicit_args`), `Self` first.
             Some(_) => {
-                let rest = self.explicit_args(at, tlast, tr, 1, def.generics.saturating_sub(1))?;
                 let self_list = self.mk_list(&[self_ty])?;
+                let rest = self.explicit_args(at, tlast, tr, 1, def.generics.saturating_sub(1))?;
                 self.concat(self_list, rest)?
             }
             // None written: the trait's defaults, as any type path's (rules/qpath_defaults.rs).
@@ -848,10 +898,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// E0283 `Address: SolTypeValue<?>`. Every other parent (none written, an impl's item):
     /// fresh, inferred.
     fn parent_args(&mut self, at: At, item: ItemKey, segs: &[Segment], count: u32) -> Result<TyList, Stop> {
-        let written = match segs {
-            [.., tseg, _] if tseg.has_args && count > 0 => Some(*tseg),
-            _ => None,
-        };
+        let written = segs.iter().rev().nth(1).copied().filter(|tseg| tseg.has_args && count > 0);
         let Some(tseg) = written else { return self.explicit_args(at, None, item, 0, count) };
         let Some(parent) = self.reads.assoc_parent(item)? else { return self.explicit_args(at, None, item, 0, count) };
         let Some(def) = self.reads.trait_def(parent.container)? else { return self.explicit_args(at, None, item, 0, count) };
@@ -1314,6 +1361,54 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn method_values_use_impl_and_earlier_method_arguments() -> Result<(), Stop> {
+    use crate::fixture::{Bb, Fx};
+    use crate::machine::Plant;
+    use crate::world::Reads;
+
+    // impl<T> ... { fn f<U, comptime X: T, comptime Y: U>() }
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = Fx::new();
+    let t = world.param(0);
+    let u = world.param(1);
+    let wrapper = world.strukt("Wrapper", 1, &[("value", t)]);
+    let self_ty = world.adt(wrapper, &[t]);
+    let imp = world.imp("impl", 1, self_ty, None, &[], [].into());
+    let unit = world.unit();
+    let item = world.impl_fn_own(imp, "f", false, 3, &[], unit, [].into());
+    world.const_param(item, 2, t);
+    world.const_param(item, 3, u);
+    world.finish();
+    let sig = world.sig_of(item).ok_or(CheckError::Unported("missing method fixture"))?;
+
+    let mut body = Bb::new();
+    body.blaze_edition(Some(edition::BlazeEdition::Blaze2026_11));
+    let word = body.ty(PNode::Uint(crate::ids::UintTy::Usize));
+    let infer = body.ty(PNode::Infer);
+    let x = body.ty(PNode::ConstValue { ty: infer, bits: 1 });
+    let y = body.ty(PNode::ConstValue { ty: infer, bits: 2 });
+    let root = body.path_args("f", &[word, x, y]);
+    let view = body.view(ItemKey(42), root);
+    let seg = view.segments.first().copied();
+    let mut cx = crate::InferCtx::new_in(alloc);
+    let mut m = Machine::new_in(view, Reads::new_in(&world, alloc), &mut cx, Plant::None, alloc)?;
+    let inferred = m.fresh()?;
+    assert!(m.unify(inferred, m.common.u8_)?);
+    let parent = m.mk_list(&[inferred])?;
+    let own = m.explicit_fn_args(At::Expr(root), seg, item, &sig)?;
+    let args = m.concat(parent, own)?;
+    assert_eq!(m.ty.list_len(args), 4);
+    assert_eq!(m.ty.list_get(args, 1), m.common.usize_);
+    let x = m.ty.list_get(args, 2);
+    let y = m.ty.list_get(args, 3);
+    assert_eq!(m.view(x), TyView::ConstValue { ty: m.common.u8_, bits: 1 });
+    assert_eq!(m.view(y), TyView::ConstValue { ty: m.common.usize_, bits: 2 });
+    assert!(m.pending_args.is_none());
+    Ok(())
 }
 
 #[cfg(test)]
