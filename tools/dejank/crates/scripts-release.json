@@ -1,0 +1,48 @@
+{
+  "crate": "scripts-release",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 4037,
+  "fixed": [
+    {
+      "pr": 4037,
+      "lane": "H166",
+      "severity": "P1",
+      "summary": "Enforce #![forbid(unsafe_code)] and harden R2 signing, curl upload safety, BZEX01 verification, and channel pointer ordering in r2_put.rs",
+      "mechanism": "Added #![forbid(unsafe_code)]; validated HTTPS endpoint authorities, ports, and credentials without leaking secrets; rejected control characters and escaped curl config/headers while stripping inherited auth/TLS keylog env vars and suppressing raw response diagnostics; enforced HTTP 200 and uploaded byte-count checks; validated full BZEX01 prefixes and total_wire_bytes == file_size across both release and sysroot uploads and bound validated SHA-256 digests to upload payloads; serialized canary-before-stable channel updates; canonicalized supplied output roots while rejecting entry symlinks/special files/traversal; hardened calendar leap-year, target-triple, and timestamp validation.",
+      "files": [
+        "scripts-release/src/bin/r2_put.rs"
+      ]
+    },
+    {
+      "pr": 4037,
+      "lane": "H166",
+      "severity": "P1",
+      "summary": "Eliminate archive/digest TOCTOU, harden path/symlink/atomic publication, and preserve Nix/macOS PATH portability in library_archive.rs",
+      "mechanism": "Added #![forbid(unsafe_code)]; unified streaming archive generation and digest hashing in a single walk over exact archived bytes; rejected lossy filenames, escaping symlinks, and invalid DIGEST files; validated output directories outside the library root before create_dir_all and published archives and checksums via exclusive temp files, fsync, and atomic rename; added checked tar/PAX arithmetic and UTF-8 char-boundary truncation; preserved runner PATH for xz and tar while sanitizing compression environment variables.",
+      "files": [
+        "scripts-release/src/bin/library_archive.rs"
+      ]
+    },
+    {
+      "pr": 4037,
+      "lane": "H166",
+      "severity": "P1",
+      "summary": "Fix unit-graph Scratch collections, full 64-hex source-cache keys, HTTPS/SHA-256 fetch hardening, pack footer bounds, and linear ownership in toolchain_cut.rs",
+      "mechanism": "Added #![forbid(unsafe_code)]; switched resolve Ask inputs to Scratch collections and fetcher cache lookups to full 64-hex digests; validated registry URLs/components, HTTPS-only curl transfers, size/HTTP status, and SHA-256 digests before exclusive atomic publish; verified Unix executable permissions on cached blaze-cfront; guarded pack footer slicing (len >= 32) and checked integer narrowing; wrapped linear blaze_own::cap::Vec returns with LinearGuard + DropWith; eliminated wildcard enum matches, normalized package roots, and kept check mode read-only.",
+      "files": [
+        "scripts-release/src/bin/toolchain_cut.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Compact, cohesive release-only binary crate cleanly split out of scripts/ so gate checks avoid pulling the fetch/manifest/unit-graph/toolchain dependency closure."
+  },
+  "conclusions": [
+    "All three release binaries (library_archive, r2_put, toolchain_cut) enforce #![forbid(unsafe_code)] with zero unsafe blocks and zero production unwrap/expect panics.",
+    "Archive/digest TOCTOU, BZEX01 payload truncation, curl argument/header injection, non-atomic publications, pack-footer underflow, and linear Vec ownership violations are prevented by construction in H166 (#4037)."
+  ]
+}
