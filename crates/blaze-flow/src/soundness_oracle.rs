@@ -1362,7 +1362,7 @@ fn explore<'a, A: Allocator>(
         match kind {
             StmtKind::Assign { dest, value } => match value {
                 Value::Use(_) | Value::Aggregate(_) => {
-                    let mut apply = |input| {
+                    let mut apply = |input: Input| -> Option<(UbKind, Option<u8>)> {
                         apply_operand_frontier(
                             flow,
                             &ctx,
@@ -1373,11 +1373,19 @@ fn explore<'a, A: Allocator>(
                             branch_cap,
                         )
                     };
-                    let failure = match flow.raw_address(stmt) {
-                        Some((place, _)) => flow.deref_pointers(place)
-                            .find_map(|prefix| apply(Input::PointerPrefix(prefix))),
+                    let failure: Option<(UbKind, Option<u8>)> = match flow.raw_address(stmt) {
+                        Some((mut place, _)) => {
+                            let mut error = None::<(UbKind, Option<u8>)>;
+                            while let Some(prefix) = flow.next_deref_pointer(&mut place) {
+                                error = apply(Input::PointerPrefix(prefix));
+                                if error.is_some() {
+                                    break;
+                                }
+                            }
+                            error
+                        }
                         None => {
-                            let mut error = None;
+                            let mut error = None::<(UbKind, Option<u8>)>;
                             crate::moves::for_each_operand(flow, value, |op| {
                                 if error.is_none() {
                                     error = apply(Input::Operand(op));

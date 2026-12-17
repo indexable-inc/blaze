@@ -3,7 +3,7 @@
 //! reached whatever order the work is taken in (the property tests take it in drawn orders).
 
 use blaze_manifest::layout::{DepKind, ExtraKind};
-use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource, git_url, is_git_oid};
+use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource, git_url, normalize_git_rev};
 use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
 use blaze_own::{Alloc, BTreeSet, String, replace_linear, swap_linear};
 
@@ -861,7 +861,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let nodes = self.lock.packages.len().checked_mul(2).ok_or(UnitError::RootUnanswered { root: LockId(u32::MAX) })?;
         // Patch provenance lives in answers, which can arrive after the parent.
         // Snapshot it once per pass, deduplicating equivalent URLs per child.
-        let mut patches = scratch(alloc);
+        let mut patches: Scratch<'a, (LockId, &'s str, &'s str, LockId)> = scratch(alloc);
         for (index, paths) in self.patch_paths.0.iter().enumerate() {
             let parent = LockId(u32::try_from(index).map_err(UnitError::IndexOverflow)?);
             for &child in paths.as_slice() {

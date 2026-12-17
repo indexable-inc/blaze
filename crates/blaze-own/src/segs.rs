@@ -160,7 +160,7 @@ pub(crate) unsafe fn clear_detached<T, A: Allocator>(
     keep_first: bool,
     alloc: &A,
 ) {
-    let mut td = SegsTearDown { segs, next_s: 0, left: len, keep_first, alloc };
+    let mut td = SegsTearDown::<T, A> { segs, next_s: 0, left: len, keep_first, alloc };
     td.run();
 }
 
@@ -181,7 +181,7 @@ pub(crate) unsafe fn drop_and_free<T, A: Allocator>(segs: impl Iterator<Item = *
     }
     // SAFETY: caller guarantees the first `len` slots hold initialized values and every non-null
     // segment belongs to `alloc` and is exclusively owned here.
-    unsafe { clear_detached(&detached, len, false, alloc) };
+    unsafe { clear_detached::<T, A>(&detached, len, false, alloc) };
 }
 
 /// Drops the `len` values of the segments without deallocating (for O(1) bulk-reclaimed bump arenas).
@@ -297,7 +297,7 @@ impl<T, A: Allocator> SharedSegs<T, A> {
         }
         // SAFETY: `&mut self` guarantees exclusive access; `self.len` is already 0 and segments
         // `1..` are nulled, while `detached` owns the `len` initialized slots and freed blocks.
-        unsafe { clear_detached(&detached, len, true, &self.alloc) };
+        unsafe { clear_detached::<T, A>(&detached, len, true, &self.alloc) };
     }
 }
 

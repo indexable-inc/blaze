@@ -881,8 +881,8 @@ pub trait StageBLowerCx {
     }
 
     /// Optional zero-argument `panic_cannot_unwind` lang item for a non-unwinding ABI boundary.
-    fn cannot_unwind_target(&mut self) -> Option<u32> {
-        None
+    fn cannot_unwind_target(&mut self) -> Result<Option<u32>, StageBError> {
+        Ok(None)
     }
 
     fn callee_abi(&mut self, _callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
@@ -1375,7 +1375,7 @@ fn compute_block_liveness(
             }
             Ok(())
         };
-        let mark_use_place = |mut place: PlaceId, use_bits: &mut [u64]| {
+        let mark_use_place = |mut place: PlaceId, use_bits: &mut [u64]| -> Result<(), StageBError> {
             for _ in 0..view.places.len() {
                 let row = row_of(place)?;
                 if let Some(Proj::Index(idx_local)) = row.projection {
@@ -1388,7 +1388,7 @@ fn compute_block_liveness(
             }
             Err(StageBError::Place { place })
         };
-        let mark_dest_write = |dest: PlaceId, use_bits: &mut [u64], def_bits: &mut [u64]| {
+        let mark_dest_write = |dest: PlaceId, use_bits: &mut [u64], def_bits: &mut [u64]| -> Result<(), StageBError> {
             let row = row_of(dest)?;
             if row.parent.is_some() {
                 return mark_use_place(dest, use_bits);
@@ -2736,7 +2736,7 @@ impl<'b, A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, 'b, '_, A
         if let Some(block) = self.terminate {
             self.builder.begin(block);
             self.builder.param(Ty::PTR);
-            if abi.nounwind && let Some(target) = self.cx.cannot_unwind_target() {
+            if abi.nounwind && let Some(target) = self.cx.cannot_unwind_target()? {
                 let callee = self.builder.reference(RefKind::Func, target);
                 self.call_args.clear();
                 self.call_target(Target::Direct(callee), Conv::C, None);

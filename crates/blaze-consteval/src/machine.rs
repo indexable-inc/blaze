@@ -4888,7 +4888,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             self.charge_steps(1 + host_count(slots))?;
             let limit = self.limits.memory;
-            let mut bytes = alloc::vec::Vec::new_in(self.alloc);
+            let mut bytes: alloc::vec::Vec<u8, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
             let source = self.work.mem.bytes(id)?;
             bytes.try_reserve_exact(source.len()).map_err(|_| Refusal::MemoryLimit { limit })?;
             bytes.extend_from_slice(source);
@@ -4896,7 +4896,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             init_masks.try_push(self.work.mem.init_mask(id, self.alloc)?)?;
             self.work.mem.zero_unwritten(id, &mut bytes)?;
             let a = self.work.mem.get(id)?;
-            let mut relocs = alloc::vec::Vec::new_in(self.alloc);
+            let mut relocs: alloc::vec::Vec<DataReloc, Alloc<'a>> = alloc::vec::Vec::new_in(self.alloc);
             relocs.try_reserve_exact(slots).map_err(|_| Refusal::MemoryLimit { limit })?;
             let align_log2 = a.align_log2;
             for &(off, target) in self.work.mem.relocs(id)? {

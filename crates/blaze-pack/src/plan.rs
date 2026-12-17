@@ -181,8 +181,8 @@ pub fn plan_with_registries<'l, 'a, 'id>(
     let mut paths = 0u32;
     // Index inputs once. Unit order and the repository chosen for a shared commit
     // still follow the first occurrence in the lock, independent of index order.
-    let mut git_units = BTreeMap::new_in(alloc);
-    let mut registries = BTreeSet::new_in(alloc);
+    let mut git_units: BTreeMap<Oid, usize, Alloc<'a>> = BTreeMap::new_in(alloc);
+    let mut registries: BTreeSet<&str, Alloc<'a>> = BTreeSet::new_in(alloc);
     for allowed in allowed_sparse_registries {
         registries.insert(normalize(allowed));
     }

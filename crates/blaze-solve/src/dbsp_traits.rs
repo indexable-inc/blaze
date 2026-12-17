@@ -971,7 +971,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
     }
 
     fn bind_storage(&mut self, alloc: Alloc<'storage>) -> &mut OrderMap<TraitId, TraitMeta> {
-        &mut self.trait_meta.get_or_insert_with(|| guard(OrderMap::new(), alloc)).0
+        &mut self.trait_meta.get_or_insert_with(|| guard(OrderMap::<TraitId, TraitMeta>::new(), alloc)).0
     }
 
     /// Signed integrated Z-set multiplicity of `entry` (`0` if inactive).

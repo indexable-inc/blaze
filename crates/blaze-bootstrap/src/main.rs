@@ -11,6 +11,51 @@
 #[cfg(not(target_os = "windows"))]
 #[expect(unsafe_code, reason = "host executable mappings, guest entry and lazy ABI dispatch")]
 mod jit;
+#[cfg(all(mblaze, not(target_os = "windows")))]
+use jit as capture_host;
+#[cfg(all(mblaze, target_os = "windows"))]
+#[expect(unsafe_code, reason = "Stage 0 host file attributes and environment presence")]
+mod capture_host {
+    // Use the narrow strings used by the Stage 0 host for both reads.
+    // Its C headers supply the declarations and the Win32 calling convention.
+    unsafe extern "C" {
+        fn GetFileAttributesA(path: *const ()) -> u32;
+        fn mb_os_getenv(name: *const ()) -> *const ();
+    }
+
+    fn terminated(text: &str) -> Result<Vec<u8>, &'static str> {
+        if text.contains('\0') {
+            return Err("NUL in host input");
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        Ok(bytes)
+    }
+
+    pub(super) fn environment_absent(name: &str) -> Result<bool, &'static str> {
+        let key = terminated(name)?;
+        // SAFETY: key is NUL-terminated and lives through the call. Only test
+        // for presence in the same CRT environment read by mb_host_var.
+        Ok(unsafe { mb_os_getenv(key.as_ptr() as *const ()).is_null() })
+    }
+
+    pub(super) fn stage_is_directory(path: &str) -> Result<bool, &'static str> {
+        const DIRECTORY: u32 = 0x10;
+        const DEVICE: u32 = 0x40;
+        const REPARSE_POINT: u32 = 0x400;
+        let name = terminated(path)?;
+        // SAFETY: name is NUL-terminated and lives through the call. Query
+        // attributes before opening the input so directory links are refused.
+        let attrs = unsafe { GetFileAttributesA(name.as_ptr() as *const ()) };
+        if attrs == u32::MAX {
+            return Err("cannot read file attributes");
+        }
+        if attrs & (DEVICE | REPARSE_POINT) != 0 {
+            return Err("refusing links and special files");
+        }
+        Ok(attrs & DIRECTORY != 0)
+    }
+}
 mod output;
 #[expect(unsafe_code, reason = "scoped host threads for outlining, lowering, codegen and export")]
 mod workers;
@@ -773,6 +818,10 @@ fn capture_exclusion<'a>(
         let text = relative.to_str().ok_or_else(|| BootstrapError::Io(fmt_msg(
             format_args!("non-UTF-8 driver output {}", output.display()), bump.alloc(),
         )))?;
+        #[cfg(target_os = "windows")]
+        let normalized = text.replace('\\', "/");
+        #[cfg(target_os = "windows")]
+        let text = normalized.as_str();
         Ok(Some(bump.alloc_str(text)))
     }
 }
@@ -1004,7 +1053,7 @@ fn require_stage_input(path: &Path, directory: bool) -> io::Result<()> {
 
 #[cfg(mblaze)]
 fn require_capture_input<'a>(path: &Path, directory: bool, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
-    let is_dir = jit::stage_is_directory(path.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
+    let is_dir = capture_host::stage_is_directory(path.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
         format_args!("stage input {}: {why}", path.display()), alloc,
     )))?;
     if is_dir != directory {
@@ -1057,7 +1106,7 @@ fn read_capture<'a>(
     )))?;
     let mut key = Hasher::new("blaze-bootstrap capture 1");
     key.part(locator.as_bytes()).id(&inputs.digest).part(stdout.as_bytes());
-    for line in stdout.lines() {
+    for line in stdout.as_str().lines() {
         let Some(instruction) = line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")) else {
             continue;
         };
@@ -1074,7 +1123,7 @@ fn read_capture<'a>(
             let value: Option<String> = match std::env::var(name) {
                 Ok(value) => Some(value),
                 Err(err) => {
-                    let absent = jit::environment_absent(name).map_err(|why| BootstrapError::Units(fmt_msg(
+                    let absent = capture_host::environment_absent(name).map_err(|why| BootstrapError::Units(fmt_msg(
                         format_args!("{}: cannot verify environment input {name}: {why}", path.display()), alloc,
                     )))?;
                     if !absent {
@@ -1123,12 +1172,12 @@ fn read_capture<'a>(
     let expected = stage_text(&manifest).map_err(|err| BootstrapError::Io(fmt_msg(
         format_args!("{}: {err}; current build.rs capture digest {hex}", manifest.display()), alloc,
     )))?;
-    if expected.trim() != hex.as_str() {
+    if expected.as_str().trim() != hex.as_str() {
         return Err(BootstrapError::Units(fmt_msg(
             format_args!("{}: stale build.rs capture (current digest {hex}); recapture output and out/", manifest.display()), alloc,
         )));
     }
-    Ok(Capture { output: bump.alloc_str(&stdout), files, digest })
+    Ok(Capture { output: bump.alloc_str(stdout.as_str()), files, digest })
 }
 
 struct StageWorkspace<'s, 'a> {
@@ -1196,7 +1245,7 @@ impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
             #[cfg(mblaze)]
             let directory = {
                 let child = full.join(name);
-                jit::stage_is_directory(child.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
+                capture_host::stage_is_directory(child.as_os_str()).map_err(|why| BootstrapError::Io(fmt_msg(
                     format_args!("stage input {}: {why}", child.display()), self.bump.alloc(),
                 )))?
             };
@@ -1752,17 +1801,14 @@ mod run_tests {
         assert!(matches!(result, Err(BootstrapError::Target(msg)) if msg.contains(host.triple())));
     }
 
-    #[cfg(not(target_os = "windows"))]
     struct Workspace(PathBuf);
 
-    #[cfg(not(target_os = "windows"))]
     impl Drop for Workspace {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).expect("remove the private JIT test workspace");
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
     #[test]
     fn capture_excludes_driver_files_but_preserves_siblings_and_rejects_overlap() {
         let root = std::env::temp_dir().join(format!("bootstrap-inputs-{}", std::process::id()));
@@ -1806,6 +1852,7 @@ mod run_tests {
         assert!(matches!(capture_tree(&tree, None), Err(BootstrapError::Io(_))));
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn lazy_run_reuses_disk_records_skips_cold_code_and_matches_native_status() {
         let root = std::env::temp_dir().join(format!("bootstrap-jit-{}", std::process::id()));

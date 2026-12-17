@@ -538,11 +538,26 @@ pub fn is_git_commit(commit: &str) -> bool {
     is_git_oid(commit) && !commit.bytes().any(|b| b.is_ascii_uppercase())
 }
 
+/// Fold a full Git object name occupying the suffix at `start`. Preserve the
+/// spelling of short hashes, symbolic names and any prefix before the selector.
+pub fn normalize_git_rev(text: &mut Text<'_>, start: usize) {
+    let Some(rev) = text.as_str().get(start..) else { return };
+    if !is_git_oid(rev) || !rev.bytes().any(|b| b.is_ascii_uppercase()) {
+        return;
+    }
+    // Both object formats fit here. Reuse the text's capacity without a new allocation.
+    let mut bytes = [0u8; 64];
+    let len = rev.len();
+    bytes[..len].copy_from_slice(rev.as_bytes());
+    text.truncate(start);
+    for &byte in &bytes[..len] {
+        text.push(char::from(byte.to_ascii_lowercase()));
+    }
+}
+
 /// A requested revision can also be a short hash or a case-sensitive symbolic name.
 pub(crate) fn git_rev<'a>(mut rev: Text<'a>) -> Text<'a> {
-    if is_git_oid(rev.as_str()) {
-        rev.as_mut_str().make_ascii_lowercase();
-    }
+    normalize_git_rev(&mut rev, 0);
     rev
 }
 
@@ -579,9 +594,10 @@ pub fn is_git_url(url: &str) -> bool {
         Some(_) => return false,
         None => authority,
     };
-    let tail = if let Some(ip) = server.strip_prefix('[') {
-        let Some((ip, tail)) = ip.split_once(']') else { return false };
-        if ip.parse::<core::net::Ipv6Addr>().is_err() {
+    let tail = if server.starts_with('[') {
+        let Some((_, tail)) = server.split_once(']') else { return false };
+        let bracketed = &server[..server.len() - tail.len()];
+        if blaze_url::host::refused_host(bracketed).is_some() {
             return false;
         }
         tail
@@ -731,6 +747,8 @@ mod tests {
             "file:/tmp/ repo", "file:/tmp/%x", "https:/repo", "https://ho%2Fst/repo", "ssh://git@ho%00st/repo",
             "file://ho%20st/repo", "https://ho%73t/repo",
             "https://%2F/repo", "https://%00/repo", "https://%20/repo", "https://[u]@host/repo",
+            "https://[host]/repo", "https://[127.0.0.1]/repo", "https://[::1::2]/repo",
+            "https://[fe80::1%25zone]/repo", "https://[v1.a]/repo", "https://[::ffff:192.0.2.01]/repo",
         ] {
             assert!(read_git(&format!("{bad}#{OID}")).is_err(), "{bad}");
         }

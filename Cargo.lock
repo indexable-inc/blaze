@@ -1530,6 +1530,7 @@ dependencies = [
  "blaze-semver",
  "blaze-toml",
  "blaze-unicode",
+ "blaze-url",
  "edition",
 ]
 

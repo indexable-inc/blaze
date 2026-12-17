@@ -319,8 +319,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 leaves[idx(p)] = false;
             }
         }
-        let mut keys = GuardedVec::with_capacity_in(self.modules.len(), alloc);
-        let mut starts = GuardedVec::new_in(alloc);
+        let mut keys: GuardedVec<'a, ItemKey> = GuardedVec::with_capacity_in(self.modules.len(), alloc);
+        let mut starts: GuardedVec<'a, usize> = GuardedVec::new_in(alloc);
         starts.resize(self.modules.len(), usize::MAX);
         for (leaf, &is_leaf) in leaves.iter().enumerate() {
             if !is_leaf {
@@ -335,7 +335,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     let end = keys.len();
                     let depth = self.modules[i].depth;
                     keys.resize(end + depth, self.modules[i].key);
-                    keys.copy_within(start..start + depth, end);
+                    keys.as_mut_slice().copy_within(start..start + depth, end);
                     break;
                 }
                 starts[i] = keys.len();

@@ -222,7 +222,7 @@ pub(crate) fn event_capacity(tokens: usize) -> usize {
 
 pub(crate) fn lend_events(tokens: usize) -> scratch::Lent<Events> {
     let mut events = scratch::lend::<Events>();
-    reserve_hint::<Event>(&mut events, event_capacity(tokens));
+    reserve_hint::<Event>(&mut **events, event_capacity(tokens));
     events
 }
 

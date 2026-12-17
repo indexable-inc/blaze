@@ -9882,7 +9882,7 @@ fn walk<'a>(
                         use blaze_lir::builder::{Param, Variadic};
                         use blaze_lir::func::{Conv, RefKind};
                         use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
-                        let mut b = Builder::<_, Full>::new_in(64, scratch);
+                        let mut b = Builder::<Alloc<'_>, Full>::new_in(64, scratch);
                         let ret = [Param::of(Ty::I32)];
                         let own = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32), Param::of(Ty::PTR)], &ret);
                         let callee = b.sig(Conv::C, Variadic::No, &[], &ret);

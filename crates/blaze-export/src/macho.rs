@@ -1507,8 +1507,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         // Keep the command index even when VM order differs. End labels prefer
         // the first command ending there, but only when no section contains them.
-        let mut ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
-        let mut ends = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        let mut ranges = LinearGuard::new(CapVec::<(u64, u64, usize)>::new(), move |v| v.drop_with(alloc));
+        let mut ends = LinearGuard::new(CapVec::<(u64, usize)>::new(), move |v| v.drop_with(alloc));
         for (index, &(start, size)) in sect_ranges.iter().enumerate() {
             let end = start.checked_add(size).ok_or(ExportError::TooLarge { what: "a dylib section end", len: start })?;
             if size != 0 {

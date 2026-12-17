@@ -218,12 +218,19 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
     };
     sorted.sort_unstable_by(|a, b| a.triple.cmp(b.triple));
     let targets = sorted.as_slice();
-    let all_units = || targets.iter().flat_map(|t| t.units.iter());
-    let units = targets.iter().map(|t| t.units.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
+    let (mut units, mut cfgs) = (0usize, 0usize);
+    for target in targets {
+        units = units.checked_add(target.units.len()).ok_or(RecordRefused::TooLarge)?;
+        cfgs = cfgs.checked_add(target.cfg.len()).ok_or(RecordRefused::TooLarge)?;
+    }
     u32_of(units)?;
-    let deps = all_units().map(|u| u.deps.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
-    let features = all_units().map(|u| u.features.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
-    let cfgs = targets.iter().map(|t| t.cfg.len()).try_fold(0usize, usize::checked_add).ok_or(RecordRefused::TooLarge)?;
+    let (mut deps, mut features) = (0usize, 0usize);
+    for target in targets {
+        for unit in target.units {
+            deps = deps.checked_add(unit.deps.len()).ok_or(RecordRefused::TooLarge)?;
+            features = features.checked_add(unit.features.len()).ok_or(RecordRefused::TooLarge)?;
+        }
+    }
     let counts = [crates.len(), targets.len(), units, deps, features, cfgs];
     let mut fixed = HEADER;
     for (count, size) in counts.into_iter().zip([CRATE, TARGET, UNIT, DEP, FEATURE, CFG]) {
@@ -259,7 +266,7 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
             first_cfg += t.cfg.len();
         }
         let (mut first_dep, mut first_feature) = (0usize, 0usize);
-        for u in all_units() {
+        for u in targets.iter().flat_map(|t| t.units.iter()) {
             body.extend_from_slice(&u.krate.to_le_bytes());
             body.extend_from_slice(&[u.kind.byte(), u8::from(u.for_host), u.sysroot.byte(), 0]);
             body.extend_from_slice(&text(u.root)?);
@@ -275,8 +282,10 @@ pub fn write(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], alloc: Alloc<'_>)
                 body.extend_from_slice(&unit.to_le_bytes());
             }
         }
-        for feature in all_units().flat_map(|u| u.features.iter()) {
-            body.extend_from_slice(&text(feature)?);
+        for t in targets {
+            for feature in t.units.iter().flat_map(|u| u.features.iter()) {
+                body.extend_from_slice(&text(feature)?);
+            }
         }
         for (name, value) in targets.iter().flat_map(|t| t.cfg.iter()) {
             body.extend_from_slice(&text(name)?);

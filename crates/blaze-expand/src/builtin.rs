@@ -430,7 +430,7 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
     let words = Words::new(args.stream, alloc);
     // Syntax errors anywhere in the argument list take priority over the first
     // invalid byte. Consume each expression's tree while the parser has it.
-    let mut bytes = Ok(());
+    let mut bytes: Result<(), (&'static str, Option<TokenOrigin>)> = Ok(());
     let parsed = words.visit_list(Prefix::Expr, 0..args.stream.len(), |piece, tree| {
         if bytes.is_err() {
             return;
@@ -447,9 +447,15 @@ fn concat_bytes_in(args: &Args<'_>, out: &mut Out<'_, '_>) -> Result<(), ExpandE
                 Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
                 Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
             }
+            Atom::Lit { at, .. } | Atom::Other { at } => Err(("expected a byte literal", at_token(args, at))),
+            Atom::Bool(_) => Err(("cannot concatenate a boolean literal", None)),
         };
     });
-    if let Err((message, at)) = parsed.map_err(|e| args_refused(args, e)).and(bytes) {
+    if let Err(error) = parsed {
+        let (message, at) = args_refused(args, error);
+        return refuse(out, message, at);
+    }
+    if let Err((message, at)) = bytes {
         return refuse(out, message, at);
     }
     let kind =

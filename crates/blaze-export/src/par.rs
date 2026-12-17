@@ -446,7 +446,7 @@ fn image_range(offset: u64, len: usize) -> Result<core::ops::Range<usize>, Expor
 pub(crate) fn for_each_job<R: ExportRunner, E: From<ExportError> + Send>(
     runner: &R, jobs: usize, run: impl Fn(usize) -> Result<(), E> + Sync,
 ) -> Result<(), E> using alloc: Alloc<'_> {
-    let outcomes = Vec::try_with_capacity(jobs)
+    let outcomes = Vec::<Option<Result<(), E>>>::try_with_capacity(jobs)
         .map_err(|cause| ExportError::Allocation { what: "image emission jobs", cause })?;
     let mut outcomes = LinearGuard::new(outcomes, move |v| v.drop_with(alloc));
     for _ in 0..jobs {
