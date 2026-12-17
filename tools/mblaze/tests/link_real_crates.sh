@@ -21,7 +21,7 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 
 CFLAGS=(
     -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion
-    -fsanitize=address,undefined -fno-sanitize-recover=all
+    -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie
     "-I${MBLAZE_DIR}/runtime"
 )
 

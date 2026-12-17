@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
         }
         run((char *[]){argv[2], "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
                        "-Wpedantic", "-Wconversion", "-Wsign-conversion",
-                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                       "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-no-pie",
                        "-I", "runtime", source, "-o", binary, NULL}, NULL, NULL);
         if (log == NULL) {
             run((char *[]){binary, NULL}, NULL, NULL);

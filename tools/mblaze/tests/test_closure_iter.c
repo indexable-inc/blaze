@@ -329,7 +329,7 @@ static void test_end_to_end_live_c99_compile_and_run(void) {
     const char *compile_cmd =
         "cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic "
         "-Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes "
-        "-fsanitize=address,undefined "
+        "-fsanitize=address,undefined -no-pie "
         "/tmp/mblaze_ci_e2e_gen.c -o /tmp/mblaze_ci_e2e_bin";
     MbCiBuf code;
     FILE *fp;
