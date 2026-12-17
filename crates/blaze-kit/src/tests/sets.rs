@@ -126,7 +126,7 @@ fn interval_case(tape: &Tape) -> Result<(), Broke> {
                 }
                 2 => {
                     let was = (start..end).any(|x| model.contains(&x));
-                    ensure(set.remove_range(pt(start)..pt(end)) == was, || format!("remove_range {start}..{end} said wrong"))?;
+                    ensure(set.try_remove_range(pt(start)..pt(end)) == Ok(was), || format!("remove_range {start}..{end} said wrong"))?;
                     (start..end).for_each(|x| {
                         model.remove(&x);
                     });
@@ -166,7 +166,7 @@ fn interval_singletons_require_a_representable_exclusive_end() {
     assert!(typed.try_insert(pt(u32::MAX - 1)).is_err());
     assert!(typed.is_empty());
     let mut raw = IntervalSet::new_in(&alloc);
-    assert!(raw.insert(u32::MAX - 1));
+    assert_eq!(raw.try_insert(u32::MAX - 1), Ok(true));
     assert_eq!(raw.ranges().next(), Some((u32::MAX - 1)..u32::MAX));
     assert!(raw.try_insert(u32::MAX).is_err());
     assert_eq!(raw.try_remove(u32::MAX), Ok(false));
@@ -203,7 +203,7 @@ fn chunked_case(tape: &Tape) -> Result<(), Broke> {
                     }
                 }
                 3..=4 => {
-                    ensure(sets[s].remove(pt(raw)) == models[s].remove(&raw), || format!("remove of {raw} said wrong"))?;
+                    ensure(sets[s].try_remove(pt(raw)) == Ok(models[s].remove(&raw)), || format!("remove of {raw} said wrong"))?;
                 }
                 5 => {
                     let copy = sets[s].clone();

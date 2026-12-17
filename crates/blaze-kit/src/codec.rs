@@ -32,7 +32,7 @@
 
 use core::fmt;
 
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, Vec, cap};
 
 use crate::error::overflow;
 use crate::plant::{self, Plant};
@@ -76,23 +76,20 @@ pub const fn unzigzag(value: u64) -> i64 {
     i64::from_ne_bytes((value >> 1).to_ne_bytes()) ^ i64::from_ne_bytes((value & 1).to_ne_bytes()).wrapping_neg()
 }
 
-/// `value` as LEB128 into `buf` (blaze-leb128, the one home); the bytes written.
+/// Encode into caller scratch and expose only the initialized prefix.
 #[inline]
-fn uleb128(value: u64, buf: &mut [u8; 10]) -> usize {
+fn uleb128(value: u64, buf: &mut [u8; 10]) -> Result<&[u8], AllocFailure> {
     let (bytes, mut n) = blaze_leb128::encode_u64(value);
     *buf = bytes;
     if n == 10 && plant::on(Plant::LebDropsLastByte) {
         n -= 1;
     }
-    n
+    buf.get(..n).ok_or_else(|| overflow("blaze_kit::codec LEB128 buffer", 0, n))
 }
 
 /// Appends `value` as LEB128; refused with nothing written.
-pub fn write_uleb128<A: core::alloc::Allocator>(value: u64, out: &mut Vec<u8, A>) -> Result<(), AllocFailure> {
-    let mut buf = [0u8; 10];
-    let n = uleb128(value, &mut buf);
-    let encoded = buf.get(..n).ok_or_else(|| overflow("blaze_kit::codec LEB128 buffer", 0, n))?;
-    out.try_extend_from_slice(encoded)
+pub fn write_uleb128(value: u64, out: &mut cap::Vec<u8>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    out.try_extend_from_slice(uleb128(value, &mut [0; 10])?)
 }
 
 /// The LEB128 value at `*at` in `bytes`, moving `*at` past it; `index` names the value in an
@@ -120,7 +117,8 @@ pub fn delta_encode<A: core::alloc::Allocator>(values: &[i64], out: &mut Vec<u8,
     let start = out.len();
     let mut last = 0i64;
     for &value in values {
-        if let Err(failure) = write_uleb128(zigzag(value.wrapping_sub(last)), out) {
+        let delta = zigzag(value.wrapping_sub(last));
+        if let Err(failure) = uleb128(delta, &mut [0; 10]).and_then(|bytes| out.try_extend_from_slice(bytes)) {
             out.truncate(start);
             return Err(CodecError::Alloc(failure));
         }

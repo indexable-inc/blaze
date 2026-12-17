@@ -75,7 +75,7 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                 6 if len > 0 => {
                     let a = tape.index(len, "a");
                     let value = tape.below(1000, "value");
-                    uf.set_value(Var::from_u32(a.truncate()), value);
+                    uf.try_set_value(Var::from_u32(a.truncate()), value).map_err(|r| Broke::Harness(format!("{}", r.why)))?;
                     let root = model.root(a);
                     model.value[root] = value;
                 }
@@ -90,23 +90,15 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                 }
                 _ => {
                     if let Some((snapshot, _)) = open.pop() {
-                        uf.commit(snapshot);
+                        ensure(uf.commit(snapshot).is_ok(), || format!("newest snapshot refused"))?;
                     }
                 }
             }
             ensure(uf.len() == model.parent.len(), || format!("len differs from the model"))?;
-            // A parent left pointing past the end (a rolled-back key) panics in a find: that is
-            // the table differing from the model, said as such.
-            let reach = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (0..model.parent.len()).for_each(|key| {
-                    uf.find_root(Var::from_u32(key.truncate()));
-                });
-            }));
-            ensure(reach.is_ok(), || format!("a find walked off the table: it differs from the model"))?;
             for key in 0..model.parent.len() {
                 let id = Var::from_u32(key.truncate());
                 let want = model.value[model.root(key)];
-                ensure(*uf.value_of(id) == want, || format!("the value of {key} differs from the model"))?;
+                ensure(uf.value_of(id) == Some(&want), || format!("the value of {key} differs from the model"))?;
             }
             for a in 0..model.parent.len() {
                 for b in a + 1..model.parent.len() {
@@ -120,7 +112,7 @@ fn case(tape: &Tape) -> Result<(), Broke> {
             }
         }
         while let Some((snapshot, _)) = open.pop() {
-            uf.commit(snapshot);
+            ensure(uf.commit(snapshot).is_ok(), || format!("newest snapshot refused"))?;
         }
     }
     no_leaks(&alloc)
@@ -151,11 +143,14 @@ fn equal_depth_does_not_authorize_rollback_of_another_table() {
     let foreign = first.snapshot();
     let local = second.snapshot();
     let key = second.new_key(42);
+    let foreign = second.commit(foreign).expect_err("foreign snapshot");
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| second.rollback_to(foreign)));
     assert!(result.is_err());
-    assert_eq!(*second.value_of(key), 42);
+    assert_eq!(second.value_of(key), Some(&42));
     second.rollback_to(local);
     assert!(second.is_empty());
+    assert_eq!(second.find_root(key), None);
+    assert_eq!(second.value_of(key), None);
 }
 
 #[test]
@@ -171,7 +166,10 @@ fn union_find_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> 
         let mut uf: UnionFind<Var, u64, _> = UnionFind::try_with_capacity_in(2, alloc)?;
         let look = |uf: &UnionFind<Var, u64, &Failing>| {
             let n: u32 = blaze_int::Int::truncate_to::<u32>(uf.len());
-            (0..n).map(|k| (uf.find_root(Var::from_u32(k)).to_u32(), *uf.value_of(Var::from_u32(k)))).collect::<StdVec<_>>()
+            (0..n).map(|k| {
+                let key = Var::from_u32(k);
+                (uf.find_root(key).map(|root| root.to_u32()), uf.value_of(key).copied())
+            }).collect::<StdVec<_>>()
         };
         let mut keys = StdVec::new();
         for n in 0..4u64 {
@@ -194,7 +192,7 @@ fn union_find_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> 
             step(&mut uf, look, |uf| uf.try_find(key))?;
         }
         uf.rollback_to(inner);
-        uf.commit(outer);
+        uf.commit(outer).map_err(|_| Why::Changed(format!("outer snapshot refused")))?;
         Ok(())
     })?;
     Ok(())

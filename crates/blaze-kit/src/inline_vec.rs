@@ -48,7 +48,6 @@ use blaze_own::{AllocFailure, Refused};
 use crate::{
     error::{fail, overflow, refused},
     plant::{self, Plant},
-    table::out_of_range,
 };
 
 /// The storage: `N` inline slots, or a heap block's pointer and the count of values in it.
@@ -117,14 +116,6 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
             vec.try_grow_to(capacity)?;
         }
         Ok(vec)
-    }
-
-    /// [`InlineVec::try_with_capacity_in`], panicking with the refusal.
-    pub fn with_capacity_in(capacity: usize, alloc: A) -> InlineVec<T, N, A> {
-        match Self::try_with_capacity_in(capacity, alloc) {
-            Ok(vec) => vec,
-            Err(failure) => fail(failure),
-        }
     }
 
     /// A vector of clones of `values`.
@@ -294,13 +285,6 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         self.try_grow_for(additional)
     }
 
-    /// [`InlineVec::try_reserve`], panicking with the refusal.
-    pub fn reserve(&mut self, additional: usize) {
-        if let Err(failure) = self.try_reserve(additional) {
-            fail(failure);
-        }
-    }
-
     /// Room for exactly `additional` more values (or `N + 1` slots, the least a spilled block
     /// has); refused with nothing changed.
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocFailure> {
@@ -423,20 +407,11 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         Ok(())
     }
 
-    /// Panics if `index` exceeds the length or the vector cannot grow.
-    #[track_caller]
-    pub fn insert(&mut self, index: usize, value: T) {
-        if let Err(refused) = self.try_insert(index, value) {
-            fail(refused.why);
-        }
-    }
-
-    /// Takes out the value at `index`, shifting the rest left. An index past the end panics.
-    #[track_caller]
-    pub fn remove(&mut self, index: usize) -> T {
+    /// Takes out the value at `index` if present, shifting the rest left.
+    pub fn remove(&mut self, index: usize) -> Option<T> {
         let len = self.len();
         if index >= len {
-            out_of_range(type_name::<Self>(), index, len);
+            return None;
         }
         let (first, count) = self.parts_mut();
         // SAFETY: `index < len`: the value is read once, and the values after it move left over
@@ -448,16 +423,14 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
             value
         };
         *count = len - 1;
-        value
+        Some(value)
     }
 
-    /// Takes out the value at `index`, the last value moving into its place. An index past the
-    /// end panics.
-    #[track_caller]
-    pub fn swap_remove(&mut self, index: usize) -> T {
+    /// Takes out the value at `index` if present, moving the last value into its place.
+    pub fn swap_remove(&mut self, index: usize) -> Option<T> {
         let len = self.len();
         if index >= len {
-            out_of_range(type_name::<Self>(), index, len);
+            return None;
         }
         let (first, count) = self.parts_mut();
         // SAFETY: `index < len`: the value is read once, then the last value (perhaps the same
@@ -469,7 +442,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
             value
         };
         *count = len - 1;
-        value
+        Some(value)
     }
 
     /// Keeps the first `len` values, dropping the rest through slice drop glue.

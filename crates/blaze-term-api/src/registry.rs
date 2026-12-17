@@ -1,7 +1,7 @@
 //! Sans-IO [`TermRegistry`] state machine for PUA symbols and entity metadata.
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 use crate::{
     ApiError, EntityId, EntityKind, EntityMeta, MAX_ENTITIES, MAX_SYMBOLS, PUA_END, PUA_START,
@@ -49,22 +49,23 @@ impl core::fmt::Debug for TermRegistry<'_> {
     }
 }
 
-impl Clone for TermRegistry<'_> {
-    fn clone(&self) -> Self {
+impl TermRegistry<'_> {
+    /// Deep-copy all records with the registry's allocator.
+    pub fn try_clone(&self) -> Result<Self, AllocFailure> {
         let mut copy = Self::new_in(self.records.alloc);
         copy.revision = self.revision;
         copy.record_bytes = self.record_bytes;
         with alloc = self.records.alloc {
-            copy.records.symbols.reserve(self.records.symbols.len());
-            copy.records.entities.reserve(self.records.entities.len());
+            copy.records.symbols.try_reserve_exact(self.records.symbols.len())?;
+            copy.records.entities.try_reserve_exact(self.records.entities.len())?;
             for symbol in self.records.symbols.iter() {
-                copy.records.symbols.push(symbol.clone_in());
+                copy.records.symbols.push(symbol.try_clone_in()?);
             }
             for entity in self.records.entities.iter() {
-                copy.records.entities.push(entity.clone_in());
+                copy.records.entities.push(entity.try_clone_in()?);
             }
         }
-        copy
+        Ok(copy)
     }
 }
 
@@ -163,7 +164,7 @@ impl<'a> TermRegistry<'a> {
                     if Some(owner_idx) != existing_idx {
                         return Err(ApiError::CodepointInUse {
                             codepoint: cp,
-                            owner: String::from_str(owner.name.as_str()),
+                            owner: String::try_from_str(owner.name.as_str()).map_err(ApiError::Allocation)?,
                         });
                     }
                 }
@@ -179,20 +180,22 @@ impl<'a> TermRegistry<'a> {
         };
 
         let record_rev = self.next_revision()?;
-        let source = if alloc.same(self.records.alloc) {
+        let storage = self.records.alloc;
+        let name = with alloc = storage { String::try_from_str(name) }.map_err(ApiError::Allocation)?;
+        let name = LinearGuard::new(name, |s| s.drop_with(storage));
+        let source = if alloc.same(storage) {
             LinearGuard::dismiss(source)
         } else {
-            with alloc = self.records.alloc { source.clone_in() }
+            with alloc = storage { source.try_clone_in() }.map_err(ApiError::Allocation)?
         };
         let record = SymbolRecord {
-            name: with alloc = self.records.alloc { String::from_str(name) },
+            name: LinearGuard::dismiss(name),
             codepoint,
             width_cells,
             source,
             revision: record_rev,
         };
 
-        let storage = self.records.alloc;
         let record = LinearGuard::new(record, |r| r.drop_with(storage));
         let old = existing.map_or(0, |(_, s)| protocol::symbol_bytes(s));
         let bytes = self.record_bytes.checked_sub(old).ok_or_else(|| ApiError::InvalidField {
@@ -211,6 +214,7 @@ impl<'a> TermRegistry<'a> {
                 &*slot
             }
             None => {
+                with alloc = storage { symbols.try_reserve(1) }.map_err(ApiError::Allocation)?;
                 with alloc = storage { symbols.push(LinearGuard::dismiss(record)) }
                 symbols.last().ok_or_else(missing)?
             }
@@ -260,15 +264,15 @@ impl<'a> TermRegistry<'a> {
         }
 
         let revision = self.next_revision()?;
-        let mut stored = if alloc.same(self.records.alloc) {
+        let storage = self.records.alloc;
+        let stored = if alloc.same(storage) {
             LinearGuard::dismiss(meta)
         } else {
-            with alloc = self.records.alloc { meta.clone_in() }
+            with alloc = storage { meta.try_clone_in() }.map_err(ApiError::Allocation)?
         };
-        with alloc = self.records.alloc { normalize_attrs(&mut stored.attrs) }
+        let mut stored = LinearGuard::new(stored, |m| m.drop_with(storage));
+        with alloc = storage { normalize_attrs(&mut stored.attrs) }.map_err(ApiError::Allocation)?;
         stored.revision = revision;
-        let storage = self.records.alloc;
-        let stored = LinearGuard::new(stored, |m| m.drop_with(storage));
         let old = existing.map_or(0, |(_, e)| protocol::entity_bytes(e));
         let bytes = self.record_bytes.checked_sub(old).ok_or_else(|| ApiError::InvalidField {
             field: "entities", reason: String::from_str("inconsistent entity byte count"),
@@ -286,6 +290,7 @@ impl<'a> TermRegistry<'a> {
                 &*slot
             }
             None => {
+                with alloc = storage { entities.try_reserve(1) }.map_err(ApiError::Allocation)?;
                 with alloc = storage { entities.push(LinearGuard::dismiss(stored)) }
                 entities.last().ok_or_else(missing)?
             }
@@ -439,13 +444,17 @@ fn validate_snapshot_size(
 }
 
 /// Sort references. Visit equal keys newest first so the last value wins.
-pub(crate) fn normalize_attrs(attrs: &mut Vec<(String, String)>) using alloc: Alloc<'_> {
+fn normalize_attrs(attrs: &mut Vec<(String, String)>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
     if attrs.iter().zip(attrs.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
-        return;
+        return Ok(());
     }
-    let reserve = attrs.len().min(crate::ATTR_RESERVE_LIMIT);
-    let mut order = Vec::with_capacity(reserve);
-    let mut input = replace_linear(attrs, Vec::with_capacity(reserve));
+    // Reserve before moving pairs, then drop the references before their backing buffer.
+    let output = LinearGuard::new(Vec::try_with_capacity(attrs.len())?, |v| v.drop_with_alloc_elems(alloc));
+    let order = Vec::try_with_capacity(attrs.len())?;
+    let mut input = LinearGuard::new(replace_linear(attrs, LinearGuard::dismiss(output)), |v| {
+        v.drop_with_alloc_elems(alloc)
+    });
+    let mut order = LinearGuard::new(order, |v| v.drop_with(alloc));
     for entry in input.iter_mut().enumerate() {
         order.push(entry);
     }
@@ -455,8 +464,7 @@ pub(crate) fn normalize_attrs(attrs: &mut Vec<(String, String)>) using alloc: Al
             attrs.push(replace_linear(*pair, (String::new(), String::new())));
         }
     }
-    order.free();
-    input.drop_with_alloc_elems(alloc);
+    Ok(())
 }
 
 pub(crate) fn validate_symbol_source(
@@ -555,13 +563,13 @@ pub(crate) fn resolve_entity_id(
             let expected = format_u64_pair(d, i, &mut buf).ok_or_else(|| ApiError::InvalidField {
                 field: "id", reason: String::from_str("cannot format dev:ino"),
             })?;
-            if id.is_some_and(|raw| raw != expected) {
+            if id.map_or(false, |raw| raw != expected) {
                 return Err(ApiError::InvalidField {
                     field: "id",
                     reason: String::from_str("provided id does not match dev:ino"),
                 });
             }
-            return Ok(EntityId::new(kind, expected));
+            return Ok(EntityId { kind, id: String::try_from_str(expected).map_err(ApiError::Allocation)? });
         }
         return Err(ApiError::InvalidField {
             field: "dev",
@@ -572,5 +580,5 @@ pub(crate) fn resolve_entity_id(
         field: "id",
         reason: String::from_str("missing or empty id"),
     })?;
-    Ok(EntityId::new(kind, raw))
+    Ok(EntityId { kind, id: String::try_from_str(raw).map_err(ApiError::Allocation)? })
 }

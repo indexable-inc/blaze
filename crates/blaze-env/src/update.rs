@@ -6,7 +6,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::Arena;
+use blaze_own::{Arena, FixedString};
 use blaze_text::Writes;
 
 use crate::ArenaGuard;
@@ -96,9 +96,12 @@ pub fn verify_artifact<'a>(
     let mut hex_buf = [0u8; 64];
     let full_hex = actual_b3.encode_hex_into(&mut hex_buf);
 
-    let store_rel_path = blaze_text::text_in_arena(&arena, |s| {
-        s.str("store/env/").str(full_hex).str("/bin")
-    });
+    let mut path = FixedString::<{ "store/env/".len() + 64 + "/bin".len() }>::new();
+    path.str("store/env/").str(full_hex).str("/bin");
+    let store_rel_path = arena.try_put_str(path.text().map_err(|overflow| EnvError::BoundsExceeded {
+        what: "artifact store path",
+        limit: overflow.capacity,
+    })?)?;
 
     let locked = LockedPkg {
         name: c.name,

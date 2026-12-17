@@ -18,7 +18,7 @@
 //! String calls return 0 on success, -1 for a rejected handle, -2 for a bad span, -3 for
 //! invalid UTF-8, -4 for an invalid index or event code, and -5 for allocation failure.
 //! Tick returns 1 to continue, 0 to stop, -1 for a rejected handle or -5 for allocation failure.
-//! Dispatch and tick return -6 for other ECS errors.
+//! Dispatch and tick return -6 for other ECS or formatting errors.
 //! Only consume output on success, before the next query, dispatch, tick or free.
 //! Handles are opaque tokens. A host must serialize calls, never reenter, and write
 //! only to live input buffers between calls. Free invalidates every associated span.
@@ -51,7 +51,7 @@ use blaze_ecs::EcsError;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString};
 
-use crate::state::{EventKind, SearchError, SiteClient};
+use crate::state::{EventKind, PatchError, SearchError, SiteClient};
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 #[panic_handler]
@@ -366,14 +366,17 @@ struct Handle {
 }
 
 impl Handle {
-    fn patch_error(&mut self, error: EcsError) -> i32 {
+    fn patch_error(&mut self, error: PatchError) -> i32 {
         self.output.clear();
-        if let EcsError::Alloc(_) = error { -5 } else { -6 }
+        match error {
+            PatchError::Capacity(_) | PatchError::Ecs(EcsError::Alloc(_)) => -5,
+            PatchError::Ecs(_) | PatchError::Format(_) => -6,
+        }
     }
 
     fn dispose(self) {
         let Self { client, output, inputs, erased, .. } = self;
-        client.free();
+        drop(client);
         drop(output);
         with alloc = erased.handle() {
             inputs.free();

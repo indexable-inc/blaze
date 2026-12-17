@@ -40,7 +40,7 @@ pub mod wav;
 #[cfg(test)]
 mod tests;
 
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 use bstd::{audio::Pcm, gpu::GpuError};
 
 pub use frontend::{
@@ -118,16 +118,10 @@ pub fn synthesize_text_to_wav(
     synth: SynthOpts,
     format: WavFormat,
 ) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
-    let plan = plan_utterance(text, prosody)?;
-    let track = match synthesize_klatt(&plan, synth) {
-        Ok(t) => t,
-        Err(e) => {
-            plan.free();
-            return Err(e);
-        }
-    };
-    plan.free();
-    let wav = encode_wav(
+    let plan = LinearGuard::new(plan_utterance(text, prosody)?, |v| v.drop_with(alloc));
+    let track = LinearGuard::new(synthesize_klatt(&plan, synth)?, |v| v.drop_with(alloc));
+    drop(plan);
+    encode_wav(
         track.samples(),
         WavEncodeOpts {
             pcm: Pcm {
@@ -136,7 +130,5 @@ pub fn synthesize_text_to_wav(
             },
             format,
         },
-    );
-    track.free();
-    wav
+    )
 }

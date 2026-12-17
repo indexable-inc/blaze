@@ -1,7 +1,7 @@
 use blaze_data::Value;
 use blaze_json::{Limits, read_in};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, replace_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 use crate::{
     ApiError, EntityId, EntityKind, EntityMeta, MAX_MESSAGE_BYTES, OSC_CODE, PROTOCOL_VERSION,
@@ -255,34 +255,30 @@ fn entity_id_file_lookup_compact_parse_and_hex_colors() {
     with alloc = alloc {
         let mut reg = TermRegistry::new_in(alloc);
 
-        let file_id = EntityId::file(16777234, 9812345);
+        let file_id = LinearGuard::new(EntityId::file(16777234, 9812345), |id| id.drop_with(alloc));
         assert_eq!(file_id.kind, EntityKind::File);
         assert_eq!(file_id.id.as_str(), "16777234:9812345");
         assert_eq!(file_id.parse_file_dev_ino(), Some((16777234, 9812345)));
 
-        let compact_file = EntityId::parse_compact("file:16777234:9812345").expect("compact file");
-        assert_eq!(compact_file, file_id);
+        let compact_file = LinearGuard::new(EntityId::parse_compact("file:16777234:9812345").unwrap().expect("compact file"), |id| id.drop_with(alloc));
+        assert_eq!(*compact_file, *file_id);
 
-        let compact_host = EntityId::parse_compact("host:hydra").expect("compact host");
+        let compact_host = LinearGuard::new(EntityId::parse_compact("host:hydra").unwrap().expect("compact host"), |id| id.drop_with(alloc));
         assert_eq!(compact_host.kind, EntityKind::Host);
         assert_eq!(compact_host.id.as_str(), "hydra");
         assert_eq!(compact_host.parse_file_dev_ino(), None);
 
-        let compact_repo = EntityId::parse_compact("repo:abc123").expect("compact repo");
+        let compact_repo = LinearGuard::new(EntityId::parse_compact("repo:abc123").unwrap().expect("compact repo"), |id| id.drop_with(alloc));
         assert_eq!(compact_repo.kind, EntityKind::Repo);
         assert_eq!(compact_repo.id.as_str(), "abc123");
 
-        compact_file.drop_with(alloc);
-        compact_host.drop_with(alloc);
-        compact_repo.drop_with(alloc);
         for raw in ["unknown:123", "host:", "no-colon"] {
-            let invalid = EntityId::parse_compact(raw);
+            let invalid = LinearGuard::new(EntityId::parse_compact(raw).unwrap(), |id| id.drop_with(alloc));
             assert!(invalid.is_none());
-            invalid.drop_with(alloc);
         }
 
         // Zero-alloc lookup via entity_file(dev, ino), including boundary u64 values.
-        let mut meta = EntityMeta::new(file_id);
+        let mut meta = EntityMeta::new(LinearGuard::dismiss(file_id));
         replace_linear(&mut meta.display_name, Some(String::from_str("blaze"))).drop_with(alloc);
         replace_linear(&mut meta.symbol, Some(String::from_str("flame"))).drop_with(alloc);
         meta.color = parse_hex_color("#ff8800");
@@ -416,11 +412,10 @@ fn json_rpc_all_ops_and_error_paths() {
         );
         assert!(!mutated);
         assert_eq!(parse_response(resp).get("ok").unwrap().as_bool(), Some(true));
-        let conflict = reg.apply_osc_7770(b"op=symbol.get;name=logo;cp=U+E201", TEST_META, alloc);
+        let conflict = LinearGuard::new(reg.apply_osc_7770(b"op=symbol.get;name=logo;cp=U+E201", TEST_META, alloc), |o| o.drop_with(alloc));
         assert!(!conflict.mutated);
         let error = parse_json(conflict.response_json.as_str(), alloc);
         assert_eq!(error.get("code").unwrap().as_str(), Some("invalid_field"));
-        conflict.drop_with(alloc);
 
         // symbol.list (sorted by name)
         let (resp, mutated) = reg.apply_json(br#"{"op":"symbol.list"}"#, TEST_META, alloc);
@@ -551,10 +546,11 @@ fn json_rpc_all_ops_and_error_paths() {
         );
 
         // TooLarge check
-        let mut oversized = Vec::with_capacity(MAX_MESSAGE_BYTES + 1);
-        oversized.resize(MAX_MESSAGE_BYTES + 1, b' ');
-        let (resp, mutated) = reg.apply_json(oversized.as_slice(), TEST_META, alloc);
-        oversized.free();
+        let (resp, mutated) = {
+            let mut oversized = LinearGuard::new(Vec::with_capacity(MAX_MESSAGE_BYTES + 1), |v| v.drop_with(alloc));
+            oversized.resize(MAX_MESSAGE_BYTES + 1, b' ');
+            reg.apply_json(oversized.as_slice(), TEST_META, alloc)
+        };
         assert!(!mutated);
         assert_eq!(parse_response(resp).get("code").unwrap().as_str(), Some("too_large"));
     }
@@ -567,49 +563,48 @@ fn osc_7770_json_and_compact_kv_modes() {
         let mut reg = TermRegistry::new_in(alloc);
 
         // 1. JSON mode without reply
-        let out1 = reg.apply_osc_7770(
+        let out1 = LinearGuard::new(reg.apply_osc_7770(
             r#"{"op":"symbol.register","name":"rocket","kind":"text","text":"🚀"}"#.as_bytes(),
             TEST_META,
             alloc,
-        );
+        ), |o| o.drop_with(alloc));
         assert!(out1.mutated);
         assert!(out1.reply_osc.is_none());
         assert_eq!(parse_json(out1.response_json.as_str(), alloc).get("ok").unwrap().as_bool(), Some(true));
 
         // 2. JSON mode with reply: true
-        let out2 = reg.apply_osc_7770(
+        let out2 = LinearGuard::new(reg.apply_osc_7770(
             br#"{"op":"ping","reply":true}"#,
             TEST_META,
             alloc,
-        );
+        ), |o| o.drop_with(alloc));
         assert!(!out2.mutated);
-        let expected_reply = encode_osc_7770_json(out2.response_json.as_str());
+        let expected_reply = LinearGuard::new(
+            encode_osc_7770_json(out2.response_json.as_str()).expect("OSC reply"),
+            |s| s.drop_with(alloc),
+        );
         assert_eq!(out2.reply_osc.as_deref(), Some(expected_reply.as_str()));
         let (code, _) = expected_reply.as_str().strip_prefix("\x1b]").unwrap().split_once(';').unwrap();
         assert_eq!(code.parse::<u32>(), Ok(OSC_CODE));
         assert!(expected_reply.as_str().ends_with("\x1b\\"));
 
-        expected_reply.free();
-        out1.drop_with(alloc);
-        out2.drop_with(alloc);
-
         // 3. Compact k=v mode: symbol.register with inferred kind=text
-        let out3 = reg.apply_osc_7770(
+        let out3 = LinearGuard::new(reg.apply_osc_7770(
             "op=symbol.register;name=flame;text=🔥".as_bytes(),
             TEST_META,
             alloc,
-        );
+        ), |o| o.drop_with(alloc));
         assert!(out3.mutated);
         assert!(out3.reply_osc.is_none());
         assert_eq!(reg.symbol_by_name("flame").unwrap().source.kind_str(), "text");
 
         // 4. Compact k=v mode: entity.bind with dev+ino, name->display_name, color, attr.*, reply=true
-        let out4 = reg.apply_osc_7770(
+        let out4 = LinearGuard::new(reg.apply_osc_7770(
             "op=entity.bind;kind=file;dev=1;ino=2;symbol=flame;name=MyDir;color=#33aa99;attr.vcs=git;reply=true"
                 .as_bytes(),
             TEST_META,
             alloc,
-        );
+        ), |o| o.drop_with(alloc));
         assert!(out4.mutated);
         assert!(out4.reply_osc.is_some());
         let ent = reg.entity_file(1, 2).expect("bound file entity via OSC 7770");
@@ -620,18 +615,14 @@ fn osc_7770_json_and_compact_kv_modes() {
         assert_eq!(ent.attrs[0].0.as_str(), "vcs");
         assert_eq!(ent.attrs[0].1.as_str(), "git");
 
-        out3.drop_with(alloc);
-        out4.drop_with(alloc);
-
         // 5. Compact k=v error handling (missing '=')
-        let bad = reg.apply_osc_7770(b"op=ping;broken_segment", TEST_META, alloc);
+        let bad = LinearGuard::new(reg.apply_osc_7770(b"op=ping;broken_segment", TEST_META, alloc), |o| o.drop_with(alloc));
         assert!(!bad.mutated);
         assert!(bad.reply_osc.is_none());
         assert_eq!(
             parse_json(bad.response_json.as_str(), alloc).get("code").unwrap().as_str(),
             Some("invalid_field")
         );
-        bad.drop_with(alloc);
     }
 }
 
@@ -670,12 +661,13 @@ fn canonical_snapshot_exact_deterministic_roundtrip() {
         reg.register_symbol("mid", None, 1, SymbolSource::Png { data_b64: String::from_str(png_b64.as_str()) })
             .unwrap();
 
-        let mut e_host = EntityMeta::new(EntityId::new(EntityKind::Host, "hydra"));
+        let mut e_host = LinearGuard::new(EntityMeta::new(EntityId::new(EntityKind::Host, "hydra")), |m| m.drop_with(alloc));
+        e_host.attrs.reserve(2);
         replace_linear(&mut e_host.symbol, Some(String::from_str("alpha"))).drop_with(alloc);
         replace_linear(&mut e_host.display_name, Some(String::from_str("Hydra"))).drop_with(alloc);
         e_host.attrs.push((String::from_str("z"), String::from_str("last")));
         e_host.attrs.push((String::from_str("a"), String::from_str("first")));
-        reg.bind_entity(e_host).unwrap();
+        reg.bind_entity(LinearGuard::dismiss(e_host)).unwrap();
 
         let mut e_file = EntityMeta::new(EntityId::file(99, 1234));
         replace_linear(&mut e_file.symbol, Some(String::from_str("zeta"))).drop_with(alloc);
@@ -684,9 +676,9 @@ fn canonical_snapshot_exact_deterministic_roundtrip() {
         replace_linear(&mut e_file.hint_path, Some(String::from_str("/repo"))).drop_with(alloc);
         reg.bind_entity(e_file).unwrap();
 
-        let snap1 = reg.encode_snapshot(alloc);
+        let snap1 = LinearGuard::new(reg.encode_snapshot(alloc), |s| s.drop_with(alloc));
         let decoded = TermRegistry::decode_snapshot(snap1.as_bytes(), alloc).expect("decode snapshot");
-        let snap2 = decoded.encode_snapshot(alloc);
+        let snap2 = LinearGuard::new(decoded.encode_snapshot(alloc), |s| s.drop_with(alloc));
 
         // Exact byte-for-byte deterministic round-trip!
         assert_eq!(snap1.as_str(), snap2.as_str());
@@ -702,9 +694,6 @@ fn canonical_snapshot_exact_deterministic_roundtrip() {
         assert_eq!(v.get("symbols").unwrap().at(2).unwrap().get("name").unwrap().as_str(), Some("zeta"));
         assert_eq!(v.get("entities").unwrap().at(0).unwrap().get("kind").unwrap().as_str(), Some("file"));
         assert_eq!(v.get("entities").unwrap().at(1).unwrap().get("kind").unwrap().as_str(), Some("host"));
-
-        snap1.free();
-        snap2.free();
 
         // Invalid snapshot version rejected.
         let bad_ver = TermRegistry::decode_snapshot(
@@ -731,16 +720,17 @@ fn binding_deduplicates_before_replacement_and_snapshot_failure() {
     let alloc = test_alloc();
     with alloc = alloc {
         let mut reg = TermRegistry::new_in(alloc);
-        let mut meta = EntityMeta::new(EntityId::new(EntityKind::Host, "host"));
+        let mut meta = LinearGuard::new(EntityMeta::new(EntityId::new(EntityKind::Host, "host")), |m| m.drop_with(alloc));
+        meta.attrs.reserve(3);
         for (key, value) in [("b", "old"), ("a", "first"), ("b", "new")] {
             meta.attrs.push((String::from_str(key), String::from_str(value)));
         }
-        let stored = reg.bind_entity(meta).unwrap();
+        let stored = reg.bind_entity(LinearGuard::dismiss(meta)).unwrap();
         assert_eq!(stored.attrs.len(), 2);
         assert_eq!(stored.attrs[0].0.as_str(), "a");
         assert_eq!(stored.attrs[1].1.as_str(), "new");
 
-        let copy = reg.clone();
+        let copy = reg.try_clone().expect("clone registry");
         reg.bind_entity(EntityMeta::new(EntityId::new(EntityKind::Host, "host"))).unwrap();
         assert!(reg.entities()[0].attrs.is_empty());
         assert_eq!(copy.entities()[0].attrs.len(), 2);
@@ -761,19 +751,16 @@ fn framing_conflicts_and_opaque_ids() {
     let alloc = test_alloc();
     with alloc = alloc {
         let mut reg = TermRegistry::new_in(alloc);
-        let frame = encode_osc_7770_json("\"\u{9c}🔥\x07\x1b\"");
+        let frame = LinearGuard::new(encode_osc_7770_json("\"\u{9c}🔥\x07\x1b\"").expect("OSC frame"), |s| s.drop_with(alloc));
         assert_eq!(frame.as_str(), "\x1b]7770;\"\\u009c\\ud83d\\udd25\\u0007\\u001b\"\x1b\\");
-        frame.free();
-        let out = reg.apply_osc_7770(
+        let out = LinearGuard::new(reg.apply_osc_7770(
             b"op=entity.bind;kind=file;id=01:2;name=a;display_name=b", TEST_META, alloc,
-        );
+        ), |o| o.drop_with(alloc));
         assert!(!out.mutated);
-        out.drop_with(alloc);
         reg.bind_entity(EntityMeta::new(EntityId::new(EntityKind::File, "01:2"))).unwrap();
-        let snap = reg.encode_snapshot(alloc);
+        let snap = LinearGuard::new(reg.encode_snapshot(alloc), |s| s.drop_with(alloc));
         let restored = TermRegistry::decode_snapshot(snap.as_bytes(), alloc).unwrap();
         assert_eq!(reg, restored);
-        snap.free();
 
         let bad = br#"{"version":1,"revision":0,"symbols":[],"entities":[{"kind":"host","id":"h","revision":1}]}"#;
         let error = TermRegistry::decode_snapshot(bad, alloc).unwrap_err();

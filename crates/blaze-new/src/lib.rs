@@ -25,6 +25,7 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use blaze_data::Value;
 use blaze_manifest::names::{NameError, NameFault};
+use blaze_own::{AllocFailure, IntoIn};
 use blaze_toml::{Document, EditError, Item, Limits, Origin, write_string};
 
 /// The edition `cargo new` writes when none is asked.
@@ -198,6 +199,8 @@ pub enum Doing {
 /// its [`source`](core::error::Error::source), as cargo's `Caused by:` shows it.
 #[derive(Debug)]
 pub enum NewError {
+    /// The package manifest or workspace member could not be buffered.
+    ManifestAlloc(AllocFailure),
     /// `--bin` and `--lib` both.
     BothKinds,
     /// No directory name to take the package's name from.
@@ -250,6 +253,7 @@ pub enum NewError {
 impl fmt::Display for NewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            NewError::ManifestAlloc(error) => write!(f, "failed to buffer manifest data: {error}"),
             NewError::BothKinds => f.write_str("can't specify both lib and binary outputs"),
             NewError::NoName { path } => {
                 write!(f, "cannot auto-detect package name from path {:?} ; use --name to override", path.as_os_str())
@@ -327,6 +331,7 @@ impl fmt::Display for NewError {
 impl core::error::Error for NewError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
+            NewError::ManifestAlloc(error) => Some(error),
             NewError::Io { error, .. } | NewError::Spawn { error, .. } => Some(error),
             NewError::Pattern { error, .. } => Some(error),
             NewError::Create { source, .. } => Some(source.as_ref()),
@@ -652,7 +657,13 @@ pub fn new(
 
 /// `error` as what making the package `name` at `path` failed by.
 fn creating<'a>(name: &'a str, path: &'a Path) -> impl FnOnce(NewError) -> NewError + 'a {
-    move |error| NewError::Create { name: name.to_owned(), path: path.to_path_buf(), source: Box::new(error) }
+    move |error| {
+        // Reporting a refused allocation must not allocate more context.
+        if matches!(&error, NewError::ManifestAlloc(_)) {
+            return error;
+        }
+        NewError::Create { name: name.to_owned(), path: path.to_path_buf(), source: Box::new(error) }
+    }
 }
 
 pub fn init(
@@ -893,7 +904,6 @@ fn create_file(path: &Path, contents: &[u8]) -> Result<std::fs::File, NewError> 
     Ok(file)
 }
 
-#[expect(clippy::disallowed_methods, reason = "each program is given the directory it runs in")]
 fn command(program: &str, dir: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(dir);
@@ -1101,6 +1111,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
     if package_edition.is_blaze() {
         manifest.std = opts.bstd;
     }
+    let manifest_text = manifest.text().map_err(NewError::ManifestAlloc)?;
     write_ignore_file(path, &ignore, vcs)?;
 
     // The source files, with their directories, unless they are there.
@@ -1145,7 +1156,7 @@ mod tests {
         }
     }
 
-    create_file(&manifest_path, manifest.text().as_str().as_bytes())?;
+    create_file(&manifest_path, manifest_text.as_str().as_bytes())?;
     if let Some((root_manifest_path, text, original, member)) = pending {
         write_atomic(&root_manifest_path, original.as_bytes(), text.as_str().as_bytes())?;
         let root = root_manifest_path.parent().unwrap_or(Path::new(""));
@@ -1225,55 +1236,59 @@ impl<'a> NewManifest<'a> {
         }
     }
 
-    fn text(&self) -> blaze_own::String<Global> {
+    fn text(&self) -> Result<blaze_own::String<Global>, AllocFailure> {
+        // TOML's infallible writer emits at most a six-byte Unicode escape per
+        // input byte, two triple delimiters and an optional opening newline.
+        let quoted = |text: &str, out: &mut blaze_own::String<Global>| -> Result<(), AllocFailure> {
+            out.try_reserve(text.len().saturating_mul(6).saturating_add(7))?;
+            write_string(text, out);
+            Ok(())
+        };
         let mut out = blaze_own::String::new_in(Global);
-        out.push_str("[package]\n");
+        out.try_push_str("[package]\n")?;
         for (key, value) in &self.package {
-            blaze_toml::write_key(key, &mut out);
+            // Both the built-in keys and the inheritance whitelist are bare keys.
+            out.try_push_str(key)?;
             match value {
                 Some(PackageValue::Text(text)) => {
-                    out.push_str(" = ");
-                    write_string(text, &mut out);
+                    out.try_push_str(" = ")?;
+                    quoted(text, &mut out)?;
                 }
                 Some(PackageValue::Registry(registry)) => {
-                    out.push_str(" = [");
-                    write_string(registry, &mut out);
-                    out.push(']');
+                    out.try_push_str(" = [")?;
+                    quoted(registry, &mut out)?;
+                    out.try_push(']')?;
                 }
-                None => out.push_str(".workspace = true"),
+                None => out.try_push_str(".workspace = true")?,
             }
-            out.push('\n');
+            out.try_push('\n')?;
         }
-        out.push_str("\n[dependencies]\n");
+        out.try_push_str("\n[dependencies]\n")?;
         if let Some(bstd) = self.std {
-            blaze_toml::write_key(edition::BlazeEdition::STD, &mut out);
-            out.push_str(" = { package = ");
-            write_string("blaze-std", &mut out);
-            out.push_str(", path = ");
-            write_string(bstd, &mut out);
-            out.push_str(" }\n");
+            out.try_push_str(edition::BlazeEdition::STD)?;
+            out.try_push_str(" = { package = ")?;
+            quoted("blaze-std", &mut out)?;
+            out.try_push_str(", path = ")?;
+            quoted(bstd, &mut out)?;
+            out.try_push_str(" }\n")?;
         }
         for path in &self.bins {
-            out.push_str("\n[[bin]]\nname = ");
-            write_string(self.name, &mut out);
-            out.push_str("\npath = ");
-            write_string(path, &mut out);
-            out.push('\n');
+            out.try_push_str("\n[[bin]]\nname = ")?;
+            quoted(self.name, &mut out)?;
+            out.try_push_str("\npath = ")?;
+            quoted(path, &mut out)?;
+            out.try_push('\n')?;
         }
         if let Some(path) = self.lib {
-            out.push_str("\n[lib]\npath = ");
-            write_string(path, &mut out);
-            out.push('\n');
+            out.try_push_str("\n[lib]\npath = ")?;
+            quoted(path, &mut out)?;
+            out.try_push('\n')?;
         }
         if self.lints {
-            out.push_str("\n[lints]\nworkspace = true\n");
+            out.try_push_str("\n[lints]\nworkspace = true\n")?;
         }
-        out
+        Ok(out)
     }
-}
-
-fn text_value(text: &str) -> Value<Global> {
-    Value::Text(blaze_own::String::from_str_in(text, Global))
 }
 
 /// The text of `item` as `doc` writes it, for a message.
@@ -1297,14 +1312,15 @@ fn plan_member(
     let edit_error = |error| NewError::Edit { path: root_manifest_path.to_path_buf(), error };
     let mut edit = blaze_toml::Edit::new_in(workspace_document, Global);
     // toml_edit's `as_array_mut`: an array written `[ ]`, not one of tables.
-    let mut literal = String::new();
+    let mut literal = blaze_own::String::new_in(Global);
     for ch in display_path.chars() {
         match ch {
-            '*' => literal.push_str("[*]"),
-            '?' => literal.push_str("[?]"),
-            '[' => literal.push_str("[[]"),
-            c => literal.push(c),
+            '*' => literal.try_push_str("[*]"),
+            '?' => literal.try_push_str("[?]"),
+            '[' => literal.try_push_str("[[]"),
+            c => literal.try_push(c),
         }
+        .map_err(NewError::ManifestAlloc)?;
     }
     match workspace.get("members") {
         Some(members) if !members.is_array() || members.origin() != Origin::Value => {
@@ -1332,7 +1348,7 @@ fn plan_member(
                 for part in pat.split('/').filter(|part| !part.is_empty() && *part != ".") {
                     let pattern = blaze_glob::Pattern::new_in(part, Global)
                         .map_err(|error| NewError::Pattern { pattern: pat.to_owned(), error })?;
-                    covered &= names.next().is_some_and(|name| pattern.matches(name));
+                    covered &= names.next().map_or(false, |name| pattern.matches(name));
                 }
                 if covered && names.next().is_none() {
                     return Ok(None);
@@ -1348,10 +1364,12 @@ fn plan_member(
             if !sorted {
                 index = count;
             }
-            edit.insert(members, index, &text_value(&literal)).map_err(edit_error)?;
+            edit.insert(members, index, &Value::Text(literal)).map_err(edit_error)?;
         }
         None => {
-            let members = Value::List(blaze_own::Vec::from_array_in([text_value(&literal)], Global));
+            let members: Value<Global> = Value::List(
+                [Value::Text(literal)].try_into_in(Global).map_err(|refused| NewError::ManifestAlloc(refused.why))?,
+            );
             edit.set(workspace, "members", &members).map_err(edit_error)?;
         }
     }

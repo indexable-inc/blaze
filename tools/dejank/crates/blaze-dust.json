@@ -36,6 +36,7 @@
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review replaced the production `as` cast in unit_fraction with explicit binary32 rounding to nearest, ties to even. The directory queue already uses cap::Vec.",
-    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found."
+    "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
+    "H405 made child path appends fallible. Refusal frees the partial path and marks traversal capped. The cap::Vec queue and LinearGuard retain the blaze-shell API. Static review only."
   ]
 }

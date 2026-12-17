@@ -25,7 +25,7 @@
 use core::fmt;
 
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, replace_linear};
 
 /// The writer borrows the capability only for the duration of formatting.
 fn formatted(args: fmt::Arguments<'_>) -> String using alloc: Alloc<'_> {
@@ -151,18 +151,18 @@ impl EntityId {
     }
 
     /// Parse a compact `"<kind>:<id>"` string (e.g. `"file:16777234:9812345"`, `"host:hydra"`).
-    pub fn parse_compact(s: &str) -> Option<Self> using alloc: Alloc<'_> {
-        let (kind_s, rest) = s.split_once(':')?;
+    pub fn parse_compact(s: &str) -> Result<Option<Self>, AllocFailure> using alloc: Alloc<'_> {
+        let Some((kind_s, rest)) = s.split_once(':') else { return Ok(None) };
         if rest.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let kind = EntityKind::from_str(kind_s)?;
-        Some(Self::new(kind, rest))
+        let Some(kind) = EntityKind::from_str(kind_s) else { return Ok(None) };
+        Ok(Some(Self { kind, id: String::try_from_str(rest)? }))
     }
 
     /// Deep-clone this entity id into `alloc`.
-    pub fn clone_in(&self) -> EntityId using alloc: Alloc<'_> {
-        EntityId { kind: self.kind, id: String::from_str(self.id.as_str()) }
+    pub fn try_clone_in(&self) -> Result<EntityId, AllocFailure> using alloc: Alloc<'_> {
+        Ok(EntityId { kind: self.kind, id: String::try_from_str(self.id.as_str())? })
     }
 }
 
@@ -200,29 +200,32 @@ impl SymbolSource {
     }
 
     /// Deep-clone this symbol source into `alloc`.
-    pub fn clone_in(&self) -> SymbolSource using alloc: Alloc<'_> {
-        match self {
+    pub fn try_clone_in(&self) -> Result<SymbolSource, AllocFailure> using alloc: Alloc<'_> {
+        Ok(match self {
             Self::Svg { markup, monochrome } => SymbolSource::Svg {
-                markup: String::from_str(markup.as_str()),
+                markup: String::try_from_str(markup.as_str())?,
                 monochrome: *monochrome,
             },
             Self::FontGlyph { font_name, font_data_b64, codepoint, tint } => {
+                let name = LinearGuard::new(
+                    font_name.as_deref().map(|s| String::try_from_str(s)).transpose()?,
+                    |s| s.drop_with(alloc),
+                );
+                let data = font_data_b64.as_deref().map(|s| String::try_from_str(s)).transpose()?;
                 SymbolSource::FontGlyph {
-                    font_name: font_name.as_ref().map(|s| String::from_str(s.as_str())),
-                    font_data_b64: font_data_b64
-                        .as_ref()
-                        .map(|s| String::from_str(s.as_str())),
+                    font_name: LinearGuard::dismiss(name),
+                    font_data_b64: data,
                     codepoint: *codepoint,
                     tint: *tint,
                 }
             }
             Self::Png { data_b64 } => {
-                SymbolSource::Png { data_b64: String::from_str(data_b64.as_str()) }
+                SymbolSource::Png { data_b64: String::try_from_str(data_b64.as_str())? }
             }
             Self::Text { text } => {
-                SymbolSource::Text { text: String::from_str(text.as_str()) }
+                SymbolSource::Text { text: String::try_from_str(text.as_str())? }
             }
-        }
+        })
     }
 }
 
@@ -239,14 +242,16 @@ pub struct SymbolRecord {
 
 impl SymbolRecord {
     /// Deep-clone this symbol record into `alloc`.
-    pub fn clone_in(&self) -> SymbolRecord using alloc: Alloc<'_> {
-        SymbolRecord {
-            name: String::from_str(self.name.as_str()),
+    pub fn try_clone_in(&self) -> Result<SymbolRecord, AllocFailure> using alloc: Alloc<'_> {
+        let name = LinearGuard::new(String::try_from_str(self.name.as_str())?, |s| s.drop_with(alloc));
+        let source = self.source.try_clone_in()?;
+        Ok(SymbolRecord {
+            name: LinearGuard::dismiss(name),
             codepoint: self.codepoint,
             width_cells: self.width_cells,
-            source: self.source.clone_in(),
+            source,
             revision: self.revision,
-        }
+        })
     }
 
     /// Return the assigned PUA codepoint as a `char`.
@@ -285,27 +290,24 @@ impl EntityMeta {
     }
 
     /// Deep-clone this entity metadata into `alloc`.
-    pub fn clone_in(&self) -> EntityMeta using alloc: Alloc<'_> {
-        let mut attrs = Vec::with_capacity(self.attrs.len().min(ATTR_RESERVE_LIMIT));
+    pub fn try_clone_in(&self) -> Result<EntityMeta, AllocFailure> using alloc: Alloc<'_> {
+        let mut copy = LinearGuard::new(Self::new(self.id.try_clone_in()?), |m| m.drop_with(alloc));
+        copy.attrs.try_reserve_exact(self.attrs.len())?;
         for (k, v) in self.attrs.iter() {
-            attrs.push((
-                String::from_str(k.as_str()),
-                String::from_str(v.as_str()),
-            ));
+            let key = LinearGuard::new(String::try_from_str(k.as_str())?, |s| s.drop_with(alloc));
+            let value = String::try_from_str(v.as_str())?;
+            copy.attrs.push((LinearGuard::dismiss(key), value));
         }
-        EntityMeta {
-            id: self.id.clone_in(),
-            symbol: self.symbol.as_ref().map(|s| String::from_str(s.as_str())),
-            display_name: self
-                .display_name
-                .as_ref()
-                .map(|s| String::from_str(s.as_str())),
-            color: self.color,
-            badge: self.badge.as_ref().map(|s| String::from_str(s.as_str())),
-            hint_path: self.hint_path.as_ref().map(|s| String::from_str(s.as_str())),
-            attrs,
-            revision: self.revision,
-        }
+        let clone_text = |text: &Option<String>| {
+            text.as_deref().map(|s| String::try_from_str(s)).transpose()
+        };
+        replace_linear(&mut copy.symbol, clone_text(&self.symbol)?).drop_with(alloc);
+        replace_linear(&mut copy.display_name, clone_text(&self.display_name)?).drop_with(alloc);
+        replace_linear(&mut copy.badge, clone_text(&self.badge)?).drop_with(alloc);
+        replace_linear(&mut copy.hint_path, clone_text(&self.hint_path)?).drop_with(alloc);
+        copy.color = self.color;
+        copy.revision = self.revision;
+        Ok(LinearGuard::dismiss(copy))
     }
 }
 
@@ -329,6 +331,7 @@ pub struct OscOutcome {
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
 pub enum ApiError {
+    Allocation(AllocFailure),
     TooLarge { len: usize, max: usize },
     InvalidJson(String),
     InvalidField { field: &'static str, reason: String },
@@ -344,6 +347,7 @@ impl ApiError {
     /// Machine-readable snake_case error code returned in JSON error responses.
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::Allocation(_) => "allocation_failed",
             Self::TooLarge { .. } => "too_large",
             Self::InvalidJson(_) => "invalid_json",
             Self::InvalidField { .. } => "invalid_field",
@@ -355,16 +359,12 @@ impl ApiError {
             Self::InvalidBase64 { .. } => "invalid_base64",
         }
     }
-
-    /// Format a human-readable error message into `alloc`.
-    pub fn message_in(&self) -> String using alloc: Alloc<'_> {
-        formatted(format_args!("{self}"))
-    }
 }
 
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Allocation(error) => fmt::Display::fmt(error, f),
             Self::TooLarge { len, max } => {
                 write!(f, "message is {len} bytes, exceeding maximum of {max} bytes")
             }
@@ -502,7 +502,7 @@ impl<'a> DropWith<Alloc<'a>> for ApiError {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         match self {
-            Self::TooLarge { .. } | Self::CapacityExceeded { .. } | Self::CodepointOutOfRange { .. } => {}
+            Self::Allocation(_) | Self::TooLarge { .. } | Self::CapacityExceeded { .. } | Self::CodepointOutOfRange { .. } => {}
             Self::InvalidJson(text) | Self::UnknownOp(text) => text.drop_with(alloc),
             Self::InvalidField { reason, .. } | Self::InvalidBase64 { reason, .. } => reason.drop_with(alloc),
             Self::CodepointInUse { owner, .. } => owner.drop_with(alloc),
@@ -539,28 +539,29 @@ pub fn format_hex_color(rgba: [u8; 4]) -> String using alloc: Alloc<'_> {
 }
 
 /// Wrap a JSON payload in an OSC 7770 ST-terminated escape sequence: `\x1b]7770;<json>\x1b\\`.
-pub fn encode_osc_7770_json(json: &str) -> String using alloc: Alloc<'_> {
-    let mut out = String::with_capacity(json.len().saturating_add(12).min(MAX_MESSAGE_BYTES));
-    out.push_str("\x1b]7770;");
+pub fn encode_osc_7770_json(json: &str) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
+    let out = String::try_with_capacity(json.len().saturating_add(12).min(MAX_MESSAGE_BYTES))?;
+    let mut out = LinearGuard::new(out, |s| s.drop_with(alloc));
+    out.try_push_str("\x1b]7770;")?;
     // Keep the body ASCII so even a byte-oriented terminal cannot see a
     // UTF-8 continuation byte as an 8-bit ST. JSON escapes use UTF-16 units.
     for unit in json.encode_utf16() {
         match unit {
-            9 | 10 | 13 => out.push(' '), // JSON whitespace outside strings
+            9 | 10 | 13 => out.try_push(' ')?, // JSON whitespace outside strings
             32..=126 => {
                 let [ascii, _] = unit.to_le_bytes();
-                out.push(char::from(ascii));
+                out.try_push(char::from(ascii))?;
             }
             _ => {
-                out.push_str("\\u");
+                out.try_push_str("\\u")?;
                 for digit in blaze_hex::encode_u16(unit) {
-                    out.push(char::from(digit));
+                    out.try_push(char::from(digit))?;
                 }
             }
         }
     }
-    out.push_str("\x1b\\");
-    out
+    out.try_push_str("\x1b\\")?;
+    Ok(LinearGuard::dismiss(out))
 }
 
 pub(crate) fn parse_strict_u64(s: &str) -> Option<u64> {

@@ -80,6 +80,7 @@
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production as casts or stored-allocator vectors. CST, analysis and emission already use cap::Vec with scoped guards and DropWith. Function records, environment bindings and argument strings receive element-wise cleanup.",
-    "H382 static review only. No source changes, compilation or tests. Writes integer and hexadecimal methods return a mutable writer reference. The analysis map insertions return Option. Neither discards a Result."
+    "H382 static review only. No source changes, compilation or tests. Writes integer and hexadecimal methods return a mutable writer reference. The analysis map insertions return Option. Neither discards a Result.",
+    "H405 static only. No external JsEmitError users found. CST, analysis and JS/TypeScript emission now propagate allocation failures and free rejected nested values. Digest input streams directly to BLAKE3. Request lookup and float validation avoid is_some_and and is_ok_and for Stage-0. Added an allocation refusal test, unrun. Parser-internal allocation is outside this crate."
   ]
 }

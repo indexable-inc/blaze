@@ -55,6 +55,7 @@ using alloc: Alloc<'a> {
 
         // Tabs
         let tabs = dock.tabs_of(world, leaf_r.leaf)?;
+        let tabs = &tabs.0;
         let active_idx = if tabs.is_empty() { 0 } else { leaf_r.active_tab.min(tabs.len() - 1) };
         let mut tx = leaf_r.header.x + 6.0;
         let tab_h = (DOCK_HEADER_H - 6.0).max(14.0);
@@ -151,7 +152,7 @@ pub fn extract_entities<'a, A: Allocator + Copy + 'static>(
     draw: &mut DrawList<A>,
 ) -> Result<u32, UiError>
 using alloc: Alloc<'a> {
-    let mut num_buf = OwnString::new_in(*draw.rects.allocator());
+    let mut num_buf = OwnString::new_in(draw.allocator());
     let mut visited: u32 = 0;
 
     for &entity in paint_order {
@@ -231,14 +232,16 @@ using alloc: Alloc<'a> {
     scratch.advance_ratio = draw.advance_ratio;
     let [width, height] = draw.viewport.size;
     scratch.begin_frame(width, height, draw.viewport.dpr, time)?;
-    let mut num_buf = OwnString::new_in(*draw.rects.allocator());
+    let mut num_buf = OwnString::new_in(draw.allocator());
     if !cr.rect.is_empty() {
         // Retained clip IDs refer to the live frame. Lend its table in O(1)
         // and restore both buffers before propagating an extraction error.
-        core::mem::swap(&mut scratch.clips, &mut draw.clips);
-        let result = extract_single_entity(world, entity, cr, theme, time, &mut num_buf, scratch);
-        core::mem::swap(&mut scratch.clips, &mut draw.clips);
-        result?;
+        // Extraction only reads clip entries. Restore the originating owner even on unwind.
+        blaze_own::swap_linear(&mut scratch.clips, &mut draw.clips);
+        let mut lent = blaze_own::LinearGuard::new(&mut *scratch, |list| {
+            blaze_own::swap_linear(&mut list.clips, &mut draw.clips);
+        });
+        extract_single_entity(world, entity, cr, theme, time, &mut num_buf, &mut **lent)?;
     }
 
     let (new_rects, new_glyphs) = if cr.layer > 0 {
@@ -558,12 +561,12 @@ using alloc: Alloc<'a> {
                         *clip_id = inner_clip;
                     }
                 };
-                for &r in batch.rects.as_slice() {
+                for &r in batch.rects() {
                     let mut inst = r;
                     place(&mut inst.rect, &mut inst.clip_info);
                     draw.push_rect_inst(inst)?;
                 }
-                for &g in batch.glyphs.as_slice() {
+                for &g in batch.glyphs() {
                     let mut inst = g;
                     place(&mut inst.rect, &mut inst.clip_info);
                     draw.push_glyph_inst(inst)?;

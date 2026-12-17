@@ -12,8 +12,8 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith as _, LinearGuard, String as OwnString};
-use blaze_site_gen::{BuildInputs, SiteGenError, generate_site};
+use blaze_own::{Alloc, DropWith as _, LinearGuard};
+use blaze_site_gen::{BuildInputs, RenderBuffer, SiteGenError, generate_site};
 use std::Cx;
 use std::args::Args;
 use std::entry::{Error, Status};
@@ -225,9 +225,10 @@ fn main(
     };
 
     let generated = generate_site(&inputs, alloc).map_err(GenCliError::from)?;
+    let generated = LinearGuard::new(generated, move |files| files.drop_with_alloc_elems(alloc));
     for file in generated.as_slice() {
         let dir = if file.is_gen_meta { &meta } else { &dist };
-        let p = Path::new(file.rel_path.as_str()).map_err(GenCliError::from)?;
+        let p = Path::new(file.rel_path).map_err(GenCliError::from)?;
         dir.publish_unsynced(cx, &p, Content::bytes(file.bytes.as_slice()), Unsynced::No)
             .map_err(GenCliError::from)?;
     }
@@ -252,7 +253,7 @@ fn main(
         }
     }
 
-    let mut summary = OwnString::with_capacity_in(128, alloc);
+    let mut summary = RenderBuffer::new_in(128, alloc);
     writeln!(
         summary,
         "blaze-site-gen: wrote {} generated files and copied {} static assets into {}",
@@ -260,6 +261,7 @@ fn main(
         copied,
         out_dir
     ).map_err(GenCliError::Format)?;
+    let summary = summary.as_str().map_err(SiteGenError::Alloc).map_err(GenCliError::from)?;
     out.write_all(cx, summary.as_bytes()).map_err(GenCliError::from)?;
     Ok(Status::OK)
 }

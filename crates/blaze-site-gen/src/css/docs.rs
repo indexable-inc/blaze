@@ -2,11 +2,12 @@
 //! (`graph.css`) — replaces `site/styles/{fonts,tokens,doc-code,base,site,shell}.css`,
 //! `site/explore/explore.css`, and `site/graph/graph.css`.
 
-use blaze_own::{Alloc, String as OwnString};
+use blaze_own::{Alloc, AllocFailure};
+use crate::RenderBuffer;
 
 use super::{CssSheet, FontFace, write_fonts};
 
-pub(crate) fn emit_site_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub(crate) fn emit_site_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     let mut s = CssSheet::new_in(20 * 1024, alloc);
     write_fonts(&mut s);
 
@@ -250,7 +251,7 @@ pub(crate) fn emit_site_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.finish()
 }
 
-pub(crate) fn emit_explore_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub(crate) fn emit_explore_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     let mut s = CssSheet::new_in(1024, alloc);
     s.font_face(FontFace {
         family: "Berkeley Mono",
@@ -281,7 +282,7 @@ pub(crate) fn emit_explore_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.finish()
 }
 
-pub(crate) fn emit_graph_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub(crate) fn emit_graph_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     let mut s = CssSheet::new_in(6 * 1024, alloc);
     s.rule(":root", &[
         ("--bg", "#16161e"),

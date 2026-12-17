@@ -5,7 +5,7 @@
 //! and deterministic IEEE-754 quantization.
 
 use bstd::audio::Pcm;
-use blaze_own::{Alloc, DropWith, cap::Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::{
     TtsError,
@@ -259,42 +259,44 @@ pub fn encode_wav(
     let total_bytes = WAV_HEADER_BYTES
         .checked_add(data_bytes_usize)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let mut out = Vec::try_with_capacity(total_bytes).map_err(TtsError::Allocation)?;
+    let out = Vec::try_with_capacity(total_bytes).map_err(TtsError::Allocation)?;
+    let mut out = LinearGuard::new(out, |v| v.drop_with(alloc));
+    let mut append = |bytes: &[u8]| out.try_extend_from_slice(bytes).map_err(TtsError::Allocation);
 
     // RIFF header (12 bytes)
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_chunk_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
+    append(b"RIFF")?;
+    append(&riff_chunk_size.to_le_bytes())?;
+    append(b"WAVE")?;
 
     // fmt subchunk (24 bytes)
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&opts.format.format_tag().to_le_bytes());
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&opts.format.bits_per_sample().to_le_bytes());
+    append(b"fmt ")?;
+    append(&16u32.to_le_bytes())?;
+    append(&opts.format.format_tag().to_le_bytes())?;
+    append(&channels.to_le_bytes())?;
+    append(&rate.to_le_bytes())?;
+    append(&byte_rate.to_le_bytes())?;
+    append(&block_align.to_le_bytes())?;
+    append(&opts.format.bits_per_sample().to_le_bytes())?;
 
     // data subchunk header (8 bytes)
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
+    append(b"data")?;
+    append(&data_bytes.to_le_bytes())?;
 
     // Deterministic sample payload
     match opts.format {
         WavFormat::Pcm16 => {
             for &s in samples {
                 let q = f32_to_i16_pcm(s);
-                out.extend_from_slice(&q.to_le_bytes());
+                append(&q.to_le_bytes())?;
             }
         }
         WavFormat::Float32 => {
             for &s in samples {
                 let clean = f32_clamp(f32_sanitize(s), -1.0, 1.0);
-                out.extend_from_slice(&clean.to_le_bytes());
+                append(&clean.to_le_bytes())?;
             }
         }
     }
 
-    Ok(WavBuffer { bytes: out })
+    Ok(WavBuffer { bytes: LinearGuard::dismiss(out) })
 }

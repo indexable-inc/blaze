@@ -19,8 +19,8 @@
 //! [`UnionFind::snapshot`] opens one; snapshots nest and close in reverse order of opening,
 //! each by [`UnionFind::rollback_to`] (undo everything since, newest first, keys made since
 //! included) or [`UnionFind::commit`] (keep it; the outermost commit drops the log). A
-//! [`Snapshot`] is not `Copy` and is used up by either. Closing a foreign, inert or
-//! out-of-order snapshot violates the caller's contract and panics before mutation.
+//! [`Snapshot`] is not `Copy` and is used up on success. A foreign, inert or out-of-order
+//! snapshot is returned by commit and causes rollback to panic before mutation.
 //!
 //! # Measured (`examples/union_find.rs`, release, one Mac run, 2026-11-15)
 //!
@@ -165,15 +165,10 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
         None
     }
 
-    /// The root of `key`'s set, with no writes. Panics on an invalid key or parent chain.
+    /// The root of `key`'s set, if the key and parent chain are valid.
     #[inline]
-    #[track_caller]
-    pub fn find_root(&self, key: K) -> K {
-        let raw = key.to_u32();
-        match self.root(raw) {
-            Some(root) => K::from_u32(root),
-            None => out_of_range(type_name::<Self>(), blaze_int::idx(raw), self.nodes.len()),
-        }
+    pub fn find_root(&self, key: K) -> Option<K> {
+        self.root(key.to_u32()).map(K::from_u32)
     }
 
     /// The root of `key`'s set, halving the path on the way (each node on it then points to its
@@ -183,7 +178,10 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     pub fn find(&mut self, key: K) -> K {
         match self.try_find(key) {
             Ok(root) => root,
-            Err(_) => self.find_root(key),
+            Err(_) => match self.find_root(key) {
+                Some(root) => root,
+                None => out_of_range(type_name::<Self>(), key.index(), self.nodes.len()),
+            },
         }
     }
 
@@ -246,27 +244,15 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
         }
     }
 
-    /// The value of `key`'s set. Requires a live key in this table.
-    pub fn value(&mut self, key: K) -> &V {
-        self.value_of(key)
-    }
-
-    /// The value of `key`'s set, with no writes. Requires a live key in this table.
-    #[track_caller]
-    pub fn value_of(&self, key: K) -> &V {
-        let raw = key.to_u32();
-        match self.root(raw).and_then(|root| self.nodes.get(blaze_int::idx(root))) {
-            Some(node) => &node.value,
-            None => out_of_range(type_name::<Self>(), blaze_int::idx(raw), self.nodes.len()),
-        }
+    /// The value of `key`'s set, if the key and parent chain are valid.
+    pub fn value_of(&self, key: K) -> Option<&V> {
+        let root = self.root(key.to_u32())?;
+        self.nodes.get(blaze_int::idx(root)).map(|node| &node.value)
     }
 
     /// Sets the value of `key`'s set; refused with the value back and nothing changed.
     pub fn try_set_value(&mut self, key: K, value: V) -> Result<(), Refused<V>> {
-        self.try_set_raw(key.to_u32(), value)
-    }
-
-    fn try_set_raw(&mut self, raw: u32, value: V) -> Result<(), Refused<V>> {
+        let raw = key.to_u32();
         // The find's halving changes no set, so its writes are no change to undo on a refusal.
         let root = match self.try_root(raw) {
             Ok(root) => root,
@@ -285,17 +271,6 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
             self.log.push(Undo::Value { at: root, was });
         }
         Ok(())
-    }
-
-    /// Ignores unknown keys. Panics if the undo log cannot grow.
-    pub fn set_value(&mut self, key: K, value: V) {
-        let raw = key.to_u32();
-        if blaze_int::idx(raw) >= self.nodes.len() {
-            return;
-        }
-        if let Err(refused) = self.try_set_raw(raw, value) {
-            fail(refused.why);
-        }
     }
 
     /// Joins the sets of `a` and `b`, their value `merge(a's, b's)`; the new root. When `merge`
@@ -375,25 +350,23 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
         Snapshot { owner: self.owner, log: self.log.len(), depth: self.open }
     }
 
-    #[track_caller]
-    fn close(&mut self, snapshot: &Snapshot) {
-        assert!(snapshot.owner != 0 && snapshot.owner == self.owner, "blaze_kit: foreign snapshot");
-        assert!(
-            self.open != 0 && snapshot.depth == self.open,
-            "blaze_kit: snapshots close newest first, got depth {} with {} open",
-            snapshot.depth,
-            self.open
-        );
-        assert!(snapshot.log <= self.log.len(), "blaze_kit: snapshot beyond the undo log");
+    fn close(&mut self, snapshot: Snapshot) -> Result<usize, Snapshot> {
+        if snapshot.owner == 0 || snapshot.owner != self.owner || self.open == 0
+            || snapshot.depth != self.open || snapshot.log > self.log.len()
+        {
+            return Err(snapshot);
+        }
         self.open -= 1;
+        Ok(snapshot.log)
     }
 
     /// Undoes everything since `snapshot` was opened, newest first, and closes it.
     /// Panics unless this is the table's newest open snapshot.
     #[track_caller]
     pub fn rollback_to(&mut self, snapshot: Snapshot) {
-        self.close(&snapshot);
-        while self.log.len() > snapshot.log {
+        let log = snapshot.log;
+        assert!(self.close(snapshot).is_ok(), "blaze_kit: rollback requires this table's newest open snapshot");
+        while self.log.len() > log {
             match self.log.pop() {
                 Some(Undo::NewKey) => {
                     let Some(node) = self.nodes.pop() else { return };
@@ -417,13 +390,13 @@ impl<K: Id, V, A: Allocator> UnionFind<K, V, A> {
     }
 
     /// Keeps everything since `snapshot` and closes it; the outermost commit drops the log.
-    /// Panics unless this is the table's newest open snapshot.
-    #[track_caller]
-    pub fn commit(&mut self, snapshot: Snapshot) {
-        self.close(&snapshot);
+    /// Returns the token unchanged unless it is this table's newest open snapshot.
+    pub fn commit(&mut self, snapshot: Snapshot) -> Result<(), Snapshot> {
+        self.close(snapshot)?;
         if self.open == 0 {
             self.log.clear();
         }
+        Ok(())
     }
 
     /// Records in the log now (for a cost check: zero outside snapshots).

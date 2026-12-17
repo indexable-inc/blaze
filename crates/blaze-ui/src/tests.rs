@@ -10,7 +10,8 @@
 use core::fmt::Write as _;
 
 use blaze_ecs::IncrementalCount;
-use blaze_own::{DropWith, String as OwnString, Vec as OwnVec};
+use blaze_ecs::guarded::{guard, guard_in};
+use blaze_own::{String as OwnString, cap::Vec};
 use blaze_own::testing::heap;
 use gpu::emit::StackWriter;
 use gpu::prelude::{Position, Vec2 as GVec2, Vec4 as GVec4, vec2 as gvec2, vec4 as gvec4};
@@ -129,7 +130,8 @@ fn cpu_software_rasterizer_verifies_sdf_rounded_rect_and_clip_math() {
 fn isa_style_prefab_cascades_live_and_allows_local_override() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui init");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui init"), alloc);
+        let ui = &mut owner.0;
         let b1 = ui.spawn_button(ui.root, "BtnA", "Save", 1, false).expect("b1");
         let b2 = ui.spawn_button(ui.root, "BtnB", "Cancel", 2, false).expect("b2");
 
@@ -148,7 +150,6 @@ fn isa_style_prefab_cascades_live_and_allows_local_override() {
         let s2_light = ui.world.get_inherited::<PaintStyle>(b2).expect("get").copied().expect("style");
         assert_ne!(s1_light.bg, s1_dark.bg, "IsA prefab cascade must update b1 live");
         assert_eq!(s2_light.radius, 15.0, "local component override must win over prefab");
-        ui.drop_with(alloc);
     }
 }
 
@@ -156,7 +157,8 @@ fn isa_style_prefab_cascades_live_and_allows_local_override() {
 fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui init");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui init"), alloc);
+        let ui = &mut owner.0;
         let bar = ui.spawn_toolbar(ui.root, "Bar", 40.0).expect("bar");
         let btn = ui.spawn_button(bar, "RunBtn", "Run", 77, true).expect("btn");
         let body = ui
@@ -222,13 +224,13 @@ fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() {
             "ec"
         );
 
-        let mut evs = OwnVec::new_in(alloc);
-        ui.drain_events(&mut evs).expect("drain");
+        let mut events = guard(Vec::new(), alloc);
+        let evs = &mut events.0;
+        ui.drain_events(evs).expect("drain");
         assert!(evs.iter().any(|e| matches!(e, UiEvent::Click { action: 77, .. })));
         assert!(evs.iter().any(|e| matches!(e, UiEvent::ToggleChanged { action: 88, checked: true, .. })));
         assert!(evs.iter().any(|e| matches!(e, UiEvent::SliderChanged { action: 89, .. })));
         assert!(evs.iter().any(|e| matches!(e, UiEvent::TextChanged { action: 90, .. })));
-        ui.drop_with(alloc);
     }
 }
 
@@ -236,7 +238,8 @@ fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() {
 fn pointer_hits_require_visible_area_inside_a_registered_rounded_clip() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+        let ui = &mut owner.0;
         let button = ui.spawn_button(ui.root, "Button", "Go", 10, false).expect("button");
         ui.render_frame(100.0, 100.0, 1.0, 0.0, None).expect("frame");
         let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
@@ -264,7 +267,6 @@ fn pointer_hits_require_visible_area_inside_a_registered_rounded_clip() {
             ui.handle_input(InputEvent::PointerMove { x: 20.0, y: 20.0 }),
             Err(crate::UiError::CapacityExceeded)
         );
-        ui.drop_with(alloc);
     }
 }
 
@@ -272,7 +274,8 @@ fn pointer_hits_require_visible_area_inside_a_registered_rounded_clip() {
 fn flex_row_subtext_resizes_its_auto_parent() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+        let ui = &mut owner.0;
         let bar = ui.spawn_toolbar(ui.root, "Bar", 40.0).expect("toolbar");
         let group = ui.spawn_container(
             bar, "Group", WidgetKind::Container, LayoutStyle::column(), None,
@@ -284,7 +287,6 @@ fn flex_row_subtext_resizes_its_auto_parent() {
         ui.render_frame(500.0, 100.0, 1.0, 0.0, None).expect("updated");
         let after = ui.world.get::<ComputedRect>(group).expect("get").expect("group").rect.w;
         assert!(after > before);
-        ui.drop_with(alloc);
     }
 }
 
@@ -292,7 +294,8 @@ fn flex_row_subtext_resizes_its_auto_parent() {
 fn focused_input_only_reports_committed_utf8_edits() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+        let ui = &mut owner.0;
         let field = ui.spawn_text_input(ui.root, "Query", "abc", "", 90).expect("input");
         ui.input.focused = Some(field);
         for _ in 0..31 {
@@ -318,7 +321,6 @@ fn focused_input_only_reports_committed_utf8_edits() {
             .expect("get").expect("text");
         assert_eq!(st.cursor, 128);
         assert!(st.text.as_str().ends_with('x'));
-        ui.drop_with(alloc);
     }
 }
 
@@ -326,7 +328,8 @@ fn focused_input_only_reports_committed_utf8_edits() {
 fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+        let ui = &mut owner.0;
         let p1 = ui.spawn_pane_root("P1", false).expect("p1");
         let p2 = ui.spawn_pane_root("P2", false).expect("p2");
         let p3 = ui.spawn_pane_root("P3", false).expect("p3");
@@ -358,7 +361,7 @@ fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
         assert!(ui.dock.drop_tab(&mut ui.world, t1, l1, l2, DropZone::Center).expect("drop"));
         ui.dock.compute_layout(&ui.world, bounds).expect("layout2");
         assert_eq!(ui.dock.leaves.len(), 1);
-        assert_eq!(ui.dock.tabs_of(&ui.world, l2).expect("tabs").len(), 3);
+        assert_eq!(ui.dock.tabs_of(&ui.world, l2).expect("tabs").0.len(), 3);
 
         // Drag Tab2 onto Leaf2's Bottom -> creates a vertical split with 2 leaves again.
         assert!(ui.dock.drop_tab(&mut ui.world, t2, l2, l2, DropZone::Bottom).expect("drop2"));
@@ -373,7 +376,6 @@ fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
         ui.dock.toggle_maximize(t2);
         ui.dock.compute_layout(&ui.world, bounds).expect("restore");
         assert_eq!(ui.dock.leaves.len(), 2);
-        ui.drop_with(alloc);
     }
 }
 
@@ -381,7 +383,8 @@ fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
 fn self_hosting_workbench_renders_full_gpu_buffers_and_inspects_own_ecs() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut app = WorkbenchApp::new_in(alloc).expect("workbench");
+        let mut owner = guard_in(WorkbenchApp::new_in(alloc).expect("workbench"), alloc);
+        let app = &mut owner.0;
         app.render_frame(1440.0, 900.0, 2.0, 0.5).expect("frame 1");
         app.render_frame(1440.0, 900.0, 2.0, 1.0).expect("frame 2");
 
@@ -391,15 +394,14 @@ fn self_hosting_workbench_renders_full_gpu_buffers_and_inspects_own_ecs() {
 
         // Verify self-inspection (`Inspects` relation points to a live entity in the UI world).
         let inspects_rel = app.ui.world.relation_entity::<Inspects>().expect("rel");
-        let targets = app.ui.world.targets_of(app.ui.world.entity_by_name("Pane::Inspector").expect("pane"), inspects_rel).expect("t");
-        assert_eq!(targets.as_slice(), &[app.inspected]);
-        targets.free();
+        let pane = app.ui.world.entity_by_name("Pane::Inspector").expect("pane");
+        let targets = guard(app.ui.world.targets_of(pane, inspects_rel).expect("t"), alloc);
+        assert_eq!(targets.0.as_slice(), &[app.inspected]);
 
         // Switch theme live via `IsA` prefab cascade and re-render cleanly.
         app.ui.set_theme(ThemeKind::Paper).expect("paper");
         app.render_frame(1440.0, 900.0, 2.0, 1.5).expect("frame 3");
         assert_eq!(app.ui.theme.kind, ThemeKind::Paper);
-        app.drop_with(alloc);
     }
 }
 
@@ -407,7 +409,8 @@ fn self_hosting_workbench_renders_full_gpu_buffers_and_inspects_own_ecs() {
 fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+        let ui = &mut owner.0;
 
         // Top bar with a fixed-width reactive `unread` badge + a fixed-size sibling card (layout boundary!).
         let bar = ui.spawn_toolbar(ui.root, "BenchBar", 36.0).expect("bar");
@@ -438,8 +441,11 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
             )
             .expect("list");
 
-        let mut unread = IncrementalCount::<u32>::new(&mut ui.reactive).expect("inc");
-        let mut rows = OwnVec::try_with_capacity_in(3000, alloc).expect("cap");
+        let mut count = guard(IncrementalCount::<u32>::new(&mut ui.reactive).expect("inc"), alloc);
+        let unread = &mut count.0;
+        let mut rows = guard(Vec::new(), alloc);
+        let rows = &mut rows.0;
+        rows.try_reserve_exact(3000).expect("cap");
         let mut name_buf = OwnString::new_in(alloc);
         let mut lbl_buf = OwnString::new_in(alloc);
         for i in 0u32..3000u32 {
@@ -522,7 +528,6 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
 
         // Frame 6: Toggle 1 unread flag out of 3,000 -> O(1) IncrementalCount delta + 1 reactive hole eval + 0 layout!
         assert!(unread.upsert(&mut ui.reactive, 1500, false).expect("toggle"));
-        unread.free();
         ui.render_frame(1200.0, 800.0, 2.0, 0.080, None).expect("frame 6 reactive");
         assert!(!ui.draw.full_upload);
         assert_eq!(ui.last_stats.layout_nodes_visited, 0);
@@ -542,7 +547,6 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
             "layout must stop at SiblingCard boundary instead of re-laying out 3,000 rows (got {})",
             ui.last_stats.layout_nodes_visited
         );
-        ui.drop_with(alloc);
     }
 }
 
@@ -550,7 +554,8 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
 fn virtual_list_100k_rows_fixed_and_variable_heights() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut ui = UiContext::new_in(alloc).expect("ui");
+        let mut owner = guard_in(UiContext::new_in(alloc).expect("ui"), alloc);
+        let ui = &mut owner.0;
         let container = ui
             .spawn_container(
                 ui.root,
@@ -563,7 +568,7 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() {
 
         // 1. Fixed-height VirtualList over 100,000 items backed by a fixed 30-entity pool.
         let mut vlist = VirtualList::new_fixed_in(100_000, 24.0, alloc);
-        vlist.mount_pool(&mut ui, container, "VRow", 30, 50_000).expect("mount");
+        vlist.mount_pool(ui, container, "VRow", 30, 50_000).expect("mount");
         assert_eq!(vlist.total_items(), 100_000);
         assert_eq!(vlist.pool.len(), 30);
         let entities_after_mount = ui.world.live_count();
@@ -572,13 +577,13 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() {
             write!(lbl, "Item #{idx:06}").expect("virtual label");
             write!(sub, "row {idx}").expect("virtual subtext");
         };
-        let _ = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync 0");
+        let _ = vlist.sync_visible(ui, 600.0, bind).expect("sync 0");
         ui.render_frame(800.0, 600.0, 2.0, 0.0, None).expect("initial");
         assert_eq!(ui.world.live_count(), entities_after_mount);
 
         // Jump straight to row 50,000 -> zero new ECS entities, zero layout nodes!
         vlist.scroll_by(50_000.0 * 24.0, 600.0);
-        let updated_mid = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync 50k");
+        let updated_mid = vlist.sync_visible(ui, 600.0, bind).expect("sync 50k");
         assert!(updated_mid > 0);
         let vis_mid = vlist.visible_range(600.0, 0);
         assert_eq!(vis_mid.first_row, 50_000);
@@ -593,13 +598,15 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() {
 
         // Jump near the tail (row 99,990) -> clamps cleanly and hides unused pool slots.
         vlist.scroll_by(50_000.0 * 24.0, 600.0);
-        let _ = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync end");
+        let _ = vlist.sync_visible(ui, 600.0, bind).expect("sync end");
         let vis_end = vlist.visible_range(600.0, 0);
         assert!(vis_end.first_row + vis_end.count <= 100_000);
         assert_eq!(ui.world.live_count(), entities_after_mount);
 
         // 2. Variable-height Fenwick VirtualList over 10,000 rows (heights 20..59px).
-        let mut heights = OwnVec::try_with_capacity_in(10_000, alloc).expect("cap");
+        let mut heights = guard(Vec::new(), alloc);
+        let heights = &mut heights.0;
+        heights.try_reserve_exact(10_000).expect("cap");
         let mut expected_total = 0.0f32;
         for i in 0u32..10_000u32 {
             let h = 20.0 + f32::from(u16::try_from(i % 40).unwrap_or(0));
@@ -613,7 +620,6 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() {
         var_list.set_row_height(100, 120.0);
         let delta = 120.0 - heights[100];
         assert!((var_list.offset_of(500) - (off_500 + delta)).abs() < 0.01);
-        ui.drop_with(alloc);
     }
 }
 
@@ -621,7 +627,8 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() {
 fn workbench_100k_lab_actions_patch_incrementally() {
     let alloc = test_alloc();
     with alloc = alloc {
-        let mut app = WorkbenchApp::new_in(alloc).expect("workbench");
+        let mut owner = guard_in(WorkbenchApp::new_in(alloc).expect("workbench"), alloc);
+        let app = &mut owner.0;
         app.render_frame(1440.0, 900.0, 2.0, 0.0).expect("frame 0");
 
         // Select the "100K Lab" tab (index 2 in Leaf::Viewport: GPU Canvas, Shader IR, 100K Lab).
@@ -664,13 +671,12 @@ fn workbench_100k_lab_actions_patch_incrementally() {
         app.render_frame(1440.0, 900.0, 2.0, 0.6).expect("after scroll");
         assert!(!app.ui.draw.full_upload);
         assert_eq!(app.ui.last_stats.layout_nodes_visited, 0);
-        app.drop_with(alloc);
     }
 }
 
 #[test]
 fn rust_gpu_slug_shader_emits_wgsl_and_msl_and_evaluates_on_cpu_at_any_zoom() {
-    use crate::slug::{Outline, PathBuilder, pack_outline_into, slug_render_cpu};
+    use crate::slug::{PathBuilder, pack_outline_into, slug_render_cpu};
     use crate::slug_shader::{
         SiteUniform, SlugSiteVaryings, emit_slug_site_msl, emit_slug_site_wgsl, slug_site_fs,
     };
@@ -706,22 +712,23 @@ fn rust_gpu_slug_shader_emits_wgsl_and_msl_and_evaluates_on_cpu_at_any_zoom() {
     pb.line_to([0.9, 0.0]).expect("l1");
     pb.line_to([0.9, 0.8]).expect("l2");
     pb.line_to([0.1, 0.8]).expect("l3");
-    let contours = pb.finish().expect("finish");
-    let outline = Outline::new(contours, alloc).expect("ok").expect("some");
-    let mut curves = OwnVec::new_in(alloc);
-    let mut bands = OwnVec::new_in(alloc);
-    let meta = pack_outline_into(&outline, &mut curves, &mut bands, alloc).expect("pack");
+    let outline = pb.finish().expect("finish").expect("some");
+    let mut curves = guard(Vec::new(), alloc);
+    let mut bands = guard(Vec::new(), alloc);
+    let meta = pack_outline_into(&outline, &mut curves.0, &mut bands.0, alloc).expect("pack");
+    let curves = &curves.0;
+    let bands = &bands.0;
     assert!(meta.drawable);
 
     // 3. Evaluate BOTH `slug_render_cpu` AND the ACTUAL Rust GPU fragment shader `slug_site_fs`
     //    at 16 ppem (100% zoom) and 256 ppem (1600% trackpad zoom)!
-    let curves_v4: OwnVec<GVec4, _> = {
-        let mut v = OwnVec::new_in(alloc);
-        for c in curves.as_slice() {
-            v.try_push(gvec4(c[0], c[1], c[2], c[3])).expect("push");
+    let mut curves_v4 = guard(Vec::<GVec4>::new(), alloc);
+    with alloc = alloc {
+        for &[a, b, c, d] in curves.as_slice() {
+            curves_v4.0.try_push(gvec4(a, b, c, d)).expect("push");
         }
-        v
-    };
+    }
+    let curves_v4 = &curves_v4.0;
     let tex_px = [GVec4::splat(1.0)];
     let tex = gpu::Texture2d::from_rgba32f(1, 1, &tex_px);
     let smp = gpu::Sampler::LINEAR_CLAMP;

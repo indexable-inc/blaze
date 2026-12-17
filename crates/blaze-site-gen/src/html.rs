@@ -3,20 +3,22 @@
 //! Escapes all text and attribute values by construction and supports Blaze doc inline syntax:
 //! `` `code` ``, `**strong**`, `*emphasis*`, `[label](url)`, `[[ref_key]]`, and `[label][ref_key]`.
 
+use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, AllocFailure, DropWith, replace_linear};
+use crate::RenderBuffer;
 use bstd::safety::SafeRelPath;
 
 use crate::schema::{RefEntry, Served};
 
 /// Escape HTML text and both attribute quote delimiters into `out`.
 #[inline]
-pub fn push_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
+pub fn push_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
     write_escaped(out, text);
 }
 
 /// Clean slice-based HTML escaping (preserves UTF-8 in O(n) with minimal copies).
-pub fn write_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
+pub fn write_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
     let mut start = 0;
     for (i, byte) in text.bytes().enumerate() {
         let rep = match byte {
@@ -39,7 +41,7 @@ pub fn write_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
 }
 
 /// Escape XML text (`&`, `<`, `>`) into `out`.
-pub fn write_xml_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
+pub fn write_xml_escaped<'a>(out: &mut RenderBuffer<'a>, text: &str) {
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -54,7 +56,7 @@ pub fn write_xml_escaped<'a>(out: &mut OwnString<Alloc<'a>>, text: &str) {
 
 /// Generated names are plain path segments, never percent-encoded URL syntax.
 pub(crate) fn site_file(path: &str) -> bool {
-    SafeRelPath::parse(path).is_ok_and(|file| {
+    SafeRelPath::parse(path).map_or(false, |file| {
         file.as_str().chars().all(|c| c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'))
     })
 }
@@ -85,7 +87,7 @@ fn generated_names_and_mounts_use_canonical_segments() {
 }
 
 /// Resolve a site-relative href against `Served.base` (`/rfcs/x` -> `/blaze/rfcs/x`).
-pub fn write_href<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, path: &str) {
+pub fn write_href<'a>(out: &mut RenderBuffer<'a>, served: Served, path: &str) {
     let path = crate::href::safe_href(path);
     if path.starts_with('/') {
         let Some(base) = mount_path(served.base) else {
@@ -97,14 +99,14 @@ pub fn write_href<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, path: &str
     write_escaped(out, path);
 }
 
-/// Typed zero-overhead HTML5 writer over an explicit-allocator `blaze_own::String`.
+/// Typed HTML5 writer over a fallible render buffer.
 pub struct HtmlDoc<'a> {
-    pub buf: OwnString<Alloc<'a>>,
+    pub buf: RenderBuffer<'a>,
 }
 
 impl<'a> HtmlDoc<'a> {
     pub fn new_in(cap: usize, alloc: Alloc<'a>) -> Self {
-        let mut buf = OwnString::with_capacity_in(cap.min(crate::MAX_INITIAL_BYTES), alloc);
+        let mut buf = RenderBuffer::new_in(cap, alloc);
         buf.push_str("<!doctype html>\n");
         Self { buf }
     }
@@ -177,34 +179,41 @@ impl<'a> HtmlDoc<'a> {
         self
     }
 
-    pub fn finish(self) -> OwnString<Alloc<'a>> {
-        self.buf
+    pub fn finish(self) -> Result<RenderBuffer<'a>, AllocFailure> {
+        self.buf.as_str()?;
+        Ok(self.buf)
     }
 }
 
 /// Citation table accumulated while rendering one document page.
 pub struct Citations<'a> {
     pub refs: &'a [RefEntry],
-    pub order: OwnVec<&'static str, Alloc<'a>>,
+    pub(crate) order: Vec<&'static str>,
+    alloc: Alloc<'a>,
 }
 
 impl<'a> Citations<'a> {
     pub fn new(refs: &'a [RefEntry], alloc: Alloc<'a>) -> Self {
-        Self { refs, order: OwnVec::new_in(alloc) }
+        Self { refs, order: Vec::new(), alloc }
     }
 
-    pub fn cite(&mut self, key: &'static str) -> Option<(usize, &'a RefEntry)> {
-        let entry = self.refs.iter().find(|r| r.key == key)?;
+    pub fn cite(&mut self, key: &str) -> Result<Option<(usize, &'a RefEntry)>, AllocFailure> {
+        let Some(entry) = self.refs.iter().find(|r| r.key == key) else {
+            return Ok(None);
+        };
         if let Some(pos) = self.order.as_slice().iter().position(|&k| k == key) {
-            return Some((pos + 1, entry));
+            return Ok(Some((pos + 1, entry)));
         }
-        self.order.push(key);
-        Some((self.order.len(), entry))
+        with alloc = self.alloc {
+            self.order.try_push(entry.key).map_err(|r| r.why)?;
+        }
+        Ok(Some((self.order.len(), entry)))
     }
+}
 
-    pub fn cite_str(&mut self, key: &str) -> Option<(usize, &'a RefEntry)> {
-        let entry = self.refs.iter().find(|r| r.key == key)?;
-        self.cite(entry.key)
+impl Drop for Citations<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.order, Vec::new()).drop_with(self.alloc);
     }
 }
 
@@ -214,9 +223,10 @@ pub fn render_inline<'a>(
     text: &str,
     served: Served,
     cites: &mut Citations<'a>,
-    out: &mut OwnString<Alloc<'a>>,
-) {
-    render_inline_at(text, served, cites, out, 0);
+    out: &mut RenderBuffer<'a>,
+) -> Result<(), AllocFailure> {
+    render_inline_at(text, served, cites, out, 0)?;
+    out.as_str().map(|_| ())
 }
 
 const MAX_INLINE_DEPTH: usize = 32;
@@ -240,12 +250,12 @@ fn render_inline_at<'a>(
     text: &str,
     served: Served,
     cites: &mut Citations<'a>,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     depth: usize,
-) {
+) -> Result<(), AllocFailure> {
     if depth >= MAX_INLINE_DEPTH {
         write_escaped(out, text);
-        return;
+        return Ok(());
     }
     let mut next_double = 0;
     let mut next_bracket = 0;
@@ -269,7 +279,7 @@ fn render_inline_at<'a>(
         if let Some(body) = rest.strip_prefix("**") {
             if let Some((inner, tail)) = body.split_once("**") {
                 out.push_str("<strong>");
-                render_inline_at(inner, served, cites, out, depth + 1);
+                render_inline_at(inner, served, cites, out, depth + 1)?;
                 out.push_str("</strong>");
                 i = text.len() - tail.len();
                 continue;
@@ -279,7 +289,7 @@ fn render_inline_at<'a>(
         if let Some(body) = rest.strip_prefix('*') {
             if let Some((inner, tail)) = body.split_once('*') {
                 out.push_str("<em>");
-                render_inline_at(inner, served, cites, out, depth + 1);
+                render_inline_at(inner, served, cites, out, depth + 1)?;
                 out.push_str("</em>");
                 i = text.len() - tail.len();
                 continue;
@@ -288,7 +298,7 @@ fn render_inline_at<'a>(
         // Inline reference: [[key]]
         if rest.starts_with("[[") {
             if let Some((key, end)) = closing(text, i + 2, "]]", &mut next_double) {
-                if let Some((num, entry)) = cites.cite_str(key) {
+                if let Some((num, entry)) = cites.cite(key)? {
                     out.push_str("<a href=\"");
                     write_href(out, served, entry.href);
                     out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
@@ -318,25 +328,25 @@ fn render_inline_at<'a>(
                             out.push_str(" target=\"_blank\" rel=\"noopener noreferrer\"");
                         }
                         out.push('>');
-                        render_inline_at(label, served, cites, out, depth + 1);
+                        render_inline_at(label, served, cites, out, depth + 1)?;
                         out.push_str("</a>");
                         i = end;
                         continue;
                     }
                 } else if text.as_bytes().get(after) == Some(&b'[') {
                     if let Some((key, end)) = closing(text, after + 1, "]", &mut next_ref) {
-                        if let Some((num, entry)) = cites.cite_str(key) {
+                        if let Some((num, entry)) = cites.cite(key)? {
                             out.push_str("<a href=\"");
                             write_href(out, served, entry.href);
                             out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
-                            render_inline_at(label, served, cites, out, depth + 1);
+                            render_inline_at(label, served, cites, out, depth + 1)?;
                             out.push_str("</a><sup class=\"cite\"><a href=\"#ref-");
                             write_escaped(out, entry.key);
                             out.push_str("\">[");
                             format_into(out, format_args!("{num}"));
                             out.push_str("]</a></sup>");
                         } else {
-                            render_inline_at(label, served, cites, out, depth + 1);
+                            render_inline_at(label, served, cites, out, depth + 1)?;
                         }
                         i = end;
                         continue;
@@ -350,13 +360,25 @@ fn render_inline_at<'a>(
         write_escaped(out, ch.encode_utf8(&mut buf));
         i += ch.len_utf8();
     }
+    Ok(())
+}
+
+#[test]
+fn failed_render_rejects_the_prefix_and_releases_it() {
+    let inline = blaze_own::Inline::<32>::new();
+    let heap = blaze_own::Erased::new(&inline);
+    let mut doc = HtmlDoc::new_in(32, heap.handle());
+    assert!(doc.buf.as_str().is_ok());
+    doc.raw("this fragment exceeds the remaining space").raw("x");
+    assert!(doc.finish().is_err());
+    assert_eq!(inline.used(), 0);
 }
 
 #[test]
 fn html_escapes_both_quotes_between_utf8_runs() {
     let inline = blaze_own::Inline::<512>::new();
     let heap = blaze_own::Erased::new(&inline);
-    let mut out = OwnString::new_in(heap.handle());
+    let mut out = RenderBuffer::new_in(0, heap.handle());
     write_escaped(&mut out, "α'\"β");
-    assert_eq!(out.as_str(), "α&#39;&quot;β");
+    assert_eq!(out.as_str(), Ok("α&#39;&quot;β"));
 }

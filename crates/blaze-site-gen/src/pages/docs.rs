@@ -6,7 +6,8 @@
 use blaze_ecs::Entity;
 use blaze_own::cap::Vec;
 use blaze_own::text::format_into;
-use blaze_own::{Alloc, DropWith as _, LinearGuard, String as OwnString};
+use blaze_own::{Alloc, DropWith as _, LinearGuard};
+use crate::RenderBuffer;
 
 use crate::highlight::highlight_into;
 use crate::html::{Citations, HtmlDoc, render_inline, write_escaped, write_href};
@@ -24,7 +25,7 @@ pub(crate) fn render_doc_page<'a>(
     served: Served,
     assets_hash: &str,
     alloc: Alloc<'a>,
-) -> Result<OwnString<Alloc<'a>>, SiteGenError> {
+) -> Result<RenderBuffer<'a>, SiteGenError> {
     let route = sw
         .world
         .get::<PageRoute>(page_ent)?
@@ -109,14 +110,14 @@ pub(crate) fn render_doc_page<'a>(
     write_href(&mut doc.buf, served, "/search.json");
     doc.raw("\"><form method=\"dialog\"><input type=\"search\" id=\"search-input\" placeholder=\"Search docs and RFCs...\" autocomplete=\"off\" spellcheck=\"false\" /></form><ul id=\"search-results\"></ul></dialog>\n");
     doc.raw("</body>\n</html>\n");
-    Ok(doc.finish())
+    Ok(doc.finish()?)
 }
 
 fn render_sidebar<'a>(
     sw: &SiteWorld<'a>,
     current: Entity,
     served: Served,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
     out.push_str("<aside class=\"side\" id=\"menu\">\n<div class=\"sidetop\"><a class=\"brand\" href=\"");
@@ -235,7 +236,7 @@ fn render_page_meta<'a>(
     sw: &SiteWorld<'a>,
     page_ent: Entity,
     served: Served,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
     let status_rel = sw.world.relation_entity_id::<Status>();
@@ -300,7 +301,7 @@ fn render_page_meta<'a>(
 fn render_toc<'a>(
     sw: &SiteWorld<'a>,
     page_ent: Entity,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
 ) -> Result<(), SiteGenError> {
     let mut has_sections = false;
     for &child in sw.world.parent_children_slice(page_ent) {
@@ -330,33 +331,23 @@ fn append_block_citations<'a>(
     sw: &SiteWorld<'a>,
     ent: Entity,
     cites: &mut Citations<'a>,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), SiteGenError> {
     let Some(cites_rel) = sw.world.relation_entity_id::<Cites>() else {
         return Ok(());
     };
     with alloc = alloc {
-        let targets = sw.world.targets_of(ent, cites_rel)?;
-        let mut res: Result<(), SiteGenError> = Ok(());
+        let targets = LinearGuard::new(sw.world.targets_of(ent, cites_rel)?, |v| v.drop_with(alloc));
         for &t in targets.as_slice() {
-            match sw.world.get::<RefEntry>(t) {
-                Ok(Some(entry)) => {
-                    if let Some((num, _)) = cites.cite(entry.key) {
-                        out.push_str("<sup class=\"cite\"><a href=\"#ref-");
-                        write_escaped(out, entry.key);
-                        format_into(out, format_args!("\">[{num}]</a></sup>"));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    res = Err(SiteGenError::from(e));
-                    break;
+            if let Some(entry) = sw.world.get::<RefEntry>(t)? {
+                if let Some((num, _)) = cites.cite(entry.key)? {
+                    out.push_str("<sup class=\"cite\"><a href=\"#ref-");
+                    write_escaped(out, entry.key);
+                    format_into(out, format_args!("\">[{num}]</a></sup>"));
                 }
             }
         }
-        targets.drop_with(alloc);
-        res?;
     }
     Ok(())
 }
@@ -369,7 +360,7 @@ fn render_block<'a>(
     served: Served,
     cites: &mut Citations<'a>,
     picker_seq: &mut usize,
-    out: &mut OwnString<Alloc<'a>>,
+    out: &mut RenderBuffer<'a>,
     alloc: Alloc<'a>,
     depth: usize,
 ) -> Result<(), SiteGenError> {
@@ -382,19 +373,19 @@ fn render_block<'a>(
     match block {
         Block::Lede(text) => {
             out.push_str("<p class=\"lede\">");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             append_block_citations(sw, ent, cites, out, alloc)?;
             out.push_str("</p>\n");
         }
         Block::Paragraph(text) => {
             out.push_str("<p>");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             append_block_citations(sw, ent, cites, out, alloc)?;
             out.push_str("</p>\n");
         }
         Block::Dim(text) => {
             out.push_str("<p class=\"dim\">");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             out.push_str("</p>\n");
         }
         Block::H3 { id, text } => {
@@ -406,7 +397,7 @@ fn render_block<'a>(
         }
         Block::Li(text) => {
             out.push_str("<li>");
-            render_inline(text, served, cites, out);
+            render_inline(text, served, cites, out)?;
             append_block_citations(sw, ent, cites, out, alloc)?;
             out.push_str("</li>\n");
         }

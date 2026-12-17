@@ -92,7 +92,7 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
     assert_eq!(platforms, Platform::ALL);
     for row in file.rows.iter() {
         assert_eq!((row.digest, row.size), (Pinned::Pending, Pinned::Pending), "{}", row.platform);
-        let programs = guard(with alloc = alloc { row.programs() }, alloc);
+        let programs = guard(with alloc = alloc { row.programs() }.expect("program storage"), alloc);
         assert_eq!(programs.as_slice(), spec_table(row.platform).as_slice(), "{}", row.platform);
         assert_eq!(row.answers.hostname, "localhost");
     }
@@ -102,12 +102,12 @@ fn the_checked_in_file_is_the_spec_table_and_pending() {
         answers.as_str(),
         "hostname=localhost\nuname.m=arm64\nuname.n=localhost\nuname.o=Darwin\nuname.p=arm\nuname.r=20.0.0\nuname.s=Darwin\nuname.v=Darwin Kernel Version 20.0.0\n"
     );
-    assert_eq!(guard(with alloc = alloc { mac.programs() }, alloc).len(), 62);
+    assert_eq!(guard(with alloc = alloc { mac.programs() }.expect("program storage"), alloc).len(), 62);
 
     let mut invalid = mac.answers;
     invalid.uname.v = "two\nlines";
     let rejected = guard(with alloc = alloc { answers_file(&invalid) }, alloc);
-    assert_eq!(rejected.as_ref().expect_err("invalid final line").key, "uname.v");
+    assert!(matches!(rejected.as_ref(), Err(crate::BadAnswer::Invalid { key: "uname.v", .. })));
 }
 
 /// A PENDING digest is the named refusal, for the checked-in file and a fake one; a digest
@@ -132,7 +132,7 @@ fn a_pending_set_is_the_named_refusal() {
     let pinned = fake(&FAKE_A);
     let file = PinsFile::parse(&pinned, alloc).unwrap_or_else(|e| panic!("{e}"));
     let set = apple_set(&file);
-    let folder = guard(with alloc = alloc { set.folder_name() }, alloc);
+    let folder = guard(with alloc = alloc { set.folder_name() }.expect("folder name"), alloc);
     assert_eq!(folder.as_str(), ["base-tools-", DIGEST_A].concat());
     // A platform the file has no row for.
     let missing = guard(with alloc = alloc { BaseSet::from_file(&file, Platform::X86_64UnknownLinuxGnu) }, alloc);
@@ -186,9 +186,9 @@ fn a_program_not_in_the_set_says_command_not_found() {
     assert!(tools.program("/bin/sh", AT).is_err(), "a path is not a program of the set");
     let sh = tools.program("sh", AT).expect("sh is in the set");
     assert_eq!(sh.name(), "sh");
-    assert_eq!(guard(with alloc = alloc { sh.guest_path() }, alloc).as_str(), "/tools/bin/sh");
+    assert_eq!(guard(with alloc = alloc { sh.guest_path() }.expect("guest path"), alloc).as_str(), "/tools/bin/sh");
     let root = HostRoot::new("/w/shelf/base-tools-aa").expect("a host folder");
-    assert_eq!(guard(with alloc = alloc { sh.host_path(&root) }, alloc).as_str(), "/w/shelf/base-tools-aa/bin/sh");
+    assert_eq!(guard(with alloc = alloc { sh.host_path(&root) }.expect("host path"), alloc).as_str(), "/w/shelf/base-tools-aa/bin/sh");
     assert!(tools.finish().id().is_some());
 }
 
@@ -200,7 +200,7 @@ fn a_program_not_in_the_set_says_command_not_found() {
 fn the_profile_grants_the_set_and_no_os_tool() {
     let alloc = alloc();
     let root = HostRoot::new("/w/shelf/base-tools-aa").expect("a host folder");
-    let lines = guard(with alloc = alloc { profile_lines(&root) }, alloc);
+    let lines = guard(with alloc = alloc { profile_lines(&root) }.expect("profile rules"), alloc);
     assert_eq!(
         lines.as_str(),
         "(allow process-exec (subpath \"/w/shelf/base-tools-aa\"))\n(allow file-read* (subpath \"/w/shelf/base-tools-aa\"))\n(allow file-read-metadata (literal \"/w\"))\n(allow file-read-metadata (literal \"/w/shelf\"))\n"

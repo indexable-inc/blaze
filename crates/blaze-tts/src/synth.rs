@@ -13,7 +13,7 @@
 //!   zero NaN/Inf.
 
 use bstd::math::{cosf, expf, sinf, sqrtf};
-use blaze_own::{Alloc, DropWith, cap::CompactVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::CompactVec};
 
 use crate::{
     TtsError,
@@ -891,7 +891,8 @@ pub fn synthesize_frames(
         });
     }
 
-    let mut samples = CompactVec::try_with_capacity(total_samples).map_err(TtsError::Allocation)?;
+    let samples = CompactVec::try_with_capacity(total_samples).map_err(TtsError::Allocation)?;
+    let mut samples = LinearGuard::new(samples, |v| v.drop_with(alloc));
 
     let fs = u32_to_f32(SAMPLE_RATE_HZ);
     let master_gain = f32_clamp(opts.master_gain, 0.1, 2.0);
@@ -1002,7 +1003,8 @@ pub fn synthesize_frames(
                 // Dividing by tanh(drive) restores unity gain at |raw| = 1
                 // but permits overshoot above that point.
                 let limited = f32_sanitize(0.98 * tanh_f32(raw * drive) * inv_tanh_drive);
-                samples.push(f32_clamp(limited, -0.98, 0.98));
+                samples.try_push(f32_clamp(limited, -0.98, 0.98))
+                    .map_err(|e| TtsError::Allocation(e.why))?;
             }
         }
 
@@ -1013,7 +1015,7 @@ pub fn synthesize_frames(
 
     Ok(AudioTrack {
         sample_rate_hz: SAMPLE_RATE_HZ,
-        samples,
+        samples: LinearGuard::dismiss(samples),
     })
 }
 
@@ -1032,11 +1034,12 @@ pub fn synthesize_sustained_phoneme(
             limit: MAX_SYNTH_SAMPLES,
         });
     }
-    let mut frames = CompactVec::try_with_capacity(n).map_err(TtsError::Allocation)?;
+    let frames = CompactVec::try_with_capacity(n).map_err(TtsError::Allocation)?;
+    let mut frames = LinearGuard::new(frames, |v| v.drop_with(alloc));
     let denom = usize_to_f32(n);
     for i in 0..n {
         let progress = (usize_to_f32(i) + 0.5) / denom;
-        frames.push(ProsodyFrame {
+        frames.try_push(ProsodyFrame {
             phoneme,
             next_phoneme: phoneme,
             progress,
@@ -1045,9 +1048,7 @@ pub fn synthesize_sustained_phoneme(
             energy: 1.0,
             stress: crate::frontend::Stress::Primary,
             tone: crate::frontend::BoundaryTone::Continuation,
-        });
+        }).map_err(|e| TtsError::Allocation(e.why))?;
     }
-    let result = synthesize_frames(frames.as_slice(), opts);
-    frames.free();
-    result
+    synthesize_frames(frames.as_slice(), opts)
 }

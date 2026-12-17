@@ -44,7 +44,7 @@ fn bounded_history_releases_evicted_snapshots_and_discarded_redo() {
     let erased = blaze_own::Erased::new(&counting);
     {
         let alloc = erased.handle();
-        let mut buf = OwnedBuf::from_str_in("a", alloc);
+        let mut buf = OwnedBuf::try_from_str_in("a", alloc).expect("buffer allocation");
         let mut vim = VimMachine::new(VimOpts { max_undo: 2, ..VimOpts::default() }, alloc);
         for text in ["bb", "ccc", "dddd"] {
             vim.checkpoint_undo(buf.text());
@@ -69,7 +69,7 @@ fn bounded_history_releases_evicted_snapshots_and_discarded_redo() {
 #[test]
 fn standard_motions_operators_text_objects_undo_and_dot_repeat() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("echo \"hello world\" | sort-by (size)", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("echo \"hello world\" | sort-by (size)", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
 
     // `ci"` changes inside quotes even when cursor starts before the quote!
@@ -93,7 +93,7 @@ fn standard_motions_operators_text_objects_undo_and_dot_repeat() {
     assert_eq!(buf.as_str(), "echo \"blaze\" | sort-by ");
 
     // `.` dot-repeat replays last change on another word!
-    let mut b2 = OwnedBuf::from_str_in("alpha beta gamma", alloc);
+    let mut b2 = OwnedBuf::try_from_str_in("alpha beta gamma", alloc).expect("buffer allocation");
     let mut v2 = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut v2, &mut b2, &BuiltinObjects, "ciwONE\x1bw.");
     assert_eq!(b2.as_str(), "ONE ONE gamma");
@@ -104,7 +104,7 @@ fn standard_motions_operators_text_objects_undo_and_dot_repeat() {
 #[test]
 fn host_only_insert_cannot_replay_just_the_change_deletion() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("one two", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("one two", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &ShellObjects, "ciw");
     buf.replace_range(0, 0, "猫");
@@ -116,7 +116,7 @@ fn host_only_insert_cannot_replay_just_the_change_deletion() {
 #[test]
 fn dot_skips_backspace_that_did_nothing_at_buffer_start() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("one two", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("one two", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "ciw");
     vim.feed(KeyEvent::key(KeyCode::Backspace), &mut buf, &BuiltinObjects);
@@ -127,7 +127,7 @@ fn dot_skips_backspace_that_did_nothing_at_buffer_start() {
 #[test]
 fn counted_replace_preserves_short_line_and_undo_history() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫\nabc", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫\nabc", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "2rX");
     assert_eq!(buf.text(), "猫\nabc");
@@ -137,7 +137,7 @@ fn counted_replace_preserves_short_line_and_undo_history() {
 #[test]
 fn modified_keys_and_unicode_case_changes_preserve_motion_target() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("Kabc", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("Kabc", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts { max_undo: 0, ..VimOpts::default() }, alloc);
     let mut alt_x = KeyEvent::char('x');
     alt_x.mods.alt = true;
@@ -152,7 +152,7 @@ fn modified_keys_and_unicode_case_changes_preserve_motion_target() {
 #[test]
 fn modified_motion_cancels_delete_and_extreme_paste_is_atomic() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("abc", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("abc", alloc).expect("buffer allocation");
     let opts = VimOpts { max_count: usize::MAX, ..VimOpts::default() };
     let mut vim = VimMachine::new(opts, alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "d");
@@ -178,7 +178,7 @@ fn pluggable_shell_and_custom_text_objects() {
     let alloc = test_alloc();
 
     // 1. Shell pipeline stage object (`di|`, `ci|`, `da|`).
-    let mut buf = OwnedBuf::from_str_in("ls | where size > 1KB | sort-by size -r", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("ls | where size > 1KB | sort-by size -r", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     // Jump into second stage (`where size > 1KB`) and delete inner pipeline stage.
     feed_str(&mut vim, &mut buf, &ShellObjects, "fwci|take 5\x1b");
@@ -189,13 +189,13 @@ fn pluggable_shell_and_custom_text_objects() {
     assert_eq!(buf.as_str(), "ls | sort-by size -r");
 
     // 2. Path segment object (`ci/`, `di/`).
-    let mut pbuf = OwnedBuf::from_str_in("crates/blaze-sh/src/lib.rs", alloc);
+    let mut pbuf = OwnedBuf::try_from_str_in("crates/blaze-sh/src/lib.rs", alloc).expect("buffer allocation");
     let mut pvim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut pvim, &mut pbuf, &ShellObjects, "f/lci/blaze-vim\x1b");
     assert_eq!(pbuf.as_str(), "crates/blaze-vim/src/lib.rs");
 
     // 3. Comma argument object (`ci,`).
-    let mut abuf = OwnedBuf::from_str_in("foo(alpha, beta, gamma)", alloc);
+    let mut abuf = OwnedBuf::try_from_str_in("foo(alpha, beta, gamma)", alloc).expect("buffer allocation");
     let mut avim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut avim, &mut abuf, &ShellObjects, "fbci,BETA\x1b");
     assert_eq!(abuf.as_str(), "foo(alpha, BETA, gamma)");
@@ -229,7 +229,7 @@ fn pluggable_shell_and_custom_text_objects() {
     let custom = ChainObjects { primary: AtTag, fallback: BuiltinObjects };
     assert_eq!(custom.resolve("", 0, ObjectScope::Inner, '@', 1), None);
     assert_eq!(custom.resolve("猫", 0, ObjectScope::Inner, '@', 1), None);
-    let mut tbuf = OwnedBuf::from_str_in("ping @alice today", alloc);
+    let mut tbuf = OwnedBuf::try_from_str_in("ping @alice today", alloc).expect("buffer allocation");
     let mut tvim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut tvim, &mut tbuf, &custom, "f@ci@bob\x1b");
     assert_eq!(tbuf.as_str(), "ping @bob today");
@@ -238,7 +238,7 @@ fn pluggable_shell_and_custom_text_objects() {
 #[test]
 fn visual_multiline_registers_and_bracket_jump() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("line one\nline two\nline three", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("line one\nline two\nline three", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
 
     // `yy` + `p` duplicates line one below.
@@ -254,7 +254,7 @@ fn visual_multiline_registers_and_bracket_jump() {
     assert_eq!(buf.as_str(), "LINE two\nline three");
 
     // `%` bracket jump + `d%`.
-    let mut b2 = OwnedBuf::from_str_in("fn f(a, (b, c)) {}", alloc);
+    let mut b2 = OwnedBuf::try_from_str_in("fn f(a, (b, c)) {}", alloc).expect("buffer allocation");
     let mut v2 = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut v2, &mut b2, &BuiltinObjects, "f(d%");
     assert_eq!(b2.as_str(), "fn f {}");
@@ -263,7 +263,7 @@ fn visual_multiline_registers_and_bracket_jump() {
 #[test]
 fn failed_edits_leave_multibyte_text_and_history_intact() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫λ\nnext", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫λ\nnext", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "ldT猫d;2rX");
     assert_eq!(buf.text(), "猫λ\nnext");
@@ -273,7 +273,7 @@ fn failed_edits_leave_multibyte_text_and_history_intact() {
 #[test]
 fn repeated_till_skips_stationary_matches() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("a猫b猫c", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("a猫b猫c", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "t猫d;");
     assert_eq!(buf.text(), "猫c");
@@ -284,7 +284,7 @@ fn repeated_till_skips_stationary_matches() {
 #[test]
 fn edits_follow_unicode_case_and_late_quote_boundaries() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("ſab", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("ſab", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "~x");
     assert_eq!(buf.text(), "Sb");
@@ -292,7 +292,7 @@ fn edits_follow_unicode_case_and_late_quote_boundaries() {
     let line = concat!(
         "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "''''''''''''''''", "'猫'",
     );
-    let mut quoted = OwnedBuf::from_str_in(line, alloc);
+    let mut quoted = OwnedBuf::try_from_str_in(line, alloc).expect("buffer allocation");
     feed_str(&mut vim, &mut quoted, &BuiltinObjects, "$di'");
     assert_eq!(quoted.text().len(), line.len() - '猫'.len_utf8());
     assert!(!quoted.text().contains('猫'));
@@ -301,7 +301,7 @@ fn edits_follow_unicode_case_and_late_quote_boundaries() {
 #[test]
 fn operator_and_motion_counts_multiply() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("α β γ δ ε ζ η θ", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("α β γ δ ε ζ η θ", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "2d3w");
     assert_eq!(buf.text(), "η θ");
@@ -311,7 +311,7 @@ fn operator_and_motion_counts_multiply() {
 #[test]
 fn counted_join_includes_current_line() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("α\n  β\nγ\nδ", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("α\n  β\nγ\nδ", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "2J");
     assert_eq!(buf.text(), "α β\nγ\nδ");
@@ -322,7 +322,7 @@ fn counted_join_includes_current_line() {
 #[test]
 fn delete_empty_final_line_round_trips_utf8_cursor() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫\n", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫\n", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     vim.set_cursor(buf.text(), buf.text().len());
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "dd");
@@ -353,7 +353,7 @@ fn counted_objects_clamp_stale_utf8_offsets() {
 #[test]
 fn visual_paste_preserves_destination_separator() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫\n犬", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫\n犬", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "GyyggVp");
     assert_eq!(buf.text(), "犬\n犬");
@@ -366,7 +366,7 @@ fn visual_paste_preserves_destination_separator() {
 #[test]
 fn visual_paste_replaces_selected_empty_final_line() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫\n犬\n", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫\n犬\n", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "yyjVGp");
     assert_eq!(buf.text(), "猫\n猫");
@@ -380,7 +380,7 @@ fn visual_paste_replaces_selected_empty_final_line() {
 #[test]
 fn visual_objects_and_counted_arrows_select_exact_characters() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫 犬鳥", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫 犬鳥", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "Viwy");
     assert_eq!(vim.register().text.as_str(), "猫");
@@ -395,7 +395,7 @@ fn visual_objects_and_counted_arrows_select_exact_characters() {
 #[test]
 fn normal_edit_reclamps_after_host_truncation() {
     let alloc = test_alloc();
-    let mut buf = OwnedBuf::from_str_in("猫犬", alloc);
+    let mut buf = OwnedBuf::try_from_str_in("猫犬", alloc).expect("buffer allocation");
     let mut vim = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut vim, &mut buf, &BuiltinObjects, "$");
     buf.replace_range("猫".len(), buf.text().len(), "");
@@ -421,7 +421,7 @@ fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
             2 => "héllo “wörld” | café/naïve | ❯ λ",
             _ => "",
         };
-        let mut buf = OwnedBuf::from_str_in(initial, alloc);
+        let mut buf = OwnedBuf::try_from_str_in(initial, alloc).expect("buffer allocation");
         let mut vim = VimMachine::new(
             VimOpts { initial_mode: Mode::Normal, max_undo: 32, max_count: 64 },
             alloc,

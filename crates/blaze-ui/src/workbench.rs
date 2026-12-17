@@ -500,12 +500,10 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     pub fn handle_input(&mut self, ev: InputEvent) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         self.ui.handle_input(ev)?;
-        self.events_scratch.clear();
         let buffers = Erased::new(self.storage);
         with alloc = buffers.handle() {
-            self.events_scratch.try_extend_from_slice(self.ui.input.events.as_slice())?;
+            self.ui.drain_events(&mut self.events_scratch)?;
         }
-        self.ui.input.events.clear();
 
         let count = self.events_scratch.len();
         for i in 0..count {
@@ -1248,14 +1246,8 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
         // Write packed primitives into the entity's `CanvasBatch` component!
         if let Some(batch) = self.ui.world.get_mut::<CanvasBatch<A>>(self.canvas_ent)? {
-            batch.clear();
+            batch.replace(tmp.rects.as_slice(), tmp.glyphs.as_slice())?;
             batch.local_space = true;
-            for &r in tmp.rects.as_slice() {
-                batch.rects.try_push(r).map_err(|err| UiError::Alloc(err.why))?;
-            }
-            for &g in tmp.glyphs.as_slice() {
-                batch.glyphs.try_push(g).map_err(|err| UiError::Alloc(err.why))?;
-            }
         }
         Ok(())
     }

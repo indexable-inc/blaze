@@ -34,7 +34,7 @@ use core::fmt;
 use blaze_data::Int;
 use blaze_json::{Event, Limits, Reader, Str, StreamError, Writer};
 use blaze_own::cap::{BTreeSet, Vec};
-use blaze_own::{Alloc, LinearGuard};
+use blaze_own::{Alloc, AllocFailure, FixedVec, LinearGuard};
 
 use crate::guard;
 
@@ -143,17 +143,17 @@ pub struct Row<'t, 'a> {
 
 impl<'t> Row<'t, '_> {
     /// Every program of every group, sorted (each is once: the reader refuses a second).
-    pub fn programs(&self) -> Vec<&'t str> using alloc: Alloc<'_> {
+    pub fn programs(&self) -> Result<Vec<&'t str>, AllocFailure> using alloc: Alloc<'_> {
         // Public rows can be constructed without the reader's program limit.
         let capacity = self.groups.iter().fold(0usize, |count, group| {
             count.saturating_add(group.programs.len()).min(MOST_PROGRAMS)
         });
-        let mut out = guard(Vec::<&str>::with_capacity(capacity), alloc);
+        let mut out = guard(Vec::<&str>::try_with_capacity(capacity)?, alloc);
         for group in self.groups.iter() {
-            out.extend_from_slice(group.programs.as_slice());
+            out.try_extend_from_slice(group.programs.as_slice())?;
         }
         out.sort_unstable();
-        LinearGuard::dismiss(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
@@ -163,8 +163,8 @@ pub struct PinsFile<'t, 'a> {
     /// As written, escapes and all.
     pub comment: Str<'t>,
     pub release: Pinned<&'t str>,
-    /// In the file's order.
-    pub rows: blaze_own::Vec<Row<'t, 'a>, Alloc<'a>>,
+    /// In file order, with at most one row for each platform.
+    pub rows: FixedVec<Row<'t, 'a>, { Platform::ALL.len() }>,
 }
 
 /// Why the file was refused: where in it, what was found there, and what was wrong.
@@ -180,6 +180,8 @@ pub struct PinsError<'t> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PinsWhy {
+    /// A program or group, or the index of names, could not grow.
+    Memory(AllocFailure),
     /// The text is no JSON.
     Json(blaze_json::What),
     /// `form` is not [`FORM`].
@@ -211,6 +213,7 @@ impl fmt::Display for PinsError<'_> {
         write!(f, "{PATH}:{}:{}: ", self.line, self.column)?;
         let found = self.found.escape_debug();
         match self.why {
+            PinsWhy::Memory(why) => write!(f, "could not store `{found}`: {why}")?,
             PinsWhy::Json(what) => write!(f, "{what}")?,
             PinsWhy::Form => write!(f, "`form` is not {FORM}")?,
             PinsWhy::Shape(wanted) => write!(f, "{wanted} was wanted")?,
@@ -334,7 +337,7 @@ fn release_ok(url: &str) -> bool {
         return false;
     }
     for escape in rest.split('%').skip(1) {
-        if !escape.as_bytes().get(..2).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) {
+        if !escape.as_bytes().get(..2).map_or(false, |digits| digits.iter().all(u8::is_ascii_hexdigit)) {
             return false;
         }
     }
@@ -462,8 +465,7 @@ impl<'t, 'a> Parse<'t, 'a> {
         let mut seen = Seen::of(&["comment", "form", "release", "platforms"]);
         let mut comment = Str::plain("");
         let mut release = Pinned::Pending;
-        // Build directly in the public representation read by blaze-proc-macro.
-        let mut rows = blaze_own::Vec::new_in(alloc);
+        let mut rows = FixedVec::new();
         while let Some(key) = self.schema_key(&mut seen)? {
             match key {
                 "comment" => {
@@ -493,7 +495,7 @@ impl<'t, 'a> Parse<'t, 'a> {
                             return Err(self.error(triple, PinsWhy::TwoKeys));
                         }
                         let row = self.row(platform)?;
-                        rows.push(row);
+                        rows.push(row).map_err(|_| self.error(triple, PinsWhy::Shape("at most one row per platform")))?;
                     }
                 }
             }
@@ -554,7 +556,7 @@ impl<'t, 'a> Parse<'t, 'a> {
             if !group_ok(name) {
                 return Err(self.error(name, PinsWhy::BadName));
             }
-            if !group_names.insert(name) {
+            if !group_names.try_insert(name).map_err(|e| self.error(name, PinsWhy::Memory(e.why)))? {
                 return Err(self.error(name, PinsWhy::TwoKeys));
             }
             let Event::StartList = self.next()? else { return Err(self.shape("a list of program names")) };
@@ -569,15 +571,15 @@ impl<'t, 'a> Parse<'t, 'a> {
                 if !name_ok(program) {
                     return Err(self.error(program, PinsWhy::BadName));
                 }
-                if !program_names.insert(program) {
+                if !program_names.try_insert(program).map_err(|e| self.error(program, PinsWhy::Memory(e.why)))? {
                     return Err(self.error(program, PinsWhy::TwoPrograms));
                 }
                 if program_names.len() > MOST_PROGRAMS {
                     return Err(self.error(program, PinsWhy::TooMany));
                 }
-                programs.push(program);
+                programs.try_push(program).map_err(|e| self.error(program, PinsWhy::Memory(e.why)))?;
             }
-            groups.push(Group { name, programs });
+            groups.try_push(Group { name, programs }).map_err(|e| self.error(name, PinsWhy::Memory(e.why)))?;
         }
         Ok(())
     }

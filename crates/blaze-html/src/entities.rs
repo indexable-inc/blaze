@@ -3,36 +3,44 @@
 //! (`&#x1F525;`).
 
 use blaze_own::cap::String;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
 
 /// Decode all HTML character references in `src` into a new `String` in `alloc`.
-pub fn decode_entities(src: &str) -> String using alloc: Alloc<'_> {
-    let mut out = String::with_capacity(src.len().min(4096));
-    decode_entities_into(src, &mut out);
-    out
+pub fn decode_entities(src: &str) -> Result<String, AllocFailure> using alloc: Alloc<'_> {
+    let mut out = LinearGuard::new(String::try_with_capacity(src.len().min(4096))?, |s| s.drop_with(alloc));
+    decode_to(src, |text| out.try_push_str(text))?;
+    Ok(LinearGuard::dismiss(out))
 }
 
 /// Append `src` with HTML character references decoded into `out`.
 pub fn decode_entities_into(src: &str, out: &mut String) using alloc: Alloc<'_> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
+    match decode_to(src, |text| {
+        out.push_str(text);
+        Ok::<(), core::convert::Infallible>(())
+    }) {
+        Ok(()) => (),
+        Err(never) => match never {},
+    }
+}
 
-    while i < len {
-        if bytes.get(i).copied() == Some(b'&') {
-            if let Some((decoded, advance)) = try_decode_at(src, i) {
-                out.push_str(decoded.as_str());
-                i = i.saturating_add(advance);
-                continue;
-            }
+fn decode_to<E>(src: &str, mut emit: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
+    let mut start = 0;
+    for (at, _) in src.match_indices('&') {
+        if at < start {
+            continue;
         }
-        if let Some(ch) = src.get(i..).and_then(|rest| rest.chars().next()) {
-            out.push(ch);
-            i = i.saturating_add(ch.len_utf8());
-        } else {
-            break;
+        if let Some((decoded, advance)) = try_decode_at(src, at) {
+            if let Some(plain) = src.get(start..at) {
+                emit(plain)?;
+            }
+            emit(decoded.as_str())?;
+            start = at.saturating_add(advance);
         }
     }
+    if let Some(tail) = src.get(start..) {
+        emit(tail)?;
+    }
+    Ok(())
 }
 
 enum Decoded {

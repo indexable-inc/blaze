@@ -82,14 +82,61 @@ pub use update::{
     plan_env_update, verify_artifact,
 };
 
-use blaze_own::{Alloc, Brand, cap::CompactVec, replace_linear};
+use blaze_own::{Alloc, Arena, Brand, ScratchBuf, cap::CompactVec, replace_linear};
+use blaze_text::{Count, Put, Writes};
 use core::marker::PhantomData;
 
 /// Sealed wire text owned by the caller's arena.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Encoded<'a>(&'a str);
 
+/// Keep the first refusal until the writer finishes its chain.
+struct WireSink<'a> {
+    bytes: ScratchBuf<'a>,
+    status: Result<(), EnvError>,
+}
+
+impl Put for WireSink<'_> {
+    fn put_str(&mut self, text: &str) {
+        if self.status.is_ok() {
+            self.status = self.bytes.try_extend_from_slice(text.as_bytes()).map_err(|full| {
+                EnvError::BoundsExceeded { what: "encoded wire text", limit: full.capacity }
+            });
+        }
+    }
+}
+
 impl<'a> Encoded<'a> {
+    /// Reserve one arena block for the body and the fixed-width hex seal.
+    fn sealed(
+        arena: Arena<'a>,
+        body: impl Fn(&mut dyn Put),
+        label: &str,
+        digest: impl FnOnce(&[u8]) -> Digest32,
+    ) -> Result<Self, EnvError> {
+        let mut count = Count::new();
+        body(&mut count);
+        let len = count.bytes.saturating_add(label.len()).saturating_add(64 + 1);
+        let bytes = arena.try_put_iter((0..len).map(|_| 0u8))?;
+        let mut sink = WireSink { bytes: ScratchBuf::new(bytes), status: Ok(()) };
+        body(&mut sink);
+        sink.status?;
+        if sink.bytes.len() != count.bytes {
+            return Err(EnvError::BoundsExceeded { what: "encoded body size changed", limit: count.bytes });
+        }
+        let seal = digest(sink.bytes.as_slice());
+        sink.str(label).show(&seal).byte(b'\n');
+        sink.status?;
+        if sink.bytes.remaining() != 0 {
+            return Err(EnvError::BoundsExceeded { what: "encoded seal size changed", limit: len });
+        }
+        let text = core::str::from_utf8(bytes).map_err(|_| EnvError::MalformedWireLine {
+            line: 0,
+            what: "invalid UTF-8 in encoded wire text",
+        })?;
+        Ok(Self(text))
+    }
+
     /// Borrows the entire encoding, including the digest line.
     pub const fn as_str(&self) -> &'a str {
         self.0

@@ -6,7 +6,7 @@
 //! 4. Live CPU microbenchmark probe + calibration + schedule synthesis on real host buffers.
 
 use blaze_own::testing::{Counting, TestHeap};
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard};
 
 use crate::probe::{
     DeviceMeta, ProbeError, ProbeKind, ProbeMeasurement, calibrate_profile, run_live_cpu_probe,
@@ -482,11 +482,11 @@ fn synthesize_schedule_adapts_across_profiles_and_goals() {
     with alloc = alloc {
         let top_k = synthesize_top_k_schedules(energy_problem, &discrete_gpu, 4)
             .expect("top-k energy schedules");
+        let top_k = LinearGuard::new(top_k, |v| v.drop_with(alloc));
         assert!(!top_k.is_empty());
         assert!(top_k.len() <= 4);
         let best_direct = synthesize_schedule(energy_problem, &discrete_gpu).expect("best energy");
         assert_eq!(top_k[0], best_direct);
-        top_k.free();
     }
     counting.check().expect("zero allocator leaks in synthesize_top_k_schedules");
 }
@@ -564,7 +564,7 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
     let alloc: Alloc<'_> = erased.handle();
 
     with alloc = alloc {
-        let measurements = run_live_cpu_probe(&plan);
+        let measurements = LinearGuard::new(run_live_cpu_probe(&plan), |v| v.drop_with(alloc));
         assert_eq!(measurements.len(), plan.len());
 
         let cpu_meta = DeviceMeta {
@@ -582,7 +582,7 @@ fn live_cpu_probe_calibrates_and_synthesizes_schedule() {
         };
 
         let profile = calibrate_profile(measurements.as_slice(), cpu_meta);
-        measurements.free();
+        drop(measurements);
         let profile = profile.expect("live CPU calibration must succeed");
 
         assert!(profile.level_count >= 1);

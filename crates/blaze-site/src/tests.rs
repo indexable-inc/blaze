@@ -5,7 +5,9 @@
 //! - Cursor-anchored trackpad pinch-to-zoom mathematical invariance (`0.25x..=16.0x`)
 //! - `BlazeSite` single-pass `den` Slug + SDF instance emission & native WebGPU Cmd+F Find Bar
 
-use blaze_own::{DropWith, String as OwnString};
+use blaze_ecs::guarded::guard_in;
+use blaze_own::cap::Vec;
+use blaze_own::String as OwnString;
 use blaze_own::testing::heap;
 use blaze_ui::slug_shader::site_kind;
 
@@ -96,7 +98,8 @@ fn parses_page_model_and_mounts_ecs_with_dont_fragment_tags() {
         assert!(model.find_tip("part:flags").is_some());
         assert!(model.find_tip("ref:ReadOnly").is_some());
 
-        let mut site = BlazeSite::new_in(a).expect("new site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("new site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load json");
         let handles = site.handles.as_ref().expect("ecs handles");
         assert_eq!(handles.link_entities.len(), 2);
@@ -125,7 +128,6 @@ fn parses_page_model_and_mounts_ecs_with_dont_fragment_tags() {
         let _ = site.world.remove_tag_typed::<SiteHovered>(e0).expect("remove hover");
         assert!(!site.world.has_tag_typed::<SiteHovered>(e0).expect("no hover"));
         assert_eq!(site.world.table_count(), tables_before);
-        site.drop_with(a);
     }
 }
 
@@ -136,19 +138,22 @@ fn selshape_merges_rows_emits_concave_fillets_and_pulses() {
         Row { left: 10.0, top: 10.0, right: 120.0, bottom: 30.0 },
         Row { left: 40.0, top: 34.0, right: 160.0, bottom: 54.0 },
     ];
-    let joined = join_rows(&frags, 10.0, 1.0, a).expect("join_rows");
-    assert_eq!(joined.len(), 2);
+    let joined = with alloc = a { join_rows(&frags, 10.0, 1.0) }.expect("join_rows");
+    let joined = guard_in(joined, a);
+    assert_eq!(joined.0.len(), 2);
     // Neighboring lines snapped together cleanly
-    assert!((joined.first().unwrap().bottom - joined.get(1).unwrap().top).abs() < 0.01);
+    assert!((joined.0.first().unwrap().bottom - joined.0.get(1).unwrap().top).abs() < 0.01);
 
-    let (radii, fillets) = outline_rows(joined.as_slice(), 4.0, a).expect("outline_rows");
-    assert_eq!(radii.len(), 2);
+    let (radii, fillets) = with alloc = a { outline_rows(joined.0.as_slice(), 4.0) }.expect("outline_rows");
+    let radii = guard_in(radii, a);
+    let fillets = guard_in(fillets, a);
+    assert_eq!(radii.0.len(), 2);
     // Both left and right edges stepped, producing 2 concave inner-corner fillets!
-    assert_eq!(fillets.len(), 2);
+    assert_eq!(fillets.0.len(), 2);
 
     let peak = pulse_scale(0.18);
     assert!(peak > 1.02);
-    let ps = shape_of(joined.as_slice(), 50.0, false);
+    let ps = shape_of(joined.0.as_slice(), 50.0, false);
     assert!(ps.live);
     assert!(ps.scale > 1.0);
 }
@@ -157,7 +162,8 @@ fn selshape_merges_rows_emits_concave_fillets_and_pulses() {
 fn layout_find_matches_and_cursor_anchored_pinch_zoom_work() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         assert!(site.render_frame(1440.0, 400.0, 2.0, 100.0).is_ok());
 
@@ -172,6 +178,7 @@ fn layout_find_matches_and_cursor_anchored_pinch_zoom_work() {
         let wr = word_range(&site.layout, matches.first().unwrap().from);
         assert_eq!(wr.from, matches.first().unwrap().from);
         assert_eq!(wr.to, matches.first().unwrap().to);
+        drop(matches);
 
         // Trackpad pinch-to-zoom keeps the point under cursor (sx, sy) pinned in page coordinates!
         let sx = 680.0;
@@ -194,8 +201,8 @@ fn layout_find_matches_and_cursor_anchored_pinch_zoom_work() {
         // Frame emits shapes, find highlights, native find bar, and zoom HUD pill!
         let wants_next = site.render_frame(1440.0, 900.0, 2.0, 220.0).expect("render");
         assert!(wants_next);
-        assert!(site.insts.len() > 10);
-        assert!(site.insts.as_slice().iter().any(|i| (i.fx.x - site_kind::SHADOW).abs() < 0.1));
+        assert!(site.instances().len() > 10);
+        assert!(site.instances().iter().any(|i| (i.fx.x - site_kind::SHADOW).abs() < 0.1));
 
         // All 9 SVGs are embedded directly inside `blaze-site` and declare explicit `viewBox`
         for img in ImageName::ALL {
@@ -220,7 +227,6 @@ fn layout_find_matches_and_cursor_anchored_pinch_zoom_work() {
         )
         .expect("narrow layout");
         assert!(narrow_layout.height > 100.0);
-        site.drop_with(a);
     }
 }
 
@@ -228,7 +234,8 @@ fn layout_find_matches_and_cursor_anchored_pinch_zoom_work() {
 fn projects_live_ecs_world_into_semantic_html_for_non_webgpu_browsers() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         let mut html = OwnString::new_in(a);
         let count = site.project_html(&mut html).expect("project_html");
@@ -247,7 +254,6 @@ fn projects_live_ecs_world_into_semantic_html_for_non_webgpu_browsers() {
         assert!(s.contains("<template data-tip-key=\"ref:ReadOnly\">"));
         assert!(s.contains("ReadOnly"));
         assert!(s.contains("<ul class=\"sub-list\">"));
-        site.drop_with(a);
     }
 }
 
@@ -255,7 +261,8 @@ fn projects_live_ecs_world_into_semantic_html_for_non_webgpu_browsers() {
 fn projection_uses_svg_presentation_attributes_and_escaped_links() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(br#"{
             "blocks": [{"kind":"title","words":[{"image":"helix"},{"text":"A&B","link":0}]}],
             "links": [{"href":"/docs?a=1&b=2"}]
@@ -267,14 +274,12 @@ fn projection_uses_svg_presentation_attributes_and_escaped_links() {
         assert!(s.contains("fill-rule=\"evenodd\""));
         assert!(s.contains("href=\"/docs?a=1&amp;b=2\""));
         assert!(s.contains("A&amp;B"));
-        site.drop_with(a);
     }
 }
 
 #[test]
 fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
     use blaze_ecs::{ChildOf, Entity, Relation, World};
-    use blaze_own::Vec as OwnVec;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Pos {
@@ -299,7 +304,8 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
 
     let a = alloc();
     with alloc = a {
-        let mut w = World::new().expect("world");
+        let mut owner = guard_in(World::new().expect("world"), a);
+        let w = &mut owner.0;
         w.mark_tag_dont_fragment::<HoveredSparse>().expect("df");
 
         let hero = w.spawn().expect("hero");
@@ -353,18 +359,18 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
         assert_eq!(w.get::<Pos>(prefab).unwrap().unwrap().x, 999);
 
         // 2. Flecs `cascade(ChildOf)` visits strictly parent-before-child (`0 -> 1 -> 2`)!
-        let mut visited_depths: OwnVec<u32, _> = OwnVec::new_in(a);
+        let mut visited_depths = guard_in(Vec::<u32>::new(), a);
         w.query::<&Depth>().cascade::<ChildOf>().expect("cascade filter")
-            .each(|d| visited_depths.try_push(d.0).expect("depth"))
+            .each(|d| visited_depths.0.try_push(d.0).expect("depth"))
             .expect("cascade");
-        assert_eq!(visited_depths.as_slice(), &[0, 1, 2]);
+        assert_eq!(visited_depths.0.as_slice(), &[0, 1, 2]);
 
         // 3. Flecs 4.2 `DontFragment` sparse tag filtering (`tag(HoveredSparse)` & `!tag(HoveredSparse)`)!
-        let mut hovered_ents: OwnVec<Entity, _> = OwnVec::new_in(a);
+        let mut hovered_ents = guard_in(Vec::<Entity>::new(), a);
         w.query::<&Pos>().with_tag::<HoveredSparse>().expect("hovered")
-            .each_with_entity(|ent, _p| hovered_ents.try_push(ent).expect("entity"))
+            .each_with_entity(|ent, _p| hovered_ents.0.try_push(ent).expect("entity"))
             .expect("sparse tag query");
-        assert_eq!(hovered_ents.as_slice(), &[child]);
+        assert_eq!(hovered_ents.0.as_slice(), &[child]);
 
         let not_hovered = w.query::<&Pos>()
             .with_tag::<Active>().expect("active")
@@ -400,27 +406,24 @@ fn typed_query_supports_fetches_filters_relations_dont_fragment_and_cascade() {
         let with_prefabs = w.query::<&Pos>().include_prefabs().count().expect("prefabs");
         assert_eq!(with_prefabs, 5);
 
-        let mut cached = w.query::<(&Pos, &Vel)>().without::<Frozen>()
+        let cached = w.query::<(&Pos, &Vel)>().without::<Frozen>()
             .expect("build")
             .build_cached()
             .expect("cached");
-        let matched_tables = w.query_tables(&mut cached).expect("sync");
+        let mut cached = guard_in(cached, a);
+        let matched_tables = w.query_tables(&mut cached.0).expect("sync");
         assert!(!matched_tables.is_empty());
-        cached.free();
-        w.free();
     }
 }
 
 #[test]
 fn renders_ecs_driven_open_graph_card_via_rust_gpu_slug_shader() {
-    use blaze_own::Vec as OwnVec;
-
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
-        let mut rgba: OwnVec<u8, _> = OwnVec::new_in(a);
-        let stats = site.render_og_rgba(&mut rgba).expect("render_og_rgba");
+        let (stats, rgba) = site.render_og_rgba().expect("render_og_rgba");
         assert_eq!(stats.width, crate::OG_WIDTH);
         assert_eq!(stats.height, crate::OG_HEIGHT);
         assert_eq!(rgba.len(), 1200 * 630 * 4);
@@ -436,7 +439,7 @@ fn renders_ecs_driven_open_graph_card_via_rust_gpu_slug_shader() {
         }
         assert!(stats.view_entities_laid_out >= 10);
         assert!(diff_pixels > 1000, "expected rendered SDF plates/rings/accent on OG card");
-        site.drop_with(a);
+        drop(rgba);
     }
 }
 
@@ -456,9 +459,10 @@ fn scene_builder_declares_prefabs_relations_tags_singletons_and_hierarchies() {
 
     let a = alloc();
     with alloc = a {
-        let mut w = World::new().expect("world");
+        let mut owner = guard_in(World::new().expect("world"), a);
+        let w = &mut owner.0;
 
-        let mut scene = SceneBuilder::new(&mut w);
+        let mut scene = SceneBuilder::new(w);
         scene.singleton(Gravity(98)).expect("gravity");
         let planet = scene.prefab("Planet", |scene, planet| {
             scene.world_mut().set_copy(planet, Mass(100))?;
@@ -495,7 +499,6 @@ fn scene_builder_declares_prefabs_relations_tags_singletons_and_hierarchies() {
             .count()
             .expect("c");
         assert_eq!(orbiters, 1);
-        w.free();
     }
 }
 
@@ -503,7 +506,8 @@ fn scene_builder_declares_prefabs_relations_tags_singletons_and_hierarchies() {
 fn ios_touch_selection_long_press_handles_drag_copy_and_dismiss() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         let _ = site.render_frame(390.0, 844.0, 2.0, 100.0).expect("render");
         assert!(!site.has_selection());
@@ -541,9 +545,9 @@ fn ios_touch_selection_long_press_handles_drag_copy_and_dismiss() {
 
         // 3. Releasing drag reveals the floating Copy | Select All pill and handles
         site.on_touch_end_selection();
-        let inst_before = site.insts.len();
+        let inst_before = site.instances().len();
         let _ = site.render_frame(390.0, 844.0, 2.0, 600.0).expect("render with handles & pill");
-        assert!(site.insts.len() > inst_before, "expected handle + menu instances");
+        assert!(site.instances().len() > inst_before, "expected handle + menu instances");
 
         // 4. Hitting end handle grabs mode 2 and drags cleanly (and supports start handle grab too)
         let end_char = site.layout.chars.as_slice()[ext_sel.to - 1];
@@ -580,7 +584,6 @@ fn ios_touch_selection_long_press_handles_drag_copy_and_dismiss() {
         // 6. Tapping outside dismisses selection cleanly
         assert_eq!(site.on_touch_tap(10.0, 800.0, 1200.0).expect("dismiss"), 1);
         assert!(!site.has_selection());
-        site.drop_with(a);
     }
 }
 
@@ -588,7 +591,8 @@ fn ios_touch_selection_long_press_handles_drag_copy_and_dismiss() {
 fn ios_touch_double_tap_word_and_triple_tap_paragraph_selection() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         let _ = site.render_frame(390.0, 844.0, 2.0, 100.0).expect("render");
 
@@ -625,7 +629,6 @@ fn ios_touch_double_tap_word_and_triple_tap_paragraph_selection() {
         assert!(para_sel.from < word_sel.from && para_sel.to == word_sel.to);
         crate::layout::copy_text(&site.layout, para_sel.from, para_sel.to, &mut txt).expect("copy");
         assert_eq!(txt.as_str(), "Blaze Rust");
-        site.drop_with(a);
     }
 }
 
@@ -633,7 +636,8 @@ fn ios_touch_double_tap_word_and_triple_tap_paragraph_selection() {
 fn touch_scroll_inertia_friction_decay_and_overscroll_clamping() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         // Use a short viewport so the page has plenty of scrollable height
         let _ = site.render_frame(390.0, 260.0, 2.0, 100.0).expect("render");
@@ -676,7 +680,6 @@ fn touch_scroll_inertia_friction_decay_and_overscroll_clamping() {
         assert!(!site.is_momentum_active(), "expected momentum to decay to rest");
         let max_scroll = (site.layout.height - 260.0).max(0.0);
         assert!(site.scroll_y() >= 0.0 && site.scroll_y() <= max_scroll + 1e-3);
-        site.drop_with(a);
     }
 }
 
@@ -684,7 +687,8 @@ fn touch_scroll_inertia_friction_decay_and_overscroll_clamping() {
 fn touch_pinch_to_zoom_focal_scaling_and_zoom_bounds() {
     let a = alloc();
     with alloc = a {
-        let mut site = BlazeSite::new_in(a).expect("site");
+        let mut owner = guard_in(BlazeSite::new_in(a).expect("site"), a);
+        let site = &mut owner.0;
         site.load_page_json(SAMPLE_PAGE_JSON).expect("load");
         let _ = site.render_frame(390.0, 260.0, 2.0, 100.0).expect("render");
         assert!((site.zoom() - 1.0).abs() < 1e-4);
@@ -713,6 +717,5 @@ fn touch_pinch_to_zoom_focal_scaling_and_zoom_bounds() {
         }
         assert!((site.zoom() - crate::MIN_ZOOM).abs() < 1e-4, "expected MIN_ZOOM clamp");
         site.on_touch_pinch_end();
-        site.drop_with(a);
     }
 }

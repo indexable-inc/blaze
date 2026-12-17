@@ -21,7 +21,7 @@ pub(crate) enum Plant {
     HalvingUnlogged,
     /// `SparseSet`'s compaction forgets to move the last live element's position.
     CompactKeepsStalePosition,
-    /// `IntervalSet::insert` merges a range with its right neighbour only when they overlap,
+    /// `IntervalSet::try_insert` merges a range with its right neighbour only when they overlap,
     /// not when they touch.
     IntervalMissesAdjacent,
     /// `ChunkedBitSet::insert` writes into a shared chunk without copying it first.

@@ -96,6 +96,7 @@
     "notes": "Live #![no_std] data-structure kit consumed by blaze-std, blaze-sort, blaze-parquet, and blaze-columns."
   },
   "conclusions": [
+    "H405 static audit migrated Dict hash slots to cap::Vec via TableWords with exact allocator teardown, and write_uleb128 to caller-owned cap::Vec. Made dictionary and union-find reads, snapshot commit and inline removals fallible. Removed redundant panicking mutation and growth APIs and updated source tests. Generic element vectors retain dropck-safe ownership. Out-of-scope kit examples require delta_encode and panicking helpers including rollback_to. blaze-std/src/tests/forms.rs requires push and insert APIs including TableSet and TableMap. Replaced is_some_and in interval and chunked bit set lookups for Stage-0.",
     "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
     "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local.",
     "H221 static audit. Dict lookup and rehash now visit at most one full turn of the table and check slot growth. Added a full-table collision regression. Reviewed dense table bounds, union-find parent and rank invariants, timer retirement and wrap, interval and search arithmetic, codec decoding, sparse compaction, and inline and chunked storage ownership.",

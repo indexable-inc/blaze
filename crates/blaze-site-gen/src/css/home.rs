@@ -1,11 +1,12 @@
 //! Typed Blaze CSS definitions for `/` and `/charter` (`blaze-home.css`) — replaces
 //! `site/styles/home.css`.
 
-use blaze_own::{Alloc, String as OwnString};
+use blaze_own::{Alloc, AllocFailure};
+use crate::RenderBuffer;
 
 use super::{CssSheet, write_fonts};
 
-pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     let mut s = CssSheet::new_in(36 * 1024, alloc);
     write_fonts(&mut s);
 

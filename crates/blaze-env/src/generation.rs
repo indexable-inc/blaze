@@ -214,7 +214,7 @@ fn diff_services<'a>(
     for &old in prev.iter().filter(|svc| svc.auto_start) {
         let new = after.as_slice();
         let kept = new.binary_search_by_key(&old.name, |s| s.name)
-            .is_ok_and(|i| new.get(i).is_some_and(|svc| svc.auto_start));
+            .map_or(false, |i| new.get(i).map_or(false, |svc| svc.auto_start));
         if !kept {
             out.append(ServiceChange::Stop { name: old.name })?;
         }
@@ -293,7 +293,7 @@ pub fn diff_system_specs<'a>(
             let system = packages.as_slice().get(..system_len)
                 .ok_or(EnvError::InvalidLedger { what: "missing system package rows" })?;
             let shared = system.binary_search_by_key(&(pkg.name, pkg.target), |p| (p.name, p.target))
-                .is_ok_and(|i| system.get(i) == Some(&pkg));
+                .map_or(false, |i| system.get(i) == Some(&pkg));
             if !shared {
                 with alloc = arena.alloc() { packages.append(pkg) }?;
             }
@@ -542,9 +542,9 @@ impl<'a> GenerationLedger<'a> {
     fn append_record(&mut self, rec: GenerationRecord, arena: Arena<'a>) -> Result<(), EnvError> {
         if rec.gen_id != next_generation_id(self.records.len())?
             || rec.parent_gen.is_none() != self.records.is_empty()
-            || rec.parent_gen.is_some_and(|parent| parent >= rec.gen_id)
+            || rec.parent_gen.map_or(false, |parent| parent >= rec.gen_id)
             || rec.layer == LayerKind::Repo
-            || self.records.as_slice().first().is_some_and(|first| first.layer != rec.layer)
+            || self.records.as_slice().first().map_or(false, |first| first.layer != rec.layer)
         {
             return Err(EnvError::InvalidLedger { what: "invalid generation sequence, layer or parent" });
         }
@@ -597,9 +597,9 @@ fn next_generation_id(len: usize) -> Result<GenerationId, EnvError> {
     })
 }
 
-fn ledger_seal(body: &str) -> Digest32 {
+fn ledger_seal(body: &[u8]) -> Digest32 {
     let mut h = blaze_blake3::Hasher::new_derive_key("blaze-env BLZGEN01 seal v1");
-    h.update(body.as_bytes());
+    h.update(body);
     Digest32::from_bytes(h.finalize())
 }
 
@@ -608,7 +608,7 @@ pub fn encode_ledger<'a>(
     ledger: &GenerationLedger<'_>,
     arena: Arena<'a>,
 ) -> Result<Encoded<'a>, EnvError> {
-    Ok(Encoded(blaze_text::text_in_arena(&arena, |s| {
+    Encoded::sealed(arena, |s| {
         s.str(GENERATION_MAGIC).byte(b'\n');
         match ledger.current {
             Some(id) => {
@@ -637,9 +637,7 @@ pub fn encode_ledger<'a>(
                 .show(&rec.dotfiles_hash)
                 .byte(b'\n');
         }
-        let seal = ledger_seal(s.as_str());
-        s.str("ledger_digest=").show(&seal).byte(b'\n')
-    })))
+    }, "ledger_digest=", ledger_seal)
 }
 
 /// Decodes and verifies a sealed `BLZGEN01` generation ledger (Rule 74).
@@ -655,7 +653,7 @@ pub fn decode_ledger<'a>(
     let seal_raw = tail.strip_suffix('\n').unwrap_or(tail);
     let expected = Digest32::decode_hex(seal_raw)
         .ok_or(EnvError::InvalidLedger { what: "invalid 64-hex `ledger_digest`" })?;
-    let actual = ledger_seal(body);
+    let actual = ledger_seal(body.as_bytes());
     if actual != expected {
         return Err(EnvError::InvalidLedger { what: "tampered `BLZGEN01` ledger digest" });
     }

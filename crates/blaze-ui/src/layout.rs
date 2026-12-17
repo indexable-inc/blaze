@@ -11,7 +11,7 @@ use core::alloc::Allocator;
 
 use blaze_ecs::{Entity, World};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, Erased, Vec as OwnVec};
+use blaze_own::{Alloc, Erased};
 
 use crate::components::{
     ChildOrder, ComputedRect, Hidden, IntrinsicSize, LabelText, ScrollOffset, SubText,
@@ -41,13 +41,36 @@ pub struct LayoutNode {
 
 /// Reusable scratch buffers for zero-churn per-frame layout computation.
 pub struct LayoutEngine<A: Allocator + Copy> {
-    pub nodes: OwnVec<LayoutNode, A>,
+    nodes: Vec<LayoutNode>,
     scratch: LayoutScratch<A>,
     /// Entities in deterministic paint order (base layer first, then overlay layer).
-    pub paint_order: OwnVec<Entity, A>,
+    pub(crate) paint_order: Vec<Entity>,
 }
 
-// Public buffers may be moved or replaced independently of these two stacks.
+impl<A: Allocator + Copy> Drop for LayoutEngine<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.scratch.alloc);
+        with alloc = storage.handle() {
+            self.nodes.clear_and_free();
+            self.paint_order.clear_and_free();
+        }
+    }
+}
+
+impl<A: Allocator + Copy> LayoutEngine<A> {
+    pub(crate) fn allocator(&self) -> A {
+        self.scratch.alloc
+    }
+
+    pub fn nodes(&self) -> &[LayoutNode] {
+        self.nodes.as_slice()
+    }
+
+    pub fn paint_order(&self) -> &[Entity] {
+        self.paint_order.as_slice()
+    }
+}
+
 struct LayoutScratch<A: Allocator + Copy> {
     alloc: A,
     dfs_stack: Vec<usize>,
@@ -68,9 +91,9 @@ impl<A: Allocator + Copy> Drop for LayoutScratch<A> {
 impl<A: Allocator + Copy> LayoutEngine<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
-            nodes: OwnVec::new_in(alloc),
+            nodes: Vec::new(),
             scratch: LayoutScratch { alloc, dfs_stack: Vec::new(), order: Vec::new() },
-            paint_order: OwnVec::new_in(alloc),
+            paint_order: Vec::new(),
         }
     }
 }
@@ -101,6 +124,7 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
         draw: &mut DrawList<A>,
     ) -> Result<u32, UiError>
     using alloc: Alloc<'a> {
+        let storage = Erased::new(self.scratch.alloc);
         self.nodes.clear();
         self.paint_order.clear();
 
@@ -115,9 +139,9 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
         let root_style = get_layout_style(world, root)?;
         // A local pass may start below the overlay owner, outside this subtree.
         let inherited_overlay = !draw.full_upload
-            && world.get::<ComputedRect>(root)?.is_some_and(|cr| cr.layer == 1);
-        self.nodes
-            .try_push(LayoutNode {
+            && world.get::<ComputedRect>(root)?.map_or(false, |cr| cr.layer == 1);
+        with alloc = storage.handle() {
+            self.nodes.try_push(LayoutNode {
                 entity: root,
                 parent_idx: None,
                 first_child: 0,
@@ -130,9 +154,8 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                 child_clip_id: root_clip_id,
                 layer: if root_style.overlay || inherited_overlay { 1 } else { 0 },
             })
-            .map_err(|r| UiError::Alloc(r.why))?;
+        }.map_err(|r| UiError::Alloc(r.why))?;
 
-        let storage = Erased::new(self.scratch.alloc);
         let live = world.live_count();
         let mut cursor: usize = 0;
         while cursor < self.nodes.len() {
@@ -169,8 +192,8 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
             for &(_, _, ch) in self.scratch.order.as_slice() {
                 let st = get_layout_style(world, ch)?;
                 let layer = if st.overlay || parent_layer > 0 { 1 } else { 0 };
-                self.nodes
-                    .try_push(LayoutNode {
+                with alloc = storage.handle() {
+                    self.nodes.try_push(LayoutNode {
                         entity: ch,
                         parent_idx: Some(cursor),
                         first_child: 0,
@@ -183,7 +206,7 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
                         child_clip_id: 0,
                         layer,
                     })
-                    .map_err(|r| UiError::Alloc(r.why))?;
+                }.map_err(|r| UiError::Alloc(r.why))?;
             }
             if let Some(p) = self.nodes.get_mut(cursor) {
                 p.first_child = first_child;
@@ -322,8 +345,7 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
             while let Some(ni) = dfs_stack.pop() {
                 let Some(node) = self.nodes.get(ni).copied() else { continue };
                 if node.layer == pass_layer {
-                    self.paint_order
-                        .try_push(node.entity)
+                    with alloc = storage.handle() { self.paint_order.try_push(node.entity) }
                         .map_err(|r| UiError::Alloc(r.why))?;
                     let paint_order = if draw.full_upload {
                         paint_seq
@@ -573,7 +595,7 @@ fn measure_leaf_intrinsic<'a, A: Allocator + Copy + 'static>(
 ) -> Result<Vec2, UiError>
 using alloc: Alloc<'a> {
     let paint = world.get_inherited::<PaintStyle>(entity)?;
-    if paint.is_some_and(|p| !p.is_finite()) {
+    if paint.map_or(false, |p| !p.is_finite()) {
         return Err(UiError::InvalidEntity(entity));
     }
     if let Some(intr) = world.get::<IntrinsicSize>(entity)? {

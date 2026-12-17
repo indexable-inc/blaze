@@ -6,11 +6,12 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_ecs::guarded::{Guarded, dismiss_in, guard, guard_in};
+use core::fmt::{self, Write as _};
+
+use blaze_ecs::guarded::{Guarded, GuardedIn, guard, guard_in};
 use blaze_ecs::{EcsError, Entity, World};
 use blaze_own::cap::Vec;
-use blaze_own::text::format_into;
-use blaze_own::{Alloc, AllocFailure, String as OwnString};
+use blaze_own::{Alloc, AllocFailure, FixedString, String as OwnString};
 
 const INSTALL_UNIX: &str = "curl -fsSL https://ix.dev/blaze | sh";
 const INSTALL_WIN: &str = "irm https://ix.dev/blaze/install.ps1 | iex";
@@ -87,9 +88,34 @@ pub enum SearchError {
     Capacity(AllocFailure),
 }
 
+#[derive(Debug)]
+pub enum PatchError {
+    Ecs(EcsError),
+    Capacity(AllocFailure),
+    Format(fmt::Error),
+}
+
+impl From<EcsError> for PatchError {
+    fn from(error: EcsError) -> Self {
+        Self::Ecs(error)
+    }
+}
+
+impl From<AllocFailure> for PatchError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Capacity(error)
+    }
+}
+
+impl From<fmt::Error> for PatchError {
+    fn from(error: fmt::Error) -> Self {
+        Self::Format(error)
+    }
+}
+
 /// Live client-side state backed by `blaze_ecs::World`.
 pub struct SiteClient<'a> {
-    world: World<'a>,
+    world: GuardedIn<'a, World<'a>>,
     ui_ent: Entity,
     rows: [Entity; 6],
     // The guard retains the client allocator shared with the ECS world.
@@ -138,18 +164,11 @@ impl<'a> SiteClient<'a> {
             }
 
             Ok(Self {
-                world: dismiss_in(world),
+                world,
                 ui_ent,
                 rows,
                 search_docs: guard(Vec::new(), alloc),
             })
-        }
-    }
-
-    pub fn free(self) {
-        let alloc = self.search_docs.1;
-        with alloc = alloc {
-            self.world.free();
         }
     }
 
@@ -245,8 +264,8 @@ impl<'a> SiteClient<'a> {
     }
 
     /// Process a UI event from the DOM shim and emit a JSON array of DOM patches into `out`.
-    pub fn dispatch(&mut self, kind: EventKind, arg: &str, out: &mut OwnString<Alloc<'a>>) -> Result<(), EcsError> {
-        let Some(&cur_ui) = self.world.get::<UiState>(self.ui_ent)? else {
+    pub fn dispatch(&mut self, kind: EventKind, arg: &str, out: &mut OwnString<Alloc<'a>>) -> Result<(), PatchError> {
+        let Some(&cur_ui) = self.world.0.get::<UiState>(self.ui_ent)? else {
             out.try_push_str("[]")?;
             return Ok(());
         };
@@ -275,7 +294,7 @@ impl<'a> SiteClient<'a> {
             }
             EventKind::PickProject => {
                 for (i, &ent) in self.rows.iter().enumerate() {
-                    if let Some(row) = self.world.get::<ProjectRow>(ent)? {
+                    if let Some(row) = self.world.0.get::<ProjectRow>(ent)? {
                         if row.label == arg {
                             next_ui.selected_idx = i;
                             next_ui.running = true;
@@ -293,7 +312,7 @@ impl<'a> SiteClient<'a> {
                     out.try_push(']')?;
                     return Ok(());
                 };
-                if let Some(r) = self.world.get::<ProjectRow>(ent)? {
+                if let Some(r) = self.world.0.get::<ProjectRow>(ent)? {
                     push_patch(
                         out,
                         "pick",
@@ -352,14 +371,14 @@ impl<'a> SiteClient<'a> {
         out.try_push(']')?;
         let alloc = self.search_docs.1;
         with alloc = alloc {
-            self.world.set(self.ui_ent, next_ui)?;
+            self.world.0.set(self.ui_ent, next_ui)?;
         }
         Ok(())
     }
 
     /// Advance scoreboard animation at `now_ms`. Returns `Ok(true)` while animation should continue.
-    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, EcsError> {
-        let Some(&cur_ui) = self.world.get::<UiState>(self.ui_ent)? else {
+    pub fn tick(&mut self, now_ms: u32, out: &mut OwnString<Alloc<'a>>) -> Result<bool, PatchError> {
+        let Some(&cur_ui) = self.world.0.get::<UiState>(self.ui_ent)? else {
             out.try_push_str("[]")?;
             return Ok(false);
         };
@@ -377,7 +396,7 @@ impl<'a> SiteClient<'a> {
             out.try_push_str("[]")?;
             return Ok(false);
         };
-        let Some(&row) = self.world.get::<ProjectRow>(ent)? else {
+        let Some(&row) = self.world.0.get::<ProjectRow>(ent)? else {
             out.try_push_str("[]")?;
             return Ok(false);
         };
@@ -389,27 +408,27 @@ impl<'a> SiteClient<'a> {
         if done {
             ui.running = false;
         }
-        // Reserve before advancing the replay. Besides the static label, the JSON
-        // uses under 128 fixed bytes, two percentages (at most 12 bytes each),
-        // two u32 times (at most 11 each) and a boolean (at most 5).
-        out.try_reserve(192 + row.label.len())?;
-        let Some(current) = self.world.get_mut::<UiState>(self.ui_ent)? else {
+        let Some(current) = self.world.0.get_mut::<UiState>(self.ui_ent)? else {
             out.try_push_str("[]")?;
             return Ok(false);
         };
-        // Only primitive numbers and a static str are formatted into the reserved String.
-        format_into(out, format_args!(
+        // Stage the bounded patch so neither formatting nor output growth advances
+        // the replay on failure. Labels are drawn from the six static projects.
+        let mut patch = FixedString::<256>::new();
+        write!(
+            patch,
             "[{{\"op\":\"bars\",\"target\":\"{}\",\"cargoPct\":\"{}.{:02}%\",\"blazePct\":\"{}.{:02}%\",\"cargoText\":\"",
             row.label,
             cargo_bp / 100,
             cargo_bp % 100,
             blaze_bp / 100,
             blaze_bp % 100,
-        ));
-        fmt_ms_u32(out, cargo_cur);
-        out.push_str("\",\"blazeText\":\"");
-        fmt_ms_u32(out, blaze_cur);
-        out.push_str(if done { "\",\"done\":true}]" } else { "\",\"done\":false}]" });
+        )?;
+        fmt_ms_u32(&mut patch, cargo_cur)?;
+        patch.write_str("\",\"blazeText\":\"")?;
+        fmt_ms_u32(&mut patch, blaze_cur)?;
+        patch.write_str(if done { "\",\"done\":true}]" } else { "\",\"done\":false}]" })?;
+        out.try_push_str(patch.as_str())?;
         *current = ui;
         Ok(!done)
     }
@@ -421,7 +440,7 @@ fn push_patch<'a>(
     a: &str,
     b: &str,
     c: &str,
-) -> Result<(), AllocFailure> {
+) -> Result<(), PatchError> {
     out.try_push_str("{\"op\":\"")?;
     push_json_esc(out, op)?;
     out.try_push_str("\",\"a\":\"")?;
@@ -430,10 +449,11 @@ fn push_patch<'a>(
     push_json_esc(out, b)?;
     out.try_push_str("\",\"c\":\"")?;
     push_json_esc(out, c)?;
-    out.try_push_str("\"}")
+    out.try_push_str("\"}")?;
+    Ok(())
 }
 
-fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), AllocFailure> {
+fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), PatchError> {
     for ch in s.chars() {
         match ch {
             '"' => out.try_push_str("\\\"")?,
@@ -442,8 +462,9 @@ fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) -> Result<(), Allo
             '\r' => out.try_push_str("\\r")?,
             '\t' => out.try_push_str("\\t")?,
             c if u32::from(c) < 0x20 => {
-                out.try_reserve(6)?;
-                format_into(out, format_args!("\\u{:04x}", u32::from(c)));
+                let mut escape = FixedString::<6>::new();
+                write!(escape, "\\u{:04x}", u32::from(c))?;
+                out.try_push_str(escape.as_str())?;
             }
             c => out.try_push(c)?,
         }
@@ -565,15 +586,15 @@ fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Result<OwnString<A
     }
 }
 
-fn fmt_ms_u32<'a>(out: &mut OwnString<Alloc<'a>>, rounded: u32) {
+fn fmt_ms_u32(out: &mut impl fmt::Write, rounded: u32) -> fmt::Result {
     if rounded >= 10_000 {
         let tenths = rounded / 100 + u32::from(rounded % 100 >= 50);
-        format_into(out, format_args!("{}.{} s", tenths / 10, tenths % 10));
+        write!(out, "{}.{} s", tenths / 10, tenths % 10)
     } else if rounded >= 1_000 {
         let hundredths = (rounded + 5) / 10;
-        format_into(out, format_args!("{}.{:02} s", hundredths / 100, hundredths % 100));
+        write!(out, "{}.{:02} s", hundredths / 100, hundredths % 100)
     } else {
-        format_into(out, format_args!("{rounded} ms"));
+        write!(out, "{rounded} ms")
     }
 }
 

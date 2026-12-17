@@ -7,7 +7,7 @@ use core::alloc::Allocator;
 use blaze_ecs::guarded::{dismiss_in, guard_in};
 use blaze_ecs::{ChildOf, Entity, IsA, Memo, ReactiveGraph, ReadCx, Signal, World};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BTreeSet, Box as OwnBox, DropWith, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, BTreeSet, Box as OwnBox, DropWith, Erased, String as OwnString};
 
 use crate::components::{
     ActionTag, BadgeTone, CanvasBatch, ChildOrder, ComputedRect, Focusable, FrameStats,
@@ -265,7 +265,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     using alloc: Alloc<'a> {
         let resized = previous.map(|p| p.text_size) != Some(style.text_size);
         let clip_changed = previous.map_or(0.0, |p| p.radius) != style.radius
-            && self.world.get_inherited::<LayoutStyle>(entity)?.is_some_and(|ls| ls.clip);
+            && self.world.get_inherited::<LayoutStyle>(entity)?.map_or(false, |ls| ls.clip);
         if resized || clip_changed {
             self.mark_layout_dirty(entity)
         } else {
@@ -396,8 +396,11 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             return Err(err);
         }
         let binding = ReactiveBinding { entity, memo, last_epoch: self.reactive.epoch() };
-        with alloc = storage.handle() {
-            self.bindings.push(binding);
+        let pushed = with alloc = storage.handle() { self.bindings.try_push(binding) };
+        if let Err(r) = pushed {
+            self.reactive.dispose(r.value.memo.node_id());
+            self.mark_full_dirty();
+            return Err(UiError::Alloc(r.why));
         }
         Ok(())
     }
@@ -810,11 +813,11 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     }
 
     /// Drain all semantic [`UiEvent`]s produced since the last call.
-    pub fn drain_events(&mut self, out: &mut OwnVec<UiEvent, A>) -> Result<(), UiError> {
+    pub fn drain_events(&mut self, out: &mut Vec<UiEvent>) -> Result<(), UiError>
+    using alloc: Alloc<'_> {
+        out.try_reserve(self.input.events.len().saturating_sub(out.len()))?;
         out.clear();
-        for &ev in self.input.events.as_slice() {
-            out.try_push(ev).map_err(|r| UiError::Alloc(r.why))?;
-        }
+        out.try_extend_from_slice(self.input.events.as_slice())?;
         self.input.events.clear();
         Ok(())
     }
@@ -841,7 +844,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
     ) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         let viewport = crate::draw::checked_viewport(width, height, dpr, time)?;
-        if dock_bounds.is_some_and(|bounds| !bounds.is_valid()) {
+        if dock_bounds.map_or(false, |bounds| !bounds.is_valid()) {
             return Err(UiError::InvalidEntity(self.root));
         }
         let reactive_evals = self.flush_reactive()?;
@@ -890,8 +893,9 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
             let mut layout_visited: u32 = 0;
 
             if !self.dirty_layout_roots.is_empty() {
-                let mut saved_paint = OwnVec::new_in(self.alloc);
-                core::mem::swap(&mut saved_paint, &mut self.layout.paint_order);
+                let storage = Erased::new(self.layout.allocator());
+                let mut saved_paint = blaze_ecs::guarded::guard(Vec::new(), storage.handle());
+                blaze_own::swap_linear(&mut saved_paint.0, &mut self.layout.paint_order);
                 let uploaded_clips = self.draw.clips.len();
                 for &boundary in self.dirty_layout_roots.iter() {
                     if !self.world.is_alive(boundary) {
@@ -924,7 +928,7 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
                     }
                     self.full_layout_dirty = false;
                 }
-                self.layout.paint_order = saved_paint;
+                blaze_own::swap_linear(&mut saved_paint.0, &mut self.layout.paint_order);
                 self.dirty_layout_roots.clear();
             }
 
@@ -1014,10 +1018,9 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
                 &mut self.draw,
             )?;
 
-            let mut combined_paint = OwnVec::new_in(self.alloc);
-            for &e in self.layout.paint_order.as_slice() {
-                combined_paint.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
-            }
+            let storage = Erased::new(self.layout.allocator());
+            let mut combined_paint = blaze_ecs::guarded::guard(Vec::new(), storage.handle());
+            blaze_own::swap_linear(&mut combined_paint.0, &mut self.layout.paint_order);
 
             let leaf_count = self.dock.leaves.len();
             for li in 0..leaf_count {
@@ -1045,11 +1048,11 @@ impl<'a, A: Allocator + Copy + 'static> UiContext<'a, A> {
                     ep,
                     &mut self.draw,
                 )?);
-                for &e in self.layout.paint_order.as_slice() {
-                    combined_paint.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = storage.handle() {
+                    combined_paint.0.try_extend_from_slice(self.layout.paint_order.as_slice())?;
                 }
             }
-            self.layout.paint_order = combined_paint;
+            blaze_own::swap_linear(&mut combined_paint.0, &mut self.layout.paint_order);
         }
 
         self.full_layout_dirty = false;

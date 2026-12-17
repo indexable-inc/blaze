@@ -97,6 +97,7 @@
     "H221 static audit. Validated PATH entries, CAS mounts, package paths, prior variable keys, shell control names and manifest digests. Switch actions are read-only. Commit and decode share generation ancestry, layer and digest checks. Reviewed bounded eager DSL bindings, literal shell quoting, sorted serialization, freshness arithmetic and artifact verification. Filesystem symlink checks belong to the host driver.",
     "H249 (#4127) replaced Stage-0-incompatible is_none_or in dsl/parse.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
-    "H349 static review found no production blaze_own::Vec or `as` casts. Arena-backed rows already use cap::CompactVec."
+    "H349 static review found no production blaze_own::Vec or `as` casts. Arena-backed rows already use cap::CompactVec.",
+    "H405 replaced panicking arena text growth for lock and ledger encoding with one measured, fallible arena allocation. Artifact paths use fixed storage and try_put_str. Existing cap::CompactVec rows and blaze-tool-env signatures remain intact. Static review only. Replaced is_ok_and and is_some_and in generation handling for Stage-0."
   ]
 }

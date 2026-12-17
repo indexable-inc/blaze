@@ -583,7 +583,7 @@ fn dedup_by_first_min<K: Copy + Eq>(sorted: &mut [(K, u64)]) -> usize {
 #[cfg(test)]
 pub fn run_live_cpu_probe(plan: &[ProbeKind]) -> blaze_own::cap::Vec<ProbeMeasurement>
 using alloc: blaze_own::Alloc<'_> {
-    use blaze_own::cap::Vec;
+    use blaze_own::{DropWith, LinearGuard, cap::Vec};
     use core::hint::black_box;
     use std::time::Instant;
 
@@ -604,18 +604,18 @@ using alloc: blaze_own::Alloc<'_> {
 
     // Allocate one reusable u64 buffer backing both pointer-chasing and bandwidth sweeps.
     let buf_words = ((max_ws / 8) as usize).max(2048);
-    let mut buf = Vec::<u64>::with_capacity(buf_words);
+    let mut buf = LinearGuard::new(Vec::<u64>::with_capacity(buf_words), |v| v.drop_with(alloc));
     for i in 0..buf_words {
         buf.push(i as u64);
     }
 
     // Separate small scratch buffer for bank-stride simulation.
-    let mut small_buf = Vec::<u32>::with_capacity(4096);
+    let mut small_buf = LinearGuard::new(Vec::<u32>::with_capacity(4096), |v| v.drop_with(alloc));
     for i in 0..4096u32 {
         small_buf.push(i);
     }
 
-    let mut out = Vec::with_capacity(plan.len());
+    let mut out = LinearGuard::new(Vec::with_capacity(plan.len()), |v| v.drop_with(alloc));
 
     for &kind in plan {
         match kind {
@@ -627,7 +627,7 @@ using alloc: blaze_own::Alloc<'_> {
                 let nodes = (words / LINE_WORDS).max(2);
 
                 // Sattolo random single-cycle permutation over `0..nodes`.
-                let mut order = Vec::<usize>::with_capacity(nodes);
+                let mut order = LinearGuard::new(Vec::<usize>::with_capacity(nodes), |v| v.drop_with(alloc));
                 for idx in 0..nodes {
                     order.push(idx);
                 }
@@ -645,7 +645,7 @@ using alloc: blaze_own::Alloc<'_> {
                     buf[from] = to as u64;
                 }
 
-                order.free();
+                drop(order);
 
                 // Warm up once, then take the best of two 8x-unrolled pointer chases to filter
                 // single-trial OS preemption jitter.
@@ -763,7 +763,5 @@ using alloc: blaze_own::Alloc<'_> {
         }
     }
 
-    small_buf.free();
-    buf.free();
-    out
+    LinearGuard::dismiss(out)
 }
