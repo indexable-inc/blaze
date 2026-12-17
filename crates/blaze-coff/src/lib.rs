@@ -399,6 +399,11 @@ impl<'a> VerifiedCoff<'a> {
         let sym_count = u32_at(bytes, 12)?;
         let opt_hdr_size = u16_at(bytes, 16)?;
         let characteristics = u16_at(bytes, 18)?;
+        // IMAGE_FILE_EXECUTABLE_IMAGE marks a linked image. Its section
+        // addresses and raw data follow PE rules, not object-file rules.
+        if characteristics & 0x0002 != 0 {
+            return Err(CoffError::Malformed { what: "executable image passed to COFF object reader", at: 18 });
+        }
 
         let section_table_offset = COFF_HEADER_LEN
             .checked_add(usize::from(opt_hdr_size))
@@ -441,9 +446,16 @@ impl<'a> VerifiedCoff<'a> {
         };
 
         let strtab = checked_range(bytes, strtab_offset, strtab_len, at32(strtab_offset))?;
-        // Every offset through the final NUL has a terminator. Avoid rescanning
-        // a shared long suffix once per symbol and section during verification.
-        let terminated = strtab.iter().rposition(|&b| b == 0).map_or(0, |i| i + 1);
+        let symbols_end = strtab_offset + strtab_len;
+        let overlaps_symbols = |start: usize, end: usize| {
+            sym_ptr != 0 && sym_table_offset < symbols_end && start < symbols_end && sym_table_offset < end
+        };
+        // Even an unreferenced last string must be complete. A final NUL
+        // proves termination for every in-range offset without scanning.
+        if strtab.len() > 4 && strtab.last() != Some(&0) {
+            return Err(CoffError::Malformed { what: "unterminated COFF string table", at: at32(strtab_offset) });
+        }
+        let terminated = strtab.len();
 
         // Walk symbol table once: validate names, section numbers, aux counts, and mark primary indices.
         // Small objects use the same storage as a direct primary-slot bitmap.
@@ -488,7 +500,7 @@ impl<'a> VerifiedCoff<'a> {
         }
 
         // Walk every section header and verify names, raw data bounds, alignment, and relocations.
-        let mut remaining_relocs = bytes.len() / COFF_RELOC_LEN;
+        let mut remaining_relocs = (bytes.len() - headers_end) / COFF_RELOC_LEN;
         // Keep two proven starts for repeated, alternating and ascending targets.
         // Slot zero is primary whenever the table is nonempty.
         let mut last_primary = 0usize;
@@ -504,6 +516,26 @@ impl<'a> VerifiedCoff<'a> {
             let num_relocs_u16 = u16_at(bytes, sh_at + 32)?;
             let scn_chars = u32_at(bytes, sh_at + 36)?;
 
+            // Legacy line-number records occupy six bytes each. We don't
+            // expose their contents, but the advertised table must exist.
+            let lines = usize::from(u16_at(bytes, sh_at + 34)?);
+            let line_range = if lines != 0 {
+                let field = at32(sh_at + 28);
+                let offset = u32_to_usize(u32_at(bytes, sh_at + 28)?)
+                    .ok_or(CoffError::Truncated { at: field })?;
+                if offset < headers_end {
+                    return Err(CoffError::Malformed { what: "missing line-number table or overlaps headers", at: field });
+                }
+                let len = lines.checked_mul(6).ok_or(CoffError::Truncated { at: at32(sh_at + 34) })?;
+                checked_range(bytes, offset, len, field)?;
+                if overlaps_symbols(offset, offset + len) {
+                    return Err(CoffError::Malformed { what: "line numbers overlap symbol or string table", at: field });
+                }
+                Some(offset..offset + len)
+            } else {
+                None
+            };
+
             // Alignment field (bits 20..23): 0 = default, 1..=14 = 2^(n-1), 15 = invalid.
             let align_nibble = (scn_chars & IMAGE_SCN_ALIGN_MASK) >> 20;
             if align_nibble > 14 {
@@ -514,14 +546,25 @@ impl<'a> VerifiedCoff<'a> {
             if !is_bss && size_of_raw != 0 && ptr_to_raw == 0 {
                 return Err(CoffError::Malformed { what: "missing raw section data", at: at32(sh_at + 20) });
             }
-            if !is_bss && ptr_to_raw != 0 {
+            let raw_range = if !is_bss && ptr_to_raw != 0 {
                 let raw_off = u32_to_usize(ptr_to_raw).ok_or(CoffError::Truncated { at: at32(sh_at + 20) })?;
                 let raw_len = u32_to_usize(size_of_raw).ok_or(CoffError::Truncated { at: at32(sh_at + 16) })?;
                 if raw_len != 0 && raw_off < headers_end {
                     return Err(CoffError::Malformed { what: "section data overlaps headers", at: at32(sh_at + 20) });
                 }
                 checked_range(bytes, raw_off, raw_len, at32(sh_at + 20))?;
-            }
+                if raw_len != 0 && overlaps_symbols(raw_off, raw_off + raw_len) {
+                    return Err(CoffError::Malformed { what: "section data overlaps symbol or string table", at: at32(sh_at + 20) });
+                }
+                if let Some(lines) = &line_range {
+                    if raw_len != 0 && raw_off < lines.end && lines.start < raw_off + raw_len {
+                        return Err(CoffError::Malformed { what: "line numbers overlap section data", at: at32(sh_at + 28) });
+                    }
+                }
+                (raw_len != 0).then_some(raw_off..raw_off + raw_len)
+            } else {
+                None
+            };
 
             // Extended relocation count (`IMAGE_SCN_LNK_NRELOC_OVFL`) handling.
             let has_ovfl = (scn_chars & IMAGE_SCN_LNK_NRELOC_OVFL) != 0;
@@ -529,7 +572,7 @@ impl<'a> VerifiedCoff<'a> {
             if num_relocs_u16 != 0 && base_off < headers_end {
                 return Err(CoffError::Malformed { what: "missing relocation table or overlaps headers", at: at32(sh_at + 24) });
             }
-            let (reloc_off, reloc_count) = if has_ovfl {
+            let (reloc_off, reloc_count_usize, table_entries) = if has_ovfl {
                 if num_relocs_u16 != 0xFFFF {
                     return Err(CoffError::Malformed {
                         what: "IMAGE_SCN_LNK_NRELOC_OVFL set without NumberOfRelocations == 0xFFFF",
@@ -552,25 +595,35 @@ impl<'a> VerifiedCoff<'a> {
                     });
                 }
                 let total_usize = u32_to_usize(total_entries).ok_or(CoffError::Truncated { at: at32(base_off) })?;
-                let total_bytes = total_usize
-                    .checked_mul(COFF_RELOC_LEN)
-                    .ok_or(CoffError::Truncated { at: at32(base_off) })?;
-                checked_range(bytes, base_off, total_bytes, at32(base_off))?;
-                (base_off + COFF_RELOC_LEN, total_entries - 1)
-            } else if num_relocs_u16 > 0 {
-                let total_bytes = usize::from(num_relocs_u16)
-                    .checked_mul(COFF_RELOC_LEN)
-                    .ok_or(CoffError::Truncated { at: at32(sh_at + 32) })?;
-                checked_range(bytes, base_off, total_bytes, at32(sh_at + 24))?;
-                (base_off, u32::from(num_relocs_u16))
+                (base_off + COFF_RELOC_LEN, total_usize - 1, total_usize)
             } else {
-                (0, 0)
+                let count = usize::from(num_relocs_u16);
+                (base_off, count, count)
             };
 
-            let reloc_count_usize = u32_to_usize(reloc_count).ok_or(CoffError::Truncated { at: at32(sh_at + 32) })?;
+            if table_entries != 0 {
+                // Include the overflow sentinel in both overlap and work bounds.
+                let field = if has_ovfl { at32(base_off) } else { at32(sh_at + 24) };
+                let len = table_entries.checked_mul(COFF_RELOC_LEN).ok_or(CoffError::Truncated { at: field })?;
+                checked_range(bytes, base_off, len, field)?;
+                let end = base_off + len;
+                if overlaps_symbols(base_off, end) {
+                    return Err(CoffError::Malformed { what: "relocations overlap symbol or string table", at: at32(sh_at + 24) });
+                }
+                if let Some(lines) = line_range {
+                    if base_off < lines.end && lines.start < end {
+                        return Err(CoffError::Malformed { what: "line numbers overlap relocations", at: at32(sh_at + 28) });
+                    }
+                }
+                if let Some(raw) = raw_range {
+                    if base_off < raw.end && raw.start < end {
+                        return Err(CoffError::Malformed { what: "relocations overlap section data", at: at32(sh_at + 24) });
+                    }
+                }
+            }
             // Aliasing the same table across many section headers must not
             // multiply verification work beyond the total number of records.
-            remaining_relocs = remaining_relocs.checked_sub(reloc_count_usize)
+            remaining_relocs = remaining_relocs.checked_sub(table_entries)
                 .ok_or(CoffError::Malformed { what: "overlapping relocation tables", at: at32(sh_at + 24) })?;
             let section_content_len = if is_bss || ptr_to_raw == 0 { 0 } else { size_of_raw };
             for r_i in 0..reloc_count_usize {
@@ -1866,13 +1919,6 @@ mod tests {
 
     use super::*;
 
-    fn ok<T, E>(r: Result<T, E>, _msg: &'static str) -> T {
-        match r {
-            Ok(v) => v,
-            Err(_) => panic!("unexpected Err"),
-        }
-    }
-
     fn push_u16(out: &mut Vec<u8>, v: u16) using alloc: Alloc<'_> {
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -1897,7 +1943,7 @@ mod tests {
         push_u32(out, offset);
     }
 
-    fn write_ar_member(out: &mut Vec<u8>, name: &[u8], payload: &[u8]) using alloc: Alloc<'_> {
+    fn write_ar_member(out: &mut Vec<u8>, name: &[u8], payload: &[u8]) -> Result<(), &'static str> using alloc: Alloc<'_> {
         let mut hdr = [b' '; 60];
         let n = if name.len() < 16 { name.len() } else { 16 };
         hdr[..n].copy_from_slice(&name[..n]);
@@ -1910,8 +1956,8 @@ mod tests {
         } else {
             let mut rev = [0u8; 10];
             while len > 0 {
-                let d = u8::try_from(len % 10).unwrap();
-                rev[idx] = b'0' + d;
+                let d = u8::try_from(len % 10).map_err(|_| "fixture field overflow")?;
+                *rev.get_mut(idx).ok_or("archive size exceeds ten digits")? = b'0' + d;
                 idx += 1;
                 len /= 10;
             }
@@ -1927,9 +1973,10 @@ mod tests {
         if (payload.len() & 1) != 0 {
             out.push(b'\n');
         }
+        Ok(())
     }
 
-    fn build_amd64_coff<'a>() -> LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a> using alloc: Alloc<'a> {
+    fn build_amd64_coff<'a>() -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a>, &'static str> using alloc: Alloc<'a> {
         // Section 0: long name "/4" -> ".text$very_long_section_name", 64 bytes of code, 10 relocs.
         // Section 1: ".rdata", 16 bytes, 0 relocs.
         // Symbols:
@@ -1941,11 +1988,11 @@ mod tests {
         //   5: aux record for sym 4
         let mut strtab = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
         push_u32(&mut strtab, 0); // patched with final length
-        let sec_name_off = u32::try_from(strtab.len()).unwrap();
+        let sec_name_off = u32::try_from(strtab.len()).map_err(|_| "fixture field overflow")?;
         strtab.extend_from_slice(b".text$very_long_section_name\0");
-        let sym_name_off = u32::try_from(strtab.len()).unwrap();
+        let sym_name_off = u32::try_from(strtab.len()).map_err(|_| "fixture field overflow")?;
         strtab.extend_from_slice(b"very_long_external_symbol_name\0");
-        let strtab_len = u32::try_from(strtab.len()).unwrap();
+        let strtab_len = u32::try_from(strtab.len()).map_err(|_| "fixture field overflow")?;
         strtab[0..4].copy_from_slice(&strtab_len.to_le_bytes());
 
         let mut text_data = [0u8; 64];
@@ -1979,7 +2026,7 @@ mod tests {
         push_u16(&mut out, IMAGE_FILE_MACHINE_AMD64);
         push_u16(&mut out, 2);
         push_u32(&mut out, 0);
-        push_u32(&mut out, u32::try_from(sym_off).unwrap());
+        push_u32(&mut out, u32::try_from(sym_off).map_err(|_| "fixture field overflow")?);
         push_u32(&mut out, sym_count);
         push_u16(&mut out, 0);
         push_u16(&mut out, 0);
@@ -1989,11 +2036,11 @@ mod tests {
         push_name8(&mut out, b"/4");
         push_u32(&mut out, 0);
         push_u32(&mut out, 0);
-        push_u32(&mut out, u32::try_from(text_data.len()).unwrap());
-        push_u32(&mut out, u32::try_from(text_off).unwrap());
-        push_u32(&mut out, u32::try_from(reloc_off).unwrap());
+        push_u32(&mut out, u32::try_from(text_data.len()).map_err(|_| "fixture field overflow")?);
+        push_u32(&mut out, u32::try_from(text_off).map_err(|_| "fixture field overflow")?);
+        push_u32(&mut out, u32::try_from(reloc_off).map_err(|_| "fixture field overflow")?);
         push_u32(&mut out, 0);
-        push_u16(&mut out, u16::try_from(relocs.len()).unwrap());
+        push_u16(&mut out, u16::try_from(relocs.len()).map_err(|_| "fixture field overflow")?);
         push_u16(&mut out, 0);
         // align 16 bytes -> nibble 5 (2^(5-1) = 16)
         push_u32(
@@ -2005,8 +2052,8 @@ mod tests {
         push_name8(&mut out, b".rdata");
         push_u32(&mut out, 0);
         push_u32(&mut out, 0);
-        push_u32(&mut out, u32::try_from(rdata.len()).unwrap());
-        push_u32(&mut out, u32::try_from(rdata_off).unwrap());
+        push_u32(&mut out, u32::try_from(rdata.len()).map_err(|_| "fixture field overflow")?);
+        push_u32(&mut out, u32::try_from(rdata_off).map_err(|_| "fixture field overflow")?);
         push_u32(&mut out, 0);
         push_u32(&mut out, 0);
         push_u16(&mut out, 0);
@@ -2070,10 +2117,10 @@ mod tests {
 
         // String table
         out.extend_from_slice(&strtab);
-        out
+        Ok(out)
     }
 
-    fn build_arm64_coff<'a>() -> LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a> using alloc: Alloc<'a> {
+    fn build_arm64_coff<'a>() -> Result<LinearGuard<Vec<u8>, impl FnOnce(Vec<u8>) + 'a>, &'static str> using alloc: Alloc<'a> {
         // Section 0: ".text", 48 bytes with AArch64 instructions + data slots.
         //   0: BL #0        (0x9400_0000) -> BRANCH26
         //   4: ADRP x0, #0  (0x9000_0000) -> PAGEBASE_REL21
@@ -2111,7 +2158,7 @@ mod tests {
         push_u16(&mut out, IMAGE_FILE_MACHINE_ARM64);
         push_u16(&mut out, 1);
         push_u32(&mut out, 0);
-        push_u32(&mut out, u32::try_from(sym_off).unwrap());
+        push_u32(&mut out, u32::try_from(sym_off).map_err(|_| "fixture field overflow")?);
         push_u32(&mut out, 1);
         push_u16(&mut out, 0);
         push_u16(&mut out, 0);
@@ -2119,11 +2166,11 @@ mod tests {
         push_name8(&mut out, b".text");
         push_u32(&mut out, 0);
         push_u32(&mut out, 0);
-        push_u32(&mut out, u32::try_from(text.len()).unwrap());
-        push_u32(&mut out, u32::try_from(text_off).unwrap());
-        push_u32(&mut out, u32::try_from(reloc_off).unwrap());
+        push_u32(&mut out, u32::try_from(text.len()).map_err(|_| "fixture field overflow")?);
+        push_u32(&mut out, u32::try_from(text_off).map_err(|_| "fixture field overflow")?);
+        push_u32(&mut out, u32::try_from(reloc_off).map_err(|_| "fixture field overflow")?);
         push_u32(&mut out, 0);
-        push_u16(&mut out, u16::try_from(relocs.len()).unwrap());
+        push_u16(&mut out, u16::try_from(relocs.len()).map_err(|_| "fixture field overflow")?);
         push_u16(&mut out, 0);
         push_u32(&mut out, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | (3 << 20));
 
@@ -2144,28 +2191,28 @@ mod tests {
 
         // Minimal 4-byte empty string table
         push_u32(&mut out, 4);
-        out
+        Ok(out)
     }
 
     #[test]
-    fn coff_amd64_roundtrip_and_relocations() {
+    fn coff_amd64_roundtrip_and_relocations() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         with alloc = alloc {
-            let obj = build_amd64_coff();
-            let coff = ok(VerifiedCoff::verify(&obj), "valid AMD64 COFF");
+            let obj = build_amd64_coff()?;
+            let coff = VerifiedCoff::verify(&obj).map_err(|_| "valid AMD64 COFF")?;
             assert!(coff.machine() == CoffMachine::Amd64);
             assert!(coff.section_count() == 2);
             assert!(coff.symbol_count() == 6);
 
-            let sec0 = coff.section(0).expect("section 0");
+            let sec0 = coff.section(0).ok_or("section 0")?;
             assert!(sec0.name == b".text$very_long_section_name");
             assert!(sec0.align_log2 == 4);
             assert!(sec0.is_comdat());
             assert!(sec0.reloc_count == 10);
 
-            let sec1 = coff.section(1).expect("section 1");
+            let sec1 = coff.section(1).ok_or("section 1")?;
             assert!(sec1.name == b".rdata");
             assert!(sec1.raw_data.len() == 16);
 
@@ -2178,7 +2225,7 @@ mod tests {
                     assert!(s.section == CoffSectionNumber::Undefined);
                 } else if s.index == 2 {
                     let mut aux = coff.aux_records(&s);
-                    let a0 = aux.next().expect("section def aux");
+                    let a0 = aux.next().ok_or("section def aux")?;
                     assert!(
                         a0 == CoffAuxRecord::SectionDef(CoffAuxSectionDef {
                             length: 64,
@@ -2192,7 +2239,7 @@ mod tests {
                     assert!(aux.next().is_none());
                 } else if s.index == 4 {
                     let mut aux = coff.aux_records(&s);
-                    let a0 = aux.next().expect("weak ext aux");
+                    let a0 = aux.next().ok_or("weak ext aux")?;
                     assert!(
                         a0 == CoffAuxRecord::WeakExternal(CoffAuxWeakExternal {
                             tag_index: 1,
@@ -2217,9 +2264,9 @@ mod tests {
                 section_index: 2,
                 section_offset: 0x340,
             };
-            for r in coff.section_relocs(0).expect("relocs") {
+            for r in coff.section_relocs(0).ok_or("relocs")? {
                 let place_va = text_va + u64::from(r.virtual_address);
-                ok(apply_relocation(&mut buf, r, place_va, target), "apply amd64 reloc");
+                apply_relocation(&mut buf, r, place_va, target).map_err(|_| "apply amd64 reloc")?;
             }
             // REL32 at 0 with in-place addend +4: target(0x2340) - (0x1000 + 4) + 4 = 0x1340
             assert!(i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) == 0x1340);
@@ -2246,6 +2293,7 @@ mod tests {
             assert!(u16::from_le_bytes([buf[44], buf[45]]) == 2);
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
@@ -2268,7 +2316,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_addends_produce_checked_unsigned_offsets() {
+    fn signed_addends_produce_checked_unsigned_offsets() -> Result<(), &'static str> {
         let target = RelocTarget { va: 8, image_base: 4, section_index: 1, section_offset: 6 };
         for (kind, expected) in [
             (CoffRelocKind::Addr32, 4u32),
@@ -2277,7 +2325,7 @@ mod tests {
         ] {
             let reloc = CoffReloc { virtual_address: 0, symbol_index: 0, kind };
             let mut bytes = (-4i32).to_le_bytes();
-            ok(apply_relocation(&mut bytes, reloc, 0, target), "negative addend");
+            apply_relocation(&mut bytes, reloc, 0, target).map_err(|_| "negative addend")?;
             assert!(u32::from_le_bytes(bytes) == expected);
 
             let mut underflow = (-9i32).to_le_bytes();
@@ -2288,11 +2336,12 @@ mod tests {
         let rva = CoffReloc { virtual_address: 0, symbol_index: 0, kind: CoffRelocKind::Addr32Nb };
         let mut bytes = 1i32.to_le_bytes();
         let below_base = RelocTarget { va: 3, ..target };
-        ok(apply_relocation(&mut bytes, rva, 0, below_base), "addend reaches image base");
+        apply_relocation(&mut bytes, rva, 0, below_base).map_err(|_| "addend reaches image base")?;
         assert!(bytes == [0; 4]);
         let above_range = RelocTarget { va: target.image_base + u64::from(u32::MAX), ..target };
         bytes = 1i32.to_le_bytes();
         assert!(apply_relocation(&mut bytes, rva, 0, above_range) == Err(CoffError::RelocOverflow { at: 0 }));
+        Ok(())
     }
 
     #[test]
@@ -2335,17 +2384,17 @@ mod tests {
     }
 
     #[test]
-    fn coff_arm64_roundtrip_and_relocations() {
+    fn coff_arm64_roundtrip_and_relocations() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         with alloc = alloc {
-            let obj = build_arm64_coff();
-            let coff = ok(VerifiedCoff::verify(&obj), "valid ARM64 COFF");
+            let obj = build_arm64_coff()?;
+            let coff = VerifiedCoff::verify(&obj).map_err(|_| "valid ARM64 COFF")?;
             assert!(coff.machine() == CoffMachine::Arm64);
             assert!(coff.section_count() == 1);
 
-            let sec0 = coff.section(0).expect("section 0");
+            let sec0 = coff.section(0).ok_or("section 0")?;
             assert!(sec0.name == b".text");
             assert!(sec0.reloc_count == 9);
 
@@ -2360,9 +2409,9 @@ mod tests {
                 section_index: 3,
                 section_offset: 0x180,
             };
-            for r in coff.section_relocs(0).expect("relocs") {
+            for r in coff.section_relocs(0).ok_or("relocs")? {
                 let place_va = text_va + u64::from(r.virtual_address);
-                ok(apply_relocation(&mut buf, r, place_va, target), "apply arm64 reloc");
+                apply_relocation(&mut buf, r, place_va, target).map_err(|_| "apply arm64 reloc")?;
             }
 
             // BRANCH26 at 0: disp = 0x4180 - 0x1000 = 0x3180 -> imm26 = 0x3180 >> 2 = 0xC60
@@ -2399,6 +2448,96 @@ mod tests {
             assert!(u16::from_le_bytes([buf[40], buf[41]]) == 3);
         }
         counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn coff_rejects_image_headers_and_unbacked_counts() {
+        const END: usize = COFF_HEADER_LEN + COFF_SECTION_HEADER_LEN;
+        let mut bytes = [0u8; END + COFF_RELOC_LEN];
+        bytes[..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[2] = 1;
+        assert!(VerifiedCoff::verify(&bytes).is_ok());
+        for (field, value) in [(2usize, 0xfeffu16), (16, u16::MAX), (18, 2), (54, 1)] {
+            let mut bad = bytes;
+            bad[field..field + 2].copy_from_slice(&value.to_le_bytes());
+            assert!(VerifiedCoff::verify(&bad).is_err());
+        }
+
+        bytes[44..48].copy_from_slice(&at32(END).to_le_bytes());
+        bytes[52] = 1;
+        assert!(VerifiedCoff::verify(&bytes).is_ok());
+        let mut lines = bytes;
+        lines[48..52].copy_from_slice(&at32(END).to_le_bytes());
+        lines[54] = 1;
+        assert!(VerifiedCoff::verify(&lines).is_err());
+        lines[52] = 0;
+        assert!(VerifiedCoff::verify(&lines).is_ok());
+        lines[36] = 1;
+        lines[40..44].copy_from_slice(&at32(END + 5).to_le_bytes());
+        assert!(VerifiedCoff::verify(&lines).is_err());
+        lines[40..44].copy_from_slice(&at32(END + 6).to_le_bytes());
+        assert!(VerifiedCoff::verify(&lines).is_ok());
+        let mut overlap = bytes;
+        overlap[36..40].copy_from_slice(&at32(COFF_RELOC_LEN).to_le_bytes());
+        overlap[40..44].copy_from_slice(&at32(END).to_le_bytes());
+        assert!(VerifiedCoff::verify(&overlap).is_err());
+
+        bytes[52..54].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(VerifiedCoff::verify(&bytes).is_err());
+        bytes[56..60].copy_from_slice(&IMAGE_SCN_LNK_NRELOC_OVFL.to_le_bytes());
+        bytes[END..END + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for end in END..=bytes.len() {
+            assert!(VerifiedCoff::verify(&bytes[..end]).is_err());
+        }
+    }
+
+    #[test]
+    fn coff_rejects_unbacked_symbols_aux_and_strings() {
+        const SYM: usize = COFF_HEADER_LEN + COFF_SECTION_HEADER_LEN;
+        const STR: usize = SYM + COFF_SYMBOL_LEN;
+        let mut bytes = [0u8; STR + 6];
+        bytes[..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        bytes[2] = 1;
+        bytes[8..12].copy_from_slice(&at32(SYM).to_le_bytes());
+        bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[SYM] = b'x';
+        bytes[SYM + 16] = IMAGE_SYM_CLASS_EXTERNAL;
+        bytes[STR] = 6;
+        bytes[STR + 4] = b'y';
+        assert!(VerifiedCoff::verify(&bytes).is_err());
+        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(VerifiedCoff::verify(&bytes).is_ok());
+        let mut lines = bytes;
+        lines[48..52].copy_from_slice(&at32(SYM).to_le_bytes());
+        lines[54] = 1;
+        assert!(VerifiedCoff::verify(&lines).is_err());
+        // The first ten symbol bytes also decode as an ABSOLUTE record.
+        let mut overlap = bytes;
+        overlap[44..48].copy_from_slice(&at32(SYM).to_le_bytes());
+        overlap[52] = 1;
+        assert!(VerifiedCoff::verify(&overlap).is_err());
+        let mut raw = bytes;
+        raw[36] = 1;
+        raw[40..44].copy_from_slice(&at32(STR + 4).to_le_bytes());
+        assert!(VerifiedCoff::verify(&raw).is_err());
+
+        bytes[SYM + 17] = u8::MAX;
+        assert!(VerifiedCoff::verify(&bytes).is_err());
+        bytes[SYM + 17] = 0;
+        bytes[STR + 5] = b'z';
+        assert!(VerifiedCoff::verify(&bytes).is_err());
+        bytes[STR + 5] = 0;
+        for len in [0u32, 3, u32::MAX] {
+            bytes[STR..STR + 4].copy_from_slice(&len.to_le_bytes());
+            assert!(VerifiedCoff::verify(&bytes).is_err());
+        }
+        bytes[STR..STR + 4].copy_from_slice(&6u32.to_le_bytes());
+        bytes[SYM] = 0;
+        for offset in [3u32, 6, u32::MAX] {
+            bytes[SYM + 4..SYM + 8].copy_from_slice(&offset.to_le_bytes());
+            assert!(VerifiedCoff::verify(&bytes).is_err());
+        }
     }
 
     #[test]
@@ -2418,39 +2557,41 @@ mod tests {
     }
 
     #[test]
-    fn coff_absolute_padding_and_default_alignment() {
+    fn coff_absolute_padding_and_default_alignment() -> Result<(), &'static str> {
         const RELOCS: usize = COFF_HEADER_LEN + COFF_SECTION_HEADER_LEN;
         let mut bytes = [0u8; RELOCS + COFF_RELOC_LEN];
         bytes[..2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
         bytes[2] = 1;
         bytes[44..48].copy_from_slice(&at32(RELOCS).to_le_bytes());
         bytes[52] = 1;
-        let obj = ok(VerifiedCoff::verify(&bytes), "ABSOLUTE without symbols");
-        assert!(obj.section(0).expect("section").align_log2 == 4);
+        let obj = VerifiedCoff::verify(&bytes).map_err(|_| "ABSOLUTE without symbols")?;
+        assert!(obj.section(0).ok_or("section")?.align_log2 == 4);
         bytes[56] = 8;
-        let unpadded = ok(VerifiedCoff::verify(&bytes), "NO_PAD");
-        assert!(unpadded.section(0).expect("section").align_log2 == 0);
+        let unpadded = VerifiedCoff::verify(&bytes).map_err(|_| "NO_PAD")?;
+        assert!(unpadded.section(0).ok_or("section")?.align_log2 == 0);
         bytes[RELOCS + 8..].copy_from_slice(&IMAGE_REL_AMD64_REL32.to_le_bytes());
         assert!(matches!(VerifiedCoff::verify(&bytes), Err(CoffError::Malformed { .. })));
+        Ok(())
     }
 
     #[test]
-    fn coff_tables_and_data_cannot_start_in_headers() {
+    fn coff_tables_and_data_cannot_start_in_headers() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         with alloc = alloc {
             for field in [8usize, COFF_HEADER_LEN + 20, COFF_HEADER_LEN + 24] {
-                let mut obj = build_arm64_coff();
+                let mut obj = build_arm64_coff()?;
                 obj[field..field + 4].copy_from_slice(&1u32.to_le_bytes());
                 assert!(matches!(VerifiedCoff::verify(&obj), Err(CoffError::Malformed { at, .. }) if at == at32(field)));
             }
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn coff_extended_reloc_count_overflow() {
+    fn coff_extended_reloc_count_overflow() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
@@ -2466,7 +2607,7 @@ mod tests {
             push_u16(&mut out, IMAGE_FILE_MACHINE_AMD64);
             push_u16(&mut out, 1);
             push_u32(&mut out, 0);
-            push_u32(&mut out, u32::try_from(sym_off).unwrap());
+            push_u32(&mut out, u32::try_from(sym_off).map_err(|_| "fixture field overflow")?);
             push_u32(&mut out, 1);
             push_u16(&mut out, 0);
             push_u16(&mut out, 0);
@@ -2475,8 +2616,8 @@ mod tests {
             push_u32(&mut out, 0);
             push_u32(&mut out, 0);
             push_u32(&mut out, 16);
-            push_u32(&mut out, u32::try_from(text_off).unwrap());
-            push_u32(&mut out, u32::try_from(reloc_off).unwrap());
+            push_u32(&mut out, u32::try_from(text_off).map_err(|_| "fixture field overflow")?);
+            push_u32(&mut out, u32::try_from(reloc_off).map_err(|_| "fixture field overflow")?);
             push_u32(&mut out, 0);
             push_u16(&mut out, 0xFFFF);
             push_u16(&mut out, 0);
@@ -2511,12 +2652,12 @@ mod tests {
             out.push(0);
             push_u32(&mut out, 4);
 
-            let coff = ok(VerifiedCoff::verify(&out), "valid extended reloc COFF");
-            let sec0 = coff.section(0).expect("section 0");
+            let coff = VerifiedCoff::verify(&out).map_err(|_| "valid extended reloc COFF")?;
+            let sec0 = coff.section(0).ok_or("section 0")?;
             assert!(sec0.reloc_count == u32::from(u16::MAX));
-            let mut iter = coff.section_relocs(0).expect("relocs");
-            let r0 = iter.next().expect("r0");
-            let r1 = iter.next().expect("r1");
+            let mut iter = coff.section_relocs(0).ok_or("relocs")?;
+            let r0 = iter.next().ok_or("r0")?;
+            let r1 = iter.next().ok_or("r1")?;
             assert!(r0.virtual_address == 0 && r0.kind == CoffRelocKind::Rel32);
             assert!(r1.virtual_address == 8 && r1.kind == CoffRelocKind::Addr64);
             assert!(iter.count() == total - 3);
@@ -2532,17 +2673,18 @@ mod tests {
             assert!(matches!(VerifiedCoff::verify(&out), Err(CoffError::Truncated { .. })));
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn short_import_consumes_exact_names() {
+    fn short_import_consumes_exact_names() -> Result<(), &'static str> {
         let mut bytes = [0u8; IMPORT_OBJECT_HDR_LEN + 6];
         bytes[2..4].copy_from_slice(&IMPORT_OBJECT_SIG2.to_le_bytes());
         bytes[6..8].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
         bytes[12..16].copy_from_slice(&6u32.to_le_bytes());
         bytes[18] = 4 << 2; // NameExportAs
         bytes[IMPORT_OBJECT_HDR_LEN..].copy_from_slice(b"s\0d\0e\0");
-        let import = ok(VerifiedShortImport::verify(&bytes), "explicit alias");
+        let import = VerifiedShortImport::verify(&bytes).map_err(|_| "explicit alias")?;
         assert!(import.resolved_export_name() == Some(&b"e"[..]));
         bytes[18] = 1 << 2; // Name takes only two strings.
         assert!(VerifiedShortImport::verify(&bytes).is_err());
@@ -2553,27 +2695,28 @@ mod tests {
         bytes[18] = 2 << 2; // NameNoPrefix cannot strip the entire name.
         bytes[IMPORT_OBJECT_HDR_LEN] = b'_';
         assert!(VerifiedShortImport::verify(&bytes[..IMPORT_OBJECT_HDR_LEN + 4]).is_err());
+        Ok(())
     }
 
     #[test]
-    fn archive_long_name_boundaries_and_padding() {
+    fn archive_long_name_boundaries_and_padding() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
         with alloc = alloc {
             let mut lib = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
             lib.extend_from_slice(AR_GLOBAL_HEADER);
-            write_ar_member(&mut lib, b"//", b"a/\nbb/\n");
+            write_ar_member(&mut lib, b"//", b"a/\nbb/\n")?;
             let member = lib.len();
             let pad = member - 1;
             assert!(VerifiedCoffLib::verify(&lib[..pad]).is_err());
             lib[pad] = 0;
             assert!(matches!(VerifiedCoffLib::verify(&lib), Err(CoffError::InvalidArchive { .. })));
             lib[pad] = b'\n';
-            let obj = build_amd64_coff();
-            write_ar_member(&mut lib, b"/3", &obj);
-            let archive = ok(VerifiedCoffLib::verify(&lib), "GNU long names");
-            assert!(archive.members().next().expect("member").name == b"bb");
+            let obj = build_amd64_coff()?;
+            write_ar_member(&mut lib, b"/3", &obj)?;
+            let archive = VerifiedCoffLib::verify(&lib).map_err(|_| "GNU long names")?;
+            assert!(archive.members().next().ok_or("member")?.name == b"bb");
             for digit in [b'4', b'5', b'6', b'7'] {
                 lib[member + 1] = digit;
                 assert!(matches!(VerifiedCoffLib::verify(&lib), Err(CoffError::InvalidArchive { .. })));
@@ -2586,10 +2729,11 @@ mod tests {
             assert!(matches!(VerifiedCoffLib::verify(&lib), Err(CoffError::InvalidArchive { .. })));
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn coff_short_import_and_lib_archive() {
+    fn coff_short_import_and_lib_archive() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
@@ -2602,13 +2746,13 @@ mod tests {
             push_u16(&mut imp1, IMPORT_OBJECT_VERSION);
             push_u16(&mut imp1, IMAGE_FILE_MACHINE_AMD64);
             push_u32(&mut imp1, 0);
-            push_u32(&mut imp1, u32::try_from(payload1.len()).unwrap());
+            push_u32(&mut imp1, u32::try_from(payload1.len()).map_err(|_| "fixture field overflow")?);
             push_u16(&mut imp1, 42); // hint
             // type = Code (0), name_type = Name (1) => (1 << 2) | 0 = 4
             push_u16(&mut imp1, 4);
             imp1.extend_from_slice(payload1);
 
-            let parsed1 = ok(VerifiedShortImport::verify(&imp1), "short import 1");
+            let parsed1 = VerifiedShortImport::verify(&imp1).map_err(|_| "short import 1")?;
             assert!(parsed1.machine() == CoffMachine::Amd64);
             assert!(parsed1.import_type() == ImportType::Code);
             assert!(parsed1.name_type() == ImportNameType::Name);
@@ -2625,47 +2769,48 @@ mod tests {
             push_u16(&mut imp2, IMPORT_OBJECT_VERSION);
             push_u16(&mut imp2, IMAGE_FILE_MACHINE_ARM64);
             push_u32(&mut imp2, 0);
-            push_u32(&mut imp2, u32::try_from(payload2.len()).unwrap());
+            push_u32(&mut imp2, u32::try_from(payload2.len()).map_err(|_| "fixture field overflow")?);
             push_u16(&mut imp2, 7);
             // type = Data (1), name_type = NameUndecorate (3) => (3 << 2) | 1 = 13
             push_u16(&mut imp2, 13);
             imp2.extend_from_slice(payload2);
 
-            let parsed2 = ok(VerifiedShortImport::verify(&imp2), "short import 2");
+            let parsed2 = VerifiedShortImport::verify(&imp2).map_err(|_| "short import 2")?;
             assert!(parsed2.machine() == CoffMachine::Arm64);
             assert!(parsed2.import_type() == ImportType::Data);
             assert!(parsed2.resolved_export_name() == Some(&b"foo"[..]));
 
             // Wrap both + an AMD64 COFF object inside a Windows `.lib` archive with dual `/` index + NUL `//` table.
-            let obj = build_amd64_coff();
+            let obj = build_amd64_coff()?;
             let mut lib = LinearGuard::new(Vec::<u8>::new(), move |bytes| bytes.drop_with(alloc));
             lib.extend_from_slice(AR_GLOBAL_HEADER);
-            write_ar_member(&mut lib, b"/", b"\0\0\0\0");
-            write_ar_member(&mut lib, b"/", b"\0\0\0\0");
-            write_ar_member(&mut lib, b"//", b"kernel32_exit_process_import.obj\0");
-            write_ar_member(&mut lib, b"/0", &imp1);
-            write_ar_member(&mut lib, b"ucrt.obj/", &imp2);
-            write_ar_member(&mut lib, b"main.obj/", &obj);
+            write_ar_member(&mut lib, b"/", b"\0\0\0\0")?;
+            write_ar_member(&mut lib, b"/", b"\0\0\0\0")?;
+            write_ar_member(&mut lib, b"//", b"kernel32_exit_process_import.obj\0")?;
+            write_ar_member(&mut lib, b"/0", &imp1)?;
+            write_ar_member(&mut lib, b"ucrt.obj/", &imp2)?;
+            write_ar_member(&mut lib, b"main.obj/", &obj)?;
 
-            let verified_lib = ok(VerifiedCoffLib::verify(&lib), "valid .lib archive");
+            let verified_lib = VerifiedCoffLib::verify(&lib).map_err(|_| "valid .lib archive")?;
             assert!(verified_lib.member_count() == 3);
             let mut members = verified_lib.members();
-            let e0 = members.next().expect("e0");
+            let e0 = members.next().ok_or("e0")?;
             assert!(e0.name == b"kernel32_exit_process_import.obj");
             assert!(matches!(e0.member, CoffArchiveMember::ShortImport(_)));
-            let e1 = members.next().expect("e1");
+            let e1 = members.next().ok_or("e1")?;
             assert!(e1.name == b"ucrt.obj");
             assert!(matches!(e1.member, CoffArchiveMember::ShortImport(_)));
-            let e2 = members.next().expect("e2");
+            let e2 = members.next().ok_or("e2")?;
             assert!(e2.name == b"main.obj");
             assert!(matches!(e2.member, CoffArchiveMember::Object(_)));
             assert!(members.next().is_none());
         }
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn coff_malformed_and_truncated_refusals() {
+    fn coff_malformed_and_truncated_refusals() -> Result<(), &'static str> {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
@@ -2679,19 +2824,20 @@ mod tests {
             assert!(VerifiedCoff::verify(&bad_machine) == Err(CoffError::UnsupportedMachine { machine: 0x014C }));
 
             // Planted-bug control: truncate valid AMD64 COFF at every prefix boundary -> must fail
-            let valid = build_amd64_coff();
+            let valid = build_amd64_coff()?;
             assert!(VerifiedCoff::verify(&valid).is_ok());
-            assert!(VerifiedCoff::verify(&valid[..valid.len() - 1]).is_err());
-            assert!(VerifiedCoff::verify(&valid[..COFF_HEADER_LEN + 10]).is_err());
+            for end in 0..valid.len() {
+                assert!(VerifiedCoff::verify(&valid[..end]).is_err());
+            }
 
             // Planted-bug control: point a relocation to auxiliary symbol slot 3 -> must fail
-            let mut bad_reloc_sym = build_amd64_coff();
+            let mut bad_reloc_sym = build_amd64_coff()?;
             let reloc_sym_off = COFF_HEADER_LEN + 2 * COFF_SECTION_HEADER_LEN + 64 + 16 + 4;
             bad_reloc_sym[reloc_sym_off..reloc_sym_off + 4].copy_from_slice(&3u32.to_le_bytes());
             assert!(matches!(VerifiedCoff::verify(&bad_reloc_sym), Err(CoffError::Malformed { .. })));
 
             // Planted-bug control: invalid relocation type code -> UnsupportedReloc
-            let mut bad_reloc_type = build_amd64_coff();
+            let mut bad_reloc_type = build_amd64_coff()?;
             let reloc_type_off = COFF_HEADER_LEN + 2 * COFF_SECTION_HEADER_LEN + 64 + 16 + 8;
             bad_reloc_type[reloc_type_off..reloc_type_off + 2].copy_from_slice(&0x00FEu16.to_le_bytes());
             assert!(
@@ -2720,5 +2866,6 @@ mod tests {
             );
         }
         counting.assert_empty();
+        Ok(())
     }
 }

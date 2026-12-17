@@ -218,7 +218,8 @@ pub struct NestedCall {
 pub enum NestedEnd {
     /// Every bracket closed.
     Whole,
-    /// A bracket was unmatched, or the delimiter stack exceeded its budget.
+    /// A bracket was unmatched, a function header was left open, or the delimiter
+    /// stack exceeded its budget.
     /// Nothing of this scan is to be used.
     Unbalanced,
 }
@@ -2436,6 +2437,13 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                 }
                 continue;
             } else if is_close {
+                // A function without a body or terminating semicolon is incomplete
+                // even when its parameter list is balanced. Don't certify a scan
+                // that discarded its header (including any signature macros).
+                if s.kind == NestedKind::Fn {
+                    out.end = NestedEnd::Unbalanced;
+                    return out;
+                }
                 // Its block closes before it ends: not an item the parser accepts; dropped,
                 // and the closer is read as the block's.
                 skip = None;
@@ -5042,7 +5050,7 @@ pub fn call_input_may_emit_textual(input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn subexpression_braces_keep_statement_gates_until_the_semicolon() {
+    fn subexpression_braces_keep_statement_gates_until_the_semicolon() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let text = "fn f() {
             #[cfg(any())] let _ = { 0 } + { impl S { fn leaked() {} } 0 };
@@ -5054,15 +5062,20 @@ mod tests {
         let out = with alloc = heap.alloc() { super::scan(text) };
         assert_eq!(out.end, super::NestedEnd::Whole);
         assert_eq!(out.items.len(), 7);
-        let gate = |i: usize| out.blocks[usize::try_from(out.items[i].block).unwrap()].attrs.of(text);
+        let gate = |i: usize| -> Result<&str, &'static str> {
+            let item = out.items.get(i).ok_or("missing item")?;
+            let index = usize::try_from(item.block).map_err(|_| "block index overflow")?;
+            Ok(out.blocks.get(index).ok_or("missing block")?.attrs.of(text))
+        };
         assert_eq!(out.items[0].kind, super::NestedKind::Impl);
-        assert_eq!(gate(0), "#[cfg(any())]");
-        assert_eq!(gate(1), "#[cfg(b)]");
-        assert_eq!(gate(2), "#[cfg(c)]");
-        assert_eq!(gate(3), "#[cfg(d)]");
-        assert_eq!(gate(4), "#[cfg(e)]");
+        assert_eq!(gate(0)?, "#[cfg(any())]");
+        assert_eq!(gate(1)?, "#[cfg(b)]");
+        assert_eq!(gate(2)?, "#[cfg(c)]");
+        assert_eq!(gate(3)?, "#[cfg(d)]");
+        assert_eq!(gate(4)?, "#[cfg(e)]");
         assert_eq!(out.items[5].range.of(text), "struct S;");
-        assert_eq!(gate(6), "");
+        assert_eq!(gate(6)?, "");
+        Ok(())
     }
 
     #[test]
@@ -5149,6 +5162,45 @@ mod tests {
     }
 
     #[test]
+    fn nested_comptime_headers_preserve_generics_and_reject_missing_bodies() {
+        let heap = blaze_own::testing::heap();
+        let text = "fn outer() {
+            comptime fn Id<T, const N: usize = { 1 }>(U: type) -> type where T: Copy { U }
+            struct After;
+        }";
+        let out = with alloc = heap.alloc() { super::scan(text) };
+        assert_eq!(out.end, super::NestedEnd::Whole);
+        let mut items = out.items.iter().map(|item| item.range.of(text));
+        assert_eq!(items.next(), Some(
+            "comptime fn Id<T, const N: usize = { 1 }>(U: type) -> type where T: Copy { U }"
+        ));
+        assert_eq!(items.next(), Some("struct After;"));
+        assert_eq!(items.next(), None);
+
+        let broken = "fn outer() { comptime fn Missing(T: type) -> type }";
+        let out = with alloc = heap.alloc() { super::scan(broken) };
+        assert_eq!(out.end, super::NestedEnd::Unbalanced);
+        assert!(out.surface_by_text);
+    }
+
+    #[test]
+    fn balanced_groups_beyond_scan_budget_cannot_prove_an_empty_surface() {
+        let heap = blaze_own::testing::heap();
+        for depth in [super::MAX_SCAN_GROUPS, super::MAX_SCAN_GROUPS + 1] {
+            let mut text = "(".repeat(depth);
+            text.push_str(&")".repeat(depth));
+            let out = with alloc = heap.alloc() { super::scan(&text) };
+            if depth == super::MAX_SCAN_GROUPS {
+                assert_eq!(out.end, super::NestedEnd::Whole);
+                assert!(!out.surface_by_text);
+            } else {
+                assert_eq!(out.end, super::NestedEnd::Unbalanced);
+                assert!(out.surface_by_text);
+            }
+        }
+    }
+
+    #[test]
     fn braced_type_macros_belong_to_the_item_header() {
         let heap = blaze_own::testing::heap();
         let text = "fn f() {
@@ -5183,11 +5235,12 @@ mod tests {
     }
 
     #[test]
-    fn cfg_attr_keeps_the_newline_ending_a_predicate_comment() {
+    fn cfg_attr_keeps_the_newline_ending_a_predicate_comment() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let text = "#[cfg_attr(all() // explanation\n    , cfg(any()))]";
-        let range = super::Range { start: 0, end: u32::try_from(text.len()).unwrap() };
+        let end = u32::try_from(text.len()).map_err(|_| "attribute length overflow")?;
+        let range = super::Range { start: 0, end };
         let mut emitted = crate::scratch::string(alloc);
         super::for_each_cfg_attr(text, range, alloc, |piece| with alloc = alloc {
             match piece {
@@ -5196,6 +5249,7 @@ mod tests {
             }
         });
         assert_eq!(emitted.as_str(), "#[cfg_attr(all() // explanation\n    , cfg(any()))]\n");
+        Ok(())
     }
 
     #[test]
@@ -5265,7 +5319,7 @@ mod tests {
         assert!(out.writes());
         assert_eq!(out.calls.len(), 3);
         let attrs = out.calls[0].elem_attrs;
-        assert_eq!(&text[usize::try_from(attrs.start).unwrap()..usize::try_from(attrs.end).unwrap()], "#[cfg(a)]");
+        assert_eq!(attrs.get(text), Some("#[cfg(a)]"));
         assert_eq!(out.blocks[1].parent, Some(0));
         assert_eq!(out.blocks[1].elem_attrs, attrs);
         assert_eq!(out.calls[1].block, 1);
@@ -5357,7 +5411,7 @@ mod tests {
     /// attributes before the arm body `{ ... }` opens; closing the arm body AFTER `=>` MUST
     /// end the arm so the next arm's `#[cfg(..)]` is read cleanly.
     #[test]
-    fn match_arm_struct_pattern_preserves_cfg_attrs_on_arm_body_and_call() {
+    fn match_arm_struct_pattern_preserves_cfg_attrs_on_arm_body_and_call() -> Result<(), &'static str> {
         let text = r#"fn poll_frame(&mut self) {
             match &mut self.kind {
                 Kind::Empty => (),
@@ -5402,25 +5456,28 @@ mod tests {
             .iter()
             .copied()
             .filter(|c| slice_of(c.path) == "ready");
-        let c0 = ready_calls.next().expect("first ready call");
-        let c1 = ready_calls.next().expect("second ready call");
+        let c0 = ready_calls.next().ok_or("first ready call")?;
+        let c1 = ready_calls.next().ok_or("second ready call")?;
         assert!(ready_calls.next().is_none(), "expected exactly 2 `ready!` calls");
-        let blk0 = nested.blocks.get(usize::try_from(c0.block).unwrap_or(usize::MAX)).expect("http1 block");
-        let blk1 = nested.blocks.get(usize::try_from(c1.block).unwrap_or(usize::MAX)).expect("http2 block");
+        let i0 = usize::try_from(c0.block).map_err(|_| "http1 block index overflow")?;
+        let i1 = usize::try_from(c1.block).map_err(|_| "http2 block index overflow")?;
+        let blk0 = nested.blocks.get(i0).ok_or("http1 block")?;
+        let blk1 = nested.blocks.get(i1).ok_or("http2 block")?;
         assert_eq!(slice_of(blk0.attrs), "#[cfg(feature = \"http1\")]");
         assert_eq!(slice_of(blk1.attrs), "#[cfg(feature = \"http2\")]");
 
         // Expression-bodied arm after a struct pattern keeps `#[cfg(..)]` on the call itself.
-        let inline_call = call_by_name("inline_ready").expect("inline_ready call");
+        let inline_call = call_by_name("inline_ready").ok_or("inline_ready call")?;
         assert_eq!(slice_of(inline_call.attrs), "#[cfg(feature = \"inline_expr\")]");
 
         // Following un-gated arm must NOT inherit the previous arm's `#[cfg(..)]`.
-        let live_call = call_by_name("live_call").expect("live_call call");
+        let live_call = call_by_name("live_call").ok_or("live_call call")?;
         assert_eq!(slice_of(live_call.attrs), "");
+        Ok(())
     }
 
     #[test]
-    fn with_block_scans_nested_items_and_preserves_struct_literal_with() {
+    fn with_block_scans_nested_items_and_preserves_struct_literal_with() -> Result<(), &'static str> {
         let text = r#"fn demo(alloc: Alloc) {
             let a = with alloc = alloc {
                 const INNER_A: usize = 1;
@@ -5474,14 +5531,15 @@ mod tests {
         };
         // Both `let with = S { .. }` and `with { .. }` must remain comma-entry struct literals so
         // field `#[cfg(..)]` applies to its own field and does NOT bleed into the next field.
-        let field_call = call_by_name("field_call").expect("field_call");
+        let field_call = call_by_name("field_call").ok_or("field_call")?;
         assert_eq!(slice_of(field_call.attrs), "#[cfg(feature = \"field_a\")]");
-        let plain_call = call_by_name("plain_call").expect("plain_call");
+        let plain_call = call_by_name("plain_call").ok_or("plain_call")?;
         assert_eq!(slice_of(plain_call.attrs), "");
-        let with_lit_call = call_by_name("with_lit_call").expect("with_lit_call");
+        let with_lit_call = call_by_name("with_lit_call").ok_or("with_lit_call")?;
         assert_eq!(slice_of(with_lit_call.attrs), "#[cfg(feature = \"field_c\")]");
-        let after_with_lit = call_by_name("after_with_lit").expect("after_with_lit");
+        let after_with_lit = call_by_name("after_with_lit").ok_or("after_with_lit")?;
         assert_eq!(slice_of(after_with_lit.attrs), "");
+        Ok(())
     }
 
     #[test]

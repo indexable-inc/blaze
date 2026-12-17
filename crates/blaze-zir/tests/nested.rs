@@ -334,7 +334,7 @@ mod tests {
     /// Prints nothing; without the `$crate` arm
     /// the first assertion fails with `[]` for the lowered text.
     #[test]
-    fn a_dollar_crate_statement_call_is_listed_as_its_crate_spelling_is() {
+    fn a_dollar_crate_statement_call_is_listed_as_its_crate_spelling_is() -> Result<(), &'static str> {
         let heap = blaze_own::testing::heap();
         let lowered = "{ $crate :: select ! (@ { start = 0 ; () } _ = f => {}) \n}";
         let rendered = "{ crate :: select ! (@ { start = 0 ; () } _ = f => {}) \n}";
@@ -344,7 +344,8 @@ mod tests {
             n.calls.iter().map(|c| (c.block, c.range.start, c.range.end - c.range.start)).collect()
         };
         let got = paths(lowered);
-        let start = lowered.find('$').expect("a `$`") as u32;
+        let start = u32::try_from(lowered.find('$').ok_or("missing `$` in lowered call")?)
+            .map_err(|_| "lowered call offset exceeds u32")?;
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!((got[0].0, got[0].1), (0, start));
         assert_eq!(
@@ -369,6 +370,7 @@ mod tests {
                 .eq(["#[allow(unreachable_code)] $crate::count!(_ _)", "$crate::m!()"]),
             "the statement call's `range` keeps its attributes"
         );
+        Ok(())
     }
 
     /// `may_declare` is a superset of "writes an item": true for an item word or any macro call

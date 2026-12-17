@@ -79,7 +79,9 @@ pub(crate) fn metatype_tokens<'t>(
             scope = None;
         } else if scope.is_none() && pointer_params.is_none()
             && kind == IDENT && tokens.contextual_kind(i) == COMPTIME_KW
-            && matches!(tokens.kind(i + 1), FN_KW | IDENT | MUT_KW | UNSAFE_KW | CONST_KW
+            // A comptime parameter can discard its argument or bind by
+            // reference. It still enables metatype values in the body.
+            && matches!(tokens.kind(i + 1), FN_KW | IDENT | MUT_KW | REF_KW | UNDERSCORE | UNSAFE_KW | CONST_KW
                 | ASYNC_KW | EXTERN_KW | FINAL_KW | GEN_KW)
         {
             // An explicitly qualified item can also be parsed in isolation, without
@@ -336,6 +338,46 @@ pub fn syntax_kind(syntax: u16) -> SyntaxKind {
 mod tests {
     use super::*;
     use parser::VerificationEnabled::{Disabled, Enabled};
+
+    #[test]
+    fn comptime_patterns_enable_metatype_values_in_eager_and_deferred_bodies() -> Result<(), &'static str> {
+        use crate::{ItemIdx, ZirFile, lower_file, scratch::guard};
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "fn discard(comptime _: u8) -> type { type }",
+            "fn borrow(comptime ref x: u8) -> type { type }",
+            "comptime fn generic<T = u8>(x: T) -> type where T: Copy { type }",
+        ] {
+            with alloc = alloc {
+                let eager = guard(ZirFile::parse(source).map_err(|_| "parse comptime function")?, alloc);
+                assert_eq!(eager.item_count(), 1, "{source}");
+                let outline = guard(lower_file(source.as_bytes(), parser::Edition::CURRENT, Extensions::NONE)
+                    .map_err(|_| "outline comptime function")?, alloc);
+                let body = guard(outline.lower_body(ItemIdx(0)).map_err(|_| "parse deferred body")?, alloc);
+                assert!(!body.view().tags.is_empty(), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_comptime_return_type_preserves_next_alias() -> Result<(), &'static str> {
+        use crate::{ZirFile, ParseError, lower_file, scratch::guard};
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            "comptime fn broken() -> ; type Next = u8;",
+            "comptime fn broken() -> type Next = u8;",
+        ] {
+            with alloc = alloc {
+                let eager = guard(ZirFile::parse(source), alloc);
+                assert!(matches!(&*eager, Err(ParseError::Syntax { .. })), "{source}");
+                let outline = guard(lower_file(source.as_bytes(), parser::Edition::CURRENT, Extensions::NONE)
+                    .map_err(|_| "recover after missing return type")?, alloc);
+                assert_eq!(outline.item_name_text(1), "Next", "{source}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_bracket_tokens_delimit_inner_attributes() {

@@ -49,7 +49,7 @@ mod tests {
     /// `names_digests`, in batches that end at [`BATCH`] entries, at [`BATCH_BYTES`] and at
     /// the last entry; the fixture crosses each of the three.
     #[test]
-    fn side_by_side_is_one_hasher_an_entry() {
+    fn side_by_side_is_one_hasher_an_entry() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
         let text = with alloc = alloc { fixture() };
         let outline = outline(&text, alloc);
@@ -61,9 +61,10 @@ mod tests {
             let one = with alloc = alloc {
                 names_digest(&text, Edition::E2024.byte(), item, outline.attrs(item), calls_macros)
             };
-            let index = ItemIndex(u32::try_from(at).expect("a small fixture"));
+            let index = ItemIndex(u32::try_from(at)?);
             assert_eq!(outline.names_digest(index), one, "entry {at}: {item:?}");
         }
+        Ok(())
     }
 
     #[test]
@@ -235,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn body_elided_surface_digest_ignores_ordinary_stmts_around_inner_items_and_macros() {
+    fn body_elided_surface_digest_ignores_ordinary_stmts_around_inner_items_and_macros() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
 
         // 1. Plain fn body edit (including byte-length shift before downstream items) keeps
@@ -262,8 +263,8 @@ mod tests {
             "plain fn body edit must not move Outline::surface()"
         );
         // Downstream item's live range in the edited outline accurately slices `inbounds_step`.
-        let down_before = o_plain_before.items().last().expect("inbounds_step before");
-        let down_after = o_plain_after.items().last().expect("inbounds_step after");
+        let down_before = o_plain_before.items().last().ok_or("inbounds_step before")?;
+        let down_after = o_plain_after.items().last().ok_or("inbounds_step after")?;
         assert_eq!(down_before.range.of(plain_before), down_after.range.of(plain_after));
         assert!(
             down_after.range.start > down_before.range.start,
@@ -338,6 +339,7 @@ mod tests {
             outline(big_after.as_str(), alloc).surface(),
             "editing ordinary statements across > 128 non-written blocks must not move Outline::surface()"
         );
+        Ok(())
     }
 
     #[test]

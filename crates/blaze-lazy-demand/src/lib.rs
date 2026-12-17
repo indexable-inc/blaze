@@ -232,6 +232,8 @@ pub struct ItemEdge {
 /// All adjacency lists live in flat CSR arrays (zero nested `Vec<Vec<_>>`, Rules 11 & 95).
 pub struct LazyModuleGraph<A: Allocator> {
     storage: A,
+    /// A filtered edge or ambiguous item ID invalidates negative reachability.
+    complete: bool,
     modules: cap::Vec<ModuleSpec>,
     items: cap::Vec<ItemSpec>,
     mod_edges: Adjacency<(usize, EdgeKind), A>,
@@ -359,8 +361,15 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
                 storage,
             )?;
 
+            // CSR construction omits unresolved endpoints. Only prune when every
+            // input row survived and each item ID names exactly one slot.
+            let complete = mod_edges.values.len() == mod_edges_in.len()
+                && mod_items.values.len() == item_count
+                && item_fwd.values.len() == item_edges_in.len()
+                && item_id_map.iter().zip(item_id_map.iter().skip(1)).all(|(a, b)| a.0 != b.0);
             Ok(LazyModuleGraph {
                 storage,
+                complete,
                 modules: LinearGuard::dismiss(modules),
                 items: LinearGuard::dismiss(items),
                 mod_edges,
@@ -414,6 +423,9 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
     }
 
     fn solve_reachable<'f>(&self, arena: Arena<'f>) -> Result<DemandPlan<'f>, ReachabilityError> {
+        if !self.complete {
+            return Err(ReachabilityError::Incomplete);
+        }
         let storage = arena.alloc();
         with alloc = storage {
             let mod_count = self.modules.len();
@@ -583,6 +595,17 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
         let arena = frame.provide();
         with alloc = arena.alloc() {
             let item_count = self.items.len();
+            if !self.complete {
+                // Even a conservative cone is a sorted set of item IDs.
+                let mut all = guarded(cap::Vec::try_with_capacity(item_count)?, arena.alloc());
+                for item in self.items.iter() {
+                    all.push(item.item_id);
+                }
+                all.sort_unstable();
+                all.dedup();
+                let slice = arena.try_put_slice(all.as_slice())?;
+                return Ok(slice);
+            }
             let mut id_to_slot = guarded(cap::Vec::<(u32, usize)>::try_with_capacity(item_count)?, arena.alloc());
             for (slot, item) in self.items.iter().enumerate() {
                 id_to_slot.push((item.item_id.0, slot));
@@ -817,9 +840,11 @@ where
 
         // Record structural `SubmoduleDecl` edges for every child file.
         for &child_name in f.child_files.iter() {
-            if let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) {
-                push_module_edge(idx, by_file_name.get(pos)?.1, EdgeKind::SubmoduleDecl, &mut mod_edges)?;
-            }
+            let Ok(pos) = by_file_name.binary_search_by_key(&child_name, |&(nm, _)| nm) else {
+                // An absent child makes even a fully traversed CSR incomplete.
+                return None;
+            };
+            push_module_edge(idx, by_file_name.get(pos)?.1, EdgeKind::SubmoduleDecl, &mut mod_edges)?;
         }
 
         let mut needs_attr_check = false;
@@ -1514,13 +1539,14 @@ impl StreamingMetrics {
     /// `sum(stage_wall_span_ns) / total_wall_ns` (`> 1_000` strictly proves stages overlapped in
     /// wall time, independent of single-phase multi-core speedup!).
     pub fn stage_overlap_ratio_milli(self) -> u64 {
-        let mut sum_stage_wall = 0u64;
+        // Four spans may exceed u64 even when their ratio fits comfortably.
+        let mut sum_stage_wall = 0u128;
         for (first, last) in self.stage_first_start_ns.iter().zip(self.stage_last_end_ns.iter()) {
             if let Some(start) = first {
-                sum_stage_wall = sum_stage_wall.saturating_add(last.saturating_sub(*start));
+                sum_stage_wall += u128::from(last.saturating_sub(*start));
             }
         }
-        pipeline_overlap_ratio_milli(sum_stage_wall, self.wall_ns)
+        overlap_ratio_milli(sum_stage_wall, self.wall_ns)
     }
 }
 
@@ -2042,10 +2068,14 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
 /// Fixed-point milli-units of `sum_phase_cpu_ns / wall_ns` (`1_000` == `1.000x`).
 #[inline]
 pub fn pipeline_overlap_ratio_milli(sum_phase_cpu_ns: u64, wall_ns: u64) -> u64 {
+    overlap_ratio_milli(u128::from(sum_phase_cpu_ns), wall_ns)
+}
+
+fn overlap_ratio_milli(total_ns: u128, wall_ns: u64) -> u64 {
     if wall_ns == 0 {
         return 0;
     }
-    let scaled = u128::from(sum_phase_cpu_ns).saturating_mul(1_000u128);
+    let scaled = total_ns.saturating_mul(1_000u128);
     let ratio = scaled / u128::from(wall_ns);
     u64::try_from(ratio).unwrap_or(u64::MAX)
 }
@@ -2844,22 +2874,23 @@ mod tests {
     }
 
     #[test]
-    fn contextual_names_survive_lazy_head_scans_and_imports() {
+    fn contextual_names_survive_lazy_head_scans_and_imports() -> Result<(), &'static str> {
         let frame = test_frame();
-        let mut idents = scratch(frame.arena(), 0).expect("frame scratch");
-        let mut macros = scratch(frame.arena(), 0).expect("frame scratch");
+        let mut idents = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+        let mut macros = scratch(frame.arena(), 0).ok_or("frame scratch")?;
         let scanned = with alloc = frame.arena().alloc() {
             scan_idents_and_macros_in_slice("union(async, await, dyn);", &mut idents, &mut macros)
         };
-        scanned.expect("scan contextual names");
+        scanned.ok_or("scan contextual names")?;
         assert_eq!(idents.as_slice(), &["union", "async", "await", "dyn"]);
 
-        let mut paths = scratch(frame.arena(), 0).expect("frame scratch");
+        let mut paths = scratch(frame.arena(), 0).ok_or("frame scratch")?;
         parse_use_paths("use async::dyn::union as await;", &mut paths, frame.arena())
-            .expect("parse contextual names");
+            .ok_or("parse contextual names")?;
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].segments, &["async", "dyn", "union"]);
         assert_eq!(paths[0].alias, Some("await"));
+        Ok(())
     }
 
     fn sig_name(tag: &str) -> Name {
@@ -2879,7 +2910,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_crate_scope_only_pulls_its_members() {
+    fn sparse_crate_scope_only_pulls_its_members() -> Result<(), &'static str> {
         let frame = test_frame();
         let entry = ModuleSpec {
             crate_id: CrateId(u32::MAX),
@@ -2892,9 +2923,10 @@ mod tests {
         };
         let child = ModuleSpec { file_name: file_name("child.rs"), is_entry_file: false, ..entry };
         let other = ModuleSpec { crate_id: CrateId(0), file_name: file_name("other.rs"), ..child };
-        let graph = LazyModuleGraph::build(&[entry, other, child], &[], &[], &[], &frame).expect("graph allocation");
-        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+        let graph = LazyModuleGraph::build(&[entry, other, child], &[], &[], &[], &frame).map_err(|_| "graph allocation")?;
+        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame).map_err(|_| "demand scratch")?;
         assert_eq!(plan.pulled_modules, &[true, false, true]);
+        Ok(())
     }
 
     #[test]
@@ -2944,19 +2976,144 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invalid_references_and_ambiguous_items_keep_all_modules() -> Result<(), AllocFailure> {
+        let frame = test_frame();
+        let root = ModuleSpec {
+            crate_id: CrateId(0),
+            file_name: file_name("main.rs"),
+            is_entry_file: true,
+            has_soundness_root: false,
+            has_foreign_implicit_impl: false,
+            fail_closed: FailClosedScope::None,
+            head_count: 1,
+        };
+        let modules = [root, ModuleSpec { file_name: file_name("cold.rs"), is_entry_file: false, ..root }];
+        let item = ItemSpec {
+            item_id: ItemId(0),
+            module_id: ModuleId(0),
+            head_name: None,
+            is_entry_root: true,
+            is_soundness_root: false,
+            fail_closed_mod: false,
+        };
+        let verify = |items: &[ItemSpec], mod_edges: &[ModuleEdge], edges: &[ItemEdge]| -> Result<(), AllocFailure> {
+            let graph = LazyModuleGraph::build(&modules, items, mod_edges, edges, &frame)?;
+            let plan = graph.solve(DemandMode::ReachableFromEntry, &frame)?;
+            assert_eq!(plan.pulled_modules, &[true, true]);
+            assert!(plan.pulled_items.iter().all(|&pulled| pulled));
+            Ok(())
+        };
+        verify(&[item, item], &[], &[])?;
+        let ambiguous = [ItemSpec { item_id: ItemId(2), ..item }, item, item];
+        let graph = LazyModuleGraph::build(&modules, &ambiguous, &[], &[], &frame)?;
+        assert_eq!(graph.incremental_cone(&[ItemId(0)], &frame)?, &[ItemId(0), ItemId(2)]);
+        verify(&[ItemSpec { module_id: ModuleId(u32::MAX), ..item }], &[], &[])?;
+        for (from, to) in [(0, u32::MAX), (u32::MAX, 0)] {
+            verify(&[item], &[ModuleEdge {
+                from: ModuleId(from),
+                to: ModuleId(to),
+                kind: EdgeKind::ExternCrate,
+            }], &[])?;
+            verify(&[item], &[], &[ItemEdge { from: ItemId(from), to: ItemId(to) }])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_cycles_only_pull_reachable_members() -> Result<(), AllocFailure> {
+        let frame = test_frame();
+        let module = ModuleSpec {
+            crate_id: CrateId(0),
+            file_name: file_name("main.rs"),
+            is_entry_file: true,
+            has_soundness_root: false,
+            has_foreign_implicit_impl: false,
+            fail_closed: FailClosedScope::None,
+            head_count: 4,
+        };
+        let items = [0, 1, 2, 3].map(|i| ItemSpec {
+            item_id: ItemId(i),
+            module_id: ModuleId(0),
+            head_name: None,
+            is_entry_root: i == 0,
+            is_soundness_root: false,
+            fail_closed_mod: false,
+        });
+        let edges = [(0, 0), (0, 1), (0, 1), (1, 0), (2, 3), (3, 2)]
+            .map(|(from, to)| ItemEdge { from: ItemId(from), to: ItemId(to) });
+        let graph = LazyModuleGraph::build(&[module], &items, &[], &edges, &frame)?;
+        let plan = graph.solve(DemandMode::ReachableFromEntry, &frame)?;
+        assert_eq!(plan.pulled_items, &[true, true, false, false]);
+        assert_eq!(graph.incremental_cone(&[ItemId(1)], &frame)?, &[ItemId(0), ItemId(1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_rejects_disconnected_and_rooted_cycles() {
+        let frame = test_frame();
+        let units = [0, 1, 2].map(|id| WorkUnit {
+            id: WorkUnitId(id),
+            stage: StreamStage::Heads,
+            item_id: ItemId(id),
+            weight: 1,
+        });
+        let cycle = WorkEdge { from: WorkUnitId(1), to: WorkUnitId(2) };
+        let back = WorkEdge { from: cycle.to, to: cycle.from };
+        let root = WorkEdge { from: WorkUnitId(0), to: cycle.from };
+        assert!(matches!(StreamingCoordinator::new(&units, &[cycle, back], &frame), Err(CycleError::Cycle)));
+        assert!(matches!(StreamingCoordinator::new(&units, &[root, cycle, back], &frame), Err(CycleError::Cycle)));
+    }
+
+    #[test]
+    fn empty_and_parallel_edges_schedule_once() -> Result<(), CycleError> {
+        let frame = test_frame();
+        let mut empty = StreamingCoordinator::new(&[], &[], &frame)?;
+        assert!(empty.is_done());
+        assert_eq!(empty.pop_next(0), None);
+        assert_eq!(empty.critical_path_span(), 0);
+
+        let a = WorkUnit { id: WorkUnitId(0), stage: StreamStage::Heads, item_id: ItemId(0), weight: u32::MAX };
+        let b = WorkUnit { id: WorkUnitId(1), ..a };
+        let edge = WorkEdge { from: a.id, to: b.id };
+        let mut coord = StreamingCoordinator::new(&[a, b], &[edge, edge], &frame)?;
+        assert_eq!(coord.critical_path_span(), 2 * u64::from(u32::MAX));
+        assert_eq!(coord.pop_next(0), Some(a.id));
+        assert_eq!(coord.pop_next(0), None);
+        let mut woken = None;
+        coord.complete(a.id, u64::MAX, 1, |child| assert!(woken.replace(child).is_none()));
+        assert_eq!(woken, Some(b.id));
+        assert_eq!(coord.pop_next(1), Some(b.id));
+        coord.complete(b.id, 1, 2, |_| {});
+        assert!(coord.is_done());
+        assert_eq!(coord.sum_phase_cpu_ns(), u64::MAX);
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_retains_full_stage_spans() {
+        let metrics = StreamingMetrics {
+            stage_first_start_ns: [Some(0), Some(0), None, None],
+            stage_last_end_ns: [u64::MAX, u64::MAX, 0, 0],
+            wall_ns: u64::MAX,
+            ..StreamingMetrics::default()
+        };
+        assert_eq!(metrics.stage_overlap_ratio_milli(), 2_000);
+    }
+
     /// Rule-23 Test 1a (Graph Core):
     /// Synthetic 100-module library crate + 1-fn `main()` using only 2 modules:
     /// - Asserts `lazy_modules_skipped >= 95` (exact: 99) and `lazy_heads_skipped > 0` (exact: 199).
     /// - Adds `use big_mod::*;` glob import -> fails closed and pulls `big_mod` AND its submodule!
     /// - Verifies `AllWorkspace` skips 0 modules and 0 heads!
     #[test]
-    fn lazy_demand_100_modules_skips_98_and_glob_fails_closed() {
+    fn lazy_demand_100_modules_skips_98_and_glob_fails_closed() -> Result<(), &'static str> {
         let frame = test_frame();
         with alloc = frame.arena().alloc() {
-            let mut modules = scratch(frame.arena(), 0).expect("frame scratch");
-            let mut items = scratch(frame.arena(), 0).expect("frame scratch");
-            let mut mod_edges = scratch(frame.arena(), 0).expect("frame scratch");
-            let mut item_edges = scratch(frame.arena(), 0).expect("frame scratch");
+            let mut modules = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+            let mut items = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+            let mut mod_edges = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+            let mut item_edges = scratch(frame.arena(), 0).ok_or("frame scratch")?;
 
             modules.push(ModuleSpec {
                 crate_id: CrateId(0),
@@ -3044,14 +3201,14 @@ mod tests {
                 mod_edges.as_slice(),
                 item_edges.as_slice(),
                 &frame,
-            ).expect("graph allocation");
-            let plan = graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+            ).map_err(|_| "graph allocation")?;
+            let plan = graph.solve(DemandMode::ReachableFromEntry, &frame).map_err(|_| "demand scratch")?;
             assert!(plan.counts.lazy_modules_skipped >= 95);
             assert_eq!(plan.counts.lazy_modules_pulled, 4);
             assert_eq!(plan.counts.lazy_modules_skipped, 99);
             assert_eq!(plan.counts.lazy_heads_skipped, 98 * 2 + 3);
-            assert!(!plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
-            assert!(!plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
+            assert!(!plan.pulled_modules[usize::try_from(big_mod.0).map_err(|_| "idx")?]);
+            assert!(!plan.pulled_modules[usize::try_from(big_mod_child.0).map_err(|_| "idx")?]);
 
             mod_edges.push(ModuleEdge {
                 from: ModuleId(0),
@@ -3064,17 +3221,18 @@ mod tests {
                 mod_edges.as_slice(),
                 item_edges.as_slice(),
                 &frame,
-            ).expect("graph allocation");
-            let glob_plan = glob_graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
-            assert!(glob_plan.pulled_modules[usize::try_from(big_mod.0).expect("idx")]);
-            assert!(glob_plan.pulled_modules[usize::try_from(big_mod_child.0).expect("idx")]);
+            ).map_err(|_| "graph allocation")?;
+            let glob_plan = glob_graph.solve(DemandMode::ReachableFromEntry, &frame).map_err(|_| "demand scratch")?;
+            assert!(glob_plan.pulled_modules[usize::try_from(big_mod.0).map_err(|_| "idx")?]);
+            assert!(glob_plan.pulled_modules[usize::try_from(big_mod_child.0).map_err(|_| "idx")?]);
             assert!(glob_plan.counts.fail_closed_globs >= 1);
             assert_eq!(glob_plan.counts.lazy_modules_skipped, 97);
 
-            let all_plan = glob_graph.solve(DemandMode::AllWorkspace, &frame).expect("demand scratch");
+            let all_plan = glob_graph.solve(DemandMode::AllWorkspace, &frame).map_err(|_| "demand scratch")?;
             assert_eq!(all_plan.counts.lazy_modules_skipped, 0);
             assert_eq!(all_plan.counts.lazy_heads_skipped, 0);
         }
+        Ok(())
     }
 
     /// Rule-23 Test 1b (Real `FileItemsView` Source Analyzer):
@@ -3084,18 +3242,18 @@ mod tests {
     /// - `use dep_lib::m50::*;` glob import fails closed and pulls `m50.rs`!
     /// - unreferenced modules with plain items are never read from disk!
     #[test]
-    fn source_analyzer_100_modules_skips_unreferenced_and_pulls_glob_and_reexports() {
+    fn source_analyzer_100_modules_skips_unreferenced_and_pulls_glob_and_reexports() -> Result<(), &'static str> {
         let frame = test_frame();
 
         let mut lib_src = blaze_own::String::new_in(&frame);
         // Intentionally write `pub use m03::f03 as reexported_f03;` BEFORE `pub mod m03;`!
-        writeln!(lib_src, "pub use m03::f03 as reexported_f03;").expect("write test source");
-        let mut child_names = scratch(frame.arena(), 100).expect("frame scratch");
-        let mut mod_paths = scratch(frame.arena(), 100).expect("frame scratch");
-        let mut mod_srcs = scratch(frame.arena(), 100).expect("frame scratch");
+        writeln!(lib_src, "pub use m03::f03 as reexported_f03;").map_err(|_| "write test source")?;
+        let mut child_names = scratch(frame.arena(), 100).ok_or("frame scratch")?;
+        let mut mod_paths = scratch(frame.arena(), 100).ok_or("frame scratch")?;
+        let mut mod_srcs = scratch(frame.arena(), 100).ok_or("frame scratch")?;
         with alloc = frame.arena().alloc() {
             for i in 0u32..100u32 {
-                writeln!(lib_src, "pub mod m{i:02};").expect("write test source");
+                writeln!(lib_src, "pub mod m{i:02};").map_err(|_| "write test source")?;
                 let p = blaze_own::text::format(&frame, format_args!("dep_lib/src/m{i:02}.rs"));
                 let p_str: &str = p.into_bump_str();
                 mod_paths.push(p_str);
@@ -3118,11 +3276,11 @@ mod tests {
             mod_srcs: &[&str],
             child_names: &[Name],
             frame: &'f TestFrame,
-        ) -> DemandPlan<'f> {
+        ) -> Result<DemandPlan<'f>, &'static str> {
             let arena_alloc = frame.arena().alloc();
             with alloc = arena_alloc {
-                let mut all_paths = scratch(frame.arena(), 102).expect("frame scratch");
-                let mut all_texts = scratch(frame.arena(), 102).expect("frame scratch");
+                let mut all_paths = scratch(frame.arena(), 102).ok_or("frame scratch")?;
+                let mut all_texts = scratch(frame.arena(), 102).ok_or("frame scratch")?;
                 all_paths.push("app/src/main.rs");
                 all_texts.push(main_src);
                 all_paths.push("dep_lib/src/lib.rs");
@@ -3132,7 +3290,7 @@ mod tests {
                     all_texts.push(mod_srcs[i]);
                 }
 
-                let mut encoded_views = scratch(frame.arena(), 102).expect("frame scratch");
+                let mut encoded_views = scratch(frame.arena(), 102).ok_or("frame scratch")?;
                 for i in 0..102 {
                     let outline = blaze_zir::file_items::outline(
                         all_texts[i],
@@ -3145,13 +3303,13 @@ mod tests {
                             ContentId::of("lazy_demand source test", all_texts[i].as_bytes()),
                             arena_alloc,
                         )
-                        .expect("outline serializes");
+                        .map_err(|_| "outline serializes")?;
                     encoded_views.push(bytes);
                 }
 
-                let mut inputs = scratch(frame.arena(), 102).expect("frame scratch");
+                let mut inputs = scratch(frame.arena(), 102).ok_or("frame scratch")?;
                 for i in 0..102 {
-                    let view = FileItemsView::read(&encoded_views[i]).expect("view reads");
+                    let view = FileItemsView::read(&encoded_views[i]).map_err(|_| "view reads")?;
                     let sig_count = u32::try_from(view.len()).unwrap_or(u32::MAX);
                     let children: &[Name] = if i == 1 { child_names } else { &[] };
                     inputs.push(OutlinedModuleInput {
@@ -3179,9 +3337,9 @@ mod tests {
                     },
                     frame,
                 )
-                .expect("analyze succeeds");
+                .ok_or("analyze succeeds")?;
                 assert!(reads <= 6, "lazy analyzer must not read unreferenced module texts (reads={reads})");
-                plan
+                Ok(plan)
             }
         }
 
@@ -3192,7 +3350,7 @@ mod tests {
             mod_srcs.as_slice(),
             child_names.as_slice(),
             &frame,
-        );
+        )?;
         assert!(plan_two.counts.lazy_modules_skipped >= 95);
         assert_eq!(plan_two.counts.lazy_modules_skipped, 98);
         assert!(plan_two.counts.lazy_heads_skipped >= 98);
@@ -3205,7 +3363,7 @@ mod tests {
             mod_srcs.as_slice(),
             child_names.as_slice(),
             &frame,
-        );
+        )?;
         assert!(
             plan_reexport.pulled_module_files.binary_search(&file_name("dep_lib/src/m03.rs")).is_ok(),
             "`pub use m03::f03 as reexported_f03;` preceding `pub mod m03;` MUST pull m03.rs"
@@ -3219,13 +3377,14 @@ mod tests {
             mod_srcs.as_slice(),
             child_names.as_slice(),
             &frame,
-        );
+        )?;
         assert!(
             plan_glob.pulled_module_files.binary_search(&file_name("dep_lib/src/m50.rs")).is_ok(),
             "glob import `use dep_lib::m50::*;` MUST fail closed and pull m50.rs"
         );
         assert_eq!(plan_glob.counts.lazy_modules_skipped, 97);
         assert!(plan_glob.counts.fail_closed_globs >= 1);
+        Ok(())
     }
 
     /// Rule-23 Test 2 (Streaming Overlap — Zero Global Phase Barrier):
@@ -3235,11 +3394,11 @@ mod tests {
     /// `Names`, `overlap_events >= 14`, `stage_overlap_ratio_milli > 1000`, and `wall_ns == 540ms`
     /// (`Max(critical_path)`, never `Sum(phases)`!).
     #[test]
-    fn streaming_8_crate_dag_fast_crates_finish_bodies_before_slow_leaf_finishes_names() {
+    fn streaming_8_crate_dag_fast_crates_finish_bodies_before_slow_leaf_finishes_names() -> Result<(), &'static str> {
         let frame = test_frame();
-        let mut units = scratch(frame.arena(), 24).expect("frame scratch");
-        let mut edges = scratch(frame.arena(), 16).expect("frame scratch");
-        let mut durations_ns = scratch(frame.arena(), 24).expect("frame scratch");
+        let mut units = scratch(frame.arena(), 24).ok_or("frame scratch")?;
+        let mut edges = scratch(frame.arena(), 16).ok_or("frame scratch")?;
+        let mut durations_ns = scratch(frame.arena(), 24).ok_or("frame scratch")?;
 
         with alloc = frame.arena().alloc() {
             for c in 0u32..8u32 {
@@ -3276,7 +3435,7 @@ mod tests {
             }
         }
         let mut coord = StreamingCoordinator::new(units.as_slice(), edges.as_slice(), &frame)
-            .expect("acyclic 8-crate DAG");
+            .map_err(|_| "acyclic 8-crate DAG")?;
 
         const WORKERS: usize = 4;
         let mut worker_slot: [Option<(WorkUnitId, u64, u64)>; WORKERS] = [None; WORKERS];
@@ -3289,7 +3448,7 @@ mod tests {
                     continue;
                 }
                 if let Some(uid) = coord.pop_next(now_ns) {
-                    let dur = durations_ns[usize::try_from(uid.0).expect("idx")];
+                    let dur = durations_ns[usize::try_from(uid.0).map_err(|_| "idx")?];
                     *slot = Some((uid, dur, now_ns + dur));
                 }
             }
@@ -3297,7 +3456,7 @@ mod tests {
                 .iter()
                 .filter_map(|s| s.map(|(_, _, end)| end))
                 .min()
-                .expect("at least one worker active");
+                .ok_or("at least one worker active")?;
             now_ns = next_t;
             for slot in worker_slot.iter_mut() {
                 if let Some((uid, dur, _)) = (*slot).filter(|&(_, _, end)| end <= now_ns) {
@@ -3307,7 +3466,7 @@ mod tests {
                         assert!(woken.replace(child).is_none());
                     });
                     assert_eq!(woken, (uid.0 % 3 != 2).then_some(WorkUnitId(uid.0 + 1)));
-                    done_at_ns[usize::try_from(uid.0).expect("idx")] = now_ns;
+                    done_at_ns[usize::try_from(uid.0).map_err(|_| "idx")?] = now_ns;
                 }
             }
         }
@@ -3332,19 +3491,20 @@ mod tests {
         let cpu_ratio = pipeline_overlap_ratio_milli(coord.sum_phase_cpu_ns(), m.wall_ns);
         assert!(cpu_ratio > 1_000);
         assert_eq!(m.wall_ns, 540_000_000);
+        Ok(())
     }
 
     /// Rule-23 Test 3 (Store-Key Invariance, Rule 21):
     /// Proves every task kept under `ReachableFromEntry` has byte-for-byte identical
     /// `(Name, source, task.key)` to `AllWorkspace`.
     #[test]
-    fn store_keys_under_reachable_from_entry_match_all_workspace_byte_for_byte() {
+    fn store_keys_under_reachable_from_entry_match_all_workspace_byte_for_byte() -> Result<(), &'static str> {
         let frame = test_frame();
         let tools = Tools([Tool(ContentId([0xA5; 32])); blaze_drive::key::KINDS]);
 
-        let mut modules = scratch(frame.arena(), 0).expect("frame scratch");
-        let mut items = scratch(frame.arena(), 0).expect("frame scratch");
-        let mut planned_all = scratch(frame.arena(), 0).expect("frame scratch");
+        let mut modules = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+        let mut items = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+        let mut planned_all = scratch(frame.arena(), 0).ok_or("frame scratch")?;
 
         with alloc = frame.arena().alloc() {
             for m in 0u32..10u32 {
@@ -3397,14 +3557,14 @@ mod tests {
             &[],
             &item_edges,
             &frame,
-        ).expect("graph allocation");
-        let reach_plan = graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
-        let all_plan = graph.solve(DemandMode::AllWorkspace, &frame).expect("demand scratch");
+        ).map_err(|_| "graph allocation")?;
+        let reach_plan = graph.solve(DemandMode::ReachableFromEntry, &frame).map_err(|_| "demand scratch")?;
+        let all_plan = graph.solve(DemandMode::AllWorkspace, &frame).map_err(|_| "demand scratch")?;
 
         let (kept_reach, skipped_reach) =
-            filter_planned_by_demand(&reach_plan, planned_all.as_slice(), &frame).expect("demand scratch");
+            filter_planned_by_demand(&reach_plan, planned_all.as_slice(), &frame).map_err(|_| "demand scratch")?;
         let (kept_all, skipped_all) =
-            filter_planned_by_demand(&all_plan, planned_all.as_slice(), &frame).expect("demand scratch");
+            filter_planned_by_demand(&all_plan, planned_all.as_slice(), &frame).map_err(|_| "demand scratch")?;
 
         assert_eq!(skipped_reach, 8);
         assert_eq!(skipped_all, 0);
@@ -3413,7 +3573,7 @@ mod tests {
             let matched = kept_all
                 .iter()
                 .find(|other| other.name == task.name)
-                .expect("every kept task must exist in AllWorkspace");
+                .ok_or("every kept task must exist in AllWorkspace")?;
             assert_eq!(task.phase, matched.phase);
             assert_eq!(task.source, matched.source);
             assert_eq!(task.file, matched.file);
@@ -3422,6 +3582,7 @@ mod tests {
                 tools.key(matched.name, &matched.source).0.0,
             );
         }
+        Ok(())
     }
 
     /// Rule-23 Test 4 (Causal Partition-Invariance Law):
@@ -3433,7 +3594,7 @@ mod tests {
     /// 3. Identical item-granular `StreamingCoordinator` (driven directly from `plan.pulled_items`)
     ///    dispatch order, critical-path span `T_∞(G_item)`, and 4-worker wall time `T_p`!
     #[test]
-    fn partition_invariance_1_mega_module_matches_20_split_modules() {
+    fn partition_invariance_1_mega_module_matches_20_split_modules() -> Result<(), &'static str> {
         let frame = test_frame();
 
         let item_edges = [
@@ -3449,10 +3610,10 @@ mod tests {
             ItemEdge { from: ItemId(10), to: ItemId(11) },
         ];
 
-        fn build_graph<'f>(split: bool, item_edges: &[ItemEdge], frame: &'f TestFrame) -> LazyModuleGraph<&'f TestFrame> {
+        fn build_graph<'f>(split: bool, item_edges: &[ItemEdge], frame: &'f TestFrame) -> Result<LazyModuleGraph<&'f TestFrame>, &'static str> {
             with alloc = frame.arena().alloc() {
-                let mut modules = scratch(frame.arena(), 0).expect("frame scratch");
-                let mut items = scratch(frame.arena(), 0).expect("frame scratch");
+                let mut modules = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+                let mut items = scratch(frame.arena(), 0).ok_or("frame scratch")?;
                 if split {
                     for m in 0u32..20u32 {
                         let p = blaze_own::text::format(frame, format_args!("split/src/m{m:02}.rs"));
@@ -3497,7 +3658,7 @@ mod tests {
                     &[],
                     item_edges,
                     frame,
-                ).expect("graph allocation")
+                ).map_err(|_| "graph allocation")
             }
         }
 
@@ -3505,15 +3666,15 @@ mod tests {
             plan: &DemandPlan<'_>,
             item_edges: &[ItemEdge],
             frame: &'f TestFrame,
-        ) -> StreamingCoordinator<&'f TestFrame> {
+        ) -> Result<StreamingCoordinator<&'f TestFrame>, &'static str> {
             with alloc = frame.arena().alloc() {
-                let mut units = scratch(frame.arena(), 0).expect("frame scratch");
-                let mut edges = scratch(frame.arena(), 0).expect("frame scratch");
+                let mut units = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+                let mut edges = scratch(frame.arena(), 0).ok_or("frame scratch")?;
                 for (idx, &pulled) in plan.pulled_items.iter().enumerate() {
                     if !pulled {
                         continue;
                     }
-                    let i = u32::try_from(idx).expect("small");
+                    let i = u32::try_from(idx).map_err(|_| "small")?;
                     let w = 10 + (i % 5) * 3;
                     let base = i * 3;
                     units.push(WorkUnit { id: WorkUnitId(base), stage: StreamStage::Names, item_id: ItemId(i), weight: w });
@@ -3523,8 +3684,8 @@ mod tests {
                     edges.push(WorkEdge { from: WorkUnitId(base + 1), to: WorkUnitId(base + 2) });
                 }
                 for e in item_edges.iter() {
-                    let from_idx = usize::try_from(e.from.0).expect("idx");
-                    let to_idx = usize::try_from(e.to.0).expect("idx");
+                    let from_idx = usize::try_from(e.from.0).map_err(|_| "idx")?;
+                    let to_idx = usize::try_from(e.to.0).map_err(|_| "idx")?;
                     if plan.pulled_items[from_idx] && plan.pulled_items[to_idx] {
                         edges.push(WorkEdge {
                             from: WorkUnitId(e.to.0 * 3 + 1),
@@ -3532,15 +3693,15 @@ mod tests {
                         });
                     }
                 }
-                StreamingCoordinator::new(units.as_slice(), edges.as_slice(), frame).expect("acyclic")
+                StreamingCoordinator::new(units.as_slice(), edges.as_slice(), frame).map_err(|_| "acyclic")
             }
         }
 
-        let mega_graph = build_graph(false, &item_edges, &frame);
-        let split_graph = build_graph(true, &item_edges, &frame);
+        let mega_graph = build_graph(false, &item_edges, &frame)?;
+        let split_graph = build_graph(true, &item_edges, &frame)?;
 
-        let mega_plan = mega_graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
-        let split_plan = split_graph.solve(DemandMode::ReachableFromEntry, &frame).expect("demand scratch");
+        let mega_plan = mega_graph.solve(DemandMode::ReachableFromEntry, &frame).map_err(|_| "demand scratch")?;
+        let split_plan = split_graph.solve(DemandMode::ReachableFromEntry, &frame).map_err(|_| "demand scratch")?;
         assert_eq!(mega_plan.pulled_items, split_plan.pulled_items);
         assert_eq!(
             mega_plan.pulled_head_names,
@@ -3549,19 +3710,19 @@ mod tests {
         );
         assert_eq!(mega_plan.pulled_head_names.len(), 9);
 
-        let mega_cone = mega_graph.incremental_cone(&[ItemId(7)], &frame).expect("demand scratch");
-        let split_cone = split_graph.incremental_cone(&[ItemId(7)], &frame).expect("demand scratch");
+        let mega_cone = mega_graph.incremental_cone(&[ItemId(7)], &frame).map_err(|_| "demand scratch")?;
+        let split_cone = split_graph.incremental_cone(&[ItemId(7)], &frame).map_err(|_| "demand scratch")?;
         assert_eq!(mega_cone, &[ItemId(0), ItemId(3), ItemId(7)]);
         assert_eq!(mega_cone, split_cone);
 
-        let mega_coord = build_streaming_from_plan(&mega_plan, &item_edges, &frame);
-        let split_coord = build_streaming_from_plan(&split_plan, &item_edges, &frame);
+        let mega_coord = build_streaming_from_plan(&mega_plan, &item_edges, &frame)?;
+        let split_coord = build_streaming_from_plan(&split_plan, &item_edges, &frame)?;
 
         fn sim_run<'f>(
             mut coord: StreamingCoordinator<&'f TestFrame>,
             frame: &'f TestFrame,
             order: &mut cap::Vec<(ItemId, StreamStage)>,
-        ) -> (u64, u64) {
+        ) -> Result<(u64, u64), &'static str> {
             let span = coord.critical_path_span();
             let mut slots: [Option<(WorkUnitId, u64, u64)>; 4] = [None; 4];
             let mut now = 0u64;
@@ -3571,13 +3732,13 @@ mod tests {
                         continue;
                     }
                     if let Some(uid) = coord.pop_next(now) {
-                        let u = *coord.unit(uid).expect("unit");
+                        let u = *coord.unit(uid).ok_or("unit")?;
                         with alloc = frame.arena().alloc() { order.push((u.item_id, u.stage)); }
                         let dur = u64::from(u.weight) * 1_000_000;
                         *slot = Some((uid, dur, now + dur));
                     }
                 }
-                let next_t = slots.iter().filter_map(|s| s.map(|(_, _, end)| end)).min().expect("active");
+                let next_t = slots.iter().filter_map(|s| s.map(|(_, _, end)| end)).min().ok_or("active")?;
                 now = next_t;
                 for slot in slots.iter_mut() {
                     if let Some((uid, dur, _)) = (*slot).filter(|&(_, _, end)| end <= now) {
@@ -3586,20 +3747,21 @@ mod tests {
                     }
                 }
             }
-            (span, coord.metrics().wall_ns)
+            Ok((span, coord.metrics().wall_ns))
         }
 
-        let mut mega_order = scratch(frame.arena(), 0).expect("frame scratch");
-        let mut split_order = scratch(frame.arena(), 0).expect("frame scratch");
-        let (mega_span, mega_wall) = sim_run(mega_coord, &frame, &mut mega_order);
-        let (split_span, split_wall) = sim_run(split_coord, &frame, &mut split_order);
+        let mut mega_order = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+        let mut split_order = scratch(frame.arena(), 0).ok_or("frame scratch")?;
+        let (mega_span, mega_wall) = sim_run(mega_coord, &frame, &mut mega_order)?;
+        let (split_span, split_wall) = sim_run(split_coord, &frame, &mut split_order)?;
         assert_eq!(mega_span, split_span);
         assert_eq!(mega_wall, split_wall);
         assert_eq!(mega_order.as_slice(), split_order.as_slice());
+        Ok(())
     }
 
     #[test]
-    fn profile_line_emits_required_lazy_demand_and_overlap_counters() {
+    fn profile_line_emits_required_lazy_demand_and_overlap_counters() -> Result<(), &'static str> {
         let frame = test_frame();
         let mut buf = blaze_own::String::new_in(&frame);
         let counts = LazyDemandCounts {
@@ -3611,7 +3773,7 @@ mod tests {
         };
         let ratio = pipeline_overlap_ratio_milli(3_420_000_000, 1_000_000_000);
         assert_eq!(ratio, 3_420);
-        format_profile_line(counts, ratio, 1_850, 7, &mut buf).expect("write");
+        format_profile_line(counts, ratio, 1_850, 7, &mut buf).map_err(|_| "write")?;
         let s = buf.as_str();
         assert!(s.contains("lazy_modules_pulled=4"));
         assert!(s.contains("lazy_modules_skipped=98"));
@@ -3619,5 +3781,6 @@ mod tests {
         assert!(s.contains("pipeline_overlap_ratio=3.420"));
         assert!(s.contains("stage_overlap=1.850"));
         assert!(s.contains("overlap_waves=7"));
+        Ok(())
     }
 }

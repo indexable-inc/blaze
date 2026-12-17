@@ -3258,9 +3258,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             NodeDispatch::MatchGuard => {
                 let e = self.first(f, V::Expr);
                 self.done(f);
-                if let Some(e) = e {
-                    self.push(V::Guard, e.id, r);
-                }
+                // A recovered `if =>` must never become an unconditional arm.
+                let guard = e.map_or_else(|| self.put_expr(Expr::Missing, r), |e| ExprId(e.id));
+                self.push(V::Guard, guard.0, r);
             }
             // `asm!`'s parts, each packed into one value its `ASM_EXPR` reads (`asm.rs`).
             NodeDispatch::AsmOperandNamed => self.asm_part(f, r, super::asm::AsmPart::Operand),
@@ -3591,10 +3591,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let g = self.first(f, V::Guard).map(|v| ExprId(v.id));
                 let b = self.first(f, V::Expr);
                 self.done(f);
-                if let (Some(p), Some(b)) = (p, b) {
-                    let arm = Arm { pat: PatId(p.id), guard: g, body: ExprId(b.id) };
-                    self.push_node(V::Row(ROW_ARM), arm.encode(), r);
-                }
+                // Keep incomplete arms distinct from a written empty match.
+                let pat = p.map_or_else(|| self.put_pat(Pat::Missing, r), |p| PatId(p.id));
+                let body = b.map_or_else(|| self.put_expr(Expr::Missing, r), |b| ExprId(b.id));
+                self.push_node(V::Row(ROW_ARM), Arm { pat, guard: g, body }.encode(), r);
                 return;
             }
             ExprNode::LoopExpr => {
@@ -5563,7 +5563,66 @@ mod verification_tests {
     }
 
     #[test]
-    fn raw_cfg_uses_the_same_atom_for_lookup_and_dependency() {
+    fn chained_match_keeps_nested_guard_body_and_empty_arm_list() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f() { once() |> g |> match { _ if y.match { _ => true } => z.match { _ => 0 } }.match {} }";
+        let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+        let v = body.view();
+        assert!(v.diags.is_empty(), "{:?}", v.diags);
+        let (root, _) = v.body().ok_or("root")?;
+        let Expr::Block { tail: Some(id), .. } = v.expr(root).map_err(|_| "block")? else {
+            return Err("missing tail");
+        };
+        let Expr::Match { scrutinee, arms, .. } = v.expr(id).map_err(|_| "tail")? else {
+            return Err("postfix match");
+        };
+        assert_eq!(arms.len, 0);
+        let Expr::Match { scrutinee, arms, .. } = v.expr(scrutinee).map_err(|_| "inner match")? else {
+            return Err("piped match");
+        };
+        let &[row] = v.rows(arms).map_err(|_| "arms")? else { return Err("expected one arm") };
+        let arm = super::Arm::decode(row).map_err(|_| "arm")?;
+        assert!(matches!(v.expr(arm.guard.ok_or("guard")?), Ok(Expr::Match { .. })));
+        assert!(matches!(v.expr(arm.body), Ok(Expr::Match { .. })));
+        let Expr::Call { args, .. } = v.expr(scrutinee).map_err(|_| "stage")? else {
+            return Err("expected stage call");
+        };
+        let &[arg] = v.ids(args).map_err(|_| "arguments")? else { return Err("expected one argument") };
+        let range = v.expr_range(ExprId(arg)).map_err(|_| "input range")?;
+        assert_eq!(v.text_at(range).map_err(|_| "input text")?, "once()");
+        Ok(())
+    }
+
+    #[test]
+    fn match_recovery_keeps_incomplete_guards_and_arms() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn f() { x.match { _ if => 1, _ => , } }",
+            "fn f() { x |> match { _ if => 1, _ => , } }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+            let v = body.view();
+            assert!(!v.diags.is_empty(), "{src}");
+            let (root, _) = v.body().ok_or("root")?;
+            let Expr::Block { tail: Some(id), .. } = v.expr(root).map_err(|_| "block")? else {
+                return Err("missing tail");
+            };
+            let Expr::Match { arms, .. } = v.expr(id).map_err(|_| "tail")? else {
+                return Err("missing match");
+            };
+            let &[first, second] = v.rows(arms).map_err(|_| "arm rows")? else {
+                return Err("lost arm");
+            };
+            let guard = super::Arm::decode(first).map_err(|_| "first arm")?.guard.ok_or("lost guard")?;
+            let missing = super::Arm::decode(second).map_err(|_| "second arm")?.body;
+            assert!(matches!(v.expr(guard), Ok(Expr::Missing)));
+            assert!(matches!(v.expr(missing), Ok(Expr::Missing)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_cfg_uses_the_same_atom_for_lookup_and_dependency() -> Result<(), &'static str> {
         struct Unix;
         impl Cfg for Unix {
             fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer {
@@ -5573,18 +5632,19 @@ mod verification_tests {
         }
         let alloc = blaze_own::testing::heap().alloc();
         let src = "fn f() { #[cfg(r#unix)] let x = 1; }";
-        let body = lower_body(src, Edition::E2024, &mut Unix, &mut NoModule, alloc).expect("cfg");
+        let body = lower_body(src, Edition::E2024, &mut Unix, &mut NoModule, alloc).map_err(|_| "cfg")?;
         let v = body.view();
         assert!(v.diags.is_empty(), "{:?}", v.diags);
         let mut reads = v.cfg_reads();
-        let read = reads.next().expect("unix dependency");
+        let read = reads.next().ok_or("unix dependency")?;
         assert_eq!(read.name, super::Name::of("unix").0);
         assert!(read.answer);
         assert!(reads.next().is_none());
+        Ok(())
     }
 
     #[test]
-    fn errdefer_branches_only_at_async_return_boundaries() {
+    fn errdefer_branches_only_at_async_return_boundaries() -> Result<(), &'static str> {
         use crate::body::LangItem;
         let alloc = blaze_own::testing::heap().alloc();
         for (src, branches) in [
@@ -5592,7 +5652,7 @@ mod verification_tests {
             ("fn f() { async move || { errdefer { cleanup(); } None } }", true),
             ("fn f() { async { let x = { errdefer { cleanup(); } 1 }; Ok(x) } }", false),
         ] {
-            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
             let v = body.view();
             assert!(v.diags.is_empty(), "{src}: {:?}", v.diags);
             assert!(v.unhandled.is_empty(), "{src}: {:?}", v.unhandled);
@@ -5600,47 +5660,50 @@ mod verification_tests {
                 assert_eq!(v.langs & item.bit() != 0, branches, "{src}");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn typed_wildcard_cannot_cover_all_union_members() {
+    fn typed_wildcard_cannot_cover_all_union_members() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let body = crate::body::lower_body_with_extensions(
             "fn f(_: A, x: E) { match x { _: A => 1, _ => 2 } }",
             Edition::E2024, parser::Extensions::ERROR_UNIONS, &mut Verify, &mut NoModule, alloc,
-        ).expect("body");
+        ).map_err(|_| "body")?;
         let v = body.view();
         assert!(v.diags.is_empty(), "{:?}", v.diags);
         let mut refused = v.unhandled();
-        assert_eq!(crate::syntax_kind(refused.next().expect("typed wildcard").syntax), parser::SyntaxKind::WILDCARD_PAT);
+        assert_eq!(crate::syntax_kind(refused.next().ok_or("typed wildcard")?.syntax), parser::SyntaxKind::WILDCARD_PAT);
         assert!(refused.next().is_none());
         assert!(matches!(v.pat(super::PatId(0)), Ok(super::Pat::Wild)));
         assert!(matches!(v.pat(super::PatId(2)), Ok(super::Pat::Missing)));
         assert!(matches!(v.pat(super::PatId(3)), Ok(super::Pat::Wild)));
+        Ok(())
     }
 
     #[test]
-    fn loop_clauses_are_refused_at_the_clause() {
+    fn loop_clauses_are_refused_at_the_clause() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for src in [
             "fn f() { loop invariant true { break; } }",
             "fn f() { while true ensures true { break; } }",
             "fn f() { loop decreases 1 { break; } }",
         ] {
-            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
             let v = body.view();
             assert!(v.diags.is_empty(), "{:?}", v.diags);
             let mut refused = v.unhandled();
-            assert_eq!(crate::syntax_kind(refused.next().expect("loop clause").syntax), parser::SyntaxKind::SPEC_CLAUSE);
+            assert_eq!(crate::syntax_kind(refused.next().ok_or("loop clause")?.syntax), parser::SyntaxKind::SPEC_CLAUSE);
             assert!(refused.next().is_none());
             assert!(v.ensures_ret().is_none());
-            assert!(v.ensures().expect("ensures").is_empty());
-            assert!(v.decreases().expect("decreases").is_empty());
+            assert!(v.ensures().map_err(|_| "ensures")?.is_empty());
+            assert!(v.decreases().map_err(|_| "decreases")?.is_empty());
         }
+        Ok(())
     }
 
     #[test]
-    fn generator_bodies_keep_their_signature_and_coroutine_kind() {
+    fn generator_bodies_keep_their_signature_and_coroutine_kind() -> Result<(), &'static str> {
         use super::{Closure, CoroutineKind, NONE, head};
         let alloc = blaze_own::testing::heap().alloc();
         let mask = sig::ASYNC | sig::GEN;
@@ -5648,8 +5711,8 @@ mod verification_tests {
             ("gen fn f(x: u8) -> u8 { yield x; }", sig::GEN, CoroutineKind::Gen),
             ("async gen fn f() -> u8 { yield next().await; }", mask, CoroutineKind::AsyncGen),
         ] {
-            let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).expect("signature");
-            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).map_err(|_| "signature")?;
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
             let v = body.view();
             assert!(v.diags.is_empty(), "{src}: {:?}", v.diags);
             assert_eq!(signature.view().head[head::FLAGS] & mask, flags);
@@ -5659,26 +5722,28 @@ mod verification_tests {
                 if matches!(v.row(row).and_then(Closure::decode), Ok(c) if c.kind == kind && c.capture_by_value)
             ), "{src}");
         }
+        Ok(())
     }
 
     #[test]
-    fn constants_hide_only_the_enclosing_coroutine() {
+    fn constants_hide_only_the_enclosing_coroutine() -> Result<(), &'static str> {
         use super::DiagKind;
         let alloc = blaze_own::testing::heap().alloc();
         for src in [
             "async fn f() { const { x.await }; y.await; }",
             "async fn f() { let _ = [0; x.await]; y.await; }",
         ] {
-            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
             let v = body.view();
             let mut diags = v.diags();
-            assert_eq!(diags.next().expect("diagnostic").expect("row").kind, DiagKind::AwaitOutsideAsync);
+            assert_eq!(diags.next().ok_or("diagnostic")?.map_err(|_| "row")?.kind, DiagKind::AwaitOutsideAsync);
             assert!(diags.next().is_none(), "{src}");
         }
+        Ok(())
     }
 
     #[test]
-    fn modes_agree_between_signature_and_body() {
+    fn modes_agree_between_signature_and_body() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let other = sig::COMPTIME | sig::CONST | sig::PURE | sig::HAS_BODY;
         for (src, mode, bits) in [
@@ -5689,15 +5754,16 @@ mod verification_tests {
             let flags = sig::with_fn_mode(other | sig::FN_MODE_MASK, mode);
             assert_eq!(flags, other | bits);
             assert_eq!(sig::fn_mode(flags), mode);
-            let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).expect("signature");
-            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).map_err(|_| "signature")?;
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
             assert_eq!(signature.view().fn_mode(), mode);
             assert_eq!(body.view().fn_mode(), mode);
         }
+        Ok(())
     }
 
     #[test]
-    fn clauses_and_erased_syntax_survive_lowering() {
+    fn clauses_and_erased_syntax_survive_lowering() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         let src = "fn f(x: u32) requires true recommends true, false ensures true decreases x, 0 {
             ghost let y = x;
@@ -5705,26 +5771,28 @@ mod verification_tests {
             ghost { y }
             proof { }
         }";
-        let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+        let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
         let v = body.view();
         assert!(v.verification().is_enabled());
         assert!(v.diags.is_empty(), "{:?}", v.diags);
         assert!(v.unhandled.is_empty(), "{:?}", v.unhandled);
-        assert_eq!(v.requires().expect("requires").len(), 1);
-        assert_eq!(v.ensures().expect("ensures").len(), 1);
-        let recommendations = v.recommends().expect("recommends");
-        let measures = v.decreases().expect("decreases");
+        assert_eq!(v.requires().map_err(|_| "requires")?.len(), 1);
+        assert_eq!(v.ensures().map_err(|_| "ensures")?.len(), 1);
+        let recommendations = v.recommends().map_err(|_| "recommends")?;
+        let measures = v.decreases().map_err(|_| "decreases")?;
         assert_eq!(recommendations.len(), 2);
         assert_eq!(measures.len(), 2);
         assert_ne!(recommendations, measures);
+        let count = u32::try_from(v.exprs.len()).map_err(|_| "expression count")?;
         for expected in [BlockKind::Ghost, BlockKind::Proof] {
-            assert!((0..v.exprs.len()).any(|i| {
-                matches!(v.expr(ExprId(u32::try_from(i).unwrap())), Ok(Expr::Block { kind, .. }) if kind == expected)
+            assert!((0..count).map(ExprId).any(|id| {
+                matches!(v.expr(id), Ok(Expr::Block { kind, .. }) if kind == expected)
             }));
         }
         with alloc = alloc {
             let lets = crate::scratch::guard(ghost_lets(&v), alloc);
             assert_eq!(&lets[..], &[StmtId(0)]);
         }
+        Ok(())
     }
 }

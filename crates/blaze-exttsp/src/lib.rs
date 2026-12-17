@@ -190,16 +190,28 @@ struct Chain {
     weight: u128,
 }
 
-// The representative is always the lowest original index. At most 128
-// u64 weights and a u32 singleton or page-sized chain fit a u128 product.
+// The representative is always the lowest original index. A static chain
+// can count both endpoints of every directed pair among u32::MAX nodes,
+// but each member contributes fewer than 2^33 counts of at most u64::MAX.
+// Thus the 128-member sum fits in u128 even when a cross product does not.
 fn density(chains: &[Chain], a: usize, b: usize) -> Ordering {
     let (Some(x), Some(y)) = (chains.get(a), chains.get(b)) else {
         // Invalid indices sort after every valid representative.
         return a.cmp(&b);
     };
-    (y.weight * u128::from(x.bytes.max(1)))
-        .cmp(&(x.weight * u128::from(y.bytes.max(1))))
-        .then_with(|| a.cmp(&b))
+    let xb = u128::from(x.bytes.max(1));
+    let yb = u128::from(y.bytes.max(1));
+    let cmp = match (y.weight.checked_mul(xb), x.weight.checked_mul(yb)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        // Compare integer parts first. Both remainders are smaller than
+        // their u64 divisors, so their cross products always fit.
+        (None, None) => (y.weight / yb)
+            .cmp(&(x.weight / xb))
+            .then_with(|| ((y.weight % yb) * xb).cmp(&((x.weight % xb) * yb))),
+    };
+    cmp.then_with(|| a.cmp(&b))
 }
 
 #[derive(Clone, Copy)]
@@ -374,7 +386,7 @@ impl Graph<'_> {
             head: x.head,
             len: merged_len,
             bytes: x.bytes.checked_add(y.bytes)?,
-            weight: x.weight.saturating_add(y.weight),
+            weight: x.weight.checked_add(y.weight)?,
         };
         let mut offset = 0u64;
         let mut i = x.head;
@@ -411,7 +423,7 @@ impl Graph<'_> {
             if !profile {
                 for i in [u, v] {
                     let chain = self.chains.get_mut(i)?;
-                    chain.weight = chain.weight.saturating_add(u128::from(e.weight)).min(u128::from(u64::MAX));
+                    chain.weight = chain.weight.checked_add(u128::from(e.weight))?;
                 }
             }
         }
@@ -739,7 +751,56 @@ mod tests {
     }
 
     #[test]
-    fn cap_reverse_and_split_account_for_lost_adjacency() {
+    fn distinct_maximum_calls_keep_the_hub_denser_than_its_leaves() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            // Oversized singletons isolate density ordering from merging.
+            let calls = [edge(0, 2, u64::MAX), edge(0, 2, 1), edge(2, 1, u64::MAX)];
+            let order = order_functions(&[u32::MAX; 4], &[], &calls);
+            assert_eq!(order.as_slice(), &[2, 0, 1, 3]);
+            order.free();
+        }
+    }
+
+    #[test]
+    fn density_compares_overflowing_products_without_losing_remainders() {
+        let bytes = u64::from(u32::MAX);
+        let weight = (1u128 << 96) + (1u128 << 65);
+        let x = Chain { head: 0, len: 1, bytes, weight };
+        let y = Chain { head: 1, weight: weight + 1, ..x };
+        let z = Chain { head: 2, weight: 1, ..x };
+        let chains = [x, y, z];
+        assert_eq!(density(&chains, 0, 1), Ordering::Greater);
+        assert_eq!(density(&chains, 1, 2), Ordering::Less);
+        assert_eq!(density(&chains, 2, 1), Ordering::Greater);
+    }
+
+    #[test]
+    fn empty_singleton_and_zero_byte_cycle_ignore_invalid_calls() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let calls = [
+                edge(0, 1, u64::MAX), edge(1, 2, u64::MAX), edge(2, 0, u64::MAX),
+                edge(0, 0, u64::MAX), edge(u32::MAX, 0, 1), edge(2, 3, 0),
+            ];
+            let inputs: [&[u32]; 2] = [&[], &[0]];
+            for sizes in inputs {
+                let order = order_functions(sizes, &[u64::MAX; 2], &calls);
+                permutation(&order, sizes.len());
+                assert_eq!(exttsp_score(sizes, &order, &calls), 0);
+                order.free();
+            }
+            let order = order_functions(&[0; 4], &[], &calls);
+            permutation(&order, 4);
+            assert_eq!(order.last(), Some(&3));
+            assert_eq!(exttsp_score(&[0; 4], &order, &calls), 3 * exttsp_edge_score(0, true, u64::MAX));
+            order.free();
+        }
+    }
+
+    #[test]
+    fn cap_reverse_and_split_account_for_lost_adjacency() -> Result<(), core::num::TryFromIntError> {
+        let half = u32::try_from(MAX_CHAIN_BYTES / 2)?;
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             // A colder caller moves first only if the target page can fit both.
@@ -755,7 +816,6 @@ mod tests {
                 assert_eq!(order.as_slice(), &expected);
                 order.free();
             }
-            let half = u32::try_from(MAX_CHAIN_BYTES / 2).unwrap();
             for extra in [0, 1] {
                 let sizes = [half, half, half + extra];
                 let order = order_functions(&sizes, &[100, 40, 1], &[edge(2, 0, 10)]);
@@ -781,5 +841,6 @@ mod tests {
                 order.free();
             }
         }
+        Ok(())
     }
 }

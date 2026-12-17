@@ -929,7 +929,7 @@ fn cutoff_rows<'a, P: FingerprintPolicy>(view: ZirView<'_>) -> Guarded<'a, Vec<C
 mod tests {
     use super::*;
 
-    fn expansion_body(site: u8, renumber: bool) -> [u8; 32] using alloc: Alloc<'_> {
+    fn expansion_body(site: u8, renumber: bool) -> Result<[u8; 32], std::string::String> using alloc: Alloc<'_> {
         use blaze_expand::{Ctx, CtxNode, DefSite, Delim, Fragment, Mark, MarkOf, TokenOrigin,
             TokenStream, Transparency};
         use blaze_surface::{ContentId, CrateItemKey};
@@ -940,47 +940,50 @@ mod tests {
             of: MarkOf::This, transparency: Transparency::Opaque, edition, local_inner: false,
             site: DefSite { krate: CrateItemKey(ContentId([byte; 32])), module: None },
         };
+        let stream_error = |err| std::format!("build marked function: {err:?}");
         let mut stream = TokenStream::new_in(alloc);
         if renumber {
-            stream.context(CtxNode { parent: root, mark: mark(9) }).unwrap();
+            stream.context(CtxNode { parent: root, mark: mark(9) }).map_err(stream_error)?;
         }
-        let parent = stream.context(CtxNode { parent: root, mark: mark(site) }).unwrap();
-        let marked = stream.context(CtxNode { parent, mark: mark(3) }).unwrap();
-        stream.ident("fn", root).unwrap();
-        stream.ident("f", root).unwrap();
-        stream.open(Delim::Paren, root).unwrap();
-        stream.close(Delim::Paren, root).unwrap();
-        stream.open(Delim::Brace, root).unwrap();
-        stream.ident("x", marked).unwrap();
-        stream.close(Delim::Brace, root).unwrap();
-        let origins = (0..stream.len()).map(|i| TokenOrigin::Def(u32::try_from(i).unwrap()));
+        let parent = stream.context(CtxNode { parent: root, mark: mark(site) }).map_err(stream_error)?;
+        let marked = stream.context(CtxNode { parent, mark: mark(3) }).map_err(stream_error)?;
+        stream.ident("fn", root).map_err(stream_error)?;
+        stream.ident("f", root).map_err(stream_error)?;
+        stream.open(Delim::Paren, root).map_err(stream_error)?;
+        stream.close(Delim::Paren, root).map_err(stream_error)?;
+        stream.open(Delim::Brace, root).map_err(stream_error)?;
+        stream.ident("x", marked).map_err(stream_error)?;
+        stream.close(Delim::Brace, root).map_err(stream_error)?;
+        let count = u32::try_from(stream.len()).map_err(|err| std::format!("token count: {err}"))?;
+        let origins = (0..count).map(TokenOrigin::Def);
         let expansion = crate::expand::test_expansion(stream, origins, None);
         let slab = guard(crate::ZirSlab::from_expansion(
             &expansion, Edition::Edition2021, crate::Extensions::NONE, Fragment::Items,
-        ).expect("marked function"), alloc);
-        slab.view().item_body_hash[0]
+        ).map_err(|err| std::format!("lower marked function: {err:?}"))?, alloc);
+        Ok(slab.view().item_body_hash[0])
     }
 
     #[test]
-    fn expansion_fingerprints_follow_parent_marks_and_ignore_context_numbers() {
+    fn expansion_fingerprints_follow_parent_marks_and_ignore_context_numbers() -> Result<(), std::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let original = expansion_body(1, false);
-            assert_ne!(original, expansion_body(2, false));
-            assert_eq!(original, expansion_body(1, true));
+            let original = expansion_body(1, false)?;
+            assert_ne!(original, expansion_body(2, false)?);
+            assert_eq!(original, expansion_body(1, true)?);
         }
+        Ok(())
     }
 
     #[test]
-    fn attribute_spacing_is_inert_but_macro_input_spacing_matters() {
+    fn attribute_spacing_is_inert_but_macro_input_spacing_matters() -> Result<(), crate::ParseError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let a = "#[repr(C, align(16))] fn f() {}";
             let b = "#[repr ( C , align (16) )] fn f() {}";
             let c = "#[repr(C, align(16))]fn f() {}";
-            let first = guard(ZirFile::parse(a).expect("tight attribute"), alloc);
-            let second = guard(ZirFile::parse(b).expect("spaced attribute"), alloc);
-            let adjacent = guard(ZirFile::parse(c).expect("adjacent attribute"), alloc);
+            let first = guard(ZirFile::parse(a)?, alloc);
+            let second = guard(ZirFile::parse(b)?, alloc);
+            let adjacent = guard(ZirFile::parse(c)?, alloc);
             assert_eq!(first.item_sig_hash[0], second.item_sig_hash[0]);
             let hash = |text: &str| normalized_token_hash(text, Edition::CURRENT, "test");
             assert_eq!(hash(a), hash(b));
@@ -1003,34 +1006,36 @@ mod tests {
                 expanded(first.view(), first.item_sig_tokens[0]),
                 expanded(adjacent.view(), adjacent.item_sig_tokens[0]),
             );
-            let tight = guard(ZirFile::parse("fn f() { stringify!(a+b); }").expect("tight call"), alloc);
-            let spaced = guard(ZirFile::parse("fn f() { stringify!(a + b); }").expect("spaced call"), alloc);
+            let tight = guard(ZirFile::parse("fn f() { stringify!(a+b); }")?, alloc);
+            let spaced = guard(ZirFile::parse("fn f() { stringify!(a + b); }")?, alloc);
             assert_ne!(tight.item_body_hash[0], spaced.item_body_hash[0]);
             assert_ne!(
                 expanded(tight.view(), tight.item_tokens[0]),
                 expanded(spaced.view(), spaced.item_tokens[0]),
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn nested_macro_adjacency_affects_bodies_and_fragments() {
+    fn nested_macro_adjacency_affects_bodies_and_fragments() -> Result<(), crate::ParseError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let a = "fn f() -> &'static str { stringify!(a+b) }";
             let b = "fn f() -> &'static str { stringify!(a + b) }";
-            let first = guard(ZirFile::parse(a).expect("tight"), alloc);
-            let second = guard(ZirFile::parse(b).expect("spaced"), alloc);
+            let first = guard(ZirFile::parse(a)?, alloc);
+            let second = guard(ZirFile::parse(b)?, alloc);
             assert_ne!(first.item_body_hash[0], second.item_body_hash[0]);
             assert_eq!(first.item_sig_hash[0], second.item_sig_hash[0]);
             let hash = |text: &str| normalized_token_hash(text, Edition::CURRENT, "test");
             assert_ne!(hash(a), hash(b));
             assert_eq!(hash("m!(a)+b"), hash("m!(a) + b"));
         }
+        Ok(())
     }
 
     #[test]
-    fn coroutine_body_changes_propagate() {
+    fn coroutine_body_changes_propagate() -> Result<(), crate::ParseError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             for (before, after) in [
@@ -1038,20 +1043,21 @@ mod tests {
                 ("gen fn f() -> u8 { yield 1; }", "gen fn f() -> u8 { yield 2; }"),
                 ("async gen fn f() -> u8 { yield 1; }", "async gen fn f() -> u8 { yield 2; }"),
             ] {
-                let old = guard(ZirFile::parse(before).expect("old"), alloc);
-                let new = guard(ZirFile::parse(after).expect("new"), alloc);
+                let old = guard(ZirFile::parse(before)?, alloc);
+                let new = guard(ZirFile::parse(after)?, alloc);
                 let plan = guard(verify_early_cutoff(old.view(), new.view()), alloc);
                 assert_eq!(plan.decisions[0].verdict, ItemCutoff::SignatureChanged, "{before}");
                 assert!(plan.decisions[0].propagates_to_dependents, "{before}");
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn cutoff_reuses_generic_owner_for_sibling_methods() {
+    fn cutoff_reuses_generic_owner_for_sibling_methods() -> Result<(), crate::ParseError> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
-            let file = guard(ZirFile::parse("impl<T> S<T> { fn a() {} fn b() {} }").expect("impl"), alloc);
+            let file = guard(ZirFile::parse("impl<T> S<T> { fn a() {} fn b() {} }")?, alloc);
             let view = file.view();
             let canonical = cutoff_rows::<CanonicalPolicy>(view);
             let omitted = cutoff_rows::<OmitInlineBodyFromSigPolicy>(view);
@@ -1061,5 +1067,6 @@ mod tests {
                 assert_eq!(canonical[method].body, omitted[method].body);
             }
         }
+        Ok(())
     }
 }

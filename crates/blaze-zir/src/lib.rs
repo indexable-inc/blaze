@@ -568,7 +568,7 @@ impl ZirFile {
 
 #[cfg(test)]
 #[test]
-fn deferred_bodies_select_only_their_own_rendered_holes() {
+fn deferred_bodies_select_only_their_own_rendered_holes() -> Result<(), &'static str> {
     use blaze_expand::{HoleOf, TokenOrigin};
     use crate::scratch::guard;
 
@@ -581,21 +581,23 @@ fn deferred_bodies_select_only_their_own_rendered_holes() {
             (22, 24, 13), (25, 26, 14), (26, 27, 15), (27, 28, 16), (28, 29, 17),
             (29, 33, 18), (33, 34, 19),
         ];
-        let tokens = blaze_expand::lex(text, blaze_expand::Edition::E2021, alloc).expect("tokens");
+        let tokens = blaze_expand::lex(text, blaze_expand::Edition::E2021, alloc)
+            .map_err(|_| "lex rendered holes")?;
         let origins = places.iter().map(|&(_, _, index)| TokenOrigin::Def(index));
         let mut expansion = expand::test_expansion(tokens, origins, Some(18));
         expansion.holes.push(blaze_expand::Hole { token: 5, of: HoleOf::Column });
         let mut scratch = OutlineScratch::new_in(alloc);
         let slab = guard(ZirSlab::from_expansion(&expansion, Edition::Edition2021, Extensions::NONE, RenderedItems {
             text, columns: None, places: &places, scratch: &mut scratch,
-        }).expect("rendered expansion"), alloc);
-        let first = guard(slab.file.lower_body(ItemIdx(0)).expect("first body"), alloc);
-        let middle = guard(slab.file.lower_body(ItemIdx(1)).expect("middle body"), alloc);
-        let last = guard(slab.file.lower_body(ItemIdx(2)).expect("last body"), alloc);
+        }).map_err(|_| "lower rendered expansion")?, alloc);
+        let first = guard(slab.file.lower_body(ItemIdx(0)).map_err(|_| "lower first body")?, alloc);
+        let middle = guard(slab.file.lower_body(ItemIdx(1)).map_err(|_| "lower middle body")?, alloc);
+        let last = guard(slab.file.lower_body(ItemIdx(2)).map_err(|_| "lower last body")?, alloc);
         assert_eq!(first.view().holes, &[Hole::new(1, HoleOf::Column)]);
         assert!(middle.view().holes.is_empty());
         assert_eq!(last.view().holes, &[Hole::new(1, HoleOf::Line)]);
     }
+    Ok(())
 }
 
 impl DropWith<Alloc<'_>> for ZirFile {

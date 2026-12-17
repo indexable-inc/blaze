@@ -653,7 +653,7 @@ impl Bpg2Profile {
 
     /// Cross-run exponential moving decay merge (`old * decay_num / decay_den + fresh`),
     /// dropping entries whose decayed observation counts reach zero (Rule 86).
-    /// Returns an empty profile if the combined tables cannot be allocated.
+    /// A zero denominator means one. Returns an empty profile on allocation failure.
     pub fn merge_decayed(&self, fresh: &Self, decay_num: u64, decay_den: u64, alloc: Alloc<'_>) -> Self {
         let den: u64 = decay_den.max(1);
         let decay = |val: u64| -> u64 {
@@ -843,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn bpg2_roundtrip_corruption_and_policy_thresholds() {
+    fn bpg2_roundtrip_corruption_and_policy_thresholds() -> Result<(), &'static str> {
         let alloc: Alloc<'_> = blaze_own::testing::heap().alloc();
         let b1: [u8; 32] = body_id(1);
         let b2: [u8; 32] = body_id(2);
@@ -897,7 +897,7 @@ mod tests {
         let prof: LinearGuard<Bpg2Profile, _> = LinearGuard::new(profile, |p| p.drop_with(alloc));
         let mut bytes = prof.encode_bytes(alloc);
         let decoded: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
-            Bpg2Profile::decode_bytes(&bytes, alloc).expect("valid BPG2 decodes"),
+            Bpg2Profile::decode_bytes(&bytes, alloc).map_err(|_| "valid BPG2 rejected")?,
             |p| p.drop_with(alloc),
         );
         assert_eq!(decoded.branches(), prof.branches());
@@ -905,9 +905,9 @@ mod tests {
         assert_eq!(decoded.encode_bytes(alloc).as_slice(), bytes.as_slice());
 
         // Lookup methods.
-        let p_unpred: BranchEntropyEntry = decoded.branch_policy(b1, 12).expect("branch 12 present");
+        let p_unpred: BranchEntropyEntry = decoded.branch_policy(b1, 12).ok_or("missing branch 12")?;
         assert!(p_unpred.should_if_convert(DEFAULT_IF_CONVERT_PERMILLE));
-        let p_pred: BranchEntropyEntry = decoded.branch_policy(b1, 24).expect("branch 24 present");
+        let p_pred: BranchEntropyEntry = decoded.branch_policy(b1, 24).ok_or("missing branch 24")?;
         assert!(!p_pred.should_if_convert(DEFAULT_IF_CONVERT_PERMILLE));
         assert!(decoded.branch_policy(b1, 999).is_none());
 
@@ -917,24 +917,100 @@ mod tests {
         assert!(hints.get(1).is_some_and(|e| !e.should_specialize(DEFAULT_VALUE_SPEC_PERMILLE)));
 
         // Corruption rejection: flipping any payload or digest byte fails BLAKE3 verification.
-        *bytes.get_mut(20).expect("payload byte") ^= 0x01;
-        assert_eq!(
-            Bpg2Profile::decode_bytes(&bytes, alloc).unwrap_err(),
-            Bpg2Error::BadDigest
-        );
+        *bytes.get_mut(20).ok_or("missing payload byte")? ^= 0x01;
+        assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::BadDigest);
 
         // Bad magic & truncation checks.
-        *bytes.get_mut(20).expect("payload byte") ^= 0x01;
-        *bytes.get_mut(3).expect("magic byte") = b'1';
-        assert_eq!(
-            Bpg2Profile::decode_bytes(&bytes, alloc).unwrap_err(),
-            Bpg2Error::BadMagic
+        *bytes.get_mut(20).ok_or("missing payload byte")? ^= 0x01;
+        *bytes.get_mut(3).ok_or("missing magic byte")? = b'1';
+        assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::BadMagic);
+        *bytes.get_mut(3).ok_or("missing magic byte")? = b'2';
+        assert_eq!(decode_error(bytes.get(..10).ok_or("missing prefix")?, alloc)?, Bpg2Error::TooShort);
+        Ok(())
+    }
+
+    fn decode_error(bytes: &[u8], alloc: Alloc<'_>) -> Result<Bpg2Error, &'static str> {
+        match Bpg2Profile::decode_bytes(bytes, alloc) {
+            Err(error) => Ok(error),
+            Ok(profile) => {
+                profile.drop_with(alloc);
+                Err("malformed profile accepted")
+            }
+        }
+    }
+
+    #[test]
+    fn empty_profile_and_invalid_header_lengths() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let empty = Bpg2Profile::empty();
+        let mut bytes = empty.encode_bytes(alloc);
+        empty.drop_with(alloc);
+        assert_eq!(bytes.len(), BPG2_HEADER_BYTES + BPG2_TRAILER_BYTES);
+        let decoded = Bpg2Profile::decode_bytes(&bytes, alloc).map_err(|_| "empty record rejected")?;
+        assert!(decoded.branches().is_empty() && decoded.values().is_empty());
+        decoded.drop_with(alloc);
+
+        *bytes.get_mut(4).ok_or("missing version")? = 2;
+        assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::BadVersion(2));
+        *bytes.get_mut(4).ok_or("missing version")? = 1;
+        for start in [8usize, 12] {
+            let end = start + 4;
+            bytes.get_mut(start..end).ok_or("missing count")?.fill(0xff);
+            assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::LengthMismatch);
+            bytes.get_mut(start..end).ok_or("missing count")?.fill(0);
+        }
+        bytes.push(0);
+        assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::LengthMismatch);
+        assert_eq!(record_len(usize::MAX, 0), None);
+        assert_eq!(record_len(0, usize::MAX), None);
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_duplicate_branch_and_descending_values() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let body = body_id(4);
+        let branch = BranchEntropyEntry { body, br_inst: 1, taken: 1, not_taken: 0, mispredicts: 0 };
+        let value = ValueProfileEntry { body, param_idx: 0, hot_value: 2, hits: 1, total: 1 };
+        // Bypass new_in's sort and coalescing to exercise key checks after digest validation.
+        let mut raw = Bpg2Profile::guarded(2, 2, alloc).map_err(|_| "profile allocation failed")?;
+        with alloc = alloc {
+            raw.branches.extend_from_slice(&[branch, branch]);
+            raw.values.extend_from_slice(&[value, ValueProfileEntry { hot_value: 1, ..value }]);
+        }
+        let bytes = raw.encode_bytes(alloc);
+        assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::NonCanonicalBranch(1));
+        let short = bytes.get(..bytes.len().saturating_sub(1)).ok_or("missing record")?;
+        assert_eq!(decode_error(short, alloc)?, Bpg2Error::LengthMismatch);
+        raw.branches.truncate(1);
+        let bytes = raw.encode_bytes(alloc);
+        assert_eq!(decode_error(&bytes, alloc)?, Bpg2Error::NonCanonicalValue(1));
+        Ok(())
+    }
+
+    #[test]
+    fn coalescing_and_decay_saturate_or_drop_zero_rows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let body = body_id(5);
+        let branch = BranchEntropyEntry {
+            body, br_inst: 1, taken: u64::MAX, not_taken: 2, mispredicts: u64::MAX,
+        };
+        let value = ValueProfileEntry {
+            body, param_idx: 0, hot_value: 1, hits: u64::MAX, total: u64::MAX,
+        };
+        let old = LinearGuard::new(
+            Bpg2Profile::new_in(&[branch, branch], &[value, value], alloc),
+            |p| p.drop_with(alloc),
         );
-        *bytes.get_mut(3).expect("magic byte") = b'2';
-        assert_eq!(
-            Bpg2Profile::decode_bytes(bytes.get(..10).expect("short prefix"), alloc).unwrap_err(),
-            Bpg2Error::TooShort
-        );
+        assert_eq!(old.branches(), &[BranchEntropyEntry { not_taken: 4, ..branch }]);
+        assert_eq!(old.values(), &[value]);
+        assert_eq!(branch.total(), u64::MAX);
+        let empty = LinearGuard::new(Bpg2Profile::empty(), |p| p.drop_with(alloc));
+        let scaled = LinearGuard::new(old.merge_decayed(&empty, u64::MAX, 0, alloc), |p| p.drop_with(alloc));
+        assert_eq!(scaled.branch_counts(body, 1), Some((u64::MAX, u64::MAX)));
+        assert_eq!(scaled.values(), &[value]);
+        let dropped = LinearGuard::new(old.merge_decayed(&empty, 0, 1, alloc), |p| p.drop_with(alloc));
+        assert!(dropped.branches().is_empty() && dropped.values().is_empty());
     }
 
     #[test]
@@ -979,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn bpg2_lookup_helpers_by_body_id_symbol_and_block() {
+    fn bpg2_lookup_helpers_by_body_id_symbol_and_block() -> Result<(), &'static str> {
         use blaze_lir::{
             Flags, IntCond, Ty,
             builder::{Builder, Full, Param, Variadic},
@@ -1004,9 +1080,9 @@ mod tests {
         b.begin(arm_b);
         let c2: blaze_lir::Value = b.iconst(Ty::I64, 2);
         b.ret(&[c2]);
-        let func: blaze_lir::Func<Alloc<'_>> = b.finish_checked().expect("diamond LIR builds");
+        let func: blaze_lir::Func<Alloc<'_>> = b.finish_checked().map_err(|_| "invalid diamond LIR")?;
         let view: View<'_> = func.view();
-        let entry_br: u32 = u32::try_from(view.terminator(Block(0))).expect("br_inst fits u32");
+        let entry_br: u32 = u32::try_from(view.terminator(Block(0))).map_err(|_| "br_inst overflow")?;
 
         let sym: Symbol = Symbol::of_name("demo::branch_fn");
         let bid: BodyId = BodyId(sym.0);
@@ -1076,10 +1152,11 @@ mod tests {
         // Value specialization selects the highest-hit dominant candidate for `param_idx = 0`.
         let spec0: ValueProfileEntry = prof
             .should_specialize(sym, 0, DEFAULT_VALUE_SPEC_PERMILLE)
-            .expect("param 0 qualifies for specialization");
+            .ok_or("param 0 did not qualify for specialization")?;
         assert_eq!(spec0.hot_value, 2);
         assert_eq!(spec0.hits, 900);
         assert!(prof.should_specialize(bid, 1, DEFAULT_VALUE_SPEC_PERMILLE).is_none());
         assert!(prof.should_specialize(bid, 2, DEFAULT_VALUE_SPEC_PERMILLE).is_none());
+        Ok(())
     }
 }

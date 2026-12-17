@@ -232,7 +232,7 @@ pub fn outline_token_record<'a>(
 
 #[cfg(test)]
 #[test]
-fn split_fields_and_metatypes_preserve_following_siblings_and_item_extents() {
+fn split_fields_and_metatypes_preserve_following_siblings_and_item_extents() -> Result<(), std::string::String> {
     use blaze_expand::{OriginMaps, TokenOrigin, Transparency, lex, token_record};
     use blaze_own::testing::{TestArena, TestArenaOpts};
 
@@ -244,23 +244,25 @@ fn split_fields_and_metatypes_preserve_following_siblings_and_item_extents() {
         let storage = TestArena::new(TestArenaOpts { .. });
         let arena = storage.arena();
         let alloc = arena.alloc();
-        let stream = lex(text, blaze_expand::Edition::E2024, alloc).expect("fixture lexes");
+        let stream = lex(text, blaze_expand::Edition::E2024, alloc)
+            .map_err(|err| std::format!("fixture lexes: {err:?}"))?;
         let mut origins = vector::<TokenOrigin>(alloc);
         with alloc = alloc {
             origins.resize(stream.len(), TokenOrigin::Made(Transparency::Transparent));
             let record = token_record(arena, &stream, &origins, &OriginMaps::NONE)
-                .expect("fixture token record");
-            let tokens = Tokens::open(record).expect("record opens");
+                .map_err(|err| std::format!("fixture token record: {err:?}"))?;
+            let tokens = Tokens::open(record).map_err(|err| std::format!("record opens: {err:?}"))?;
             let outline = outline_token_record(tokens, crate::detect_verification_enabled(text))
-                .expect("balanced item events");
+                .map_err(|err| std::format!("balanced item events: {err:?}"))?;
             assert!(outline.errors().is_empty(), "{text}");
             let entries = outline.entries();
             assert_eq!(entries.len(), 2, "{text}");
             assert_eq!(outline.name(&entries[0], tokens), Some("first"));
             assert_eq!(outline.name(&entries[1], tokens), Some("next"));
             assert_eq!(entries[0].extent.end, entries[1].extent.start);
-            assert_eq!(entries[1].extent.end, u32::try_from(tokens.len()).expect("fixture fits"));
+            assert_eq!(usize::try_from(entries[1].extent.end), Ok(tokens.len()));
             assert_eq!(entries[1].parent, None);
         }
     }
+    Ok(())
 }

@@ -851,28 +851,29 @@ mod tests {
             "impl Tr for S by self.get::<fn() -> T;",
             "impl Tr for S by self.inner unexpected {}",
         ] {
-            let error = with alloc = alloc { impl_header(src, Edition::E2024).unwrap_err() };
-            assert_eq!(error, HeaderError::Unclosed, "{src}");
+            let result = with alloc = alloc { impl_header(src, Edition::E2024) };
+            assert_eq!(result.err(), Some(HeaderError::Unclosed), "{src}");
             assert_eq!(impl_delegate_expr(src, Edition::E2024), None, "{src}");
         }
     }
 
     #[test]
-    fn higher_ranked_binders_do_not_split_impl_headers() {
+    fn higher_ranked_binders_do_not_split_impl_headers() -> Result<(), HeaderError> {
         let alloc = blaze_own::testing::heap().alloc();
         for (src, trait_, ty) in [
             ("impl dyn for<'a> Trait<'a> {}", None, "dyn for<'a> Trait<'a>"),
             ("impl Tr for for<'a> fn(&'a str) {}", Some("Tr"), "for<'a> fn(&'a str)"),
             ("impl Tr for dyn for<'a> Trait<'a> {}", Some("Tr"), "dyn for<'a> Trait<'a>"),
         ] {
-            let header = with alloc = alloc { impl_header(src, Edition::E2024).unwrap() };
+            let header = with alloc = alloc { impl_header(src, Edition::E2024)? };
             assert_eq!(header.trait_, trait_, "{src}");
             assert_eq!(header.self_ty, ty, "{src}");
         }
+        Ok(())
     }
 
     #[test]
-    fn delegation_requires_a_complete_type_or_bound() {
+    fn delegation_requires_a_complete_type_or_bound() -> Result<(), HeaderError> {
         let alloc = blaze_own::testing::heap().alloc();
         for (src, ty, target) in [
             ("impl Tr for crate::by::S {}", "crate::by::S", None),
@@ -937,10 +938,11 @@ mod tests {
                 Some("if self.n < 2 { self.x } else { self.y }"),
             ),
         ] {
-            let header = with alloc = alloc { impl_header(src, Edition::E2024).unwrap() };
+            let header = with alloc = alloc { impl_header(src, Edition::E2024)? };
             assert_eq!(header.self_ty, ty, "{src}");
             assert_eq!(header.delegate_expr, target, "{src}");
             assert_eq!(impl_delegate_expr(src, Edition::E2024), target, "{src}");
         }
+        Ok(())
     }
 }

@@ -1211,45 +1211,122 @@ mod tests {
     use crate::body::{DiagKind, Edition, Expr, ExprId, LoopSource, NoModule, TestCfg, lower_body};
 
     #[test]
-    fn indices_spelling_never_proves_bounds() {
+    fn only_one_direct_pipe_placeholder_is_accepted() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (src, reject_last) in [
+            ("fn p() { x |> f(a, _) }", false),
+            ("fn p() { x |> f(_, _) }", true),
+            ("fn p() { x |> f((_)) }", true),
+            ("fn p() { x |> f(_, g(_)) }", true),
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "body")?;
+            let v = body.view();
+            let mut diags = v.diags();
+            if reject_last {
+                let diag = diags.next().ok_or("missing placeholder error")?.map_err(|_| "diagnostic")?;
+                assert_eq!(diag.kind, DiagKind::Syntax, "{src}");
+                let range = diag.range.raw();
+                assert_eq!(usize::try_from(range.start).map_err(|_| "offset")?, src.rfind('_').ok_or("hole")?, "{src}");
+                assert_eq!(range.get(src), Some("_"), "{src}");
+            }
+            assert!(diags.next().is_none(), "{src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_pipe_bindings_do_not_capture_pipe_parameter() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn p(pipe: i32) { left() |> f(right() |> g(pipe, _), _, pipe) }";
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "body")?;
+        let v = body.view();
+        assert!(v.diags.is_empty());
+        let (_, &[param]) = v.body().ok_or("body root")? else { return Err("one parameter") };
+        let count = u32::try_from(v.exprs.len()).map_err(|_| "expression count")?;
+        let mut reads = 0;
+        let mut temps = std::vec::Vec::new();
+        for id in (0..count).map(ExprId) {
+            let expr = v.expr(id).map_err(|_| "expression")?;
+            assert!(!matches!(expr, Expr::Underscore));
+            if let Expr::Local { pat, path } = expr {
+                let span = v.expr_range(id).map_err(|_| "local span")?;
+                let text = v.text_at(span).map_err(|_| "local text")?;
+                if v.path(path).map_err(|_| "local path")?.segments.len == 0 {
+                    assert_ne!(pat.0, param);
+                    temps.push((pat, text));
+                } else {
+                    assert_eq!(pat.0, param);
+                    assert_eq!(text, "pipe");
+                    reads += 1;
+                }
+            }
+        }
+        assert_eq!(reads, 2);
+        let &[(inner, "right()"), (outer, "left()")] = temps.as_slice() else {
+            return Err("missing or misplaced pipe temporaries");
+        };
+        assert_ne!(inner, outer);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_pipe_stage_walk_reaches_a_closure_placeholder() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let chain = " |> g(_)".repeat(1024);
+        let src = std::format!("fn f() {{ x |> stage((|| bad(_)){chain}, _) }}");
+        let body = lower_body(&src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "body")?;
+        let v = body.view();
+        let mut diags = v.diags();
+        let diag = diags.next().ok_or("nested placeholder")?.map_err(|_| "diagnostic")?;
+        assert_eq!(diag.kind, DiagKind::Syntax);
+        assert_eq!(usize::try_from(diag.range.raw().start).map_err(|_| "offset")?, src.find('_').ok_or("placeholder")?);
+        assert!(diags.next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn indices_spelling_never_proves_bounds() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for src in [
             "fn f(a: [u8; 1]) { for i in a.indices() { let _ = a[i]; } }",
             "fn f(a: &[u8]) { for i in ((&a).indices()) { let _ = a[i]; } }",
             "fn f(a: Soa<Row>) { for i in a.indices() {} }",
         ] {
-            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "lower body")?;
             let view = body.view();
             assert!(view.diags.is_empty(), "{src}");
             let mut loops = 0;
-            for i in 0..view.exprs.len() {
-                if let Expr::Loop { source, .. } = view.expr(ExprId(u32::try_from(i).unwrap())).unwrap() {
+            let count = u32::try_from(view.exprs.len()).map_err(|_| "expression count")?;
+            for id in (0..count).map(ExprId) {
+                if let Expr::Loop { source, .. } = view.expr(id).map_err(|_| "loop expression")? {
                     assert_eq!(source, LoopSource::ForLoop, "{src}");
                     loops += 1;
                 }
             }
             assert_eq!(loops, 1, "{src}");
         }
+        Ok(())
     }
 
     #[test]
-    fn assignment_rest_is_unique_per_sequence() {
+    fn assignment_rest_is_unique_per_sequence() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
         for src in [
             "fn f() { (.., x, ..) = (1, 2); }",
             "fn f() { S(.., x, ..) = S(1, 2); }",
             "fn f() { [.., x, ..] = [1, 2]; }",
         ] {
-            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "lower body")?;
             let view = body.view();
             let mut diags = view.diags();
-            let diag = diags.next().expect(src).unwrap();
+            let diag = diags.next().ok_or("missing diagnostic")?.map_err(|_| "diagnostic")?;
             assert_eq!(diag.kind, DiagKind::Syntax);
-            assert_eq!(usize::try_from(diag.range.raw().start).unwrap(), src.rfind("..").unwrap());
+            assert_eq!(usize::try_from(diag.range.raw().start).map_err(|_| "range start")?, src.rfind("..").ok_or("rest")?);
             assert!(diags.next().is_none());
         }
         let src = "fn f() { (.., S(x, ..), [.., y]) = (1, S(2), [3]); }";
-        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).map_err(|_| "lower body")?;
         assert!(body.view().diags.is_empty());
+        Ok(())
     }
 }

@@ -671,7 +671,7 @@ fn leb128(sink: &mut impl Sink, value: u64) {
 
 #[cfg(test)]
 mod tests {
-    use blaze_sim::Config;
+    use blaze_sim::{Broke, Config};
 
     use super::*;
 
@@ -696,7 +696,7 @@ mod tests {
             while at < data.len() && tape.more(16, "another put") {
                 let len = match tape.below(3, "put kind") {
                     0 => tape.index(9, "a token's"),
-                    1 => *tape.pick(&EDGES, "edge").expect("EDGES is not empty"),
+                    1 => *tape.pick(&EDGES, "edge").ok_or_else(|| Broke::oracle("EDGES is empty"))?,
                     _ => tape.index(3 * HELD, "any"),
                 }
                 .min(data.len() - at);
@@ -708,6 +708,7 @@ mod tests {
             let want = ContentId::of_domain(&ITEM, &data[..at]);
             assert_eq!(by_hand.finish(), want, "{at} bytes put, streamed against one shot");
             assert_eq!(buffered.finish(), want, "{at} bytes put, buffered against one shot");
+            Ok::<(), Broke>(())
         });
     }
 

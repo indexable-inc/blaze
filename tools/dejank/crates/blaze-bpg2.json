@@ -1,11 +1,18 @@
 {
   "crate": "blaze-bpg2",
   "status": "clean",
-  "lane": "H458",
+  "lane": "H495",
   "edition_2026_11_ready": true,
   "wave": 3,
   "last_pr": 4060,
   "fixed": [
+    {
+      "lane": "H495",
+      "severity": "P2",
+      "summary": "Removed 11 test expect calls and three unwrap_err calls. Unexpected decode success now releases the profile before returning a test error.",
+      "mechanism": "Added tests for empty records, bad versions, maximum header counts, arithmetic overflow, truncated and oversized records, sealed duplicate branch and descending value keys, saturated coalescing, zero numerator and zero denominator decay.",
+      "files": ["crates/blaze-bpg2/src/lib.rs"]
+    },
     {
       "pr": 3900,
       "lane": "H14",
@@ -45,7 +52,7 @@
       "files": [
         "crates/blaze-bpg2/src/lib.rs"
       ],
-      "blocked_by": "One external call at crates/blaze-cli/src/pgo_store.rs:523 returns that exact type from merge_bpg2_profiles."
+      "blocked_by": "H495 verified crates/blaze-cli/src/pgo_store.rs:502-525 imports Vec from blaze_own and declares merge_bpg2_profiles returning Result<Vec<u8, Alloc<'a>>, PgoStoreError>. Line 524 returns Ok(merged.encode_bytes(alloc)) directly. The caller is outside H495 ownership, so crates/blaze-bpg2/src/lib.rs:712 retains pub fn encode_bytes<'a>(&self, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>>."
     }
   ],
   "placement": {
@@ -54,6 +61,7 @@
     "notes": "Standalone #![no_std] BPG2 profile crate cleanly decoupled from blaze-emit and blaze-cli (#3900, #3915)."
   },
   "conclusions": [
+    "H495 static review only. Checked record length and digest precede allocation. Ratios and decay already use wide intermediates and coalescing saturates. Documented the existing denominator floor of one. No production behavior change, no remaining unwrap or expect calls, no builds or tests run.",
     "H458 static audit only. Already on blaze-2026.11. Profile code and tests contain no casts, macro_rules!, allow attributes, std or bstd imports or unsafe code. The open encode_bytes API issue does not block this edition. No local builds, checks or tests ran.",
     "blaze-bpg2 is extracted as a standalone #![no_std] crate shared by blaze-emit and blaze-cli (#3900).",
     "BPG2 wire encode/decode validates exact checked lengths, BLAKE3 digests, strictly canonical unique keys, fallible reservations, and checked block terminator lookups with zero remaining P0/P1 findings (#3915).",

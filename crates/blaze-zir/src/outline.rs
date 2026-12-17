@@ -622,50 +622,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn outline_extents_survive_pretokenized_input() {
+    fn outline_extents_survive_pretokenized_input() -> Result<(), std::string::String> {
         let text = "struct Packet(u8);\nconst TOTAL: usize = { 1 };\n\
             macro_rules! make { () => {} }\nmake!();\ntrait Alias = Sized;\n\
             mod children { pub(in crate::children) fn member() {} }";
         let alloc = blaze_own::testing::heap().alloc();
         let file = with alloc = alloc {
-            guard(outline(text, Edition::CURRENT).expect("expected a source outline"), alloc)
+            let source = outline(text, Edition::CURRENT)
+                .map_err(|err| std::format!("source outline: {err:?}"))?;
+            guard(source, alloc)
         };
         let view = file.view();
         let outline = view.outline();
         let mut roots = outline.children(None);
         let bytes = |range: RangeU32| &text[range.as_range()];
 
-        let packet = roots.next().unwrap();
+        let packet = roots.next().ok_or("missing packet")?;
         assert_eq!(bytes(packet.signature()), "struct Packet");
         assert_eq!(packet.body().map(bytes), Some("(u8)"));
         assert_eq!(packet.end(), ItemIdx(2));
 
-        let total = roots.next().unwrap();
+        let total = roots.next().ok_or("missing total")?;
         assert_eq!(bytes(total.signature()), "const TOTAL: usize");
         assert_eq!(total.body().map(bytes), Some("{ 1 }"));
 
-        let definition = roots.next().unwrap();
+        let definition = roots.next().ok_or("missing definition")?;
         assert_eq!(definition.kind(), ItemKind::MacroRules);
         assert_eq!(definition.name(), Some("make"));
         assert_eq!(definition.body().map(bytes), Some("{ () => {} }"));
 
-        let call = roots.next().unwrap();
+        let call = roots.next().ok_or("missing call")?;
         assert_eq!(bytes(call.signature()), "make!");
         assert_eq!(call.body().map(bytes), Some("()"));
 
-        let alias = roots.next().unwrap();
+        let alias = roots.next().ok_or("missing alias")?;
         assert_eq!(alias.kind(), ItemKind::TraitAlias);
         assert_eq!(bytes(alias.signature()), "trait Alias = Sized");
 
-        let module = roots.next().unwrap();
-        let member = outline.children(Some(module.idx())).next().unwrap();
+        let module = roots.next().ok_or("missing module")?;
+        let member = outline.children(Some(module.idx())).next().ok_or("missing member")?;
         assert!(matches!(member.visibility(), WrittenVis::In(path) if path.of(text) == "crate::children"));
         assert!(roots.next().is_none());
 
         let replay = with alloc = alloc {
             let result = outline_tokens(text, view.raw_tokens, view.token_ranges, view.edition, view.extensions);
-            guard(result.expect("expected a token outline"), alloc)
+            guard(result.map_err(|err| std::format!("token outline: {err:?}"))?, alloc)
         };
         assert!(view == replay.view());
+        Ok(())
     }
 }

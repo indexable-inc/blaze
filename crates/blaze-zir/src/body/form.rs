@@ -1872,7 +1872,9 @@ impl Expr {
             }
             6 => E::If { cond: ExprId(n.a), then: ExprId(n.b), else_: opt_expr(n.c) },
             7 => E::Let { pat: PatId(n.a), init: ExprId(n.b) },
-            8 => E::Match {
+            // An empty match has a real scrutinee and a zero-length arm list.
+            // Absent fields must not decode as IDs or a huge range of rows.
+            8 if n.a != NONE && n.b != NONE && n.c != NONE && n.b.checked_add(n.c).is_some() => E::Match {
                 scrutinee: ExprId(n.a),
                 arms: list(n.b, n.c),
                 source: match n.flags {
@@ -2317,7 +2319,35 @@ impl Arm {
 
     pub fn decode(n: Node) -> Result<Arm, BadRow> {
         check_tag(n, ROW_ARM, "arms")?;
+        if n.a == NONE || n.c == NONE {
+            return Err(bad("arms", n.tag));
+        }
         Ok(Arm { pat: PatId(n.a), guard: opt_expr(n.b), body: ExprId(n.c) })
+    }
+}
+
+#[cfg(test)]
+mod match_rows {
+    use super::{Arm, Expr, ExprId, List, MatchSource, NONE, Node, PatId};
+
+    #[test]
+    fn empty_match_requires_scrutinee_and_valid_arm_range() {
+        let expr = Expr::Match { scrutinee: ExprId(0), arms: List::EMPTY, source: MatchSource::Normal };
+        let row = expr.encode();
+        assert_eq!(Expr::decode(row), Ok(expr));
+        assert!(Expr::decode(Node { a: NONE, ..row }).is_err());
+        assert!(Expr::decode(Node { b: NONE, ..row }).is_err());
+        assert!(Expr::decode(Node { c: NONE, ..row }).is_err());
+        assert!(Expr::decode(Node { b: u32::MAX - 1, c: 2, ..row }).is_err());
+    }
+
+    #[test]
+    fn only_the_guard_is_optional_in_an_arm() {
+        let arm = Arm { pat: PatId(0), guard: None, body: ExprId(1) };
+        let row = arm.encode();
+        assert_eq!(Arm::decode(row), Ok(arm));
+        assert!(Arm::decode(Node { a: NONE, ..row }).is_err());
+        assert!(Arm::decode(Node { c: NONE, ..row }).is_err());
     }
 }
 
