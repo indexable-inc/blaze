@@ -14,10 +14,6 @@ use crate::objc::{
     msg0, msg1, msg2, msg3, msg4, ns_array_of_one, ns_mutable_array, release, retain, sel,
 };
 
-/// `MTLAttributeFormatFloat3` (`30`) from `<Metal/MTLStageInputOutputDescriptor.h>`.
-#[cfg(target_os = "macos")]
-const MTL_ATTRIBUTE_FORMAT_FLOAT3: usize = 30;
-
 /// `MTLIndexTypeUInt32` (`1`) from `<Metal/MTLStageInputOutputDescriptor.h>`.
 #[cfg(target_os = "macos")]
 const MTL_INDEX_TYPE_UINT32: usize = 1;
@@ -247,6 +243,8 @@ impl MetalDevice {
     #[cfg(target_os = "macos")]
     pub(crate) fn triangle_blas_sizes(
         &self,
+        vertices: &MetalBuffer,
+        indices: &MetalBuffer,
         primitive_count: u32,
     ) -> Result<(usize, usize), SiliconError> {
         if !self.supports_raytracing() {
@@ -260,11 +258,14 @@ impl MetalDevice {
             )));
         }
         let _pool = AutoreleasePool::new();
-        // Metal sizes the build from the triangle descriptor without reading geometry buffers.
+        self.validate_buffer_device(vertices)?;
+        self.validate_buffer_device(indices)?;
+        // Metal requires a vertex buffer even for sizing. Supply the same
+        // indexed layout as the build; nil indexBuffer means non-indexed.
         let desc = Self::make_triangle_blas_descriptor(
-            core::ptr::null_mut(),
+            vertices.raw_buffer(),
             12,
-            core::ptr::null_mut(),
+            indices.raw_buffer(),
             usize::try_from(primitive_count).map_err(|_| {
                 SiliconError::InvalidArgument(ErrorMsg::from_str_trunc("BLAS primitive count overflow"))
             })?,
@@ -275,6 +276,8 @@ impl MetalDevice {
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn triangle_blas_sizes(
         &self,
+        _vertices: &MetalBuffer,
+        _indices: &MetalBuffer,
         _primitive_count: u32,
     ) -> Result<(usize, usize), SiliconError> {
         Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
@@ -296,6 +299,8 @@ impl MetalDevice {
                 "Metal GPU reports supportsRaytracing == false",
             )));
         }
+        self.validate_buffer_device(vertex_buf)?;
+        self.validate_buffer_device(index_buf)?;
         validate_triangles(
             vertex_buf.len_bytes(),
             vertex_stride,
@@ -565,15 +570,14 @@ impl MetalDevice {
             )));
         }
 
-        // SAFETY: The triangle descriptor accepts a live Metal vertex buffer or nil for sizing.
+        // SAFETY: The triangle descriptor accepts the live Metal vertex buffer.
         unsafe { msg1::<Id, ()>(geom, sel(c"setVertexBuffer:"), vertex_buf) };
         // SAFETY: The triangle descriptor takes the vertex offset as an NSUInteger.
         unsafe { msg1::<usize, ()>(geom, sel(c"setVertexBufferOffset:"), 0) };
         // SAFETY: The triangle descriptor takes the vertex stride as an NSUInteger.
         unsafe { msg1::<usize, ()>(geom, sel(c"setVertexStride:"), vertex_stride) };
-        // SAFETY: Float3 is a valid MTLAttributeFormat for the triangle descriptor.
-        unsafe { msg1::<usize, ()>(geom, sel(c"setVertexFormat:"), MTL_ATTRIBUTE_FORMAT_FLOAT3) };
-        // SAFETY: The triangle descriptor accepts a live Metal index buffer or nil for sizing.
+        // Packed float3 is the default. setVertexFormat: only exists on macOS 13+.
+        // SAFETY: The triangle descriptor accepts the live Metal index buffer.
         unsafe { msg1::<Id, ()>(geom, sel(c"setIndexBuffer:"), index_buf) };
         // SAFETY: The triangle descriptor takes the index offset as an NSUInteger.
         unsafe { msg1::<usize, ()>(geom, sel(c"setIndexBufferOffset:"), 0) };
@@ -762,6 +766,16 @@ impl MetalDevice {
         instance_buf: &'a MetalBuffer,
         instance_count: usize,
     ) -> Result<ValidatedInstances<'a>, SiliconError> {
+        self.validate_buffer_device(instance_buf)?;
+        for blas in blases {
+            // SAFETY: Each borrowed acceleration structure retains its Metal resource.
+            let owner: Id = unsafe { msg0(blas.raw, sel(c"device")) };
+            if owner != self.raw_device() {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "TLAS child belongs to a different Metal device",
+                )));
+            }
+        }
         if !valid_indices(
             instance_buf.try_borrow_slice::<u8>()?.as_ref(),
             instance_count,

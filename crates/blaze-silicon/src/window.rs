@@ -121,7 +121,19 @@ impl RtComputePass<'_> {
             self.read_textures.iter().chain(self.write_textures).map(|t| t.0)
                 .chain(self.bind_drawable_slot),
             "texture",
-        )
+        )?;
+        // A texture that is written must occupy a single argument, even
+        // for read-write access. Encoder boundaries separate successive passes.
+        for (index, &(slot, output)) in self.write_textures.iter().enumerate() {
+            if self.read_textures.iter().chain(self.write_textures.iter().take(index))
+                .any(|&(_, other)| core::ptr::eq(other, output))
+            {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
+                    "Metal writable texture at slot {slot} aliases another binding in this pass"
+                ))));
+            }
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -1232,6 +1244,13 @@ impl LiveMetalWindow {
             pass.validate()?;
         }
         let _pool = AutoreleasePool::new();
+        // SAFETY: The live CAMetalLayer retains its configured device.
+        let owner: Id = unsafe { msg0(self.layer, sel(c"device")) };
+        if owner != metal.raw_device() {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "Window layer belongs to a different Metal device",
+            )));
+        }
         let slot = self.ring_cursor;
 
         let frame = self.in_flight.get_mut(slot).ok_or_else(|| {
@@ -1389,6 +1408,7 @@ impl MetalDevice {
     > {
         let rebuild = if let Some((tlas, instances, count, scratch)) = tlas_rebuild {
             let validated = self.validate_tlas_instances(blases, instances, count)?;
+            self.validate_buffer_device(scratch)?;
             bind(instances)?;
             bind(scratch)?;
             Some((tlas, validated, scratch))
@@ -1396,10 +1416,28 @@ impl MetalDevice {
             None
         };
         for pass in passes {
+            self.validate_pipeline_device(pass.kernel, pass.threads_per_tg)?;
+            for &(_, texture) in pass.read_textures.iter().chain(pass.write_textures) {
+                // SAFETY: The texture retains its MTLTexture throughout the query.
+                let owner: Id = unsafe { msg0(texture.raw_texture(), sel(c"device")) };
+                if owner != self.raw_device() {
+                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                        "Pass texture belongs to a different Metal device",
+                    )));
+                }
+            }
             if let Some((_, tlas)) = pass.tlas {
+                // SAFETY: The borrowed TLAS owns the live acceleration structure.
+                let owner: Id = unsafe { msg0(tlas.raw_accel(), sel(c"device")) };
+                if owner != self.raw_device() {
+                    return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                        "Pass TLAS belongs to a different Metal device",
+                    )));
+                }
                 tlas.validate_blases(blases)?;
             }
             for &(_, buffer) in pass.buffers {
+                self.validate_buffer_device(buffer)?;
                 bind(buffer)?;
             }
         }

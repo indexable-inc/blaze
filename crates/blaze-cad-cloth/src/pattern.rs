@@ -705,11 +705,12 @@ impl BytePut<'_> {
 pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
     let mut out = BytePut::new(alloc);
     let cols = 4usize;
-    let cell_w = 550.0f64; // mm
-    let cell_h = 950.0f64; // mm
+    let cell_w = 620.0f64; // mm
+    let cell_h = 1120.0f64; // mm
+    let margin = 45.0f64; // mm
     let rows = patterns.panels.len().div_ceil(cols);
-    let width = (cols as f64) * cell_w + 80.0;
-    let height = (rows.max(1) as f64) * cell_h + 80.0;
+    let width = (cols as f64) * cell_w + 2.0 * margin;
+    let height = (rows.max(1) as f64) * cell_h + 2.0 * margin;
 
     out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ");
     out.push_f64(width);
@@ -737,8 +738,8 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         }
         let col = idx % cols;
         let row = idx / cols;
-        let ox = 40.0 + (col as f64) * cell_w + cell_w * 0.5;
-        let oy = 40.0 + (row as f64) * cell_h + cell_h * 0.5;
+        let ox = margin + (col as f64) * cell_w + cell_w * 0.5;
+        let oy = margin + (row as f64) * cell_h + cell_h * 0.5;
 
         // Compute 2D bounding box in metres.
         let mut min_u = f64::INFINITY;
@@ -749,7 +750,7 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         let right = panel.sample_side(Side::Right, alloc)?;
         let top = panel.sample_side(Side::Top, alloc)?;
         let left = panel.sample_side(Side::Left, alloc)?;
-        let scale = 900.0; // 1 m -> 900 px (fits comfortably in cell)
+        let scale = 1000.0; // One SVG unit per millimetre.
         // Leave room for centring, pixel scaling and rounding to hundredths.
         let limit = f64::MAX / (scale * 400.0);
         let mut valid = false;
@@ -821,6 +822,10 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
                 '&' => out.push_str("&amp;"),
                 '<' => out.push_str("&lt;"),
                 '>' => out.push_str("&gt;"),
+                // XML 1.0 forbids these even in numeric character references.
+                '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+                    out.push_str("\u{fffd}");
+                }
                 other => out.push_str(other.encode_utf8(&mut [0; 4])),
             }
         }

@@ -830,9 +830,11 @@ impl MetalDevice {
         height: u32,
         format: MetalTexFormat,
     ) -> Result<MetalTexture2d, SiliconError> {
-        if width == 0 || height == 0 {
+        // A 2D texture on the Mac GPU families has at most 16K texels per axis.
+        // Reject invalid descriptors before Metal validation can raise an exception.
+        if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height) {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
-                "new_texture_2d requires width > 0 and height > 0",
+                "new_texture_2d requires both dimensions in 1..=16384",
             )));
         }
         let _pool = AutoreleasePool::new();
@@ -1197,7 +1199,7 @@ impl MetalDevice {
                 sel(c"newComputePipelineStateWithDescriptor:options:reflection:error:"),
                 pipe_desc.0,
                 options,
-                core::ptr::null_mut::<c_void>(),
+                core::ptr::null_mut::<Id>(),
                 &raw mut pipe_err,
             )
         };
@@ -1385,6 +1387,44 @@ impl MetalDevice {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn validate_pipeline_device(
+        &self,
+        kernel: &MetalKernel,
+        threads_per_tg: [usize; 3],
+    ) -> Result<(), SiliconError> {
+        // SAFETY: The live device returns an MTLSize. The pipeline's total
+        // thread limit alone does not constrain individual dimensions.
+        let limit: MtlSize = unsafe { msg0(self.device, sel(c"maxThreadsPerThreadgroup")) };
+        let [x, y, z] = threads_per_tg;
+        if x > limit.width || y > limit.height || z > limit.depth {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "Metal threadgroup exceeds a device axis limit",
+            )));
+        }
+        // SAFETY: The live pipeline and each retained buffer expose their
+        // owning MTLDevice. Metal requires the command queue's device for all.
+        let pipeline_device: Id = unsafe { msg0(kernel.pipeline, sel(c"device")) };
+        if pipeline_device != self.device {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "Metal pipeline belongs to a different device",
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn validate_buffer_device(&self, buffer: &MetalBuffer) -> Result<(), SiliconError> {
+        // SAFETY: The borrowed buffer retains its MTLBuffer throughout this query.
+        let owner: Id = unsafe { msg0(buffer.raw, sel(c"device")) };
+        if owner != self.device {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "Metal buffer belongs to a different device",
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     fn submit_internal(
         &self,
         kernel: &MetalKernel,
@@ -1393,14 +1433,29 @@ impl MetalDevice {
         threads_per_tg: [usize; 3],
     ) -> Result<MetalInFlightCmd, SiliconError> {
         validate_dispatch(threadgroups, threads_per_tg, kernel.max_total_threads_per_tg)?;
+        let _pool = AutoreleasePool::new();
+        self.validate_pipeline_device(kernel, threads_per_tg)?;
         let mut leases = AsyncLeases::new();
-        if let ComputeBinding::Indexed { buffers, .. } = &binding {
-            for binding in *buffers {
-                leases.bind(binding.buffer)?;
+        match &binding {
+            ComputeBinding::Root { root, resident } => {
+                self.validate_buffer_device(root)?;
+                for buffer in *resident {
+                    self.validate_buffer_device(buffer)?;
+                }
+            }
+            ComputeBinding::Buffers(buffers) => {
+                for buffer in *buffers {
+                    self.validate_buffer_device(buffer)?;
+                }
+            }
+            ComputeBinding::Indexed { buffers, .. } => {
+                for binding in *buffers {
+                    self.validate_buffer_device(binding.buffer)?;
+                    leases.bind(binding.buffer)?;
+                }
             }
         }
 
-        let _pool = AutoreleasePool::new();
         let host_start_ns = objc::monotonic_ns();
 
         // SAFETY: `self.queue` is a valid `id<MTLCommandQueue>`; `-commandBuffer` returns an
@@ -1743,8 +1798,18 @@ impl MetalBuffer {
                 "MTLBuffer::contents returned null for StorageModeShared buffer",
             )));
         }
-        // SAFETY: `raw` is a valid `id<MTLBuffer>`; `-gpuAddress` returns its 64-bit GPU VA.
-        let gpu_addr: u64 = unsafe { msg0(raw, sel(c"gpuAddress")) };
+        let address = sel(c"gpuAddress");
+        // SAFETY: MTLBuffer conforms to NSObject. The address selector was
+        // introduced in macOS 13 and cannot be sent to older implementations.
+        let supported: objc::Bool = unsafe { msg1(raw, sel(c"respondsToSelector:"), address) };
+        if supported == objc::NO {
+            return Err(buffer_error("MTLBuffer does not support gpuAddress"));
+        }
+        // SAFETY: The live buffer responds to gpuAddress with a 64-bit GPU VA.
+        let gpu_addr: u64 = unsafe { msg0(raw, address) };
+        if gpu_addr == 0 {
+            return Err(buffer_error("MTLBuffer returned a null GPU address"));
+        }
         Ok(Self {
             buffer_id: next_buffer_id()?,
             host_guards: AtomicI32::new(0),

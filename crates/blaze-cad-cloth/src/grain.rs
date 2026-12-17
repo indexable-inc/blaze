@@ -546,7 +546,8 @@ pub fn relax_compression_zones<'a>(
             }
         }
     }
-    raw_edges.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+    // Multiple panel edges can weld to one pair. Fix the floating-point summation order.
+    raw_edges.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then_with(|| x.2.total_cmp(&y.2)));
 
     let mut edges = Vec::new_in(opts.scratch);
     let mut idx = 0usize;

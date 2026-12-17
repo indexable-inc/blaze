@@ -637,7 +637,7 @@ fn copy_path_nul(path: &str, buf: &mut [u8; POSIX_PATH_CAP]) -> Result<*const c_
     if path.is_empty() {
         return Err(ErrorMsg::from_str_trunc("POSIX path must not be empty"));
     }
-    let Some((bytes, [nul, ..])) = buf.split_at_mut_checked(path.len()) else {
+    let Some((nul, bytes)) = buf.get_mut(..=path.len()).and_then(|prefix| prefix.split_last_mut()) else {
         return Err(ErrorMsg::from_fmt(format_args!(
             "POSIX path length {} exceeds max {}",
             path.len(),

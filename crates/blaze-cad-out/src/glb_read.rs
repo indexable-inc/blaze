@@ -1278,6 +1278,9 @@ fn decode_glb<'a>(
             Some(v) => doc.as_bool(v).ok_or(bad("normalized not a bool"))?,
             None => false,
         };
+        if normalized && matches!(component, FLOAT | UNSIGNED_INT) {
+            return Err(bad("only byte and short components can be normalized"));
+        }
         let vrec = views[view];
         let elem_bytes = idx(comps) * comp_size;
         let stride = vrec.stride.unwrap_or(elem_bytes);

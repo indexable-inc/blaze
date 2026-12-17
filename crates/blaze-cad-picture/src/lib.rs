@@ -70,7 +70,7 @@ pub use mesh::{
     render_mesh, render_mesh_scene, render_mesh_scene_planted,
 };
 
-use blaze_cad_field::{Lanes, Points, Scratch, Tape, eval_box, eval_grad, eval_point, eval_points, simplify};
+use blaze_cad_field::{EvalError, Lanes, Points, Scratch, Tape, eval_box, eval_grad, eval_point, eval_points, simplify};
 use blaze_cad_out::{Image, PngError, PngKind, PngOpts};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
@@ -1133,13 +1133,24 @@ fn trace_packet(
         }
 
         stats.points = stats.points.saturating_add(active_n as u64);
-        let _ = eval_points(
+        match eval_points(
             t,
             Points { x: &xs[..eval_n], y: &ys[..eval_n], z: &zs[..eval_n] },
             &mut dists[..eval_n],
             lanes,
             sc,
-        );
+        ) {
+            Ok(()) => {}
+            Err(EvalError::NonFinite { .. }) => {
+                // Discard the whole packet on error. At finite coordinates
+                // scalar tracing handles non-finite distances via intervals.
+                if (0..active_n).any(|j| !xs[j].is_finite() || !ys[j].is_finite() || !zs[j].is_finite()) {
+                    return Err(PictureError::Unbounded);
+                }
+                break;
+            }
+            Err(EvalError::Lengths { .. } | EvalError::GradLengths { .. }) => return Err(PictureError::Unbounded),
+        }
         rounds += 1;
 
         for j in 0..active_n {
@@ -1180,22 +1191,17 @@ fn trace_packet(
             continue;
         }
         let job = jobs[i];
-        let keep_sphere = state[i] == 0 && rounds < 24;
-        let start_len = if keep_sphere {
-            init_len[i]
-        } else if state[i] == 0 {
-            let eps = cam.tolerance_at(at[i], fraction);
-            prev_d[i].min(job.t1 - at[i]).max(eps).max(LEAST_STEP)
-        } else {
-            init_len[i]
-        };
+        // After 24 advances the scalar path still evaluates the new point
+        // before switching to intervals. Keep that decision independent of
+        // how many other rays survived in this packet.
+        let keep_sphere = state[i] == 0;
         hits[job.slot] = trace_from(
             t,
             cam,
             (job.origin, job.dir),
             at[i],
             job.t1,
-            start_len,
+            init_len[i],
             steps[i],
             keep_sphere,
             if keep_sphere { rounds } else { 0 },
