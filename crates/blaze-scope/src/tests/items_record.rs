@@ -988,6 +988,88 @@ fn d189_held_expansion(bump: blaze_own::Bump<'static>) -> (&'static CrateNames<'
 }
 
 #[test]
+fn body_reads_include_the_root_recursion_limit_even_without_a_module_read() {
+    use crate::body_scope::{reads_digest, reads_digest_from_records};
+    use crate::resolve::BodyReads;
+    use crate::GuardedVec;
+
+    let bump = super::SyncFrame::leaked();
+    let alloc = bump.alloc();
+    let reads = BodyReads {
+        modules: GuardedVec::new_in(alloc),
+        enums: GuardedVec::new_in(alloc),
+        macros: GuardedVec::new_in(alloc),
+        deps: GuardedVec::new_in(alloc),
+    };
+    let digest = |src| {
+        let c = d189_solve(src, bump);
+        let bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode names");
+        let stored = NamesRecord::open(VerifiedNames::check(aligned(&bytes, bump)).expect("verify names"));
+        let live = reads_digest(c, None, &reads, alloc).expect("live reads");
+        assert_eq!(live, reads_digest_from_records(&stored, None, &reads, alloc).expect("record reads"));
+        live
+    };
+    assert_ne!(digest("#![no_core]\n#![recursion_limit = \"1\"]"), digest("#![no_core]\n#![recursion_limit = \"2\"]"));
+}
+
+#[test]
+fn held_expression_macro_policy_survives_record_reopening() {
+    use super::macro_edition::{caller, refusals};
+    use crate::prepares::Prepares;
+    use crate::resolve::{BodyDeps, solve_held_body, solve_held_body_from_records};
+    use blaze_unit_graph::StdIs;
+
+    const SRC: &str = "#![no_core]\nmacro_rules! m { () => { 1 } } fn f() { struct Local; m!(); }";
+    let texts = Texts(&[&[("/k/lib.rs", SRC), ("/k/lib.bl", SRC)]]);
+    for (path, std, denied) in [
+        ("/k/lib.rs", StdIs::Bstd(edition::BlazeEdition::Blaze2026_11), 1),
+        ("/k/lib.bl", StdIs::Rust, 0),
+    ] {
+        let bump = super::SyncFrame::leaked();
+        let alloc = bump.alloc();
+        let krate = caller(path, std);
+        let names = resolve_crates(&[krate], Sysroot::default(), &texts, &BodiesPar, bump).expect("hold f");
+        let c = names.krate(0);
+        let body = *c.bodies.first().expect("held function");
+        let deps = BodyDeps::of_names(&names, 0, alloc);
+        let prepares = Prepares::new_in(bump);
+        let live = solve_held_body(c, &deps, &krate, 0, body, &texts, prepares, bump).expect("solve live");
+        assert_eq!(refusals(&live.notes, "m"), denied, "{:?}", live.notes);
+
+        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode names");
+        let stored = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("verify names"));
+        let held = write_held_bodies(c, alloc).expect("encode bodies");
+        let row = HeldBodiesRecord::open(VerifiedHeldBodies::check(aligned(&held, bump)).expect("verify bodies"))
+            .get(body.src.key).expect("held row");
+        let bytes = encode(c, alloc).expect("encode items");
+        let items = ItemsRecord::open_with_files(aligned(&bytes, bump), alloc, move |index, _, _, _, _| {
+            let Some(file) = c.files.get(idx(index)) else { return Ok(None) };
+            CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
+        }).expect("open items");
+        let files = bump.alloc_slice_copy(c.files.as_slice());
+        let host = RecordHost::new(stored, items, c.tree_record, c, files, bump).expect("matching records");
+        let restored = solve_held_body_from_records(&host, row, &deps, krate.into(), 0, &texts, prepares, &crate::task::Scratch::kept, bump)
+            .expect("solve from records");
+        assert_eq!(refusals(&restored.notes, "m"), denied, "{:?}", restored.notes);
+    }
+}
+
+#[test]
+fn record_host_rejects_another_crates_items() {
+    let bump = super::SyncFrame::leaked();
+    let (names, stored, _) = d189_held_expansion(bump);
+    let other = solve_one("#![no_core]\npub struct Foreign;", None);
+    let bytes = encode(other, bump.alloc()).expect("encode foreign items");
+    let items = ItemsRecord::open(aligned(&bytes, bump), bump.alloc()).expect("open foreign items");
+    assert_ne!(items.key(), names.key);
+    let files = bump.alloc_slice_copy(names.files.as_slice());
+    assert!(matches!(
+        RecordHost::new(stored, items, names.tree_record, names, files, bump),
+        Err(crate::tree_record::TreeRecordError::Malformed { what: "held body crate or root module mismatch" })
+    ));
+}
+
+#[test]
 fn held_expansion_uses_call_key_with_different_items_expansions() {
     let bump = super::SyncFrame::leaked();
     let (names, names_record, row) = d189_held_expansion(bump);

@@ -214,6 +214,10 @@ fn nanos_and_deadlines_saturate_at_their_edges() {
     assert!(Deadline::PASSED.passed(Nanos::ZERO));
     assert!(!Deadline::NEVER.passed(now));
     assert!(!Deadline::NEVER.passed(Nanos::MAX));
+    assert_eq!(Deadline::NEVER.left(now), Nanos::MAX);
+    assert_eq!(Deadline::NEVER.left(Nanos::MAX), Nanos::MAX);
+    assert_eq!(Deadline::after(Nanos::MAX, Nanos(1)).left(Nanos::MAX), Nanos::MAX);
+    assert_eq!(Deadline::at(Nanos(u64::MAX - 1)).left(Nanos::MAX), Nanos::ZERO);
     assert!(Deadline::at(Nanos(u64::MAX - 1)).passed(Nanos::MAX));
     assert_eq!(Deadline::NEVER.finite(), None);
     assert_eq!(Deadline::after(Nanos::MAX, Nanos(1)), Deadline::NEVER);

@@ -36,6 +36,7 @@ mod blocks;
 mod block_cfg;
 mod crate_cfg_off;
 mod macro_blocks;
+mod macro_edition;
 mod macro_gen_dollar_crate;
 mod entry;
 mod extern_crate_shadow;

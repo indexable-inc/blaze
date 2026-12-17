@@ -89,6 +89,15 @@
         "crates/blaze-cbor/src/lib.rs",
         "crates/blaze-cbor/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H472",
+      "summary": "Reserve pending CBOR heads before reading byte strings, text and map keys.",
+      "mechanism": "Restrict each string reader to the input prefix available after accounting for pending values and ancestor siblings. Reject impossible lengths before scanning UTF-8 or copying payloads. Cover cursor retries, split indefinite text, odd maps, nested tags, reserved and overlong heads and half NaNs. Static review only.",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/tests.rs"
+      ]
     }
   ],
   "open": [],

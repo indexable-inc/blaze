@@ -575,6 +575,9 @@ struct Module<'a, N> {
     no_implicit_prelude: bool,
     /// Root depth is one. Equal-length jumps coalesce as children are added.
     depth: usize,
+    /// Macro depth at the module's declaration. Fragment depths stay local to
+    /// the module for textual ordering and macro exports.
+    expansion_depth: u32,
     jump: Option<ModId>,
     normal: ModId,
     explicit: ABTreeMap<'a, (Namespace, N), Entry>,
@@ -1625,6 +1628,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 parent: None,
                 no_implicit_prelude: false,
                 depth: if unread.contains(&k) { 1 } else { 0 },
+                expansion_depth: 0,
                 jump: None,
                 normal: id,
                 explicit: ABTreeMap::new_in(alloc),
@@ -1703,6 +1707,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             parent: Some(parent),
             no_implicit_prelude: false,
             depth: 0,
+            expansion_depth: 0,
             jump: None,
             normal: id,
             explicit: ABTreeMap::new_in(alloc),
@@ -1954,7 +1959,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             self.read_outer(facts, m)?;
         }
         let f = facts
-            .with_decls(key, |d| self.read_fragment(m, d, None))
+            .with_decls(key, |d| {
+                // All calls directly in a module's text share its source depth.
+                // Detached blocks have no parent fragment in this solve.
+                let module = &mut self.modules[idx(m)];
+                if module.expansion_depth == 0 {
+                    if let Some(call) = d.calls.first() {
+                        module.expansion_depth = facts.detached_call_depth(call.call);
+                    }
+                }
+                self.read_fragment(m, d, None)
+            })
             .map_err(|error| CellError::Facts { module: key, error })??;
         self.modules[idx(m)].text = f;
         Ok(())
@@ -2146,7 +2161,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             Some((u, _)) => self.frags[idx(u)].depth.saturating_add(1),
             None => 0,
         };
-        let deep = depth >= self.recursion_limit && self.plant != CellPlant::NoRecursionLimit;
+        let absolute_depth = self.modules[idx(m)].expansion_depth.saturating_add(depth);
+        let deep = absolute_depth >= self.recursion_limit && self.plant != CellPlant::NoRecursionLimit;
         for c in d.calls.iter() {
             // A tool attribute (Reference `attributes.tool`: "The tool attributes are ..
             // `rustfmt` and `clippy`", and `register_tool`'s): inert, no call. The first segment
@@ -2527,7 +2543,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             {
                 self.verify_textual_transparent(at.key, f)?;
             }
+            // Every module in this expansion, including its nested modules,
+            // inherits the same macro depth. A module boundary adds no call.
+            let expansion_depth = self.modules[idx(m)].expansion_depth.saturating_add(self.frags[idx(f)].depth);
             for &n in made.iter() {
+                self.modules[idx(n)].expansion_depth = expansion_depth;
                 self.read_text(facts, n)?;
             }
             if let Some(item) = usize::try_from(i).ok().and_then(|ix| self.items.get_mut(ix)) {
@@ -2835,6 +2855,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             parent: None,
             no_implicit_prelude: false,
             depth: 1,
+            expansion_depth: 0,
             jump: None,
             normal: id,
             explicit: ABTreeMap::new_in(alloc),

@@ -175,7 +175,7 @@ fn render_document_scoped(
     let mut cur_style = InlineStyle::default();
     let mut href_stack = LinearGuard::new(BrandedVec::<&str>::new(), |v| v.free(cx));
     let mut list_stack = LinearGuard::new(BrandedVec::<ListKind>::new(), |v| v.free(cx));
-    let mut quote_depth: u8 = 0;
+    let mut quote_depth: usize = 0;
     let mut active_heading: Option<u8> = None;
     let mut pending_li_marker: Option<(u8, Option<u32>)> = None;
 
@@ -591,7 +591,7 @@ fn flush_open(
     blocks: &mut Vec<RenderBlock>,
     cur_spans: &mut Vec<RenderSpan>,
     active_heading: Option<u8>,
-    quote_depth: u8,
+    quote_depth: usize,
     pending_li_marker: &mut Option<(u8, Option<u32>)>,
     cur_align: TextAlign,
     max_blocks: usize,

@@ -317,6 +317,27 @@ fn nested_map_clone_preserves_entries_and_sorted_index() {
 }
 
 #[test]
+fn builder_bounds_capacity_hints_and_walks_deep_values() {
+    deep_case(|| {
+        let mut build = crate::Build::new_in(heap(), heap());
+        build.start_map(usize::MAX);
+        assert_eq!(build.key(text("k")), Ok(()));
+        build.start_list(usize::MAX);
+        for _ in 0..4096 {
+            build.start_list(1);
+        }
+        build.value(Value::Null);
+        for _ in 0..4098 {
+            build.end();
+        }
+        assert!(!build.alloc_failed());
+        let doc = build.finish().unwrap();
+        assert_eq!(depth_of(&doc), 4098);
+        assert_eq!(doc, doc.clone());
+    });
+}
+
+#[test]
 fn deep_values_clone() {
     deep_case(|| {
         for n in [4_000, 4_001] {

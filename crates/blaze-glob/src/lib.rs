@@ -542,6 +542,7 @@ struct Prefix {
 #[blaze::linear]
 struct WalkPath {
     text: cap::String,
+    drive_len: usize,
     id: usize,
     edges: Option<cap::BTreeMap<(usize, cap::String), usize>>,
 }
@@ -567,7 +568,10 @@ impl WalkPath {
 
     fn descend(&mut self, parent: Prefix, name: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         self.text.truncate(parent.len);
-        if parent.len != 0 && !self.text.ends_with(is_separator) {
+        // A bare drive selects that drive's working directory. Adding a
+        // separator here would silently change C:foo into C:/foo.
+        // A component named "C:" under a relative root is still a directory.
+        if parent.len > self.drive_len && !self.text.ends_with(is_separator) {
             self.text.try_push('/')?;
         }
         self.text.try_push_str(name)?;
@@ -600,8 +604,18 @@ pub fn glob_in<T: Tree>(
     tree: &T,
     pattern: &str,
 ) -> Result<cap::Vec<GlobEntry<T::Error>>, WalkError> using alloc: Alloc<'_> {
-    Pattern::parse_in::<WalkError>(pattern, alloc)?;
     let (scope_str, rest, has_root) = split_root(pattern);
+    // In C:**/file the globstar starts a component. Keep syntax error
+    // positions relative to the original pattern, including the drive.
+    let drive_len = if has_root && scope_str.ends_with(':') { scope_str.len() } else { 0 };
+    let body = if drive_len == 0 { pattern } else { rest };
+    Pattern::parse_in::<WalkError>(body, alloc).map_err(|error| match error {
+        WalkError::Pattern(mut syntax) => {
+            syntax.pos += drive_len;
+            WalkError::Pattern(syntax)
+        }
+        WalkError::Alloc(reason) => WalkError::Alloc(reason),
+    })?;
 
     let mut parts = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
     let mut first_recursive = usize::MAX;
@@ -628,6 +642,7 @@ pub fn glob_in<T: Tree>(
 
     let path = WalkPath {
         text: cap::String::try_from_str(scope_str)?,
+        drive_len,
         id: 0,
         edges: overlapping.then(cap::BTreeMap::new),
     };
@@ -650,7 +665,7 @@ pub fn glob_in<T: Tree>(
                     path.descend(parent, s)?;
                     let special = s == "." || s == "..";
                     if (special && dir) || (!special && tree.exists(path.text.as_str())) {
-                        step = Some((at + 1, tree.is_dir(path.text.as_str())));
+                        step = Some((at + 1, special || tree.is_dir(path.text.as_str())));
                         continue;
                     }
                 } else if dir {
@@ -663,16 +678,25 @@ pub fn glob_in<T: Tree>(
                                 let mut names = LinearGuard::new(names, move |v| v.drop_with_alloc_elems(alloc));
                                 todo.try_reserve(names.len())?;
                                 while let Some(entry) = names.pop() {
-                                    todo.push(Todo { parent, entry, at, visit: Visit::Match });
+                                    // A listing may include self and parent. Never let
+                                    // an active globstar follow either back up the tree.
+                                    if let "" | "." | ".." = entry.name.as_str() {
+                                        entry.drop_with(alloc);
+                                    } else {
+                                        todo.push(Todo { parent, entry, at, visit: Visit::Match });
+                                    }
                                 }
-                                if part.leading_dot() {
+                                // The zero-depth branch of ** matches the next
+                                // component against this very same listing.
+                                let dot_at = at + usize::from(part.recursive());
+                                if let Some(dot) = parts.get(dot_at).filter(|candidate| candidate.leading_dot()) {
                                     for special in [".", ".."] {
-                                        if part.try_matches(special)? {
+                                        if dot.try_matches(special)? {
                                             todo.try_reserve(1)?;
                                             todo.push(Todo {
                                                 parent: path.prefix(),
-                                                entry: DirEntry { name: cap::String::try_from_str(special)?, dir: false },
-                                                at: at + 1,
+                                                entry: DirEntry { name: cap::String::try_from_str(special)?, dir: true },
+                                                at: dot_at + 1,
                                                 visit: Visit::Expand,
                                             });
                                         }

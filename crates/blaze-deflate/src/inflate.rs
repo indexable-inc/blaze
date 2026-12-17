@@ -10,7 +10,7 @@
 //!   copied twice, and a stream that would write past the slice is [`Why::OutputOver`].
 //!
 //! **Bounds.** A hostile stream is bounded before a byte past its bound is written: the output
-//! may not pass [`Limits::most_out`], nor the input read so far times [`Limits::most_ratio`] (plus
+//! may not pass [`Limits::most_out`], nor the input used so far times [`Limits::most_ratio`] (plus
 //! [`RATIO_SLACK`] for a stream's first symbols). Either is a typed refusal ([`Why::OutputOver`],
 //! [`Why::RatioOver`]), never a partial answer said whole. [`MAX_RATIO`] is DEFLATE's own
 //! largest ratio: a `most_ratio` at or above it refuses no valid stream for its ratio.
@@ -92,7 +92,7 @@ pub const MAX_RATIO: u64 = 1032;
 pub struct Limits {
     /// The most bytes of output.
     pub most_out: u64,
-    /// The most output per byte of input: a decompression bomb is refused at this ratio.
+    /// The most output per byte of DEFLATE input used, excluding whole bytes of read-ahead.
     pub most_ratio: u64,
     /// The most bytes of a gzip header (its extra field, name and comment); unused by deflate
     /// and zlib, whose headers are two bytes.
@@ -569,15 +569,17 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         Ok(())
     }
 
-    /// Whether `more` bytes of output are within the limits.
+    /// Whether `more` bytes fit after consuming their symbol. Whole bytes still
+    /// buffered can belong to a trailer or another stream.
     fn room(&self, more: u64) -> Result<(), Why> {
         let output = self.written.checked_add(more).ok_or(Why::OutputOver { most: self.limits.most_out })?;
         if output > self.limits.most_out {
             return Err(Why::OutputOver { most: self.limits.most_out });
         }
-        let most = self.taken.saturating_mul(self.limits.most_ratio).saturating_add(RATIO_SLACK);
+        let input = self.taken - u64::from(self.nbits / 8);
+        let most = input.saturating_mul(self.limits.most_ratio).saturating_add(RATIO_SLACK);
         if output > most && !self.plant.has(DeflatePlant::RatioUnchecked) {
-            return Err(Why::RatioOver { input: self.taken, output, most_ratio: self.limits.most_ratio });
+            return Err(Why::RatioOver { input, output, most_ratio: self.limits.most_ratio });
         }
         Ok(())
     }
@@ -635,10 +637,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                     out.make_room(self.written)?;
                     if self.nbits >= 8 {
                         // The bytes the bit buffer read ahead come first, one by one.
-                        self.room(1)?;
                         let Ok(byte) = u8::try_from(self.take(8)) else {
                             return Err(Why::Truncated);
                         };
+                        self.room(1)?;
                         out.put_byte(self.written, byte)?;
                         self.written += 1;
                         self.state = State::Stored { left: left - 1 };
@@ -788,8 +790,8 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                 Decoded::Bad => return Err(Why::BadCode(Tree::Literals)),
             };
             if symbol < 256 {
-                self.room(1)?;
                 self.skip(len);
+                self.room(1)?;
                 let Ok(byte) = u8::try_from(symbol) else {
                     return Err(Why::BadCode(Tree::Literals));
                 };
@@ -833,8 +835,8 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             if distance == 0 || u64::from(distance) > available {
                 return Err(Why::TooFar { distance: u32::from(distance), have: available });
             }
-            self.room(u64::from(length))?;
             self.skip(head + dlen + dist_extra);
+            self.room(u64::from(length))?;
             out.put_match(self.written, usize::from(distance), usize::from(length))?;
             self.written += u64::from(length);
         }
@@ -875,7 +877,10 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             };
             pos += bytes;
             nbits += 8 * n;
-            let most = base.saturating_add(byte_count(pos)).saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
+            // Only use credit already earned before this symbol. Near the
+            // limit the careful path includes the symbol's own bytes.
+            let used = base.saturating_add(byte_count(pos)) - u64::from(nbits / 8);
+            let most = used.saturating_mul(ratio).saturating_add(RATIO_SLACK).min(most_out);
             if byte_count(w + MAX_MATCH) > most {
                 break;
             }

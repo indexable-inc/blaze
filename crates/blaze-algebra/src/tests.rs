@@ -31,6 +31,45 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 }
 
 #[test]
+fn rational_order_compares_values_without_cross_product_overflow() {
+    let half = Rat::new(1, 2).unwrap();
+    let third = Rat::new(1, 3).unwrap();
+    assert!(third < half);
+    assert!(half.checked_neg().unwrap() < third.checked_neg().unwrap());
+    assert!(Rat::NEG_ONE < Rat::ZERO);
+    assert!(Rat::ZERO < third);
+    let smaller = Rat::new(i128::MAX - 2, i128::MAX - 1).unwrap();
+    let larger = Rat::new(i128::MAX - 1, i128::MAX).unwrap();
+    assert!(smaller < larger);
+    assert_eq!(larger.cmp(&larger), core::cmp::Ordering::Equal);
+}
+
+#[test]
+fn rational_lifting_preserves_zero_sign_and_monic_cancels_before_division() {
+    assert_eq!(Rat::from_f64_exact(-0.0), None);
+    assert_eq!(Rat::from_f64_exact(0.0), Some(Rat::ZERO));
+    for (num, den) in [(2_000_003, 2), (-514_229, 832_040), (1, 1_000_000)] {
+        let r = Rat::new(num, den).unwrap();
+        assert_eq!(Rat::from_f64_exact(r.to_f64()), Some(r));
+    }
+    assert_eq!(Rat::from_f64_exact(1.0 / 1_000_001.0), None);
+    let tiny = Rat::new(-1, i128::MIN).unwrap();
+    assert_eq!(Rat::ONE.checked_div(tiny), Err(PolyError::Overflow));
+    let p = Poly::constant_in(tiny, heap());
+    assert_eq!(p.monic().unwrap().as_const(), Some(Rat::ONE));
+}
+
+#[test]
+fn formatted_power_keeps_negative_and_nested_bases_grouped() {
+    let mut g = ExprGraph::new_in(heap());
+    let (_, x) = g.var("x");
+    let neg = g.lit(-2.0);
+    let inner = g.pow(neg, x);
+    let outer = g.pow(inner, x);
+    assert_eq!(format_expr(&g, outer).unwrap().as_str(), "((-2)^x)^x");
+}
+
+#[test]
 fn computed_nan_roots_match_folded_bits_and_preserve_signed_zero() {
     let mut g = ExprGraph::new_in(heap());
     let (vx, x) = g.var("x");
@@ -1032,4 +1071,81 @@ fn declarative_rules_table_drives_egraph_and_exports_lean4_obligations() {
         src, checked_in,
         "lean/analysis/BlazeDiff/Generated.lean drifted from blaze_algebra::rules::export_lean_theorems"
     );
+}
+
+#[test]
+fn quotient_derivatives_avoid_squaring_extreme_divisors() {
+    let mut g = ExprGraph::new_in(heap());
+    let (vx, x) = g.var("x");
+    let (vy, y) = g.var("y");
+    let quotient = g.div(x, y);
+    let dx = diff(&mut g, quotient, vx).unwrap();
+    let dy = diff(&mut g, quotient, vy).unwrap();
+    let reverse = grad_reverse(&mut g, quotient, &[vx, vy]).unwrap();
+    let env = [f64::from_bits(1), 1e-310];
+    let expected = -(env[0] / env[1]) / env[1];
+    assert!(expected.is_finite());
+    assert_eq!(g.eval(reverse[1], &env).unwrap(), expected);
+    for v in [1e-200, 1e200] {
+        let env = [v, v];
+        for (var, derivative, adjoint, sign) in [(vx, dx, reverse[0], 1.0), (vy, dy, reverse[1], -1.0)] {
+            let expected = sign / v;
+            assert_eq!(g.eval(derivative, &env).unwrap(), expected);
+            assert_eq!(g.eval(adjoint, &env).unwrap(), expected);
+            assert_eq!(eval_dual(&g, quotient, &env, var).unwrap().deriv, expected);
+        }
+    }
+}
+
+#[test]
+fn linear_solver_prefers_a_known_well_scaled_pivot() {
+    let mut g = ExprGraph::new_in(heap());
+    let (_, parameter) = g.var("p");
+    let tiny = g.lit(1e-310);
+    let one = g.lit(1.0);
+    let zero = g.lit(0.0);
+    for first in [tiny, parameter] {
+        let result = solve_linear_system(&mut g, &[first, one, one, zero], &[one, one], 2)
+            .unwrap().expect("invertible even when the first entry is zero");
+        assert_eq!(g.eval(result[0], &[0.0]).unwrap(), 1.0);
+        assert_eq!(g.eval(result[1], &[0.0]).unwrap(), 1.0);
+    }
+}
+
+#[test]
+fn newton_accepts_scaled_slopes_and_rejects_unrepresentable_steps() {
+    let mut g = ExprGraph::new_in(heap());
+    let (vx, x) = g.var("x");
+    let one = g.lit(1.0);
+    let tiny = g.lit(1e-20);
+    let offset = g.sub(x, one);
+    let f = g.mul(offset, tiny);
+    let opts = NewtonOpts { max_iters: 1, tol: 0.0 };
+    let result = eval_newton(&mut g, f, vx, &[0.0], 0.0, opts).unwrap();
+    assert!(result.converged);
+    assert_eq!(result.root, 1.0);
+
+    let huge = g.lit(f64::MAX);
+    let scaled = g.mul(x, tiny);
+    let unreachable = g.sub(scaled, huge);
+    let result = eval_newton(&mut g, unreachable, vx, &[0.0], 0.0, opts).unwrap();
+    assert!(!result.converged);
+    assert_eq!(result.root, 0.0);
+    assert_eq!(result.residual, -f64::MAX);
+}
+
+#[test]
+fn quadratic_preserves_the_small_root_and_brackets_cancellation() {
+    let mut g = ExprGraph::new_in(heap());
+    let (vx, x) = g.var("x");
+    let square = g.mul(x, x);
+    let lhs = g.add(square, x);
+    let rhs = g.lit(1e-12);
+    let Solution::Two(first, second) = solve_for(&mut g, lhs, rhs, vx).unwrap() else {
+        panic!("expected both roots of x² + x = 1e-12");
+    };
+    let a = g.eval(first, &[]).unwrap();
+    let b = g.eval(second, &[]).unwrap();
+    assert!(close(a * b / -1e-12, 1.0, 1e-14));
+    assert!(close(a + b, -1.0, 1e-14));
 }

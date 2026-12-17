@@ -89,6 +89,54 @@ fn every_nonzero_pad_bit_pattern_is_rejected() {
 }
 
 #[test]
+fn encoded_lengths_stop_at_the_last_representable_quantum() {
+    let triples = usize::MAX / 4 * 3;
+    for engine in ENGINES {
+        assert_eq!(engine.encoded_len(triples), Some(usize::MAX - 3));
+        match engine.padding() {
+            Padding::Padded => assert_eq!(engine.encoded_len(triples + 1), None),
+            Padding::Unpadded => {
+                assert_eq!(engine.encoded_len(triples + 1), Some(usize::MAX - 1));
+                assert_eq!(engine.encoded_len(triples + 2), Some(usize::MAX));
+            }
+        }
+        assert_eq!(engine.encoded_len(triples + 3), None);
+        assert_eq!(engine.encoded_len(usize::MAX), None);
+        assert_eq!(engine.decoded_len_most(usize::MAX), triples + 2);
+    }
+}
+
+#[test]
+fn strict_engines_reject_malformed_tails_after_a_complete_quantum() {
+    for engine in ENGINES {
+        for text in ["Zm9vA", "Zm9vZg=", "Zm9vZg===", "Zm9vZ=g=", "Zm9vZm=8", "Zm9v===="] {
+            assert!(dec(engine, text).is_err());
+        }
+        for byte in [b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c, 0x80, 0xff] {
+            let input = [b'Z', b'm', b'9', b'v', b'Z', byte, b'9', b'v'];
+            assert_eq!(
+                engine.decode_into(&input, &mut [0u8; 6]),
+                Err(DecodeError::NotASymbol { at: 5, byte })
+            );
+        }
+        let (one, two) = match engine.padding() {
+            Padding::Padded => {
+                assert!(dec(engine, "Zm9vZg").is_err());
+                assert!(dec(engine, "Zm9vZm8").is_err());
+                ("Zm9vZh==", "Zm9vZm9=")
+            }
+            Padding::Unpadded => {
+                assert!(dec(engine, "Zm9vZg==").is_err());
+                assert!(dec(engine, "Zm9vZm8=").is_err());
+                ("Zm9vZh", "Zm9vZm9")
+            }
+        };
+        assert_eq!(dec(engine, one), Err(DecodeError::TrailingBits { at: 5 }));
+        assert_eq!(dec(engine, two), Err(DecodeError::TrailingBits { at: 6 }));
+    }
+}
+
+#[test]
 fn malformed_input_allocates_nothing() {
     let alloc = blaze_own::testing::Counting::new(heap());
     for text in [b"Zm9vZm!v", b"Zm9vZ=9v", b"Zm9vZh==", b"Zm9vZm9="] {

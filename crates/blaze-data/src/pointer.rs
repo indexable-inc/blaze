@@ -21,7 +21,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::fmt;
 
-use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, AllocFailure, DropWith, Erased, LinearGuard, Provide, String, Vec};
 
 use crate::{Map, Value, map::{INITIAL_ITEMS, MapBuildError, MapBuilder}};
@@ -214,7 +214,7 @@ fn get_planted<'a, A: Allocator>(
                         None => return Ok(None),
                     }
                 } else {
-                    match find_in_map_unescaped(map, token, plant_wrong_unescape_order) {
+                    match find_in_map_by(map, |key| Ok(cmp_unescaped(key, token, plant_wrong_unescape_order)))? {
                         Some(next) => next,
                         None => return Ok(None),
                     }
@@ -557,23 +557,23 @@ fn cmp_unescaped(key: &str, raw_token: &str, plant_wrong_order: bool) -> Orderin
     }
 }
 
-fn find_in_map_unescaped<'a, A: Allocator>(
+fn find_in_map_by<'a, A: Allocator>(
     map: &'a Map<A>,
-    raw_token: &str,
-    plant_wrong_order: bool,
-) -> Option<&'a Value<A>> {
+    compare: impl Fn(&str) -> Result<Ordering, PointerError>,
+) -> Result<Option<&'a Value<A>>, PointerError> {
     let mut lo = 0usize;
     let mut hi = map.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let (k, v) = map.sorted_at(mid)?;
-        match cmp_unescaped(k, raw_token, plant_wrong_order) {
-            Ordering::Equal => return Some(v),
+        let (k, v) = map.sorted_at(mid)
+            .ok_or(PointerError::IndexOutOfBounds { index: mid, len: map.len() })?;
+        match compare(k)? {
+            Ordering::Equal => return Ok(Some(v)),
             Ordering::Less => lo = mid + 1,
             Ordering::Greater => hi = mid,
         }
     }
-    None
+    Ok(None)
 }
 
 fn unescape_token_to_string<A: Allocator + Copy>(
@@ -759,10 +759,11 @@ fn merge_maps<A: Allocator + Copy>(
 
 #[derive(Clone, Copy)]
 enum Selector {
-    /// Byte range `(start, end)` inside the parsed path's contiguous `CapString` name pool.
+    /// Byte range in the expression. Escaped names are decoded while comparing keys.
     Field {
         start: usize,
         end: usize,
+        escape_quote: Option<char>,
     },
     Wildcard,
     Index(isize),
@@ -798,9 +799,8 @@ pub fn query<'a, A: Allocator + Copy>(
     let scratch = erased.handle();
     with alloc = scratch {
         let mut steps = LinearGuard::new(CapVec::new(), move |v| v.drop_with(scratch));
-        let mut names = LinearGuard::new(CapString::new(), move |v| v.drop_with(scratch));
-        parse_jsonpath_into(expr, limits.most_segments, &mut steps, &mut names)?;
-        eval_parsed_path(root, steps.as_slice(), names.as_str(), limits, out_alloc)
+        parse_jsonpath_into(expr, limits.most_segments, &mut steps)?;
+        eval_parsed_path(root, steps.as_slice(), expr, limits, out_alloc)
     }
 }
 
@@ -812,7 +812,7 @@ enum Matches<'s, 'a, A: Allocator> {
 fn eval_parsed_path<'a, A: Allocator + Copy>(
     root: &'a Value<A>,
     steps: &[PathStep],
-    names: &str,
+    expr: &str,
     limits: PathLimits,
     storage: A,
 ) -> Result<Vec<&'a Value<A>, A>, PointerError> using alloc: Alloc<'_> {
@@ -845,7 +845,7 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                 apply_selector(
                     node,
                     step.selector,
-                    names,
+                    expr,
                     &mut next,
                     &mut steps_used,
                     limits,
@@ -860,7 +860,7 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                     apply_selector(
                         v,
                         step.selector,
-                        names,
+                        expr,
                         &mut next,
                         &mut steps_used,
                         limits,
@@ -950,16 +950,20 @@ fn push_match<'a, A: Allocator>(
 fn apply_selector<'a, A: Allocator>(
     node: &'a Value<A>,
     selector: Selector,
-    names: &str,
+    expr: &str,
     out: &mut Matches<'_, 'a, A>,
     steps_used: &mut usize,
     limits: PathLimits,
 ) -> Result<(), PointerError> using alloc: Alloc<'_> {
     match selector {
-        Selector::Field { start, end } => match node {
+        Selector::Field { start, end, escape_quote } => match node {
             Value::Map(map) => {
-                let name = names.get(start..end).ok_or(PointerError::InvalidPathSyntax { offset: start })?;
-                if let Some(v) = map.get(name) {
+                let name = expr.get(start..end).ok_or(PointerError::InvalidPathSyntax { offset: start })?;
+                let found = match escape_quote {
+                    None => map.get(name),
+                    Some(quote) => find_in_map_by(map, |key| compare_quoted(key, name, quote))?,
+                };
+                if let Some(v) = found {
                     push_match(out, v, limits.most_matches)?;
                 }
                 Ok(())
@@ -1107,7 +1111,6 @@ fn parse_jsonpath_into(
     expr: &str,
     most_segments: usize,
     steps: &mut CapVec<PathStep>,
-    names: &mut CapString,
 ) -> Result<(), PointerError> using alloc: Alloc<'_> {
     let bytes = expr.as_bytes();
     if bytes.first() != Some(&b'$') {
@@ -1139,9 +1142,9 @@ fn parse_jsonpath_into(
                     pos += 1;
                     Selector::Wildcard
                 } else if descendant && next == b'[' {
-                    parse_bracket_selector(expr, &mut pos, names)?
+                    parse_bracket_selector(expr, &mut pos)?
                 } else {
-                    parse_bare_field(expr, &mut pos, names)?
+                    parse_bare_field(expr, &mut pos)?
                 };
 
                 steps
@@ -1149,7 +1152,7 @@ fn parse_jsonpath_into(
                     .map_err(|r| PointerError::Alloc(r.why))?;
             }
             b'[' => {
-                let selector = parse_bracket_selector(expr, &mut pos, names)?;
+                let selector = parse_bracket_selector(expr, &mut pos)?;
                 steps
                     .try_push(PathStep { descendant: false, selector })
                     .map_err(|r| PointerError::Alloc(r.why))?;
@@ -1171,11 +1174,7 @@ fn skip_ascii_spaces(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_bare_field(
-    expr: &str,
-    pos: &mut usize,
-    names: &mut CapString,
-) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
+fn parse_bare_field(expr: &str, pos: &mut usize) -> Result<Selector, PointerError> {
     let start = *pos;
     let Some(tail) = expr.get(start..) else {
         return Err(PointerError::InvalidPathSyntax { offset: start });
@@ -1198,19 +1197,10 @@ fn parse_bare_field(
     if *pos == start {
         return Err(PointerError::InvalidPathSyntax { offset: start });
     }
-    let Some(name) = expr.get(start..*pos) else {
-        return Err(PointerError::InvalidPathSyntax { offset: start });
-    };
-    let buf_start = names.len();
-    names.try_push_str(name)?;
-    Ok(Selector::Field { start: buf_start, end: names.len() })
+    Ok(Selector::Field { start, end: *pos, escape_quote: None })
 }
 
-fn parse_bracket_selector(
-    expr: &str,
-    pos: &mut usize,
-    names: &mut CapString,
-) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
+fn parse_bracket_selector(expr: &str, pos: &mut usize) -> Result<Selector, PointerError> {
     let bytes = expr.as_bytes();
     if bytes.get(*pos) != Some(&b'[') {
         return Err(PointerError::InvalidPathSyntax { offset: *pos });
@@ -1235,7 +1225,7 @@ fn parse_bracket_selector(
         b'\'' | b'"' => {
             let quote = if b == b'\'' { '\'' } else { '"' };
             *pos += 1;
-            let field = parse_quoted_field(expr, pos, quote, names)?;
+            let field = parse_quoted_field(expr, pos, quote)?;
             skip_ascii_spaces(bytes, pos);
             if bytes.get(*pos) != Some(&b']') {
                 return Err(PointerError::InvalidPathSyntax { offset: *pos });
@@ -1248,47 +1238,84 @@ fn parse_bracket_selector(
     }
 }
 
-fn parse_quoted_field(
-    expr: &str,
-    pos: &mut usize,
-    quote: char,
-    names: &mut CapString,
-) -> Result<Selector, PointerError> using alloc: Alloc<'_> {
+fn parse_quoted_field(expr: &str, pos: &mut usize, quote: char) -> Result<Selector, PointerError> {
     let start = *pos;
-    let buf_start = names.len();
-    while let Some(tail) = expr.get(*pos..) {
-        let Some(ch) = tail.chars().next() else {
-            break;
-        };
+    let mut escape_quote = None;
+    while let Some(ch) = expr.get(*pos..).and_then(|tail| tail.chars().next()) {
+        let end = *pos;
         *pos += ch.len_utf8();
         if ch == quote {
-            return Ok(Selector::Field { start: buf_start, end: names.len() });
+            return Ok(Selector::Field { start, end, escape_quote });
         }
         if ch == '\\' {
-            let esc_off = *pos;
-            let Some(esc_tail) = expr.get(*pos..) else {
-                return Err(PointerError::InvalidPathSyntax { offset: esc_off });
-            };
-            let Some(esc) = esc_tail.chars().next() else {
-                return Err(PointerError::InvalidPathSyntax { offset: esc_off });
-            };
-            *pos += esc.len_utf8();
-            let decoded = match esc {
-                '\\' => '\\',
-                '\'' => '\'',
-                '"' => '"',
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '/' => '/',
-                _ => return Err(PointerError::InvalidPathSyntax { offset: esc_off }),
-            };
-            names.try_push(decoded)?;
-        } else {
-            names.try_push(ch)?;
+            escape_quote = Some(quote);
+            path_escape(expr, pos, quote)?;
+        } else if ch < ' ' {
+            return Err(PointerError::InvalidPathSyntax { offset: end });
         }
     }
     Err(PointerError::InvalidPathSyntax { offset: start })
+}
+
+// Validate each escape even when the preceding selectors have no matches.
+// During lookup replay the same decoder only up to the first differing scalar.
+fn compare_quoted(key: &str, name: &str, quote: char) -> Result<Ordering, PointerError> {
+    let mut pos = 0;
+    let mut chars = key.chars();
+    while let Some(ch) = name.get(pos..).and_then(|tail| tail.chars().next()) {
+        let Some(actual) = chars.next() else { return Ok(Ordering::Less) };
+        pos += ch.len_utf8();
+        let expected = if ch == '\\' { path_escape(name, &mut pos, quote)? } else { ch };
+        if actual != expected {
+            return Ok(actual.cmp(&expected));
+        }
+    }
+    Ok(if chars.next().is_some() { Ordering::Greater } else { Ordering::Equal })
+}
+
+fn path_escape(expr: &str, pos: &mut usize, quote: char) -> Result<char, PointerError> {
+    let error = PointerError::InvalidPathSyntax { offset: *pos };
+    let esc = expr.get(*pos..).and_then(|tail| tail.chars().next()).ok_or(error)?;
+    *pos += esc.len_utf8();
+    match esc {
+        '\\' | '/' => Ok(esc),
+        ch if ch == quote => Ok(ch),
+        'b' => Ok('\u{8}'),
+        'f' => Ok('\u{c}'),
+        'n' => Ok('\n'),
+        'r' => Ok('\r'),
+        't' => Ok('\t'),
+        'u' => {
+            let high = path_code_unit(expr, pos)?;
+            let scalar = if (0xd800..=0xdbff).contains(&high) {
+                if expr.get(*pos..*pos + 2) != Some("\\u") {
+                    return Err(error);
+                }
+                *pos += 2;
+                let low = path_code_unit(expr, pos)?;
+                if !(0xdc00..=0xdfff).contains(&low) {
+                    return Err(error);
+                }
+                0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)
+            } else {
+                high
+            };
+            // A low surrogate on its own is not a Unicode scalar.
+            char::from_u32(scalar).ok_or(error)
+        }
+        _ => Err(error),
+    }
+}
+
+fn path_code_unit(expr: &str, pos: &mut usize) -> Result<u32, PointerError> {
+    let error = PointerError::InvalidPathSyntax { offset: *pos };
+    let digits = expr.as_bytes().get(*pos..*pos + 4).ok_or(error)?;
+    let mut unit = 0;
+    for &byte in digits {
+        unit = (unit << 4) | char::from(byte).to_digit(16).ok_or(error)?;
+    }
+    *pos += 4;
+    Ok(unit)
 }
 
 fn parse_optional_isize(bytes: &[u8], pos: &mut usize) -> Result<Option<isize>, PointerError> {
@@ -1329,6 +1356,9 @@ fn parse_optional_isize(bytes: &[u8], pos: &mut usize) -> Result<Option<isize>, 
             return Err(PointerError::InvalidPathSyntax { offset: start });
         }
         return Ok(None);
+    }
+    if bytes.get(digits_start) == Some(&b'0') && (negative || *pos - digits_start > 1) {
+        return Err(PointerError::InvalidPathSyntax { offset: start });
     }
 
     match isize::try_from(acc) {
@@ -1602,6 +1632,62 @@ mod tests {
             counter.seen() - before
         };
         assert_eq!(allocations(1), allocations(1024));
+    }
+
+    #[test]
+    fn quoted_selectors_decode_unicode_and_validate_even_after_a_miss() {
+        let h = heap();
+        let alloc = h.alloc();
+        let mut map = Map::new_in(alloc);
+        put(&mut map, "é𝄞", int(1), alloc);
+        put(&mut map, "é𝄞x", int(2), alloc);
+        put(&mut map, "é", int(3), alloc);
+        put(&mut map, "\u{8}\u{c}'/", int(4), alloc);
+        let doc = Value::Map(map);
+        for (path, expected) in [
+            (r#"$["\u00e9\uD834\uDD1E"]"#, 1),
+            (r"$['é\ud834\udd1ex']", 2),
+            (r"$['\u00E9']", 3),
+            (r"$['\b\f\'\/']", 4),
+        ] {
+            let hits = query(&doc, path, PathLimits::SHIPPED, alloc);
+            assert!(hits.is_ok());
+            if let Ok(hits) = hits {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits.first().and_then(|v| v.as_i64()), Some(expected));
+            }
+        }
+        for path in [
+            r"$['\uD800']", r"$['\udc00']", r"$['\udc00\ud800']", r"$['\ud800\u0041']",
+            r"$['\u+123']", r"$['\u000']", r"$['\u0é00']", r"$['\z']", r#"$.missing["\'"]"#,
+            r#"$['\"']"#, "$['\n']", "$['\0']", "$[01]", "$[-0]", "$[1:02]",
+            "$[999999999999999999999999999999999999999999999999999999999999]",
+        ] {
+            assert!(matches!(
+                query(&doc, path, PathLimits::SHIPPED, alloc),
+                Err(PointerError::InvalidPathSyntax { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn escaped_selector_scratch_does_not_grow_with_name_length() {
+        let allocations = |count: usize| {
+            let h = heap();
+            let mut path = OwnString::from_str_in("$['", h.alloc());
+            for _ in 0..count {
+                path.push_str(r"\u0061");
+            }
+            path.push_str("']");
+            let counter = FailAt::never(h.alloc());
+            let doc = Value::Map(Map::new_in(&counter));
+            assert!(matches!(
+                query(&doc, path.as_str(), PathLimits::SHIPPED, &counter),
+                Ok(hits) if hits.is_empty()
+            ));
+            counter.seen()
+        };
+        assert_eq!(allocations(1), allocations(8192));
     }
 
     #[test]

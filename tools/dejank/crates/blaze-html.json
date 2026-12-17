@@ -83,18 +83,21 @@
         "crates/blaze-html/src/dom.rs",
         "crates/blaze-html/src/render.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "lane": "H472",
       "severity": "P2",
-      "summary": "Unmatched closing-tag searches remain depth-dependent under unusually large custom max-depth limits",
+      "summary": "Bound deep closing-tag searches, preserve nested quotes and decode long numeric references.",
+      "mechanism": "Charge ancestor probes beyond the shipped depth against input bytes, stop before token allocation at node exhaustion, and track quote depth with usize. Consume numeric digit runs with saturating arithmetic and HTML replacement and C1 mappings. Added deep fragment, unterminated token, attribute limit and numeric reference tests. Static review only.",
       "files": [
-        "crates/blaze-html/src/dom.rs"
-      ],
-      "blocked_by": null
+        "crates/blaze-html/src/dom.rs",
+        "crates/blaze-html/src/entities.rs",
+        "crates/blaze-html/src/render.rs",
+        "crates/blaze-html/src/tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],

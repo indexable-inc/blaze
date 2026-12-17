@@ -57,6 +57,27 @@ fn validate_const_root<A: Allocator + Copy>(
         // tolerance that could mistake a tiny nonzero RHS for zero.
         let scale = blaze_math::abs(a).max(blaze_math::abs(b));
         if blaze_math::abs(a - b) > 1e-12 * scale {
+            // Cancellation can put adjacent representable roots on opposite
+            // sides of a polynomial equation. Require a finite bracket, and
+            // never excuse a nonzero side rounded away by substitution.
+            if value == 0.0 || (a == 0.0 && g.const_of(lhs) != Some(0.0))
+                || (b == 0.0 && g.const_of(rhs) != Some(0.0))
+                || !polynomial_in(g, lhs, target)? || !polynomial_in(g, rhs, target)?
+            {
+                return Ok(false);
+            }
+            for neighbor in [blaze_math::next_down(value), blaze_math::next_up(value)] {
+                if neighbor.is_finite() {
+                    let x = g.lit(neighbor);
+                    let left = g.substitute(lhs, target, x)?;
+                    let right = g.substitute(rhs, target, x)?;
+                    if let (Some(l), Some(r)) = (g.const_of(left), g.const_of(right)) {
+                        if l.is_finite() && r.is_finite() && (l == r || (l < r) != (a < b)) {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
             return Ok(false);
         }
     }
@@ -259,6 +280,24 @@ fn solve_candidate<A: Allocator + Copy>(
         if d < 0.0 {
             return Ok(Solution::NoSolution);
         }
+    }
+    // For numeric quadratics compute the larger-magnitude root without
+    // subtraction, then use the product of the roots for the smaller one.
+    if let (Some(av), Some(bv), Some(cv), Some(d)) =
+        (g.const_of(a), g.const_of(b), g.const_of(c), g.const_of(disc))
+    {
+        if d == 0.0 {
+            return Ok(Solution::Exact(g.lit((-0.5 * bv) / av)));
+        }
+        let half_root = 0.5 * blaze_math::sqrt(d);
+        let q = if bv.is_sign_negative() { -0.5 * bv + half_root } else { -0.5 * bv - half_root };
+        let large = g.lit(q / av);
+        let small = g.lit(cv / q);
+        return Ok(if bv.is_sign_negative() {
+            Solution::Two(large, small)
+        } else {
+            Solution::Two(small, large)
+        });
     }
     let sqrt_disc = g.sqrt(disc);
     let nb = g.neg(b);
@@ -493,9 +532,11 @@ pub fn solve_linear_system<A: Allocator + Copy>(
         rhs.push(e);
     }
 
-    // Forward elimination with non-zero pivot selection.
+    // Prefer a known nonzero pivot over a symbolic one that might vanish.
+    // Partial pivoting keeps numeric elimination factors at most one in magnitude.
     for col in 0..n {
         let mut pivot_row = None;
+        let mut largest = 0.0;
         for row in col..n {
             let Some(&cur) = mat.get(row * n + col) else {
                 return Ok(None);
@@ -508,9 +549,14 @@ pub fn solve_linear_system<A: Allocator + Copy>(
             if value.is_some_and(|v| !v.is_finite()) {
                 return Ok(None);
             }
-            if value != Some(0.0) {
+            if let Some(v) = value {
+                let magnitude = blaze_math::abs(v);
+                if magnitude > largest {
+                    largest = magnitude;
+                    pivot_row = Some(row);
+                }
+            } else if pivot_row.is_none() {
                 pivot_row = Some(row);
-                break;
             }
         }
         let Some(prow) = pivot_row else {
@@ -526,10 +572,9 @@ pub fn solve_linear_system<A: Allocator + Copy>(
             return Ok(None);
         };
         for row in (col + 1)..n {
-            let Some(&raw_entry) = mat.get(row * n + col) else {
+            let Some(&entry) = mat.get(row * n + col) else {
                 return Ok(None);
             };
-            let entry = simplify_poly_expr(g, raw_entry)?;
             if g.node(entry)?.as_const() == Some(0.0) {
                 continue;
             }
@@ -662,10 +707,16 @@ pub fn eval_newton<A: Allocator + Copy>(
             return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: true });
         }
         let dfx = g.eval(df, cur_env.as_slice())?;
-        if !dfx.is_finite() || blaze_math::abs(dfx) < 1e-15 {
+        if !dfx.is_finite() || dfx == 0.0 {
             return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
         }
-        x -= fx / dfx;
+        // Multiplying f by a small constant leaves the Newton step unchanged.
+        // Reject a nonrepresentable update or a fixed point outside tolerance.
+        let next = x - fx / dfx;
+        if !next.is_finite() || next == x {
+            return Ok(NewtonResult { root: x, residual: fx, iterations: iter, converged: false });
+        }
+        x = next;
     }
     if let Some(slot) = cur_env.get_mut(v_idx) {
         *slot = x;

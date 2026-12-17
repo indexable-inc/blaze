@@ -586,6 +586,8 @@ impl Document {
 }
 
 /// Parse an HTML5 document or fragment into an arena [`Document`] using `alloc`.
+/// With custom depths above the shipped limit, repeated unmatched end tags
+/// may exhaust the linear ancestor search budget and mark the document truncated.
 pub fn parse_html(src: &str, limits: HtmlLimits) -> Result<Document, AllocFailure> using alloc: Alloc<'_> {
     BrandedAlloc::scope(alloc, |cx| parse_html_scoped(src, limits, cx))
 }
@@ -611,12 +613,18 @@ fn parse_html_scoped(
     open.try_push(cx, (NodeId::ROOT, Tag::Html)).map_err(|e| e.why)?;
 
     let mut tok = Tokenizer::new(src);
-    while let Some(token) = tok.try_next_token(limits.max_attrs_per_tag)? {
+    // Successful searches pop every inspected element, so its opening tag
+    // pays for the lookup. Bound repeated misses beyond the shipped depth
+    // too, including case-insensitive comparisons of long custom names.
+    let mut search_left = src.len();
+    'tokens: while tok.position() < src.len() {
         if doc.nodes.len() >= limits.max_nodes {
-            token.drop_with(alloc);
             doc.truncated = true;
             break;
         }
+        let Some(token) = tok.try_next_token(limits.max_attrs_per_tag)? else {
+            break;
+        };
         match token {
             Token::Doctype(_) | Token::Comment(_) => {}
             Token::Text(raw) => {
@@ -689,13 +697,24 @@ fn parse_html_scoped(
                 while idx > 1 {
                     idx = idx.saturating_sub(1);
                     if let Some(&(nid, open_tag)) = open.get(idx) {
-                        let matched = if tag != Tag::Unknown {
-                            open_tag == tag
+                        let (matched, cost) = if tag != Tag::Unknown {
+                            (open_tag == tag, 1)
                         } else if let Some(Node { kind: NodeKind::Element { tag_name, .. }, .. }) = doc.node(nid) {
-                            tag_name.as_str().eq_ignore_ascii_case(name)
+                            if tag_name.len() == name.len() {
+                                (tag_name.as_str().eq_ignore_ascii_case(name), name.len().saturating_add(1))
+                            } else {
+                                (false, 1)
+                            }
                         } else {
-                            false
+                            (false, 1)
                         };
+                        if open.len().saturating_sub(idx) > HtmlLimits::SHIPPED.max_depth {
+                            let Some(left) = search_left.checked_sub(cost) else {
+                                doc.truncated = true;
+                                break 'tokens;
+                            };
+                            search_left = left;
+                        }
                         if matched {
                             match_idx = Some(idx);
                             break;

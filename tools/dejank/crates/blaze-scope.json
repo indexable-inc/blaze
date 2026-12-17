@@ -479,6 +479,29 @@
         "crates/blaze-scope/src/graph.rs",
         "crates/blaze-scope/src/resolve.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H472",
+      "severity": "P1",
+      "summary": "Enforce the caller's macro policy across mixed source extensions and body lookups. Carry recursion limits through generated modules and body records.",
+      "mechanism": "Use the solved package edition for serial, batched, attribute and held calls. Preserve it through script read replay, block shortcuts and prepared lookups. Reject mismatched record roots. Track expansion depth separately from textual nesting, enforce the lower attribute limit and include the root recursion limit in both BodyScope v7 read digests. Static review only.",
+      "files": [
+        "crates/blaze-scope/src/attr_values.rs",
+        "crates/blaze-scope/src/body_macros.rs",
+        "crates/blaze-scope/src/body_scope.rs",
+        "crates/blaze-scope/src/cells/mod.rs",
+        "crates/blaze-scope/src/cells/tests.rs",
+        "crates/blaze-scope/src/facts.rs",
+        "crates/blaze-scope/src/prepares.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/tests/expansions.rs",
+        "crates/blaze-scope/src/tests/items_record.rs",
+        "crates/blaze-scope/src/tests/macro_edition.rs",
+        "crates/blaze-scope/src/tests/mod.rs",
+        "crates/blaze-scope/src/tests/recursion_limit.rs"
+      ]
     }
   ],
   "open": [
@@ -534,6 +557,7 @@
     "notes": "H172 moved the library feature walk into blaze-lib-features. Scope adapts SourceTexts and Cfg and retains its existing scanner methods and listing types."
   },
   "conclusions": [
+    "H472 supersedes H439's suffix rule for macro expansion. A .bl path enables syntax extensions. StdIs supplies the caller's macro policy. Workspace unit keys hash the syntax edition and Blaze manifest. Kept call keys require a separate caller check before reuse.",
     "H439 static review found only fixture and documentation macro_rules! text. Removed numeric casts throughout src, moved test durations, atomics and formatting traits to core, handed one-group solve tables to the bump instead of mem::forget, and wired ExpandCx::blaze_edition on Watched, ParHost, and Host (honoring StdIs::blaze_edition and .bl files) for the blaze-2026.11+ macro ban. ParExpansionCx carries the edition into workers, Watched preserves it across build-script overlays, and both kept lookups check macro eligibility before reuse. No build.rs or external normal dependencies.",
     "H408 supersedes earlier compression notes. Scope now writes via ZstdEncoder::compress_to. ScratchBump::decode retains blaze_zstd::decompress_in for Vec::into_bump_slice. The other callers are crates/blaze-fetch/src/native.rs:329, crates/blaze-pack/src/pack.rs:956, crates/blaze-git/src/slab.rs:596, crates/blaze-cli/src/store/record_codec.rs:363 via bstd::zstd and crates/blaze-std/src/tests/forms.rs:599 via crate::zstd.",
     "H408 found no external CrateGraph::wave callers. CrateGraph::get remains indexed for crates/blaze-scope/examples/crates.rs:1167 and externs. Source fixtures still contain Rust macro syntax and test-only std vectors. Production frame containers are gone. Static review only.",

@@ -527,6 +527,53 @@ fn output_past_the_most_is_refused_at_the_most() {
     assert_eq!(decode_with(&stream, short, &[], 4096, NoPlant).map(|_| ()).map_err(|e| e.why), Err(Why::OutputOver { most: 999 }));
 }
 
+#[test]
+fn a_full_slice_cannot_hide_a_spent_stream_budget() {
+    let first = encode(b"x", 1, 2, 0, Fault::None);
+    let limits = Limits { most_level: 1, most_out: 5 };
+    // Five BWT entries fit the remaining budget of four bytes. The fifth entry
+    // is a literal, a positive count or a zero count respectively.
+    for data in [&b"abcde"[..], &b"aaaaa"[..], &b"aaaa"[..]] {
+        let second = encode(data, 1, 2, 0, Fault::None);
+        let mut decoder = crate::Decoder::new(DecoderOpts { alloc: heap(), limits });
+        assert_eq!(decoder.step(&first, &mut [0; 1]).expect("first stream").status, Status::Done);
+        let mut out = [0; 4];
+        let result = decoder.step(&second, &mut out);
+        assert_eq!(decoder.written(), 5);
+        assert_eq!(&out[..], &data[..4]);
+        if data.len() == 4 {
+            assert_eq!(result.expect("zero count").status, Status::Done);
+            decoder.finish().expect("exact budget");
+        } else {
+            let error = result.expect_err("more room cannot help");
+            assert_eq!(error.why, Why::OutputOver { most: 5 });
+            assert_eq!(error.at.stream, 1);
+            assert_eq!(decoder.finish(), Err(error));
+        }
+    }
+}
+
+#[test]
+fn a_second_stream_rechecks_its_level_tables_and_crc() {
+    let first = encode(b"a", 1, 2, 0, Fault::None);
+    let limits = Limits { most_level: 1, most_out: 1 };
+    let second = encode(b"a", 1, 2, 0, Fault::BadCode);
+    let empty = encode(b"", 1, 2, 0, Fault::None);
+    let corrupt = encode(b"", 1, 2, 0, Fault::StreamCrc);
+    for (tail, why) in [
+        (&EMPTY[..], Why::LevelOver { level: 9, most: 1 }),
+        (second.as_slice(), Why::BadCode { table: 0 }),
+        (&empty[..13], Why::Truncated),
+        (corrupt.as_slice(), Why::StreamCrc { stored: 1, computed: 0 }),
+    ] {
+        let both = bytes(first.iter().chain(tail).copied());
+        let error = decode_with(&both, limits, &[1], 1, NoPlant).map(|_| ()).expect_err("bad second stream");
+        assert_eq!((error.at.stream, error.why), (1, why));
+    }
+    let both = bytes(first.iter().chain(empty.iter()).copied());
+    assert_eq!(decode_with(&both, limits, &[1], 1, NoPlant).expect("empty tail").as_slice(), b"a");
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum BombBroken {
     /// A stream past the output bound was read whole.

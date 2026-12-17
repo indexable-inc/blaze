@@ -50,7 +50,7 @@ use blaze_surface::{
     ModuleInfo, Namespace, Origin, Rename, ScopeBuilder, SurfaceError, Visibility, WrittenVis,
 };
 #[cfg(feature = "build-script")]
-use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
+use blaze_build_script::outputs::OutputsRef;
 use blaze_unit_graph::Implicit;
 use blaze_zir::{Extensions, RenderedItems, ZirSlab};
 use blaze_zir::file_items::{
@@ -762,7 +762,7 @@ pub enum EagerRefusal {
     Shadowed,
     /// A `macro_rules!` or `macro` definition, not a call.
     NotACall,
-    /// More than [`EAGER_DEPTH`] calls deep.
+    /// The crate or eager expansion limit was reached.
     TooDeep,
     /// The builtin asked for its nested calls again after it was given their answers.
     AskedAgain,
@@ -772,6 +772,11 @@ pub enum EagerRefusal {
 
 /// How deep calls nest inside eager builtins' inputs before the expansion is refused.
 pub const EAGER_DEPTH: usize = 8;
+
+/// Depth available to an eager input after its enclosing expansions.
+pub(crate) fn eager_limit(recursion_limit: u32, enclosing: u32) -> usize {
+    EAGER_DEPTH.min(u32_to_usize(recursion_limit.saturating_sub(enclosing)))
+}
 
 /// Why a module a macro wrote is not made.
 #[derive(Clone, Copy, Debug)]
@@ -1418,13 +1423,22 @@ impl<'a> Names<'a> {
     pub fn macro_definition(&self, module: ItemKey, shape: CallShape, written: Written<'_, &str>, alloc: Alloc<'a>) -> Result<MacroDefinition<'a>, MacroDefError<'a>> {
         let found = self.item_at(module, Namespace::Macros, written, alloc)
             .and_then(|item| item.for_call(module, written.segments.len(), shape)).map_err(MacroDefError::Path)?;
-        self.definition_at(found, shape, alloc)
+        self.definition_at(found, shape, self.caller_edition(module).map_err(MacroDefError::Path)?, alloc)
     }
 
-    pub(crate) fn definition_at(&self, found: ItemAt<'a>, shape: CallShape, alloc: Alloc<'a>) -> Result<MacroDefinition<'a>, MacroDefError<'a>> {
+    pub(crate) fn caller_edition(&self, module: ItemKey) -> Result<Option<edition::BlazeEdition>, PathError> {
+        self.crate_of(module).and_then(|i| self.crates.get(i))
+            .map(|caller| caller.implicit.std.blaze_edition())
+            .ok_or(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } })
+    }
+
+    pub(crate) fn definition_at(&self, found: ItemAt<'a>, shape: CallShape, caller: Option<edition::BlazeEdition>, alloc: Alloc<'a>) -> Result<MacroDefinition<'a>, MacroDefError<'a>> {
         let Some(src) = found.macro_src else { return Err(MacroDefError::NoSource { def: found.def, krate: found.krate }) };
         let owner = self.crates.get(found.krate).ok_or(MacroDefError::NoSource { def: found.def, krate: found.krate })?;
-        definition_of(src, owner.key, owner.proc_key, owner.edition, shape, alloc).map_err(MacroDefError::Refused)
+        let def = definition_of(src, owner.key, owner.proc_key, owner.edition, shape, alloc).map_err(MacroDefError::Refused)?;
+        blaze_expand::check_macro_allowed(&def, caller)
+            .map_err(|error| MacroDefError::Refused(ExpandNote::Expand { macro_name: src.name, error }))?;
+        Ok(def)
     }
 }
 
@@ -2146,11 +2160,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             index,
             key: input.key,
             edition,
-            blaze_edition: input
-                .implicit
-                .std
-                .blaze_edition()
-                .or_else(|| edition::is_bl_file(input.root).then_some(edition::BlazeEdition::LATEST)),
+            blaze_edition: input.implicit.std.blaze_edition(),
             defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
             shown_from: input.shown_from,
             #[cfg(feature = "build-script")]
@@ -2449,11 +2459,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let in_body = names.made.get(&site.module).map_or(false, |it| it.in_body);
         Host {
             cfg: &names.cfg,
-            blaze_edition: input
-                .implicit
-                .std
-                .blaze_edition()
-                .or_else(|| edition::is_bl_file(input.root).then_some(edition::BlazeEdition::LATEST)),
+            blaze_edition: input.implicit.std.blaze_edition(),
             file: ExpansionFile::new(file, site.loc.offset),
             package: input.shown_from,
             included: None,
@@ -2744,12 +2750,8 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         index: source,
         key: c.key,
         edition: c.edition,
-        blaze_edition: input
-            .implicit
-            .std
-            .blaze_edition()
-            .or_else(|| edition::is_bl_file(input.root).then_some(edition::BlazeEdition::LATEST)),
-        defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
+        blaze_edition: c.implicit.std.blaze_edition(),
+        defaults: edition::default_extensions_for_path(input.root, c.implicit.std.default_extensions()),
         shown_from: input.shown_from,
         #[cfg(feature = "build-script")]
         script: input.script,
@@ -2970,6 +2972,26 @@ impl<'a> RecordHost<'a> {
     ) -> Result<RecordHost<'a>, crate::tree_record::TreeRecordError> {
         let alloc = bump.alloc();
         let record = TreeRecord::read(tree_bytes, alloc)?;
+        // The three records are verified separately. Bind them before taking macro
+        // policy from items and the block resolver's recursion limit from names.
+        let stored = CrateRootView::read(aligned_ref(record.crate_root, bump))
+            .map_err(|_| TreeRecordError::Malformed { what: "held body tree crate root" })?;
+        let tree = stored.head();
+        let root = names.crate_root();
+        let solved = root.head();
+        if items.key() != names.key() || tree.krate != names.key() || solved.krate != names.key()
+            || items.root_module() != names.root_module() || tree.root_module != names.root_module()
+            || solved.root_module != names.root_module()
+            || record.modules.first().map(|m| m.key) != Some(names.root_module())
+        {
+            return Err(TreeRecordError::Malformed { what: "held body crate or root module mismatch" });
+        }
+        if tree.edition != items.edition() || solved.edition != items.edition() {
+            return Err(TreeRecordError::Malformed { what: "held body edition mismatch" });
+        }
+        if tree.recursion_limit != record.recursion_limit || solved.recursion_limit != record.recursion_limit {
+            return Err(TreeRecordError::Malformed { what: "held body recursion limit mismatch" });
+        }
         let file_index = record_paths(files, bump)?;
         let expansion_reads = core::cell::RefCell::new(HashMap::new_in(alloc));
         Ok(RecordHost { names, items, tree: record, expansions, expansion_reads, files, file_index })
@@ -3257,17 +3279,11 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             None => base_ext,
         }
     };
-    let blaze_edition = host.items.std_is().blaze_edition().or_else(|| {
-        host.files
-            .first()
-            .is_some_and(|root| edition::is_bl_file(root.path))
-            .then_some(edition::BlazeEdition::LATEST)
-    });
     let base = Base {
         index: source,
         key: krate_key,
         edition,
-        blaze_edition,
+        blaze_edition: host.items.std_is().blaze_edition(),
         defaults,
         shown_from: input.shown_from,
         #[cfg(feature = "build-script")]
@@ -4910,6 +4926,10 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             .ok_or(SurfaceError::NoRecord { fact: "ModuleDecls", item: module })
     }
 
+    fn detached_call_depth(&self, call: ItemKey) -> u32 {
+        self.run.tables.get_call(call).map_or(0, |src| src.depth)
+    }
+
     fn with_decls<R>(&self, module: ItemKey, f: impl FnOnce(&DeclsBuilder<Self::Name>) -> R) -> Result<R, SurfaceError> {
         if let Some(it) = self.base.decls.get(&module) {
             return Ok(f(&it.1.0));
@@ -5228,7 +5248,6 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
 
     fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
         self.blaze_edition
-            .or_else(|| edition::is_bl_file(self.file.path).then_some(edition::BlazeEdition::LATEST))
     }
 
     fn include(&self, _written: &str, _how: IncludeAs) -> Result<Included<'_>, HostError> {
@@ -5309,6 +5328,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     self.run.shadowed_init.0.store(true, Ordering::Release);
                 }
             }
+            let allow_user_macros = !blaze_expand::denies_rust_macros(self.base.blaze_edition);
             let mut proc_warmed = false;
             // Prepares retains both successes and compile failures. Lex failures precede
             // that cache, so share those within this wave and report them per call at commit.
@@ -5359,13 +5379,13 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     Some(&i) => self.base.tree.modules.get(i).map(|m| m.path.as_str()),
                     None => made_path,
                 };
-                if !proc_warmed && matches!(mac.body, MacroBody::Proc { .. }) && runner.is_some() {
+                if allow_user_macros && !proc_warmed && matches!(mac.body, MacroBody::Proc { .. }) && runner.is_some() {
                     if let Ok(proc_def) = definition_of_in(mac, def_krate, runner, def_edition, src.kind, home) {
                         self.base.sources.prepare_par_proc(self.base.index, &proc_def);
                         proc_warmed = true;
                     }
                 }
-                let definition = if matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. }) {
+                let definition = if allow_user_macros && matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. }) {
                     let cache = self.run.prepares;
                     if in_block && src.kind == CallShape::FnLike && skip_block_call(cache, def_key, mac.body, src.input) {
                         WaveDefinition::Skipped
@@ -5414,6 +5434,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 key: self.base.key,
                 edition: self.base.edition,
                 blaze_edition: self.base.blaze_edition,
+                recursion_limit: self.base.root.head.recursion_limit,
                 #[cfg(feature = "build-script")]
                 script: self.base.script,
                 cfg: self.base.cfg,
@@ -5642,6 +5663,7 @@ struct ParExpansionCx<'r, 'a, S> {
     key: CrateItemKey,
     edition: Edition,
     blaze_edition: Option<edition::BlazeEdition>,
+    recursion_limit: u32,
     #[cfg(feature = "build-script")]
     script: Option<OutputsRef<'a>>,
     cfg: &'r Cfg<'a, 'a>,
@@ -5851,7 +5873,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
             expansion.reads.askable().ok()?;
             #[cfg(feature = "build-script")]
             let held = match base.script {
-                Some(out) => expansion.reads.hold(&ScriptCx { inner: par_host(), out }, edition, alloc),
+                Some(out) => expansion.reads.hold(&crate::refused::Watched::new(par_host(), None).script(out), edition, alloc),
                 None => expansion.reads.hold(&par_host(), edition, alloc),
             };
             #[cfg(not(feature = "build-script"))]
@@ -5883,6 +5905,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
     };
     let eager = EagerDriver {
         macro_name: mac.name,
+        limit: eager_limit(base.recursion_limit, src.depth.saturating_add(1)),
         def_at: nested_at,
         shadowed: &shadowed,
         opaque_template: in_call.in_block && format_args_builtin,
@@ -6224,7 +6247,6 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
 
     fn blaze_edition(&self) -> Option<edition::BlazeEdition> {
         self.blaze_edition
-            .or_else(|| edition::is_bl_file(self.file.path).then_some(edition::BlazeEdition::LATEST))
     }
 
     /// The Reference ("Macros", built-in `include!`; core's `include_str!`): "The file is
@@ -7469,7 +7491,11 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             m.origin.is_block()
         })
         .unwrap_or(false);
-    if src.kind == CallShape::FnLike && in_block_module && skip_block_call(run.prepares, def_key, mac.body, src.input) {
+    // A block call with no declarations still needs the caller-edition refusal.
+    let allow_user_macros = !blaze_expand::denies_rust_macros(base.blaze_edition);
+    if src.kind == CallShape::FnLike && in_block_module
+        && (allow_user_macros || matches!(mac.body, MacroBody::BuiltinFn(_)))
+        && skip_block_call(run.prepares, def_key, mac.body, src.input) {
         return Some((guard(DeclsBuilder::new(), home), None));
     }
     let edition = base.edition;
@@ -7482,7 +7508,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
     // A `macro_rules!` or `macro` is lexed and compiled once, by its defining item's key; a
     // builtin or a proc macro has nothing to compile and is built for its call's shape.
-    let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
+    let declarative = allow_user_macros && matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
     seen(def_key, src.input);
     let file = run.files.get(u32_to_usize(src.loc.file))?;
     // Path and byte offset always come from the same physical call site.
@@ -7729,7 +7755,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         match kept.lookup(key, mac.name, cfg_atom, |expansion| {
             #[cfg(feature = "build-script")]
             let held = match base.script {
-                Some(out) => expansion.reads.hold(&ScriptCx { inner: host(), out }, edition, alloc),
+                Some(out) => expansion.reads.hold(&crate::refused::Watched::new(host(), None).script(out), edition, alloc),
                 None => expansion.reads.hold(&host(), edition, alloc),
             };
             #[cfg(not(feature = "build-script"))]
@@ -7769,6 +7795,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let nested_at = DefAt { site: DefSite { krate: def_krate, module: None }, edition: def_edition, export: Export::Exported, local_inner: LocalInner::No, transparency: None };
     let eager = EagerDriver {
         macro_name: mac.name,
+        limit: eager_limit(base.root.head.recursion_limit, src.depth.saturating_add(1)),
         def_at: nested_at,
         shadowed: &shadowed,
         opaque_template: in_block_module && format_args_builtin,
@@ -8606,6 +8633,7 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
 /// The nested calls' reads (`env!`'s variable) are the crate's script outputs, already in its key.
 struct EagerDriver<'s, 'a, 'w> {
     macro_name: &'a str,
+    limit: usize,
     /// Where the builtins the nested calls name are defined.
     def_at: DefAt,
     shadowed: &'s dyn Fn(&str) -> bool,
@@ -8705,7 +8733,7 @@ impl<'a, 'w> EagerDriver<'_, 'a, 'w> {
             if call.kind != NestedKind::FnLike {
                 return Err(self.refused(&path, EagerRefusal::NotACall));
             }
-            if stack.len() >= EAGER_DEPTH {
+            if stack.len() >= self.limit {
                 return Err(self.refused(&path, EagerRefusal::TooDeep));
             }
             let mut segments = path.split("::").filter(|s| !s.is_empty());

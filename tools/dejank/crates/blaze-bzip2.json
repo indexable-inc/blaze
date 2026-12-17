@@ -81,6 +81,16 @@
         "crates/blaze-bzip2/src/lib.rs",
         "crates/blaze-bzip2/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H472",
+      "severity": "P2",
+      "summary": "Report a spent cumulative bzip2 output budget even when the caller's slice is full.",
+      "mechanism": "Check the limit before requesting more room for a pending literal or run copy. Consume zero counts at the exact limit. Added second-stream tests for limits, malformed Huffman codes, empty streams and truncated or corrupt CRCs. Static review only.",
+      "files": [
+        "crates/blaze-bzip2/src/decode.rs",
+        "crates/blaze-bzip2/src/tests.rs"
+      ]
     }
   ],
   "open": [],

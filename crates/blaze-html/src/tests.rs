@@ -18,6 +18,95 @@ fn decodes_named_and_numeric_entities() {
 }
 
 #[test]
+fn numeric_references_consume_digits_once_and_replace_invalid_scalars() {
+    let h = heap();
+    let a = h.alloc();
+    for (raw, expected) in [
+        ("&#0; &#xD800; &#57343; &#x110000;", "� � � �"),
+        ("&#4294967296;&#x100000000;&#999999999999999999999999999999999999;", "���"),
+        ("&#000000000000000000000000000000000000065;&#X10FFFF;", "A\u{10ffff}"),
+        ("&#x82;&#159;&#65!&#x42é", "‚ŸA!Bé"),
+        ("&amp;#65; &#+65; &#x+41; &#; &#x;", "&#65; &#+65; &#x+41; &#; &#x;"),
+    ] {
+        let decoded = with alloc = a { decode_entities(raw) }.expect("entity storage");
+        let decoded = LinearGuard::new(decoded, |text| text.drop_with(a));
+        assert_eq!(decoded.as_str(), expected);
+    }
+}
+
+#[test]
+fn deep_fragments_preserve_outer_quote_and_bound_unmatched_closes() {
+    let h = heap();
+    let a = h.alloc();
+    with alloc = a {
+        let mut html = LinearGuard::new(String::new(), |s| s.drop_with(a));
+        for _ in 0..256 {
+            html.push_str("<blockquote>");
+        }
+        let doc = parse_html(html.as_str(), HtmlLimits::SHIPPED).expect("HTML storage");
+        let result = (doc.truncated, doc.nodes.len());
+        doc.drop_with(a);
+        assert_eq!(result, (true, 129));
+
+        let limits = HtmlLimits { max_depth: 256, ..HtmlLimits::SHIPPED };
+        for _ in 0..255 {
+            html.push_str("</blockquote>");
+        }
+        html.push_str("<p>outer</p></blockquote>");
+        let blocks = render_html(html.as_str(), ColorScheme::Dark, limits, 2).expect("HTML storage");
+        let blocks = LinearGuard::new(blocks, |blocks| blocks.drop_with_alloc_elems(a));
+        let quote = if let Some(RenderBlock::Quote { spans }) = blocks.first() {
+            spans.first().map(|s| s.text.as_str())
+        } else {
+            None
+        };
+        assert_eq!(quote, Some("outer"));
+
+        let mut fragment = LinearGuard::new(String::new(), |s| s.drop_with(a));
+        fragment.push_str("<custom>");
+        for _ in 0..255 {
+            fragment.push_str("<div>");
+        }
+        fragment.push_str("</CUSTOM>");
+        let doc = parse_html(fragment.as_str(), limits).expect("HTML storage");
+        let complete = !doc.truncated;
+        doc.drop_with(a);
+        assert!(complete);
+        for _ in 0..256 {
+            fragment.push_str("<div>");
+        }
+        for _ in 0..64 {
+            fragment.push_str("</aside>");
+        }
+        let doc = parse_html(fragment.as_str(), limits).expect("HTML storage");
+        let truncated = doc.truncated;
+        doc.drop_with(a);
+        assert!(truncated);
+    };
+}
+
+#[test]
+fn unterminated_tokens_consume_the_tail_and_limit_attributes() {
+    let h = heap();
+    let a = h.alloc();
+    for raw in ["<!--<!--<!--é", "<p a=1 b=2 c='é<p>", "<script>a</scriptx>é", "<style>a</stylex>é"] {
+        let mut tokenizer = crate::Tokenizer::new(raw);
+        with alloc = a {
+            let mut count = 0usize;
+            while let Some(token) = tokenizer.next_token(1) {
+                if let crate::Token::StartTag { attrs, .. } = &token {
+                    assert!(attrs.len() <= 1);
+                }
+                token.drop_with(a);
+                count = count.saturating_add(1);
+                assert!(count <= 2);
+            }
+        };
+        assert_eq!(tokenizer.position(), raw.len());
+    }
+}
+
+#[test]
 fn renders_readme_hero_picture_dark_and_light() {
     let h = heap();
     let a = h.alloc();

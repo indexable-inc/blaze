@@ -138,6 +138,8 @@ fn read_schema<A: Allocator + Clone>(schema: Tab<'_>, alloc: &A) -> Result<Schem
                 return Err(IpcError::Corrupt { field: Some(at), what: "a list of other than one child" });
             }
             let item = children.nth(0)?;
+            // The item name is not retained, but it is still a schema string.
+            let _ = item.bounded_string(0, &mut remaining)?;
             let item_tag = item.u8(2, 0)?;
             if item_tag == ty::LIST {
                 return Err(IpcError::Unsupported { field: Some(at), what: "a list of lists", code: i64::from(ty::LIST) });
@@ -191,6 +193,10 @@ impl<'a> Parts<'a> {
         if record.table(3)?.is_some() {
             return Err(IpcError::Unsupported { field: None, what: "a compressed record batch", code: 0 });
         }
+        // Neither Utf8View nor BinaryView is in this reader's supported schema.
+        if !record.structs(4, 8)?.is_empty() {
+            return Err(IpcError::Unsupported { field: None, what: "a batch with variadic buffers", code: 0 });
+        }
         let rows = extent(record.i64(0, 0)?, IpcError::Corrupt { field: None, what: "a negative row count" })?;
         Ok(Parts { rows, remaining: body.len(), nodes: record.structs(1, 16)?, buffers: record.structs(2, 16)?, body })
     }
@@ -228,7 +234,7 @@ impl<'a> Parts<'a> {
         let corrupt = IpcError::Corrupt { field: Some(field), what: "a buffer past its message's body" };
         let offset = extent(i64_of(buffer, 0)?, corrupt)?;
         let len = extent(i64_of(buffer, 8)?, corrupt)?;
-        if len != 0 && offset % 8 != 0 {
+        if offset % 8 != 0 {
             return Err(IpcError::Corrupt { field: Some(field), what: "an unaligned buffer" });
         }
         let end = offset.checked_add(len).ok_or(corrupt)?;
@@ -416,8 +422,12 @@ impl<'a> Parts<'a> {
             Phys::Dict { id, bytes, signed } => {
                 let keys = self.integers(bytes, signed, count, field, valid, alloc)?;
                 let values = dicts.get(&id).and_then(|it| it.1.as_ref()).ok_or(IpcError::NoDictionary { id })?;
-                // clone: a dictionary's values, once a batch that names it
-                Values::Dict { keys, values: values.clone() }
+                // A dictionary can be much larger than the batch naming it.
+                let mut offsets = Vec::try_with_capacity_in(values.offsets().len(), alloc.clone())?;
+                offsets.try_extend_from_slice(values.offsets())?;
+                let text = String::try_from_str_in(values.text(), alloc.clone())?;
+                let values = Texts::from_parts(offsets, text).map_err(|error| IpcError::Column { field, error })?;
+                Values::Dict { keys, values }
             }
         })
     }

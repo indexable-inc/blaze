@@ -233,7 +233,7 @@ fn bounds_are_parameters_and_refused() {
     assert_eq!(refused("61ff", alloc), Error { at: 0, why: why::NOT_UTF8 });
     assert_eq!(refused("1903", alloc), Error { at: 1, why: why::END_IN_VALUE });
     assert_eq!(refused("8201", alloc), Error { at: 0, why: why::ARRAY_PAST_INPUT });
-    assert_eq!(refused("a16161", alloc), Error { at: 3, why: why::END_AT_VALUE });
+    assert_eq!(refused("a16161", alloc), Error { at: 1, why: why::TEXT_PAST_INPUT });
 }
 
 /// `check` says of bytes what `read_in` says, building nothing: each input below, canonical
@@ -429,6 +429,16 @@ fn rejected_values_do_not_advance_the_stream() {
     for (text, events, at, why) in [
         ("", 0, 0, why::END_AT_VALUE),
         ("81 ff", 1, 1, why::INDEFINITE),
+        ("81 c0 c1 c2 00", 1, 1, why::TAG),
+        ("81 9f 9f 00 ff ff", 1, 1, why::INDEFINITE),
+        ("bf 60 ff", 0, 0, why::INDEFINITE),
+        ("7f 61 c3 61 bc ff", 0, 0, why::INDEFINITE),
+        ("81 5c", 1, 1, why::INDEFINITE),
+        ("81 7d", 1, 1, why::INDEFINITE),
+        ("81 9e", 1, 1, why::INDEFINITE),
+        ("81 b9 0001 60 00", 1, 1, why::NOT_SHORTEST),
+        ("81 f9 7c01", 1, 1, why::NAN_NOT_CANONICAL),
+        ("81 f9 ffff", 1, 1, why::NAN_NOT_CANONICAL),
         ("a1 60 ff", 2, 2, why::INDEFINITE),
         ("a1 60 80 ff", 5, 3, why::BYTES_AFTER),
         ("a1 78 00 00", 1, 1, why::NOT_SHORTEST),
@@ -439,6 +449,12 @@ fn rejected_values_do_not_advance_the_stream() {
         ("82 81 00", 1, 1, why::ARRAY_PAST_INPUT),
         ("a2 60 a1 60 00", 2, 2, why::MAP_PAST_INPUT),
         ("82 81 81 00", 2, 2, why::ARRAY_PAST_INPUT),
+        // A payload cannot consume bytes owed to a map value or sibling.
+        ("a1 61 61", 1, 1, why::TEXT_PAST_INPUT),
+        ("82 41 00", 1, 1, why::BYTES_PAST_INPUT),
+        ("82 81 61 ff", 2, 2, why::TEXT_PAST_INPUT),
+        ("a2 60 41 00 60", 2, 2, why::BYTES_PAST_INPUT),
+        ("82 58 18 0001020304050607 08090a0b0c0d0e0f 1011121314151617", 1, 1, why::BYTES_PAST_INPUT),
     ] {
         let bytes = hex(text, alloc);
         let error = Error { at, why };

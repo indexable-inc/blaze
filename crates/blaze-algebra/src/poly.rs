@@ -125,10 +125,40 @@ fn exact_i64(x: f64) -> Option<i64> {
 }
 
 /// Exact reduced rational number `num / den` (`den > 0`, `gcd(|num|, den) == 1`, zero is `0 / 1`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rat {
     num: i128,
     den: u128,
+}
+
+impl Ord for Rat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.num.signum() != other.num.signum() {
+            return self.num.cmp(&other.num);
+        }
+        // Compare continued fractions without cross products. Reciprocating
+        // two nonzero remainders reverses order and decreases both denominators.
+        let (mut a, mut b) = (self.num.unsigned_abs(), self.den);
+        let (mut c, mut d) = (other.num.unsigned_abs(), other.den);
+        let mut reverse = self.num < 0;
+        loop {
+            let whole = (a / b).cmp(&(c / d));
+            let (r, s) = (a % b, c % d);
+            if whole != Ordering::Equal || r == 0 || s == 0 {
+                let order = whole.then(r.cmp(&s));
+                return if reverse { order.reverse() } else { order };
+            }
+            (a, b) = (b, r);
+            (c, d) = (d, s);
+            reverse = !reverse;
+        }
+    }
+}
+
+impl PartialOrd for Rat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Rat {
@@ -202,48 +232,44 @@ impl Rat {
     /// Convert a finite `f64` to an exact `Rat` if it is an integer or a small-denominator
     /// rational (`den <= 1_000_000`) whose round-trip `to_f64()` equals `x` bit-for-bit.
     pub fn from_f64_exact(x: f64) -> Option<Self> {
-        if !x.is_finite() {
+        // The sole rational zero converts back to positive zero.
+        if !x.is_finite() || x.to_bits() == (-0.0_f64).to_bits() {
             return None;
         }
         if let Some(integer) = exact_i64(x) {
             return Some(Self::from_i64(integer));
         }
-        // Bounded continued-fraction expansion (up to 16 convergents, den <= 1_000_000)
-        // verified by exact bit-level `to_f64() == x` check (so 0.5 -> 1/2, 0.25 -> 1/4, 1/3 -> 1/3).
-        let sign = if x < 0.0 { -1_i128 } else { 1_i128 };
+        // A nonintegral candidate is at least 1/1_000_000 and below 2^52.
+        // Its exact binary denominator therefore fits in 73 bits.
         let ax = blaze_math::abs(x);
-        if ax > 1e12 || ax < 1e-12 {
+        if ax >= 4_503_599_627_370_496.0 || ax < 1e-6 {
             return None;
         }
+        let bits = ax.to_bits();
+        let mut num = i128::from((bits & ((1_u64 << 52) - 1)) | (1_u64 << 52));
+        let mut den = 1_i128 << (1075 - (bits >> 52));
+        // Iterate exact convergents until the denominator limit, without
+        // limiting the integer part or accumulating floating reciprocal error.
         let mut h0: i128 = 0;
         let mut h1: i128 = 1;
-        let mut k0: u128 = 1;
-        let mut k1: u128 = 0;
-        let mut rem = ax;
-        for _ in 0..16 {
-            let a_f = blaze_math::floor(rem);
-            if a_f > 1_000_000.0 {
-                break;
-            }
-            let a = i128::from(exact_i64(a_f)?);
+        let mut k0: i128 = 1;
+        let mut k1: i128 = 0;
+        while den != 0 {
+            let a = num / den;
             let h2 = a.checked_mul(h1)?.checked_add(h0)?;
-            let k2 = u128::from_ne_bytes(a.to_ne_bytes()).checked_mul(k1)?.checked_add(k0)?;
+            let k2 = a.checked_mul(k1)?.checked_add(k0)?;
             if k2 > 1_000_000 {
                 break;
             }
-            let cand = Self::new(sign.checked_mul(h2)?, i128::try_from(k2).ok()?).ok()?;
-            if cand.to_f64() == x {
+            let cand = Self::new(if x < 0.0 { -h2 } else { h2 }, k2).ok()?;
+            if cand.to_f64().to_bits() == x.to_bits() {
                 return Some(cand);
             }
             h0 = h1;
             h1 = h2;
             k0 = k1;
             k1 = k2;
-            let frac = rem - a_f;
-            if frac <= 1e-15 {
-                break;
-            }
-            rem = 1.0 / frac;
+            (num, den) = (den, num % den);
         }
         None
     }
@@ -657,15 +683,7 @@ impl<A: Allocator + Copy> Poly<A> {
     }
 
     pub fn neg(&self) -> Result<Self, PolyError> {
-        let mut out = Self::zero_in(self.alloc);
-        let storage = Erased::new(self.alloc);
-        with alloc = storage.handle() {
-            out.terms.reserve_exact(self.terms.len());
-            for (m, c) in self.terms.iter() {
-                out.terms.push((m.clone_in(self.alloc), c.checked_neg()?));
-            }
-        }
-        Ok(out)
+        self.map_coefficients(Rat::checked_neg)
     }
 
     pub fn add(&self, rhs: &Self) -> Result<Self, PolyError> {
@@ -721,12 +739,24 @@ impl<A: Allocator + Copy> Poly<A> {
         if factor.is_zero() {
             return Ok(Self::zero_in(self.alloc));
         }
+        self.map_coefficients(|c| c.checked_mul(factor))
+    }
+
+    fn divide_by(&self, divisor: Rat) -> Result<Self, PolyError> {
+        if divisor.is_zero() {
+            return Err(PolyError::DivisionByZero);
+        }
+        // An isolated reciprocal may overflow before cancellation with c.
+        self.map_coefficients(|c| c.checked_div(divisor))
+    }
+
+    fn map_coefficients(&self, op: impl Fn(Rat) -> Result<Rat, PolyError>) -> Result<Self, PolyError> {
         let mut out = Self::zero_in(self.alloc);
         let storage = Erased::new(self.alloc);
         with alloc = storage.handle() {
             out.terms.reserve_exact(self.terms.len());
             for (m, c) in self.terms.iter() {
-                out.terms.push((m.clone_in(self.alloc), c.checked_mul(factor)?));
+                out.terms.push((m.clone_in(self.alloc), op(*c)?));
             }
         }
         Ok(out)
@@ -832,8 +862,7 @@ impl<A: Allocator + Copy> Poly<A> {
         let Some((_, lc)) = self.terms.first() else {
             return Ok(self.clone_in(self.alloc));
         };
-        let inv = Rat::ONE.checked_div(*lc)?;
-        self.scale(inv)
+        self.divide_by(*lc)
     }
 
     fn assert_univariate_in(&self, var: VarId) -> Result<(), PolyError> {
@@ -1037,12 +1066,7 @@ pub fn expr_to_poly<A: Allocator + Copy>(
                 (None, _) | (Some(_), None) => None,
             },
             Op::Div(a, b) => match (get_p(&cache, a), get_p(&cache, b)) {
-                (Some(pa), Some(pb)) => match pb.as_const() {
-                    Some(c) if !c.is_zero() => {
-                        Rat::ONE.checked_div(c).ok().and_then(|inv| pa.scale(inv).ok())
-                    }
-                    None | Some(_) => None,
-                },
+                (Some(pa), Some(pb)) => pb.as_const().and_then(|c| pa.divide_by(c).ok()),
                 (None, _) | (Some(_), None) => None,
             },
             Op::Pow(a, b) => {
@@ -1161,18 +1185,8 @@ pub fn simplify_poly_expr<A: Allocator + Copy>(
                                 (pn.div_rem_univariate(&common, var), pd.div_rem_univariate(&common, var))
                             {
                                 if rem_n.is_zero() && rem_d.is_zero() {
-                                    let reduced = if let Some(c) = rd.as_const() {
-                                        if let Ok(inv) = Rat::ONE.checked_div(c) {
-                                            if let Ok(scaled) = rn.scale(inv) {
-                                                poly_to_expr(g, &scaled)
-                                            } else {
-                                                let n_e = poly_to_expr(g, &rn);
-                                                let d_e = poly_to_expr(g, &rd);
-                                                g.div(n_e, d_e)
-                                            }
-                                        } else {
-                                            root
-                                        }
+                                    let reduced = if let Some(Ok(scaled)) = rd.as_const().map(|c| rn.divide_by(c)) {
+                                        poly_to_expr(g, &scaled)
                                     } else {
                                         let n_e = poly_to_expr(g, &rn);
                                         let d_e = poly_to_expr(g, &rd);

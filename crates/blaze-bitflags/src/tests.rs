@@ -10,7 +10,7 @@ use blaze_sim::{Broke, Config, Tape};
 use crate::{Flags, parser};
 
 crate::bitflags! {
-    /// Three flags, one of them two of the others, and bit 6 declared by none.
+    /// Four single bits, a composite and a disabled flag on bit 6.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct Set: u8 {
         const A = 1 << 0;
@@ -18,6 +18,8 @@ crate::bitflags! {
         /// Both of the above.
         const AB = Set::A.bits() | Set::B.bits();
         const C = 1 << 3;
+        #[cfg(any())]
+        const RESERVED = 1 << 6;
         const HIGH = 1 << 7;
     }
 }
@@ -29,6 +31,8 @@ pub struct Own(u16);
 crate::bitflags! {
     impl Own: u16 {
         const X = 1 << 0;
+        #[cfg(any())]
+        const RESERVED = 1 << 4;
         const Y = 1 << 9;
     }
 }
@@ -141,6 +145,21 @@ fn case<O: Ops>(tape: &Tape) -> Result<(), Broke> {
         same(format_args!("{name} in {a:#x}"), x.contains(flag), true)?;
     }
     Ok(())
+}
+
+#[test]
+fn disabled_flags_leave_their_bits_unknown() {
+    let reserved = Set::from_bits_retain(1 << 6);
+    assert_eq!(Set::from_name("RESERVED"), None);
+    assert_eq!(Set::from_bits(reserved.bits()), None);
+    assert_eq!(Set::from_bits_truncate(reserved.bits()), Set::empty());
+    assert_eq!(!reserved, Set::all());
+    assert!(reserved.contains(Set::empty()));
+    assert!(!reserved.intersects(Set::all()));
+    assert_eq!(reserved.iter_names().next(), None);
+    assert_eq!(Own::from_name("RESERVED"), None);
+    assert_eq!(Own::from_name("Y"), Some(Own::Y));
+    assert_eq!((!Own::empty()).bits(), 0b10_0000_0001);
 }
 
 #[test]

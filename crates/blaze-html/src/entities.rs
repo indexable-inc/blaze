@@ -67,6 +67,62 @@ impl Decoded {
 
 fn try_decode_at(src: &str, start: usize) -> Option<(Decoded, usize)> {
     let after_amp = src.get(start.checked_add(1)?..)?;
+    if let Some(num) = after_amp.strip_prefix('#') {
+        // Numeric references consume a single run of ASCII digits, even after
+        // overflow. Leading zeroes are unlimited and the semicolon is optional.
+        let (digits, radix) = match num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            Some(hex) => (hex, 16),
+            None => (num, 10),
+        };
+        let mut count = 0usize;
+        let mut code = 0u32;
+        for byte in digits.bytes() {
+            let Some(digit) = char::from(byte).to_digit(radix) else {
+                break;
+            };
+            code = code.saturating_mul(radix).saturating_add(digit);
+            count = count.checked_add(1)?;
+        }
+        if count == 0 {
+            return None;
+        }
+        let tail = digits.get(count..)?;
+        let rest = tail.strip_prefix(';').unwrap_or(tail);
+        let advance = after_amp.len().checked_sub(rest.len())?.checked_add(1)?;
+        let ch = match code {
+            0 => '\u{FFFD}',
+            // Windows-1252 remappings defined by HTML for C1 controls.
+            0x80 => '€',
+            0x82 => '‚',
+            0x83 => 'ƒ',
+            0x84 => '„',
+            0x85 => '…',
+            0x86 => '†',
+            0x87 => '‡',
+            0x88 => 'ˆ',
+            0x89 => '‰',
+            0x8A => 'Š',
+            0x8B => '‹',
+            0x8C => 'Œ',
+            0x8E => 'Ž',
+            0x91 => '‘',
+            0x92 => '’',
+            0x93 => '“',
+            0x94 => '”',
+            0x95 => '•',
+            0x96 => '–',
+            0x97 => '—',
+            0x98 => '˜',
+            0x99 => '™',
+            0x9A => 'š',
+            0x9B => '›',
+            0x9C => 'œ',
+            0x9E => 'ž',
+            0x9F => 'Ÿ',
+            other => char::from_u32(other).unwrap_or('\u{FFFD}'),
+        };
+        return Some((Decoded::from_char(ch), advance));
+    }
     // Cap scan window to 32 bytes so malformed `&foo` never scans far.
     let mut semi = None;
     for (idx, b) in after_amp.bytes().take(32).enumerate() {
@@ -84,36 +140,6 @@ fn try_decode_at(src: &str, start: usize) -> Option<(Decoded, usize)> {
         return None;
     }
     let advance = semi_idx.checked_add(2)?;
-
-    if let Some(num) = body.strip_prefix('#') {
-        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-            if hex.is_empty() || hex.len() > 8 {
-                return None;
-            }
-            u32::from_str_radix(hex, 16).ok()?
-        } else {
-            if num.is_empty() || num.len() > 10 {
-                return None;
-            }
-            num.parse::<u32>().ok()?
-        };
-        let ch = match code {
-            0 => '\u{FFFD}',
-            // Common Windows-1252 remappings defined by WHATWG HTML5 spec
-            0x80 => '€',
-            0x85 => '…',
-            0x91 => '‘',
-            0x92 => '’',
-            0x93 => '“',
-            0x94 => '”',
-            0x95 => '•',
-            0x96 => '–',
-            0x97 => '—',
-            0x99 => '™',
-            other => char::from_u32(other).unwrap_or('\u{FFFD}'),
-        };
-        return Some((Decoded::from_char(ch), advance));
-    }
 
     let named = match body {
         "amp" | "AMP" => "&",

@@ -54,11 +54,12 @@ pub use view::{BodyScopeReadError, BodyScopeView, ImplAt, RoundTripDiff};
 pub use impl_table::{BlockScopesVerdict, BlocksTally, DifferentialError, ImplDiff, ImplHeaders, ImplRow, ModulesSide, OneLine, bodies_impl_table, impl_diff, inside_only, modules_impl_table, written_in_a_body};
 pub use world::{BodyWorld, RecordBodyWorld};
 
-/// Version 6 stores each module's origin, the outermost blocks' textual cut and nested body marks.
-pub const BODY_SCOPE_VERSION: u32 = 6;
+/// Version 7 invalidates solves that reset macro depth across module boundaries
+/// or omitted the crate's recursion limit from the read digest.
+pub const BODY_SCOPE_VERSION: u32 = 7;
 
 const KEY_DOMAIN: &str = "blaze-scope body scope 1";
-const READS_DOMAIN: &str = "blaze-scope body scope reads 2";
+const READS_DOMAIN: &str = "blaze-scope body scope reads 3";
 const MAGIC: [u8; 4] = *b"BSCP";
 
 /// One block's module of the body: its scope, the names it declares, where it is.
@@ -200,6 +201,7 @@ pub fn reads_digest_from_records(
     alloc: Alloc<'_>,
 ) -> Result<ContentId, BuildError> {
     let mut h = Hasher::new(READS_DOMAIN);
+    h.update(&names.crate_root().head().recursion_limit.to_le_bytes());
     match cut {
         Some(len) => h.update(&[1]).update(&len.to_le_bytes()),
         None => h.update(&[0]),
@@ -246,6 +248,7 @@ pub fn reads_digest_from_records(
 /// dependencies' questions, and the body's cut. Equal digests: the record still holds.
 pub fn reads_digest(c: &CrateNames<'_>, cut: Option<u32>, reads: &BodyReads<'_>, alloc: Alloc<'_>) -> Result<ContentId, BuildError> {
     let mut h = Hasher::new(READS_DOMAIN);
+    h.update(&c.crate_root.0.head.recursion_limit.to_le_bytes());
     match cut {
         Some(len) => h.update(&[1]).update(&len.to_le_bytes()),
         None => h.update(&[0]),

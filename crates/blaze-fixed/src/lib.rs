@@ -53,6 +53,20 @@ mod tests {
     }
 
     #[test]
+    fn rejected_insertions_and_oversized_truncation_preserve_live_slots() {
+        let mut v = FixedVec::<u32, 2>::new();
+        assert_eq!(v.insert_shift(0, 10), Ok(()));
+        for index in [2, usize::MAX] {
+            assert_eq!(v.insert_shift(index, 20), Err(Full { value: 20, cap: 2 }));
+            assert_eq!(v.as_slice(), &[10]);
+        }
+        assert_eq!(v.insert_shift(1, 20), Ok(()));
+        assert_eq!(v.insert_shift(0, 30), Err(Full { value: 30, cap: 2 }));
+        v.truncate(usize::MAX);
+        assert_eq!(v.as_slice(), &[10, 20]);
+    }
+
+    #[test]
     fn fixed_vec_push_pop_shift_swap_retain_and_iter() {
         let mut v: FixedVec<u32, 4> = FixedVec::new();
         assert!(v.is_empty());

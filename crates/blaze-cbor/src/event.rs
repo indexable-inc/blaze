@@ -196,21 +196,33 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             Some(_) => {}
         }
         let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
-        let key = self.reader.text(cap, reason)?;
-        let end = self.reader.at;
+        let mut reader = self.payload_reader()?;
+        let key = reader.text(cap, reason)?;
+        let end = reader.at;
         let Some(top) = self.stack.frames.as_mut_slice().last_mut() else {
-            self.reader.at = start;
             return self.fail(start, why::NOT_MAP);
         };
         if let Err(why) = key_order(self.reader.input, start, end, top.prev) {
-            self.reader.at = start;
             return self.fail(start, why);
         }
+        self.reader.at = end;
         self.payload_left -= key.len();
         self.heads_due -= 1;
         top.prev = (start, end);
         top.due = Due::Value;
         Ok(Item { at: start, event: Event::Key(key) })
+    }
+
+    // Leave one byte per pending head, including a key's value and all
+    // ancestor siblings. Bound the whole string (head and payload) before
+    // UTF-8 validation or an owned copy, keeping offsets input-relative.
+    fn payload_reader(&self) -> Result<Reader<'a>, Error> {
+        let at = self.reader.at;
+        let error = Error { at, why: why::END_AT_VALUE };
+        let pending = self.heads_due.checked_sub(1).ok_or(error)?;
+        let end = self.reader.input.len().checked_sub(pending).ok_or(error)?;
+        let input = self.reader.input.get(..end).ok_or(error)?;
+        Ok(Reader { input, at })
     }
 
     // Check the budget at the head, before UTF-8 validation. When the rest of the
@@ -274,13 +286,17 @@ impl<'a, A: Allocator> Decoder<'a, A> {
             }
             major::BYTES => {
                 let (cap, reason) = self.payload_cap(why::BYTES_PAST_INPUT);
-                let bytes = self.reader.bytes(cap, reason)?;
+                let mut reader = self.payload_reader()?;
+                let bytes = reader.bytes(cap, reason)?;
+                self.reader.at = reader.at;
                 self.payload_left -= bytes.len();
                 Event::Bytes(bytes)
             }
             major::TEXT => {
                 let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
-                let text = self.reader.text(cap, reason)?;
+                let mut reader = self.payload_reader()?;
+                let text = reader.text(cap, reason)?;
+                self.reader.at = reader.at;
                 self.payload_left -= text.len();
                 Event::Text(text)
             }

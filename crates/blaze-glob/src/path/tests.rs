@@ -142,10 +142,33 @@ fn hyphen_before_named_class_is_literal() {
 }
 
 #[test]
+fn segment_boundaries_are_lexical() {
+    for (pattern, path, want) in [
+        ("a/b", "/a/b", false),
+        ("a/b", "a/b/", false),
+        ("a/b", "a//b", false),
+        ("a//b", "a//b", true),
+        ("a/b", "a/./b", false),
+        ("a/**/b", "a/../.hidden/b", true),
+        ("**/b", r"a\b", false),
+        (r"a\\b", r"a\b", true),
+        ("a?b", "a\0b", true),
+        ("[z-a]", "z", false),
+        ("[!z-a]", "z", true),
+        ("*?[α-ω]", "🦀éβ", true),
+        ("{a,{b,c}}", "b", false),
+    ] {
+        assert_eq!(pat(pattern).matches(path), want, "{pattern:?} on {path:?}");
+    }
+}
+
+#[test]
 fn refusals_name_their_offset() {
     assert_eq!(PathPattern::new(""), Err(PathPatternError::Empty));
     assert_eq!(PathPattern::new("a[bc"), Err(PathPatternError::UnclosedClass { at: 1 }));
     assert_eq!(PathPattern::new("[!]"), Err(PathPatternError::UnclosedClass { at: 0 }));
+    assert_eq!(PathPattern::new("[]"), Err(PathPatternError::UnclosedClass { at: 0 }));
+    assert_eq!(PathPattern::new("é[a-"), Err(PathPatternError::UnclosedClass { at: 2 }));
     assert_eq!(PathPattern::new("[[:alpha:]"), Err(PathPatternError::UnclosedClass { at: 0 }));
     assert_eq!(PathPattern::new("x[[:word:]]"), Err(PathPatternError::UnknownClass { at: 2 }));
     assert_eq!(PathPattern::new("a\\"), Err(PathPatternError::TrailingEscape { at: 1 }));

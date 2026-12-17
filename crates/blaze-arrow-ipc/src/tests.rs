@@ -259,6 +259,73 @@ fn flatbuffer_strings_and_vector_bounds() {
 }
 
 #[test]
+fn flatbuffer_targets_must_follow_the_whole_object_or_vector() {
+    let mut bytes = [
+        12, 0, 0, 0, 0, 0, 6, 0, 8, 0, 4, 0, 6, 0, 0, 0, 4, 0, 0, 0,
+        3, 0, 0, 0, 4, 0, 0, 0, 252, 255, 255, 255, 4, 0, 4, 0,
+    ];
+    // An otherwise valid empty table and vtable occupy the last two offset slots.
+    let vector = Tab::root(&bytes).unwrap().tables(0).unwrap();
+    assert!(vector.nth(0).is_err());
+    bytes[8] = 12;
+    assert!(Tab::root(&bytes).unwrap().tables(0).is_err());
+}
+
+#[test]
+fn flatbuffer_struct_alignment_applies_to_the_data_after_the_count() {
+    let mut bytes = [
+        12, 0, 0, 0, 0, 0, 6, 0, 8, 0, 4, 0, 6, 0, 0, 0, 4, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    assert_eq!(Tab::root(&bytes).unwrap().structs(0, 16).unwrap().len(), 16);
+    bytes[16] = 8;
+    bytes[24] = 1;
+    assert!(Tab::root(&bytes).unwrap().structs(0, 16).is_err());
+}
+
+#[test]
+fn unsupported_text_layouts_and_unions_are_refused_at_the_schema() {
+    let alloc = &Arena::new();
+    // Arrow Type tags for LargeUtf8, Utf8View and Union.
+    for tag in [20u8, 24, 14] {
+        let mut b = Builder::new_in(alloc);
+        let empty = b.start();
+        let ty = b.end(empty);
+        let mut field = b.start();
+        b.u8(&mut field, 2, tag);
+        b.offset(&mut field, 3, ty);
+        let field = b.end(field);
+        let fields = b.offsets(&[field]);
+        let mut schema = b.start();
+        b.offset(&mut schema, 1, fields);
+        let schema = b.end(schema);
+        let mut message = b.start();
+        b.i16(&mut message, 0, crate::write::VERSION);
+        b.u8(&mut message, 1, crate::write::header::SCHEMA);
+        b.offset(&mut message, 2, schema);
+        let root = b.end(message);
+        let meta = b.try_finish(root).unwrap();
+        let mut bytes = Vec::from_slice_in(&END[..4], alloc);
+        bytes.extend_from_slice(&i32::try_from(meta.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(meta);
+        let error = read_stream(bytes.as_slice(), alloc).err();
+        assert_eq!(error, Some(IpcError::Unsupported { field: Some(0), what: "a type", code: i64::from(tag) }));
+    }
+}
+
+#[test]
+fn list_item_names_must_be_utf8() {
+    let alloc = &Arena::new();
+    let fields = [Field::new("list", Type::List(Scalar::U64), false)];
+    let mut bytes = stream(&fields, &[], &[], alloc).unwrap();
+    let metadata = bytes.as_mut_slice().get_mut(END.len()..).unwrap();
+    let start = metadata.windows(5).position(|it| it == b"item\0").unwrap();
+    *metadata.get_mut(start).unwrap() = 0xff;
+    let error = read_stream(bytes.as_slice(), alloc).err();
+    assert_eq!(error, Some(IpcError::Flatbuffer { what: "a string that is not UTF-8", at: start }));
+}
+
+#[test]
 fn flatbuffer_depth_counts_vector_children_too() {
     let alloc = &Arena::new();
     let mut b = Builder::new_in(alloc);
@@ -309,7 +376,7 @@ fn continuation_requires_a_length_and_padded_metadata() {
 #[test]
 fn record_extents_are_validated_before_reserving_rows() {
     let alloc = &Arena::new();
-    let read = |scalar, rows: i64, nulls: i64, buffers: &[i64], body: &[u8]| {
+    let decode = |scalar, rows: i64, nulls: i64, buffers: &[i64], body: &[u8], variadic: Option<i64>| {
         let fields = [Field::new("x", Type::One(scalar), true)];
         let mut bytes = stream(&fields, &[], &[], alloc).unwrap();
         bytes.truncate(bytes.len() - END.len());
@@ -320,10 +387,14 @@ fn record_extents_are_validated_before_reserving_rows() {
         let nodes = b.structs(&node, 1);
         let raw = Vec::from_iter_in(buffers.iter().flat_map(|n| n.to_le_bytes()), alloc);
         let buffers = b.structs(raw.as_slice(), raw.len() / 16);
+        let counts = variadic.map(|count| b.structs(&count.to_le_bytes(), 1));
         let mut record = b.start();
         b.i64(&mut record, 0, rows);
         b.offset(&mut record, 1, nodes);
         b.offset(&mut record, 2, buffers);
+        if let Some(counts) = counts {
+            b.offset(&mut record, 4, counts);
+        }
         let record = b.end(record);
         let mut message = b.start();
         b.i16(&mut message, 0, crate::write::VERSION);
@@ -338,10 +409,16 @@ fn record_extents_are_validated_before_reserving_rows() {
         bytes.extend_from_slice(body);
         read_stream(bytes.as_slice(), alloc)
     };
+    let read = |scalar, rows, nulls, buffers: &[i64], body: &[u8]| decode(scalar, rows, nulls, buffers, body, None);
     let buffers = [0, 0, 0, 8];
     assert!(read(Scalar::I64, 1, 0, &buffers, &[0; 8]).is_ok());
+    for count in [-1, 0, i64::MAX] {
+        assert!(decode(Scalar::I64, 1, 0, &buffers, &[0; 8], Some(count)).is_err());
+    }
     assert!(read(Scalar::I64, 1, 0, &buffers, &[0; 9]).is_err());
     assert!(read(Scalar::I64, 1, 0, &[0, 0, 1, 8], &[0; 16]).is_err());
+    assert!(read(Scalar::I64, 1, 0, &[1, 0, 0, 8], &[0; 8]).is_err());
+    assert!(read(Scalar::I64, 1, 0, &[0, 0, i64::MAX - 7, i64::MAX], &[0; 8]).is_err());
     assert!(read(Scalar::Bool, 9, 0, &[0, 1, 8, 2], &[0xff; 16]).is_err());
     assert!(read(Scalar::Bool, 9, 0, &[0, 2, 8, 2], &[0xff; 16]).is_ok());
     for scalar in [Scalar::I64, Scalar::Text] {
@@ -372,6 +449,16 @@ fn record_extents_are_validated_before_reserving_rows() {
     assert_eq!(column.text(1), Some("a"));
     body[25] = 0xff;
     assert!(read(Scalar::Text, 2, 1, &buffers, &body).is_err());
+    // The full buffer is valid UTF-8, but a row cannot end inside a scalar.
+    body[0] = 3;
+    body[24..26].copy_from_slice("é".as_bytes());
+    assert!(read(Scalar::Text, 2, 0, &buffers, &body).is_err());
+    body[12] = 2;
+    assert!(read(Scalar::Text, 2, 0, &buffers, &body).is_ok());
+    body[16] = 1;
+    assert!(read(Scalar::Text, 2, 0, &buffers, &body).is_err());
+    body[16] = 3;
+    assert!(read(Scalar::Text, 2, 0, &buffers, &body).is_err());
 }
 
 #[test]

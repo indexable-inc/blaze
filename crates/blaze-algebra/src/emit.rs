@@ -91,7 +91,9 @@ pub fn format_expr<A: Allocator + Copy>(
                         Op::Pow(a, b) => {
                             stack.push(FmtTask::Node(b, 4));
                             stack.push(FmtTask::Str("^"));
-                            stack.push(FmtTask::Node(a, 4));
+                            // Powers associate to the right, so a power used
+                            // as the base must keep its parentheses.
+                            stack.push(FmtTask::Node(a, 5));
                         }
                         Op::Sin(a) => push_call(&mut out, &mut stack, "sin", a),
                         Op::Cos(a) => push_call(&mut out, &mut stack, "cos", a),
@@ -141,6 +143,7 @@ fn push_call<A: Allocator + Copy>(
 
 fn op_prec(op: Op) -> u8 {
     match op {
+        Op::Const(bits) if f64::from_bits(bits).is_sign_negative() => 3,
         Op::Const(_)
         | Op::Var(_)
         | Op::Sin(_)
