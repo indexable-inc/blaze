@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cert",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4020,
   "fixed": [
     {
@@ -135,6 +135,15 @@
         "crates/blaze-cert/src/tv.rs",
         "crates/blaze-cert/src/type_borrow_cert.rs"
       ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Close the #4020 projection replay follow-up after blaze-solve #4081",
+      "mechanism": "Shift Self and explicit witness arguments at the same binder depth as the replacement term. Match free slots only against the identical outer slot, preserve omitted lifetime prefixes and bound probe work per root. Keep shifting explicit arguments after a mismatch so a competing witness cannot hide overflow. Extended the in-source regression for shifted and captured arguments and late shift overflow.",
+      "files": [
+        "crates/blaze-cert/src/check.rs"
+      ]
     }
   ],
   "open": [],
@@ -148,9 +157,11 @@
     "Lean kernel, CIC/SMT lowering, BV-LRAT caps, constant-time PCC digests, and O(N) opt_gate DAG checks are hardened by construction (#3912).",
     "Auto-trait certificate emission and checking match blaze-solve #3887 with zero split-brain divergence across &T: Send <-> T: Sync, raw-pointer Send/Sync exclusions, unconditional pointer/ref Unpin, PhantomData, immovable ADTs, scoped impls, higher-ranked impl where-clauses, opaque bounds/hidden reads, and closure capture sentinels (#3936).",
     "Arithmetic translation validation (tv.rs, cic_ir.rs, cic_solver.rs, bv_lrat.rs) matches blaze-lir/src/arith.rs on signed MIN / -1 -> Trap vs MIN % -1 -> Ok(0), boundary/dynamic shifts, signed overshift sign-fill, exact word contract lowering, and unbounded Nat overflow falsification; cross-crate crypto/trust seam across blaze-cert, blaze-security, blaze-ed25519, blaze-blake3, blaze-sha1, blaze-sha256, and blaze-rng is hardened by construction (#3976).",
-    "Both #3974 (blaze-solve) follow-ups (FnPtr binder counts/declared effects/escaping bound vars and object replay arity/existential lifetimes/supertraits/projections/exact witness merging) are closed in blaze-cert, and #![forbid(unsafe_code)] + Miri/SIMD/feature-detection audits are enforced across all 7 cert/crypto crates (#4020). Cross-crate follow-up for blaze-solve: builtin.rs:1718-1723 (replace_projections) should track binder depth and shift free bound variables to match blaze-cert's sound shift_in.",
+    "Both #3974 (blaze-solve) follow-ups (FnPtr binder counts/declared effects/escaping bound vars and object replay arity/existential lifetimes/supertraits/projections/exact witness merging) are closed in blaze-cert, and #![forbid(unsafe_code)] + Miri/SIMD/feature-detection audits are enforced across all 7 cert/crypto crates (#4020).",
     "H187 static audit verified zero Stage-0 mblaze traps (no let-chains or + use<...>), zero bare #[allow(...)], zero finite-enum wildcards, and fail-closed untrusted-input panic-free handling across all 25 source files (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-3 hardening, cross-crate sync, and H187 panic-free sweep (#3912, #3936, #3976, #4020, H187).",
-    "H223 deep static soundness & adversarial review verified fail-closed Lean kernel/check/derivation/PCC/CIC/borrow-cert invariants and zero Stage-0 traps (no local compilation/tests run per Horde mandate)."
+    "H223 deep static soundness & adversarial review verified fail-closed Lean kernel/check/derivation/PCC/CIC/borrow-cert invariants and zero Stage-0 traps (no local compilation/tests run per Horde mandate).",
+    "#4081 corrected blaze-solve replacement under binders. H248 aligned certificate replay with its Self, argument and result shifts while retaining unique-witness refusal. The #4020 follow-up is closed.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-own, blaze-solve, blaze-int and blaze-blake3). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Retained supported is_some_and. No compilation or tests run."
   ]
 }

@@ -275,6 +275,12 @@ fn one_shot(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LEN
     parent_output(&left, &right, key, flags, e).root_hash()
 }
 
+/// Borrow a complete prefix after the caller has reserved the final block or chunk.
+fn take_prefix<const N: usize>(input: &[u8]) -> (&[u8; N], &[u8]) {
+    let (head, rest) = input.split_at(N);
+    (<&[u8; N]>::try_from(head).expect("split at the prefix width"), rest)
+}
+
 /// The root of an input of at most a chunk: its blocks compressed where they lie, the last one
 /// read by [`lanes::padded_words`], with no buffer and no copy. For an input of at most a block
 /// that is one compression, with a zero-padded tail and 32 bytes of output.
@@ -282,10 +288,8 @@ fn one_chunk(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LE
     let mut cv = *key;
     let mut start = CHUNK_START;
     let mut rest = input;
-    while let Some((block, after)) = rest.split_first_chunk::<BLOCK_LEN>() {
-        if after.is_empty() {
-            break;
-        }
+    while rest.len() > BLOCK_LEN {
+        let (block, after) = take_prefix::<BLOCK_LEN>(rest);
         single_in_place(e, &mut cv, block, 0, flags | start);
         start = 0;
         rest = after;
@@ -306,9 +310,8 @@ fn one_chunk(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]) -> [u8; OUT_LE
 #[inline(always)]
 pub fn bytes_of(words: &[u32; 8]) -> [u8; OUT_LEN] {
     let mut out = [0u8; OUT_LEN];
-    let (chunks, _) = out.as_chunks_mut::<4>();
-    for (chunk, word) in chunks.iter_mut().zip(words) {
-        *chunk = word.to_le_bytes();
+    for (chunk, word) in out.chunks_exact_mut(4).zip(words) {
+        chunk.copy_from_slice(&word.to_le_bytes());
     }
     out
 }
@@ -317,9 +320,8 @@ pub fn bytes_of(words: &[u32; 8]) -> [u8; OUT_LEN] {
 #[inline(always)]
 pub fn words_of(bytes: &[u8; OUT_LEN]) -> [u32; 8] {
     let mut words = [0u32; 8];
-    let (chunks, _) = bytes.as_chunks::<4>();
-    for (word, chunk) in words.iter_mut().zip(chunks) {
-        *word = u32::from_le_bytes(*chunk);
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+        *word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
     words
 }
@@ -461,9 +463,8 @@ impl Output {
     fn root_block(&self, at: u64) -> [u8; BLOCK_LEN] {
         let words = self.root_words(at);
         let mut out = [0u8; BLOCK_LEN];
-        let (chunks, _) = out.as_chunks_mut::<4>();
-        for (chunk, word) in chunks.iter_mut().zip(&words) {
-            *chunk = word.to_le_bytes();
+        for (chunk, word) in out.chunks_exact_mut(4).zip(&words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
         }
         out
     }
@@ -572,10 +573,8 @@ impl ChunkState {
             self.compress_block(e, &block);
             self.block_len = 0;
         }
-        while let Some((block, after)) = input.split_first_chunk::<BLOCK_LEN>() {
-            if after.is_empty() {
-                break;
-            }
+        while input.len() > BLOCK_LEN {
+            let (block, after) = take_prefix::<BLOCK_LEN>(input);
             self.compress_block(e, block);
             input = after;
         }
@@ -709,9 +708,7 @@ impl Hasher {
             }
             let chunks = (subtree / CHUNK_LEN).widen_to::<u64>();
             if subtree <= CHUNK_LEN {
-                let Some((chunk, rest)) = input.split_first_chunk::<CHUNK_LEN>() else {
-                    break;
-                };
+                let (chunk, rest) = take_prefix::<CHUNK_LEN>(input);
                 input = rest;
                 self.push_cv(tree::chunk_cv(e, &self.key, self.chunk.flags, chunk, counter), counter);
             } else {
@@ -903,9 +900,7 @@ impl SubtreeHasher {
             }
             let chunks = (subtree / CHUNK_LEN).widen_to::<u64>();
             if subtree <= CHUNK_LEN {
-                let Some((chunk, rest)) = input.split_first_chunk::<CHUNK_LEN>() else {
-                    break;
-                };
+                let (chunk, rest) = take_prefix::<CHUNK_LEN>(input);
                 self.push_cv(tree::chunk_cv(e, &self.key, self.flags, chunk, global_counter), local_counter);
                 self.chunk = ChunkState::new(&self.key, global_counter + 1, self.flags);
                 input = rest;
@@ -1231,8 +1226,8 @@ fn many_of<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, inputs: &[&[u8
         let mut lane_flags = [0; N];
         let mut last = [false; N];
         for lane in 0..N {
-            let next = rest[lane].split_first_chunk::<BLOCK_LEN>();
-            if let Some((block, after)) = next.filter(|(_, after)| !after.is_empty()) {
+            if rest[lane].len() > BLOCK_LEN {
+                let (block, after) = take_prefix::<BLOCK_LEN>(rest[lane]);
                 rows[lane] = lanes::block_words(block);
                 block_len[lane] = full;
                 lane_flags[lane] = flags | start[lane];
@@ -1297,7 +1292,7 @@ mod x86 {
         isa: Isa,
         key: &[u32; 8],
         flags: u32,
-        whole: &[[u8; CHUNK_LEN]],
+        whole: &[&[u8; CHUNK_LEN]],
         counter: u64,
         out: &mut [[u32; 8]],
     ) {
@@ -1314,7 +1309,7 @@ mod x86 {
         isa: Isa,
         key: &[u32; 8],
         flags: u32,
-        pairs: &[[[u32; 8]; 2]],
+        pairs: &[&[[u32; 8]; 2]],
         out: &mut [[u32; 8]],
     ) {
         match isa.kind() {
@@ -1358,22 +1353,22 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    fn chunks_avx2<const L: usize>(key: &[u32; 8], flags: u32, whole: &[[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
+    fn chunks_avx2<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
         tree::chunks_of::<L>(key, flags, whole, counter, out);
     }
 
     #[target_feature(enable = "avx512f")]
-    fn chunks_avx512<const L: usize>(key: &[u32; 8], flags: u32, whole: &[[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
+    fn chunks_avx512<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
         tree::chunks_of::<L>(key, flags, whole, counter, out);
     }
 
     #[target_feature(enable = "avx2")]
-    fn parents_avx2<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
+    fn parents_avx2<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[&[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
         tree::parents_of::<L>(key, flags, pairs, out);
     }
 
     #[target_feature(enable = "avx512f")]
-    fn parents_avx512<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
+    fn parents_avx512<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[&[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
         tree::parents_of::<L>(key, flags, pairs, out);
     }
 

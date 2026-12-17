@@ -816,7 +816,7 @@ impl<'a> Checker<'a> {
                     return Err(bad);
                 }
                 let matches = with alloc = self.alloc {
-                    object_args(tys, args, slots, 0, &mut w.pairs.0, cost)
+                    object_args(tys, args, slots, 0, None, &mut w.pairs.0, cost)
                 }.map_err(solve(step))?.is_some();
                 if matches && !(with alloc = self.alloc {
                     same_with(tys, output, value, RegionEq::Exact, &mut w.pairs.0, cost)
@@ -825,7 +825,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let start = with alloc = self.alloc {
-                object_args(tys, args, binding, 0, &mut w.pairs.0, cost)
+                object_args(tys, args, binding, 0, None, &mut w.pairs.0, cost)
             }.map_err(solve(step))?.ok_or(bad)?;
             let extra = parent - ad.parent_generics;
             let principal = tys.kind(tys.list_get(preds, 0));
@@ -1086,10 +1086,19 @@ fn lifetime_prefix<T: Tys>(tys: &T, args: List) -> u32 {
     (0..args.len).find(|&i| !is_region(tys.kind(tys.list_get(args, i)))).unwrap_or(args.len)
 }
 
+/// Move a witness from the object's scope into the projection occurrence's scope.
+fn object_at_depth<T: Tys>(tys: &mut T, scratch: &mut Scratch<'_>, t: Ty, depth: u32) -> Result<Ty, SolveError> {
+    if depth == 0 || !tys.flags(t).has(blaze_solve::term::Flags::HAS_BOUND) {
+        return Ok(t);
+    }
+    tys.shift_in(scratch, t, depth)
+}
+
 /// A query includes Self. A trait witness starts at 1 and a projection binding at 0.
 /// The only implicit arguments allowed by the object rule are a complete lifetime prefix.
 fn object_args<T: Tys>(
-    tys: &T, query: List, witness: List, first: u32, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost,
+    tys: &mut T, query: List, witness: List, first: u32, mut scope: Option<(&mut Scratch<'_>, u32)>,
+    pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost,
 ) -> Result<Option<u32>, SolveError> using alloc: Alloc<'_> {
     let Some(count) = query.len.checked_sub(1) else { return Ok(None) };
     let Some(start) = witness.len.checked_sub(count) else { return Ok(None) };
@@ -1100,12 +1109,25 @@ fn object_args<T: Tys>(
     {
         return Ok(None);
     }
+    let mut matched = Some(start);
     for i in 0..count {
-        if !same(tys, tys.list_get(query, i + 1), tys.list_get(witness, start + i), pairs, cost)? {
-            return Ok(None);
+        let slot = tys.list_get(witness, start + i);
+        let (expected, regions) = match &mut scope {
+            Some((scratch, depth)) if *depth != 0 => {
+                (object_at_depth(tys, scratch, slot, *depth)?, RegionEq::Projection(*depth))
+            }
+            Some(_) | None => (slot, RegionEq::ErasedWildcard),
+        };
+        if matched.is_some() && !same_with(tys, tys.list_get(query, i + 1), expected, regions, pairs, cost)? {
+            // The solver shifts every explicit slot before probing. A mismatch
+            // must not hide a later shift overflow in a competing witness.
+            if !matches!(regions, RegionEq::Projection(_)) {
+                return Ok(None);
+            }
+            matched = None;
         }
     }
-    Ok(Some(start))
+    Ok(matched)
 }
 
 /// Collect every matching assumption, deduplicating diamonds by complete trait ref.
@@ -1120,7 +1142,7 @@ fn object_supertraits<T: Tys, F: Facts>(
     let mut next = 0;
     while let Some(&(d, args)) = queue.0.get(next) {
         next += 1;
-        if d == query.0 && object_args(tys, query.1, args, 1, &mut w.pairs.0, cost).map_err(solve(step))?.is_some() {
+        if d == query.0 && object_args(tys, query.1, args, 1, None, &mut w.pairs.0, cost).map_err(solve(step))?.is_some() {
             witnesses.push(args);
         }
         let td = ask.trait_def(reads, d).map_err(|s| stop(step, s))?;
@@ -1169,12 +1191,11 @@ fn uncertain_object_args<T: Tys>(tys: &T, query: List, slots: List) -> bool {
 /// Record the number of pending siblings outside each binder to recover its exit.
 fn fold_object<T: Tys>(
     tys: &mut T, scratch: &mut Scratch<'_>, root: Ty,
-    mut replace: impl FnMut(&mut T, Ty) -> Result<Option<Ty>, SolveError>,
+    mut replace: impl FnMut(&mut T, Ty, u32) -> Result<Option<Ty>, SolveError>,
 ) -> Result<Ty, SolveError> using alloc: Alloc<'_> {
     use blaze_solve::term::Flags;
     let mut exits = guard(CapVec::<usize>::new(), alloc);
     let mut pending = 1usize;
-    let mut shift = None;
     fold::fold(tys, scratch, root, |tys, t| {
         while exits.0.last() == Some(&pending) {
             let _ = exits.0.pop();
@@ -1183,13 +1204,9 @@ fn fold_object<T: Tys>(
         if !tys.flags(t).has(Flags::HAS_ALIAS) {
             return Ok(Some(t));
         }
-        if let Some(value) = replace(tys, t)? {
-            if exits.0.is_empty() || !tys.flags(value).has(Flags::HAS_BOUND) {
-                return Ok(Some(value));
-            }
-            let depth = len32(exits.0.len()).map_err(|_| SolveError::Limit(Limit::Walk))?;
-            let scratch = shift.get_or_insert_with(|| Scratch::new_in(alloc));
-            return Ok(Some(tys.shift_in(scratch, value, depth)?));
+        let depth = len32(exits.0.len()).map_err(|_| SolveError::Limit(Limit::Walk))?;
+        if let Some(value) = replace(tys, t, depth)? {
+            return Ok(Some(value));
         }
         let k = tys.kind(t);
         if matches!(k, TyKind::FnPtr(..) | TyKind::ExTrait(..) | TyKind::ExProj(..)) {
@@ -1213,10 +1230,13 @@ fn replace_object_projections<T: Tys>(
     tys: &mut T, w: &mut Work<'_>, self_ty: Ty, bindings: &[(Def, List, Ty)], p: &mut Pred,
     cost: &mut Cost, step: StepId,
 ) -> Result<(), CheckError> using alloc: Alloc<'_> {
+    let mut shift = Scratch::new_in(alloc);
     let mut replace = |tys: &mut T, root: Ty, preserve_head: bool| {
         let mut refused = false;
         let mut head = preserve_head;
-        let result = fold_object(tys, &mut w.scratch, root, |tys, t| {
+        // Match the solver's per-root probe fuel, including omitted lifetimes.
+        let mut probes = fold::MAX_WALK;
+        let result = fold_object(tys, &mut w.scratch, root, |tys, t, depth| {
             if refused {
                 return Ok(Some(t));
             }
@@ -1225,20 +1245,24 @@ fn replace_object_projections<T: Tys>(
                 return Ok(None);
             }
             let TyKind::Alias(_, AliasKind::Projection, d, args) = tys.kind(t) else { return Ok(None) };
-            if args.len == 0 || tys.shallow_resolve(tys.list_get(args, 0)) != self_ty {
+            if args.len == 0 {
                 return Ok(None);
             }
             let bucket = object_bindings(bindings, d);
-            if bucket.is_empty() {
+            if bucket.is_empty()
+                || tys.shallow_resolve(tys.list_get(args, 0)) != object_at_depth(tys, &mut shift, self_ty, depth)?
+            {
                 return Ok(None);
             }
             let mut hit = None;
             for &(_, slots, value) in bucket {
+                probes = probes.checked_sub(1).and_then(|left| left.checked_sub(idx(slots.len)))
+                    .ok_or(SolveError::Limit(Limit::Walk))?;
                 if bucket.len() > 1 && uncertain_object_args(tys, args, slots) {
                     refused = true;
                     return Ok(Some(t));
                 }
-                if object_args(tys, args, slots, 0, &mut w.pairs.0, cost)?.is_some() {
+                if object_args(tys, args, slots, 0, Some((&mut shift, depth)), &mut w.pairs.0, cost)?.is_some() {
                     // Unlike direct normalization, step_object needs a unique binding
                     // to replay the argument equalities for this occurrence.
                     if hit.is_some() || non_type(tys.kind(tys.shallow_resolve(value))).is_some() {
@@ -1248,11 +1272,11 @@ fn replace_object_projections<T: Tys>(
                     hit = Some(value);
                 }
             }
-            if hit.is_none() {
+            let Some(value) = hit else {
                 refused = true;
                 return Ok(Some(t));
-            }
-            Ok(hit)
+            };
+            Ok(Some(object_at_depth(tys, &mut shift, value, depth)?))
         }).map_err(solve(step))?;
         if refused { Err(CheckError::ObjectProjections { step }) } else { Ok(result) }
     };
@@ -1331,7 +1355,42 @@ fn object_projection_shifts_free_slots_only_under_enclosing_binders() {
     let outer = pointer(&mut tys, &[inner, once]);
     assert_eq!(pred, Pred::Eq { a: outer, b: binding });
 
+    // Both Self and the explicit argument come from outside the pointer.
+    // A same-numbered local must not match the shifted witness.
+    let lifted = tys.mk(TyKind::Bound(1, 0)).expect("outer slot");
+    let slots = tys.mk_list(&[local]).expect("witness");
+    for argument in [lifted, local] {
+        let args = tys.mk_list(&[lifted, argument]).expect("scoped arguments");
+        let projection = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("projection");
+        let mut pred = Pred::WellFormed(pointer(&mut tys, &[projection]));
+        let result = with alloc = alloc {
+            replace_object_projections(
+                &mut tys, &mut checker.work, local, &[(item, slots, local)],
+                &mut pred, &mut Cost::default(), StepId(0),
+            )
+        };
+        if argument == lifted {
+            result.expect("shifted witness");
+            assert_eq!(pred, Pred::WellFormed(pointer(&mut tys, &[lifted])));
+        } else {
+            assert_eq!(result, Err(CheckError::ObjectProjections { step: StepId(0) }));
+        }
+    }
+
     let overflow = value(&mut tys, u32::MAX);
+    let args = tys.mk_list(&[self_ty, self_ty, self_ty]).expect("two arguments");
+    let projection = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("projection");
+    let matching = tys.mk_list(&[self_ty, self_ty]).expect("matching slots");
+    let competing = tys.mk_list(&[closed, overflow]).expect("mismatch before overflow");
+    let mut pred = Pred::WellFormed(pointer(&mut tys, &[projection]));
+    let result = with alloc = alloc {
+        replace_object_projections(
+            &mut tys, &mut checker.work, self_ty, &[(item, matching, self_ty), (item, competing, self_ty)],
+            &mut pred, &mut Cost::default(), StepId(0),
+        )
+    };
+    assert_eq!(result, Err(CheckError::Solve { step: StepId(0), error: SolveError::Limit(Limit::Walk) }));
+
     let mut pred = Pred::WellFormed(pointer(&mut tys, &[alias]));
     let result = with alloc = alloc {
         replace_object_projections(
@@ -1745,6 +1804,8 @@ fn non_type(k: TyKind) -> Option<Met> {
 enum RegionEq {
     ErasedWildcard,
     Exact,
+    /// An already shifted witness can name slots outside the occurrence's binders.
+    Projection(u32),
 }
 
 fn same<T: Tys>(tys: &T, a: Ty, b: Ty, pairs: &mut CapVec<(Ty, Ty)>, cost: &mut Cost) -> Result<bool, SolveError> using alloc: Alloc<'_> {
@@ -1777,6 +1838,14 @@ fn same_with<T: Tys>(
         for (t, k) in [(x, kx), (y, ky)] {
             if let TyKind::ReBound(d, slot) | TyKind::Bound(d, slot) = k {
                 let Some(&(_, slots)) = binders.0.iter().rev().nth(idx(d)) else {
+                    // Only the very same outer slot can match. Never accept a
+                    // captured local or erase a free region during this check.
+                    if let RegionEq::Projection(depth) = regions {
+                        if x != y || idx(d).saturating_sub(binders.0.len()) < idx(depth) {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
                     return Err(SolveError::Malformed(bad_pred()));
                 };
                 if let Some(n) = slots {
@@ -1792,7 +1861,7 @@ fn same_with<T: Tys>(
                 }
             }
         }
-        if matches!(regions, RegionEq::ErasedWildcard)
+        if matches!(regions, RegionEq::ErasedWildcard | RegionEq::Projection(_))
             && ((kx == TyKind::ReErased && is_region(ky)) || (ky == TyKind::ReErased && is_region(kx)))
         {
             continue;

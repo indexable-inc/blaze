@@ -1,7 +1,7 @@
 {
   "crate": "blaze-blake3",
   "status": "clean",
-  "wave": 2,
+  "wave": 4,
   "last_pr": 3936,
   "fixed": [
     {
@@ -35,6 +35,17 @@
         "crates/blaze-blake3/src/many.rs",
         "crates/blaze-blake3/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Align Stage-0 slice and test code with the H234 compatibility sweep",
+      "mechanism": "Use chunks_exact and checked array references for borrowed SIMD batches and full blocks, with exact word and tile iteration. Preserve partial tails and first/last block flags.",
+      "files": [
+        "crates/blaze-blake3/src/lanes.rs",
+        "crates/blaze-blake3/src/lib.rs",
+        "crates/blaze-blake3/src/tree.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +60,7 @@
     "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, cfg-matched #[expect(unsafe_code)] on all unsafe sites, and intact #3912 fail-closed crypto bounds across all 8 files (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
-    "H223 static audit verified checked SIMD counter bounds, safe keyed-mode erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps."
+    "H223 static audit verified checked SIMD counter bounds, safe keyed-mode erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run."
   ]
 }

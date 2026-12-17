@@ -1,7 +1,7 @@
 {
   "crate": "blaze-sha256",
   "status": "clean",
-  "wave": 2,
+  "wave": 4,
   "last_pr": 3936,
   "fixed": [
     {
@@ -33,6 +33,16 @@
       "files": [
         "crates/blaze-sha256/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Align Stage-0 slice and test code with the H234 compatibility sweep",
+      "mechanism": "Split off the full SHA-256 block prefix and iterate exact blocks and words in portable, NEON, SHA-NI and in-source reference paths. Keep each SIMD access within its 16-byte lane.",
+      "files": [
+        "crates/blaze-sha256/src/lib.rs",
+        "crates/blaze-sha256/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -47,6 +57,7 @@
     "Unconditional #![no_std] and #![deny(unsafe_code)] / conditional #![forbid(unsafe_code)] hygiene verified (#3936, #4020).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, typed 64-byte compression blocks, cfg-matched #[expect(unsafe_code)], and intact #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2/3 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, #4020, H187).",
-    "H223 static audit verified pre-mutation length overflow guard, safe HMAC/compression erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps."
+    "H223 static audit verified pre-mutation length overflow guard, safe HMAC/compression erasure, conditional #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count, blaze-ids, blaze-sim and blaze-hex). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run."
   ]
 }

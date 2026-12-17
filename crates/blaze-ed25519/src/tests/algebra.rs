@@ -172,7 +172,10 @@ fn slow_reduce(bytes: &[u8; 64]) -> [u64; 4] {
         }
         rem[0] = rem[0] << 1 | incoming as u64;
         let l = [L[0], L[1], L[2], L[3], 0];
-        let at_least = (0..5).rev().find(|&i| rem[i] != l[i]).is_none_or(|i| rem[i] > l[i]);
+        let at_least = match (0..5).rev().find(|&i| rem[i] != l[i]) {
+            Some(i) => rem[i] > l[i],
+            None => true,
+        };
         if at_least {
             let mut borrow = 0u128;
             for i in 0..5 {
