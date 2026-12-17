@@ -5,7 +5,8 @@ use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
 use blaze_json::{Event, Limits, Reader, Str};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, BrandedAlloc, LinearGuard, String as OwnString, Vec as OwnVec};
 use blaze_ui::ChildOrder;
 
 use crate::error::SiteError;
@@ -317,32 +318,35 @@ impl<A: Allocator + Copy> PageModel<A> {
             Active,
             Done,
         }
-        let mut visits = OwnVec::try_with_capacity_in(arena.len().min(crate::MAX_INITIAL_CAPACITY), alloc)?;
-        for _ in arena {
-            visits.try_push(Visit::New).map_err(|r| SiteError::Alloc(r.why))?;
-        }
-        let mut stack = OwnVec::new_in(alloc);
-        for root in 0..arena.len() {
-            stack.try_push((root, 0usize)).map_err(|r| SiteError::Alloc(r.why))?;
-            while let Some((idx, next)) = stack.pop() {
-                let visit = visits.get_mut(idx).ok_or(SiteError::InvalidModel)?;
-                if next == 0 {
-                    match visit {
-                        Visit::New => *visit = Visit::Active,
-                        Visit::Active => return Err(SiteError::InvalidModel),
-                        Visit::Done => continue,
+        BrandedAlloc::scope(alloc, |cx| {
+            let visits = BrandedVec::try_with_capacity_in(cx, arena.len().min(crate::MAX_INITIAL_CAPACITY))?;
+            let mut visits = LinearGuard::new(visits, |v| v.free(cx));
+            for _ in arena {
+                visits.try_push(cx, Visit::New).map_err(|r| SiteError::Alloc(r.why))?;
+            }
+            let mut stack = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+            for root in 0..arena.len() {
+                stack.try_push(cx, (root, 0usize)).map_err(|r| SiteError::Alloc(r.why))?;
+                while let Some((idx, next)) = stack.pop() {
+                    let visit = visits.get_mut_at(idx).ok_or(SiteError::InvalidModel)?;
+                    if next == 0 {
+                        match visit {
+                            Visit::New => *visit = Visit::Active,
+                            Visit::Active => return Err(SiteError::InvalidModel),
+                            Visit::Done => continue,
+                        }
+                    }
+                    let node = arena.get(idx).ok_or(SiteError::InvalidModel)?;
+                    if let Some(&child) = node.children.get(next) {
+                        stack.try_push(cx, (idx, next + 1)).map_err(|r| SiteError::Alloc(r.why))?;
+                        stack.try_push(cx, (child, 0)).map_err(|r| SiteError::Alloc(r.why))?;
+                    } else {
+                        *visit = Visit::Done;
                     }
                 }
-                let node = arena.get(idx).ok_or(SiteError::InvalidModel)?;
-                if let Some(&child) = node.children.get(next) {
-                    stack.try_push((idx, next + 1)).map_err(|r| SiteError::Alloc(r.why))?;
-                    stack.try_push((child, 0)).map_err(|r| SiteError::Alloc(r.why))?;
-                } else {
-                    *visit = Visit::Done;
-                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -488,37 +492,40 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
                         world.add_tag_typed::<SiteFeatureList>(b_ent)?;
                     }
                     // Iterative walk over nested items in exact document order (push in reverse onto LIFO stack).
-                    let mut stack: OwnVec<(usize, Entity, u32), A> = OwnVec::new_in(storage);
-                    let mut ri = items.len();
-                    while ri > 0 {
-                        ri -= 1;
-                        if let Some(&idx) = items.get(ri) {
-                            stack
-                                .try_push((idx, b_ent, u32::try_from(ri).unwrap_or(0)))
-                                .map_err(|r| SiteError::Alloc(r.why))?;
-                        }
-                    }
-                    while let Some((item_idx, parent_ent, sibling_ord)) = stack.pop() {
-                        let it_ent = world.spawn()?;
-                        world.set_copy(it_ent, SiteNodeKind::ListItem(u32::try_from(item_idx).unwrap_or(0)))?;
-                        world.set_copy(it_ent, ChildOrder(sibling_ord))?;
-                        world.relate::<ChildOf>(it_ent, parent_ent)?;
-                        if let Some(node) = self.items_arena.get(item_idx) {
-                            world.set(it_ent, copy_words_in(node.words.as_slice(), storage)?)?;
-                            if is_primary_list && parent_ent == b_ent {
-                                world.add_tag_typed::<SiteFeatureItem>(it_ent)?;
+                    BrandedAlloc::scope(storage, |cx| -> Result<(), SiteError> {
+                        let mut stack = LinearGuard::new(BrandedVec::new(), |v| v.free(cx));
+                        let mut ri = items.len();
+                        while ri > 0 {
+                            ri -= 1;
+                            if let Some(&idx) = items.get(ri) {
+                                stack
+                                    .try_push(cx, (idx, b_ent, u32::try_from(ri).unwrap_or(0)))
+                                    .map_err(|r| SiteError::Alloc(r.why))?;
                             }
-                            let mut ci = node.children.len();
-                            while ci > 0 {
-                                ci -= 1;
-                                if let Some(&ch) = node.children.get(ci) {
-                                    stack
-                                        .try_push((ch, it_ent, u32::try_from(ci).unwrap_or(0)))
-                                        .map_err(|r| SiteError::Alloc(r.why))?;
+                        }
+                        while let Some((item_idx, parent_ent, sibling_ord)) = stack.pop() {
+                            let it_ent = world.spawn()?;
+                            world.set_copy(it_ent, SiteNodeKind::ListItem(u32::try_from(item_idx).unwrap_or(0)))?;
+                            world.set_copy(it_ent, ChildOrder(sibling_ord))?;
+                            world.relate::<ChildOf>(it_ent, parent_ent)?;
+                            if let Some(node) = self.items_arena.get(item_idx) {
+                                world.set(it_ent, copy_words_in(node.words.as_slice(), storage)?)?;
+                                if is_primary_list && parent_ent == b_ent {
+                                    world.add_tag_typed::<SiteFeatureItem>(it_ent)?;
+                                }
+                                let mut ci = node.children.len();
+                                while ci > 0 {
+                                    ci -= 1;
+                                    if let Some(&ch) = node.children.get(ci) {
+                                        stack
+                                            .try_push(cx, (ch, it_ent, u32::try_from(ci).unwrap_or(0)))
+                                            .map_err(|r| SiteError::Alloc(r.why))?;
+                                    }
                                 }
                             }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
                 Block::Sign { closing, .. } => {
                     world.set(b_ent, copy_words_in(closing.as_slice(), storage)?)?;
@@ -823,12 +830,13 @@ fn parse_item_tree<A: Allocator + Copy>(
     r: &mut Reader<'_, A>,
     arena: &mut OwnVec<ItemNode<A>, A>,
     root_out: &mut OwnVec<usize, A>,
-    alloc: A,
+    cx: &BrandedAlloc<'_, A>,
 ) -> Result<(), SiteError> {
+    let alloc = *cx.alloc();
     expect_event(r, Event::StartList)?;
     // Stack of `Option<usize>` parent indices (`None` = top-level `root_out`).
-    let mut parent_stack: OwnVec<Option<usize>, A> = OwnVec::new_in(alloc);
-    parent_stack.try_push(None).map_err(|e| SiteError::Alloc(e.why))?;
+    let mut parent_stack = LinearGuard::new(BrandedVec::<Option<usize>>::new(), |v| v.free(cx));
+    parent_stack.try_push(cx, None).map_err(|e| SiteError::Alloc(e.why))?;
     let mut key = OwnString::new_in(alloc);
 
     while let Some(parent_opt) = parent_stack.last().copied() {
@@ -863,7 +871,7 @@ fn parse_item_tree<A: Allocator + Copy>(
                                     }
                                     "children" => {
                                         expect_event(r, Event::StartList)?;
-                                        parent_stack.try_push(Some(cur_idx)).map_err(|e| SiteError::Alloc(e.why))?;
+                                        parent_stack.try_push(cx, Some(cur_idx)).map_err(|e| SiteError::Alloc(e.why))?;
                                         in_parent = None;
                                     }
                                     _ => skip_value(r)?,
@@ -914,7 +922,7 @@ fn parse_item_tree<A: Allocator + Copy>(
                                 }
                                 "children" => {
                                     expect_event(r, Event::StartList)?;
-                                    parent_stack.try_push(Some(my_idx)).map_err(|e| SiteError::Alloc(e.why))?;
+                                    parent_stack.try_push(cx, Some(my_idx)).map_err(|e| SiteError::Alloc(e.why))?;
                                     break;
                                 }
                                 _ => skip_value(r)?,
@@ -1063,7 +1071,9 @@ fn parse_blocks<A: Allocator + Copy>(
                                 "copy" => read_string_into(r, &mut copy)?,
                                 "button" => parse_word_list(r, &mut button, alloc)?,
                                 "copied" => parse_word_list(r, &mut copied, alloc)?,
-                                "items" => parse_item_tree(r, arena, &mut items, alloc)?,
+                                "items" => BrandedAlloc::scope(alloc, |cx| {
+                                    parse_item_tree(r, arena, &mut items, cx)
+                                })?,
                                 "image" => {
                                     read_string_into(r, &mut img_s)?;
                                     image = ImageName::from_str(img_s.as_str()).unwrap_or(ImageName::Signature);

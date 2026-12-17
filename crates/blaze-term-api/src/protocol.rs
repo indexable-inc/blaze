@@ -34,7 +34,7 @@ fn read_message<'a>(raw: &[u8]) -> Result<Value<Alloc<'a>>, ApiError> using allo
     let invalid = |e: blaze_json::Error| ApiError::InvalidJson(formatted(format_args!("{e}")));
     if raw.len() > MAX_UNSORTED_KEYS * 4 {
         let mut reader = Reader::new_in(raw, json_limits(), alloc).map_err(invalid)?;
-        let mut maps = JsonList::new_in(alloc);
+        let mut maps = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         while let Some(item) = reader.next().map_err(invalid)? {
             match item.event {
                 Event::StartMap => maps.push((0usize, JsonText::new_in(alloc), true)),

@@ -34,6 +34,7 @@
   "conclusions": [
     "All P0/P1 traversal, budget, hardlink-dedup, and cap-reporting defects fixed by construction; symlinks are never queued for descent (#3914).",
     "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review replaced the production `as` cast in unit_fraction with explicit binary32 rounding to nearest, ties to even. The directory queue already uses cap::Vec."
   ]
 }

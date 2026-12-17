@@ -14,7 +14,8 @@ use core::fmt::Write as _;
 
 use blaze_ecs::guarded::{dismiss, dismiss_in, guard, guard_in};
 use blaze_ecs::{Entity, IncrementalCount, Signal};
-use blaze_own::{Alloc, DropWith, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, Erased, String as OwnString};
 
 use crate::components::{
     BadgeTone, CanvasBatch, ComputedRect, DockedIn, Focusable, Focused, Hovered, Inspects,
@@ -94,9 +95,11 @@ pub struct WorkbenchApp<'a, A: Allocator + Copy + 'static> {
     animate_graph: bool,
     show_prefabs_in_tree: bool,
     canvas_zoom: f32,
-    tree_entities: OwnVec<Entity, A>,
-    graph_nodes: OwnVec<(Entity, f32, f32, f32), A>,
-    events_scratch: OwnVec<UiEvent, A>,
+    // Keep the buffers' allocator independent of the replaceable public UI.
+    storage: A,
+    tree_entities: Vec<Entity>,
+    graph_nodes: Vec<(Entity, f32, f32, f32)>,
+    events_scratch: Vec<UiEvent>,
     last_w: f32,
     last_h: f32,
     dirty_canvas: bool,
@@ -113,7 +116,11 @@ fn bind_lab_row<A: Allocator>(idx: usize, label: &mut OwnString<A>, sub: &mut Ow
 impl<'a, A: Allocator + Copy + 'static> DropWith<Alloc<'a>> for WorkbenchApp<'a, A> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { lab_unread, ui, .. } = self;
+        let Self { lab_unread, ui, storage, tree_entities, graph_nodes, events_scratch, .. } = self;
+        let buffers = Erased::new(storage);
+        tree_entities.drop_with(buffers.handle());
+        graph_nodes.drop_with(buffers.handle());
+        events_scratch.drop_with(buffers.handle());
         lab_unread.drop_with(alloc);
         ui.drop_with(alloc);
     }
@@ -406,9 +413,10 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             animate_graph: false,
             show_prefabs_in_tree: true,
             canvas_zoom: 1.0,
-            tree_entities: OwnVec::new_in(storage),
-            graph_nodes: OwnVec::new_in(storage),
-            events_scratch: OwnVec::new_in(storage),
+            storage,
+            tree_entities: Vec::new(),
+            graph_nodes: Vec::new(),
+            events_scratch: Vec::new(),
             last_w: 1280.0,
             last_h: 800.0,
             dirty_canvas: true,
@@ -492,7 +500,12 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
     pub fn handle_input(&mut self, ev: InputEvent) -> Result<(), UiError>
     using alloc: Alloc<'a> {
         self.ui.handle_input(ev)?;
-        self.ui.drain_events(&mut self.events_scratch)?;
+        self.events_scratch.clear();
+        let buffers = Erased::new(self.storage);
+        with alloc = buffers.handle() {
+            self.events_scratch.try_extend_from_slice(self.ui.input.events.as_slice())?;
+        }
+        self.ui.input.events.clear();
 
         let count = self.events_scratch.len();
         for i in 0..count {
@@ -801,7 +814,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
         let has_filter = !filter_lower.is_empty();
 
         // Collect key root subtrees to display without listing generated tree rows themselves!
-        let mut stack: OwnVec<(Entity, u16), A> = OwnVec::new_in(storage);
+        let buffers = Erased::new(self.storage);
+        let mut guarded_stack = guard(Vec::<(Entity, u16)>::new(), alloc);
+        let stack = &mut guarded_stack.0;
         if let Some(dock_root) = self.ui.dock.root {
             stack.try_push((dock_root, 0)).map_err(|r| UiError::Alloc(r.why))?;
         }
@@ -861,7 +876,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
             if matches_filter {
                 let row_idx = self.tree_entities.len();
-                self.tree_entities.try_push(ent).map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = buffers.handle() {
+                    self.tree_entities.try_push(ent).map_err(|r| UiError::Alloc(r.why))?;
+                }
                 let action = ACT_TREE_ROW_BASE.saturating_add(u32::try_from(row_idx).unwrap_or(0));
 
                 // Copy strings before mutating `self.ui`.
@@ -1124,6 +1141,7 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
 
         // Collect a curated set of live UI ECS entities (prefabs + dock + toolbar + inspector)
         self.graph_nodes.clear();
+        let buffers = Erased::new(self.storage);
         let pf = self.ui.prefabs;
         let prefab_list = [pf.root, pf.panel, pf.card, pf.toolbar, pf.button, pf.input, pf.row];
         let cx = g_rect.center().x;
@@ -1137,7 +1155,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
             let frac = f32::from(u16::try_from(i).unwrap_or(0)) / f32::from(u16::try_from(pf_count - 1).unwrap_or(1));
             let nx = g_rect.x + 48.0 + frac * (g_rect.w - 96.0).max(20.0);
             let ny = g_rect.y + 52.0;
-            self.graph_nodes.try_push((ent, nx, ny, 9.0)).map_err(|r| UiError::Alloc(r.why))?;
+            with alloc = buffers.handle() {
+                self.graph_nodes.try_push((ent, nx, ny, 9.0)).map_err(|r| UiError::Alloc(r.why))?;
+            }
         }
 
         // Center hub: UiRoot + Dock root + Panes + Inspector
@@ -1160,7 +1180,9 @@ impl<'a, A: Allocator + Copy + 'static> WorkbenchApp<'a, A> {
                 let angle = f32::from(u16::try_from(i - 1).unwrap_or(0)) * (core::f32::consts::TAU / 6.0) + phase;
                 (cx + gpu::math::cos(angle) * rx * 0.72, cy + 18.0 + gpu::math::sin(angle) * ry * 0.78, 10.0)
             };
-            self.graph_nodes.try_push((ent, nx, ny, nr)).map_err(|r| UiError::Alloc(r.why))?;
+            with alloc = buffers.handle() {
+                self.graph_nodes.try_push((ent, nx, ny, nr)).map_err(|r| UiError::Alloc(r.why))?;
+            }
         }
 
         // Draw live ECS relation edges between visible graph nodes

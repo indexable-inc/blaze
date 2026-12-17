@@ -4,7 +4,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::Vec as OwnVec;
+use blaze_ecs::guarded::guard_in;
+use blaze_own::cap::Vec;
+use blaze_own::{Erased, Vec as OwnVec};
 
 use crate::error::SiteError;
 
@@ -60,16 +62,20 @@ pub fn join_rows<A: Allocator + Copy>(
     snap: f32,
     alloc: A,
 ) -> Result<OwnVec<Row, A>, SiteError> {
-    let mut sorted =
-        OwnVec::try_with_capacity_in(fragments.len().min(crate::MAX_INITIAL_CAPACITY), alloc)?;
-    for &f in fragments {
-        sorted.try_push(f).map_err(|r| SiteError::Alloc(r.why))?;
+    let storage = Erased::new(alloc);
+    let scratch = storage.handle();
+    let mut sorted = guard_in(Vec::new(), scratch);
+    with alloc = scratch {
+        sorted.0.try_reserve_exact(fragments.len().min(crate::MAX_INITIAL_CAPACITY))?;
+        for &f in fragments {
+            sorted.0.try_push(f).map_err(|r| SiteError::Alloc(r.why))?;
+        }
     }
     // Insertion sort by (top, left) — fragments are nearly sorted already.
     fn norm_f32(v: f32) -> f32 {
         if v == 0.0 { 0.0 } else { v }
     }
-    let s = sorted.as_mut_slice();
+    let s = sorted.0.as_mut_slice();
     let mut i = 1usize;
     while i < s.len() {
         let mut j = i;
@@ -92,7 +98,7 @@ pub fn join_rows<A: Allocator + Copy>(
     }
 
     let mut lines: OwnVec<Row, A> = OwnVec::new_in(alloc);
-    for &f in sorted.as_slice() {
+    for &f in sorted.0.as_slice() {
         let merged = if let Some(last) = lines.last_mut() {
             let f_mid = (f.top + f.bottom) * 0.5;
             let l_mid = (last.top + last.bottom) * 0.5;

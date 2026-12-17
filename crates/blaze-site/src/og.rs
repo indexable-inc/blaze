@@ -12,7 +12,8 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World, guarded::guard_in};
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
 use blaze_ui::slug::SlugFontTable;
 use blaze_ui::slug_shader::{SiteInst, SiteUniform, SlugSiteVaryings, slug_site_fs};
 use blaze_ui::{
@@ -456,10 +457,14 @@ using alloc: Alloc<'a> {
         rgba_out.try_push(255).map_err(|r| SiteError::Alloc(r.why))?;
     }
 
-    let mut curves_v4: OwnVec<Vec4, A> =
-        OwnVec::try_with_capacity_in(table.curves.len().min(crate::MAX_INITIAL_CAPACITY), storage)?;
-    for &[x, y, z, w] in table.curves.as_slice() {
-        curves_v4.try_push(vec4(x, y, z, w)).map_err(|r| SiteError::Alloc(r.why))?;
+    let erased = Erased::new(storage);
+    let scratch = erased.handle();
+    let mut curves_v4 = guard_in(Vec::new(), scratch);
+    with alloc = scratch {
+        curves_v4.0.try_reserve_exact(table.curves.len().min(crate::MAX_INITIAL_CAPACITY))?;
+        for &[x, y, z, w] in table.curves.as_slice() {
+            curves_v4.0.try_push(vec4(x, y, z, w)).map_err(|r| SiteError::Alloc(r.why))?;
+        }
     }
     let tex_px = [Vec4::splat(1.0)];
     let tex = Texture2d::from_rgba32f(1, 1, &tex_px);
@@ -480,7 +485,7 @@ using alloc: Alloc<'a> {
 
     let fb = rgba_out.as_mut_slice();
     let bands = table.bands.as_slice();
-    let curves = curves_v4.as_slice();
+    let curves = curves_v4.0.as_slice();
 
     for inst in insts.as_slice() {
         let rx = inst.rect.x;

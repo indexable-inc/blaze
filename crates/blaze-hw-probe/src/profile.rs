@@ -57,7 +57,8 @@ impl MemLevel {
     /// Byte span of one full bank cycle (`bank_count * word_bytes`).
     #[inline]
     pub const fn bank_span_bytes(&self) -> u32 {
-        (self.bank_count as u32).saturating_mul(self.word_bytes as u32)
+        let [lo, hi] = self.bank_count.to_le_bytes();
+        u32::from_le_bytes([lo, hi, 0, 0]) * u32::from_le_bytes([self.word_bytes, 0, 0, 0])
     }
 }
 
@@ -70,11 +71,17 @@ pub struct MatrixUnit {
     pub peak_tflops: u32,
 }
 
+// Widen before scaling so the full u32 range fits even in const evaluation.
+const fn tera_to_giga(tera: u32) -> u64 {
+    let [a, b, c, d] = tera.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]) * 1_000
+}
+
 impl MatrixUnit {
     /// Peak matrix-unit throughput expressed in GFLOP/s (`peak_tflops * 1000`).
     #[inline]
     pub const fn peak_gflops(&self) -> u64 {
-        (self.peak_tflops as u64).saturating_mul(1_000)
+        tera_to_giga(self.peak_tflops)
     }
 }
 
@@ -93,13 +100,13 @@ impl NeuralAccelerator {
     /// Peak FP16/BF16 throughput expressed in GFLOP/s (`peak_fp16_tflops * 1000`).
     #[inline]
     pub const fn peak_fp16_gflops(&self) -> u64 {
-        (self.peak_fp16_tflops as u64).saturating_mul(1_000)
+        tera_to_giga(self.peak_fp16_tflops)
     }
 
     /// Peak INT8 throughput expressed in GOP/s (`peak_int8_tops * 1000`).
     #[inline]
     pub const fn peak_int8_gops(&self) -> u64 {
-        (self.peak_int8_tops as u64).saturating_mul(1_000)
+        tera_to_giga(self.peak_int8_tops)
     }
 }
 

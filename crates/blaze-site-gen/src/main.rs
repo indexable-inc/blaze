@@ -11,7 +11,8 @@
 use core::fmt;
 use core::fmt::Write as _;
 
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith as _, LinearGuard, String as OwnString};
 use blaze_site_gen::{BuildInputs, SiteGenError, generate_site};
 use std::Cx;
 use std::args::Args;
@@ -76,21 +77,19 @@ impl From<SiteGenError> for GenCliError {
 }
 
 fn read_asset<'a>(
-    cx: &Cx,
+    cx: &'a Cx,
     dir: &Dir<ReadWrite>,
     rel: &str,
     required: bool,
-    alloc: Alloc<'a>,
-) -> Result<OwnVec<u8, Alloc<'a>>, GenCliError> {
-    let mut out = OwnVec::new_in(alloc);
+) -> Result<Bytes<'a>, GenCliError> {
     let p = Path::new(rel)?;
     let mut buf = Bytes::new_in(cx.frame(), "site asset");
     match dir.read_all(cx, &p, &mut buf) {
-        Ok(_) => out.extend_from_slice(buf.as_slice()),
-        Err(e) if !required && e.kind == FsKind::NotFound => {}
+        Ok(_) => {}
+        Err(e) if !required && e.kind == FsKind::NotFound => buf.clear(),
         Err(e) => return Err(GenCliError::Fs(e)),
     }
-    Ok(out)
+    Ok(buf)
 }
 
 fn copy_tree<'a>(
@@ -104,7 +103,7 @@ fn copy_tree<'a>(
     if root.stat(cx, &src_path)?.is_none() {
         return Ok(0);
     }
-    let mut rel_files: OwnVec<Path, Alloc<'a>> = OwnVec::new_in(alloc);
+    let mut rel_files = LinearGuard::new(Vec::new(), move |v: Vec<Path>| v.drop_with(alloc));
     let walk_res = root.walk(cx, Some(&src_path), STATIC_WALK_LIMITS, cx.frame(), |entries, enter| {
         for i in 0..entries.len() {
             match entries.kind(i) {
@@ -112,7 +111,10 @@ fn copy_tree<'a>(
                     enter.enter(i);
                 }
                 EntryKind::File => {
-                    rel_files.push(entries.path(i)?);
+                    let path = entries.path(i)?;
+                    with alloc = alloc {
+                        rel_files.try_push(path).map_err(|r| SiteGenError::Alloc(r.why))?;
+                    }
                 }
                 EntryKind::Link
                 | EntryKind::Other
@@ -193,14 +195,14 @@ fn main(
 
     let dist = root.subdir(&Path::new(out_dir).map_err(GenCliError::from)?);
     let meta = root.subdir(&Path::new(gen_dir).map_err(GenCliError::from)?);
-    let yc_bytes = read_asset(cx, &root, "crates/blaze-site/assets/yc.svg", false, alloc)?;
-    let sig_bytes = read_asset(cx, &root, "crates/blaze-site/assets/signature.svg", false, alloc)?;
-    let tweets_bytes = read_asset(cx, &root, "site/gen/tweets.json", false, alloc)?;
-    let github_bytes = read_asset(cx, &root, "site/gen/github.json", false, alloc)?;
-    let brand_bytes = read_asset(cx, &root, "site/gen/brand.json", false, alloc)?;
-    let shim_bytes = read_asset(cx, &root, "site/static/blaze_shim.js", false, alloc)?;
+    let yc_bytes = read_asset(cx, &root, "crates/blaze-site/assets/yc.svg", false)?;
+    let sig_bytes = read_asset(cx, &root, "crates/blaze-site/assets/signature.svg", false)?;
+    let tweets_bytes = read_asset(cx, &root, "site/gen/tweets.json", false)?;
+    let github_bytes = read_asset(cx, &root, "site/gen/github.json", false)?;
+    let brand_bytes = read_asset(cx, &root, "site/gen/brand.json", false)?;
+    let shim_bytes = read_asset(cx, &root, "site/static/blaze_shim.js", false)?;
     let wasm_path = wasm_override.unwrap_or("site/static/blaze_site.wasm");
-    let wasm_bytes = read_asset(cx, &root, wasm_path, wasm_override.is_some(), alloc)?;
+    let wasm_bytes = read_asset(cx, &root, wasm_path, wasm_override.is_some())?;
     if wasm_override.is_some() && wasm_bytes.is_empty() {
         return Err(Error::from(GenCliError::Usage("--wasm requires a nonempty file")));
     }
@@ -240,7 +242,7 @@ fn main(
         ("site/install.ps1", "install.ps1"),
         ("docs/paper/blaze.pdf", "paper.pdf"),
     ] {
-        let data = read_asset(cx, &root, src, false, alloc)?;
+        let data = read_asset(cx, &root, src, false)?;
         if !data.is_empty() {
             let p = Path::new(dst_leaf).map_err(GenCliError::from)?;
             dist.publish_unsynced(cx, &p, Content::bytes(data.as_slice()), Unsynced::No)

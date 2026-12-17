@@ -65,6 +65,16 @@
         "crates/blaze-site-gen/src/lib.rs",
         "crates/blaze-site-gen/src/pages/mod.rs"
       ]
+    },
+    {
+      "lane": "H349",
+      "severity": "P2",
+      "summary": "Migrate private generator scratch vectors and remove the asset copy.",
+      "mechanism": "Guard cap::Vec buffers for sidebar items, RFCs, dependencies and static paths with LinearGuard and the original allocator. Propagate growth failures. Return the frame-backed Bytes from asset reads directly.",
+      "files": [
+        "crates/blaze-site-gen/src/main.rs",
+        "crates/blaze-site-gen/src/pages/docs.rs"
+      ]
     }
   ],
   "open": [
@@ -91,6 +101,7 @@
     "H221 href.rs rejects control encodings, entities and malformed web authorities. html.rs and pages/mod.rs constrain mounts, routes and output names to canonical segments. main.rs validates output directories separately from relative files, skips static links, sorts static files by path, refuses unexpected walk prefixes and reports invalid UTF-8. Filesystem resolution remains delegated to bstd.",
     "H221 pages/docs.rs escapes status labels and classes, propagates picker lookup errors and refuses document recursion beyond 32 calls. Inline markup already has a 32-level bound. Film JSON escapes HTML delimiters, executable scripts and CSS are external, and custom SVG stays percent-encoded in an image context. Added URL and path assertions without running them.",
     "H249 (#4127) aligned blaze-ecs lookup error propagation and removed Stage-0-incompatible div_ceil (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts. Stored vectors remain for Citations.order, GeneratedFile.bytes and the output list returned by render_all and generate_site, including its construction in push_text_file."
   ]
 }

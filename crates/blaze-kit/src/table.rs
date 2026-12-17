@@ -45,7 +45,7 @@ use core::{
 };
 
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Refused, Vec};
+use blaze_own::{AllocFailure, DropWith, Erased, Refused, Vec, cap, replace_linear};
 
 use crate::{
     error::{fail, overflow},
@@ -362,13 +362,26 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
 
 /// A set of the ids of a table: one bit per id, up to the largest inserted.
 pub struct TableSet<I: Id, A: Allocator> {
-    words: Vec<u64, A>,
+    storage: TableWords<A>,
     _id: PhantomData<fn(I) -> I>,
+}
+
+// Keep the id brand out of drop checking. Only the integer buffer needs cleanup.
+struct TableWords<A: Allocator> {
+    words: cap::Vec<u64>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for TableWords<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        replace_linear(&mut self.words, cap::Vec::new()).drop_with(erased.handle());
+    }
 }
 
 impl<I: Id, A: Allocator> TableSet<I, A> {
     pub const fn new_in(alloc: A) -> TableSet<I, A> {
-        TableSet { words: Vec::new_in(alloc), _id: PhantomData }
+        TableSet { storage: TableWords { words: cap::Vec::new(), alloc }, _id: PhantomData }
     }
 
     /// An empty set with room for ids below `ids` without growing.
@@ -377,13 +390,15 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
             return Err(overflow(type_name::<Self>(), 0, ids));
         }
         let words = ids / 64 + usize::from(ids % 64 != 0);
-        Ok(TableSet { words: Vec::try_with_capacity_in(words, alloc)?, _id: PhantomData })
+        let erased = Erased::new(&alloc);
+        let words = with alloc = erased.handle() { cap::Vec::try_with_capacity(words) }?;
+        Ok(TableSet { storage: TableWords { words, alloc }, _id: PhantomData })
     }
 
     #[inline]
     pub fn contains(&self, id: I) -> bool {
         let at = id.index();
-        match self.words.get(at / 64) {
+        match self.storage.words.get(at / 64) {
             Some(word) => word >> (at % 64) & 1 != 0,
             None => false,
         }
@@ -398,12 +413,12 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
             return Err(overflow(type_name::<Self>(), at, 1));
         }
         let word = at / 64;
-        if word >= self.words.len() {
-            self.words.try_reserve(word + 1 - self.words.len())?;
-            self.words.resize(word + 1, 0);
+        if word >= self.storage.words.len() {
+            let erased = Erased::new(&self.storage.alloc);
+            with alloc = erased.handle() { self.storage.words.try_resize(word + 1, 0) }?;
         }
         let bit = 1u64 << (at % 64);
-        let Some(slot) = self.words.get_mut(word) else {
+        let Some(slot) = self.storage.words.get_mut(word) else {
             return Err(overflow(type_name::<Self>(), at, 1));
         };
         let new = *slot & bit == 0;
@@ -424,7 +439,7 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
     #[inline]
     pub fn remove(&mut self, id: I) -> bool {
         let at = id.index();
-        match self.words.get_mut(at / 64) {
+        match self.storage.words.get_mut(at / 64) {
             Some(slot) => {
                 let bit = 1u64 << (at % 64);
                 let was = *slot & bit != 0;
@@ -437,21 +452,21 @@ impl<I: Id, A: Allocator> TableSet<I, A> {
 
     /// Empties the set, keeping its room.
     pub fn clear(&mut self) {
-        self.words.clear();
+        self.storage.words.clear();
     }
 
     /// How many ids are in: a popcount of every word.
     pub fn count(&self) -> usize {
-        self.words.iter().map(|w| blaze_int::idx(w.count_ones())).sum()
+        self.storage.words.iter().map(|w| blaze_int::idx(w.count_ones())).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.words.iter().all(|w| *w == 0)
+        self.storage.words.iter().all(|w| *w == 0)
     }
 
     /// The ids in, ascending.
     pub fn iter(&self) -> impl Iterator<Item = I> + '_ {
-        self.words.iter().enumerate().flat_map(|(at, &word)| {
+        self.storage.words.iter().enumerate().flat_map(|(at, &word)| {
             let base = at * 64;
             Bits(word).map(move |bit| I::from_u32(raw_of(base + bit)))
         })

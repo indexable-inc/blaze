@@ -43,7 +43,7 @@ use core::{
 };
 
 use blaze_int::Int;
-use blaze_own::{AllocFailure, Vec};
+use blaze_own::{AllocFailure, Erased, cap::Vec, replace_linear};
 
 use crate::{
     error::{fail, overflow, refused},
@@ -238,7 +238,8 @@ enum Op {
 /// A set of ids `I` below a domain. A copy costs one pointer per chunk of 2,048 ids.
 /// Out-of-domain insertions and combinations of different domains leave the set unchanged.
 pub struct ChunkedBitSet<I: Id, A: AllocatorClone> {
-    chunks: Vec<*mut Block<A>, A>,
+    chunks: Vec<*mut Block<A>>,
+    alloc: A,
     domain: usize,
     _id: PhantomData<fn(I) -> I>,
 }
@@ -265,9 +266,9 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
     fn try_filled(domain: u32, alloc: A, word: *mut Block<A>) -> Result<ChunkedBitSet<I, A>, AllocFailure> {
         let domain = blaze_int::idx(domain);
         let n = domain / CHUNK_BITS + usize::from(domain % CHUNK_BITS != 0);
-        let mut chunks = Vec::try_with_capacity_in(n, alloc)?;
-        chunks.resize(n, word);
-        Ok(ChunkedBitSet { chunks, domain, _id: PhantomData })
+        let erased = Erased::new(&alloc);
+        let chunks = with alloc = erased.handle() { Vec::try_from_elem(word, n) }?;
+        Ok(ChunkedBitSet { chunks, alloc, domain, _id: PhantomData })
     }
 
     /// The ids it can hold: `0..domain`.
@@ -307,7 +308,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
 
     /// Install a fresh block. The caller retains ownership of any displaced block.
     fn install(&mut self, k: usize, words: [u64; WORDS], count: u32) -> Result<*mut Block<A>, AllocFailure> {
-        let fresh = new_block(self.chunks.allocator(), words, count)?;
+        let fresh = new_block(&self.alloc, words, count)?;
         let Some(slot) = self.chunks.get_mut(k) else {
             // SAFETY: the new block was never published and has one reference.
             unsafe { release(fresh) };
@@ -563,7 +564,7 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
                 | (Chunk::Zeros | Chunk::Ones | Chunk::Mixed(_), Chunk::Zeros | Chunk::Ones) => false,
             });
         }
-        let mut spares = Spares::try_new(self.chunks.allocator(), need)?;
+        let mut spares = Spares::try_new(&self.alloc, need)?;
         let mut changed = false;
         for (k, (slot, &o)) in self.chunks.iter_mut().zip(other.chunks.iter()).enumerate() {
             let s = *slot;
@@ -657,15 +658,21 @@ impl<I: Id, A: AllocatorClone> ChunkedBitSet<I, A> {
 
     /// A copy in a clone of the allocator, its mixed chunks shared; refused with nothing made.
     pub fn try_clone(&self) -> Result<ChunkedBitSet<I, A>, AllocFailure> {
-        let chunks = Vec::try_with_capacity_in(self.chunks.len(), self.chunks.allocator().clone())?;
         // Own the prefix immediately so a reference count overflow unwinds earlier shares.
-        let mut copy = ChunkedBitSet { chunks, domain: self.domain, _id: PhantomData };
+        let mut copy = ChunkedBitSet {
+            chunks: Vec::new(),
+            alloc: self.alloc.clone(),
+            domain: self.domain,
+            _id: PhantomData,
+        };
+        let erased = Erased::new(&copy.alloc);
+        with alloc = erased.handle() { copy.chunks.try_reserve_exact(self.chunks.len()) }?;
         for &word in self.chunks.iter() {
             if let Chunk::Mixed(block) = chunk(word) {
                 // SAFETY: `block` is live; the copy's chunk word takes a reference.
                 unsafe { share(block) }?;
             }
-            copy.chunks.push(word);
+            with alloc = erased.handle() { copy.chunks.push(word) }
         }
         Ok(copy)
     }
@@ -698,9 +705,13 @@ impl<I: Id, A: AllocatorClone> Eq for ChunkedBitSet<I, A> {}
 
 impl<I: Id, A: AllocatorClone> Drop for ChunkedBitSet<I, A> {
     fn drop(&mut self) {
-        // A released slot is already empty. Finish the remaining slots on unwind.
-        let mut guard = DropGuard::new(self, |rest| rest.clear());
-        guard.clear();
-        let _ = DropGuard::dismiss(guard);
+        // The drain resumes on unwind and frees the pointer array after its last slot.
+        let chunks = replace_linear(&mut self.chunks, Vec::new());
+        chunks.drop_with_fn(&self.alloc, |word| {
+            if let Chunk::Mixed(block) = chunk(word) {
+                // SAFETY: consuming this slot gives up its one live block reference.
+                unsafe { release(block) };
+            }
+        });
     }
 }

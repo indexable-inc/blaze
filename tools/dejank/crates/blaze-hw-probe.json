@@ -52,6 +52,7 @@
   "conclusions": [
     "No unsafe code, FFI, sysctl, or CPUID exists in blaze-hw-probe; all 5 source files audited and cleared of P0/P1 defects (#3914).",
     "H249 (#4127) removed Stage-0-incompatible div_ceil, is_multiple_of, and midpoint calls and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review replaced five production `as` casts in profile.rs with const-safe widening for bank spans and throughput. Probe schedules already use cap::Vec."
   ]
 }

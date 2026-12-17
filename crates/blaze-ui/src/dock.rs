@@ -10,7 +10,8 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::{ChildOf, Entity, World};
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased, Vec as OwnVec};
 
 use crate::components::{ChildOrder, DockedIn, WidgetKind};
 use crate::error::UiError;
@@ -197,17 +198,19 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
     using alloc: Alloc<'a> {
         let children = blaze_ecs::guarded::guard(world.children_of(leaf)?, alloc);
         let children = &children.0;
-        let mut pairs: OwnVec<(u32, Entity), A> = OwnVec::new_in(*self.leaves.allocator());
+        let storage = Erased::new(*self.leaves.allocator());
+        let mut pairs = blaze_ecs::guarded::guard(Vec::<(u32, Entity)>::new(), storage.handle());
         for &e in children.as_slice() {
             if world.get::<DockTab>(e)?.is_some() {
                 let ord = world.get::<ChildOrder>(e)?.map_or(u32::MAX, |o| o.0);
-                pairs.try_push((ord, e)).map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = storage.handle() { pairs.0.try_push((ord, e)) }
+                    .map_err(|r| UiError::Alloc(r.why))?;
             }
         }
         // children_of returns entity order, so this preserves ties on ChildOrder.
-        pairs.as_mut_slice().sort_unstable();
+        pairs.0.as_mut_slice().sort_unstable();
         let mut out = OwnVec::new_in(*self.leaves.allocator());
-        for &(_, e) in pairs.as_slice() {
+        for &(_, e) in pairs.0.as_slice() {
             out.try_push(e).map_err(|r| UiError::Alloc(r.why))?;
         }
         Ok(out)
@@ -294,10 +297,12 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             return Ok(());
         }
 
-        let mut stack: OwnVec<(Entity, Rect), A> = OwnVec::new_in(*self.leaves.allocator());
-        stack.try_push((root, bounds)).map_err(|r| UiError::Alloc(r.why))?;
+        let storage = Erased::new(*self.leaves.allocator());
+        let mut stack = blaze_ecs::guarded::guard(Vec::<(Entity, Rect)>::new(), storage.handle());
+        with alloc = storage.handle() { stack.0.try_push((root, bounds)) }
+            .map_err(|r| UiError::Alloc(r.why))?;
 
-        while let Some((node, r)) = stack.pop() {
+        while let Some((node, r)) = stack.0.pop() {
             if let Some(split) = world.get::<DockSplit>(node)?.copied() {
                 // DockSplit links are independently writable. Distinct siblings and a
                 // single matching parent prevent shared subtrees and non-root cycles.
@@ -341,8 +346,10 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
                     .try_push(DockSplitterRect { split: node, dir: split.dir, rect: srect, parent_rect: r })
                     .map_err(|r| UiError::Alloc(r.why))?;
                 // Push second first so first pops first (left-to-right / top-to-bottom).
-                stack.try_push((split.second, rb)).map_err(|r| UiError::Alloc(r.why))?;
-                stack.try_push((split.first, ra)).map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = storage.handle() { stack.0.try_push((split.second, rb)) }
+                    .map_err(|r| UiError::Alloc(r.why))?;
+                with alloc = storage.handle() { stack.0.try_push((split.first, ra)) }
+                    .map_err(|r| UiError::Alloc(r.why))?;
             } else if let Some(leaf_comp) = world.get::<DockLeaf>(node)?.copied() {
                 let header = Rect::new(r.x, r.y, r.w, DOCK_HEADER_H.min(r.h));
                 let body = Rect::new(r.x, r.y + header.h, r.w, (r.h - header.h).max(0.0));

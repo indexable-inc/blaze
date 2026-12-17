@@ -29,7 +29,7 @@ use core::fmt;
 use blaze_core::atomic::{AtomicU64, Ordering::SeqCst};
 use blaze_core::claim_table::{At, Claim, ClaimError, ClaimTable, Claimed, TaskId, Waited};
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use blaze_own::{Erased, Vec, cap};
 
 use crate::counts::{Counts, increment};
 use crate::need::{Detail, Fact, Need, Subject, padded_words};
@@ -174,9 +174,20 @@ struct SlotRow {
 /// The claim table every asker of one request shares, and the rows a cycle is named by.
 pub struct Board<A: Allocator> {
     table: ClaimTable<A>,
-    slots: Vec<SlotRow, A>,
+    slots: cap::Vec<SlotRow>,
     /// Each task's top frame's slot plus one; 0 with an empty stack.
-    tops: Vec<AtomicU64, A>,
+    tops: cap::Vec<AtomicU64>,
+    alloc: A,
+}
+
+impl<A: Allocator> Drop for Board<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        with alloc = erased.handle() {
+            self.slots.clear_and_free();
+            self.tops.clear_and_free();
+        }
+    }
 }
 
 fn need_of(words: &[u64; NAME_WORDS]) -> Option<Need> {
@@ -199,17 +210,20 @@ impl<A: Allocator + Clone> Board<A> {
         let table = ClaimTable::new_in(slots, tasks, alloc.clone())?;
         let cap = usize::try_from(table.capacity()).map_err(|_| ClaimError::Memory { slots, tasks })?;
         let task_count = usize::try_from(tasks).map_err(|_| ClaimError::Memory { slots, tasks })?;
-        let mut rows = Vec::new_in(alloc.clone());
-        rows.try_reserve(cap).map_err(|_| ClaimError::Memory { slots, tasks })?;
-        for _ in 0..cap {
-            rows.push(SlotRow { name: core::array::from_fn(|_| AtomicU64::new(0)), sealed: AtomicU64::new(0), parent: AtomicU64::new(0) });
+        // Own both buffers before reserving so a failed second reserve releases the first.
+        let mut board = Board { table, slots: cap::Vec::new(), tops: cap::Vec::new(), alloc };
+        let erased = Erased::new(&board.alloc);
+        with alloc = erased.handle() {
+            board.slots.try_reserve(cap).map_err(|_| ClaimError::Memory { slots, tasks })?;
+            board.tops.try_reserve(task_count).map_err(|_| ClaimError::Memory { slots, tasks })?;
+            for _ in 0..cap {
+                board.slots.push(SlotRow { name: core::array::from_fn(|_| AtomicU64::new(0)), sealed: AtomicU64::new(0), parent: AtomicU64::new(0) });
+            }
+            for _ in 0..tasks {
+                board.tops.push(AtomicU64::new(0));
+            }
         }
-        let mut tops = Vec::new_in(alloc);
-        tops.try_reserve(task_count).map_err(|_| ClaimError::Memory { slots, tasks })?;
-        for _ in 0..tasks {
-            tops.push(AtomicU64::new(0));
-        }
-        Ok(Board { table, slots: rows, tops })
+        Ok(board)
     }
 }
 

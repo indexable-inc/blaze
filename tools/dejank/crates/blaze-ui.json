@@ -104,6 +104,21 @@
         "crates/blaze-ui/src/virtual_list.rs",
         "crates/blaze-ui/src/workbench.rs"
       ]
+    },
+    {
+      "lane": "H349",
+      "severity": "P2",
+      "summary": "Use cap::Vec for private UI buffers while preserving public vector types.",
+      "mechanism": "ClipStack, LayoutScratch and RowStorage store concrete elements and free their buffers with their original allocators. VirtualList reserves both pool and bound_item before clearing or appending rows so allocation failure cannot split their lengths. Workbench buffers and reactive bindings use DropWith. Guards release docking and tree traversal stacks, Slug lookup tables and nested band vectors on early returns.",
+      "files": [
+        "crates/blaze-ui/src/dock.rs",
+        "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/slug.rs",
+        "crates/blaze-ui/src/ui.rs",
+        "crates/blaze-ui/src/virtual_list.rs",
+        "crates/blaze-ui/src/workbench.rs"
+      ]
     }
   ],
   "open": [
@@ -132,6 +147,7 @@
     "H221 validates viewport and GPU uploads, text measurement, extraction geometry, Slug coordinates, subdivision limits, bands and coverage. DrawList::begin_incremental_frame and measure_ui_slug_text now return Result and their in-tree UI callers propagate errors.",
     "H221 found no listed Stage-0 constructs or finite-enum wildcard arms in production. Workbench catch-all arms match numeric action IDs. Added regression assertions. No compilation or tests were run.",
     "H249 (#4127) verified cross-crate signature parity and replaced Stage-0-incompatible div_ceil in slug.rs (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production as casts. Public vector types and their direct builders retain blaze_own::Vec. PathBuilder.cur and done transfer into finish(), saved_paint and combined_paint transfer into LayoutEngine.paint_order, and tabs_of returns its output vector directly. No compilation or tests ran."
   ]
 }

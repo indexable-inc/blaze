@@ -1351,9 +1351,8 @@ fn plan_member(
             edit.insert(members, index, &text_value(&literal)).map_err(edit_error)?;
         }
         None => {
-            let mut list = blaze_own::Vec::with_capacity_in(1, Global);
-            list.push(text_value(&literal));
-            edit.set(workspace, "members", &Value::List(list)).map_err(edit_error)?;
+            let members = Value::List(blaze_own::Vec::from_array_in([text_value(&literal)], Global));
+            edit.set(workspace, "members", &members).map_err(edit_error)?;
         }
     }
     edit.finish().map(Some).map_err(edit_error)

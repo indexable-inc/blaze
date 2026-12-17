@@ -9,7 +9,8 @@
 use core::alloc::Allocator;
 
 use blaze_ecs::Entity;
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, Erased, Vec as OwnVec};
 
 use crate::components::{ActionTag, Hidden, TreeRowState};
 use crate::error::UiError;
@@ -31,17 +32,34 @@ pub struct VirtualList<A: Allocator + Copy + 'static> {
     total_items: usize,
     /// Uniform row height when variable heights are not enabled.
     default_row_h: f32,
-    /// Optional per-row heights + 1-indexed Fenwick prefix-sum tree for variable heights.
-    heights: OwnVec<f32, A>,
-    fenwick: OwnVec<f64, A>,
+    rows: RowStorage<A>,
     /// Current vertical scroll offset in CSS pixels.
     pub scroll_y: f32,
     /// Fixed pool of reusable ECS row entities (`pool.len() ≈ viewport_rows + 4`).
     pub pool: OwnVec<Entity, A>,
     /// Logical row zero's action ID, retained when pool slots are recycled.
     action_base: u32,
+}
+
+// Retain one allocator for the three private buffers, independent of the public pool.
+struct RowStorage<A: Allocator + Copy> {
+    alloc: A,
+    /// Optional per-row heights and a 1-indexed Fenwick prefix-sum tree.
+    heights: Vec<f32>,
+    fenwick: Vec<f64>,
     /// Last bound logical item index per pool slot (skips re-binding unchanged rows!).
-    bound_item: OwnVec<Option<usize>, A>,
+    bound_item: Vec<Option<usize>>,
+}
+
+impl<A: Allocator + Copy> Drop for RowStorage<A> {
+    fn drop(&mut self) {
+        let storage = Erased::new(self.alloc);
+        with alloc = storage.handle() {
+            self.heights.clear_and_free();
+            self.fenwick.clear_and_free();
+            self.bound_item.clear_and_free();
+        }
+    }
 }
 
 impl<A: Allocator + Copy + 'static> VirtualList<A> {
@@ -50,38 +68,36 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         Self {
             total_items,
             default_row_h: row_height.max(8.0).min(f32::MAX),
-            heights: OwnVec::new_in(alloc),
-            fenwick: OwnVec::new_in(alloc),
+            rows: RowStorage {
+                alloc,
+                heights: Vec::new(),
+                fenwick: Vec::new(),
+                bound_item: Vec::new(),
+            },
             scroll_y: 0.0,
             pool: OwnVec::new_in(alloc),
             action_base: 0,
-            bound_item: OwnVec::new_in(alloc),
         }
     }
 
     /// Create a variable-height virtual list backed by an $O(\log N)$ Fenwick prefix-sum tree.
     pub fn new_variable_in(row_heights: &[f32], alloc: A) -> Result<Self, UiError> {
         let n = row_heights.len();
-        let mut heights = OwnVec::try_with_capacity_in(n, alloc)?;
-        let mut fenwick = OwnVec::try_with_capacity_in(n.saturating_add(1), alloc)?;
-        fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
-        for &h in row_heights {
-            let clamped = h.max(8.0).min(f32::MAX);
-            heights.try_push(clamped).map_err(|r| UiError::Alloc(r.why))?;
-            fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
+        let mut list = Self::new_fixed_in(n, 22.0, alloc);
+        let storage = Erased::new(alloc);
+        with alloc = storage.handle() {
+            let rows = &mut list.rows;
+            rows.heights.try_reserve_exact(n)?;
+            rows.fenwick.try_reserve_exact(n.saturating_add(1))?;
+            rows.fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
+            for &h in row_heights {
+                let clamped = h.max(8.0).min(f32::MAX);
+                rows.heights.try_push(clamped).map_err(|r| UiError::Alloc(r.why))?;
+                rows.fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
+            }
         }
-        let mut list = Self {
-            total_items: n,
-            default_row_h: 22.0,
-            heights,
-            fenwick,
-            scroll_y: 0.0,
-            pool: OwnVec::new_in(alloc),
-            action_base: 0,
-            bound_item: OwnVec::new_in(alloc),
-        };
         for i in 0..n {
-            let h = list.heights.get(i).copied().unwrap_or(22.0);
+            let h = list.rows.heights.get(i).copied().unwrap_or(22.0);
             list.fenwick_add(i + 1, f64::from(h));
         }
         Ok(list)
@@ -94,7 +110,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     #[inline]
     pub fn is_variable(&self) -> bool {
-        !self.heights.is_empty()
+        !self.rows.heights.is_empty()
     }
 
     /// Total scrollable content height in CSS pixels.
@@ -109,7 +125,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             return;
         }
         let clamped = new_height.max(8.0);
-        if let Some(slot) = self.heights.get_mut(index) {
+        if let Some(slot) = self.rows.heights.get_mut(index) {
             let delta = f64::from(clamped) - f64::from(*slot);
             if delta.abs() > 1e-4 {
                 *slot = clamped;
@@ -143,7 +159,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     // Use the same precision for both binary lifting and exclusive-end comparison.
     fn variable_row_at(&self, scroll_y: f64) -> usize {
-        let n = self.heights.len();
+        let n = self.rows.heights.len();
         let mut idx: usize = 0;
         let mut acc: f64 = 0.0;
         let mut bit: usize = 1;
@@ -153,7 +169,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         while bit > 0 {
             let next = idx + bit;
             if next <= n {
-                let v = self.fenwick.get(next).copied().unwrap_or(0.0);
+                let v = self.rows.fenwick.get(next).copied().unwrap_or(0.0);
                 if acc + v <= scroll_y {
                     acc += v;
                     idx = next;
@@ -220,9 +236,16 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let index = u32::try_from(last).map_err(|_| UiError::CapacityExceeded)?;
             action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
         }
+        // Keep the previous bindings intact until both buffers can hold the new pool.
+        let row_storage = Erased::new(self.rows.alloc);
+        self.pool.try_reserve_exact(pool_size.saturating_sub(self.pool.len()))?;
+        with alloc = row_storage.handle() {
+            let bound = &mut self.rows.bound_item;
+            bound.try_reserve_exact(pool_size.saturating_sub(bound.len()))?;
+        }
         self.action_base = action_base;
         self.pool.clear();
-        self.bound_item.clear();
+        self.rows.bound_item.clear();
         let storage = ui.alloc();
         let mut name_buf = blaze_own::String::new_in(storage);
         for i in 0..pool_size {
@@ -239,7 +262,8 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                 act,
             )?;
             self.pool.try_push(row).map_err(|r| UiError::Alloc(r.why))?;
-            self.bound_item.try_push(None).map_err(|r| UiError::Alloc(r.why))?;
+            with alloc = row_storage.handle() { self.rows.bound_item.try_push(None) }
+                .map_err(|r| UiError::Alloc(r.why))?;
         }
         Ok(())
     }
@@ -275,7 +299,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                     // Visibility changes the paint order and GPU slot membership.
                     ui.mark_full_dirty();
                 }
-                let prev = self.bound_item.get(slot_i).copied().flatten();
+                let prev = self.rows.bound_item.get(slot_i).copied().flatten();
                 if prev != Some(item_idx) {
                     lbl_buf.clear();
                     sub_buf.clear();
@@ -283,7 +307,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                     let c1 = ui.set_label_text(row_ent, lbl_buf.as_str())?;
                     let c2 = ui.set_sub_text(row_ent, sub_buf.as_str())?;
                     let _ = ui.world.set_copy_if_changed(row_ent, ActionTag(action))?;
-                    if let Some(b) = self.bound_item.get_mut(slot_i) {
+                    if let Some(b) = self.rows.bound_item.get_mut(slot_i) {
                         *b = Some(item_idx);
                     }
                     if c1 || c2 {
@@ -292,7 +316,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                 }
             } else if !ui.world.has_tag_typed::<Hidden>(row_ent)? {
                 ui.world.add_tag_typed::<Hidden>(row_ent)?;
-                if let Some(b) = self.bound_item.get_mut(slot_i) {
+                if let Some(b) = self.rows.bound_item.get_mut(slot_i) {
                     *b = None;
                 }
                 ui.mark_full_dirty();
@@ -303,7 +327,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     /// Force re-binding a single logical item `item_idx` if it is currently visible in the pool.
     pub fn invalidate_item(&mut self, item_idx: usize) {
-        for slot in self.bound_item.as_mut_slice() {
+        for slot in self.rows.bound_item.as_mut_slice() {
             if *slot == Some(item_idx) {
                 *slot = None;
             }
@@ -314,7 +338,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         // Both callers supply a one-based height index. The f64 backing
         // allocation bounds i well below usize::MAX / 2, so i + width fits.
         while i > 0 {
-            let Some(&old) = self.fenwick.get(i) else { break };
+            let Some(&old) = self.rows.fenwick.get(i) else { break };
             let width = i & i.wrapping_neg();
             let mut next = old + delta;
             // A huge old row can absorb every other height in its block.
@@ -322,15 +346,15 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             // would lose more than one f32 unit of relative precision.
             if delta < 0.0 && old * f64::EPSILON > next * f64::from(f32::EPSILON) {
                 let mut child = i - 1;
-                let Some(&height) = self.heights.get(child) else { return };
+                let Some(&height) = self.rows.heights.get(child) else { return };
                 next = f64::from(height);
                 while child > i - width {
-                    let Some(&sum) = self.fenwick.get(child) else { return };
+                    let Some(&sum) = self.rows.fenwick.get(child) else { return };
                     next += sum;
                     child -= child & child.wrapping_neg();
                 }
             }
-            let Some(slot) = self.fenwick.get_mut(i) else { return };
+            let Some(slot) = self.rows.fenwick.get_mut(i) else { return };
             *slot = next;
             i += width;
         }
@@ -338,10 +362,10 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     fn fenwick_sum(&self, mut i: usize) -> f64 {
         let mut s = 0.0f64;
-        let max_i = self.fenwick.len().saturating_sub(1);
+        let max_i = self.rows.fenwick.len().saturating_sub(1);
         i = i.min(max_i);
         while i > 0 {
-            s += self.fenwick.get(i).copied().unwrap_or(0.0);
+            s += self.rows.fenwick.get(i).copied().unwrap_or(0.0);
             i -= i & i.wrapping_neg();
         }
         s

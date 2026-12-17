@@ -80,6 +80,7 @@
     "Escaped cfg string literal P1 from #3890 closed in blaze-cond (#3955); blaze-unit-graph/src/cfg_matrix.rs can migrate from cfg::parse to cfg::parse_cfg in a follow-up lane.",
     "H221 static audit. The cfg reader rejects malformed identifiers and bare CR after line continuations. Core alphabetic and alphanumeric checks approximate Unicode identifiers because full XID tables are unavailable in the current dependencies. Failed ISOP construction clears partial cubes. Target lookup rejects contradictory and out-of-domain witnesses. Reviewed empty folds, negation arity, nesting limits, BDD collision checks, variable ordering and canonical import.",
     "H249 (#4127) replaced Stage-0-incompatible div_ceil in bdd.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
-    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive)."
+    "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
+    "H349 static review found no production blaze_own::Vec or `as` casts. Arena-backed BDD columns already use cap::CompactVec."
   ]
 }
