@@ -146,23 +146,22 @@ pub fn to_f32(u: u32) -> f32 {
 /// Clamped zero-cast `f32 -> u32` conversion (lowers to `u32(x)` in WGSL and `uint(x)` in MSL).
 #[inline]
 pub fn to_u32(x: f32) -> u32 {
-    if !x.is_finite() || x <= 0.0 {
+    if !x.is_finite() || x < 1.0 {
         return 0;
     }
-    if x >= 4_294_967_040.0 {
+    if x >= 4_294_967_296.0 {
         return u32::MAX;
     }
-    let mut lo: u32 = 0;
-    let mut hi: u32 = u32::MAX;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2 + 1;
-        if to_f32(mid) <= x {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
+    // Decode the exact integer part. Comparing rounded f32 candidates in a
+    // binary search picks the wrong buffer index above 2^24.
+    let bits = x.to_bits();
+    let exponent = (bits >> 23) - 127; // 0..=31 for 1 <= x < 2^32
+    let significand = (bits & 0x7f_ffff) | 0x80_0000;
+    if exponent >= 23 {
+        significand << (exponent - 23)
+    } else {
+        significand >> (23 - exponent)
     }
-    lo
 }
 
 /// Absolute value of `x` (clears the sign bit).

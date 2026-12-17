@@ -25,6 +25,18 @@
         "crates/target-features/src/multiversion.rs",
         "crates/target-features/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H185",
+      "severity": "P1",
+      "summary": "Reject invalid feature names and raw bit positions without exposing panicking constructors.",
+      "mechanism": "Restrict named to the crate's constant tables and route runtime lookups through checked from_bit. Keep raw u16 mask storage private. Check CPU and triple lookups, pair duplicate levels with their borrowed names, propagate allocation failures during plan creation and bound dispatch key counts without expect.",
+      "files": [
+        "crates/target-features/src/cpus.rs",
+        "crates/target-features/src/lib.rs",
+        "crates/target-features/src/multiversion.rs",
+        "crates/target-features/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +46,7 @@
     "notes": "Keep feature identities, per-architecture implication tables and multiversion masks under one owner."
   },
   "conclusions": [
-    "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions."
+    "H89 source audit — CPU expansion and explicit level lists share feature resolution, so both must apply the same architecture restrictions.",
+    "H185 source audit — Only constant table construction uses the private infallible name lookup in production. Static table bounds protect index conversions. The only external crate caller uses cpus::features. No builds or tests were run."
   ]
 }

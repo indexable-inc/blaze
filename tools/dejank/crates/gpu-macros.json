@@ -25,6 +25,16 @@
         "crates/gpu-macros/src/ir.rs",
         "crates/gpu-macros/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H185",
+      "severity": "P1",
+      "summary": "Report invalid shader tokens and parser limits as compile errors without panicking in the proc macro.",
+      "mechanism": "Check token ranges, UTF-8 text capacity, projections, parser frames, operators and argument slots. Preserve helper identifiers and literal tokens. Use bounded fallible token storage, balanced match alternatives and array repetition for splats to bound stack and expansion growth.",
+      "files": [
+        "crates/gpu-macros/src/ir.rs",
+        "crates/gpu-macros/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -34,6 +44,7 @@
     "notes": "The procedural macro boundary owns token parsing and code generation. Runtime layout traits belong in gpu."
   },
   "conclusions": [
-    "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation."
+    "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation.",
+    "H185 source audit — Expression lowering accepts up to 1024 parser steps per expression. Resource operands must lower to named variables. The generated Pod and array length assertions are compile-time checks. No builds or tests were run."
   ]
 }

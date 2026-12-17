@@ -4,50 +4,41 @@
 //! - [`Texture2d::sample`], [`Texture2d::sample_level`] and [`Texture2d::load`] execute real
 //!   RGBA32F mip-chain filtering (`Nearest`, bilinear/trilinear `Linear`, `ClampToEdge`, `Repeat`,
 //!   `MirroredRepeat`) against slice-backed textures with zero heap allocations.
-//! - [`dpdx`], [`dpdy`], [`fwidth`] and [`discard`] require a 2×2 fragment quad; on the CPU use
-//!   [`crate::cpu::eval_quad_2x2`] or [`crate::cpu::rasterize_triangles`] which supply explicit
-//!   quad context with zero global mutable state.
+//! - A standalone [`dpdx`], [`dpdy`] or [`fwidth`] call has only one host value, so it
+//!   models a uniform quad. Use [`crate::cpu::QuadCtx`] for varying lane values.
+//!   Return [`discard()`] from a CPU fragment callback to drop the current lane.
 
 #![forbid(unsafe_code)]
 
+use crate::cpu::{FragOutcome, QuadDeriv};
 use crate::entry::{AddressMode, Filter, Sampler, Texture2d};
 use crate::math::{floor, fract, lerp};
 use crate::vec::{IVec2, Vec2, Vec4};
 
-#[cold]
-#[inline(never)]
-#[track_caller]
-pub(crate) fn device_only(what: &str) -> ! {
-    panic!(
-        "gpu::{what} runs only on a GPU or inside cpu::eval_quad_2x2 / cpu::rasterize_triangles"
-    )
-}
-
 /// How fast `v` changes across the quad, in x (screen-space derivative `dfdx`).
 #[inline(never)]
-pub fn dpdx<T: Copy>(v: T) -> T {
-    let _ = v;
-    device_only("intrinsic::dpdx")
+pub fn dpdx<T: QuadDeriv>(v: T) -> T {
+    v.sub_deriv(v)
 }
 
 /// How fast `v` changes across the quad, in y (screen-space derivative `dfdy`).
 #[inline(never)]
-pub fn dpdy<T: Copy>(v: T) -> T {
-    let _ = v;
-    device_only("intrinsic::dpdy")
+pub fn dpdy<T: QuadDeriv>(v: T) -> T {
+    v.sub_deriv(v)
 }
 
 /// `abs(dpdx(v)) + abs(dpdy(v))` (screen-space filter width).
 #[inline(never)]
-pub fn fwidth<T: Copy>(v: T) -> T {
-    let _ = v;
-    device_only("intrinsic::fwidth")
+pub fn fwidth<T: QuadDeriv>(v: T) -> T {
+    let delta = v.sub_deriv(v).abs_deriv();
+    delta.add_deriv(delta)
 }
 
 /// Drop this fragment (`discard_fragment()` in MSL, `discard` in WGSL).
 #[inline(never)]
-pub fn discard() -> ! {
-    device_only("intrinsic::discard")
+#[must_use = "return the discard outcome from the CPU fragment callback"]
+pub fn discard() -> FragOutcome {
+    FragOutcome::Discard
 }
 
 #[inline]
@@ -78,6 +69,9 @@ fn wrap_texel(idx: i64, size: u32, mode: AddressMode) -> usize {
 
 fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
     let (w, h, data) = tex.mip_slice(level);
+    if w == 0 || h == 0 {
+        return Vec4::splat(0.0);
+    }
     let stride = w as usize;
     match smp.filter {
         Filter::Nearest => {
@@ -85,7 +79,7 @@ fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
             let v = wrap_uv(uv.y, smp.address_v);
             let ix = (floor(u * (w as f32)) as u32).min(w - 1) as usize;
             let iy = (floor(v * (h as f32)) as u32).min(h - 1) as usize;
-            data[iy * stride + ix]
+            Texture2d::texel(data, stride, ix, iy)
         }
         Filter::Linear => {
             let x = uv.x * (w as f32) - 0.5;
@@ -102,10 +96,10 @@ fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
             let y0 = wrap_texel(iy0, h, smp.address_v);
             let y1 = wrap_texel(iy0.saturating_add(1), h, smp.address_v);
 
-            let c00 = data[y0 * stride + x0];
-            let c10 = data[y0 * stride + x1];
-            let c01 = data[y1 * stride + x0];
-            let c11 = data[y1 * stride + x1];
+            let c00 = Texture2d::texel(data, stride, x0, y0);
+            let c10 = Texture2d::texel(data, stride, x1, y0);
+            let c01 = Texture2d::texel(data, stride, x0, y1);
+            let c11 = Texture2d::texel(data, stride, x1, y1);
 
             let top = lerp(c00, c10, fx);
             let bot = lerp(c01, c11, fx);
@@ -159,6 +153,6 @@ impl Texture2d {
         if at.x < 0 || at.y < 0 || at.x as u32 >= w || at.y as u32 >= h {
             return Vec4::splat(0.0);
         }
-        data[(at.y as usize) * (w as usize) + (at.x as usize)]
+        Texture2d::texel(data, w as usize, at.x as usize, at.y as usize)
     }
 }

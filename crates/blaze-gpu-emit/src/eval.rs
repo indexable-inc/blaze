@@ -16,7 +16,7 @@ use blaze_own::cap::Vec;
 
 use crate::numeric::{
     f32_trunc_integer, f64_to_f32, f64_trunc_integer, roundtrip_float16, u32_to_usize,
-    u64_to_f32, u64_to_f64,
+    u64_to_f32, u64_to_f64, usize_to_u64,
 };
 
 /// Typed error returned by [`eval_f32`] and [`eval_f32_verified`].
@@ -30,8 +30,12 @@ pub enum EvalError {
     MissingInput { slot: u16, provided: usize },
     /// An input slice length did not match the declared tensor element count.
     InputLenMismatch { slot: u16, expected: usize, actual: usize },
-    /// Tensor element count exceeded `usize::MAX`.
+    /// Tensor buffer exceeds the addressable allocation size.
     SizeOverflow { node: ComputeNodeId },
+    /// Auxiliary matrix exceeds the addressable allocation size.
+    AuxSizeOverflow { shape: Shape },
+    /// The evaluator could not reserve a tensor or scratch buffer.
+    Allocation(blaze_own::AllocFailure),
 }
 
 impl fmt::Display for EvalError {
@@ -48,8 +52,10 @@ impl fmt::Display for EvalError {
                 f,
                 "compute input slot {slot} length mismatch: expected {expected}, got {actual}"
             ),
+            Self::Allocation(err) => write!(f, "compute evaluation allocation: {err}"),
+            Self::AuxSizeOverflow { shape } => write!(f, "auxiliary matrix too large: {shape:?}"),
             Self::SizeOverflow { node } => {
-                write!(f, "compute node {node:?} element count overflows usize")
+                write!(f, "compute node {node:?} buffer exceeds the allocation limit")
             }
         }
     }
@@ -116,36 +122,43 @@ pub fn eval_f32_verified(
     eval_graph(graph, inputs)
 }
 
+/// Check the full allocation, even for generated tensors with empty inputs.
+/// A zero dimension makes the product zero regardless of the other extents.
+pub(crate) fn tensor_len(shape: Shape) -> Option<usize> {
+    let dims = shape.dims.get(..usize::from(shape.rank))?;
+    if dims.contains(&0) {
+        return Some(0);
+    }
+    let len = dims.iter().try_fold(1usize, |n, &d| n.checked_mul(u32_to_usize(d)))?;
+    if core::alloc::Layout::array::<f32>(len).is_err() {
+        return None;
+    }
+    Some(len)
+}
+
 fn eval_graph(
     graph: &ComputeGraph,
     inputs: &[&[f32]],
 ) -> Result<EvalOutputs, EvalError> using alloc: Alloc<'_> {
     let nodes = graph.nodes();
     let mut values = LinearGuard::new(
-        Vec::with_capacity(nodes.len()),
+        Vec::try_with_capacity(nodes.len()).map_err(EvalError::Allocation)?,
         move |v: Vec<Vec<f32>>| v.drop_with_alloc_elems(alloc),
     );
 
     for (idx, node) in nodes.iter().enumerate() {
-        let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
+        let id = ComputeNodeId(u32::try_from(idx).map_err(|_| EvalError::ProofGraphMismatch)?);
         if graph.is_dead(id) {
             values.push(Vec::new());
             continue;
         }
 
-        // A zero-length contraction can have empty inputs but an oversized output.
-        // Check the exact product and allocation byte limit before computing any dense strides or offsets.
-        let dims = &node.shape.dims[..usize::from(node.shape.rank)];
-        let expected = if dims.contains(&0) {
-            0
-        } else {
-            dims.iter()
-                .try_fold(1usize, |n, &d| n.checked_mul(u32_to_usize(d)))
-                .ok_or(EvalError::SizeOverflow { node: id })?
+        // Verification establishes all operand shapes and requires each operand to
+        // precede this node. Each dense kernel receives exactly those checked lengths.
+        let expected = tensor_len(node.shape).ok_or(EvalError::SizeOverflow { node: id })?;
+        let operand = |dep: ComputeNodeId| {
+            values.get(dep.index()).map(Vec::as_slice).ok_or(EvalError::ProofGraphMismatch)
         };
-        if expected > (isize::MAX as usize) / core::mem::size_of::<f32>() {
-            return Err(EvalError::SizeOverflow { node: id });
-        }
         let buf = match node.op {
             ComputeOp::Input { slot, .. } => {
                 let slice = inputs
@@ -158,42 +171,41 @@ fn eval_graph(
                         actual: slice.len(),
                     });
                 }
-                Vec::from_slice(slice)
+                Vec::try_from_slice(slice).map_err(EvalError::Allocation)?
             }
             ComputeOp::Map { inputs: [a_id, b_id], arity, kind, .. } => {
-                let a = values[a_id.index()].as_slice();
-                let b = if arity == 2 { values[b_id.index()].as_slice() } else { a };
-                eval_map(a, b, kind, u32_to_usize(node.shape.dims[1]), node.ty)
+                let a = operand(a_id)?;
+                let b = if arity == 2 { operand(b_id)? } else { a };
+                eval_map(a, b, kind, u32_to_usize(node.shape.dims[1]), node.ty)?
             }
-            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => eval_matmul(
-                values[lhs.index()].as_slice(),
-                values[rhs.index()].as_slice(),
-                u32_to_usize(m),
+            ComputeOp::MatMul { lhs, rhs, n, k, transpose_rhs, .. } => eval_matmul(
+                operand(lhs)?,
+                operand(rhs)?,
+                expected,
                 u32_to_usize(n),
                 u32_to_usize(k),
                 transpose_rhs,
-            ),
-            ComputeOp::Softmax { input, axis, rows, cols } => eval_softmax(
-                values[input.index()].as_slice(),
+            )?,
+            ComputeOp::Softmax { input, axis, cols, .. } => eval_softmax(
+                operand(input)?,
                 node.shape.rank,
                 axis,
-                u32_to_usize(rows),
                 u32_to_usize(cols),
-            ),
+            )?,
             ComputeOp::Reduce { input, op, axis } => {
-                let in_shape = nodes[input.index()].shape;
-                eval_reduce(values[input.index()].as_slice(), in_shape, op, axis)
+                let in_shape = graph.node(input).ok_or(EvalError::ProofGraphMismatch)?.shape;
+                eval_reduce(operand(input)?, in_shape, op, axis)?
             }
             ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-                let in_shape = nodes[input.index()].shape;
+                let in_shape = graph.node(input).ok_or(EvalError::ProofGraphMismatch)?.shape;
                 eval_fused_map_reduce(
-                    values[input.index()].as_slice(),
+                    operand(input)?,
                     in_shape,
                     map_op,
                     reduce_op,
                     axis,
                     node.ty,
-                )
+                )?
             }
             ComputeOp::FusedFlashAttention {
                 q,
@@ -206,55 +218,59 @@ fn eval_graph(
                 scale_bits,
             } => eval_flash_attention(
                 FlashEval {
-                    q: values[q.index()].as_slice(),
-                    k: values[k.index()].as_slice(),
-                    v: values[v.index()].as_slice(),
+                    q: operand(q)?,
+                    k: operand(k)?,
+                    v: operand(v)?,
                     seq_len: u32_to_usize(seq_len),
                     head_dim: u32_to_usize(head_dim),
                     causal,
-                    tile_k: u32_to_usize(tile_k).max(1),
+                    tile_k: u32_to_usize(tile_k.min(seq_len)),
                     scale: f32::from_bits(scale_bits),
                 },
-            ),
+            )?,
             ComputeOp::Worklist { initial, .. } => {
-                Vec::from_slice(values[initial.index()].as_slice())
+                Vec::try_from_slice(operand(initial)?).map_err(EvalError::Allocation)?
             }
             ComputeOp::Fft2d { input, width, height, inverse } => eval_fft2d(
-                values[input.index()].as_slice(),
+                operand(input)?,
                 node.shape,
                 u32_to_usize(width),
                 u32_to_usize(height),
                 inverse,
-            ),
+            )?,
             ComputeOp::Stencil2d { input, width, height, radius, boundary } => eval_stencil2d(
-                values[input.index()].as_slice(),
-                u32_to_usize(width),
-                u32_to_usize(height),
+                operand(input)?,
+                width,
+                height,
                 radius,
                 boundary,
                 None,
-            ),
+            )?,
             ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
                 eval_stencil2d(
-                    values[input.index()].as_slice(),
-                    u32_to_usize(width),
-                    u32_to_usize(height),
+                    operand(input)?,
+                    width,
+                    height,
                     radius,
                     boundary,
                     Some((map_op, node.ty)),
-                )
+                )?
             }
         };
 
         values.push(buf);
     }
 
-    let mut buffers = Vec::with_capacity(graph.outputs().len());
+    let mut buffers = LinearGuard::new(
+        Vec::try_with_capacity(graph.outputs().len()).map_err(EvalError::Allocation)?,
+        move |v: Vec<Vec<f32>>| v.drop_with_alloc_elems(alloc),
+    );
     for &out_id in graph.outputs() {
-        buffers.push(Vec::from_slice(values[out_id.index()].as_slice()));
+        let value = values.get(out_id.index()).ok_or(EvalError::ProofGraphMismatch)?;
+        buffers.push(Vec::try_from_slice(value.as_slice()).map_err(EvalError::Allocation)?);
     }
 
-    Ok(EvalOutputs { buffers })
+    Ok(EvalOutputs { buffers: LinearGuard::dismiss(buffers) })
 }
 
 fn eval_map(
@@ -263,8 +279,8 @@ fn eval_map(
     kind: ElemOp,
     cols_2d: usize,
     target_ty: ScalarTy,
-) -> Vec<f32> using alloc: Alloc<'_> {
-    let mut out = Vec::with_capacity(a.len());
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
+    let mut out = Vec::try_with_capacity(a.len()).map_err(EvalError::Allocation)?;
     match kind {
         ElemOp::Add => {
             for (&x, &y) in a.iter().zip(b.iter()) {
@@ -306,52 +322,51 @@ fn eval_map(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn eval_matmul(
     lhs: &[f32],
     rhs: &[f32],
-    m: usize,
+    output_len: usize,
     n: usize,
     k: usize,
     transpose_rhs: bool,
-) -> Vec<f32> using alloc: Alloc<'_> {
-    let mut out = Vec::from_elem(0.0_f32, m * n);
-    for i in 0..m {
-        let lhs_row = &lhs[i * k..(i + 1) * k];
-        for j in 0..n {
-            let mut acc = 0.0_f32;
-            if transpose_rhs {
-                let rhs_row = &rhs[j * k..(j + 1) * k];
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
+    let mut out = Vec::try_from_elem(0.0_f32, output_len).map_err(EvalError::Allocation)?;
+    if out.is_empty() || k == 0 {
+        return Ok(out);
+    }
+    for (lhs_row, dst) in lhs.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+        if transpose_rhs {
+            for (slot, rhs_row) in dst.iter_mut().zip(rhs.chunks_exact(k)) {
                 for (&lv, &rv) in lhs_row.iter().zip(rhs_row.iter()) {
-                    acc += lv * rv;
-                }
-            } else {
-                for (p, &lv) in lhs_row.iter().enumerate() {
-                    acc += lv * rhs[p * n + j];
+                    *slot += lv * rv;
                 }
             }
-            out[i * n + j] = acc;
+        } else {
+            for (&lv, rhs_row) in lhs_row.iter().zip(rhs.chunks_exact(n)) {
+                for (slot, &rv) in dst.iter_mut().zip(rhs_row.iter()) {
+                    *slot += lv * rv;
+                }
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 fn eval_softmax(
     input: &[f32],
     rank: u8,
     axis: u8,
-    rows: usize,
     cols: usize,
-) -> Vec<f32> using alloc: Alloc<'_> {
-    let mut out = Vec::from_elem(0.0_f32, input.len());
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
+    let mut out = Vec::try_from_elem(0.0_f32, input.len()).map_err(EvalError::Allocation)?;
+    if input.is_empty() {
+        return Ok(out);
+    }
     if rank == 1 || axis == 1 {
-        for r in 0..rows {
-            let base = r * cols;
-            let row_in = &input[base..base + cols];
-            let row_out = &mut out[base..base + cols];
-
+        for (row_in, row_out) in input.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
             let mut max_val = f32::NEG_INFINITY;
             for &x in row_in {
                 if x > max_val {
@@ -378,8 +393,7 @@ fn eval_softmax(
         // Column-wise 2D softmax along axis 0.
         for c in 0..cols {
             let mut max_val = f32::NEG_INFINITY;
-            for r in 0..rows {
-                let x = input[r * cols + c];
+            for &x in input.iter().skip(c).step_by(cols) {
                 if x > max_val {
                     max_val = x;
                 }
@@ -388,40 +402,40 @@ fn eval_softmax(
                 continue;
             }
             let mut sum = 0.0_f32;
-            for r in 0..rows {
-                let e = exp_f32(input[r * cols + c] - max_val);
-                out[r * cols + c] = e;
+            for (&x, dst) in input.iter().zip(out.iter_mut()).skip(c).step_by(cols) {
+                let e = exp_f32(x - max_val);
+                *dst = e;
                 sum += e;
             }
             if sum > 0.0 {
                 let inv = 1.0 / sum;
-                for r in 0..rows {
-                    out[r * cols + c] *= inv;
+                for dst in out.iter_mut().skip(c).step_by(cols) {
+                    *dst *= inv;
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn reduce_strides(shape: Shape, axis: u8) -> (usize, usize, usize) {
-    let rank = usize::from(shape.rank).min(4);
+fn reduce_strides(shape: Shape, axis: u8) -> Result<(usize, usize, usize), EvalError> {
     let ax = usize::from(axis);
-    // Empty outputs need no strides. Partial products can overflow before
-    // reaching the zero dimension, even though the full product is zero.
-    if shape.dims[..ax].contains(&0) || shape.dims[(ax + 1)..rank].contains(&0) {
-        return (0, u32_to_usize(shape.dims[ax]), 0);
+    let dims = shape.dims.get(..usize::from(shape.rank)).ok_or(EvalError::ProofGraphMismatch)?;
+    let axis_len = u32_to_usize(*dims.get(ax).ok_or(EvalError::ProofGraphMismatch)?);
+    // The reduced shape was checked separately. Skip partial products on empty outputs.
+    if dims.iter().enumerate().any(|(i, &d)| i != ax && d == 0) {
+        return Ok((0, axis_len, 0));
     }
     let mut outer = 1usize;
-    for &d in &shape.dims[..ax] {
-        outer *= u32_to_usize(d);
-    }
-    let axis_len = u32_to_usize(shape.dims[ax]);
     let mut inner = 1usize;
-    for &d in &shape.dims[(ax + 1)..rank] {
-        inner *= u32_to_usize(d);
+    for (i, &d) in dims.iter().enumerate() {
+        if i < ax {
+            outer = outer.checked_mul(u32_to_usize(d)).ok_or(EvalError::ProofGraphMismatch)?;
+        } else if i > ax {
+            inner = inner.checked_mul(u32_to_usize(d)).ok_or(EvalError::ProofGraphMismatch)?;
+        }
     }
-    (outer, axis_len, inner)
+    Ok((outer, axis_len, inner))
 }
 
 fn eval_reduce(
@@ -429,9 +443,9 @@ fn eval_reduce(
     in_shape: Shape,
     op: MonoidOp,
     axis: u8,
-) -> Vec<f32> using alloc: Alloc<'_> {
-    let (outer, axis_len, inner) = reduce_strides(in_shape, axis);
-    let mut out = Vec::from_elem(0.0_f32, outer * inner);
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
+    let (outer, axis_len, inner) = reduce_strides(in_shape, axis)?;
+    let mut out = Vec::try_from_elem(0.0_f32, outer * inner).map_err(EvalError::Allocation)?;
 
     for o in 0..outer {
         for inn in 0..inner {
@@ -443,7 +457,7 @@ fn eval_reduce(
             out[o * inner + inn] = acc;
         }
     }
-    out
+    Ok(out)
 }
 
 fn eval_fused_map_reduce(
@@ -453,10 +467,10 @@ fn eval_fused_map_reduce(
     reduce_op: MonoidOp,
     axis: u8,
     target_ty: ScalarTy,
-) -> Vec<f32> using alloc: Alloc<'_> {
-    let (outer, axis_len, inner) = reduce_strides(in_shape, axis);
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
+    let (outer, axis_len, inner) = reduce_strides(in_shape, axis)?;
     let cols_2d = u32_to_usize(in_shape.dims[1]).max(1);
-    let mut out = Vec::from_elem(0.0_f32, outer * inner);
+    let mut out = Vec::try_from_elem(0.0_f32, outer * inner).map_err(EvalError::Allocation)?;
 
     for o in 0..outer {
         for inn in 0..inner {
@@ -482,7 +496,7 @@ fn eval_fused_map_reduce(
             out[o * inner + inn] = acc;
         }
     }
-    out
+    Ok(out)
 }
 
 struct FlashEval<'b> {
@@ -498,15 +512,24 @@ struct FlashEval<'b> {
 
 /// Tiled FlashAttention-2 online-softmax evaluator using only `O(tile_k)` scratch memory (never
 /// materializing the `O(seq_len^2)` attention matrix).
-fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
+fn eval_flash_attention(p: FlashEval<'_>) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
     let FlashEval { q, k, v, seq_len, head_dim, causal, tile_k, scale } = p;
-    let mut out = Vec::from_elem(0.0_f32, seq_len * head_dim);
-    let mut scores = Vec::from_elem(0.0_f32, tile_k);
+    let mut out = Vec::try_from_elem(0.0_f32, q.len()).map_err(EvalError::Allocation)?;
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let mut scores = match Vec::try_from_elem(0.0_f32, tile_k) {
+        Ok(scores) => scores,
+        Err(err) => {
+            out.free();
+            return Err(EvalError::Allocation(err));
+        }
+    };
 
-    for i in 0..seq_len {
-        let q_row = &q[i * head_dim..(i + 1) * head_dim];
-        let out_row = &mut out[i * head_dim..(i + 1) * head_dim];
-
+    for (i, (q_row, out_row)) in q.chunks_exact(head_dim)
+        .zip(out.chunks_exact_mut(head_dim))
+        .enumerate()
+    {
         let mut m_i = f32::NEG_INFINITY;
         let mut l_i = 0.0_f32;
 
@@ -519,12 +542,16 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
             let j_end = j0 + tile_len;
 
             let mut m_tile = f32::NEG_INFINITY;
-            for (local_j, score_slot) in scores[..tile_len].iter_mut().enumerate() {
+            let key_rows = k.chunks_exact(head_dim).skip(j0);
+            for (local_j, (score_slot, k_row)) in scores.iter_mut()
+                .take(tile_len)
+                .zip(key_rows)
+                .enumerate()
+            {
                 let j = j0 + local_j;
                 if causal && j > i {
                     *score_slot = f32::NEG_INFINITY;
                 } else {
-                    let k_row = &k[j * head_dim..(j + 1) * head_dim];
                     let mut dot = 0.0_f32;
                     for (&qv, &kv) in q_row.iter().zip(k_row.iter()) {
                         dot += qv * kv;
@@ -545,14 +572,13 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
                 }
 
                 let mut l_tile = 0.0_f32;
-                for (local_j, &s) in scores[..tile_len].iter().enumerate() {
+                let value_rows = v.chunks_exact(head_dim).skip(j0);
+                for (&s, v_row) in scores.iter().take(tile_len).zip(value_rows) {
                     if s == f32::NEG_INFINITY {
                         continue;
                     }
                     let w = exp_f32(s - m_new);
                     l_tile += w;
-                    let j = j0 + local_j;
-                    let v_row = &v[j * head_dim..(j + 1) * head_dim];
                     for (dst, &vv) in out_row.iter_mut().zip(v_row.iter()) {
                         *dst += w * vv;
                     }
@@ -574,7 +600,7 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
     }
 
     scores.free();
-    out
+    Ok(out)
 }
 
 #[inline]
@@ -602,28 +628,33 @@ fn cast_f32(x: f32, target: ScalarTy) -> f32 {
 
 fn roundtrip_int(value: f32, min: i128, max: i128) -> f32 {
     let integer = f32_trunc_integer(value).clamp(min, max);
-    let magnitude = u64::try_from(integer.unsigned_abs()).expect("magnitude fits in u64");
+    // The target range never exceeds u64, including the magnitude of i64::MIN.
+    let magnitude = u64::try_from(integer.unsigned_abs()).unwrap_or(u64::MAX);
     let rounded = u64_to_f32(magnitude);
     if integer < 0 { -rounded } else { rounded }
 }
 
 fn f64_to_i32(value: f64) -> i32 {
-    let clamped = f64_trunc_integer(value).clamp(i128::from(i32::MIN), i128::from(i32::MAX));
-    i32::try_from(clamped).expect("clamped value fits in i32")
+    let integer = f64_trunc_integer(value);
+    match i32::try_from(integer) {
+        Ok(n) => n,
+        Err(_) if integer < 0 => i32::MIN,
+        Err(_) => i32::MAX,
+    }
 }
 
 fn f64_to_i64(value: f64) -> i64 {
-    let clamped = f64_trunc_integer(value).clamp(i128::from(i64::MIN), i128::from(i64::MAX));
-    i64::try_from(clamped).expect("clamped value fits in i64")
+    let integer = f64_trunc_integer(value);
+    match i64::try_from(integer) {
+        Ok(n) => n,
+        Err(_) if integer < 0 => i64::MIN,
+        Err(_) => i64::MAX,
+    }
 }
 
 fn i64_to_f64(value: i64) -> f64 {
     let rounded = u64_to_f64(value.unsigned_abs());
     if value < 0 { -rounded } else { rounded }
-}
-
-fn usize_to_u64(value: usize) -> u64 {
-    u64::try_from(value).expect("usize fits in u64")
 }
 
 /// Pure `#![no_std]` deterministic `exp(x)` for `f32` via `f64` Cody-Waite range reduction and
@@ -757,11 +788,17 @@ fn eval_fft2d(
     width: usize,
     height: usize,
     inverse: bool,
-) -> Vec<f32> using alloc: Alloc<'_> {
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
     let is_complex = shape.rank == 3 && shape.dims[2] == 2;
     let total = width * height;
-    let mut re = Vec::from_elem(0.0_f64, total);
-    let mut im = Vec::from_elem(0.0_f64, total);
+    let mut re = LinearGuard::new(
+        Vec::try_from_elem(0.0_f64, total).map_err(EvalError::Allocation)?,
+        move |v: Vec<f64>| v.drop_with(alloc),
+    );
+    let mut im = LinearGuard::new(
+        Vec::try_from_elem(0.0_f64, total).map_err(EvalError::Allocation)?,
+        move |v: Vec<f64>| v.drop_with(alloc),
+    );
 
     if is_complex {
         for i in 0..total {
@@ -775,14 +812,19 @@ fn eval_fft2d(
     }
 
     // Row pass.
-    for y in 0..height {
-        let start = y * width;
-        fft_1d_inplace(&mut re[start..start + width], &mut im[start..start + width], inverse);
+    for (real, imag) in re.chunks_exact_mut(width).zip(im.chunks_exact_mut(width)) {
+        fft_1d_inplace(real, imag, inverse);
     }
 
     // Column pass.
-    let mut col_re = Vec::from_elem(0.0_f64, height);
-    let mut col_im = Vec::from_elem(0.0_f64, height);
+    let mut col_re = LinearGuard::new(
+        Vec::try_from_elem(0.0_f64, height).map_err(EvalError::Allocation)?,
+        move |v: Vec<f64>| v.drop_with(alloc),
+    );
+    let mut col_im = LinearGuard::new(
+        Vec::try_from_elem(0.0_f64, height).map_err(EvalError::Allocation)?,
+        move |v: Vec<f64>| v.drop_with(alloc),
+    );
     for x in 0..width {
         for y in 0..height {
             col_re[y] = re[y * width + x];
@@ -795,25 +837,21 @@ fn eval_fft2d(
         }
     }
 
-    col_re.free();
-    col_im.free();
     let output = if is_complex {
-        let mut out = Vec::with_capacity(total * 2);
+        let mut out = Vec::try_with_capacity(total * 2).map_err(EvalError::Allocation)?;
         for i in 0..total {
             out.push(f64_to_f32(re[i]));
             out.push(f64_to_f32(im[i]));
         }
         out
     } else {
-        let mut out = Vec::with_capacity(total);
+        let mut out = Vec::try_with_capacity(total).map_err(EvalError::Allocation)?;
         for i in 0..total {
             out.push(f64_to_f32(re[i]));
         }
         out
     };
-    re.free();
-    im.free();
-    output
+    Ok(output)
 }
 
 #[inline]
@@ -845,31 +883,30 @@ fn apply_unary_elem_f32(
 /// oracle (optionally fused with an inline single-source [`ElemOp`]).
 fn eval_stencil2d(
     input: &[f32],
-    width: usize,
-    height: usize,
+    width: u32,
+    height: u32,
     radius: u8,
     boundary: BoundaryMode,
     fused_map: Option<(ElemOp, ScalarTy)>,
-) -> Vec<f32> using alloc: Alloc<'_> {
-    let mut out = Vec::from_elem(0.0_f32, width * height);
+) -> Result<Vec<f32>, EvalError> using alloc: Alloc<'_> {
+    let mut out = Vec::try_from_elem(0.0_f32, input.len()).map_err(EvalError::Allocation)?;
     let r = i64::from(radius);
-    let diam = 2 * usize::from(radius) + 1;
-    let inv_area = 1.0_f32 / u64_to_f32(usize_to_u64(diam * diam));
-    let width_u32 = u32::try_from(width).expect("width fits in u32");
-    let height_u32 = u32::try_from(height).expect("height fits in u32");
+    let diam = 2 * u64::from(radius) + 1;
+    let inv_area = 1.0_f32 / u64_to_f32(diam * diam);
+    let stride = u32_to_usize(width);
 
     for y in 0..height {
-        let row = i64::from(u32::try_from(y).expect("row within height"));
+        let row = i64::from(y);
         for x in 0..width {
-            let col = i64::from(u32::try_from(x).expect("column within width"));
+            let col = i64::from(x);
             let mut acc = 0.0_f32;
             let mut dy = -r;
             while dy <= r {
-                let sy = boundary.resolve_index_wide(row + dy, height_u32);
+                let sy = boundary.resolve_index_wide(row + dy, height);
                 let mut dx = -r;
                 while dx <= r {
-                    let sx = boundary.resolve_index_wide(col + dx, width_u32);
-                    let raw = input[sy * width + sx];
+                    let sx = boundary.resolve_index_wide(col + dx, width);
+                    let raw = input[sy * stride + sx];
                     let v = match fused_map {
                         Some((op, ty)) => apply_unary_elem_f32(raw, op, sy, sx, ty),
                         None => raw,
@@ -879,8 +916,8 @@ fn eval_stencil2d(
                 }
                 dy += 1;
             }
-            out[y * width + x] = acc * inv_area;
+            out[u32_to_usize(y) * stride + u32_to_usize(x)] = acc * inv_area;
         }
     }
-    out
+    Ok(out)
 }

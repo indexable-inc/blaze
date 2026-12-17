@@ -299,30 +299,31 @@ fn a_kernel_is_compute_with_its_threads() {
 #[test]
 fn check_refuses_what_a_stage_may_not_take() {
     use crate::{EntryDesc, ParamDesc, check, layout};
-    fn refusal(e: EntryDesc) -> Option<String> {
-        std::panic::catch_unwind(|| check(&e)).err().map(|p| {
-            p.downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_default()
-        })
+    fn refusal(e: EntryDesc) -> Option<&'static str> {
+        check(&e).err()
     }
-    static ONE: [ParamDesc; 1] = layout(["t"], [Kind::Thread]);
-    static RAW: [ParamDesc; 1] = layout(["out"], [Kind::RawOut { stride: 4 }]);
-    static VID: [ParamDesc; 1] = layout(["vid"], [Kind::VertexIndex]);
+    const fn parameter(name: &'static str, kind: Kind) -> [ParamDesc; 1] {
+        match layout([name], [kind]) {
+            Ok(params) => params,
+            Err(_) => panic!("invalid test layout"),
+        }
+    }
+    static ONE: [ParamDesc; 1] = parameter("t", Kind::Thread);
+    static RAW: [ParamDesc; 1] = parameter("out", Kind::RawOut { stride: 4 });
+    static VID: [ParamDesc; 1] = parameter("vid", Kind::VertexIndex);
     let kernel = |x, y, z, params: &'static [ParamDesc], out| EntryDesc {
         name: "k",
         stage: Stage::Compute { x, y, z },
         params,
         out,
-        sizes: None,
+        sizes: crate::sizes_slot(params),
     };
     let fragment = |params: &'static [ParamDesc]| EntryDesc {
         name: "f",
         stage: Stage::Fragment,
         params,
         out: Out::Color,
-        sizes: None,
+        sizes: crate::sizes_slot(params),
     };
     // Positive controls.
     assert_eq!(refusal(kernel(32, 32, 1, &ONE, Out::Nothing)), None);
@@ -445,7 +446,7 @@ fn output_partitions_exclude_duplicate_rows_and_planes() {
     let zero = uvec3(0, 0, 0);
     let first = Thread::new_for_tests(zero, zero, zero);
     out.write(&first, 7);
-    assert_eq!(alias.read(&first), 7);
+    assert_eq!(alias.read(&first), Some(7));
     for pos in [uvec3(0, 1, 0), uvec3(0, 0, 1)] {
         let t = Thread::new_for_tests(pos, zero, pos);
         assert!(!out.try_write(&t, 11));
@@ -458,30 +459,29 @@ fn output_partitions_exclude_duplicate_rows_and_planes() {
 }
 
 #[test]
-#[should_panic(expected = "Out::write outside first row")]
 fn higher_rows_cannot_overwrite_first_row() {
     let mut data = [0u32];
     let zero = uvec3(0, 0, 0);
     let row = Thread::new_for_tests(uvec3(0, 1, 0), zero, zero);
-    crate::compute::Out::from_slice(&mut data).write(&row, 1);
+    assert!(!crate::compute::Out::from_slice(&mut data).write(&row, 1));
+    assert_eq!(data, [0]);
 }
 
 #[test]
-#[should_panic(expected = "Out::read outside first row")]
 fn higher_planes_cannot_read_first_row() {
     let mut data = [0u32];
     let zero = uvec3(0, 0, 0);
     let plane = Thread::new_for_tests(uvec3(0, 0, 1), zero, zero);
-    let _ = crate::compute::Out::from_slice(&mut data).read(&plane);
+    assert_eq!(crate::compute::Out::from_slice(&mut data).read(&plane), None);
 }
 
 #[test]
-#[should_panic(expected = "Out::write_chunk outside first row")]
 fn higher_rows_cannot_reuse_first_row_chunks() {
     let mut data = [0u32];
     let zero = uvec3(0, 0, 0);
     let row = Thread::new_for_tests(uvec3(0, 1, 0), zero, zero);
-    crate::compute::Out::from_slice(&mut data).write_chunk(&row, Chunks::<1>::new(), 0, 1);
+    assert!(!crate::compute::Out::from_slice(&mut data).write_chunk(&row, Chunks::<1>::new(), 0, 1));
+    assert_eq!(data, [0]);
 }
 
 #[derive(Copy, Clone, Debug, crate::Varyings)]
@@ -565,10 +565,8 @@ fn pure_proc_macros_handle_all_forms() {
 
     // Non-flat integer varying (e.g. UVec2 / IVec3 / IVec4) must be refused by `layout_fields`.
     for ty in [ValueTy::UVec2, ValueTy::UVec3, ValueTy::IVec3, ValueTy::IVec4] {
-        let res = std::panic::catch_unwind(|| {
-            crate::layout_fields(["v"], [FieldKind::Value { ty, interp: Interp::Perspective }])
-        });
-        assert!(res.is_err(), "{ty:?} without Flat must panic");
+        let res = crate::layout_fields(["v"], [FieldKind::Value { ty, interp: Interp::Perspective }]);
+        assert!(res.is_err(), "{ty:?} without Flat must be rejected");
     }
 }
 
@@ -789,7 +787,7 @@ fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
     let mut buf = [0u32; 25];
     let grid = Grid::cover(buf.len() as u32, 16);
     let raw = RawOut::from_slice(&mut buf);
-    crate::cpu::dispatch_compute(grid, |t| tuple_1d_cs(t, raw));
+    crate::cpu::dispatch_compute(grid, |t| tuple_1d_cs(t, raw)).expect("valid grid");
     for (i, &val) in buf.iter().enumerate() {
         assert_eq!(val, (i as u32) * 3 + 1);
     }
@@ -801,7 +799,7 @@ fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
         crate::check_launch(&tuple_3d_cs::ENTRY, grid3d, buf3d.len()).expect("valid launch");
     assert_eq!(proof.output_len(), 32);
     let raw3d = RawOut::from_slice(&mut buf3d);
-    crate::cpu::dispatch_compute(grid3d, |t| tuple_3d_cs(t, raw3d));
+    crate::cpu::dispatch_compute(grid3d, |t| tuple_3d_cs(t, raw3d)).expect("valid grid");
     assert_eq!(buf3d[0], uvec3(0, 0, 0));
     assert_eq!(buf3d[31], uvec3(3, 3, 1));
 
@@ -827,14 +825,14 @@ fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
     let mut chunk_buf = [0u32; 16];
     let chunks = Chunks::<4>::new();
     let cgrid = Grid::new(uvec3(1, 1, 1), uvec3(4, 1, 1));
-    assert_eq!(chunks.required_len(cgrid), 16);
+    assert_eq!(chunks.required_len(cgrid), Some(16));
     {
         let out = crate::compute::Out::from_slice(&mut chunk_buf);
         crate::cpu::dispatch_compute(cgrid, |t| {
             for k in 0..4 {
                 out.write_chunk(&t, chunks, k, t.global().x * 10 + k as u32);
             }
-        });
+        }).expect("valid grid");
     }
     assert_eq!(chunk_buf, [0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]);
 
@@ -850,7 +848,7 @@ fn cpu_compute_dispatch_runs_gpu_kernel_and_checks_launches() {
                     assert!(out.write_tile(&t, tiles, lx, ly, 4, 4, tid));
                 }
             }
-        });
+        }).expect("valid grid");
     }
     assert_eq!(tile_buf, [1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]);
 }
@@ -873,11 +871,11 @@ fn phased_shared_memory_runs_workgroup_barrier_deterministically() {
             |t, r| {
                 // Phase 2 (SharedRead): after barrier, every thread safely reads its neighbor!
                 let lx = t.local().x as usize;
-                let left = if lx > 0 { r.read(lx - 1) } else { 0 };
+                let left = if lx > 0 { r.read(lx - 1).expect("left lane") } else { 0 };
                 let right = r.try_read(lx + 1).unwrap_or(0);
-                out.write(t, left + r.read(lx) + right);
+                out.write(t, left + r.read(lx).expect("own lane") + right);
             },
-        );
+        ).expect("valid phased grid");
     }
     assert_eq!(output, [3, 6, 9, 12, 15, 18, 21, 15]);
 
@@ -886,11 +884,11 @@ fn phased_shared_memory_runs_workgroup_barrier_deterministically() {
     let w1 = shared.begin_write();
     w1.write_own(&t0, 42);
     let r1 = w1.barrier();
-    assert_eq!(r1.read(0), 42);
+    assert_eq!(r1.read(0), Some(42));
     let w2 = r1.barrier();
     w2.write_own(&t0, 99);
     let r2 = w2.barrier();
-    assert_eq!(r2.read(0), 99);
+    assert_eq!(r2.read(0), Some(99));
 }
 
 #[test]
@@ -902,8 +900,8 @@ fn cpu_texture2d_and_sampler_filtering_and_mips() {
     let white = vec4(1.0, 1.0, 1.0, 1.0);
     let mip1 = vec4(0.5, 0.5, 0.5, 1.0);
     let texels = [red, green, blue, white, mip1];
-    assert_eq!(crate::mip_chain_texels(2, 2, 2), 5);
-    let tex = Texture2d::from_rgba32f_mips(2, 2, 2, &texels);
+    assert_eq!(crate::mip_chain_texels(2, 2, 2), Some(5));
+    let tex = Texture2d::from_rgba32f_mips(2, 2, 2, &texels).expect("mip chain");
 
     // Unfiltered load + out-of-bounds zero
     assert_eq!(tex.load(ivec2(0, 0), 0), red);
@@ -1425,7 +1423,7 @@ fn check_launch_covered_supports_tail_guarded_non_multiple_lengths() {
             } else {
                 skipped += 1;
             }
-        });
+        }).expect("valid grid");
     }
     assert_eq!(written, 25);
     assert_eq!(skipped, 39);
@@ -1501,11 +1499,11 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     let mut dst = [0.0f32; 5];
     let grid = Grid::cover(dst.len() as u32, 64);
     let raw = RawOut::from_slice(&mut dst);
-    crate::cpu::dispatch_compute(grid, |t| scale_ir_cs(t, &src, raw));
+    crate::cpu::dispatch_compute(grid, |t| scale_ir_cs(t, &src, raw)).expect("valid grid");
     assert_eq!(dst, [3.0, 6.0, -5.0, 9.0, 11.0]);
     let mut groups = [u32::MAX; 64];
     let raw_groups = RawOut::from_slice(&mut groups);
-    crate::cpu::dispatch_compute(Grid::cover_2d(8, 8, uvec2(8, 8)), |t| barrier_ir_cs(t, raw_groups));
+    crate::cpu::dispatch_compute(Grid::cover_2d(8, 8, uvec2(8, 8)), |t| barrier_ir_cs(t, raw_groups)).expect("valid grid");
     assert_eq!(groups, [0; 64]);
 
     // 2. Verify `IR_BODY` was auto-generated for both `(threads = 64, ir)` and `(ir, threads = (8, 8))`.
@@ -2222,7 +2220,7 @@ fn pure_rust_hardware_rt_and_texture_write_kernel_cpu_and_msl() {
     let tris = [Triangle::new(vec3(-2.0, -2.0, 0.0), vec3(2.0, -2.0, 0.0), vec3(0.0, 2.0, 0.0))];
     let tlas = Tlas::from_triangles(&tris);
     let mut pixels = [Vec4::splat(0.0); 4];
-    let tex = Texture2dWrite::from_rgba32f_mut(2, 2, &mut pixels);
+    let tex = Texture2dWrite::from_rgba32f_mut(2, 2, &mut pixels).expect("output texture");
     let t = Thread::new_for_tests(uvec3(1, 0, 0), uvec3(1, 0, 0), uvec3(0, 0, 0));
     rt_tex_ir_cs(t, &tlas, &tex);
     drop(tex);
@@ -2700,14 +2698,14 @@ fn dex_index_set_dps_out_and_dispatch_indexed_e2e() {
         RangeIx::<4>::new(2).unwrap(),
         ProdIx::new(RangeIx::<2>::new(1).unwrap(), RangeIx::<3>::new(2).unwrap()),
     );
-    assert_eq!(*view.get(probe), 212);
-    assert_eq!(view.get_copy(probe), 212);
+    assert_eq!(view.get(probe), Some(&212));
+    assert_eq!(view.get_copy(probe), Some(212));
 
     // 4. `dispatch_indexed_ix` chains directly into a typed IxSlice.
     let mut doubled = [0u32; 24];
     let dps2 = DpsOut::<Space, u32>::new(&mut doubled).expect("DpsOut 2 fits");
-    let doubled_view = dispatch_indexed_ix(dps2, |ix| view.get_copy(ix) * 2);
-    assert_eq!(doubled_view.get_copy(probe), 424);
+    let doubled_view = dispatch_indexed_ix(dps2, |ix| view.get_copy(ix).expect("valid index") * 2);
+    assert_eq!(doubled_view.get_copy(probe), Some(424));
 }
 
 #[test]
@@ -3231,6 +3229,8 @@ fn symbolic_primals_keep_ieee_operations_and_special_literal_bits() {
     use core::fmt::Write;
     let mut arena = DiffArena::new();
     let zero = arena.lit_f32(0.0).unwrap();
+    let splat = arena.construct(IrTy::Vec2, &[zero]).unwrap();
+    assert!(arena.field(splat, "z").is_err());
     let neg = arena.neg(zero).unwrap();
     let pair = arena.construct(IrTy::Vec2, &[zero, neg]).unwrap();
     let y = arena.field(pair, "y").unwrap();

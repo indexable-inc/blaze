@@ -44,7 +44,9 @@ pub enum ViewError {
     Invalid { table: Table, row: u32, what: &'static str },
 }
 
-/// A checked declaration record.
+/// A checked declaration record. Row accessors return empty slices for
+/// out-of-range spans supplied by callers. [`DeclsView::open`] rejects those
+/// spans in the record itself before handing out a view.
 #[derive(Clone, Copy)]
 pub struct DeclsView<'b> {
     pub name_bytes: &'b [u8],
@@ -69,9 +71,9 @@ pub struct DeclsView<'b> {
     pub abi: AbiRow,
 }
 
-fn range(start: u32, len: u32, of: usize) -> Option<core::ops::Range<usize>> {
-    let end = at(start).checked_add(at(len))?;
-    (end <= of).then_some(at(start)..end)
+fn rows<T>(column: &[T], start: u32, len: u32) -> Option<&[T]> {
+    let start = at(start);
+    column.get(start..start.checked_add(at(len))?)
 }
 
 impl<'b> DeclsView<'b> {
@@ -104,45 +106,47 @@ impl<'b> DeclsView<'b> {
         Ok(view)
     }
 
-    /// The text of name `name` (a checked index, or a panic: every index in a checked view is).
+    /// A name in this record. An invalid index yields the empty string, which
+    /// cannot be a C identifier. Use `opt_name` to distinguish missing names.
     pub fn name(&self, name: u32) -> &'b str {
-        let k = at(name);
-        let start = if k == 0 { 0 } else { at(self.name_ends[k - 1]) };
-        core::str::from_utf8(&self.name_bytes[start..at(self.name_ends[k])]).expect("checked by open")
+        self.opt_name(name).unwrap_or("")
     }
 
-    /// `name`'s text, `None` for [`NONE`].
+    /// The spelling, or `None` for [`NONE`], foreign indices or malformed text.
     pub fn opt_name(&self, name: u32) -> Option<&'b str> {
-        (name != NONE).then(|| self.name(name))
+        if name == NONE {
+            return None;
+        }
+        crate::model::name_text(self.name_bytes, self.name_ends, name)
     }
 
     pub fn fields_of(&self, record: &RecordRow) -> &'b [FieldRow] {
-        &self.fields[at(record.fields_start)..at(record.fields_start) + at(record.fields_len)]
+        rows(self.fields, record.fields_start, record.fields_len).unwrap_or(&[])
     }
 
     pub fn units_of(&self, record: &RecordRow) -> &'b [UnitRow] {
-        &self.units[at(record.units_start)..at(record.units_start) + at(record.units_len)]
+        rows(self.units, record.units_start, record.units_len).unwrap_or(&[])
     }
 
     pub fn bases_of(&self, record: &RecordRow) -> &'b [BaseRow] {
-        &self.bases[at(record.bases_start)..at(record.bases_start) + at(record.bases_len)]
+        rows(self.bases, record.bases_start, record.bases_len).unwrap_or(&[])
     }
 
     pub fn consts_of(&self, decl: &EnumRow) -> &'b [ConstRow] {
-        &self.consts[at(decl.consts_start)..at(decl.consts_start) + at(decl.consts_len)]
+        rows(self.consts, decl.consts_start, decl.consts_len).unwrap_or(&[])
     }
 
     /// A function type's parameter types.
     pub fn params_of(&self, ty: &TypeRow) -> &'b [u32] {
-        &self.type_lists[at(ty.b)..at(ty.b) + at(ty.c)]
+        rows(self.type_lists, ty.b, ty.c).unwrap_or(&[])
     }
 
     pub fn param_names(&self, f: &FnRow) -> &'b [u32] {
-        &self.name_lists[at(f.params_start)..at(f.params_start) + at(f.params_len)]
+        rows(self.name_lists, f.params_start, f.params_len).unwrap_or(&[])
     }
 
     pub fn string_of(&self, m: &MacroRow) -> &'b [u8] {
-        &self.strings[at(m.str_start)..at(m.str_start) + at(m.str_len)]
+        rows(self.strings, m.str_start, m.str_len).unwrap_or(&[])
     }
 
     fn check(&self) -> Result<(), ViewError> {
@@ -156,10 +160,8 @@ impl<'b> DeclsView<'b> {
         let mut last: Option<&[u8]> = None;
         for (k, end) in self.name_ends.iter().enumerate() {
             let end = at(*end);
-            if end < start || end > self.name_bytes.len() {
-                return Err(bad(Table::Names, k, "an end outside the bytes or before the start"));
-            }
-            let bytes = &self.name_bytes[start..end];
+            let bytes = self.name_bytes.get(start..end)
+                .ok_or_else(|| bad(Table::Names, k, "an end outside the bytes or before the start"))?;
             let text = core::str::from_utf8(bytes).map_err(|_| bad(Table::Names, k, "not UTF-8"))?;
             if !is_c_identifier(text) {
                 return Err(bad(Table::Names, k, "not a C identifier"));
@@ -182,7 +184,7 @@ impl<'b> DeclsView<'b> {
             if crate::place::Root::from_byte(row.root).is_none() || row.pad != [0; 3] {
                 return Err(bad(Table::Headers, k, "a root byte no root has, or padding not zero"));
             }
-            if k > 0 && self.headers[k - 1] >= *row {
+            if k.checked_sub(1).and_then(|i| self.headers.get(i)).is_some_and(|prev| prev >= row) {
                 return Err(bad(Table::Headers, k, "headers out of order or repeated"));
             }
         }
@@ -205,7 +207,8 @@ impl<'b> DeclsView<'b> {
                 tag::FUNCTION => {
                     earlier(row.a)
                         && Conv::from_byte(row.extra).is_some()
-                        && range(row.b, row.c, self.type_lists.len()).is_some_and(|r| self.type_lists[r].iter().all(|p| earlier(*p)))
+                        && rows(self.type_lists, row.b, row.c)
+                            .is_some_and(|params| params.iter().all(|p| earlier(*p)))
                 }
                 tag::RECORD => at(row.a) < self.records.len(),
                 tag::ENUM => at(row.a) < self.enums.len(),
@@ -219,9 +222,9 @@ impl<'b> DeclsView<'b> {
         }
         let ty = |t: u32| at(t) < types;
         for (k, row) in self.records.iter().enumerate() {
-            let fields = range(row.fields_start, row.fields_len, self.fields.len());
-            let units = range(row.units_start, row.units_len, self.units.len());
-            let bases = range(row.bases_start, row.bases_len, self.bases.len());
+            let fields = rows(self.fields, row.fields_start, row.fields_len);
+            let units = rows(self.units, row.units_start, row.units_len);
+            let bases = rows(self.bases, row.bases_start, row.bases_len);
             let (Some(fields), Some(units), Some(bases)) = (fields, units, bases) else {
                 return Err(bad(Table::Records, k, "fields, units or bases out of range"));
             };
@@ -234,31 +237,31 @@ impl<'b> DeclsView<'b> {
             {
                 return Err(bad(Table::Records, k, "a name, namespace, header or byte out of range"));
             }
-            for j in units.clone() {
-                let unit = self.units[j];
+            for (j, unit) in units.iter().enumerate() {
                 if u64::from(unit.offset) + u64::from(unit.size) > row.size {
-                    return Err(bad(Table::Units, j, "a storage unit past the record"));
+                    return Err(bad(Table::Units, at(row.units_start) + j, "a storage unit past the record"));
                 }
             }
-            for (j, field) in self.fields[fields.clone()].iter().enumerate() {
+            for (j, field) in fields.iter().enumerate() {
                 let unit_ok = match field.bitfield {
                     0 => field.unit == NONE && field.width == 0,
-                    1 => units.contains(&at(field.unit))
-                        && self.units[at(field.unit)].contains(field.offset_bits, field.width, field.name != NONE),
+                    1 => field.unit.checked_sub(row.units_start)
+                        .and_then(|index| units.get(at(index)))
+                        .is_some_and(|u| u.contains(field.offset_bits, field.width, field.name != NONE)),
                     _ => false,
                 };
                 if !opt_name(field.name) || !ty(field.ty) || !unit_ok {
-                    return Err(bad(Table::Fields, fields.start + j, "a name, type or unit out of range"));
+                    return Err(bad(Table::Fields, at(row.fields_start) + j, "a name, type or unit out of range"));
                 }
             }
-            for (j, base) in self.bases[bases.clone()].iter().enumerate() {
+            for (j, base) in bases.iter().enumerate() {
                 if at(base.record) >= self.records.len() || base.flags > 1 {
-                    return Err(bad(Table::Bases, bases.start + j, "a base out of range"));
+                    return Err(bad(Table::Bases, at(row.bases_start) + j, "a base out of range"));
                 }
             }
         }
         for (k, row) in self.enums.iter().enumerate() {
-            let Some(consts) = range(row.consts_start, row.consts_len, self.consts.len()) else {
+            let Some(consts) = rows(self.consts, row.consts_start, row.consts_len) else {
                 return Err(bad(Table::Enums, k, "constants out of range"));
             };
             if !opt_name(row.name) || !ns(row.ns) || !header(row.header)
@@ -272,14 +275,14 @@ impl<'b> DeclsView<'b> {
             if row.underlying != NONE {
                 let base = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(row.underlying))
                     .map_err(|_| bad(Table::Enums, k, "invalid enum base typedef"))?;
-                if base.kind != tag::INT || self.consts[consts].iter().any(|c| !name(c.name) || !base.fits_enumerator(c.value)) {
+                if base.kind != tag::INT || consts.iter().any(|c| !name(c.name) || !base.fits_enumerator(c.value)) {
                     return Err(bad(Table::Enums, k, "invalid enum base, constant name or value"));
                 }
             }
         }
         for (k, row) in self.fns.iter().enumerate() {
-            let params = range(row.params_start, row.params_len, self.name_lists.len());
-            let ok = params.is_some_and(|r| self.name_lists[r].iter().all(|n| opt_name(*n)))
+            let params = rows(self.name_lists, row.params_start, row.params_len);
+            let ok = params.is_some_and(|names| names.iter().all(|n| opt_name(*n)))
                 && name(row.name)
                 && name(row.symbol)
                 && ns(row.ns)
@@ -328,7 +331,8 @@ impl<'b> DeclsView<'b> {
             let refs_ok = match row.kind {
                 value::INT | value::FLOAT | value::STR => row.var == NONE && row.deref == 0,
                 value::SLOT => var(row.var) && row.deref <= 1 && row.str_len == 0,
-                value::ADDRESS_OF => var(row.var) && row.ty == self.vars[at(row.var)].ty && row.deref == 0 && row.value == 0 && row.str_len == 0,
+                value::ADDRESS_OF => self.vars.get(at(row.var)).is_some_and(|v| row.ty == v.ty)
+                    && row.deref == 0 && row.value == 0 && row.str_len == 0,
                 _ => false,
             };
             let ok = name(row.name)
@@ -337,7 +341,7 @@ impl<'b> DeclsView<'b> {
                 && row.kind <= value::LAST
                 && refs_ok
                 && row.pad == [0; 6]
-                && range(row.str_start, row.str_len, self.strings.len()).is_some();
+                && rows(self.strings, row.str_start, row.str_len).is_some();
             if !ok {
                 return Err(bad(Table::Macros, k, "a name, type, kind or string out of range"));
             }

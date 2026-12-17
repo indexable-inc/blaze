@@ -10,7 +10,9 @@
 use core::fmt::Write as _;
 use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span, TokenStream, TokenTree};
 
-/// Tiny fixed-capacity stack string buffer (avoids `std::string::String` for ratchet compliance).
+type IrResult<T> = Result<T, &'static str>;
+
+/// Bounded UTF-8 scratch space. A failed write invalidates the whole expansion.
 struct SmallStr<const N: usize> {
     buf: [u8; N],
     len: usize,
@@ -21,61 +23,59 @@ impl<const N: usize> SmallStr<N> {
         Self { buf: [0; N], len: 0 }
     }
 
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).expect("GPU IR text must remain UTF-8")
-    }
-
-    fn push_str(&mut self, s: &str) {
-        assert!(s.len() <= N - self.len, "GPU IR text exceeds {N} bytes");
-        let end = self.len + s.len();
-        self.buf[self.len..end].copy_from_slice(s.as_bytes());
-        self.len = end;
+    fn as_str(&self) -> IrResult<&str> {
+        let bytes = self.buf.get(..self.len).ok_or("invalid GPU IR text length")?;
+        core::str::from_utf8(bytes).map_err(|_| "invalid GPU IR text")
     }
 }
 
 impl<const N: usize> core::fmt::Write for SmallStr<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.push_str(s);
+        let end = self.len.checked_add(s.len()).ok_or(core::fmt::Error)?;
+        let dest = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dest.copy_from_slice(s.as_bytes());
+        self.len = end;
         Ok(())
     }
 }
 
-/// A full parser buffer must never discard part of the shader.
-#[inline(always)]
-fn put<T>(slots: &mut [Option<T>], index: usize, value: T, limit: &str) {
-    let slot = slots.get_mut(index).expect(limit);
+fn put<T>(slots: &mut [Option<T>], index: usize, value: T, limit: &'static str) -> IrResult<()> {
+    let slot = slots.get_mut(index).ok_or(limit)?;
     *slot = Some(value);
+    Ok(())
 }
 
-fn take<T>(slots: &mut [Option<T>], index: usize) -> T {
-    slots.get_mut(index).and_then(Option::take).expect("missing GPU IR operand or argument")
+fn take<T>(slots: &mut [Option<T>], index: usize) -> IrResult<T> {
+    slots.get_mut(index).and_then(Option::take).ok_or("missing GPU IR operand or argument")
 }
 
-/// Fixed-capacity token buffer avoiding `Vec<TokenTree>`.
+fn parent_frame<'a, T>(stack: &'a mut [Option<T>], top: &mut usize) -> IrResult<&'a mut T> {
+    *top = (*top).checked_sub(1).ok_or("missing GPU IR parent frame")?;
+    stack.get_mut(*top).and_then(Option::as_mut).ok_or("missing GPU IR parent frame")
+}
+
+/// Keep the token limit, but don't reserve 8192 token slots on the macro
+/// thread's stack for each of twelve possible nested blocks.
 struct TokBuf<const N: usize> {
-    items: [Option<TokenTree>; N],
+    items: Vec<TokenTree>,
     len: usize,
 }
 
 impl<const N: usize> TokBuf<N> {
-    const fn new() -> Self {
-        Self { items: [const { None }; N], len: 0 }
-    }
-
-    fn from_stream(ts: TokenStream) -> Self {
-        let mut b = Self::new();
+    fn from_stream(ts: TokenStream) -> IrResult<Self> {
+        let mut items = Vec::new();
         for tt in ts {
-            put(&mut b.items, b.len, tt, "GPU IR token limit exceeded");
-            b.len += 1;
+            if items.len() == N {
+                return Err("GPU IR token limit exceeded");
+            }
+            items.try_reserve(1).map_err(|_| "cannot allocate GPU IR tokens")?;
+            items.push(tt);
         }
-        b
+        Ok(Self { len: items.len(), items })
     }
 
     fn get(&self, idx: usize) -> Option<&TokenTree> {
-        if idx >= self.len {
-            return None;
-        }
-        self.items.get(idx)?.as_ref()
+        self.items.get(idx)
     }
 }
 
@@ -123,9 +123,9 @@ fn is_id(tt: Option<&TokenTree>, name: &str) -> bool {
 }
 
 fn id_eq(id: &Ident, name: &str) -> bool {
+    // Only compare against fixed short keywords here.
     let mut tmp = SmallStr::<64>::new();
-    let _ = write!(tmp, "{id}");
-    tmp.as_str() == name
+    write!(tmp, "{id}").is_ok() && tmp.as_str() == Ok(name)
 }
 
 fn is_p(tt: Option<&TokenTree>, ch: char) -> bool {
@@ -168,15 +168,11 @@ fn map_ir_ty(name: &str, span: Span) -> TokenStream {
     ts
 }
 
-fn compile_error_ts(msg: &str, span: Span) -> TokenStream {
-    let mut out = TokenStream::new();
-    p_path(&mut out, &["core", "compile_error"], span);
-    p_punct(&mut out, '!', Spacing::Alone, span);
-    let mut inner = TokenStream::new();
-    p_str(&mut inner, msg, span);
-    p_group(&mut out, Delimiter::Parenthesis, inner, span);
-    p_punct(&mut out, ';', Spacing::Alone, span);
-    out
+fn emit(result: IrResult<TokenStream>, span: Span) -> TokenStream {
+    match result {
+        Ok(tokens) => tokens,
+        Err(message) => super::Error::new(span, message).into_tokens(),
+    }
 }
 
 /// Iteratively lower a field type slice (supporting plain types, paths, and nested `[T; N]`
@@ -184,26 +180,22 @@ fn compile_error_ts(msg: &str, span: Span) -> TokenStream {
 fn lower_field_ir_ty(
     ty: TokenStream,
     span: Span,
-) -> Result<TokenStream, SmallStr<128>> {
-    let mut cur = TokBuf::<64>::from_stream(ty);
+) -> IrResult<TokenStream> {
+    let mut cur = TokBuf::<64>::from_stream(ty)?;
     let mut arr_lens: [Option<TokenStream>; 8] = [const { None }; 8];
     let mut depth: usize = 0;
 
     loop {
         if cur.len == 0 {
-            let mut e = SmallStr::<128>::new();
-            e.push_str("missing field type");
-            return Err(e);
+            return Err("missing field type");
         }
         if cur.len == 1 {
             if let Some(TokenTree::Group(g)) = cur.get(0) {
                 if g.delimiter() == Delimiter::Bracket {
                     if depth >= 8 {
-                        let mut e = SmallStr::<128>::new();
-                        e.push_str("fixed array nesting exceeds max depth 8");
-                        return Err(e);
+                        return Err("fixed array nesting exceeds max depth 8");
                     }
-                    let inner = TokBuf::<64>::from_stream(g.stream());
+                    let inner = TokBuf::<64>::from_stream(g.stream())?;
                     let mut semi_pos: Option<usize> = None;
                     let mut k = 0usize;
                     while k < inner.len {
@@ -214,16 +206,14 @@ fn lower_field_ir_ty(
                         k += 1;
                     }
                     let Some(semi) = semi_pos else {
-                        let mut e = SmallStr::<128>::new();
-                        e.push_str("expected fixed-size array `[T; N]` (missing `; N`)");
-                        return Err(e);
+                        return Err("expected fixed-size array `[T; N]` (missing `; N`)");
                     };
                     if semi == 0 || semi + 1 >= inner.len {
-                        let mut e = SmallStr::<128>::new();
-                        e.push_str("expected fixed-size array `[T; N]` with element type and length");
-                        return Err(e);
+                        return Err("expected fixed-size array `[T; N]` with element type and length");
                     }
-                    arr_lens[depth] = parse_array_len_u32_ts(&inner, semi + 1, inner.len, span);
+                    let len = parse_array_len_u32_ts(&inner, semi + 1, inner.len, span)
+                        .ok_or("invalid array length")?;
+                    put(&mut arr_lens, depth, len, "fixed array nesting exceeds max depth 8")?;
                     depth += 1;
                     let mut elem_stream = TokenStream::new();
                     let mut m = 0usize;
@@ -233,12 +223,10 @@ fn lower_field_ir_ty(
                         }
                         m += 1;
                     }
-                    cur = TokBuf::<64>::from_stream(elem_stream);
+                    cur = TokBuf::<64>::from_stream(elem_stream)?;
                     continue;
                 }
-                let mut e = SmallStr::<128>::new();
-                e.push_str("unsupported grouped field type in ShaderStruct (expected scalar, vector, matrix, struct, or `[T; N]`)");
-                return Err(e);
+                return Err("unsupported grouped field type in ShaderStruct (expected scalar, vector, matrix, struct, or `[T; N]`)");
             }
         }
 
@@ -249,36 +237,31 @@ fn lower_field_ir_ty(
             match cur.get(k) {
                 Some(TokenTree::Ident(tid)) => {
                     ty_str = SmallStr::new();
-                    let _ = write!(ty_str, "{tid}");
+                    write!(ty_str, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
                 }
                 Some(TokenTree::Punct(p)) if p.as_char() == ':' => {}
                 Some(TokenTree::Group(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => {
-                    let mut e = SmallStr::<128>::new();
-                    e.push_str("unsupported field type syntax in ShaderStruct (expected scalar, vector, matrix, struct, or `[T; N]`)");
-                    return Err(e);
+                    return Err("unsupported field type syntax in ShaderStruct (expected scalar, vector, matrix, struct, or `[T; N]`)");
                 }
             }
             k += 1;
         }
-        if ty_str.as_str().is_empty() {
-            let mut e = SmallStr::<128>::new();
-            e.push_str("missing type identifier in ShaderStruct field");
-            return Err(e);
+        if ty_str.as_str()?.is_empty() {
+            return Err("missing type identifier in ShaderStruct field");
         }
 
-        let mut ty_ts = map_ir_ty(ty_str.as_str(), span);
+        let mut ty_ts = map_ir_ty(ty_str.as_str()?, span);
         while depth > 0 {
             depth -= 1;
-            if let Some(len_ts) = arr_lens.get_mut(depth).and_then(Option::take) {
-                let mut wrapped = TokenStream::new();
-                p_path(&mut wrapped, &["gpu", "emit", "IrTy", "Array"], span);
-                let mut args = TokenStream::new();
-                p_ref(&mut args, ty_ts, span);
-                p_punct(&mut args, ',', Spacing::Alone, span);
-                args.extend(len_ts);
-                p_group(&mut wrapped, Delimiter::Parenthesis, args, span);
-                ty_ts = wrapped;
-            }
+            let len_ts = take(&mut arr_lens, depth)?;
+            let mut wrapped = TokenStream::new();
+            p_path(&mut wrapped, &["gpu", "emit", "IrTy", "Array"], span);
+            let mut args = TokenStream::new();
+            p_ref(&mut args, ty_ts, span);
+            p_punct(&mut args, ',', Spacing::Alone, span);
+            args.extend(len_ts);
+            p_group(&mut wrapped, Delimiter::Parenthesis, args, span);
+            ty_ts = wrapped;
         }
         return Ok(ty_ts);
     }
@@ -286,47 +269,42 @@ fn lower_field_ir_ty(
 
 /// Emit `impl Name { pub const IR: ::gpu::emit::IrStruct = ...; }` for `#[derive(gpu::ShaderStruct)]`.
 pub(crate) fn expand_shader_struct(input: TokenStream) -> TokenStream {
-    let parsed = match super::parse_derive_input(input, "ShaderStruct") {
-        Ok(parsed) => parsed,
-        Err(error) => return error.into_tokens(),
-    };
+    match super::parse_derive_input(input, "ShaderStruct").and_then(shader_struct) {
+        Ok(tokens) => tokens,
+        Err(error) => error.into_tokens(),
+    }
+}
+
+fn shader_struct(parsed: super::ParsedStruct) -> Result<TokenStream, super::Error> {
     let name_id = parsed.name;
     let span = name_id.span();
+    let error = |message: &str| super::Error::new(span, message);
     let mut name_str = SmallStr::<64>::new();
-    let _ = write!(name_str, "{name_id}");
+    write!(name_str, "{name_id}").map_err(|_| error("GPU IR text limit exceeded"))?;
     if parsed.generic_span.is_some() || !super::supported_repr(&parsed.attrs, false) {
-        return compile_error_ts("#[derive(gpu::ShaderStruct)] requires a non-generic #[repr(C)] struct", span);
+        return Err(error("#[derive(gpu::ShaderStruct)] requires a non-generic #[repr(C)] struct"));
     }
     let super::StructFields::Named(fields) = parsed.fields else {
-        return compile_error_ts("#[derive(gpu::ShaderStruct)] requires a struct with named fields", span);
+        return Err(error("#[derive(gpu::ShaderStruct)] requires a struct with named fields"));
     };
 
     let mut fields_arr = TokenStream::new();
     for field in fields {
         let Some(fname) = field.ident else {
-            return compile_error_ts("missing ShaderStruct field name", span);
+            return Err(error("missing ShaderStruct field name"));
         };
+        let field_error = |reason: &str| super::Error::new(
+            fname.span(),
+            format!("#[derive(gpu::ShaderStruct)] {name_id}::{fname}: {reason}"),
+        );
         let mut fn_str = SmallStr::<64>::new();
-        let _ = write!(fn_str, "{fname}");
-        let ty_ts = match lower_field_ir_ty(field.ty.into_iter().collect(), fname.span()) {
-            Ok(ts) => ts,
-            Err(reason) => {
-                let mut msg = SmallStr::<1024>::new();
-                let _ = write!(
-                    msg,
-                    "#[derive(gpu::ShaderStruct)] {}::{}: {}",
-                    name_str.as_str(),
-                    fn_str.as_str(),
-                    reason.as_str()
-                );
-                return compile_error_ts(msg.as_str(), fname.span());
-            }
-        };
+        write!(fn_str, "{fname}").map_err(|_| field_error("GPU IR text limit exceeded"))?;
+        let ty_ts = lower_field_ir_ty(field.ty.into_iter().collect(), fname.span()).map_err(field_error)?;
         p_path(&mut fields_arr, &["gpu", "emit", "IrField"], fname.span());
         let mut body = TokenStream::new();
         p_ident(&mut body, "name", fname.span());
         p_punct(&mut body, ':', Spacing::Alone, fname.span());
-        p_str(&mut body, fn_str.as_str(), fname.span());
+        p_str(&mut body, fn_str.as_str().map_err(field_error)?, fname.span());
         p_punct(&mut body, ',', Spacing::Alone, fname.span());
         p_ident(&mut body, "ty", fname.span());
         p_punct(&mut body, ':', Spacing::Alone, fname.span());
@@ -349,7 +327,7 @@ pub(crate) fn expand_shader_struct(input: TokenStream) -> TokenStream {
     let mut st = TokenStream::new();
     p_ident(&mut st, "name", span);
     p_punct(&mut st, ':', Spacing::Alone, span);
-    p_str(&mut st, name_str.as_str(), span);
+    p_str(&mut st, name_str.as_str().map_err(error)?, span);
     p_punct(&mut st, ',', Spacing::Alone, span);
     p_ident(&mut st, "fields", span);
     p_punct(&mut st, ':', Spacing::Alone, span);
@@ -358,7 +336,7 @@ pub(crate) fn expand_shader_struct(input: TokenStream) -> TokenStream {
     p_group(&mut impl_body, Delimiter::Brace, st, span);
     p_punct(&mut impl_body, ';', Spacing::Alone, span);
     p_group(&mut out, Delimiter::Brace, impl_body, span);
-    out
+    Ok(out)
 }
 
 /// Emit `pub const IR_BODY: &'static [::gpu::emit::IrStmt<'static>] = &[...];` for an entry body.
@@ -366,16 +344,16 @@ pub(crate) fn emit_ir_body_const(
     body_stream: TokenStream,
     vertex_fn_name: Option<&str>,
     span: Span,
-) -> TokenStream {
+) -> IrResult<TokenStream> {
     let mut vs_out = SmallStr::<80>::new();
     let vs_ref = match vertex_fn_name {
         Some(n) => {
-            let _ = write!(vs_out, "{n}_out");
-            Some(vs_out.as_str())
+            write!(vs_out, "{n}_out").map_err(|_| "GPU IR text limit exceeded")?;
+            Some(vs_out.as_str()?)
         }
         None => None,
     };
-    let lowered = lower_block(body_stream, vs_ref, true, span);
+    let lowered = lower_block(body_stream, vs_ref, true, span)?;
     let mut out = TokenStream::new();
     p_ident(&mut out, "pub", span);
     p_ident(&mut out, "const", span);
@@ -395,48 +373,54 @@ pub(crate) fn emit_ir_body_const(
     p_punct(&mut out, '&', Spacing::Alone, span);
     p_group(&mut out, Delimiter::Bracket, lowered, span);
     p_punct(&mut out, ';', Spacing::Alone, span);
-    out
+    Ok(out)
 }
 
 /// Emit `#[gpu::helper]` companion module `pub mod <name> { pub const IR: ::gpu::emit::IrFn<'static> = ...; }`.
 pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
+    let span = item.clone().into_iter().next().map_or_else(Span::call_site, |tt| tt.span());
+    emit(helper(item), span)
+}
+
+fn helper(item: TokenStream) -> IrResult<TokenStream> {
     let mut out = TokenStream::new();
-    let toks = TokBuf::<512>::from_stream(item);
+    let toks = TokBuf::<512>::from_stream(item)?;
     // Re-emit original function verbatim AND find fn name, params, ret, body.
-    let mut fn_pos = 0usize;
+    let mut fn_pos = None;
     let mut i = 0usize;
     while i < toks.len {
         if let Some(tt) = toks.get(i) {
             out.extend([tt.clone()]);
-            if is_id(Some(tt), "fn") && fn_pos == 0 {
-                fn_pos = i;
+            if is_id(Some(tt), "fn") && fn_pos.is_none() {
+                fn_pos = Some(i);
             }
         }
         i += 1;
     }
 
+    let fn_pos = fn_pos.ok_or("#[gpu::helper] expects a function")?;
     let Some(TokenTree::Ident(name_id)) = toks.get(fn_pos + 1) else {
-        return out;
+        return Err("expected GPU helper function name");
     };
     let span = name_id.span();
     let mut fn_name = SmallStr::<64>::new();
-    let _ = write!(fn_name, "{name_id}");
+    write!(fn_name, "{name_id}").map_err(|_| "GPU IR text limit exceeded")?;
 
     let mut params_ts = TokenStream::new();
     if let Some(TokenTree::Group(pg)) = toks.get(fn_pos + 2) {
-        let ptoks = TokBuf::<128>::from_stream(pg.stream());
+        let ptoks = TokBuf::<128>::from_stream(pg.stream())?;
         let mut k = 0usize;
         while k < ptoks.len {
             if let Some(TokenTree::Ident(pid)) = ptoks.get(k) {
                 if is_p(ptoks.get(k + 1), ':') {
                     let mut pname = SmallStr::<64>::new();
-                    let _ = write!(pname, "{pid}");
+                    write!(pname, "{pid}").map_err(|_| "GPU IR text limit exceeded")?;
                     let mut ty_name = SmallStr::<64>::new();
                     let mut j = k + 2;
                     while j < ptoks.len && !is_p(ptoks.get(j), ',') {
                         if let Some(TokenTree::Ident(tid)) = ptoks.get(j) {
                             ty_name = SmallStr::new();
-                            let _ = write!(ty_name, "{tid}");
+                            write!(ty_name, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
                         }
                         j += 1;
                     }
@@ -444,11 +428,11 @@ pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
                     let mut pbody = TokenStream::new();
                     p_ident(&mut pbody, "name", pid.span());
                     p_punct(&mut pbody, ':', Spacing::Alone, pid.span());
-                    p_str(&mut pbody, pname.as_str(), pid.span());
+                    p_str(&mut pbody, pname.as_str()?, pid.span());
                     p_punct(&mut pbody, ',', Spacing::Alone, pid.span());
                     p_ident(&mut pbody, "ty", pid.span());
                     p_punct(&mut pbody, ':', Spacing::Alone, pid.span());
-                    pbody.extend(map_ir_ty(ty_name.as_str(), pid.span()));
+                    pbody.extend(map_ir_ty(ty_name.as_str()?, pid.span()));
                     p_group(&mut params_ts, Delimiter::Brace, pbody, pid.span());
                     p_punct(&mut params_ts, ',', Spacing::Alone, pid.span());
                     k = j + 1;
@@ -471,16 +455,16 @@ pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
         }
         if let Some(TokenTree::Ident(tid)) = toks.get(k) {
             ret_ty = SmallStr::new();
-            let _ = write!(ret_ty, "{tid}");
+            write!(ret_ty, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
         }
         k += 1;
     }
 
-    let lowered = lower_block(body_stream, None, true, span);
+    let lowered = lower_block(body_stream, None, true, span)?;
 
     p_ident(&mut out, "pub", span);
     p_ident(&mut out, "mod", span);
-    p_ident(&mut out, fn_name.as_str(), span);
+    out.extend([TokenTree::Ident(name_id.clone())]);
 
     let mut mbody = TokenStream::new();
     p_ident(&mut mbody, "pub", span);
@@ -497,7 +481,7 @@ pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
     let mut fbody = TokenStream::new();
     p_ident(&mut fbody, "name", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
-    p_str(&mut fbody, fn_name.as_str(), span);
+    p_str(&mut fbody, fn_name.as_str()?, span);
     p_punct(&mut fbody, ',', Spacing::Alone, span);
     p_ident(&mut fbody, "params", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
@@ -506,7 +490,7 @@ pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
     p_punct(&mut fbody, ',', Spacing::Alone, span);
     p_ident(&mut fbody, "ret", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
-    fbody.extend(map_ir_ty(ret_ty.as_str(), span));
+    fbody.extend(map_ir_ty(ret_ty.as_str()?, span));
     p_punct(&mut fbody, ',', Spacing::Alone, span);
     p_ident(&mut fbody, "body", span);
     p_punct(&mut fbody, ':', Spacing::Alone, span);
@@ -516,7 +500,7 @@ pub(crate) fn expand_helper(item: TokenStream) -> TokenStream {
     p_punct(&mut mbody, ';', Spacing::Alone, span);
 
     p_group(&mut out, Delimiter::Brace, mbody, span);
-    out
+    Ok(out)
 }
 
 // =============================================================================
@@ -593,125 +577,111 @@ fn lower_block(
     vertex_out_struct: Option<&str>,
     is_fn_root: bool,
     root_span: Span,
-) -> TokenStream {
+) -> IrResult<TokenStream> {
     let mut stack: [Option<BlockFrame>; 12] = [const { None }; 12];
-    stack[0] = Some(BlockFrame {
-        toks: TokBuf::from_stream(root_stream),
+    let root = BlockFrame {
+        toks: TokBuf::from_stream(root_stream)?,
         pos: 0,
         out: TokenStream::new(),
         is_fn_root,
         parent: BlockParent::Root,
-    });
+    };
+    put(&mut stack, 0, root, "missing GPU IR block root")?;
     let mut top: usize = 0;
     let mut match_counter: u32 = 0;
 
     loop {
         let finished = match stack.get(top).and_then(Option::as_ref) {
             Some(f) => f.pos >= f.toks.len,
-            None => return TokenStream::new(),
+            None => return Err("missing GPU IR block frame"),
         };
 
         if finished {
             let Some(frame) = stack.get_mut(top).and_then(Option::take) else {
-                return TokenStream::new();
+                return Err("missing GPU IR block frame");
             };
             match frame.parent {
-                BlockParent::Root => return frame.out,
+                BlockParent::Root => return Ok(frame.out),
                 BlockParent::Inline => {
-                    top = top.saturating_sub(1);
-                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
-                        parent_f.out.extend(frame.out);
-                    }
+                    let parent_f = parent_frame(&mut stack, &mut top)?;
+                    parent_f.out.extend(frame.out);
                 }
                 BlockParent::IfThen { cond, else_stream, span } => {
                     if let Some(es) = else_stream {
-                        if let Some(slot) = stack.get_mut(top) {
-                            *slot = Some(BlockFrame {
-                                toks: TokBuf::from_stream(es),
-                                pos: 0,
-                                out: TokenStream::new(),
-                                is_fn_root: false,
-                                parent: BlockParent::IfElse { cond, then_body: frame.out, span },
-                            });
-                            continue;
-                        }
+                        let slot = stack.get_mut(top).ok_or("missing GPU IR frame")?;
+                        *slot = Some(BlockFrame {
+                            toks: TokBuf::from_stream(es)?,
+                            pos: 0,
+                            out: TokenStream::new(),
+                            is_fn_root: false,
+                            parent: BlockParent::IfElse { cond, then_body: frame.out, span },
+                        });
+                        continue;
                     }
-                    top = top.saturating_sub(1);
-                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
-                        emit_if_stmt(&mut parent_f.out, cond, frame.out, TokenStream::new(), span);
-                    }
+                    let parent_f = parent_frame(&mut stack, &mut top)?;
+                    emit_if_stmt(&mut parent_f.out, cond, frame.out, TokenStream::new(), span);
                 }
                 BlockParent::IfElse { cond, then_body, span } => {
-                    top = top.saturating_sub(1);
-                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
-                        emit_if_stmt(&mut parent_f.out, cond, then_body, frame.out, span);
-                    }
+                    let parent_f = parent_frame(&mut stack, &mut top)?;
+                    emit_if_stmt(&mut parent_f.out, cond, then_body, frame.out, span);
                 }
                 BlockParent::While { cond, span } => {
-                    top = top.saturating_sub(1);
-                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
-                        emit_while_stmt(&mut parent_f.out, cond, frame.out, span);
-                    }
+                    let parent_f = parent_frame(&mut stack, &mut top)?;
+                    emit_while_stmt(&mut parent_f.out, cond, frame.out, span);
                 }
                 BlockParent::ForRange { var, start, end, span } => {
-                    top = top.saturating_sub(1);
-                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
-                        emit_for_stmt(&mut parent_f.out, var.as_str(), start, end, frame.out, span);
-                    }
+                    let parent_f = parent_frame(&mut stack, &mut top)?;
+                    emit_for_stmt(&mut parent_f.out, var.as_str()?, start, end, frame.out, span);
                 }
                 BlockParent::Match { scrut_var, cur_cond, mut arms, mut arm_count, remaining, span } => {
-                    put(&mut arms, arm_count, (cur_cond, frame.out), "GPU IR match arm limit exceeded");
+                    put(&mut arms, arm_count, (cur_cond, frame.out), "GPU IR match arm limit exceeded")?;
                     arm_count += 1;
                     if !remaining.is_empty() {
                         if let Some((next_cond, next_body, next_rest)) =
-                            next_match_arm(remaining, scrut_var.as_str(), span)
+                            next_match_arm(remaining, scrut_var.as_str()?, span)?
                         {
-                            if let Some(slot) = stack.get_mut(top) {
-                                *slot = Some(BlockFrame {
-                                    toks: TokBuf::from_stream(next_body),
-                                    pos: 0,
-                                    out: TokenStream::new(),
-                                    is_fn_root: false,
-                                    parent: BlockParent::Match {
-                                        scrut_var,
-                                        cur_cond: next_cond,
-                                        arms,
-                                        arm_count,
-                                        remaining: next_rest,
-                                        span,
-                                    },
-                                });
-                                continue;
-                            }
+                            let slot = stack.get_mut(top).ok_or("missing GPU IR frame")?;
+                            *slot = Some(BlockFrame {
+                                toks: TokBuf::from_stream(next_body)?,
+                                pos: 0,
+                                out: TokenStream::new(),
+                                is_fn_root: false,
+                                parent: BlockParent::Match {
+                                    scrut_var,
+                                    cur_cond: next_cond,
+                                    arms,
+                                    arm_count,
+                                    remaining: next_rest,
+                                    span,
+                                },
+                            });
+                            continue;
                         }
                     }
                     let mut acc = TokenStream::new();
                     let mut k = arm_count;
                     while k > 0 {
                         k -= 1;
-                        if let Some((cond_opt, body_ts)) = arms.get_mut(k).and_then(Option::take) {
-                            match cond_opt {
-                                None => {
-                                    acc = body_ts;
-                                }
-                                Some(cond_ts) => {
-                                    let mut wrapped = TokenStream::new();
-                                    emit_if_stmt(&mut wrapped, cond_ts, body_ts, acc, span);
-                                    acc = wrapped;
-                                }
+                        let (cond_opt, body_ts) = take(&mut arms, k)?;
+                        match cond_opt {
+                            None => {
+                                acc = body_ts;
+                            }
+                            Some(cond_ts) => {
+                                let mut wrapped = TokenStream::new();
+                                emit_if_stmt(&mut wrapped, cond_ts, body_ts, acc, span);
+                                acc = wrapped;
                             }
                         }
                     }
-                    top = top.saturating_sub(1);
-                    if let Some(parent_f) = stack.get_mut(top).and_then(Option::as_mut) {
-                        parent_f.out.extend(acc);
-                    }
+                    let parent_f = parent_frame(&mut stack, &mut top)?;
+                    parent_f.out.extend(acc);
                 }
             }
             continue;
         }
 
-        // Process next statement in stack[top]
+        // Process the top frame’s next statement
         let mut push_frame: Option<BlockFrame> = None;
         if let Some(f) = stack.get_mut(top).and_then(Option::as_mut) {
             let p = f.pos;
@@ -729,7 +699,7 @@ fn lower_block(
                 let mut var_name = SmallStr::<64>::new();
                 let mut sp = root_span;
                 if let Some(TokenTree::Ident(id)) = f.toks.get(cur) {
-                    let _ = write!(var_name, "{id}");
+                    write!(var_name, "{id}").map_err(|_| "GPU IR text limit exceeded")?;
                     sp = id.span();
                     cur += 1;
                 }
@@ -743,12 +713,12 @@ fn lower_block(
                     while cur < f.toks.len && !is_p(f.toks.get(cur), '=') && !is_p(f.toks.get(cur), ';') {
                         if let Some(TokenTree::Ident(tid)) = f.toks.get(cur) {
                             tname = SmallStr::new();
-                            let _ = write!(tname, "{tid}");
+                            write!(tname, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
                         }
                         cur += 1;
                     }
                     ty_end = cur;
-                    if !tname.as_str().is_empty() {
+                    if !tname.as_str()?.is_empty() {
                         ty_opt = Some(tname);
                     }
                 }
@@ -761,14 +731,14 @@ fn lower_block(
                 }
                 if !try_emit_workgroup_shared(
                     &mut f.out,
-                    var_name.as_str(),
+                    var_name.as_str()?,
                     &f.toks,
                     ty_start..ty_end,
                     expr_start..cur,
                     sp,
-                ) {
-                    let init = lower_expr_range(&f.toks, expr_start, cur, sp);
-                    emit_let_stmt(&mut f.out, var_name.as_str(), ty_opt.as_ref().map(SmallStr::as_str), mutable, init, sp);
+                )? {
+                    let init = lower_expr_range(&f.toks, expr_start, cur, sp)?;
+                    emit_let_stmt(&mut f.out, var_name.as_str()?, ty_opt.as_ref().map(SmallStr::as_str).transpose()?, mutable, init, sp);
                 }
                 f.pos = if cur < f.toks.len { cur + 1 } else { cur };
                 continue;
@@ -783,7 +753,7 @@ fn lower_block(
                     }
                     cur += 1;
                 }
-                let cond = lower_expr_range(&f.toks, p + 1, cur, sp);
+                let cond = lower_expr_range(&f.toks, p + 1, cur, sp)?;
                 let then_stream = match f.toks.get(cur) {
                     Some(TokenTree::Group(g)) => g.stream(),
                     Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => TokenStream::new(),
@@ -821,7 +791,7 @@ fn lower_block(
                 }
                 f.pos = cur;
                 push_frame = Some(BlockFrame {
-                    toks: TokBuf::from_stream(then_stream),
+                    toks: TokBuf::from_stream(then_stream)?,
                     pos: 0,
                     out: TokenStream::new(),
                     is_fn_root: false,
@@ -836,14 +806,14 @@ fn lower_block(
                     }
                     cur += 1;
                 }
-                let cond = lower_expr_range(&f.toks, p + 1, cur, sp);
+                let cond = lower_expr_range(&f.toks, p + 1, cur, sp)?;
                 let body_stream = match f.toks.get(cur) {
                     Some(TokenTree::Group(g)) => g.stream(),
                     Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => TokenStream::new(),
                 };
                 f.pos = cur + 1;
                 push_frame = Some(BlockFrame {
-                    toks: TokBuf::from_stream(body_stream),
+                    toks: TokBuf::from_stream(body_stream)?,
                     pos: 0,
                     out: TokenStream::new(),
                     is_fn_root: false,
@@ -853,7 +823,7 @@ fn lower_block(
                 let sp = f.toks.get(p).map_or(root_span, TokenTree::span);
                 let mut vname = SmallStr::<64>::new();
                 if let Some(TokenTree::Ident(vid)) = f.toks.get(p + 1) {
-                    let _ = write!(vname, "{vid}");
+                    write!(vname, "{vid}").map_err(|_| "GPU IR text limit exceeded")?;
                 }
                 // `for v in start..end { ... }`
                 let mut cur = p + 2;
@@ -877,15 +847,15 @@ fn lower_block(
                     }
                     cur += 1;
                 }
-                let start_e = lower_expr_range(&f.toks, start_pos, dots, sp);
-                let end_e = lower_expr_range(&f.toks, end_start, cur, sp);
+                let start_e = lower_expr_range(&f.toks, start_pos, dots, sp)?;
+                let end_e = lower_expr_range(&f.toks, end_start, cur, sp)?;
                 let body_stream = match f.toks.get(cur) {
                     Some(TokenTree::Group(g)) => g.stream(),
                     Some(TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => TokenStream::new(),
                 };
                 f.pos = cur + 1;
                 push_frame = Some(BlockFrame {
-                    toks: TokBuf::from_stream(body_stream),
+                    toks: TokBuf::from_stream(body_stream)?,
                     pos: 0,
                     out: TokenStream::new(),
                     is_fn_root: false,
@@ -907,19 +877,19 @@ fn lower_block(
                 let next_pos = if is_p(f.toks.get(cur + 1), ';') { cur + 2 } else { cur + 1 };
                 let mut scrut_var = SmallStr::<64>::new();
                 if let (true, Some(TokenTree::Ident(id))) = (cur == p + 2, f.toks.get(p + 1)) {
-                    let _ = write!(scrut_var, "{id}");
+                    write!(scrut_var, "{id}").map_err(|_| "GPU IR text limit exceeded")?;
                 } else {
-                    let _ = write!(scrut_var, "_m{match_counter}");
-                    match_counter = match_counter.wrapping_add(1);
-                    let scrut_expr = lower_expr_range(&f.toks, p + 1, cur, sp);
-                    emit_let_stmt(&mut f.out, scrut_var.as_str(), None, false, scrut_expr, sp);
+                    write!(scrut_var, "_m{match_counter}").map_err(|_| "GPU IR text limit exceeded")?;
+                    match_counter = match_counter.checked_add(1).ok_or("GPU IR match counter overflow")?;
+                    let scrut_expr = lower_expr_range(&f.toks, p + 1, cur, sp)?;
+                    emit_let_stmt(&mut f.out, scrut_var.as_str()?, None, false, scrut_expr, sp);
                 }
                 f.pos = next_pos;
                 if let Some((first_cond, first_body, rest)) =
-                    next_match_arm(arms_stream, scrut_var.as_str(), sp)
+                    next_match_arm(arms_stream, scrut_var.as_str()?, sp)?
                 {
                     push_frame = Some(BlockFrame {
-                        toks: TokBuf::from_stream(first_body),
+                        toks: TokBuf::from_stream(first_body)?,
                         pos: 0,
                         out: TokenStream::new(),
                         is_fn_root: false,
@@ -944,7 +914,7 @@ fn lower_block(
                 };
                 f.pos = p + 2;
                 push_frame = Some(BlockFrame {
-                    toks: TokBuf::from_stream(body_stream),
+                    toks: TokBuf::from_stream(body_stream)?,
                     pos: 0,
                     out: TokenStream::new(),
                     is_fn_root: false,
@@ -968,7 +938,7 @@ fn lower_block(
                 while cur < f.toks.len && !is_p(f.toks.get(cur), ';') {
                     cur += 1;
                 }
-                emit_return_stmt(&mut f.out, &f.toks, p + 1, cur, vertex_out_struct, sp);
+                emit_return_stmt(&mut f.out, &f.toks, p + 1, cur, vertex_out_struct, sp)?;
                 f.pos = if cur < f.toks.len { cur + 1 } else { cur };
                 continue;
             } else {
@@ -989,7 +959,7 @@ fn lower_block(
                             let before = if cur > p + 1 { joint(cur - 2) } else { None };
                             let eq_next = is_jp(f.toks.get(cur), '=') && is_p(f.toks.get(cur + 1), '=');
                             if let Some((width, op)) = assignment_op(before, prev, eq_next) {
-                                assign_pos = Some((cur - width, cur + 1, op));
+                                assign_pos = Some((cur.checked_sub(width).ok_or("invalid GPU IR assignment")?, cur + 1, op));
                             }
                         }
                     }
@@ -997,12 +967,12 @@ fn lower_block(
                 }
                 let has_semi = cur < f.toks.len && is_p(f.toks.get(cur), ';');
                 if let Some((ap, rhs_start, op_opt)) = assign_pos {
-                    let lhs = lower_expr_range(&f.toks, p, ap, sp);
-                    let rhs = lower_expr_range(&f.toks, rhs_start, cur, sp);
+                    let lhs = lower_expr_range(&f.toks, p, ap, sp)?;
+                    let rhs = lower_expr_range(&f.toks, rhs_start, cur, sp)?;
                     let val = match op_opt {
                         None => rhs,
                         Some(op_name) => {
-                            let lhs2 = lower_expr_range(&f.toks, p, ap, sp);
+                            let lhs2 = lower_expr_range(&f.toks, p, ap, sp)?;
                             mk_binary(op_name, lhs2, rhs, sp)
                         }
                     };
@@ -1018,13 +988,13 @@ fn lower_block(
                     && is_p(f.toks.get(p + 1), '.')
                     && is_id(f.toks.get(p + 2), "write")
                     && matches!(f.toks.get(p + 3), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
-                    && try_emit_raw_out_write(&mut f.out, &f.toks, p, sp)
+                    && try_emit_raw_out_write(&mut f.out, &f.toks, p, sp)?
                 {
                     // Emitted `buf[idx] = val;`
                 } else if !has_semi && f.is_fn_root {
-                    emit_return_stmt(&mut f.out, &f.toks, p, cur, vertex_out_struct, sp);
+                    emit_return_stmt(&mut f.out, &f.toks, p, cur, vertex_out_struct, sp)?;
                 } else {
-                    let e = lower_expr_range(&f.toks, p, cur, sp);
+                    let e = lower_expr_range(&f.toks, p, cur, sp)?;
                     p_path(&mut f.out, &["gpu", "emit", "IrStmt", "Expr"], sp);
                     p_group(&mut f.out, Delimiter::Parenthesis, e, sp);
                     p_punct(&mut f.out, ',', Spacing::Alone, sp);
@@ -1036,7 +1006,7 @@ fn lower_block(
 
         if let Some(nf) = push_frame {
             top += 1;
-            put(&mut stack, top, nf, "GPU IR nesting limit exceeded");
+            put(&mut stack, top, nf, "GPU IR nesting limit exceeded")?;
         }
     }
 }
@@ -1047,14 +1017,14 @@ fn next_match_arm(
     stream: TokenStream,
     scrut_var: &str,
     span: Span,
-) -> Option<(Option<TokenStream>, TokenStream, TokenStream)> {
-    let toks = TokBuf::<8192>::from_stream(stream);
+) -> IrResult<Option<(Option<TokenStream>, TokenStream, TokenStream)>> {
+    let toks = TokBuf::<8192>::from_stream(stream)?;
     let mut pos = 0usize;
     while pos < toks.len && is_p(toks.get(pos), ',') {
         pos += 1;
     }
     if pos >= toks.len {
-        return None;
+        return Ok(None);
     }
     let mut arrow = pos;
     let mut found_arrow = false;
@@ -1066,31 +1036,41 @@ fn next_match_arm(
         arrow += 1;
     }
     if !found_arrow {
-        return None;
+        return Err("expected match arm arrow");
     }
 
     let cond_opt = if arrow == pos + 1 && is_id(toks.get(pos), "_") {
         None
     } else {
-        let mut combined: Option<TokenStream> = None;
+        // Each occupied level represents 2^level alternatives. Merge equal
+        // runs left-to-right so a flat pattern cannot produce thousands of
+        // nested token groups. Fourteen slots cover the 8192-token limit.
+        let mut levels: [Option<TokenStream>; 14] = [const { None }; 14];
         let mut alt_start = pos;
         let mut k = pos;
         while k <= arrow {
             let at_sep = k == arrow || (is_p(toks.get(k), '|') && !is_jp(toks.get(k), '|'));
             if at_sep {
                 if k > alt_start {
-                    let alt_expr = lower_expr_range(&toks, alt_start, k, span);
-                    let eq_expr = mk_binary("Eq", mk_var(scrut_var, span), alt_expr, span);
-                    combined = Some(match combined {
-                        None => eq_expr,
-                        Some(prev) => mk_binary("Or", prev, eq_expr, span),
-                    });
+                    let alt_expr = lower_expr_range(&toks, alt_start, k, span)?;
+                    let mut run = mk_binary("Eq", mk_var(scrut_var, span), alt_expr, span);
+                    let mut level = 0;
+                    loop {
+                        let slot = levels.get_mut(level).ok_or("too many GPU IR match alternatives")?;
+                        let Some(left) = slot.take() else {
+                            *slot = Some(run);
+                            break;
+                        };
+                        run = mk_binary("Or", left, run, span);
+                        level += 1;
+                    }
                 }
                 alt_start = k + 1;
             }
             k += 1;
         }
-        combined
+        let combined = levels.into_iter().flatten().reduce(|right, left| mk_binary("Or", left, right, span));
+        Some(combined.ok_or("expected GPU IR match pattern")?)
     };
 
     let b_start = arrow + 2;
@@ -1121,7 +1101,7 @@ fn next_match_arm(
         r += 1;
     }
 
-    Some((cond_opt, arm_body, rest))
+    Ok(Some((cond_opt, arm_body, rest)))
 }
 
 fn is_workgroup_barrier_call<const N: usize>(toks: &TokBuf<N>, start: usize, end: usize) -> bool {
@@ -1173,7 +1153,7 @@ fn parse_array_len_u32_ts<const N: usize>(
     p_path(&mut checked, &["core", "primitive", "usize"], span);
     p_punct(&mut checked, '=', Spacing::Alone, span);
     // Preserve raw identifiers and spans in the caller's const expression.
-    checked.extend(toks.items[start..end].iter().flatten().cloned());
+    checked.extend(toks.items.get(start..end)?.iter().cloned());
     p_punct(&mut checked, ';', Spacing::Alone, span);
     p_path(&mut checked, &["core", "assert"], span);
     p_punct(&mut checked, '!', Spacing::Alone, span);
@@ -1206,20 +1186,20 @@ fn try_emit_workgroup_shared<const N: usize>(
     ty: core::ops::Range<usize>,
     expr: core::ops::Range<usize>,
     span: Span,
-) -> bool {
+) -> IrResult<bool> {
     let (ty_start, ty_end) = (ty.start, ty.end);
     let (expr_start, expr_end) = (expr.start, expr.end);
     if var_name.is_empty() || expr_end < expr_start + 2 {
-        return false;
+        return Ok(false);
     }
     let Some(TokenTree::Group(call_g)) = toks.get(expr_end - 1) else {
-        return false;
+        return Ok(false);
     };
     if call_g.delimiter() != Delimiter::Parenthesis {
-        return false;
+        return Ok(false);
     }
     if !call_g.stream().is_empty() {
-        return false;
+        return Ok(false);
     }
 
     // Walk leading path segments `[::][path::]*workgroup_shared`
@@ -1230,7 +1210,7 @@ fn try_emit_workgroup_shared<const N: usize>(
     let mut found_ws = false;
     while k < expr_end - 1 {
         let Some(TokenTree::Ident(id)) = toks.get(k) else {
-            return false;
+            return Ok(false);
         };
         found_ws = id_eq(id, "workgroup_shared");
         k += 1;
@@ -1241,23 +1221,23 @@ fn try_emit_workgroup_shared<const N: usize>(
                     break;
                 }
             } else {
-                return false;
+                return Ok(false);
             }
         }
     }
     if !found_ws {
-        return false;
+        return Ok(false);
     }
 
     // Extract `(elem_ty_name, len_ts)` from either turbofish `::<T, N>` or `: [T; N]`.
     let mut elem_ty_name = SmallStr::<64>::new();
-    let mut len_ts_opt: Option<TokenStream> = None;
+    let len_ts_opt;
 
     if k < expr_end - 1 && is_p(toks.get(k), '<') {
         // Turbofish `<T, N>` ending at `>` right before `()`
         let close_pos = expr_end - 2;
         if !is_p(toks.get(close_pos), '>') || close_pos <= k + 1 {
-            return false;
+            return Ok(false);
         }
         let mut comma_pos: Option<usize> = None;
         let mut m = k + 1;
@@ -1269,13 +1249,13 @@ fn try_emit_workgroup_shared<const N: usize>(
             m += 1;
         }
         let Some(cpos) = comma_pos else {
-            return false;
+            return Ok(false);
         };
         let mut t = k + 1;
         while t < cpos {
             if let Some(TokenTree::Ident(tid)) = toks.get(t) {
                 elem_ty_name = SmallStr::new();
-                let _ = write!(elem_ty_name, "{tid}");
+                write!(elem_ty_name, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
             }
             t += 1;
         }
@@ -1285,12 +1265,12 @@ fn try_emit_workgroup_shared<const N: usize>(
     } else if k == expr_end - 1 && ty_end == ty_start + 1 {
         // Type annotation `: [T; N]`
         let Some(TokenTree::Group(bg)) = toks.get(ty_start) else {
-            return false;
+            return Ok(false);
         };
         if bg.delimiter() != Delimiter::Bracket {
-            return false;
+            return Ok(false);
         }
-        let inner = TokBuf::<64>::from_stream(bg.stream());
+        let inner = TokBuf::<64>::from_stream(bg.stream())?;
         let mut semi_pos: Option<usize> = None;
         let mut m = 0usize;
         while m < inner.len {
@@ -1301,26 +1281,26 @@ fn try_emit_workgroup_shared<const N: usize>(
             m += 1;
         }
         let Some(spos) = semi_pos else {
-            return false;
+            return Ok(false);
         };
         let mut t = 0usize;
         while t < spos {
             if let Some(TokenTree::Ident(tid)) = inner.get(t) {
                 elem_ty_name = SmallStr::new();
-                let _ = write!(elem_ty_name, "{tid}");
+                write!(elem_ty_name, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
             }
             t += 1;
         }
         len_ts_opt = parse_array_len_u32_ts(&inner, spos + 1, inner.len, span);
     } else {
-        return false;
+        return Ok(false);
     }
 
-    if elem_ty_name.as_str().is_empty() {
-        return false;
+    if elem_ty_name.as_str()?.is_empty() {
+        return Ok(false);
     }
     let Some(len_ts) = len_ts_opt else {
-        return false;
+        return Ok(false);
     };
 
     p_path(out, &["gpu", "emit", "IrStmt", "SharedArray"], span);
@@ -1331,14 +1311,14 @@ fn try_emit_workgroup_shared<const N: usize>(
     p_punct(&mut b, ',', Spacing::Alone, span);
     p_ident(&mut b, "elem_ty", span);
     p_punct(&mut b, ':', Spacing::Alone, span);
-    b.extend(map_ir_ty(elem_ty_name.as_str(), span));
+    b.extend(map_ir_ty(elem_ty_name.as_str()?, span));
     p_punct(&mut b, ',', Spacing::Alone, span);
     p_ident(&mut b, "len", span);
     p_punct(&mut b, ':', Spacing::Alone, span);
     b.extend(len_ts);
     p_group(out, Delimiter::Brace, b, span);
     p_punct(out, ',', Spacing::Alone, span);
-    true
+    Ok(true)
 }
 
 fn try_emit_raw_out_write<const N: usize>(
@@ -1346,17 +1326,17 @@ fn try_emit_raw_out_write<const N: usize>(
     toks: &TokBuf<N>,
     p: usize,
     span: Span,
-) -> bool {
+) -> IrResult<bool> {
     let Some(TokenTree::Ident(buf_id)) = toks.get(p) else {
-        return false;
+        return Ok(false);
     };
     let Some(TokenTree::Group(ag)) = toks.get(p + 3) else {
-        return false;
+        return Ok(false);
     };
-    let atoks = TokBuf::<512>::from_stream(ag.stream());
+    let atoks = TokBuf::<512>::from_stream(ag.stream())?;
     // Must not start with `&` (which is `compute::Out::write(&t, val)`, not `RawOut::write(idx, val)`).
     if is_p(atoks.get(0), '&') {
-        return false;
+        return Ok(false);
     }
     let alen = if atoks.len > 0 && is_p(atoks.get(atoks.len - 1), ',') {
         atoks.len - 1
@@ -1368,25 +1348,25 @@ fn try_emit_raw_out_write<const N: usize>(
     while i < alen {
         if is_p(atoks.get(i), ',') {
             if comma.is_some() {
-                return false;
+                return Ok(false);
             }
             comma = Some(i);
         }
         i += 1;
     }
     let Some(cpos) = comma else {
-        return false;
+        return Ok(false);
     };
     if cpos == 0 || cpos + 1 >= alen {
-        return false;
+        return Ok(false);
     }
     let mut buf_name = SmallStr::<64>::new();
-    let _ = write!(buf_name, "{buf_id}");
-    let idx_e = lower_expr_range(&atoks, 0, cpos, span);
-    let val_e = lower_expr_range(&atoks, cpos + 1, alen, span);
-    let target = mk_index(mk_var(buf_name.as_str(), span), idx_e, span);
+    write!(buf_name, "{buf_id}").map_err(|_| "GPU IR text limit exceeded")?;
+    let idx_e = lower_expr_range(&atoks, 0, cpos, span)?;
+    let val_e = lower_expr_range(&atoks, cpos + 1, alen, span)?;
+    let target = mk_index(mk_var(buf_name.as_str()?, span), idx_e, span);
     emit_assign_stmt(out, target, val_e, span);
-    true
+    Ok(true)
 }
 
 fn emit_return_stmt<const N: usize>(
@@ -1396,14 +1376,14 @@ fn emit_return_stmt<const N: usize>(
     end: usize,
     vertex_out_struct: Option<&str>,
     span: Span,
-) {
+) -> IrResult<()> {
     if start >= end {
         p_path(out, &["gpu", "emit", "IrStmt", "Return"], span);
         let mut inner = TokenStream::new();
         p_ident(&mut inner, "None", span);
         p_group(out, Delimiter::Parenthesis, inner, span);
         p_punct(out, ',', Spacing::Alone, span);
-        return;
+        return Ok(());
     }
     // Vertex struct return: `SlugSiteVaryings { pos: Position(...), uv: ..., ... }`
     if let Some(vs_out) = vertex_out_struct {
@@ -1419,26 +1399,26 @@ fn emit_return_stmt<const N: usize>(
                 p_group(&mut init_c, Delimiter::Parenthesis, cargs, span);
                 emit_let_stmt(out, "_out", Some(vs_out), true, init_c, span);
 
-                let ftoks = TokBuf::<512>::from_stream(fg.stream());
+                let ftoks = TokBuf::<512>::from_stream(fg.stream())?;
                 let mut i = 0usize;
                 while i < ftoks.len {
                     if let Some(TokenTree::Ident(fid)) = ftoks.get(i) {
                         let mut fname = SmallStr::<64>::new();
-                        let _ = write!(fname, "{fid}");
+                        write!(fname, "{fid}").map_err(|_| "GPU IR text limit exceeded")?;
                         if is_p(ftoks.get(i + 1), ':') && !is_jp(ftoks.get(i + 1), ':') {
                             let mut j = i + 2;
                             while j < ftoks.len && !is_p(ftoks.get(j), ',') {
                                 j += 1;
                             }
-                            let val = lower_expr_range(&ftoks, i + 2, j, fid.span());
-                            let target = mk_field(mk_var("_out", fid.span()), fname.as_str(), fid.span());
+                            let val = lower_expr_range(&ftoks, i + 2, j, fid.span())?;
+                            let target = mk_field(mk_var("_out", fid.span()), fname.as_str()?, fid.span());
                             emit_assign_stmt(out, target, val, fid.span());
                             i = j + 1;
                             continue;
                         }
                         if i + 1 >= ftoks.len || is_p(ftoks.get(i + 1), ',') {
-                            let val = mk_var(fname.as_str(), fid.span());
-                            let target = mk_field(mk_var("_out", fid.span()), fname.as_str(), fid.span());
+                            let val = mk_var(fname.as_str()?, fid.span());
+                            let target = mk_field(mk_var("_out", fid.span()), fname.as_str()?, fid.span());
                             emit_assign_stmt(out, target, val, fid.span());
                             i += 2;
                             continue;
@@ -1453,18 +1433,19 @@ fn emit_return_stmt<const N: usize>(
                 p_group(&mut inner, Delimiter::Parenthesis, mk_var("_out", span), span);
                 p_group(out, Delimiter::Parenthesis, inner, span);
                 p_punct(out, ',', Spacing::Alone, span);
-                return;
+                return Ok(());
             }
         }
     }
 
-    let expr = lower_expr_range(toks, start, end, span);
+    let expr = lower_expr_range(toks, start, end, span)?;
     p_path(out, &["gpu", "emit", "IrStmt", "Return"], span);
     let mut inner = TokenStream::new();
     p_ident(&mut inner, "Some", span);
     p_group(&mut inner, Delimiter::Parenthesis, expr, span);
     p_group(out, Delimiter::Parenthesis, inner, span);
     p_punct(out, ',', Spacing::Alone, span);
+    Ok(())
 }
 
 fn emit_let_stmt(
@@ -1647,173 +1628,166 @@ impl ExprFrame {
         }
     }
 
-    fn push_val(&mut self, v: TokenStream) {
-        put(&mut self.vals, self.vlen, v, "GPU IR operand limit exceeded");
+    fn push_val(&mut self, v: TokenStream) -> IrResult<()> {
+        put(&mut self.vals, self.vlen, v, "GPU IR operand limit exceeded")?;
         self.vlen += 1;
+        Ok(())
     }
 
-    fn pop_val(&mut self) -> TokenStream {
-        self.vlen = self.vlen.checked_sub(1).expect("missing GPU IR operand");
+    fn pop_val(&mut self) -> IrResult<TokenStream> {
+        self.vlen = self.vlen.checked_sub(1).ok_or("missing GPU IR operand")?;
         take(&mut self.vals, self.vlen)
     }
 
-    fn apply_top_op(&mut self) {
+    fn apply_top_op(&mut self) -> IrResult<()> {
         if self.olen == 0 {
-            return;
+            return Err("missing GPU IR operator");
         }
         self.olen -= 1;
-        let op = take(&mut self.ops, self.olen);
+        let op = take(&mut self.ops, self.olen)?;
         match op {
             Op::Unary(u) => {
-                let a = self.pop_val();
+                let a = self.pop_val()?;
                 let res = mk_unary(u, a, self.span);
-                self.push_val(res);
+                self.push_val(res)?;
             }
             Op::Binary(b, _) => {
-                let rhs = self.pop_val();
-                let lhs = self.pop_val();
+                let rhs = self.pop_val()?;
+                let lhs = self.pop_val()?;
                 let res = mk_binary(b, lhs, rhs, self.span);
-                self.push_val(res);
+                self.push_val(res)?;
             }
         }
+        Ok(())
     }
 
-    fn push_op(&mut self, op: Op) {
+    fn push_op(&mut self, op: Op) -> IrResult<()> {
         let is_unary = matches!(op, Op::Unary(_));
         if !is_unary {
             while self.olen > 0 {
-                let top_prec = self.ops.get(self.olen - 1).and_then(|o| *o).map_or(0, Op::prec);
+                let op_slot = self.ops.get(self.olen - 1).and_then(|o| *o);
+                let top_prec = op_slot.ok_or("missing GPU IR operator")?.prec();
                 if top_prec >= op.prec() {
-                    self.apply_top_op();
+                    self.apply_top_op()?;
                 } else {
                     break;
                 }
             }
         }
-        put(&mut self.ops, self.olen, op, "GPU IR operator limit exceeded");
+        put(&mut self.ops, self.olen, op, "GPU IR operator limit exceeded")?;
         self.olen += 1;
+        Ok(())
     }
 
-    fn finish_subexpr(&mut self) -> TokenStream {
+    fn finish_subexpr(&mut self) -> IrResult<TokenStream> {
         while self.olen > 0 {
-            self.apply_top_op();
+            self.apply_top_op()?;
         }
         self.pop_val()
     }
 }
 
-fn require_transparent_projection(index: &str) {
-    assert_eq!(index, "0", "GPU IR only supports transparent .0 projections");
+fn require_transparent_projection(index: &str) -> IrResult<()> {
+    if index != "0" {
+        return Err("GPU IR only supports transparent .0 projections");
+    }
+    Ok(())
 }
 
-fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, root_span: Span) -> TokenStream {
-    let mut sub = TokenStream::new();
-    let mut i = start;
-    while i < end {
-        if let Some(tt) = src.get(i) {
-            sub.extend([tt.clone()]);
-        }
-        i += 1;
-    }
-    let root_buf = TokBuf::<512>::from_stream(sub);
+fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, root_span: Span) -> IrResult<TokenStream> {
+    let tokens = src.items.get(start..end).ok_or("invalid GPU IR expression range")?;
+    let root_buf = TokBuf::<512>::from_stream(tokens.iter().cloned().collect())?;
     let root_len = root_buf.len;
 
     let mut stack: [Option<ExprFrame>; 20] = [const { None }; 20];
-    stack[0] = Some(ExprFrame::new(root_buf, 0, root_len, ExprKind::Root, root_span));
+    let root = ExprFrame::new(root_buf, 0, root_len, ExprKind::Root, root_span);
+    put(&mut stack, 0, root, "missing GPU IR expression root")?;
     let mut top: usize = 0;
-
+    // The frame bound alone doesn't bound the depth of generated IR.
+    // Postfix chains and left-associative operators nest even in flat input.
+    let mut steps = 1024usize;
     loop {
+        steps = steps.checked_sub(1).ok_or("GPU IR expression work limit exceeded")?;
         let done = match stack.get(top).and_then(Option::as_ref) {
             Some(f) => f.pos >= f.end,
-            None => panic!("missing GPU IR expression frame"),
+            None => return Err("missing GPU IR expression frame"),
         };
 
         if done {
             let Some(mut f) = stack.get_mut(top).and_then(Option::take) else {
-                panic!("missing GPU IR expression frame");
+                return Err("missing GPU IR expression frame");
             };
             let has_val = f.vlen > 0 || f.olen > 0;
-            let last_val = if has_val { Some(f.finish_subexpr()) } else { None };
-            match f.kind {
+            let last_val = if has_val { Some(f.finish_subexpr()?) } else { None };
+            let result = match f.kind {
                 ExprKind::SelectCond { then_stream, else_stream, span } => {
-                    let cond = last_val.expect("missing GPU IR expression");
-                    let buf = TokBuf::<512>::from_stream(then_stream);
+                    let cond = last_val.ok_or("missing GPU IR expression")?;
+                    let buf = TokBuf::<512>::from_stream(then_stream)?;
                     let blen = buf.len;
-                    if let Some(slot) = stack.get_mut(top) {
-                        *slot = Some(ExprFrame::new(
-                            buf,
-                            0,
-                            blen,
-                            ExprKind::SelectThen { cond, else_stream, span },
-                            span,
-                        ));
-                    }
+                    let slot = stack.get_mut(top).ok_or("missing GPU IR frame")?;
+                    *slot = Some(ExprFrame::new(
+                        buf,
+                        0,
+                        blen,
+                        ExprKind::SelectThen { cond, else_stream, span },
+                        span,
+                    ));
                     continue;
                 }
                 ExprKind::SelectThen { cond, else_stream, span } => {
-                    let then_val = last_val.expect("missing GPU IR expression");
-                    let buf = TokBuf::<512>::from_stream(else_stream);
+                    let then_val = last_val.ok_or("missing GPU IR expression")?;
+                    let buf = TokBuf::<512>::from_stream(else_stream)?;
                     let blen = buf.len;
-                    if let Some(slot) = stack.get_mut(top) {
-                        *slot = Some(ExprFrame::new(
-                            buf,
-                            0,
-                            blen,
-                            ExprKind::SelectElse { cond, then_val, span },
-                            span,
-                        ));
-                    }
+                    let slot = stack.get_mut(top).ok_or("missing GPU IR frame")?;
+                    *slot = Some(ExprFrame::new(
+                        buf,
+                        0,
+                        blen,
+                        ExprKind::SelectElse { cond, then_val, span },
+                        span,
+                    ));
                     continue;
                 }
-                other_kind => {
-                    let result = match other_kind {
-                        ExprKind::Root | ExprKind::Paren => {
-                            last_val.expect("missing GPU IR expression")
-                        }
-                        ExprKind::Index { base, span } => {
-                            let idx_e = last_val.expect("missing GPU IR expression");
-                            mk_index(base, idx_e, span)
-                        }
-                        ExprKind::Call { callee, mut args, mut argc, span } => {
-                            if let Some(lv) = last_val {
-                                put(&mut args, argc, lv, "GPU IR argument or field limit exceeded");
-                                argc += 1;
-                            }
-                            finalize_call(callee.as_str(), &mut args, argc, span)
-                        }
-                        ExprKind::Method { obj, method, mut args, mut argc, span } => {
-                            if let Some(lv) = last_val {
-                                put(&mut args, argc, lv, "GPU IR argument or field limit exceeded");
-                                argc += 1;
-                            }
-                            finalize_method(obj, method.as_str(), &mut args, argc, span)
-                        }
-                        ExprKind::SelectElse { cond, then_val, span } => {
-                            let else_val = last_val.expect("missing GPU IR expression");
-                            mk_select(cond, then_val, else_val, span)
-                        }
-                        ExprKind::StructLit { ty_name, mut fields, mut field_count, span } => {
-                            if let Some(lv) = last_val {
-                                put(&mut fields, field_count, lv, "GPU IR argument or field limit exceeded");
-                                field_count += 1;
-                            }
-                            mk_struct_construct(ty_name.as_str(), &mut fields, field_count, span)
-                        }
-                        ExprKind::SelectCond { .. } | ExprKind::SelectThen { .. } => {
-                            unreachable!("select frame handled above")
-                        }
-                    };
-                    if top == 0 {
-                        return result;
-                    }
-                    top -= 1;
-                    if let Some(parent) = stack.get_mut(top).and_then(Option::as_mut) {
-                        parent.push_val(result);
-                        parent.expect_operand = false;
-                    }
-                    continue;
+                ExprKind::Root | ExprKind::Paren => {
+                    last_val.ok_or("missing GPU IR expression")?
                 }
+                ExprKind::Index { base, span } => {
+                    let idx_e = last_val.ok_or("missing GPU IR expression")?;
+                    mk_index(base, idx_e, span)
+                }
+                ExprKind::Call { callee, mut args, mut argc, span } => {
+                    if let Some(lv) = last_val {
+                        put(&mut args, argc, lv, "GPU IR argument or field limit exceeded")?;
+                        argc += 1;
+                    }
+                    finalize_call(callee.as_str()?, &mut args, argc, span)?
+                }
+                ExprKind::Method { obj, method, mut args, mut argc, span } => {
+                    if let Some(lv) = last_val {
+                        put(&mut args, argc, lv, "GPU IR argument or field limit exceeded")?;
+                        argc += 1;
+                    }
+                    finalize_method(obj, method.as_str()?, &mut args, argc, span)?
+                }
+                ExprKind::SelectElse { cond, then_val, span } => {
+                    let else_val = last_val.ok_or("missing GPU IR expression")?;
+                    mk_select(cond, then_val, else_val, span)
+                }
+                ExprKind::StructLit { ty_name, mut fields, mut field_count, span } => {
+                    if let Some(lv) = last_val {
+                        put(&mut fields, field_count, lv, "GPU IR argument or field limit exceeded")?;
+                        field_count += 1;
+                    }
+                    mk_struct_construct(ty_name.as_str()?, &mut fields, field_count, span)?
+                }
+            };
+            if top == 0 {
+                return Ok(result);
             }
+            let parent = parent_frame(&mut stack, &mut top)?;
+            parent.push_val(result)?;
+            parent.expect_operand = false;
+            continue;
         }
 
         let mut next_frame: Option<ExprFrame> = None;
@@ -1823,19 +1797,19 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
 
             // Comma separator inside Call / Method / StructLit argument lists
             if is_p(f.toks.get(p), ',') {
-                let arg = f.finish_subexpr();
+                let arg = f.finish_subexpr()?;
                 match &mut f.kind {
                     ExprKind::Call { args, argc, .. } | ExprKind::Method { args, argc, .. } => {
-                        put(args, *argc, arg, "GPU IR argument or field limit exceeded");
+                        put(args, *argc, arg, "GPU IR argument or field limit exceeded")?;
                         *argc += 1;
                     }
                     ExprKind::StructLit { fields, field_count, .. } => {
-                        put(fields, *field_count, arg, "GPU IR argument or field limit exceeded");
+                        put(fields, *field_count, arg, "GPU IR argument or field limit exceeded")?;
                         *field_count += 1;
                     }
                     ExprKind::Root | ExprKind::Paren | ExprKind::Index { .. }
                     | ExprKind::SelectCond { .. } | ExprKind::SelectThen { .. }
-                    | ExprKind::SelectElse { .. } => panic!("GPU IR does not support tuple expressions"),
+                    | ExprKind::SelectElse { .. } => return Err("GPU IR does not support tuple expressions"),
                 }
                 f.expect_operand = true;
                 f.pos = p + 1;
@@ -1845,12 +1819,12 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
             if f.expect_operand {
                 // Unary `-`, `!`, `~`
                 if is_p(f.toks.get(p), '-') {
-                    f.push_op(Op::Unary("Neg"));
+                    f.push_op(Op::Unary("Neg"))?;
                     f.pos = p + 1;
                     continue;
                 }
                 if is_p(f.toks.get(p), '!') {
-                    f.push_op(Op::Unary("Not"));
+                    f.push_op(Op::Unary("Not"))?;
                     f.pos = p + 1;
                     continue;
                 }
@@ -1897,7 +1871,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                             }
                         }
                     }
-                    let cond_buf = TokBuf::<512>::from_stream(cond_stream);
+                    let cond_buf = TokBuf::<512>::from_stream(cond_stream)?;
                     let clen = cond_buf.len;
                     f.pos = cur;
                     next_frame = Some(ExprFrame::new(
@@ -1909,7 +1883,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     ));
                 } else if let Some(TokenTree::Group(g)) = f.toks.get(p) {
                     if g.delimiter() == Delimiter::Parenthesis {
-                        let buf = TokBuf::<512>::from_stream(g.stream());
+                        let buf = TokBuf::<512>::from_stream(g.stream())?;
                         let blen = buf.len;
                         f.pos = p + 1;
                         next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Paren, sp));
@@ -1918,44 +1892,45 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     }
                 } else if let Some(TokenTree::Literal(lit)) = f.toks.get(p) {
                     let mut ls = SmallStr::<64>::new();
-                    let _ = write!(ls, "{lit}");
-                    f.push_val(lower_literal(ls.as_str(), sp));
+                    write!(ls, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
+                    let expr = lower_literal(lit, ls.as_str()?, sp);
+                    f.push_val(expr)?;
                     f.expect_operand = false;
                     f.pos = p + 1;
                 } else if let Some(TokenTree::Ident(id)) = f.toks.get(p) {
                     let mut name = SmallStr::<64>::new();
-                    let _ = write!(name, "{id}");
+                    write!(name, "{id}").map_err(|_| "GPU IR text limit exceeded")?;
                     // Handle path `Vec4::splat(...)` or `gpu::math::foo(...)`
                     let mut cur = p + 1;
                     while is_jp(f.toks.get(cur), ':') && is_p(f.toks.get(cur + 1), ':') {
                         if let Some(TokenTree::Ident(seg)) = f.toks.get(cur + 2) {
                             let mut combined = SmallStr::<64>::new();
-                            let _ = write!(combined, "{}::{}", name.as_str(), seg);
+                            write!(combined, "{}::{}", name.as_str()?, seg).map_err(|_| "GPU IR text limit exceeded")?;
                             name = combined;
                             cur += 3;
                         } else {
                             break;
                         }
                     }
-                    if name.as_str() == "true" {
-                        f.push_val(mk_lit_bool(true, sp));
+                    if name.as_str()? == "true" {
+                        f.push_val(mk_lit_bool(true, sp))?;
                         f.expect_operand = false;
                         f.pos = cur;
-                    } else if name.as_str() == "false" {
-                        f.push_val(mk_lit_bool(false, sp));
+                    } else if name.as_str()? == "false" {
+                        f.push_val(mk_lit_bool(false, sp))?;
                         f.expect_operand = false;
                         f.pos = cur;
-                    } else if name.as_str() == "FRAC_PI_2" || name.as_str().ends_with("::FRAC_PI_2") {
-                        f.push_val(mk_lit_f32(core::f32::consts::FRAC_PI_2, sp));
+                    } else if name.as_str()? == "FRAC_PI_2" || name.as_str()?.ends_with("::FRAC_PI_2") {
+                        f.push_val(mk_lit_f32(core::f32::consts::FRAC_PI_2, sp))?;
                         f.expect_operand = false;
                         f.pos = cur;
-                    } else if name.as_str() == "TAU" || name.as_str().ends_with("::TAU") {
-                        f.push_val(mk_lit_f32(core::f32::consts::TAU, sp));
+                    } else if name.as_str()? == "TAU" || name.as_str()?.ends_with("::TAU") {
+                        f.push_val(mk_lit_f32(core::f32::consts::TAU, sp))?;
                         f.expect_operand = false;
                         f.pos = cur;
                     } else if let Some(TokenTree::Group(cg)) = f.toks.get(cur) {
                         if cg.delimiter() == Delimiter::Parenthesis {
-                            let buf = TokBuf::<512>::from_stream(cg.stream());
+                            let buf = TokBuf::<512>::from_stream(cg.stream())?;
                             let blen = buf.len;
                             f.pos = cur + 1;
                             next_frame = Some(ExprFrame::new(
@@ -1965,17 +1940,17 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                                 ExprKind::Call { callee: name, args: [const { None }; 8], argc: 0, span: sp },
                                 sp,
                             ));
-                        } else if cg.delimiter() == Delimiter::Brace && name.as_str() == "unsafe" {
-                            let buf = TokBuf::<512>::from_stream(cg.stream());
+                        } else if cg.delimiter() == Delimiter::Brace && name.as_str()? == "unsafe" {
+                            let buf = TokBuf::<512>::from_stream(cg.stream())?;
                             let blen = buf.len;
                             f.pos = cur + 1;
                             next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Paren, sp));
-                        } else if cg.delimiter() == Delimiter::Brace && !is_non_struct_keyword(name.as_str()) {
-                            let short = name.as_str().rsplit("::").next().unwrap_or(name.as_str());
+                        } else if cg.delimiter() == Delimiter::Brace && !is_non_struct_keyword(name.as_str()?) {
+                            let short = name.as_str()?.rsplit("::").next().unwrap_or(name.as_str()?);
                             let mut ty_name = SmallStr::<64>::new();
-                            ty_name.push_str(short);
-                            let args_stream = extract_struct_lit_args(cg.stream(), sp);
-                            let buf = TokBuf::<512>::from_stream(args_stream);
+                            ty_name.write_str(short).map_err(|_| "GPU IR type name too long")?;
+                            let args_stream = extract_struct_lit_args(cg.stream(), sp)?;
+                            let buf = TokBuf::<512>::from_stream(args_stream)?;
                             let blen = buf.len;
                             f.pos = cur + 1;
                             next_frame = Some(ExprFrame::new(
@@ -1991,12 +1966,12 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                                 sp,
                             ));
                         } else {
-                            f.push_val(mk_var(name.as_str(), sp));
+                            f.push_val(mk_var(name.as_str()?, sp))?;
                             f.expect_operand = false;
                             f.pos = cur;
                         }
                     } else {
-                        f.push_val(mk_var(name.as_str(), sp));
+                        f.push_val(mk_var(name.as_str()?, sp))?;
                         f.expect_operand = false;
                         f.pos = cur;
                     }
@@ -2009,15 +1984,15 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     if let Some(TokenTree::Literal(lit)) = f.toks.get(p + 1) {
                         // `.0` on `Flat<T>` / `Linear<T>` -> transparent unwrap!
                         let mut ls = SmallStr::<16>::new();
-                        let _ = write!(ls, "{lit}");
-                        require_transparent_projection(ls.as_str());
+                        write!(ls, "{lit}").map_err(|_| "GPU IR text limit exceeded")?;
+                        require_transparent_projection(ls.as_str()?)?;
                         f.pos = p + 2;
                         continue;
                     }
                     if let Some(TokenTree::Ident(mid)) = f.toks.get(p + 1) {
                         let mspan = mid.span();
                         let mut mname = SmallStr::<64>::new();
-                        let _ = write!(mname, "{mid}");
+                        write!(mname, "{mid}").map_err(|_| "GPU IR text limit exceeded")?;
                         let mg_stream = match f.toks.get(p + 2) {
                             Some(TokenTree::Group(mg)) if mg.delimiter() == Delimiter::Parenthesis => {
                                 Some(mg.stream())
@@ -2025,8 +2000,8 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                             Some(TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => None,
                         };
                         if let Some(ms) = mg_stream {
-                            let obj = f.pop_val();
-                            let buf = TokBuf::<512>::from_stream(ms);
+                            let obj = f.pop_val()?;
+                            let buf = TokBuf::<512>::from_stream(ms)?;
                             let blen = buf.len;
                             f.pos = p + 3;
                             next_frame = Some(ExprFrame::new(
@@ -2043,20 +2018,20 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                                 mspan,
                             ));
                         } else {
-                            let obj = f.pop_val();
-                            f.push_val(mk_field(obj, mname.as_str(), mspan));
+                            let obj = f.pop_val()?;
+                            f.push_val(mk_field(obj, mname.as_str()?, mspan))?;
                             f.pos = p + 2;
                             continue;
                         }
                     } else {
-                        panic!("expected GPU IR field or method after '.'");
+                        return Err("expected GPU IR field or method after '.'");
                     }
                 } else if let Some(ig_stream) = match f.toks.get(p) {
                     Some(TokenTree::Group(ig)) if ig.delimiter() == Delimiter::Bracket => Some(ig.stream()),
                     Some(TokenTree::Group(_) | TokenTree::Ident(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => None,
                 } {
-                    let base = f.pop_val();
-                    let buf = TokBuf::<512>::from_stream(ig_stream);
+                    let base = f.pop_val()?;
+                    let buf = TokBuf::<512>::from_stream(ig_stream)?;
                     let blen = buf.len;
                     f.pos = p + 1;
                     next_frame = Some(ExprFrame::new(buf, 0, blen, ExprKind::Index { base, span: sp }, sp));
@@ -2064,7 +2039,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     let cast_ty = match f.toks.get(p + 1) {
                         Some(TokenTree::Ident(tid)) => {
                             let mut tname = SmallStr::<32>::new();
-                            let _ = write!(tname, "{tid}");
+                            write!(tname, "{tid}").map_err(|_| "GPU IR text limit exceeded")?;
                             Some(tname)
                         }
                         Some(TokenTree::Group(_) | TokenTree::Literal(_) | TokenTree::Punct(_)) | None => None,
@@ -2073,20 +2048,20 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         while f.olen > 0
                             && matches!(f.ops.get(f.olen - 1), Some(Some(Op::Unary(_))))
                         {
-                            f.apply_top_op();
+                            f.apply_top_op()?;
                         }
-                        match tname.as_str() {
+                        match tname.as_str()? {
                             "f32" => {
-                                let v = f.pop_val();
-                                f.push_val(mk_cast("F32", v, sp));
+                                let v = f.pop_val()?;
+                                f.push_val(mk_cast("F32", v, sp))?;
                             }
                             "u32" => {
-                                let v = f.pop_val();
-                                f.push_val(mk_cast("U32", v, sp));
+                                let v = f.pop_val()?;
+                                f.push_val(mk_cast("U32", v, sp))?;
                             }
                             "i32" => {
-                                let v = f.pop_val();
-                                f.push_val(mk_cast("I32", v, sp));
+                                let v = f.pop_val()?;
+                                f.push_val(mk_cast("I32", v, sp))?;
                             }
                             "usize" => {}
                             _ => {}
@@ -2096,7 +2071,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                     }
                     f.pos = p + 1;
                 } else if let Some((op_name, prec, step)) = match_binop(&f.toks, p) {
-                    f.push_op(Op::Binary(op_name, prec));
+                    f.push_op(Op::Binary(op_name, prec))?;
                     f.expect_operand = true;
                     f.pos = p + step;
                     continue;
@@ -2108,7 +2083,7 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
 
         if let Some(nf) = next_frame {
             top += 1;
-            put(&mut stack, top, nf, "GPU IR nesting limit exceeded");
+            put(&mut stack, top, nf, "GPU IR nesting limit exceeded")?;
         }
     }
 }
@@ -2188,26 +2163,26 @@ fn finalize_call(
     args: &mut [Option<TokenStream>; 8],
     argc: usize,
     span: Span,
-) -> TokenStream {
+) -> IrResult<TokenStream> {
     if argc == 1 {
         if let Some((ty, lanes)) = splat_type(callee) {
-            return mk_construct(ty, repeat_arg(take(args, 0), lanes, span), span);
+            return Ok(mk_construct(ty, repeat_arg(take(args, 0)?, lanes, span), span));
         }
     }
     let short = callee.rsplit("::").next().unwrap_or(callee);
-    match short {
-        "Flat" | "Linear" | "Position" => take(args, 0),
+    Ok(match short {
+        "Flat" | "Linear" | "Position" => take(args, 0)?,
         "at" => {
-            let slice = take(args, 0);
-            let idx_e = take(args, 1);
+            let slice = take(args, 0)?;
+            let idx_e = take(args, 1)?;
             mk_index(slice, idx_e, span)
         }
-        "to_f32" => mk_cast("F32", take(args, 0), span),
-        "to_u32" => mk_cast("U32", take(args, 0), span),
-        "to_i32" => mk_cast("I32", take(args, 0), span),
+        "to_f32" => mk_cast("F32", take(args, 0)?, span),
+        "to_u32" => mk_cast("U32", take(args, 0)?, span),
+        "to_i32" => mk_cast("I32", take(args, 0)?, span),
         "saturate" => {
             let mut list = TokenStream::new();
-            list.extend(take(args, 0));
+            list.extend(take(args, 0)?);
             p_punct(&mut list, ',', Spacing::Alone, span);
             list.extend(mk_lit_f32(0.0, span));
             p_punct(&mut list, ',', Spacing::Alone, span);
@@ -2215,30 +2190,30 @@ fn finalize_call(
             mk_call("clamp", list, span)
         }
         "select" if argc == 3 => {
-            let cond = take(args, 0);
-            let then_val = take(args, 1);
-            let else_val = take(args, 2);
+            let cond = take(args, 0)?;
+            let then_val = take(args, 1)?;
+            let else_val = take(args, 2)?;
             mk_select(cond, then_val, else_val, span)
         }
         "atan2" if argc == 2 => {
-            let list = join_args(args, argc, span);
+            let list = join_args(args, argc, span)?;
             mk_call("atan2", list, span)
         }
         "lerp" => {
-            let list = join_args(args, argc, span);
+            let list = join_args(args, argc, span)?;
             mk_call("mix", list, span)
         }
-        "vec2" => mk_construct("Vec2", join_args(args, argc, span), span),
-        "vec3" => mk_construct("Vec3", join_args(args, argc, span), span),
-        "vec4" => mk_construct("Vec4", join_args(args, argc, span), span),
-        "uvec2" => mk_construct("UVec2", join_args(args, argc, span), span),
-        "uvec3" => mk_construct("UVec3", join_args(args, argc, span), span),
-        "uvec4" => mk_construct("UVec4", join_args(args, argc, span), span),
-        "ivec2" => mk_construct("IVec2", join_args(args, argc, span), span),
-        "ivec3" => mk_construct("IVec3", join_args(args, argc, span), span),
-        "ivec4" => mk_construct("IVec4", join_args(args, argc, span), span),
-        other => mk_call(other, join_args(args, argc, span), span),
-    }
+        "vec2" => mk_construct("Vec2", join_args(args, argc, span)?, span),
+        "vec3" => mk_construct("Vec3", join_args(args, argc, span)?, span),
+        "vec4" => mk_construct("Vec4", join_args(args, argc, span)?, span),
+        "uvec2" => mk_construct("UVec2", join_args(args, argc, span)?, span),
+        "uvec3" => mk_construct("UVec3", join_args(args, argc, span)?, span),
+        "uvec4" => mk_construct("UVec4", join_args(args, argc, span)?, span),
+        "ivec2" => mk_construct("IVec2", join_args(args, argc, span)?, span),
+        "ivec3" => mk_construct("IVec3", join_args(args, argc, span)?, span),
+        "ivec4" => mk_construct("IVec4", join_args(args, argc, span)?, span),
+        other => mk_call(other, join_args(args, argc, span)?, span),
+    })
 }
 
 fn finalize_method(
@@ -2247,26 +2222,22 @@ fn finalize_method(
     args: &mut [Option<TokenStream>; 8],
     argc: usize,
     span: Span,
-) -> TokenStream {
-    match method {
+) -> IrResult<TokenStream> {
+    Ok(match method {
         "get" => obj,
         "global" if argc == 0 => {
-            let name = extract_var_str(&obj);
-            mk_thread_coord("ThreadGlobal", name.as_str(), span)
+            mk_named_expr("ThreadGlobal", resource_name(&obj)?, span)
         }
         "local" if argc == 0 => {
-            let name = extract_var_str(&obj);
-            mk_thread_coord("ThreadLocal", name.as_str(), span)
+            mk_named_expr("ThreadLocal", resource_name(&obj)?, span)
         }
         "group" if argc == 0 => {
-            let name = extract_var_str(&obj);
-            mk_thread_coord("ThreadGroup", name.as_str(), span)
+            mk_named_expr("ThreadGroup", resource_name(&obj)?, span)
         }
         "len" if argc == 0 => {
-            let name = extract_var_str(&obj);
-            mk_buffer_len(name.as_str(), span)
+            mk_named_expr("BufferLen", resource_name(&obj)?, span)
         }
-        "read" if argc == 1 => mk_index(obj, take(args, 0), span),
+        "read" if argc == 1 => mk_index(obj, take(args, 0)?, span),
         "xy" | "zw" | "xyz" | "xz" | "yw" | "yx" | "xx" | "yy" | "zz" | "ww" => mk_field(obj, method, span),
         "rgb" if argc == 0 => mk_field(obj, "xyz", span),
         "as_ivec2" if argc == 0 => mk_cast("IVec2", obj, span),
@@ -2275,20 +2246,20 @@ fn finalize_method(
         "is_infinite" if argc == 0 => mk_call("isinf", obj, span),
         "sample" if argc == 2 => {
             // `tex.sample(smp, uv)` -> `IrExpr::Sample2d { tex, smp, uv, level: None }`
-            let tex_name = extract_var_str(&obj);
-            let smp_e = take(args, 0);
-            let smp_name = extract_var_str(&smp_e);
-            let uv_e = take(args, 1);
+            let tex_name = resource_name(&obj)?;
+            let smp_e = take(args, 0)?;
+            let smp_name = resource_name(&smp_e)?;
+            let uv_e = take(args, 1)?;
             let mut out = TokenStream::new();
             p_path(&mut out, &["gpu", "emit", "IrExpr", "Sample2d"], span);
             let mut b = TokenStream::new();
             p_ident(&mut b, "tex", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, tex_name.as_str(), span);
+            b.extend(tex_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "smp", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, smp_name.as_str(), span);
+            b.extend(smp_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "uv", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
@@ -2302,21 +2273,21 @@ fn finalize_method(
         }
         "sample_level" => {
             // `tex.sample_level(smp, uv, level)` -> `IrExpr::Sample2d { tex, smp, uv, level: Some(&lvl) }`
-            let tex_name = extract_var_str(&obj);
-            let smp_e = take(args, 0);
-            let smp_name = extract_var_str(&smp_e);
-            let uv_e = take(args, 1);
-            let lvl_e = take(args, 2);
+            let tex_name = resource_name(&obj)?;
+            let smp_e = take(args, 0)?;
+            let smp_name = resource_name(&smp_e)?;
+            let uv_e = take(args, 1)?;
+            let lvl_e = take(args, 2)?;
             let mut out = TokenStream::new();
             p_path(&mut out, &["gpu", "emit", "IrExpr", "Sample2d"], span);
             let mut b = TokenStream::new();
             p_ident(&mut b, "tex", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, tex_name.as_str(), span);
+            b.extend(tex_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "smp", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, smp_name.as_str(), span);
+            b.extend(smp_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "uv", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
@@ -2333,15 +2304,15 @@ fn finalize_method(
         }
         "load" if argc == 2 => {
             // `tex.load(coord, level)` -> `IrExpr::Load2d { tex, coord: &coord, level: &level }`
-            let tex_name = extract_var_str(&obj);
-            let coord_e = take(args, 0);
-            let lvl_e = take(args, 1);
+            let tex_name = resource_name(&obj)?;
+            let coord_e = take(args, 0)?;
+            let lvl_e = take(args, 1)?;
             let mut out = TokenStream::new();
             p_path(&mut out, &["gpu", "emit", "IrExpr", "Load2d"], span);
             let mut b = TokenStream::new();
             p_ident(&mut b, "tex", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, tex_name.as_str(), span);
+            b.extend(tex_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "coord", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
@@ -2355,14 +2326,14 @@ fn finalize_method(
         }
         "load_texel" if argc == 1 => {
             // `tex.load_texel(coord)` -> `IrExpr::LoadTexel2d { tex, coord: &coord }`
-            let tex_name = extract_var_str(&obj);
-            let coord_e = take(args, 0);
+            let tex_name = resource_name(&obj)?;
+            let coord_e = take(args, 0)?;
             let mut out = TokenStream::new();
             p_path(&mut out, &["gpu", "emit", "IrExpr", "LoadTexel2d"], span);
             let mut b = TokenStream::new();
             p_ident(&mut b, "tex", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, tex_name.as_str(), span);
+            b.extend(tex_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "coord", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
@@ -2372,15 +2343,15 @@ fn finalize_method(
         }
         "store" if argc == 2 => {
             // `tex.store(coord, value)` -> `IrExpr::Store2d { tex, coord: &coord, value: &value }`
-            let tex_name = extract_var_str(&obj);
-            let coord_e = take(args, 0);
-            let val_e = take(args, 1);
+            let tex_name = resource_name(&obj)?;
+            let coord_e = take(args, 0)?;
+            let val_e = take(args, 1)?;
             let mut out = TokenStream::new();
             p_path(&mut out, &["gpu", "emit", "IrExpr", "Store2d"], span);
             let mut b = TokenStream::new();
             p_ident(&mut b, "tex", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
-            p_str(&mut b, tex_name.as_str(), span);
+            b.extend(tex_name);
             p_punct(&mut b, ',', Spacing::Alone, span);
             p_ident(&mut b, "coord", span);
             p_punct(&mut b, ':', Spacing::Alone, span);
@@ -2393,27 +2364,27 @@ fn finalize_method(
             out
         }
         "trace_closest" if argc == 5 => {
-            mk_trace_expr("TraceClosest", &obj, args, span)
+            mk_trace_expr("TraceClosest", &obj, args, span)?
         }
         "trace_occluded" if argc == 5 => {
-            mk_trace_expr("TraceOccluded", &obj, args, span)
+            mk_trace_expr("TraceOccluded", &obj, args, span)?
         }
-        "wrapping_mul" if argc == 1 => mk_binary("Mul", obj, take(args, 0), span),
-        "wrapping_add" if argc == 1 => mk_binary("Add", obj, take(args, 0), span),
-        "wrapping_sub" if argc == 1 => mk_binary("Sub", obj, take(args, 0), span),
+        "wrapping_mul" if argc == 1 => mk_binary("Mul", obj, take(args, 0)?, span),
+        "wrapping_add" if argc == 1 => mk_binary("Add", obj, take(args, 0)?, span),
+        "wrapping_sub" if argc == 1 => mk_binary("Sub", obj, take(args, 0)?, span),
         "abs" | "floor" | "ceil" | "round" | "sqrt" | "length" => mk_call(method, obj, span),
         "min" | "max" | "pow" | "dot" | "atan2" => {
             let mut list = obj;
             p_punct(&mut list, ',', Spacing::Alone, span);
-            list.extend(take(args, 0));
+            list.extend(take(args, 0)?);
             mk_call(method, list, span)
         }
         "clamp" => {
             let mut list = obj;
             p_punct(&mut list, ',', Spacing::Alone, span);
-            list.extend(take(args, 0));
+            list.extend(take(args, 0)?);
             p_punct(&mut list, ',', Spacing::Alone, span);
-            list.extend(take(args, 1));
+            list.extend(take(args, 1)?);
             mk_call("clamp", list, span)
         }
         "saturate" => {
@@ -2428,29 +2399,28 @@ fn finalize_method(
             let mut list = obj;
             for i in 0..argc {
                 p_punct(&mut list, ',', Spacing::Alone, span);
-                list.extend(take(args, i));
+                list.extend(take(args, i)?);
             }
             mk_call(other, list, span)
         }
-    }
+    })
 }
 
-fn extract_var_str(expr_ts: &TokenStream) -> SmallStr<64> {
-    let mut s = SmallStr::<128>::new();
-    let _ = write!(s, "{expr_ts}");
-    // `expr_ts` is `::gpu::emit::IrExpr::Var("name")` -> extract inside quotes!
-    let raw = s.as_str();
-    let mut out = SmallStr::<64>::new();
-    if let Some(q0) = raw.find('"') {
-        if let Some(rest) = raw.get(q0 + 1..) {
-            if let Some(q1) = rest.find('"') {
-                if let Some(inner) = rest.get(..q1) {
-                    out.push_str(inner);
+/// Recover only the literal from our own IrExpr::Var(name) token shape.
+/// Formatting the entire expression would recurse through arbitrary groups.
+fn resource_name(expr: &TokenStream) -> IrResult<TokenStream> {
+    let mut tokens = expr.clone().into_iter();
+    while let Some(tt) = tokens.next() {
+        if is_id(Some(&tt), "Var") {
+            if let Some(TokenTree::Group(group)) = tokens.next() {
+                if group.delimiter() == Delimiter::Parenthesis && tokens.next().is_none() {
+                    return Ok(group.stream());
                 }
             }
+            break;
         }
     }
-    out
+    Err("expected GPU IR resource variable")
 }
 
 fn mk_trace_expr(
@@ -2458,19 +2428,19 @@ fn mk_trace_expr(
     obj: &TokenStream,
     args: &mut [Option<TokenStream>; 8],
     span: Span,
-) -> TokenStream {
-    let tlas_name = extract_var_str(obj);
-    let origin_e = take(args, 0);
-    let dir_e = take(args, 1);
-    let tmin_e = take(args, 2);
-    let tmax_e = take(args, 3);
-    let mask_e = take(args, 4);
+) -> IrResult<TokenStream> {
+    let tlas_name = resource_name(obj)?;
+    let origin_e = take(args, 0)?;
+    let dir_e = take(args, 1)?;
+    let tmin_e = take(args, 2)?;
+    let tmax_e = take(args, 3)?;
+    let mask_e = take(args, 4)?;
     let mut out = TokenStream::new();
     p_path(&mut out, &["gpu", "emit", "IrExpr", variant], span);
     let mut b = TokenStream::new();
     p_ident(&mut b, "tlas", span);
     p_punct(&mut b, ':', Spacing::Alone, span);
-    p_str(&mut b, tlas_name.as_str(), span);
+    b.extend(tlas_name);
     p_punct(&mut b, ',', Spacing::Alone, span);
     p_ident(&mut b, "origin", span);
     p_punct(&mut b, ':', Spacing::Alone, span);
@@ -2492,66 +2462,47 @@ fn mk_trace_expr(
     p_punct(&mut b, ':', Spacing::Alone, span);
     p_ref(&mut b, mask_e, span);
     p_group(&mut out, Delimiter::Brace, b, span);
-    out
+    Ok(out)
 }
 
-fn repeat_arg(a0: TokenStream, count: usize, span: Span) -> TokenStream {
-    // Re-stream through a temporary `Group` so arbitrarily complex `VecN::splat(...)`
-    // arguments are duplicated losslessly with exact spans and zero truncation.
-    let holder = Group::new(Delimiter::Parenthesis, a0);
-    let mut out = holder.stream();
-    for _ in 1..count {
-        p_punct(&mut out, ',', Spacing::Alone, span);
-        out.extend(holder.stream());
-    }
-    out
+fn repeat_arg(mut arg: TokenStream, count: usize, span: Span) -> TokenStream {
+    // IrExpr is Copy. Emit [arg; count] to avoid exponential token growth
+    // for nested splats while preserving the argument's original spans.
+    p_punct(&mut arg, ';', Spacing::Alone, span);
+    super::push_lit_usize(&mut arg, count, span);
+    arg
 }
 
-fn join_args(args: &mut [Option<TokenStream>; 8], argc: usize, span: Span) -> TokenStream {
+fn join_args(args: &mut [Option<TokenStream>; 8], argc: usize, span: Span) -> IrResult<TokenStream> {
     let mut out = TokenStream::new();
     for i in 0..argc {
         if i > 0 {
             p_punct(&mut out, ',', Spacing::Alone, span);
         }
-        out.extend(take(args, i));
+        out.extend(take(args, i)?);
     }
-    out
+    Ok(out)
 }
 
-fn lower_literal(raw: &str, span: Span) -> TokenStream {
-    let mut out = TokenStream::new();
-    if raw.ends_with("u32") {
-        p_path(&mut out, &["gpu", "emit", "IrExpr", "LitU32"], span);
-        if let Ok(lit) = raw.parse::<TokenStream>() {
-            p_group(&mut out, Delimiter::Parenthesis, lit, span);
-        }
-        return out;
-    }
-    if raw.ends_with("i32") {
-        p_path(&mut out, &["gpu", "emit", "IrExpr", "LitI32"], span);
-        if let Ok(lit) = raw.parse::<TokenStream>() {
-            p_group(&mut out, Delimiter::Parenthesis, lit, span);
-        }
-        return out;
-    }
+fn lower_literal(lit: &Literal, raw: &str, span: Span) -> TokenStream {
     let is_radix_int = raw.starts_with("0x")
         || raw.starts_with("0X")
         || raw.starts_with("0b")
         || raw.starts_with("0B")
         || raw.starts_with("0o")
         || raw.starts_with("0O");
-    if !is_radix_int && (raw.contains('.') || raw.contains('e') || raw.contains('E') || raw.ends_with("f32")) {
-        p_path(&mut out, &["gpu", "emit", "IrExpr", "LitF32"], span);
-        if let Ok(lit) = raw.parse::<TokenStream>() {
-            p_group(&mut out, Delimiter::Parenthesis, lit, span);
-        }
-        return out;
-    }
-    // Plain integer literal defaults to u32 in shader indexing/bitops.
-    p_path(&mut out, &["gpu", "emit", "IrExpr", "LitU32"], span);
-    if let Ok(lit) = raw.parse::<TokenStream>() {
-        p_group(&mut out, Delimiter::Parenthesis, lit, span);
-    }
+    let variant = if raw.ends_with("i32") {
+        "LitI32"
+    } else if !is_radix_int && (raw.contains('.') || raw.contains('e') || raw.contains('E') || raw.ends_with("f32")) {
+        "LitF32"
+    } else {
+        // Plain integer literal defaults to u32 in shader indexing/bitops.
+        "LitU32"
+    };
+    let mut out = TokenStream::new();
+    p_path(&mut out, &["gpu", "emit", "IrExpr", variant], span);
+    let inner = TokenStream::from(TokenTree::Literal(lit.clone()));
+    p_group(&mut out, Delimiter::Parenthesis, inner, span);
     out
 }
 
@@ -2576,8 +2527,8 @@ fn is_non_struct_keyword(name: &str) -> bool {
 
 /// Extracts comma-separated field value expressions from a struct literal body
 /// (`{ f1: e1, f2: e2, f3 }`), stripping leading `field:` labels and preserving shorthand `f3`.
-fn extract_struct_lit_args(stream: TokenStream, span: Span) -> TokenStream {
-    let toks = TokBuf::<512>::from_stream(stream);
+fn extract_struct_lit_args(stream: TokenStream, span: Span) -> IrResult<TokenStream> {
+    let toks = TokBuf::<512>::from_stream(stream)?;
     let mut out = TokenStream::new();
     let mut emitted_any = false;
     let mut i = 0usize;
@@ -2617,7 +2568,7 @@ fn extract_struct_lit_args(stream: TokenStream, span: Span) -> TokenStream {
             k += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 fn mk_select(cond: TokenStream, then_val: TokenStream, else_val: TokenStream, span: Span) -> TokenStream {
@@ -2644,13 +2595,13 @@ fn mk_struct_construct(
     fields: &mut [Option<TokenStream>; 16],
     field_count: usize,
     span: Span,
-) -> TokenStream {
+) -> IrResult<TokenStream> {
     let mut args = TokenStream::new();
     for i in 0..field_count {
         if i > 0 {
             p_punct(&mut args, ',', Spacing::Alone, span);
         }
-        args.extend(take(fields, i));
+        args.extend(take(fields, i)?);
     }
     let mut out = TokenStream::new();
     p_path(&mut out, &["gpu", "emit", "IrExpr", "Construct"], span);
@@ -2663,7 +2614,7 @@ fn mk_struct_construct(
     p_punct(&mut inner, '&', Spacing::Alone, span);
     p_group(&mut inner, Delimiter::Bracket, args, span);
     p_group(&mut out, Delimiter::Parenthesis, inner, span);
-    out
+    Ok(out)
 }
 
 fn mk_lit_f32(v: f32, span: Span) -> TokenStream {
@@ -2776,61 +2727,47 @@ fn mk_cast(ty_variant: &str, a: TokenStream, span: Span) -> TokenStream {
     out
 }
 
-fn mk_thread_coord(variant: &str, param: &str, span: Span) -> TokenStream {
+fn mk_named_expr(variant: &str, name: TokenStream, span: Span) -> TokenStream {
     let mut out = TokenStream::new();
     p_path(&mut out, &["gpu", "emit", "IrExpr", variant], span);
-    let mut inner = TokenStream::new();
-    p_str(&mut inner, param, span);
-    p_group(&mut out, Delimiter::Parenthesis, inner, span);
-    out
-}
-
-fn mk_buffer_len(param: &str, span: Span) -> TokenStream {
-    let mut out = TokenStream::new();
-    p_path(&mut out, &["gpu", "emit", "IrExpr", "BufferLen"], span);
-    let mut inner = TokenStream::new();
-    p_str(&mut inner, param, span);
-    p_group(&mut out, Delimiter::Parenthesis, inner, span);
+    p_group(&mut out, Delimiter::Parenthesis, name, span);
     out
 }
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Write as _;
     use super::{SmallStr, assignment_op, put, require_transparent_projection, splat_type, take};
 
     #[test]
-    #[should_panic(expected = "GPU IR text exceeds")]
     fn identifiers_cannot_alias_after_a_common_prefix() {
         let mut name = SmallStr::<4>::new();
-        name.push_str("ab");
-        name.push_str("cd");
-        assert_eq!(name.as_str(), "abcd");
-        name.push_str("e");
+        assert!(name.write_str("ab").is_ok());
+        assert!(name.write_str("cd").is_ok());
+        assert_eq!(name.as_str(), Ok("abcd"));
+        assert!(name.write_str("é").is_err());
     }
 
     #[test]
-    #[should_panic(expected = "transparent .0")]
     fn tuple_projection_cannot_stall_the_expression_cursor() {
-        require_transparent_projection("0");
-        require_transparent_projection("1");
+        assert!(require_transparent_projection("0").is_ok());
+        assert!(require_transparent_projection("1").is_err());
     }
 
     #[test]
-    #[should_panic(expected = "nesting limit")]
     fn overflowing_a_frame_stack_cannot_drop_the_child() {
         let mut frames = [None; 2];
-        put(&mut frames, 0, 1, "nesting limit");
-        put(&mut frames, 1, 2, "nesting limit");
+        assert!(put(&mut frames, 0, 1, "nesting limit").is_ok());
+        assert!(put(&mut frames, 1, 2, "nesting limit").is_ok());
         assert_eq!(frames, [Some(1), Some(2)]);
-        put(&mut frames, 2, 3, "nesting limit");
+        assert!(put(&mut frames, 2, 3, "nesting limit").is_err());
     }
 
     #[test]
-    #[should_panic(expected = "missing GPU IR operand or argument")]
     fn consuming_an_argument_twice_cannot_manufacture_zero() {
         let mut args = [Some(42)];
-        assert_eq!(take(&mut args, 0), 42);
-        take(&mut args, 0);
+        assert_eq!(take(&mut args, 0), Ok(42));
+        assert!(take(&mut args, 0).is_err());
     }
 
     #[test]

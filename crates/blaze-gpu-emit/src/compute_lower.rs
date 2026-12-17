@@ -113,6 +113,11 @@ pub fn count_event_ops(events: &EventArray) -> (usize, usize) {
     (signals, waits)
 }
 
+const AIR_CAPACITY: ComputeAirLowerError =
+    ComputeAirLowerError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
+        what: "cannot reserve compute AIR tables",
+    });
+
 fn lower_compute_body(
     graph: &ComputeGraph,
     func_name: &str,
@@ -123,23 +128,64 @@ fn lower_compute_body(
     let &[primary_out] = graph.outputs() else {
         return Err(ComputeAirLowerError::OutputCount { count: graph.outputs().len() });
     };
-    let primary_out = primary_out.index();
+    let output_id = primary_out;
+    let primary_out = output_id.index();
     let n_count = graph.nodes().len();
+    // AIR pools use u32 ranges. Each stream/map/reduction contributes fewer than
+    // 16 entries per pool. Reserve another 256 for the root, tile and single
+    // structured matmul or online attention body, independent of loop extents.
+    if !u32::try_from(n_count).is_ok_and(|count| count <= (u32::MAX - 256) / 16)
+        || u32::try_from(func_name.len()).is_err()
+    {
+        return Err(ComputeAirLowerError::UnsupportedNode { node: output_id });
+    }
 
     // Collect live input slots and their scalar types.
     let mut input_slot_tys = [None; MAX_INPUTS];
     let out_node = &graph.nodes()[primary_out];
     let pointwise = matches!(out_node.op, ComputeOp::Input { .. } | ComputeOp::Map { .. });
     let mut stream_inputs = LinearGuard::new(
-        BitCol::from_elem(false, if pointwise { 0 } else { n_count }),
+        BitCol::try_from_elem(false, if pointwise { 0 } else { n_count })
+            .map_err(|_| AIR_CAPACITY)?,
         |bits: BitCol| bits.drop_with(alloc),
     );
+    // The fixed root, optional tile, output and pointwise loop need at most
+    // eight nodes, three regions and sixteen value slots plus root parameters.
+    // Count every live operation, including any unused pointwise producers.
+    let mut node_bound = 8usize;
+    let mut region_bound = 3usize;
+    let mut value_bound = 16usize;
+    let mut stage_bound = 0usize;
     let mut max_slot: usize = 0;
     for (idx, node) in graph.nodes().iter().enumerate() {
         let id = ComputeNodeId(usize_to_u32_sat(idx));
         if graph.is_dead(id) {
             continue;
         }
+        // The node count guard above bounds these sums even on 32-bit hosts.
+        // Only the primary output can emit a structured loop nest.
+        let (nodes, regions, values) = match node.op {
+            ComputeOp::Input { .. } => (1, 0, 2),
+            ComputeOp::Map { kind: ElemOp::NegInfMask, .. } if pointwise => (6, 0, 6),
+            ComputeOp::Map { .. } if pointwise => (2, 0, 2),
+            ComputeOp::Map { .. } => (3, 1, 6),
+            ComputeOp::Reduce { .. } => (2, 0, 2),
+            ComputeOp::FusedMapReduce { .. } => {
+                stage_bound += 1;
+                (4, 1, 7)
+            }
+            ComputeOp::MatMul { .. } | ComputeOp::FusedFlashAttention { .. } => {
+                if idx == primary_out { (96, 6, 192) } else { (0, 0, 0) }
+            }
+            ComputeOp::Softmax { .. }
+            | ComputeOp::Worklist { .. }
+            | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. }
+            | ComputeOp::FusedMapStencil { .. } => (0, 0, 0),
+        };
+        node_bound += nodes;
+        region_bound += regions;
+        value_bound += values;
         if !pointwise && matches!(node.op, ComputeOp::Map { .. } | ComputeOp::Reduce { .. }) {
             node.op.for_each_input(|dep| stream_inputs.set(dep.index(), true));
         }
@@ -156,14 +202,15 @@ fn lower_compute_body(
         }
     }
 
-    let output_id = ComputeNodeId(usize_to_u32_sat(primary_out));
-    if let Some(annotation) = graph.tile(output_id) {
-        let [m, n, ..] = annotation.layout.shape;
-        tile.get_or_insert([
-            u16::try_from(m).unwrap_or(u16::MAX),
-            u16::try_from(n).unwrap_or(u16::MAX),
-            1,
-        ]);
+    let to_tile = |extent: u32| {
+        u16::try_from(extent)
+            .map_err(|_| ComputeAirLowerError::UnsupportedNode { node: output_id })
+    };
+    if tile.is_none() {
+        if let Some(annotation) = graph.tile(output_id) {
+            let [m, n, ..] = annotation.layout.shape;
+            tile = Some([to_tile(m)?, to_tile(n)?, 1]);
+        }
     }
     let out_elem_ty = out_node.ty;
     let ptr_space = AddrSpace::Global;
@@ -193,7 +240,22 @@ fn lower_compute_body(
     }
 
     let mut module = LinearGuard::new(AirGpuModule::new(), |m: AirGpuModule| m.drop_with(alloc));
-    let param_slice = param_specs.get(..=state_param_idx).unwrap_or(&param_specs);
+    let param_slice = param_specs.get(..=state_param_idx)
+        .ok_or(ComputeAirLowerError::TooManyInputs { max: MAX_INPUTS })?;
+    // Reserve before reading any generated ports. All create_region and
+    // push_node calls below (including append_for and append_node) have at
+    // most four ports or a bounded root parameter list. Their reservations
+    // therefore fit without further allocation. Value slots include results
+    // and loop init lists as well as formal parameters and node outputs.
+    value_bound += param_slice.len();
+    module.nodes.try_reserve_exact(node_bound).map_err(|_| AIR_CAPACITY)?;
+    module.regions.try_reserve_exact(region_bound).map_err(|_| AIR_CAPACITY)?;
+    module.vals.try_reserve_exact(value_bound).map_err(|_| AIR_CAPACITY)?;
+    module.val_pool.try_reserve_exact(value_bound).map_err(|_| AIR_CAPACITY)?;
+    module.node_pool.try_reserve_exact(node_bound).map_err(|_| AIR_CAPACITY)?;
+    module.fused_stages.try_reserve_exact(stage_bound).map_err(|_| AIR_CAPACITY)?;
+    module.names.try_reserve(func_name.len()).map_err(|_| AIR_CAPACITY)?;
+    module.funcs.try_reserve(1).map_err(|_| AIR_CAPACITY)?;
     let root = module.create_region(RegionKind::FuncRoot, param_slice);
     let Some(&out_buf_val) = module.region_params(root).get(out_buf_param_idx) else {
         return Err(ComputeAirLowerError::TooManyInputs { max: MAX_INPUTS });
@@ -205,12 +267,13 @@ fn lower_compute_body(
 
     let mut root_nodes =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<NodeId>| v.drop_with(alloc));
+    root_nodes.try_reserve_exact(node_bound).map_err(|_| AIR_CAPACITY)?;
     let mut node_vals =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
-    node_vals.resize(n_count, ValId(u32::MAX));
+    node_vals.try_resize(n_count, ValId(u32::MAX)).map_err(|_| AIR_CAPACITY)?;
     let mut node_buf_vals =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
-    node_buf_vals.resize(n_count, ValId(u32::MAX));
+    node_buf_vals.try_resize(n_count, ValId(u32::MAX)).map_err(|_| AIR_CAPACITY)?;
 
     if pointwise {
         cur_state = build_pointwise_output(
@@ -477,8 +540,9 @@ fn lower_compute_body(
                         });
                     }
                 }
-                let to_tile = |extent| u16::try_from(extent).unwrap_or(u16::MAX).max(1);
-                tile.get_or_insert([to_tile(seq_len), to_tile(head_dim), to_tile(tile_k)]);
+                if tile.is_none() {
+                    tile = Some([to_tile(seq_len)?, to_tile(head_dim)?, to_tile(tile_k)?]);
+                }
                 cur_state = build_online_attention(
                     &mut module,
                     &mut root_nodes,
@@ -654,7 +718,7 @@ fn build_pointwise_output(
     let len = u32::try_from(nodes[output].shape.elem_count()).map_err(|_| unsupported(output))?;
     let mut reachable =
         LinearGuard::new(CompactVec::new(), |v: CompactVec<bool>| v.drop_with(alloc));
-    reachable.resize(nodes.len(), false);
+    reachable.try_resize(nodes.len(), false).map_err(|_| AIR_CAPACITY)?;
     reachable.as_mut_slice()[output] = true;
     for (idx, node) in nodes.iter().enumerate().rev() {
         if !reachable.as_slice()[idx] {
@@ -707,8 +771,12 @@ fn build_pointwise_output(
     });
     let params = module.region_params(root);
     let mut pointers = [ValId(u32::MAX); MAX_INPUTS];
-    let input_count = params.len() - 2;
-    pointers[..input_count].copy_from_slice(&params[..input_count]);
+    let [input_params @ .., _, _] = params else { return Err(unsupported(output)) };
+    let slots = pointers.get_mut(..input_params.len()).ok_or(unsupported(output))?;
+    slots.copy_from_slice(input_params);
+    let mut values = LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
+    values.try_resize(nodes.len(), ValId(u32::MAX)).map_err(|_| AIR_CAPACITY)?;
+    let mut failure = None;
     let [state] = append_for(
         module,
         root_nodes,
@@ -718,9 +786,6 @@ fn build_pointwise_output(
         [AirGpuTy::State],
         EffectMask::READ_MEM | EffectMask::WRITE_MEM,
         |module, body, index, [mut state]| {
-            let mut values =
-                LinearGuard::new(CompactVec::new(), |v: CompactVec<ValId>| v.drop_with(alloc));
-            values.resize(nodes.len(), ValId(u32::MAX));
             for (idx, node) in nodes.iter().enumerate() {
                 if !reachable.as_slice()[idx] {
                     continue;
@@ -751,22 +816,16 @@ fn build_pointwise_output(
                                 [ty],
                             )[0]
                         };
+                        // Verification guarantees the second operand only for binary maps.
+                        let binary = |op| NodeKind::Binary {
+                            op,
+                            lhs,
+                            rhs: values.as_slice()[inputs[1].index()],
+                        };
                         let kind = match kind {
-                            ElemOp::Add | ElemOp::Sub | ElemOp::Mul => {
-                                let op = match kind {
-                                    ElemOp::Add => BinaryOp::Add,
-                                    ElemOp::Sub => BinaryOp::Sub,
-                                    ElemOp::Mul => BinaryOp::Mul,
-                                    ElemOp::Scale(_) | ElemOp::Exp | ElemOp::NegInfMask | ElemOp::Cast => {
-                                        unreachable!("binary map has two operands")
-                                    }
-                                };
-                                NodeKind::Binary {
-                                    op,
-                                    lhs,
-                                    rhs: values.as_slice()[inputs[1].index()],
-                                }
-                            }
+                            ElemOp::Add => binary(BinaryOp::Add),
+                            ElemOp::Sub => binary(BinaryOp::Sub),
+                            ElemOp::Mul => binary(BinaryOp::Mul),
                             ElemOp::Scale(bits) => {
                                 let rhs = push(NodeKind::ConstF32(bits), AirGpuTy::F32);
                                 NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs }
@@ -808,7 +867,8 @@ fn build_pointwise_output(
                     | ComputeOp::Fft2d { .. }
                     | ComputeOp::Stencil2d { .. }
                     | ComputeOp::FusedMapStencil { .. } => {
-                        unreachable!("pointwise graph was validated before emitting the loop")
+                        failure = Some(unsupported(idx));
+                        return [state];
                     }
                 };
                 values.as_mut_slice()[idx] = value;
@@ -823,7 +883,10 @@ fn build_pointwise_output(
             )
         },
     );
-    Ok(state)
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(state),
+    }
 }
 
 /// Online softmax streams each key/value row once per query. The output row carries the

@@ -206,10 +206,9 @@ impl SourceFile {
         }
         // Last entry with `entry.logical_pos <= logical`.
         let idx = splices.partition_point(|e| e.logical_pos <= logical);
-        if idx == 0 {
-            logical
-        } else {
-            logical.saturating_add(splices[idx - 1].cumulative_removed)
+        match idx.checked_sub(1).and_then(|i| splices.get(i)) {
+            Some(entry) => logical.saturating_add(entry.cumulative_removed),
+            None => logical,
         }
     }
 
@@ -237,12 +236,11 @@ impl SourceFile {
     /// Returns 1-based physical `(line, column)` for a raw byte offset in this file.
     pub fn line_col(&self, raw_at: u32) -> (u32, u32) {
         let starts = self.raw_line_starts.as_slice();
-        if starts.is_empty() {
+        let count = starts.partition_point(|&s| s <= raw_at);
+        let Some(&line_start) = count.checked_sub(1).and_then(|i| starts.get(i)) else {
             return (1, 1);
-        }
-        let line_idx = starts.partition_point(|&s| s <= raw_at).saturating_sub(1);
-        let line_start = starts[line_idx];
-        let line = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
+        };
+        let line = u32::try_from(count).unwrap_or(u32::MAX);
         let col = raw_at.saturating_sub(line_start).saturating_add(1);
         (line, col)
     }
@@ -437,7 +435,8 @@ fn splice_phase_1_2(
     spliced: &mut CompactVec<u8>,
     splices: &mut CompactVec<SpliceEntry>,
     raw_line_starts: &mut CompactVec<u32>,
-) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+) -> Result<(), SourceError> using alloc: Alloc<'_> {
+    let offset = |n: usize| u32::try_from(n).map_err(|_| SourceError::FileTooLarge { len: n });
     let mut i: usize = 0;
     let mut removed: u32 = 0;
 
@@ -463,55 +462,38 @@ fn splice_phase_1_2(
     }
 
     // Strip UTF-8 BOM if present at byte 0.
-    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+    if raw.starts_with(b"\xEF\xBB\xBF") {
         i = 3;
         record_removal(splices, 0, 3, &mut removed)?;
     }
 
-    let len = raw.len();
-    while i < len {
-        let b = raw[i];
+    // Each cursor advances only over bytes observed in raw, whose length
+    // was checked against MAX_SOURCE_BYTES before splicing.
+    while let Some(&b) = raw.get(i) {
         if b == b'\\' {
-            // Check for `\<horizontal-ws>*(\r\n|\n|\r)`.
             let mut j = i + 1;
-            while j < len && (raw[j] == b' ' || raw[j] == b'\t') {
+            while matches!(raw.get(j), Some(b' ' | b'\t')) {
                 j += 1;
             }
-            if j < len && (raw[j] == b'\n' || raw[j] == b'\r') {
-                let nl_end = if raw[j] == b'\r' && j + 1 < len && raw[j + 1] == b'\n' {
-                    j + 2
-                } else {
-                    j + 1
-                };
-                raw_line_starts.try_push(nl_end as u32).map_err(|r| r.why)?;
-                let delta = (nl_end - i) as u32;
-                let logical_pos = spliced.len() as u32;
-                record_removal(splices, logical_pos, delta, &mut removed)?;
+            if matches!(raw.get(j), Some(b'\n' | b'\r')) {
+                let crlf = raw.get(j) == Some(&b'\r') && raw.get(j + 1) == Some(&b'\n');
+                let nl_end = j + if crlf { 2 } else { 1 };
+                raw_line_starts.try_push(offset(nl_end)?)?;
+                record_removal(splices, offset(spliced.len())?, offset(nl_end - i)?, &mut removed)?;
                 i = nl_end;
                 continue;
             }
-            spliced.try_push(b'\\').map_err(|r| r.why)?;
-            i += 1;
-        } else if b == b'\r' {
-            if i + 1 < len && raw[i + 1] == b'\n' {
-                // `\r\n` -> `\n`: 1 byte removed at this logical position.
-                let logical_pos = spliced.len() as u32;
-                record_removal(splices, logical_pos, 1, &mut removed)?;
-                spliced.try_push(b'\n').map_err(|r| r.why)?;
-                i += 2;
-                raw_line_starts.try_push(i as u32).map_err(|r| r.why)?;
-            } else {
-                // Lone `\r` -> `\n`: 1-to-1 replacement, no byte count delta.
-                spliced.try_push(b'\n').map_err(|r| r.why)?;
+        }
+        if b == b'\r' || b == b'\n' {
+            if b == b'\r' && raw.get(i + 1) == Some(&b'\n') {
+                record_removal(splices, offset(spliced.len())?, 1, &mut removed)?;
                 i += 1;
-                raw_line_starts.try_push(i as u32).map_err(|r| r.why)?;
             }
-        } else if b == b'\n' {
-            spliced.try_push(b'\n').map_err(|r| r.why)?;
+            spliced.try_push(b'\n')?;
             i += 1;
-            raw_line_starts.try_push(i as u32).map_err(|r| r.why)?;
+            raw_line_starts.try_push(offset(i)?)?;
         } else {
-            spliced.try_push(b).map_err(|r| r.why)?;
+            spliced.try_push(b)?;
             i += 1;
         }
     }

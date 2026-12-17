@@ -206,7 +206,7 @@ pub fn check_npu_eligible(
         return Err(NpuIneligibleReason::EmptyGraph);
     }
     let verified = graph.verify().map_err(|_| NpuIneligibleReason::UnverifiedGraph)?;
-    if u16::try_from(graph.outputs().len() - 1).is_err() {
+    if graph.outputs().len() > usize::from(u16::MAX) + 1 {
         return Err(NpuIneligibleReason::AbiOverflow);
     }
 
@@ -215,7 +215,7 @@ pub fn check_npu_eligible(
     const SLOT_WORDS: usize = (1_usize << u16::BITS) / SLOT_WORD_BITS;
     let mut input_slots = [0u64; SLOT_WORDS];
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+        let id = ComputeNodeId(u32::try_from(idx).map_err(|_| NpuIneligibleReason::AbiOverflow)?);
         if graph.is_dead(id) {
             continue;
         }
@@ -225,7 +225,9 @@ pub fn check_npu_eligible(
         match node.op {
             ComputeOp::Input { slot, .. } => {
                 let slot_index = usize::from(slot);
-                let word = &mut input_slots[slot_index / SLOT_WORD_BITS];
+                let word = input_slots
+                    .get_mut(slot_index / SLOT_WORD_BITS)
+                    .ok_or(NpuIneligibleReason::AbiOverflow)?;
                 let bit = 1u64 << (slot_index % SLOT_WORD_BITS);
                 if *word & bit != 0 {
                     return Err(NpuIneligibleReason::DuplicateInputSlot { slot });
@@ -325,7 +327,7 @@ pub fn check_npu_eligible(
         | ComputeOp::FusedMapReduce { input, axis, .. } = node.op
         {
             let shape = graph.node(input).ok_or(NpuIneligibleReason::UnverifiedGraph)?.shape;
-            let reduced = mil_reduction_abi(shape, axis);
+            let reduced = mil_reduction_abi(shape, axis)?;
             // A keep_dims reduction can occupy many more padded rows than its
             // reshaped result. Charge the intermediate only when MIL emits both.
             if reduced.dims() != dims {
@@ -340,7 +342,7 @@ pub fn check_npu_eligible(
         let packed_elems = abi.packed_fp16_bytes / u64::from(ANE_FP16_BYTES);
         if dims.into_iter().any(|dim| i32::try_from(dim).is_err())
             || abi.packed_fp16_bytes == u64::MAX
-            || u64::try_from(abi.elem_count).ok() != Some(packed_elems)
+            || u64::try_from(abi.elem_count) != Ok(packed_elems)
             || abi.row_stride_bytes == u32::MAX
             || abi.total_bytes == u64::MAX
         {
@@ -476,7 +478,8 @@ pub fn emit_ane_mil<W: Write>(
 
     // Emit every live compute node in topological order.
     for (idx, node) in graph.nodes().iter().enumerate() {
-        let id = ComputeNodeId(u32::try_from(idx).unwrap_or(u32::MAX));
+        let id = ComputeNodeId(u32::try_from(idx)
+            .map_err(|_| AneEmitError::Ineligible(NpuIneligibleReason::AbiOverflow))?);
         if graph.is_dead(id) {
             continue;
         }
@@ -655,7 +658,8 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Softmax { input, axis, .. } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_shape = graph.node(input)
+                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             let mil_axis = mil_axis_4d(in_shape, axis);
             let [d0, d1, d2, d3] = out_dims;
             writeln!(
@@ -671,23 +675,21 @@ fn emit_mil_node<W: Write>(
 
         ComputeOp::Reduce { input, op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_shape = graph.node(input)
+                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             emit_mil_reduce(ty, in_shape, out_dims, axis, op, &in_v, v, out)
         }
 
-        ComputeOp::Map { inputs, arity, kind, .. } => {
-            let lhs_v = MilVar { graph, id: inputs[0] };
-            let rhs_v = if arity >= 2 {
-                MilVar { graph, id: inputs[1] }
-            } else {
-                MilVar { graph, id: inputs[0] }
-            };
+        ComputeOp::Map { inputs: [lhs, rhs], arity, kind, .. } => {
+            let lhs_v = MilVar { graph, id: lhs };
+            let rhs_v = MilVar { graph, id: if arity >= 2 { rhs } else { lhs } };
             emit_mil_elem_op(kind, ty, out_dims, &lhs_v, &rhs_v, v, "", out)
         }
 
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
             let in_v = MilVar { graph, id: input };
-            let in_shape = graph.node(input).map_or(node.shape, |n| n.shape);
+            let in_shape = graph.node(input)
+                .ok_or(AneEmitError::Ineligible(NpuIneligibleReason::UnverifiedGraph))?.shape;
             let in_dims = ane_tensor_abi_for(in_shape).dims();
             emit_mil_elem_op(map_op, ty, in_dims, &in_v, &in_v, v, "_mapped", out)?;
             let mapped_name = SuffixedVar(v, "_mapped");
@@ -726,10 +728,12 @@ impl fmt::Display for SuffixedVar {
     }
 }
 
-fn mil_reduction_abi(mut shape: Shape, axis: u8) -> AneTensorAbi {
-    // Graph verification proves axis < rank <= 4 for both reduction forms.
-    shape.dims[usize::from(axis)] = 1;
-    ane_tensor_abi_for(shape)
+fn mil_reduction_abi(mut shape: Shape, axis: u8) -> Result<AneTensorAbi, NpuIneligibleReason> {
+    if axis >= shape.rank {
+        return Err(NpuIneligibleReason::UnverifiedGraph);
+    }
+    *shape.dims.get_mut(usize::from(axis)).ok_or(NpuIneligibleReason::UnverifiedGraph)? = 1;
+    Ok(ane_tensor_abi_for(shape))
 }
 
 fn emit_mil_reduce<W: Write, X: fmt::Display>(
@@ -743,7 +747,7 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
     out: &mut W,
 ) -> Result<(), AneEmitError> {
     let mil_axis = mil_axis_4d(in_shape, axis);
-    let red_dims = mil_reduction_abi(in_shape, axis).dims();
+    let red_dims = mil_reduction_abi(in_shape, axis).map_err(AneEmitError::Ineligible)?.dims();
     let reduce_fn = mil_reduce_op(op);
 
     writeln!(

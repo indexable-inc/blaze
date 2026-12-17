@@ -150,16 +150,17 @@ fn tile_annotation(
     elem_bytes: u32,
 ) -> Result<CuteTileAnnotation, LowerGpuError> {
     let shared_bytes = u32::try_from(layout.span_elems())
-        .ok()
-        .and_then(|span| span.checked_mul(elem_bytes))
+        .map_err(|_| LowerGpuError::InvalidKernel)?
+        .checked_mul(elem_bytes)
         .ok_or(LowerGpuError::InvalidKernel)?;
     let mut annotation = CuteLayoutAnnotation { rank: layout.rank, shape: [1; 4], stride: [0; 4] };
     if usize::from(layout.rank) > annotation.shape.len() {
         return Err(LowerGpuError::InvalidKernel);
     }
-    for (i, mode) in layout.active_modes().iter().enumerate() {
-        annotation.shape[i] = mode.shape;
-        annotation.stride[i] = mode.stride;
+    let axes = annotation.shape.iter_mut().zip(&mut annotation.stride);
+    for ((shape, stride), mode) in axes.zip(layout.active_modes()) {
+        *shape = mode.shape;
+        *stride = mode.stride;
     }
     let swizzle = layout.swizzle;
     Ok(CuteTileAnnotation {
@@ -171,6 +172,11 @@ fn tile_annotation(
         )),
         shared_bytes,
     })
+}
+
+// Require exactly the declared parameter or result arity before wiring an AIR edge.
+fn air_values<const N: usize>(values: &[ValId]) -> Result<[ValId; N], LowerGpuError> {
+    values.try_into().map_err(|_| LowerGpuError::InvalidKernel)
 }
 
 #[derive(Clone, Copy)]
@@ -185,8 +191,8 @@ impl SharedSwizzleOperands {
         module: &mut AirGpuModule,
         index: ValId,
         uniformity: Uniformity,
-    ) -> (ValId, [NodeId; 3]) using alloc: Alloc<'_> {
-        let mut emit = |op, lhs, rhs| {
+    ) -> Result<(ValId, [NodeId; 3]), LowerGpuError> using alloc: Alloc<'_> {
+        let mut emit = |op, lhs, rhs| -> Result<(ValId, NodeId), LowerGpuError> {
             let node = module.push_node(
                 NodeKind::Binary { op, lhs, rhs },
                 EffectMask::PURE,
@@ -194,18 +200,25 @@ impl SharedSwizzleOperands {
                 NumericPolicy::STRICT,
                 &[(AirGpuTy::U32, uniformity, EffectMask::PURE)],
             );
-            (module.node_outputs(node)[0], node)
+            let [value] = air_values::<1>(module.node_outputs(node))?;
+            Ok((value, node))
         };
-        let (shifted, shift_node) = emit(BinaryOp::Shr, index, self.shift);
-        let (masked, mask_node) = emit(BinaryOp::And, shifted, self.mask);
-        let (physical, xor_node) = emit(BinaryOp::Xor, index, masked);
-        (physical, [shift_node, mask_node, xor_node])
+        let (shifted, shift_node) = emit(BinaryOp::Shr, index, self.shift)?;
+        let (masked, mask_node) = emit(BinaryOp::And, shifted, self.mask)?;
+        let (physical, xor_node) = emit(BinaryOp::Xor, index, masked)?;
+        Ok((physical, [shift_node, mask_node, xor_node]))
     }
 }
 
 // OpEntryPoint encodes a NUL-terminated literal immediately before the interface IDs.
 // An interior NUL can turn the remaining name words into interface IDs.
 fn validate_entry_name(name: &str) -> Result<(), LowerGpuError> {
+    // AirGpuModule::push_name records a RangeU32. This is the module's only name.
+    if u32::try_from(name.len()).is_err() {
+        return Err(LowerGpuError::Emit(blaze_gpu_emit::LowerGpuError::UnsupportedOperation {
+            what: "GPU entry name exceeds the AIR name range",
+        }));
+    }
     if name.is_empty() || name.as_bytes().contains(&0) {
         return Err(LowerGpuError::Emit(blaze_gpu_emit::LowerGpuError::UnsupportedOperation {
             what: "GPU entry name must be nonempty and contain no NUL bytes",
@@ -268,14 +281,14 @@ pub fn lower_bound_kernel_to_gpu_air(
         let bits = u32::from(swizzle.bits);
         let base = u32::from(swizzle.base);
         let shift = u32::from(swizzle.shift);
-        if bits >= u32::BITS || base + shift + bits > u32::BITS {
+        if bits == 0 || bits >= u32::BITS || base + shift + bits > u32::BITS {
             return Err(LowerGpuError::InvalidKernel);
         }
         Some((shift, ((1u32 << bits) - 1) << base))
     } else {
         None
     };
-    let mut m = AirGpuModule::new();
+    let mut m = LinearGuard::new(AirGpuModule::new(), |module: AirGpuModule| module.drop_with(alloc));
     let root = m.create_region(
         RegionKind::FuncRoot,
         &[
@@ -312,18 +325,12 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
         ],
     );
-    let p_a = m.region_params(root)[0];
-    let p_b = m.region_params(root)[1];
-    let p_c = m.region_params(root)[2];
-    let p_dims = m.region_params(root)[3];
-    let sh_a = m.region_params(root)[4];
-    let sh_b = m.region_params(root)[5];
-    let s0 = m.region_params(root)[6];
+    let [p_a, p_b, p_c, p_dims, sh_a, sh_b, s0] = air_values::<7>(m.region_params(root))?;
     m.shared_tiles.extend_from_slice(&[(sh_a, tile_a), (sh_b, tile_b)]);
 
     // Both verified operand layouts are dense row-major with the same swizzle. The root
     // annotations size their allocations, and indexed loads/stores take physical offsets.
-    let swizzle = swizzle_bits.map(|(shift, mask)| {
+    let swizzle = if let Some((shift, mask)) = swizzle_bits {
         let [shift_node, mask_node] = [shift, mask].map(|value| {
             m.push_node(
                 NodeKind::ConstU32(value),
@@ -333,14 +340,12 @@ pub fn lower_bound_kernel_to_gpu_air(
                 &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
             )
         });
-        (
-            SharedSwizzleOperands {
-                shift: m.node_outputs(shift_node)[0],
-                mask: m.node_outputs(mask_node)[0],
-            },
-            [shift_node, mask_node],
-        )
-    });
+        let [shift] = air_values::<1>(m.node_outputs(shift_node))?;
+        let [mask] = air_values::<1>(m.node_outputs(mask_node))?;
+        Some((SharedSwizzleOperands { shift, mask }, [shift_node, mask_node]))
+    } else {
+        None
+    };
 
     let gid_n = m.push_node(
         NodeKind::GpuThreadId { axis: 0 },
@@ -349,7 +354,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    let gx = m.node_outputs(gid_n)[0];
+    let [gx] = air_values::<1>(m.node_outputs(gid_n))?;
 
     let lid_n = m.push_node(
         NodeKind::GpuBuiltin { kind: GpuBuiltinKind::LocalId, axis: 0 },
@@ -358,10 +363,10 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    let lx = m.node_outputs(lid_n)[0];
+    let [lx] = air_values::<1>(m.node_outputs(lid_n))?;
     let (staged_index, stage_swizzle_nodes) = match swizzle {
         Some((swizzle, _)) => {
-            let (index, nodes) = swizzle.emit_index(&mut m, lx, Uniformity::Divergent);
+            let (index, nodes) = swizzle.emit_index(&mut m, lx, Uniformity::Divergent)?;
             (index, Some(nodes))
         }
         None => (lx, None),
@@ -374,7 +379,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
     );
-    let c0 = m.node_outputs(c0_n)[0];
+    let [c0] = air_values::<1>(m.node_outputs(c0_n))?;
 
     let c1_n = m.push_node(
         NodeKind::ConstU32(1),
@@ -383,7 +388,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
     );
-    let c1 = m.node_outputs(c1_n)[0];
+    let [c1] = air_values::<1>(m.node_outputs(c1_n))?;
 
     let ck_n = m.push_node(
         NodeKind::ConstU32(cfg.tile_k),
@@ -392,7 +397,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
     );
-    let k_bound = m.node_outputs(ck_n)[0];
+    let [k_bound] = air_values::<1>(m.node_outputs(ck_n))?;
 
     let czf_n = m.push_node(
         NodeKind::ConstF32(0.0_f32.to_bits()),
@@ -401,7 +406,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
     );
-    let zero_f = m.node_outputs(czf_n)[0];
+    let [zero_f] = air_values::<1>(m.node_outputs(czf_n))?;
 
     let ld_scale = m.push_node(
         NodeKind::Load { buf: p_dims, idx: c0, state: s0 },
@@ -413,8 +418,7 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
         ],
     );
-    let scale = m.node_outputs(ld_scale)[0];
-    let s1 = m.node_outputs(ld_scale)[1];
+    let [scale, s1] = air_values::<2>(m.node_outputs(ld_scale))?;
 
     let ld_a = m.push_node(
         NodeKind::Load { buf: p_a, idx: gx, state: s1 },
@@ -426,8 +430,7 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Divergent, EffectMask::READ_MEM),
         ],
     );
-    let a_tile = m.node_outputs(ld_a)[0];
-    let s2 = m.node_outputs(ld_a)[1];
+    let [a_tile, s2] = air_values::<2>(m.node_outputs(ld_a))?;
 
     let ld_b = m.push_node(
         NodeKind::Load { buf: p_b, idx: gx, state: s2 },
@@ -439,8 +442,7 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Divergent, EffectMask::READ_MEM),
         ],
     );
-    let b_tile = m.node_outputs(ld_b)[0];
-    let s3 = m.node_outputs(ld_b)[1];
+    let [b_tile, s3] = air_values::<2>(m.node_outputs(ld_b))?;
 
     let st_sh_a = m.push_node(
         NodeKind::Store { buf: sh_a, idx: staged_index, val: a_tile, state: s3 },
@@ -449,7 +451,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
     );
-    let s4 = m.node_outputs(st_sh_a)[0];
+    let [s4] = air_values::<1>(m.node_outputs(st_sh_a))?;
 
     let st_sh_b = m.push_node(
         NodeKind::Store { buf: sh_b, idx: staged_index, val: b_tile, state: s4 },
@@ -458,7 +460,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
     );
-    let s5 = m.node_outputs(st_sh_b)[0];
+    let [s5] = air_values::<1>(m.node_outputs(st_sh_b))?;
 
     // Uniform workgroup barrier separating global->SRAM tile staging from K-loop reads.
     let bar1 = m.push_node(
@@ -468,7 +470,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
     );
-    let s6 = m.node_outputs(bar1)[0];
+    let [s6] = air_values::<1>(m.node_outputs(bar1))?;
 
     // Statically bounded structured K-loop (`0..tile_k`): 0% loop-fuel overhead.
     let for_body = m.create_region(
@@ -479,12 +481,10 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
         ],
     );
-    let k_iv = m.region_params(for_body)[0];
-    let acc_in = m.region_params(for_body)[1];
-    let loop_s0 = m.region_params(for_body)[2];
+    let [k_iv, acc_in, loop_s0] = air_values::<3>(m.region_params(for_body))?;
     let (read_index, read_swizzle_nodes) = match swizzle {
         Some((swizzle, _)) => {
-            let (index, nodes) = swizzle.emit_index(&mut m, k_iv, Uniformity::Uniform);
+            let (index, nodes) = swizzle.emit_index(&mut m, k_iv, Uniformity::Uniform)?;
             (index, Some(nodes))
         }
         None => (k_iv, None),
@@ -500,8 +500,7 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
         ],
     );
-    let va = m.node_outputs(ld_ka)[0];
-    let loop_s1 = m.node_outputs(ld_ka)[1];
+    let [va, loop_s1] = air_values::<2>(m.node_outputs(ld_ka))?;
 
     let ld_kb = m.push_node(
         NodeKind::Load { buf: sh_b, idx: read_index, state: loop_s1 },
@@ -513,8 +512,7 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
         ],
     );
-    let vb = m.node_outputs(ld_kb)[0];
-    let loop_s2 = m.node_outputs(ld_kb)[1];
+    let [vb, loop_s2] = air_values::<2>(m.node_outputs(ld_kb))?;
 
     let prod_n = m.push_node(
         NodeKind::Binary { op: BinaryOp::Mul, lhs: va, rhs: vb },
@@ -523,7 +521,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE)],
     );
-    let prod = m.node_outputs(prod_n)[0];
+    let [prod] = air_values::<1>(m.node_outputs(prod_n))?;
 
     let acc_next_n = m.push_node(
         NodeKind::Binary { op: BinaryOp::Add, lhs: acc_in, rhs: prod },
@@ -532,12 +530,12 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    let acc_next = m.node_outputs(acc_next_n)[0];
+    let [acc_next] = air_values::<1>(m.node_outputs(acc_next_n))?;
 
     let mut body_nodes = FixedVec::<NodeId, 7>::new();
     body_nodes
         .try_extend(read_swizzle_nodes.into_iter().flatten().chain([ld_ka, ld_kb, prod_n, acc_next_n]))
-        .expect("fixed loop capacity covers all AIR nodes");
+        .map_err(|_| LowerGpuError::InvalidKernel)?;
     m.seal_region(for_body, body_nodes.as_slice(), &[acc_next, loop_s2]);
 
     let for_inits = m.push_val_list(&[zero_f, s6]);
@@ -558,8 +556,7 @@ pub fn lower_bound_kernel_to_gpu_air(
             (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM),
         ],
     );
-    let final_acc = m.node_outputs(for_n)[0];
-    let s7 = m.node_outputs(for_n)[1];
+    let [final_acc, s7] = air_values::<2>(m.node_outputs(for_n))?;
 
     let bar2 = m.push_node(
         NodeKind::Barrier { state: s7, scope: BarrierScope::Workgroup },
@@ -568,7 +565,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::State, Uniformity::Uniform, EffectMask::BARRIER)],
     );
-    let s8 = m.node_outputs(bar2)[0];
+    let [s8] = air_values::<1>(m.node_outputs(bar2))?;
 
     let scaled_n = m.push_node(
         NodeKind::Binary { op: BinaryOp::Mul, lhs: final_acc, rhs: scale },
@@ -577,7 +574,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::F32, Uniformity::Divergent, EffectMask::PURE)],
     );
-    let scaled = m.node_outputs(scaled_n)[0];
+    let [scaled] = air_values::<1>(m.node_outputs(scaled_n))?;
 
     let st_c = m.push_node(
         NodeKind::Store { buf: p_c, idx: gx, val: scaled, state: s8 },
@@ -586,7 +583,7 @@ pub fn lower_bound_kernel_to_gpu_air(
         NumericPolicy::STRICT,
         &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
     );
-    let s9 = m.node_outputs(st_c)[0];
+    let [s9] = air_values::<1>(m.node_outputs(st_c))?;
 
     let mut root_nodes = FixedVec::<NodeId, 21>::new();
     root_nodes
@@ -600,10 +597,10 @@ pub fn lower_bound_kernel_to_gpu_air(
                     bar2, scaled_n, st_c,
                 ]),
         )
-        .expect("fixed root capacity covers all AIR nodes");
+        .map_err(|_| LowerGpuError::InvalidKernel)?;
     m.seal_region(root, root_nodes.as_slice(), &[s9]);
     m.push_func(entry_name, root, true, wg);
-    Ok(m)
+    Ok(LinearGuard::dismiss(m))
 }
 
 /// Lowers `kernel` directly to structured GPU AIR, verifies GPU safety once via

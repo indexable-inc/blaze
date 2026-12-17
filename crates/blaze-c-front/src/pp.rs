@@ -137,7 +137,7 @@ impl Interner {
         let mask = cap - 1;
         let mut idx = (fnv1a_64(text) as usize) & mask;
         loop {
-            let slot = self.buckets[idx];
+            let slot = *self.buckets.get(idx)?;
             if slot == 0 {
                 return None;
             }
@@ -186,13 +186,26 @@ impl Interner {
         }
         self.bytes.try_extend_from_slice(text)?;
         self.spans.try_push((start, len)).map_err(|r| r.why)?;
-        let mask = self.buckets.len() - 1;
+        Self::insert_bucket(self.buckets.as_mut_slice(), text, sym_id)?;
+        Ok(Sym(sym_id))
+    }
+
+    fn insert_bucket(buckets: &mut [u32], text: &[u8], id: u32) -> Result<(), AllocFailure> {
+        let cap = buckets.len();
+        let full = AllocFailure::CapacityOverflow {
+            what: "Interner bucket", len: cap, additional: 1,
+        };
+        let mask = cap.checked_sub(1).ok_or(full)?;
         let mut idx = (fnv1a_64(text) as usize) & mask;
-        while self.buckets[idx] != 0 {
+        for _ in 0..cap {
+            let slot = buckets.get_mut(idx).ok_or(full)?;
+            if *slot == 0 {
+                *slot = id.checked_add(1).ok_or(full)?;
+                return Ok(());
+            }
             idx = (idx + 1) & mask;
         }
-        self.buckets[idx] = sym_id + 1;
-        Ok(Sym(sym_id))
+        Err(full)
     }
 
     fn rehash(&mut self, new_cap: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
@@ -203,15 +216,10 @@ impl Interner {
         for _ in 0..new_cap {
             next.try_push(0).map_err(|r| r.why)?;
         }
-        let mask = new_cap - 1;
         for sym_idx in 0..self.spans.len() {
+            // CompactVec lengths are u32, so every index is below NONE.
             let sym = Sym(sym_idx as u32);
-            let h = fnv1a_64(self.get_bytes(sym)) as usize;
-            let mut idx = h & mask;
-            while next[idx] != 0 {
-                idx = (idx + 1) & mask;
-            }
-            next[idx] = (sym_idx as u32) + 1;
+            Self::insert_bucket(next.as_mut_slice(), self.get_bytes(sym), sym.0)?;
         }
         let old = blaze_own::replace_linear(&mut self.buckets, LinearGuard::dismiss(next));
         old.free();
@@ -305,7 +313,7 @@ impl HideSetPool {
         // Copy sorted elements, inserting `sym` in order.
         let mut inserted = false;
         for i in 0..existing_len {
-            let cur = self.slice(id)[i];
+            let cur = *self.slice(id).get(i).ok_or(PpError::ExpansionLimitExceeded { span })?;
             if !inserted && sym < cur {
                 self.elems.try_push(sym).map_err(|r| r.why)?;
                 inserted = true;
@@ -335,14 +343,15 @@ impl HideSetPool {
         let alen = self.slice(a).len();
         let blen = self.slice(b).len();
         let start = self.elems.len() as u32;
+        let bounds = PpError::ExpansionLimitExceeded { span };
         self.elems.try_reserve(alen + blen)?;
         let (mut i, mut j) = (0usize, 0usize);
         let mut pushed = 0u32;
         while i < alen || j < blen {
             let next = match (i < alen, j < blen) {
                 (true, true) => {
-                    let va = self.slice(a)[i];
-                    let vb = self.slice(b)[j];
+                    let va = *self.slice(a).get(i).ok_or(bounds)?;
+                    let vb = *self.slice(b).get(j).ok_or(bounds)?;
                     if va < vb {
                         i += 1;
                         va
@@ -356,12 +365,12 @@ impl HideSetPool {
                     }
                 }
                 (true, false) => {
-                    let va = self.slice(a)[i];
+                    let va = *self.slice(a).get(i).ok_or(bounds)?;
                     i += 1;
                     va
                 }
                 (false, true) => {
-                    let vb = self.slice(b)[j];
+                    let vb = *self.slice(b).get(j).ok_or(bounds)?;
                     j += 1;
                     vb
                 }
@@ -393,9 +402,12 @@ impl HideSetPool {
         let start = self.elems.len() as u32;
         let (mut i, mut j) = (0usize, 0usize);
         let mut pushed = 0u32;
+        let bounds = AllocFailure::CapacityOverflow {
+            what: "hide set intersection", len: alen, additional: blen,
+        };
         while i < alen && j < blen {
-            let va = self.slice(a)[i];
-            let vb = self.slice(b)[j];
+            let va = *self.slice(a).get(i).ok_or(bounds)?;
+            let vb = *self.slice(b).get(j).ok_or(bounds)?;
             if va < vb {
                 i += 1;
             } else if vb < va {
@@ -523,22 +535,25 @@ impl MacroTable {
         variadic: Option<Sym>,
         body: &[PpToken],
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        let params_start = self.params.len() as u32;
-        if is_fn {
-            self.params.try_extend_from_slice(params)?;
-        }
+        // CompactVec stores u32 lengths. Check the borrowed slices before appending.
         let body_start = self.body.len() as u32;
-        self.body.try_extend_from_slice(body)?;
+        let body_len = u32::try_from(body.len()).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "macro replacement", len: self.body.len(), additional: body.len(),
+        })?;
         let kind = if is_fn {
-            MacroKind::Function { params_start, params_len: params.len() as u32, variadic }
+            let params_start = self.params.len() as u32;
+            let params_len = u32::try_from(params.len()).map_err(|_| AllocFailure::CapacityOverflow {
+                what: "macro parameters", len: self.params.len(), additional: params.len(),
+            })?;
+            self.params.try_extend_from_slice(params)?;
+            MacroKind::Function { params_start, params_len, variadic }
         } else {
             MacroKind::Object
         };
+        self.body.try_extend_from_slice(body)?;
         let def_idx = self.defs.len() as u32;
         self.defs
-            .try_push(
-                MacroDef { name, span, kind, body_start, body_len: body.len() as u32 },
-            )
+            .try_push(MacroDef { name, span, kind, body_start, body_len })
             .map_err(|r| r.why)?;
         self.set_slot(name, def_idx)
     }
@@ -590,7 +605,10 @@ impl MacroTable {
                 self.by_sym.try_push(NONE).map_err(|r| r.why)?;
             }
         }
-        self.by_sym[target] = idx;
+        let len = self.by_sym.len();
+        *self.by_sym.get_mut(target).ok_or(AllocFailure::CapacityOverflow {
+            what: "macro symbol index", len, additional: 1,
+        })? = idx;
         Ok(())
     }
 
@@ -794,8 +812,10 @@ impl<'m> PendingRead<'m> {
         out: &'m mut SearchList<'b>,
     ) -> Result<FrontEffect<'m>, PlaceError> {
         out.clear();
-        for k in 0..self.len() {
-            out.push(self.dir(k).expect("in range and validated by push_dir"))?;
+        for &entry in self.dirs {
+            let dir = entry.dir(self.dirs_text)
+                .ok_or(PlaceError::NotCanonical { at: entry.start })?;
+            out.push(dir)?;
         }
         Ok(FrontEffect::Read { name: self.name, search: out.as_search() })
     }
@@ -850,20 +870,20 @@ impl PendingInclude {
         Ok(())
     }
 
-    fn as_pending_read(&self) -> PendingRead<'_> {
-        let name = RelPath::new(self.name.as_str()).expect("validated before entering Reading");
-        PendingRead {
+    fn as_pending_read(&self) -> Result<PendingRead<'_>, PlaceError> {
+        let name = RelPath::new(self.name.as_str())?;
+        Ok(PendingRead {
             name,
             dirs_text: self.dirs_text.as_str(),
             dirs: self.dirs.as_slice(),
             is_has_include: matches!(self.kind, PendingKind::HasInclude { .. }),
-        }
+        })
     }
 
     /// Finds which search directory slot produced `place`.
-    fn match_dir_slot(&self, place: Place<'_>) -> Option<usize> {
-        let read = self.as_pending_read();
-        (0..read.len()).find(|&i| read.dir(i).is_some_and(|dir| dir.contains(read.name(), place)))
+    fn match_dir_slot(&self, place: Place<'_>) -> Result<Option<usize>, PlaceError> {
+        let read = self.as_pending_read()?;
+        Ok((0..read.len()).find(|&i| read.dir(i).is_some_and(|dir| dir.contains(read.name(), place))))
     }
 
     #[blaze::consumes]
@@ -982,7 +1002,9 @@ impl StringList {
 
     fn push(&mut self, text: &str) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
         let start = self.bytes.len() as u32;
-        let len = text.len() as u32;
+        let len = u32::try_from(text.len()).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "header path", len: self.bytes.len(), additional: text.len(),
+        })?;
         self.bytes.try_push_str(text)?;
         self.ranges.try_push((start, len)).map_err(|r| r.why)
     }
@@ -1201,7 +1223,10 @@ impl Preprocessor {
         if self.state != FrontState::Reading {
             return None;
         }
-        Some(self.pending.as_pending_read())
+        match self.pending.as_pending_read() {
+            Ok(read) => Some(read),
+            Err(_) => None,
+        }
     }
 
     /// Populates `search_buf` and returns [`blaze_c::FrontEffect::Read`] when [`FrontState::Reading`].
@@ -1209,7 +1234,13 @@ impl Preprocessor {
         &'a self,
         search_buf: &'a mut SearchList<'b>,
     ) -> Option<Result<FrontEffect<'a>, PlaceError>> {
-        Some(self.pending_read()?.to_front_effect(search_buf))
+        if self.state != FrontState::Reading {
+            return None;
+        }
+        Some(match self.pending.as_pending_read() {
+            Ok(read) => read.to_front_effect(search_buf),
+            Err(error) => Err(error),
+        })
     }
 
     /// Convenience entrypoint for preprocessing a single in-memory source buffer with zero includes
@@ -1285,7 +1316,7 @@ impl Preprocessor {
                 if file != expected {
                     return Err(PpError::UnexpectedFileNumber { expected, got: file });
                 }
-                let matched_slot = self.pending.match_dir_slot(place)
+                let matched_slot = self.pending.match_dir_slot(place)?
                     .ok_or(PpError::UnexpectedFilePlace { file })?;
                 self.pending.next_file = FileNo(file.0.checked_add(1).ok_or(SourceError::TooManyFiles)?);
                 self.pending.clear();
@@ -1310,7 +1341,7 @@ impl Preprocessor {
                             if self.frames.len() >= MAX_INCLUDE_DEPTH {
                                 return Err(PpError::IncludeDepthExceeded { span });
                             }
-                            let search_slot = self.compute_frame_search_slot(angled, is_next, matched_slot);
+                            let search_slot = self.compute_frame_search_slot(angled, is_next, matched_slot)?;
                             let header = self.sources.add_file(place.root, place.path, text)?;
                             self.push_frame(
                                 header,
@@ -1621,7 +1652,7 @@ impl Preprocessor {
         val: u64,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         let mut tmp = [0u8; 24];
-        let s = format_u64_ascii(val, &mut tmp);
+        let s = format_u64_ascii(val, &mut tmp)?;
         self.define_simple_text(name, s)
     }
 
@@ -1700,7 +1731,7 @@ impl Preprocessor {
             if self.frames.is_empty() {
                 if (self.next_root_header as usize) < self.root_headers.len() {
                     let idx = self.next_root_header;
-                    self.next_root_header += 1;
+                    self.next_root_header = idx.checked_add(1).ok_or(SourceError::TooManyFiles)?;
                     self.request_root_header(idx)?;
                     self.state = FrontState::Reading;
                     return Ok(());
@@ -1717,14 +1748,13 @@ impl Preprocessor {
                     return Ok(());
                 }
                 FrameStep::FinishedFrame => {
-                    let frame = self.frames.pop().expect("checked non-empty");
+                    let frame = self.frames.pop().ok_or(PpError::OutOfState { state: self.state })?;
                     let cond_base = frame.cond_base as usize;
                     let guard = frame.guard;
                     let digest = frame.path_digest;
                     frame.drop_with(alloc);
-                    if self.cond_stack.len() > cond_base {
-                        let open_span = self.cond_stack[cond_base].open_span;
-                        return Err(PpError::UnterminatedConditional { span: open_span });
+                    if let Some(open) = self.cond_stack.get(cond_base) {
+                        return Err(PpError::UnterminatedConditional { span: open.open_span });
                     }
                     if let GuardDetect::Closed { guard } = guard {
                         self.record_include_guard(digest, guard)?;
@@ -1770,14 +1800,14 @@ impl Preprocessor {
     fn process_current_frame(&mut self) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         loop {
             let (header, start_pos, at_line_start) = {
-                let f = self.frames.last().expect("caller checks non-empty");
+                let f = self.frames.last().ok_or(PpError::OutOfState { state: self.state })?;
                 (f.header, f.pos, f.at_line_start)
             };
 
             let (rt, next_pos, next_line_start) = {
-                let sf = self.sources.get(header).expect("frame header exists");
+                let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
                 let mut lex =
-                    resume_lexer(sf.spliced_bytes(), start_pos, at_line_start, self.dialect, self.lang);
+                    resume_lexer(sf.spliced_bytes(), start_pos, at_line_start, self.dialect, self.lang)?;
                 let tok = lex.next_token();
                 let next_ls = tok.kind == TokenKind::Newline;
                 (tok, lex.offset(), next_ls)
@@ -1803,7 +1833,7 @@ impl Preprocessor {
                 let action = self.handle_directive(header, rt, line_start_offset)?;
                 match action {
                     FrameStep::Continue => continue,
-                    other => return Ok(other),
+                    FrameStep::YieldRead | FrameStep::FinishedFrame => return Ok(action),
                 }
             }
 
@@ -1859,12 +1889,12 @@ impl Preprocessor {
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         loop {
             let (pos, at_ls) = {
-                let f = self.frames.last().expect("frame exists");
+                let f = self.frames.last().ok_or(PpError::OutOfState { state: self.state })?;
                 (f.pos, f.at_line_start)
             };
             let (rt, next_pos, next_ls) = {
-                let sf = self.sources.get(header).expect("header exists");
-                let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang);
+                let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
+                let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang)?;
                 let tok = lex.next_token();
                 (tok, lex.offset(), tok.kind == TokenKind::Newline)
             };
@@ -1891,12 +1921,12 @@ impl Preprocessor {
 
         // Peek directive name token.
         let (pos, at_ls) = {
-            let f = self.frames.last().expect("frame exists");
+            let f = self.frames.last().ok_or(PpError::OutOfState { state: self.state })?;
             (f.pos, f.at_line_start)
         };
         let (dir_rt, next_pos, next_ls) = {
-            let sf = self.sources.get(header).expect("header exists");
-            let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang);
+            let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
+            let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang)?;
             let tok = lex.next_token();
             (tok, lex.offset(), tok.kind == TokenKind::Newline)
         };
@@ -1986,8 +2016,8 @@ impl Preprocessor {
                 {
                     let detected_guard = if dir_kind == DirKind::If {
                         self.detect_if_not_defined_guard(rest.as_slice())
-                    } else if rest.len() == 1 && rest[0].kind == TokenKind::Ident {
-                        Some(rest[0].sym)
+                    } else if let [tok] = rest.as_slice() {
+                        (tok.kind == TokenKind::Ident).then_some(tok.sym)
                     } else {
                         None
                     };
@@ -2037,7 +2067,7 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                let top = *self.cond_stack.last().expect("checked");
+                let top = *self.cond_stack.last().ok_or(PpError::UnexpectedDirective { span: hash_span })?;
                 if top.seen_else {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
@@ -2074,9 +2104,11 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                let c = self.cond_stack.last_mut().expect("checked");
-                if c.parent_active && !rest.is_empty() {
-                    return Err(PpError::MalformedDirective { span: rest[0].span });
+                let c = self.cond_stack.last_mut().ok_or(PpError::UnexpectedDirective { span: hash_span })?;
+                if c.parent_active {
+                    if let Some(tok) = rest.first() {
+                        return Err(PpError::MalformedDirective { span: tok.span });
+                    }
                 }
                 if c.seen_else {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
@@ -2096,8 +2128,11 @@ impl Preprocessor {
                 if self.cond_stack.len() <= base {
                     return Err(PpError::UnexpectedDirective { span: hash_span });
                 }
-                if self.cond_stack.last().expect("checked").parent_active && !rest.is_empty() {
-                    return Err(PpError::MalformedDirective { span: rest[0].span });
+                let top = self.cond_stack.last().ok_or(PpError::UnexpectedDirective { span: hash_span })?;
+                if top.parent_active {
+                    if let Some(tok) = rest.first() {
+                        return Err(PpError::MalformedDirective { span: tok.span });
+                    }
                 }
                 self.cond_stack.pop();
                 if cond_depth == 1 {
@@ -2193,7 +2228,8 @@ impl Preprocessor {
                 self.expand_token_list(header, &mut expanded)?;
                 let malformed = || PpError::MalformedDirective { span: hash_span };
                 let first = expanded.first().ok_or_else(malformed)?.tok;
-                if expanded.len() > 2 || (expanded.len() == 2 && expanded[1].tok.kind != TokenKind::StrLit) {
+                let filename = expanded.get(1).map(|t| t.tok);
+                if expanded.len() > 2 || filename.is_some_and(|tok| tok.kind != TokenKind::StrLit) {
                     return Err(malformed());
                 }
                 // #line takes decimal digits even with a leading zero, and no integer suffix.
@@ -2208,13 +2244,14 @@ impl Preprocessor {
                     return Err(malformed());
                 }
                 // A spliced directive can end several physical lines after its '#'.
-                let end = self.frames.last().expect("frame exists").pos.saturating_sub(1);
-                let phys = i64::from(self.sources.get(header).expect("header exists").logical_line(end));
+                let state_error = PpError::OutOfState { state: self.state };
+                let end = self.frames.last().ok_or(state_error)?.pos.saturating_sub(1);
+                let phys = i64::from(self.sources.get(header).ok_or(state_error)?.logical_line(end));
                 let delta = i32::try_from(i64::from(line_no) - (phys + 1)).map_err(|_| malformed())?;
                 if let Some(f) = self.current_frame_mut() {
                     f.line_delta = delta;
-                    if expanded.len() == 2 {
-                        f.line_file = Some(expanded[1].tok.sym);
+                    if let Some(tok) = filename {
+                        f.line_file = Some(tok.sym);
                     }
                 }
                 Ok(FrameStep::Continue)
@@ -2227,31 +2264,26 @@ impl Preprocessor {
             | DirKind::Elifdef
             | DirKind::Elifndef
             | DirKind::Else
-            | DirKind::Endif => unreachable!(),
+            | DirKind::Endif => Err(PpError::UnexpectedDirective { span: hash_span }),
         }
     }
 
     fn detect_if_not_defined_guard(&self, toks: &[PpToken]) -> Option<Sym> {
         // Matches `!defined NAME` or `!defined(NAME)`.
-        if toks.len() == 3
-            && toks[0].kind == TokenKind::Bang
-            && toks[1].kind == TokenKind::Ident
-            && toks[1].sym == self.sym_defined
-            && toks[2].kind == TokenKind::Ident
-        {
-            return Some(toks[2].sym);
-        }
-        if toks.len() == 5
-            && toks[0].kind == TokenKind::Bang
-            && toks[1].kind == TokenKind::Ident
-            && toks[1].sym == self.sym_defined
-            && toks[2].kind == TokenKind::LParen
-            && toks[3].kind == TokenKind::Ident
-            && toks[4].kind == TokenKind::RParen
-        {
-            return Some(toks[3].sym);
-        }
-        None
+        let [bang, defined, args @ ..] = toks else { return None };
+        let name = if let [name] = args {
+            name
+        } else {
+            let [left, name, right] = args else { return None };
+            if left.kind != TokenKind::LParen || right.kind != TokenKind::RParen {
+                return None;
+            }
+            name
+        };
+        (bang.kind == TokenKind::Bang
+            && defined.kind == TokenKind::Ident
+            && defined.sym == self.sym_defined
+            && name.kind == TokenKind::Ident).then_some(name.sym)
     }
 
     fn handle_define(
@@ -2293,23 +2325,21 @@ impl Preprocessor {
         );
         let mut variadic: Option<Sym> = None;
 
-        if idx < line.len()
-            && line[idx].kind == TokenKind::LParen
-            && !line[idx].flags.contains(TokenFlags::LEADING_SPACE)
-        {
+        if line.get(idx).is_some_and(|t| {
+            t.kind == TokenKind::LParen && !t.flags.contains(TokenFlags::LEADING_SPACE)
+        }) {
             is_fn = true;
             idx += 1;
             let mut closed = false;
-            if idx < line.len() && line[idx].kind == TokenKind::RParen {
+            if line.get(idx).is_some_and(|t| t.kind == TokenKind::RParen) {
                 idx += 1;
                 closed = true;
             } else {
-                while idx < line.len() {
-                    let t = line[idx];
+                while let Some(&t) = line.get(idx) {
                     if t.kind == TokenKind::Ellipsis {
                         variadic = Some(self.sym_va_args);
                         idx += 1;
-                        if idx < line.len() && line[idx].kind == TokenKind::RParen {
+                        if line.get(idx).is_some_and(|t| t.kind == TokenKind::RParen) {
                             idx += 1;
                             closed = true;
                         }
@@ -2320,19 +2350,19 @@ impl Preprocessor {
                         }
                         idx += 1;
                         // GNU named variadic: `args...`
-                        if idx < line.len() && line[idx].kind == TokenKind::Ellipsis {
+                        if line.get(idx).is_some_and(|t| t.kind == TokenKind::Ellipsis) {
                             variadic = Some(t.sym);
                             idx += 1;
-                            if idx < line.len() && line[idx].kind == TokenKind::RParen {
+                            if line.get(idx).is_some_and(|t| t.kind == TokenKind::RParen) {
                                 idx += 1;
                                 closed = true;
                             }
                             break;
                         }
                         params.try_push(t.sym)?;
-                        if idx < line.len() && line[idx].kind == TokenKind::Comma {
+                        if line.get(idx).is_some_and(|t| t.kind == TokenKind::Comma) {
                             idx += 1;
-                        } else if idx < line.len() && line[idx].kind == TokenKind::RParen {
+                        } else if line.get(idx).is_some_and(|t| t.kind == TokenKind::RParen) {
                             idx += 1;
                             closed = true;
                             break;
@@ -2354,14 +2384,17 @@ impl Preprocessor {
             CompactVec::new(),
             move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
-        for (k, &tok) in line.as_slice()[idx..].iter().enumerate() {
+        let replacement = line.as_slice().get(idx..)
+            .ok_or(PpError::MalformedDirective { span: hash_span })?;
+        for (k, &tok) in replacement.iter().enumerate() {
             if tok.kind == TokenKind::HashHash
-                && (k == 0 || idx + k + 1 == line.len() || line[idx + k - 1].kind == TokenKind::HashHash)
+                && (k == 0 || k + 1 == replacement.len()
+                    || body.last().is_some_and(|t| t.kind == TokenKind::HashHash))
             {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
             if variadic.is_some() && tok.kind == TokenKind::Ident && tok.sym == self.sym_va_opt
-                && line.as_slice().get(idx + k + 1).map(|t| t.kind) != Some(TokenKind::LParen)
+                && replacement.get(k + 1).map(|t| t.kind) != Some(TokenKind::LParen)
             {
                 return Err(PpError::MalformedDirective { span: tok.span });
             }
@@ -2392,12 +2425,12 @@ impl Preprocessor {
     ) -> Result<FrameStep, PpError> using alloc: Alloc<'_> {
         // First lex using header-name mode so `<foo/bar.h>` or `"foo.h"` lexes as one token.
         let (pos, at_ls) = {
-            let f = self.frames.last().expect("frame exists");
+            let f = self.frames.last().ok_or(PpError::OutOfState { state: self.state })?;
             (f.pos, f.at_line_start)
         };
         let (first_rt, next_pos, next_ls) = {
-            let sf = self.sources.get(header).expect("header exists");
-            let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang);
+            let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
+            let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang)?;
             let tok = lex.next_header_name();
             (tok, lex.offset(), tok.kind == TokenKind::Newline)
         };
@@ -2423,12 +2456,13 @@ impl Preprocessor {
         let angled: bool;
         if first_tok.kind == TokenKind::HeaderNameAngle || first_tok.kind == TokenKind::HeaderNameQuote
         {
-            if !rest.is_empty() {
-                return Err(PpError::MalformedDirective { span: rest[0].span });
+            if let Some(extra) = rest.as_slice().first() {
+                return Err(PpError::MalformedDirective { span: extra.span });
             }
             angled = first_tok.kind == TokenKind::HeaderNameAngle;
-            let raw = self.interner.get_str(first_tok.sym).unwrap_or("");
-            let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
+            let inner = self.interner.get_str(first_tok.sym)
+                .and_then(|raw| raw.get(1..raw.len().saturating_sub(1)))
+                .ok_or(PpError::MalformedDirective { span: first_tok.span })?;
             header_name_buf.try_push_str(inner)?;
         } else {
             // Computed include: macro-expand the line!
@@ -2493,7 +2527,7 @@ impl Preprocessor {
             // `#include_next`: start strictly after the search slot where the current file lived.
             let start_inc = match cur_slot {
                 None => 0usize,
-                Some(u32::MAX) => self.include_dirs.len() + 1, // past Shelf
+                Some(u32::MAX) => return Ok(()), // past Shelf
                 Some(i) => (i as usize) + 1,
             };
             if start_inc <= self.include_dirs.len() {
@@ -2541,33 +2575,29 @@ impl Preprocessor {
         angled: bool,
         is_next: bool,
         slot: usize,
-    ) -> Option<u32> {
-        if is_next {
-            let cur_slot = self.frames.last().and_then(|f| f.search_slot);
-            let start_inc = match cur_slot {
-                None => 0usize,
-                Some(u32::MAX) => return Some(u32::MAX),
-                Some(i) => (i as usize) + 1,
+    ) -> Result<Option<u32>, PpError> {
+        let offset = if is_next {
+            let start = match self.frames.last().and_then(|f| f.search_slot) {
+                None => 0,
+                Some(u32::MAX) => return Ok(Some(u32::MAX)),
+                Some(i) => i as usize + 1,
             };
-            let inc_idx = start_inc + slot;
-            if inc_idx < self.include_dirs.len() {
-                Some(inc_idx as u32)
-            } else {
-                Some(u32::MAX)
-            }
-        } else if !angled {
-            if slot == 0 {
-                None
-            } else if slot - 1 < self.include_dirs.len() {
-                Some((slot - 1) as u32)
-            } else {
-                Some(u32::MAX)
-            }
-        } else if slot < self.include_dirs.len() {
-            Some(slot as u32)
+            start.checked_add(slot).ok_or(PpError::OutOfState { state: self.state })?
+        } else if angled {
+            slot
+        } else if let Some(dir) = slot.checked_sub(1) {
+            dir
         } else {
-            Some(u32::MAX)
+            return Ok(None);
+        };
+        if offset >= self.include_dirs.len() {
+            return Ok(Some(u32::MAX));
         }
+        let index = u32::try_from(offset).map_err(|cause| PpError::DirectoryOffset { offset, cause })?;
+        if index == u32::MAX {
+            return Err(PpError::OutOfState { state: self.state });
+        }
+        Ok(Some(index))
     }
 
     fn include_lookup_key(&self, name: &str, angled: bool, is_next: bool) -> ContentId {
@@ -2674,7 +2704,7 @@ impl Preprocessor {
         hash_span: Span,
         tokens: &[PpToken],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let Some(&first) = tokens.first() else {
+        let Some((&first, rest)) = tokens.split_first() else {
             return Ok(());
         };
         if first.kind != TokenKind::Ident {
@@ -2690,7 +2720,7 @@ impl Preprocessor {
             return Ok(());
         }
         if first.sym == self.sym_pack {
-            return self.handle_pragma_pack(hash_span, &tokens[1..]);
+            return self.handle_pragma_pack(hash_span, rest);
         }
         Ok(())
     }
@@ -2705,13 +2735,12 @@ impl Preprocessor {
         span: Span,
         tokens: &[PpToken],
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        if tokens.len() < 2
-            || tokens.first().map(|t| t.kind) != Some(TokenKind::LParen)
-            || tokens.last().map(|t| t.kind) != Some(TokenKind::RParen)
-        {
+        let [open, inner @ .., close] = tokens else {
+            return Err(PpError::MalformedDirective { span });
+        };
+        if open.kind != TokenKind::LParen || close.kind != TokenKind::RParen {
             return Err(PpError::MalformedDirective { span });
         }
-        let inner = &tokens[1..tokens.len() - 1];
         if inner.is_empty() {
             self.set_pack(None)?;
             return Ok(());
@@ -2727,16 +2756,15 @@ impl Preprocessor {
             exp.try_push(ExpToken { tok: t, hide: HideSetId::EMPTY })?;
         }
         self.expand_token_list(header, &mut exp)?;
-        let args = exp.as_slice();
-        if args.is_empty() {
+        let Some((head, tail)) = exp.as_slice().split_first() else {
             self.set_pack(None)?;
             return Ok(());
-        }
+        };
 
-        let first = args[0].tok;
+        let first = head.tok;
         if first.kind == TokenKind::Number {
-            if args.len() != 1 {
-                return Err(PpError::MalformedDirective { span: args[1].tok.span });
+            if let Some(extra) = tail.first() {
+                return Err(PpError::MalformedDirective { span: extra.tok.span });
             }
             let n = self.parse_pack_num(first)?;
             self.set_pack(n)?;
@@ -2750,7 +2778,7 @@ impl Preprocessor {
         // argument list before changing the stack or emitting a pack event.
         let mut id = Sym::NONE;
         let mut override_pack = None;
-        let mut rest = args[1..].iter();
+        let mut rest = tail.iter();
         while let Some(separator) = rest.next() {
             if separator.tok.kind != TokenKind::Comma {
                 return Err(PpError::MalformedDirective { span: separator.tok.span });
@@ -2777,8 +2805,9 @@ impl Preprocessor {
             let mut restored = self.current_pack;
             if !id.is_none() {
                 // Pop until matching `id` (if found).
-                if let Some(pos) = self.pack_stack.as_slice().iter().rposition(|e| e.id == id) {
-                    restored = self.pack_stack[pos].pack;
+                let found = self.pack_stack.as_slice().iter().enumerate().rfind(|(_, e)| e.id == id);
+                if let Some((pos, entry)) = found {
+                    restored = entry.pack;
                     while self.pack_stack.len() > pos {
                         self.pack_stack.pop();
                     }
@@ -2801,15 +2830,17 @@ impl Preprocessor {
             return Ok(None);
         }
         if matches!(v, 1 | 2 | 4 | 8 | 16) {
-            Ok(Some(v as u32))
+            u32::try_from(v).map(Some).map_err(|_| PpError::InvalidPackAlignment { span: tok.span, value: v })
         } else {
             Err(PpError::InvalidPackAlignment { span: tok.span, value: v })
         }
     }
 
     fn set_pack(&mut self, pack: Option<u32>) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        let token_index = u32::try_from(self.output.len()).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "pragma pack token index", len: self.output.len(), additional: 0,
+        })?;
         self.current_pack = pack;
-        let token_index = self.output.len() as u32;
         if let Some(last) = self.pack_events.last_mut().filter(|last| {
             last.token_index == token_index
         }) {
@@ -2956,7 +2987,7 @@ impl Preprocessor {
                     let actual_args = if formal_count == 0
                         && !is_variadic
                         && raw_arg_count == 1
-                        && arg_ranges[0].1 == 0
+                        && arg_ranges.as_slice().first().is_some_and(|range| range.1 == 0)
                     {
                         arg_ranges.clear();
                         0
@@ -2964,20 +2995,14 @@ impl Preprocessor {
                         raw_arg_count
                     };
 
-                    if is_variadic {
-                        // Allow omitting trailing variadic arg (GNU/C23): `F(a)` for `F(a, ...)`.
-                        if actual_args < formal_count {
-                            return Err(PpError::MacroArgCountMismatch {
-                                span: cur.tok.span,
-                                expected: params_len,
-                                got: actual_args as u32,
-                            });
-                        }
-                    } else if actual_args != formal_count {
+                    // A variadic invocation may omit the trailing variadic argument (GNU/C23).
+                    if actual_args < formal_count || (!is_variadic && actual_args > formal_count) {
+                        let got = u32::try_from(actual_args)
+                            .map_err(|_| PpError::ExpansionLimitExceeded { span: cur.tok.span })?;
                         return Err(PpError::MacroArgCountMismatch {
                             span: cur.tok.span,
                             expected: params_len,
-                            got: actual_args as u32,
+                            got,
                         });
                     }
 
@@ -3034,7 +3059,7 @@ impl Preprocessor {
                 let delta = self.frames.last().map_or(0, |f| f.line_delta) as i64;
                 let line = (phys + delta).max(1) as u64;
                 let mut tmp = [0u8; 24];
-                let s = format_u64_ascii(line, &mut tmp);
+                let s = format_u64_ascii(line, &mut tmp)?;
                 let sym = self.interner.intern(s.as_bytes())?;
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
@@ -3061,16 +3086,16 @@ impl Preprocessor {
             }
             BuiltinMacro::Counter => {
                 let v = self.counter as u64;
-                self.counter = self.counter.wrapping_add(1);
+                self.counter = self.counter.checked_add(1).ok_or(PpError::ExpansionLimitExceeded { span })?;
                 let mut tmp = [0u8; 24];
-                let s = format_u64_ascii(v, &mut tmp);
+                let s = format_u64_ascii(v, &mut tmp)?;
                 let sym = self.interner.intern(s.as_bytes())?;
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
             BuiltinMacro::IncludeLevel => {
                 let lvl = self.frames.len().saturating_sub(1) as u64;
                 let mut tmp = [0u8; 24];
-                let s = format_u64_ascii(lvl, &mut tmp);
+                let s = format_u64_ascii(lvl, &mut tmp)?;
                 let sym = self.interner.intern(s.as_bytes())?;
                 Ok(PpToken::new(TokenKind::Number, span, sym, flags))
             }
@@ -3106,8 +3131,8 @@ impl Preprocessor {
         let Some((orig_pos, orig_ls)) = self.frames.last().map(|f| (f.pos, f.at_line_start)) else {
             return Ok(false);
         };
-        let sf = self.sources.get(header).expect("header exists");
-        let mut lex = resume_lexer(sf.spliced_bytes(), orig_pos, orig_ls, self.dialect, self.lang);
+        let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
+        let mut lex = resume_lexer(sf.spliced_bytes(), orig_pos, orig_ls, self.dialect, self.lang)?;
         loop {
             let rt = lex.next_token();
             if rt.kind == TokenKind::Newline {
@@ -3145,8 +3170,8 @@ impl Preprocessor {
                 return Ok(None);
             };
             let (rt, next_pos, next_ls) = {
-                let sf = self.sources.get(header).expect("header exists");
-                let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang);
+                let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
+                let mut lex = resume_lexer(sf.spliced_bytes(), pos, at_ls, self.dialect, self.lang)?;
                 let tok = lex.next_token();
                 (tok, lex.offset(), tok.kind == TokenKind::Newline)
             };
@@ -3179,7 +3204,10 @@ impl Preprocessor {
         arg_ranges: &mut CompactVec<(u32, u32)>,
     ) -> Result<HideSetId, PpError> using alloc: Alloc<'_> {
         let mut paren_depth: u32 = 0;
-        let mut cur_start = arg_tokens.len() as u32;
+        // Half-open ranges keep the end offset representable without adding a length.
+        let offset = |len: usize| u32::try_from(len)
+            .map_err(|_| PpError::ExpansionLimitExceeded { span: call_span });
+        let mut cur_start = offset(arg_tokens.len())?;
         loop {
             let Some(mut et) = self.pull_next_exp_token(header, pending, can_pull_from_file)?
             else {
@@ -3190,12 +3218,12 @@ impl Preprocessor {
                 paren_depth += 1;
             } else if et.tok.kind == TokenKind::RParen {
                 if paren_depth == 0 {
-                    arg_ranges.try_push((cur_start, arg_tokens.len() as u32 - cur_start))?;
+                    arg_ranges.try_push((cur_start, offset(arg_tokens.len())?))?;
                     return Ok(et.hide);
                 }
                 paren_depth -= 1;
             } else if separator {
-                arg_ranges.try_push((cur_start, arg_tokens.len() as u32 - cur_start))?;
+                arg_ranges.try_push((cur_start, offset(arg_tokens.len())?))?;
             }
             // Keep commas for variadic stringification, outside the positional ranges.
             if arg_tokens.len() >= MAX_EXPANDED_TOKENS {
@@ -3204,7 +3232,7 @@ impl Preprocessor {
             et.tok.flags = et.tok.flags.without(TokenFlags::START_OF_LINE);
             arg_tokens.try_push(et)?;
             if separator {
-                cur_start = arg_tokens.len() as u32;
+                cur_start = offset(arg_tokens.len())?;
             }
         }
     }
@@ -3217,18 +3245,16 @@ impl Preprocessor {
         hide: HideSetId,
         out: &mut CompactVec<ExpToken>,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
-        let body_len = def.body_len as usize;
-        let body_start = def.body_start as usize;
-        let mut i = 0usize;
-        while i < body_len {
-            let raw_t = self.macros.body.as_slice()[body_start + i];
+        let invalid = || PpError::MalformedDirective { span: call_span };
+        let mut positions = 0..def.body_len as usize;
+        while let Some(i) = positions.next() {
+            let body = self.macros.body.as_slice().get(def.body_start as usize..)
+                .and_then(|s| s.get(..def.body_len as usize)).ok_or_else(invalid)?;
+            let raw_t = *body.get(i).ok_or_else(invalid)?;
             // Check for `##` token pasting in object-like macro body.
             if raw_t.kind == TokenKind::HashHash {
                 let lhs = out.pop().ok_or(PpError::MalformedDirective { span: call_span })?;
-                if i + 1 >= body_len {
-                    return Err(PpError::MalformedDirective { span: call_span });
-                }
-                let rhs_raw = self.macros.body.as_slice()[body_start + i + 1];
+                let rhs_raw = *positions.next().and_then(|j| body.get(j)).ok_or_else(invalid)?;
                 let rhs = ExpToken {
                     tok: PpToken::new(
                         rhs_raw.kind,
@@ -3239,7 +3265,6 @@ impl Preprocessor {
                     hide,
                 };
                 out.try_push(self.paste_tokens(lhs, rhs, call_span)?)?;
-                i += 2;
                 continue;
             }
             let mut flags = raw_t.flags.with(TokenFlags::EXPANDED);
@@ -3252,7 +3277,6 @@ impl Preprocessor {
             out.try_push(
                 ExpToken { tok: PpToken::new(raw_t.kind, call_span, raw_t.sym, flags), hide },
             )?;
-            i += 1;
         }
         Ok(())
     }
@@ -3286,9 +3310,14 @@ impl Preprocessor {
         };
         require_room(0, def.body_len as usize, *steps)?;
         let formal_count = params_len as usize;
+        let invalid = || PpError::MalformedDirective { span: call_span };
         let va_raw = match arg_ranges.get(formal_count) {
-            Some(&(start, _)) => &arg_tokens[start as usize..],
-            None => &arg_tokens[arg_tokens.len()..],
+            Some(&(start, _)) => arg_tokens.get(start as usize..).ok_or_else(invalid)?,
+            None => &[],
+        };
+        let positional = |idx: usize| {
+            let &(start, end) = arg_ranges.get(idx).ok_or_else(invalid)?;
+            arg_tokens.get(start as usize..end as usize).ok_or_else(invalid)
         };
         // Cache each argument's prescan once, including empty expansions. Raw-only
         // uses (#, ##) and discarded arguments must never advance __COUNTER__.
@@ -3314,22 +3343,25 @@ impl Preprocessor {
             CompactVec::new(),
             move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
-        let body_start = def.body_start as usize;
         let body_len = def.body_len as usize;
+        let body_start = def.body_start as usize;
+        let replacement = |table: &MacroTable, i: usize| {
+            table.body.as_slice().get(body_start..).and_then(|s| s.get(i)).copied().ok_or_else(invalid)
+        };
         let mut bi = 0usize;
         while bi < body_len {
-            let bt = self.macros.body.as_slice()[body_start + bi];
+            let bt = replacement(&self.macros, bi)?;
             if variadic.is_some()
                 && bt.kind == TokenKind::Ident
                 && bt.sym == self.sym_va_opt
                 && bi + 1 < body_len
-                && self.macros.body.as_slice()[body_start + bi + 1].kind == TokenKind::LParen
+                && replacement(&self.macros, bi + 1)?.kind == TokenKind::LParen
             {
                 let mut depth = 1u32;
                 let content_start = bi + 2;
                 let mut j = content_start;
                 while j < body_len && depth > 0 {
-                    let kind = self.macros.body.as_slice()[body_start + j].kind;
+                    let kind = replacement(&self.macros, j)?.kind;
                     if kind == TokenKind::LParen {
                         depth += 1;
                     } else if kind == TokenKind::RParen {
@@ -3352,7 +3384,7 @@ impl Preprocessor {
                 } else {
                     let content_end = j - 1;
                     for k in content_start..content_end {
-                        body_flat.try_push(self.macros.body.as_slice()[body_start + k])?;
+                        body_flat.try_push(replacement(&self.macros, k)?)?;
                     }
                 }
                 bi = j;
@@ -3363,16 +3395,18 @@ impl Preprocessor {
         }
 
         // Helper closure to look up a parameter index by symbol.
-        let param_of = |sym: Sym, params_slice: &[Sym]| -> Option<ParamRef> {
+        let param_of = |sym: Sym, table: &MacroTable| -> Result<Option<ParamRef>, PpError> {
+            let params_slice = table.params.as_slice().get(params_start as usize..)
+                .and_then(|s| s.get(..formal_count)).ok_or_else(invalid)?;
             if variadic == Some(sym) {
-                return Some(ParamRef::Variadic);
+                return Ok(Some(ParamRef::Variadic));
             }
             for (idx, &p) in params_slice.iter().enumerate() {
                 if p == sym {
-                    return Some(ParamRef::Positional(idx));
+                    return Ok(Some(ParamRef::Positional(idx)));
                 }
             }
-            None
+            Ok(None)
         };
 
         // Track whether each emitted slot was a placemaker (empty argument next to `##`).
@@ -3382,10 +3416,11 @@ impl Preprocessor {
         );
 
         let flat_len = body_flat.len();
+        let flat = |index: usize| body_flat.as_slice().get(index).copied().ok_or_else(invalid);
         let mut i = 0usize;
         while i < flat_len {
             require_room(items.len(), 1, *steps)?;
-            let t = body_flat[i];
+            let t = flat(i)?;
             if variadic.is_some() && t.kind == TokenKind::Ident && t.sym == self.sym_va_opt {
                 items.try_push(SubItem::Placemaker)?;
                 i += 1;
@@ -3397,9 +3432,9 @@ impl Preprocessor {
             if variadic.is_some()
                 && t.kind == TokenKind::Comma
                 && i + 2 < flat_len
-                && body_flat[i + 1].kind == TokenKind::HashHash
-                && body_flat[i + 2].kind == TokenKind::Ident
-                && Some(body_flat[i + 2].sym) == variadic
+                && flat(i + 1)?.kind == TokenKind::HashHash
+                && flat(i + 2)?.kind == TokenKind::Ident
+                && Some(flat(i + 2)?.sym) == variadic
             {
                 if arg_ranges.len() == formal_count || (formal_count == 0 && va_raw.is_empty()) {
                     i += 3;
@@ -3428,21 +3463,14 @@ impl Preprocessor {
             }
 
             // `#` stringification operator: stringifies the RAW (unexpanded) argument!
-            if t.kind == TokenKind::Hash && i + 1 < flat_len && body_flat[i + 1].kind == TokenKind::Ident
+            if t.kind == TokenKind::Hash && i + 1 < flat_len && flat(i + 1)?.kind == TokenKind::Ident
             {
-                let target_sym = body_flat[i + 1].sym;
-                let pref = {
-                    let pslice = &self.macros.params.as_slice()
-                        [params_start as usize..(params_start + params_len) as usize];
-                    param_of(target_sym, pslice)
-                };
+                let target_sym = flat(i + 1)?.sym;
+                let pref = param_of(target_sym, &self.macros)?;
                 if let Some(pref) = pref {
                     let raw_slice: &[ExpToken] = match pref {
                         ParamRef::Variadic => va_raw,
-                        ParamRef::Positional(idx) => {
-                            let (s, l) = arg_ranges[idx];
-                            &arg_tokens[s as usize..(s + l) as usize]
-                        }
+                        ParamRef::Positional(idx) => positional(idx)?,
                     };
                     let str_sym = self.stringify_exp_slice(raw_slice)?;
                     let mut flags = t.flags.with(TokenFlags::EXPANDED);
@@ -3467,24 +3495,19 @@ impl Preprocessor {
 
             // Parameter reference.
             let pref = if t.kind == TokenKind::Ident {
-                let pslice = &self.macros.params.as_slice()
-                    [params_start as usize..(params_start + params_len) as usize];
-                param_of(t.sym, pslice)
+                param_of(t.sym, &self.macros)?
             } else {
                 None
             };
 
             if let Some(pref) = pref {
-                let adj_paste = (i > 0 && body_flat[i - 1].kind == TokenKind::HashHash)
-                    || (i + 1 < flat_len && body_flat[i + 1].kind == TokenKind::HashHash);
+                let adj_paste = (i > 0 && flat(i - 1)?.kind == TokenKind::HashHash)
+                    || (i + 1 < flat_len && flat(i + 1)?.kind == TokenKind::HashHash);
                 if adj_paste {
                     // Raw (unexpanded) argument substitution when adjacent to `##`!
                     let raw_slice: &[ExpToken] = match pref {
                         ParamRef::Variadic => va_raw,
-                        ParamRef::Positional(idx) => {
-                            let (s, l) = arg_ranges[idx];
-                            &arg_tokens[s as usize..(s + l) as usize]
-                        }
+                        ParamRef::Positional(idx) => positional(idx)?,
                     };
                     if raw_slice.is_empty() {
                         items.try_push(SubItem::Placemaker)?;
@@ -3514,26 +3537,24 @@ impl Preprocessor {
                             va_expanded.as_slice()
                         }
                         ParamRef::Positional(idx) => {
-                            let (start, end) = match ranges[idx] {
+                            let slot = ranges.as_mut_slice().get_mut(idx).ok_or_else(invalid)?;
+                            let (start, end) = match *slot {
                                 Some(range) => range,
                                 None => {
                                     let mut expanded_arg = LinearGuard::new(
                                         CompactVec::new(),
                                         move |v: CompactVec<ExpToken>| v.drop_with(alloc),
                                     );
-                                    let (s, l) = arg_ranges[idx];
-                                    expanded_arg.try_extend_from_slice(
-                                        &arg_tokens[s as usize..(s + l) as usize],
-                                    )?;
+                                    expanded_arg.try_extend_from_slice(positional(idx)?)?;
                                     self.expand_loop(header, &mut expanded_arg, false, prescan_depth, steps)?;
                                     let start = cache.len();
                                     cache.try_extend_from_slice(expanded_arg.as_slice())?;
                                     let range = (start, cache.len());
-                                    ranges.as_mut_slice()[idx] = Some(range);
+                                    *slot = Some(range);
                                     range
                                 }
                             };
-                            &cache.as_slice()[start..end]
+                            cache.as_slice().get(start..end).ok_or_else(invalid)?
                         }
                     };
                     require_room(items.len(), expanded.len(), *steps)?;
@@ -3566,17 +3587,16 @@ impl Preprocessor {
 
         // Reduce each paste chain before emitting it. A placemaker is an empty
         // operand, never permission to consume the preceding unrelated token.
-        let mut p = 0usize;
-        while p < items.len() {
-            let mut lhs = match items[p] {
+        let mut chain = items.as_slice().iter().copied().peekable();
+        while let Some(item) = chain.next() {
+            let mut lhs = match item {
                 SubItem::Tok(et) => Some(et),
                 SubItem::Placemaker => None,
-                SubItem::PasteOp => return Err(PpError::MalformedDirective { span: call_span }),
+                SubItem::PasteOp => return Err(invalid()),
             };
-            p += 1;
-            while p < items.len() && items[p] == SubItem::PasteOp {
-                p += 1;
-                match items.as_slice().get(p).copied() {
+            while chain.peek() == Some(&SubItem::PasteOp) {
+                let _paste = chain.next();
+                match chain.next() {
                     Some(SubItem::Tok(rhs)) => {
                         lhs = Some(match lhs {
                             Some(left) => self.paste_tokens(left, rhs, call_span)?,
@@ -3584,11 +3604,8 @@ impl Preprocessor {
                         });
                     }
                     Some(SubItem::Placemaker) => {}
-                    Some(SubItem::PasteOp) | None => {
-                        return Err(PpError::MalformedDirective { span: call_span });
-                    }
+                    Some(SubItem::PasteOp) | None => return Err(invalid()),
                 }
-                p += 1;
             }
             if let Some(token) = lhs {
                 out.try_push(token)?;
@@ -3686,20 +3703,22 @@ impl Preprocessor {
         toks: &[ExpToken],
         out: &mut CompactString,
     ) -> Result<Option<bool>, AllocFailure> using alloc: Alloc<'_> {
-        if toks.is_empty() {
-            return Ok(None);
-        }
-        if toks.len() == 1 && toks[0].tok.kind == TokenKind::StrLit {
-            let raw = self.token_text(toks[0].tok);
-            let inner = raw.get(1..raw.len().saturating_sub(1)).unwrap_or("");
+        if let [only] = toks {
+            if only.tok.kind != TokenKind::StrLit {
+                return Ok(None);
+            }
+            let raw = self.token_text(only.tok);
+            let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                return Ok(None);
+            };
             out.try_push_str(inner)?;
             return Ok(Some(false));
         }
-        if toks.first().map(|t| t.tok.kind) == Some(TokenKind::Lt)
-            && toks.last().map(|t| t.tok.kind) == Some(TokenKind::Gt)
-            && toks.len() >= 3
-        {
-            for (k, et) in toks[1..toks.len() - 1].iter().enumerate() {
+        if let [first, inner @ .., last] = toks {
+            if first.tok.kind != TokenKind::Lt || last.tok.kind != TokenKind::Gt || inner.is_empty() {
+                return Ok(None);
+            }
+            for (k, et) in inner.iter().enumerate() {
                 if et.tok.kind == TokenKind::Gt {
                     return Ok(None);
                 }
@@ -3733,25 +3752,11 @@ impl Preprocessor {
             move |v: CompactVec<ExpToken>| v.drop_with(alloc),
         );
         let mut i = 0usize;
-        while i < raw_tokens.len() {
-            let t = raw_tokens[i];
+        while let Some(&t) = raw_tokens.get(i) {
+            let invalid = || PpError::InvalidExpr { span: t.span };
+            let tail = raw_tokens.get(i + 1..).ok_or_else(invalid)?;
             if t.kind == TokenKind::Ident && t.sym == self.sym_defined {
-                let (name_sym, next_i) = if i + 1 < raw_tokens.len()
-                    && raw_tokens[i + 1].kind == TokenKind::LParen
-                {
-                    if i + 3 < raw_tokens.len()
-                        && raw_tokens[i + 2].kind == TokenKind::Ident
-                        && raw_tokens[i + 3].kind == TokenKind::RParen
-                    {
-                        (raw_tokens[i + 2].sym, i + 4)
-                    } else {
-                        return Err(PpError::InvalidExpr { span: t.span });
-                    }
-                } else if i + 1 < raw_tokens.len() && raw_tokens[i + 1].kind == TokenKind::Ident {
-                    (raw_tokens[i + 1].sym, i + 2)
-                } else {
-                    return Err(PpError::InvalidExpr { span: t.span });
-                };
+                let (name_sym, consumed) = defined_operand(tail.iter().copied(), t.span)?;
                 let val_sym = self.interner.intern(
                     if self.is_defined(name_sym) { b"1" } else { b"0" },
                 )?;
@@ -3761,7 +3766,7 @@ impl Preprocessor {
                         hide: HideSetId::EMPTY,
                     },
                 )?;
-                i = next_i;
+                i += consumed + 1;
                 continue;
             }
 
@@ -3769,23 +3774,29 @@ impl Preprocessor {
                 && (t.sym == self.sym_has_include || t.sym == self.sym_has_include_next)
             {
                 let is_next = t.sym == self.sym_has_include_next;
-                if i + 1 >= raw_tokens.len() || raw_tokens[i + 1].kind != TokenKind::LParen {
-                    return Err(PpError::InvalidExpr { span: t.span });
+                let Some((open, args)) = tail.split_first() else {
+                    return Err(invalid());
+                };
+                if open.kind != TokenKind::LParen {
+                    return Err(invalid());
                 }
-                let mut depth = 1u32;
-                let mut j = i + 2;
-                while j < raw_tokens.len() && depth > 0 {
-                    if raw_tokens[j].kind == TokenKind::LParen {
+                let mut depth = 1usize;
+                let mut end = 0;
+                for token in args {
+                    if token.kind == TokenKind::LParen {
                         depth += 1;
-                    } else if raw_tokens[j].kind == TokenKind::RParen {
+                    } else if token.kind == TokenKind::RParen {
                         depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
                     }
-                    j += 1;
+                    end += 1;
                 }
                 if depth != 0 {
-                    return Err(PpError::InvalidExpr { span: t.span });
+                    return Err(invalid());
                 }
-                let inner = &raw_tokens[i + 2..j - 1];
+                let inner = args.get(..end).ok_or_else(invalid)?;
                 let mut arg_exp = LinearGuard::new(
                     CompactVec::new(),
                     move |v: CompactVec<ExpToken>| v.drop_with(alloc),
@@ -3822,7 +3833,7 @@ impl Preprocessor {
                             hide: HideSetId::EMPTY,
                         },
                     )?;
-                    i = j;
+                    i += end + 3;
                     continue;
                 }
                 // Not yet probed: yield a sans-IO read and resume this exact `#if` line once answered!
@@ -3843,12 +3854,11 @@ impl Preprocessor {
                     || t.sym == self.sym_has_feature
                     || t.sym == self.sym_has_extension)
             {
-                if i + 3 < raw_tokens.len()
-                    && raw_tokens[i + 1].kind == TokenKind::LParen
-                    && raw_tokens[i + 2].kind == TokenKind::Ident
-                    && raw_tokens[i + 3].kind == TokenKind::RParen
-                {
-                    let query = self.interner.get_bytes(raw_tokens[i + 2].sym);
+                let [open, name, close, ..] = tail else {
+                    return Err(invalid());
+                };
+                if open.kind == TokenKind::LParen && name.kind == TokenKind::Ident && close.kind == TokenKind::RParen {
+                    let query = self.interner.get_bytes(name.sym);
                     let supported = if t.sym == self.sym_has_builtin {
                         has_builtin(query)
                     } else if t.sym == self.sym_has_attribute {
@@ -3883,29 +3893,16 @@ impl Preprocessor {
             move |v: CompactVec<PpToken>| v.drop_with(alloc),
         );
         let mut k = 0usize;
-        while k < pre.len() {
-            let t = pre[k].tok;
+        while let Some(et) = pre.as_slice().get(k) {
+            let t = et.tok;
             if t.kind == TokenKind::Ident && t.sym == self.sym_defined {
-                let (name_sym, next_k) = if k + 1 < pre.len() && pre[k + 1].tok.kind == TokenKind::LParen
-                {
-                    if k + 3 < pre.len()
-                        && pre[k + 2].tok.kind == TokenKind::Ident
-                        && pre[k + 3].tok.kind == TokenKind::RParen
-                    {
-                        (pre[k + 2].tok.sym, k + 4)
-                    } else {
-                        return Err(PpError::InvalidExpr { span: t.span });
-                    }
-                } else if k + 1 < pre.len() && pre[k + 1].tok.kind == TokenKind::Ident {
-                    (pre[k + 1].tok.sym, k + 2)
-                } else {
-                    return Err(PpError::InvalidExpr { span: t.span });
-                };
+                let tail = pre.as_slice().get(k + 1..).ok_or(PpError::InvalidExpr { span: t.span })?;
+                let (name_sym, consumed) = defined_operand(tail.iter().map(|et| et.tok), t.span)?;
                 let val_sym = self.interner.intern(
                     if self.is_defined(name_sym) { b"1" } else { b"0" },
                 )?;
                 final_toks.try_push(PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE))?;
-                k = next_k;
+                k += consumed + 1;
                 continue;
             }
             final_toks.try_push(t)?;
@@ -3925,7 +3922,7 @@ impl Preprocessor {
         };
         let val = parser.eval_comma(false)?;
         if parser.pos != parser.toks.len() {
-            return Err(PpError::InvalidExpr { span: parser.toks[parser.pos].span });
+            return Err(PpError::InvalidExpr { span: parser.cur_span() });
         }
         Ok(IfEvalOutcome::Value(val))
     }
@@ -3947,7 +3944,7 @@ impl Preprocessor {
                 move |v: CompactVec<u8>| v.drop_with(alloc),
             );
             {
-                let sf = self.sources.get(header).expect("header exists");
+                let sf = self.sources.get(header).ok_or(PpError::OutOfState { state: self.state })?;
                 copy.try_extend_from_slice(rt.bytes(sf.spliced_bytes()))?;
             }
             self.interner.intern(copy.as_slice())?
@@ -4151,7 +4148,8 @@ impl<'a> ExprEval<'a> {
         }
         let end = self.pos;
         let mut val = self.eval_primary(dead)?;
-        for t in self.toks[start..end].iter().rev() {
+        let unary = self.toks.get(start..end).ok_or(PpError::InvalidExpr { span: self.cur_span() })?;
+        for t in unary.iter().rev() {
             if t.kind == TokenKind::Minus {
                 val = apply_binop(BinaryOp::Sub, t.span, PpValue::signed(0), val, dead)?;
             } else if t.kind == TokenKind::Tilde {
@@ -4227,6 +4225,22 @@ impl<'a> ExprEval<'a> {
             }
         }
     }
+}
+
+/// Read the operand following `defined` before or after expansion.
+fn defined_operand(mut tokens: impl Iterator<Item = PpToken>, span: Span) -> Result<(Sym, usize), PpError> {
+    let invalid = || PpError::InvalidExpr { span };
+    let first = tokens.next().ok_or_else(invalid)?;
+    if first.kind == TokenKind::Ident {
+        return Ok((first.sym, 1));
+    }
+    let name = tokens.next().ok_or_else(invalid)?;
+    if first.kind != TokenKind::LParen || name.kind != TokenKind::Ident
+        || tokens.next().map(|t| t.kind) != Some(TokenKind::RParen)
+    {
+        return Err(invalid());
+    }
+    Ok((name.sym, 3))
 }
 
 fn apply_binop(
@@ -4306,8 +4320,9 @@ fn resume_lexer<'src>(
     at_line_start: bool,
     dialect: CDialect,
     lang: Lang,
-) -> OffsetLexer<'src> {
-    OffsetLexer { inner: Lexer::new(&src[pos as usize..], dialect, lang), base: pos, at_line_start }
+) -> Result<OffsetLexer<'src>, PpError> {
+    let tail = src.get(pos as usize..).ok_or(PpError::MalformedDirective { span: Span::SYNTHETIC })?;
+    Ok(OffsetLexer { inner: Lexer::new(tail, dialect, lang), base: pos, at_line_start })
 }
 
 /// Small wrapper shifting [`Lexer`] offsets by `base` without copying.
@@ -4362,56 +4377,58 @@ fn normalize_include_name(
 
     let mut segs = LinearGuard::new(
         CompactVec::new(),
-        move |v: CompactVec<(u32, u32)>| v.drop_with(alloc),
+        move |v: CompactVec<&str>| v.drop_with(alloc),
     );
+    // RelPath already bounded raw to MOST bytes. Keep the borrowed UTF-8 components.
     let mut offset = 0usize;
     for part in raw.split('/') {
-        let start = offset as u32;
-        let len = part.len() as u32;
+        let start = offset;
         offset += part.len() + 1;
         match part {
             "" | "." => continue,
             ".." => {
                 if segs.pop().is_none() {
-                    return Err(PpError::Path(PlaceError::Parent { at: start }));
+                    let at = u32::try_from(start).map_err(|_| PlaceError::TooLong)?;
+                    return Err(PpError::Path(PlaceError::Parent { at }));
                 }
             }
             _ => {
                 if segs.is_empty() {
                     RelPath::new(part)?;
                 }
-                segs.try_push((start, len))?;
+                segs.try_push(part)?;
             }
         }
     }
     if segs.is_empty() {
         return Err(PpError::Path(PlaceError::Empty));
     }
-    for (k, &(start, len)) in segs.as_slice().iter().enumerate() {
+    for (k, &part) in segs.as_slice().iter().enumerate() {
         if k > 0 {
             out.try_push('/')?;
         }
-        let s = start as usize;
-        let e = s + len as usize;
-        out.try_push_str(&raw[s..e])?;
+        out.try_push_str(part)?;
     }
     let _ = RelPath::new(out.as_str())?;
     Ok(())
 }
 
 /// Formats `val` in base-10 ASCII into `buf` without allocation.
-fn format_u64_ascii(mut val: u64, buf: &mut [u8; 24]) -> &str {
-    if val == 0 {
-        buf[0] = b'0';
-        return core::str::from_utf8(&buf[..1]).expect("ASCII");
-    }
-    let mut i = buf.len();
-    while val > 0 {
-        i -= 1;
-        buf[i] = b'0' + (val % 10) as u8;
+fn format_u64_ascii(mut val: u64, buf: &mut [u8; 24]) -> Result<&str, PpError> {
+    let mut remaining = buf.as_mut_slice();
+    loop {
+        let (digit, rest) = remaining.split_last_mut()
+            .ok_or(PpError::InvalidExpr { span: Span::SYNTHETIC })?;
+        *digit = b'0' + (val % 10) as u8;
+        remaining = rest;
         val /= 10;
+        if val == 0 {
+            break;
+        }
     }
-    core::str::from_utf8(&buf[i..]).expect("ASCII")
+    let start = remaining.len();
+    let digits = buf.get(start..).ok_or(PpError::InvalidExpr { span: Span::SYNTHETIC })?;
+    core::str::from_utf8(digits).map_err(|_| PpError::InvalidExpr { span: Span::SYNTHETIC })
 }
 
 /// Known Clang/GCC builtins reported by `__has_builtin(x)`.

@@ -18,7 +18,8 @@ use core::fmt;
 
 use crate::gpu::AirGpuModule;
 use blaze_blake3::Hasher;
-use blaze_own::cap::{CompactVec, String, Vec};
+use crate::numeric::usize_to_u64;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith};
 
 use crate::{
@@ -127,7 +128,7 @@ const fn digest_to_u128(d: [u8; 32]) -> u128 {
 
 #[inline]
 fn hash_part(h: &mut Hasher, bytes: &[u8]) {
-    h.update(&u64::try_from(bytes.len()).expect("byte count fits in u64").to_le_bytes());
+    h.update(&usize_to_u64(bytes.len()).to_le_bytes());
     h.update(bytes);
 }
 
@@ -322,13 +323,13 @@ pub struct UniformLayoutSnapshot {
     pub schema_hash: UniformSchemaHash,
     pub size: u32,
     pub align: u32,
-    pub fields: CompactVec<UniformFieldOwned>,
+    pub fields: Vec<UniformFieldOwned>,
 }
 
 impl UniformLayoutSnapshot {
     /// Clones a borrowed [`UniformLayoutSpec`] into owned storage.
     pub fn from_spec(spec: &UniformLayoutSpec<'_>) -> Self using alloc: Alloc<'_> {
-        let mut fields = CompactVec::with_capacity(spec.fields.len());
+        let mut fields = Vec::with_capacity(spec.fields.len());
         for f in spec.fields {
             let name = String::from_str(f.name);
             fields.push(UniformFieldOwned {
@@ -360,7 +361,7 @@ pub fn hash_uniform_layout(
     hash_part(&mut h, type_path.as_bytes());
     h.update(&size.to_le_bytes());
     h.update(&align.to_le_bytes());
-    h.update(&u64::try_from(fields.len()).expect("field count fits in u64").to_le_bytes());
+    h.update(&usize_to_u64(fields.len()).to_le_bytes());
     for f in fields {
         hash_part(&mut h, f.name.as_bytes());
         h.update(&f.field_type_hash.to_le_bytes());
@@ -477,7 +478,7 @@ pub fn compile_shader_blob(
                 spv.free();
                 return Err(err.into());
             }
-            let mut bytes = Vec::with_capacity(spv.as_words().len().saturating_mul(4));
+            let mut bytes = Vec::with_capacity(core::mem::size_of_val(spv.as_words()));
             for &word in spv.as_words() {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
@@ -534,7 +535,7 @@ pub struct ComptimeConstBlob {
     pub name: String,
     pub schema_hash: u128,
     pub content_hash: u128,
-    pub bytes: CompactVec<u8>,
+    pub bytes: Vec<u8>,
 }
 
 impl fmt::Debug for ComptimeConstBlob {
@@ -569,7 +570,7 @@ impl ComptimeConstBlob {
         let content_hash = digest_to_u128(content_h.finalize());
 
         let name = String::from_str(canonical_path);
-        let bytes = CompactVec::from_slice(raw_bytes);
+        let bytes = Vec::from_slice(raw_bytes);
 
         Self { const_id, name, schema_hash, content_hash, bytes }
     }
@@ -624,7 +625,7 @@ pub struct UniformLayoutChange {
     pub new_size: Option<u32>,
     pub old_align: Option<u32>,
     pub new_align: Option<u32>,
-    pub field_diffs: CompactVec<UniformFieldDiff>,
+    pub field_diffs: Vec<UniformFieldDiff>,
 }
 
 impl UniformLayoutChange {
@@ -699,9 +700,9 @@ pub struct ShaderDelta {
     pub unchanged_shaders: u32,
     pub unchanged_consts: u32,
     /// Changed/added/removed shaders, sorted deterministically by [`ShaderId`].
-    pub shader_changes: CompactVec<ShaderDeltaEntry>,
+    pub shader_changes: Vec<ShaderDeltaEntry>,
     /// Changed/added/removed comptime lookup tables, sorted deterministically by `const_id`.
-    pub const_changes: CompactVec<ConstTableDeltaEntry>,
+    pub const_changes: Vec<ConstTableDeltaEntry>,
 }
 
 impl ShaderDelta {
@@ -755,9 +756,9 @@ impl_shader_drop!(
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnapshotPair {
-    Present { old: Option<usize>, new: usize },
-    Removed(usize),
+enum SnapshotPair<R> {
+    Present { old: Option<R>, new: R },
+    Removed(R),
 }
 
 // Sort keys and positions only, leaving linear owners in place. For repeated keys,
@@ -766,26 +767,25 @@ fn pair_snapshots<'a, T, K: Copy + Ord>(
     old: &'a [T],
     new: &'a [T],
     key: impl Fn(&'a T) -> K,
-) -> Vec<SnapshotPair> using alloc: Alloc<'_> {
+) -> Vec<SnapshotPair<(usize, &'a T)>> using alloc: Alloc<'_> {
     let mut keys = Vec::with_capacity(old.len().saturating_add(new.len()));
     for (index, item) in old.iter().enumerate() {
-        keys.push((key(item), false, index));
+        keys.push((key(item), false, (index, item)));
     }
     for (index, item) in new.iter().enumerate() {
-        keys.push((key(item), true, index));
+        keys.push((key(item), true, (index, item)));
     }
-    keys.as_mut_slice().sort_unstable();
+    keys.as_mut_slice().sort_unstable_by_key(|row| (row.0, row.1, (row.2).0));
     let mut pairs = Vec::with_capacity(keys.len());
     for group in keys.as_slice().chunk_by(|a, b| a.0 == b.0) {
-        let (before, after) = group.split_at(group.partition_point(|row| !row.1));
-        if after.is_empty() {
-            for &(_, _, index) in before {
-                pairs.push(SnapshotPair::Removed(index));
+        if group.iter().any(|row| row.1) {
+            let old = group.first().filter(|row| !row.1).map(|row| row.2);
+            for &(_, _, new) in group.iter().filter(|row| row.1) {
+                pairs.push(SnapshotPair::Present { old, new });
             }
         } else {
-            let old = before.first().map(|row| row.2);
-            for &(_, _, new) in after {
-                pairs.push(SnapshotPair::Present { old, new });
+            for &(_, _, old) in group {
+                pairs.push(SnapshotPair::Removed(old));
             }
         }
     }
@@ -799,20 +799,18 @@ fn diff_uniform_snapshots(
     old_layout: Option<&UniformLayoutSnapshot>,
     new_layout: Option<&UniformLayoutSnapshot>,
 ) -> UniformLayoutChange using alloc: Alloc<'_> {
-    let mut field_diffs = CompactVec::new();
+    let mut field_diffs = Vec::new();
     if let (Some(ol), Some(nl)) = (old_layout, new_layout) {
         let mut pairs =
             pair_snapshots(ol.fields.as_slice(), nl.fields.as_slice(), |f| f.name.as_str());
         // Report fields in declaration order, with removals last.
         pairs.as_mut_slice().sort_unstable_by_key(|pair| match *pair {
-            SnapshotPair::Present { new, .. } => (false, new),
-            SnapshotPair::Removed(old) => (true, old),
+            SnapshotPair::Present { new: (index, _), .. } => (false, index),
+            SnapshotPair::Removed((index, _)) => (true, index),
         });
         for &pair in pairs.as_slice() {
             let (field, kind) = match pair {
-                SnapshotPair::Present { old: Some(old), new } => {
-                    let of = &ol.fields[old];
-                    let nf = &nl.fields[new];
+                SnapshotPair::Present { old: Some((_, of)), new: (_, nf) } => {
                     let kind = if of.field_type_hash != nf.field_type_hash {
                         UniformFieldDiffKind::TypeChanged {
                             old_type_hash: of.field_type_hash,
@@ -825,12 +823,10 @@ fn diff_uniform_snapshots(
                     };
                     (nf, kind)
                 }
-                SnapshotPair::Present { old: None, new } => {
-                    let nf = &nl.fields[new];
+                SnapshotPair::Present { old: None, new: (_, nf) } => {
                     (nf, UniformFieldDiffKind::Added { new_offset: nf.offset, size: nf.size })
                 }
-                SnapshotPair::Removed(old) => {
-                    let of = &ol.fields[old];
+                SnapshotPair::Removed((_, of)) => {
                     (of, UniformFieldDiffKind::Removed { old_offset: of.offset, size: of.size })
                 }
             };
@@ -868,12 +864,10 @@ pub fn diff_shader_and_const_blobs(
 ) -> ShaderDelta using alloc: Alloc<'_> {
     let plan = pair_snapshots(old_shaders, new_shaders, |s| s.shader_id);
     let mut unchanged_shaders = 0u32;
-    let mut shader_changes = CompactVec::new();
+    let mut shader_changes = Vec::new();
     for &pair in plan.as_slice() {
         let (shader, old_content_hash, new_index, kind) = match pair {
-            SnapshotPair::Present { old: Some(old), new } => {
-                let ob = &old_shaders[old];
-                let nb = &new_shaders[new];
+            SnapshotPair::Present { old: Some((_, ob)), new: (new, nb) } => {
                 let kind = if ob.uniform_schema_hash != nb.uniform_schema_hash {
                     ShaderChangeKind::UniformSchemaMismatch(diff_uniform_snapshots(
                         ob.uniform_schema_hash,
@@ -889,11 +883,10 @@ pub fn diff_shader_and_const_blobs(
                 };
                 (nb, Some(ob.content_hash), Some(new), kind)
             }
-            SnapshotPair::Present { old: None, new } => {
-                (&new_shaders[new], None, Some(new), ShaderChangeKind::Added)
+            SnapshotPair::Present { old: None, new: (new, nb) } => {
+                (nb, None, Some(new), ShaderChangeKind::Added)
             }
-            SnapshotPair::Removed(old) => {
-                let ob = &old_shaders[old];
+            SnapshotPair::Removed((_, ob)) => {
                 (ob, Some(ob.content_hash), None, ShaderChangeKind::Removed)
             }
         };
@@ -910,13 +903,11 @@ pub fn diff_shader_and_const_blobs(
     plan.free();
 
     let plan = pair_snapshots(old_consts, new_consts, |c| c.const_id);
-    let mut const_changes = CompactVec::new();
+    let mut const_changes = Vec::new();
     let mut unchanged_consts = 0u32;
     for &pair in plan.as_slice() {
         let (table, old_content_hash, new_index, schema_compatible) = match pair {
-            SnapshotPair::Present { old: Some(old), new } => {
-                let oc = &old_consts[old];
-                let nc = &new_consts[new];
+            SnapshotPair::Present { old: Some((_, oc)), new: (new, nc) } => {
                 let compatible = oc.schema_hash == nc.schema_hash;
                 if compatible && oc.content_hash == nc.content_hash {
                     unchanged_consts = unchanged_consts.saturating_add(1);
@@ -924,9 +915,8 @@ pub fn diff_shader_and_const_blobs(
                 }
                 (nc, Some(oc.content_hash), Some(new), compatible)
             }
-            SnapshotPair::Present { old: None, new } => (&new_consts[new], None, Some(new), true),
-            SnapshotPair::Removed(old) => {
-                let oc = &old_consts[old];
+            SnapshotPair::Present { old: None, new: (new, nc) } => (nc, None, Some(new), true),
+            SnapshotPair::Removed((_, oc)) => {
                 (oc, Some(oc.content_hash), None, false)
             }
         };
@@ -969,11 +959,11 @@ mod tests {
         with alloc = erased.handle() {
             let pairs = pair_snapshots(&[3, 1, 3, 4], &[3, 2, 3], |value| *value);
             assert_eq!(pairs.as_slice(), &[
-                SnapshotPair::Removed(1),
-                SnapshotPair::Present { old: None, new: 1 },
-                SnapshotPair::Present { old: Some(0), new: 0 },
-                SnapshotPair::Present { old: Some(0), new: 2 },
-                SnapshotPair::Removed(3),
+                SnapshotPair::Removed((1, &1)),
+                SnapshotPair::Present { old: None, new: (1, &2) },
+                SnapshotPair::Present { old: Some((0, &3)), new: (0, &3) },
+                SnapshotPair::Present { old: Some((0, &3)), new: (2, &3) },
+                SnapshotPair::Removed((3, &4)),
             ]);
             pairs.free();
         }

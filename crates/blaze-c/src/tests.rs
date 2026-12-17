@@ -397,6 +397,14 @@ fn the_record_round_trips_through_its_view() {
     let offsets: StdVec<u64> = view.fields_of(&pair).iter().map(|f| f.offset_bits).collect();
     assert_eq!(offsets, [0, 32]);
     assert_eq!(view.abi, abi_row(&ABI));
+    // Opening the record cannot validate IDs or rows supplied later by a caller.
+    assert_eq!(b.text(Name(u32::MAX)), None);
+    assert_eq!(view.opt_name(u32::MAX), None);
+    assert_eq!(view.opt_name(u32::MAX - 1), None);
+    let mut foreign = pair;
+    foreign.fields_start = u32::MAX;
+    foreign.fields_len = 1;
+    assert!(view.fields_of(&foreign).is_empty());
     // Encoding the same model twice writes the same bytes.
     assert_eq!(encoded(&b).as_slice(), bytes.as_slice());
     // Truncated bytes are refused, not read.
@@ -1315,7 +1323,7 @@ fn the_read_list_is_sorted_one_a_place_and_holds_misses() {
     let got: StdVec<(Root, &str, bool)> = list.iter().map(|r| (r.place.root, r.place.path.as_str(), r.digest.is_some())).collect();
     assert_eq!(got, [(Root::Package, "a.h", true), (Root::Package, "vendor/stddef.h", false), (Root::Shelf, "stddef.h", true)]);
     // Its record reads back equal, and says which read today's files change.
-    let bytes = with alloc = heap() { list.encode() };
+    let bytes = with alloc = heap() { list.encode().unwrap() };
     let view = ReadsView::open(bytes.as_slice()).unwrap();
     assert_eq!(view.len(), 3);
     for (a, b) in view.iter().zip(list.iter()) {
@@ -1605,6 +1613,14 @@ fn packed_bitfield_at_byte_one_keeps_its_integer_unit() {
     assert_has(&rust, "pub __bitfield_0: ::core::primitive::u32");
     assert_has(&rust, "((self.__bitfield_0 >> 0) & 0xffffffff)");
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn canonical_columns_check_displacement_and_field_address() {
+    let placed = blaze_format_core::Placed { at: 64, len: 1 };
+    assert!(crate::canon::column::<u8>(placed, 128, 8).is_some());
+    assert!(crate::canon::column::<u8>(placed, 1u64 << 32, 8).is_none());
+    assert!(crate::canon::column::<u8>(placed, u64::MAX, 128).is_none());
 }
 
 #[test]

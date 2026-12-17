@@ -209,33 +209,7 @@ impl<T> Varying<T> {
     where
         T: Monoid + Copy,
     {
-        if lanes.is_empty() {
-            return SubgroupUniform(T::identity());
-        }
-        let mut stack = [T::identity(); 64];
-        let mut mask: u64 = 0;
-
-        for lane in lanes {
-            let mut acc = lane.0;
-            let mut level: u32 = 0;
-            while level < 63 && (mask & (1u64 << level)) != 0 {
-                acc = T::combine(stack[level as usize], acc);
-                mask &= !(1u64 << level);
-                level += 1;
-            }
-            stack[level as usize] = acc;
-            mask |= 1u64 << level;
-        }
-
-        let first = mask.trailing_zeros();
-        let mut acc = stack[first as usize];
-        mask &= !(1u64 << first);
-        while mask != 0 {
-            let bit = mask.trailing_zeros();
-            acc = T::combine(stack[bit as usize], acc);
-            mask &= !(1u64 << bit);
-        }
-        SubgroupUniform(acc)
+        SubgroupUniform(crate::worklist::reduce_tree_iter(lanes.iter().map(|lane| lane.0)))
     }
 }
 

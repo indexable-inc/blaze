@@ -34,6 +34,9 @@ pub struct RangeU32 {
 }
 
 impl RangeU32 {
+    // Never resolves in a u32-sized pool, including when the pool is full.
+    const INVALID: Self = Self { start: u32::MAX, len: 1 };
+
     pub const EMPTY: Self = Self { start: 0, len: 0 };
 
     #[inline]
@@ -183,7 +186,10 @@ impl EventArray {
     ) -> EventId using alloc: Alloc<'_> {
         let event = EventId(self.next_event);
         self.next_event = self.next_event.saturating_add(1);
-        self.ops.push(EventOp::Signal { event, producer_node, proc_kind });
+        self.push_op(EventOp::Signal { event, producer_node, proc_kind });
+        if self.next_event == u32::MAX {
+            return EventId(u32::MAX);
+        }
         event
     }
 
@@ -194,12 +200,14 @@ impl EventArray {
         consumer_node: NodeId,
         proc_kind: ProcKind,
     ) using alloc: Alloc<'_> {
-        self.ops.push(EventOp::Wait { event, consumer_node, proc_kind });
+        self.push_op(EventOp::Wait { event, consumer_node, proc_kind });
     }
 
-    /// Appends a raw [`EventOp`] directly without modifying [`Self::next_event`].
+    /// Appends a raw [`EventOp`] directly. On allocation failure, poison the count for verification.
     pub fn push_op(&mut self, op: EventOp) using alloc: Alloc<'_> {
-        self.ops.push(op);
+        if self.ops.try_push(op).is_err() {
+            self.next_event = u32::MAX;
+        }
     }
 
     /// Frees the underlying event buffer in `alloc`.
@@ -540,7 +548,7 @@ impl Shape {
     fn hash_into(self, h: &mut Hasher) {
         h.update(&[self.rank]);
         let r = if self.rank <= 4 { u8_to_usize(self.rank) } else { 4 };
-        for &d in &self.dims[..r] {
+        for &d in self.dims.iter().take(r) {
             h.update(&d.to_le_bytes());
         }
     }
@@ -1500,7 +1508,7 @@ impl AirGpuModule {
     pub fn shared_tile(&self, param: ValId) -> Option<CuteTileAnnotation> {
         let tiles = self.shared_tiles.as_slice();
         match tiles.binary_search_by_key(&param.0, |(id, _)| id.0) {
-            Ok(index) => Some(tiles[index].1),
+            Ok(index) => tiles.get(index).map(|entry| entry.1),
             Err(_) => None,
         }
     }
@@ -1679,43 +1687,62 @@ impl AirGpuModule {
     /// Interns a function name string and returns its [`RangeU32`].
     pub fn push_name(&mut self, name: &str) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.names.len());
-        self.names.push_str(name);
+        if self.names.try_push_str(name).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(name.len()))
     }
 
     /// Appends a slice of `ValId`s to [`Self::val_pool`] and returns its range.
     pub fn push_val_list(&mut self, vals: &[ValId]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.val_pool.len());
-        self.val_pool.extend_from_slice(vals);
+        if self.val_pool.try_extend_from_slice(vals).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(vals.len()))
     }
 
     /// Appends tuple field types and returns their range.
     pub fn push_type_list(&mut self, types: &[AirGpuTy]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.type_pool.len());
-        self.type_pool.extend_from_slice(types);
+        if self.type_pool.try_extend_from_slice(types).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(types.len()))
     }
 
     /// Appends a slice of `NodeId`s to [`Self::node_pool`] and returns its range.
     pub fn push_node_list(&mut self, nodes: &[NodeId]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.node_pool.len());
-        self.node_pool.extend_from_slice(nodes);
+        if self.node_pool.try_extend_from_slice(nodes).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(nodes.len()))
     }
 
     /// Appends switch arms to [`Self::switch_arms`] and returns their range.
     pub fn push_switch_arms(&mut self, arms: &[SwitchArm]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.switch_arms.len());
-        self.switch_arms.extend_from_slice(arms);
+        if self.switch_arms.try_extend_from_slice(arms).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(arms.len()))
     }
 
     /// Appends fused stages to [`Self::fused_stages`] and returns their range.
     pub fn push_fused_stages(&mut self, stages: &[FusedStage]) -> RangeU32 using alloc: Alloc<'_> {
         let start = usize_to_u32_sat(self.fused_stages.len());
-        self.fused_stages.extend_from_slice(stages);
+        if self.fused_stages.try_extend_from_slice(stages).is_err() {
+            return RangeU32::INVALID;
+        }
         RangeU32::new(start, usize_to_u32_sat(stages.len()))
+    }
+
+    // Reserve both sides before publishing any ports. Index 65535 is representable.
+    fn reserve_ports(&mut self, count: usize) -> bool using alloc: Alloc<'_> {
+        count <= usize::from(u16::MAX) + 1
+            && self.vals.try_reserve(count).is_ok()
+            && self.val_pool.try_reserve(count).is_ok()
     }
 
     /// Allocates a new region slot with formal parameters `(ty, uniformity, effects)`.
@@ -1726,6 +1753,9 @@ impl AirGpuModule {
         kind: RegionKind,
         param_specs: &[(AirGpuTy, Uniformity, EffectMask)],
     ) -> RegionId using alloc: Alloc<'_> {
+        if self.regions.try_reserve(1).is_err() || !self.reserve_ports(param_specs.len()) {
+            return RegionId(u32::MAX);
+        }
         let rid = RegionId(usize_to_u32_sat(self.regions.len()));
         let p_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in param_specs.iter().enumerate() {
@@ -1766,6 +1796,9 @@ impl AirGpuModule {
         policy: NumericPolicy,
         out_specs: &[(AirGpuTy, Uniformity, EffectMask)],
     ) -> NodeId using alloc: Alloc<'_> {
+        if self.nodes.try_reserve(1).is_err() || !self.reserve_ports(out_specs.len()) {
+            return NodeId(u32::MAX);
+        }
         let nid = NodeId(usize_to_u32_sat(self.nodes.len()));
         let out_start = usize_to_u32_sat(self.val_pool.len());
         for (i, &(ty, unif, eff)) in out_specs.iter().enumerate() {
@@ -1788,6 +1821,9 @@ impl AirGpuModule {
         is_gpu_kernel: bool,
         workgroup_size: [u32; 3],
     ) -> usize using alloc: Alloc<'_> {
+        if self.funcs.try_reserve(1).is_err() {
+            return usize::MAX;
+        }
         let name_range = self.push_name(name);
         let idx = self.funcs.len();
         self.funcs.push(

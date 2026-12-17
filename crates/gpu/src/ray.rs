@@ -468,8 +468,7 @@ impl<'a> RayQuery<'a> {
         let cull_back = self.flags.contains(RayFlags::CULL_BACK_FACING);
         let cull_front = self.flags.contains(RayFlags::CULL_FRONT_FACING);
 
-        while self.tri_cursor < tris.len() {
-            let tri = &tris[self.tri_cursor];
+        while let Some(tri) = tris.get(self.tri_cursor) {
             self.tri_cursor += 1;
             if (u32::from(tri.mask) & self.mask) == 0 {
                 continue;
@@ -507,8 +506,7 @@ impl<'a> RayQuery<'a> {
         }
 
         let aabbs = self.tlas.procedural_aabbs();
-        while self.aabb_cursor < aabbs.len() {
-            let aabb = &aabbs[self.aabb_cursor];
+        while let Some(aabb) = aabbs.get(self.aabb_cursor) {
             self.aabb_cursor += 1;
             if (u32::from(aabb.mask) & self.mask) == 0 {
                 continue;

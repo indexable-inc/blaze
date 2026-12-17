@@ -37,10 +37,6 @@ impl TensorShape {
         Self { rows: self.cols, cols: self.rows }
     }
 
-    fn index(self, row: u32, col: u32) -> usize {
-        (row * self.cols + col) as usize
-    }
-
     fn extent(self, axis: u8) -> Result<u32, MuGraphError> {
         match axis {
             0 => Ok(self.rows),
@@ -108,13 +104,15 @@ impl MuOp {
     }
 
     fn operands(self) -> impl Iterator<Item = NodeId> {
-        let mut ids = [None; 2];
-        let mut next = 0;
-        self.map(|id| {
-            ids[next] = Some(id);
-            next += 1;
-            id
-        });
+        let ids = match self {
+            Self::Input { .. } => [None, None],
+            Self::MatMul { lhs, rhs } | Self::OnlineSoftMaxMatMul { qk: lhs, v: rhs, .. } => {
+                [Some(lhs), Some(rhs)]
+            }
+            Self::ElemWise { lhs, rhs, .. } => [Some(lhs), rhs],
+            Self::Reduce { src, .. } | Self::SoftMax { src } | Self::Transpose { src }
+            | Self::TileSplit { src, .. } | Self::TileMerge { src, .. } => [Some(src), None],
+        };
         ids.into_iter().flatten()
     }
 }
@@ -161,7 +159,9 @@ impl core::fmt::Display for MuGraphError {
 impl core::error::Error for MuGraphError {}
 
 /// Logical shapes and physical tile layouts are separate. A layout can cover a tile
-/// of a larger tensor, and evaluators always index the logical tensor.
+/// of a larger tensor, and evaluators always index the logical tensor. The private columns
+/// grow together only after infer validates every operand against the existing prefix.
+/// Consequently every stored edge indexes an earlier row in all five columns.
 pub struct MuGraph {
     ops: Vec<MuOp>,
     shapes: Vec<TensorShape>,
@@ -604,8 +604,8 @@ using alloc: Alloc<'_> {
     Ok(live)
 }
 
-fn maximum<T: Copy + PartialOrd>(values: &[T]) -> T {
-    values.iter().copied().fold(values[0], |a, b| if b > a { b } else { a })
+fn maximum<T: Copy + PartialOrd>(values: impl Iterator<Item = T>) -> Option<T> {
+    values.reduce(|a, b| if b > a { b } else { a })
 }
 
 fn online_attention<A: TensorArithmetic>(
@@ -616,22 +616,21 @@ fn online_attention<A: TensorArithmetic>(
     tile_k: u32,
     out: &mut [A::Value],
 ) -> Option<()> {
-    let mut maximum_so_far = scores[0];
+    let mut maximum_so_far = *scores.first()?;
+    let mut rows = values.chunks_exact(cols);
     let mut sum = A::ZERO;
-    for (tile_index, tile) in scores.chunks(tile_k as usize).enumerate() {
-        let tile_max = maximum(tile);
+    for tile in scores.chunks(tile_k as usize) {
+        let tile_max = maximum(tile.iter().copied())?;
         let next_max = if tile_max > maximum_so_far { tile_max } else { maximum_so_far };
         let rescale = arith.weight(maximum_so_far, next_max);
         sum = A::mul(sum, rescale);
         for acc in &mut *out {
             *acc = A::mul(*acc, rescale);
         }
-        let start = tile_index * tile_k as usize;
-        for (i, &score) in tile.iter().enumerate() {
+        for &score in tile {
             let weight = arith.weight(score, next_max);
             sum = A::add(sum, weight);
-            let offset = (start + i) * cols;
-            for (acc, &value) in out.iter_mut().zip(&values[offset..offset + cols]) {
+            for (acc, &value) in out.iter_mut().zip(rows.next()?) {
                 *acc = A::add(*acc, A::mul(weight, value));
             }
         }
@@ -665,37 +664,43 @@ fn evaluate<A: TensorArithmetic>(
             continue;
         }
         let shape = graph.shapes[i];
-        let (previous, out) = values.as_mut_slice().split_at_mut(offsets[i]);
-        let out = &mut out[..shape.elems() as usize];
+        let mismatch = MuGraphError::ShapeMismatch;
+        let (previous, out) = values.as_mut_slice().split_at_mut_checked(offsets[i]).ok_or(mismatch)?;
+        let previous: &[A::Value] = previous;
+        let out = out.get_mut(..shape.elems() as usize).ok_or(mismatch)?;
         let tensor = |id: NodeId| {
-            let start = offsets[id.index()];
-            let shape = graph.shapes[id.index()];
-            (&previous[start..start + shape.elems() as usize], shape)
+            let start = *offsets.get(id.index())?;
+            let shape = graph.shape(id)?;
+            Some((previous.get(start..)?.get(..shape.elems() as usize)?, shape))
         };
         let singular = MuGraphError::SingularNormalization { trial };
         match graph.ops[i] {
             MuOp::Input { slot, .. } => arith.input(slot, out),
             MuOp::MatMul { lhs, rhs } => {
-                let ((left, a), (right, b)) = (tensor(lhs), tensor(rhs));
-                for r in 0..shape.rows {
-                    for c in 0..shape.cols {
-                        out[shape.index(r, c)] = (0..a.cols).fold(A::ZERO, |acc, k| {
-                            A::add(acc, A::mul(left[a.index(r, k)], right[b.index(k, c)]))
-                        });
+                let (left, a) = tensor(lhs).ok_or(mismatch)?;
+                let (right, b) = tensor(rhs).ok_or(mismatch)?;
+                let width = b.cols as usize;
+                for (row, dst) in left.chunks_exact(a.cols as usize).zip(out.chunks_exact_mut(width)) {
+                    for (c, value) in dst.iter_mut().enumerate() {
+                        let col = right.iter().skip(c).step_by(width);
+                        *value = row.iter().zip(col).fold(A::ZERO, |acc, (&x, &y)| A::add(acc, A::mul(x, y)));
                     }
                 }
             }
             MuOp::ElemWise { op, lhs, rhs } => {
-                let (left, _) = tensor(lhs);
-                let right = rhs.map(tensor);
+                let (left, _) = tensor(lhs).ok_or(mismatch)?;
+                let mut right = match rhs {
+                    Some(id) => Some(tensor(id).ok_or(mismatch)?.0.iter().copied().cycle()),
+                    None => None,
+                };
                 let scale = match op {
                     ElemOp::Scale { numer, denom } => A::scale(numer, denom),
                     ElemOp::Add | ElemOp::Mul | ElemOp::Bias | ElemOp::Silu | ElemOp::Exp => A::ZERO,
                 };
-                for (i, (out, &a)) in out.iter_mut().zip(left).enumerate() {
-                    *out = match right {
-                        Some((right, b)) => {
-                            let b = right[i % b.elems() as usize];
+                for (out, &a) in out.iter_mut().zip(left) {
+                    *out = match &mut right {
+                        Some(right) => {
+                            let b = right.next().ok_or(mismatch)?;
                             if op == ElemOp::Mul { A::mul(a, b) } else { A::add(a, b) }
                         }
                         None => match op {
@@ -703,29 +708,29 @@ fn evaluate<A: TensorArithmetic>(
                             ElemOp::Silu => arith.silu(a),
                             ElemOp::Exp => arith.exp(a),
                             ElemOp::Add | ElemOp::Mul | ElemOp::Bias => {
-                                unreachable!("validated unary operation")
+                                return Err(MuGraphError::InvalidArity);
                             }
                         },
                     };
                 }
             }
             MuOp::Reduce { kind, src, axis } => {
-                let (input, a) = tensor(src);
+                let (input, a) = tensor(src).ok_or(mismatch)?;
                 let (len, stride) = if axis == 0 { (a.rows, a.cols) } else { (a.cols, 1) };
                 for (i, out) in out.iter_mut().enumerate() {
-                    let start = if axis == 0 { i } else { i * a.cols as usize };
-                    let vals = (0..len).map(|k| input[start + (k * stride) as usize]);
+                    let start = if axis == 0 { i } else { i.checked_mul(a.cols as usize).ok_or(mismatch)? };
+                    let vals = input.iter().skip(start).step_by(stride as usize).take(len as usize).copied();
                     *out = match kind {
                         ReduceKind::Sum => vals.fold(A::ZERO, A::add),
-                        ReduceKind::Max => vals.fold(input[start], |a, b| if b > a { b } else { a }),
+                        ReduceKind::Max => maximum(vals).ok_or(mismatch)?,
                     };
                 }
             }
             MuOp::SoftMax { src } => {
-                let (input, a) = tensor(src);
+                let (input, a) = tensor(src).ok_or(mismatch)?;
                 let width = a.cols as usize;
                 for (row, out) in input.chunks(width).zip(out.chunks_mut(width)) {
-                    let max = maximum(row);
+                    let max = maximum(row.iter().copied()).ok_or(mismatch)?;
                     let mut sum = A::ZERO;
                     for (&value, weight) in row.iter().zip(&mut *out) {
                         *weight = arith.weight(value, max);
@@ -738,28 +743,33 @@ fn evaluate<A: TensorArithmetic>(
                 }
             }
             MuOp::OnlineSoftMaxMatMul { qk, v, tile_k } => {
-                let (scores, a) = tensor(qk);
-                let (v, b) = tensor(v);
+                let (scores, a) = tensor(qk).ok_or(mismatch)?;
+                let (v, b) = tensor(v).ok_or(mismatch)?;
                 for (row, out) in scores.chunks(a.cols as usize).zip(out.chunks_mut(b.cols as usize)) {
                     online_attention(arith, row, v, b.cols as usize, tile_k, out).ok_or(singular)?;
                 }
             }
             MuOp::Transpose { src } => {
-                let (input, a) = tensor(src);
-                for r in 0..a.rows {
-                    for c in 0..a.cols {
-                        out[shape.index(c, r)] = input[a.index(r, c)];
+                let (input, a) = tensor(src).ok_or(mismatch)?;
+                for (c, row) in out.chunks_exact_mut(shape.cols as usize).enumerate() {
+                    let col = input.iter().skip(c).step_by(a.cols as usize);
+                    for (dst, &value) in row.iter_mut().zip(col) {
+                        *dst = value;
                     }
                 }
             }
             MuOp::TileSplit { src, .. } | MuOp::TileMerge { src, .. } => {
-                out.copy_from_slice(tensor(src).0);
+                let (input, _) = tensor(src).ok_or(mismatch)?;
+                if input.len() != out.len() {
+                    return Err(mismatch);
+                }
+                out.copy_from_slice(input);
             }
         }
     }
     // The output follows all its producers, so its tensor is the last live range.
-    let start = offsets[output.index()];
-    let count = total - start;
+    let start = *offsets.get(output.index()).ok_or(MuGraphError::InvalidOperand(output))?;
+    let count = total.checked_sub(start).ok_or(MuGraphError::ShapeMismatch)?;
     values.as_mut_slice().copy_within(start..total, 0);
     values.truncate(count);
     Ok(LinearGuard::dismiss(values))
@@ -1137,7 +1147,7 @@ fn rewrites(
             if let (ElemOp::Scale { .. }, MuOp::MatMul { lhs, rhs }) = (op, graph.ops[lhs.index()]) {
                 choices[1] = Some(Rewrite::ScaleInside { op, lhs, rhs });
             }
-            for (choice, id) in choices[2..4].iter_mut().zip([Some(lhs), rhs].into_iter().flatten()) {
+            for (choice, id) in choices.iter_mut().skip(2).zip([Some(lhs), rhs].into_iter().flatten()) {
                 if global_intermediate(id)
                     && matches!(graph.ops[id.index()], MuOp::MatMul { .. } | MuOp::ElemWise { .. })
                 {

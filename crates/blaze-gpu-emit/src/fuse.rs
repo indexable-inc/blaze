@@ -11,11 +11,11 @@
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
-use crate::numeric::{u32_to_usize, u64_from_u32, usize_to_u32_sat};
+use crate::numeric::{u64_from_u32, usize_to_u32_sat};
 use crate::verify::{GpuAirVerifyError, VerifiedGpuAir, verify_module};
 use crate::gpu::{
     AirGpuModule, AirGpuTy, EffectMask, EventOp, FusedSink, FusedStage, NodeId, NodeKind,
-    NumericPolicy, RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId,
+    RangeU32, RegionId, ScalarTy, Uniformity, ValDef, ValId,
 };
 
 #[inline]
@@ -453,6 +453,7 @@ impl TileTrafficPlan {
         if reg_bytes_used > target.reg_bytes_per_sm
             || tmem_bytes_used > target.tmem_bytes_per_sm
             || smem_bytes_used > target.smem_bytes_per_sm
+            || [reg_bytes_used, tmem_bytes_used, smem_bytes_used].contains(&u64::MAX)
         {
             fits_capacity = false;
         }
@@ -667,8 +668,11 @@ pub fn fuse_module_for_target(
     // Process every region in the module.
     for r_idx in 0..r_count {
         let rid = RegionId(usize_to_u32_sat(r_idx));
-        let Some(&region_nodes_range) = out.region_node_ranges().get(r_idx) else { continue };
-        let region_tile = region_tiles.as_slice().get(r_idx).copied().unwrap_or([1, 1, 1]);
+        let invalid_region = FuseError::Verify(GpuAirVerifyError::InvalidRegion { region: rid });
+        let range = module.region_node_ranges().get(r_idx).ok_or(invalid_region)?;
+        // Read the original list so appending fused nodes cannot invalidate the walk.
+        let region_nodes = module.node_pool.as_slice().get(range.as_range()).ok_or(invalid_region)?;
+        let region_tile = *region_tiles.get(r_idx).ok_or(invalid_region)?;
         let mut new_nodes = LinearGuard::new(CompactVec::<NodeId>::new(), |v| v.drop_with(alloc));
         let mut region_changed = false;
 
@@ -676,10 +680,7 @@ pub fn fuse_module_for_target(
         // and gate each chain with Welder's `SetConnect`/`Propagate` tile-traffic cost model.
         let mut chains =
             LinearGuard::new(CompactVec::<FusibleChain>::new(), |v| v.drop_with(alloc));
-        let node_start = u32_to_usize(region_nodes_range.start);
-        let node_len = u32_to_usize(region_nodes_range.len);
-        for pos in 0..node_len {
-            let Some(&nid) = out.node_pool.as_slice().get(node_start + pos) else { continue };
+        for (pos, &nid) in region_nodes.iter().enumerate() {
             if node_dead.as_slice().get(nid.index()).copied().unwrap_or(false) {
                 continue;
             }
@@ -716,21 +717,28 @@ pub fn fuse_module_for_target(
 
         // Rebuild `rid`'s node list, replacing each matched sink with a `FusedPipeline` node and
         // dropping dead intermediate stream nodes.
-        for pos in 0..node_len {
-            let Some(&nid) = out.node_pool.as_slice().get(node_start + pos) else { continue };
+        for &nid in region_nodes {
             if node_dead.as_slice().get(nid.index()).copied().unwrap_or(false) {
-                stats.dead_nodes_eliminated += 1;
+                stats.dead_nodes_eliminated = stats.dead_nodes_eliminated.saturating_add(1);
                 continue;
             }
             let matched = chains.as_slice().iter().copied().find(|c| c.sink_node == nid);
             if let Some(chain) = matched {
-                let stage_slice = chain.stages.get(..chain.stage_count).unwrap_or(&[]);
+                let invalid_node = FuseError::Verify(GpuAirVerifyError::InvalidNode { node: nid });
+                let stage_slice = chain.stages.get(..chain.stage_count).ok_or(invalid_node)?;
+                let old_sink_out = *out.node_outputs(nid).first().ok_or(invalid_node)?;
+                let out_ty = out.val_ty(old_sink_out).ok_or(invalid_node)?;
+                let out_unif = out.val_uniformity(old_sink_out).ok_or(invalid_node)?;
+                let sink_policy = *out.node_policies().get(nid.index()).ok_or(invalid_node)?;
+                // Reserve every compact table before assigning a node or value ID.
+                let capacity = FuseError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
+                    what: "fused pipeline exceeds AIR table capacity",
+                });
+                out.fused_stages.try_reserve(stage_slice.len()).map_err(|_| capacity)?;
+                out.nodes.try_reserve(1).map_err(|_| capacity)?;
+                out.vals.try_reserve(2).map_err(|_| capacity)?;
+                out.val_pool.try_reserve(2).map_err(|_| capacity)?;
                 let stage_range = out.push_fused_stages(stage_slice);
-                let old_sink_out = out.node_outputs(nid)[0];
-                let out_ty = out.val_ty(old_sink_out).unwrap_or(AirGpuTy::F32);
-                let out_unif = out.val_uniformity(old_sink_out).unwrap_or(Uniformity::Uniform);
-                let sink_policy =
-                    out.node_policies().get(nid.index()).copied().unwrap_or(NumericPolicy::STRICT);
                 let effects = match chain.sink {
                     FusedSink::Reduce { .. } => EffectMask::READ_MEM,
                     FusedSink::Scan { .. } | FusedSink::Store { .. } => {
@@ -755,9 +763,13 @@ pub fn fuse_module_for_target(
                         (AirGpuTy::State, Uniformity::Uniform, effects),
                     ],
                 );
-                let fused_outs = out.node_outputs(fused_nid);
-                let new_val = fused_outs[0];
-                let new_state = fused_outs[1];
+                let &[new_val, new_state] = out.node_outputs(fused_nid) else {
+                    return Err(FuseError::Verify(GpuAirVerifyError::ArityMismatch {
+                        region: rid,
+                        node: Some(fused_nid),
+                        what: "fused pipeline must return a value and state",
+                    }));
+                };
 
                 // Extend remap tables to cover newly created values & nodes.
                 while val_remap.len() < out.val_count() {
@@ -785,9 +797,10 @@ pub fn fuse_module_for_target(
 
                 // Total stages = upstream combinators (Map/Filter) + terminal sink (Reduce/Scan).
                 let total_stages = usize_to_u32_sat(chain.stage_count).saturating_add(1);
-                stats.fused_stages += total_stages;
-                stats.loops_eliminated += total_stages.saturating_sub(1);
-                stats.pipelines_created += 1;
+                stats.fused_stages = stats.fused_stages.saturating_add(total_stages);
+                stats.loops_eliminated =
+                    stats.loops_eliminated.saturating_add(total_stages.saturating_sub(1));
+                stats.pipelines_created = stats.pipelines_created.saturating_add(1);
                 stats.hbm_bytes_saved = stats.hbm_bytes_saved.saturating_add(chain.hbm_bytes_saved);
                 stats.last_selected_level = Some(chain.selected_level);
 
@@ -797,6 +810,11 @@ pub fn fuse_module_for_target(
             }
         }
 
+        out.node_pool.try_reserve(new_nodes.len()).map_err(|_| {
+            FuseError::Verify(GpuAirVerifyError::InvalidTypeOrTable {
+                what: "fused region exceeds AIR node pool capacity",
+            })
+        })?;
         let new_range = out.push_node_list(new_nodes.as_slice());
         if let Some(slot) = out.regions.column_mut::<2>().get_mut(r_idx) {
             *slot = new_range;

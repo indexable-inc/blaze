@@ -6,6 +6,9 @@
 //! The swizzles the shaders read are methods (`.xy()`, `.zw()`, `.xyz()`); a swizzle written to
 //! is a struct literal, as in WGSL. A conversion between float and integer vectors is a method
 //! named for what it makes (`.as_ivec2()`, `.as_vec2()`), GPU `int2(v)` and `float2(v)`.
+//!
+//! Integer lanes follow WGSL runtime arithmetic. They wrap modulo 2^32, mask shift
+//! counts to five bits and return the dividend for zero or overflowing division.
 
 use core::ops::{
     Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign, Mul, MulAssign,
@@ -14,32 +17,37 @@ use core::ops::{
 
 /// Component-wise binary arithmetic operators with `Self` and with a scalar on either side.
 macro_rules! ops {
-    ($v:ident, $s:ty, $($f:ident),+) => {
+    ($v:ident, $s:ident, $($f:ident),+) => {
         ops!(@one $v, $s, Add, add, AddAssign, add_assign, +, $($f),+);
         ops!(@one $v, $s, Sub, sub, SubAssign, sub_assign, -, $($f),+);
         ops!(@one $v, $s, Mul, mul, MulAssign, mul_assign, *, $($f),+);
         ops!(@one $v, $s, Div, div, DivAssign, div_assign, /, $($f),+);
     };
-    (@one $v:ident, $s:ty, $tr:ident, $m:ident, $tra:ident, $ma:ident, $op:tt, $($f:ident),+) => {
+    (@lane f32, $a:expr, $op:tt, $b:expr) => { $a $op $b };
+    (@lane $s:ident, $a:expr, +, $b:expr) => { $a.wrapping_add($b) };
+    (@lane $s:ident, $a:expr, -, $b:expr) => { $a.wrapping_sub($b) };
+    (@lane $s:ident, $a:expr, *, $b:expr) => { $a.wrapping_mul($b) };
+    (@lane $s:ident, $a:expr, /, $b:expr) => { $a.checked_div($b).unwrap_or($a) };
+    (@one $v:ident, $s:ident, $tr:ident, $m:ident, $tra:ident, $ma:ident, $op:tt, $($f:ident),+) => {
         impl $tr for $v {
             type Output = $v;
             #[inline]
             fn $m(self, o: $v) -> $v {
-                $v { $($f: self.$f $op o.$f),+ }
+                $v { $($f: ops!(@lane $s, self.$f, $op, o.$f)),+ }
             }
         }
         impl $tr<$s> for $v {
             type Output = $v;
             #[inline]
             fn $m(self, o: $s) -> $v {
-                $v { $($f: self.$f $op o),+ }
+                $v { $($f: ops!(@lane $s, self.$f, $op, o)),+ }
             }
         }
         impl $tr<$v> for $s {
             type Output = $v;
             #[inline]
             fn $m(self, o: $v) -> $v {
-                $v { $($f: self $op o.$f),+ }
+                $v { $($f: ops!(@lane $s, self, $op, o.$f)),+ }
             }
         }
         impl $tra for $v {
@@ -106,14 +114,14 @@ macro_rules! int_bit_ops {
             type Output = $v;
             #[inline]
             fn $m(self, o: $v) -> $v {
-                $v { $($f: self.$f $op o.$f),+ }
+                $v { $($f: self.$f $op (o.$f & 31)),+ }
             }
         }
         impl $tr<u32> for $v {
             type Output = $v;
             #[inline]
             fn $m(self, o: u32) -> $v {
-                $v { $($f: self.$f $op o),+ }
+                $v { $($f: self.$f $op (o & 31)),+ }
             }
         }
         impl $tra for $v {
@@ -137,14 +145,14 @@ macro_rules! signed_int_vector {
             type Output = $v;
             #[inline]
             fn neg(self) -> $v {
-                $v { $($f: -self.$f),+ }
+                $v { $($f: self.$f.wrapping_neg()),+ }
             }
         }
     };
 }
 
 macro_rules! vector {
-    ($(#[$doc:meta])* $v:ident, $ctor:ident, $s:ty, $($f:ident),+) => {
+    ($(#[$doc:meta])* $v:ident, $ctor:ident, $s:ident, $($f:ident),+) => {
         $(#[$doc])*
         #[repr(C)]
         #[derive(Copy, Clone, Debug, Default, PartialEq, crate::Pod)]

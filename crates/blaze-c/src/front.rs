@@ -258,10 +258,6 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> ModelFrontE
         FrontError { file, at, fault }
     }
 
-    fn total(&self) -> usize {
-        self.headers + self.includes.len()
-    }
-
     fn fail(&mut self, error: FrontError) -> Result<(), FrontError> {
         self.state = FrontState::Failed;
         Err(error)
@@ -303,8 +299,10 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                     let error = self.error(0, FrontFault::Path(e));
                     return self.fail(error);
                 }
+                if self.decls.is_some() {
+                    return self.fail(self.error(0, FrontFault::OutOfState { state: self.state }));
+                }
                 let decls = DeclsBuilder::new(crate::model::DeclsOpts { abi: abi_row(&target.abi), alloc: self.alloc });
-                assert!(self.decls.is_none(), "Begin must initialize declarations only once");
                 self.decls = Some(decls);
                 self.state = FrontState::Reading;
                 Ok(())
@@ -317,9 +315,10 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                     return self.fail(FrontError { file: None, at: 0, fault: FrontFault::UnexpectedFile { file } });
                 }
                 self.next += 1;
-                if self.next == self.total() {
-                    let build = self.build.take().expect("built once, on the last answer");
-                    let decls = self.decls.as_mut().expect("made at Begin");
+                if self.next == self.names.as_search().len() {
+                    let (Some(build), Some(decls)) = (self.build.take(), self.decls.as_mut()) else {
+                        return self.fail(self.error(0, FrontFault::OutOfState { state: self.state }));
+                    };
                     if let Err(e) = build(decls) {
                         return self.fail(self.error(0, FrontFault::Model(e)));
                     }
@@ -332,8 +331,11 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                 let file = (self.next >= self.headers).then_some(FileNo(0));
                 self.fail(FrontError { file, at: 0, fault: FrontFault::NotFound })
             }
-            (state, _) => {
-                let error = self.error(0, FrontFault::OutOfState { state });
+            (FrontState::Working | FrontState::Done | FrontState::Failed,
+                FrontInput::Begin { .. } | FrontInput::File { .. } | FrontInput::Missing | FrontInput::Tick)
+            | (FrontState::Begin, FrontInput::File { .. } | FrontInput::Missing | FrontInput::Tick)
+            | (FrontState::Reading, FrontInput::Begin { .. } | FrontInput::Tick) => {
+                let error = self.error(0, FrontFault::OutOfState { state: self.state });
                 self.fail(error)
             }
         }
@@ -346,7 +348,7 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
         let name = self.names.as_search().get(self.next)?.path?;
         let search = match self.next < self.headers {
             true => self.package.as_search(),
-            false => match self.includes[self.next - self.headers].angled {
+            false => match self.includes.get(self.next.checked_sub(self.headers)?)?.angled {
                 true => self.angled.as_search(),
                 false => self.quoted.as_search(),
             },
@@ -363,9 +365,10 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
     }
 
     fn finish(self) -> Result<DeclsBuilder<'a>, FrontError> {
-        match (self.state, self.decls) {
-            (FrontState::Done, Some(decls)) => Ok(decls),
-            (state, _) => Err(FrontError { file: None, at: 0, fault: FrontFault::OutOfState { state } }),
+        let state = self.state;
+        if let (FrontState::Done, Some(decls)) = (state, self.decls) {
+            return Ok(decls);
         }
+        Err(FrontError { file: None, at: 0, fault: FrontFault::OutOfState { state } })
     }
 }

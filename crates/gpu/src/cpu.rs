@@ -8,28 +8,25 @@
 
 #![forbid(unsafe_code)]
 
-use crate::compute::{DpsOut, Grid, IndexSet, IxSlice, SharedMem, SharedRead, SharedWrite};
+use crate::compute::{DpsOut, Grid, IndexSet, IxSlice, LaunchError, SharedMem, SharedRead, SharedWrite, check_grid_shape};
 use crate::entry::{InstanceIndex, Position, Thread, VertexIndex};
 use crate::math::{abs, ceil, floor};
 use crate::schedule::{BoundKernel, FlattenVersion, ScheduleError};
 use crate::vec::{Vec2, Vec3, Vec4, uvec3, vec3, vec4};
 use crate::worklist::{Monoid, reduce_seq, reduce_tree};
 
-fn validate_coordinates(grid: Grid) {
-    // Validate global axes and the linear local index before any kernel side effects.
-    let _ = grid.total_threads();
-    assert!(grid.workgroup_size() <= u32::MAX as u64, "workgroup size exceeds u32");
-}
-
 /// Executes `kernel` deterministically for every thread in `grid`, in workgroup order
 /// (`z`, `y`, `x`) and local thread order (`z`, `y`, `x`).
 ///
 /// Any `#[gpu::kernel]` function can be called directly inside the closure:
 /// ```ignore
-/// gpu::cpu::dispatch_compute(grid, |t| my_kernel(t, &uniforms, out));
+/// gpu::cpu::dispatch_compute(grid, |t| my_kernel(t, &uniforms, out))?;
 /// ```
-pub fn dispatch_compute(grid: Grid, mut kernel: impl FnMut(Thread)) {
-    validate_coordinates(grid);
+pub fn dispatch_compute(grid: Grid, mut kernel: impl FnMut(Thread)) -> Result<(), LaunchError> {
+    // A checked volume also proves every group * size + local coordinate fits.
+    if check_grid_shape(grid)? == 0 {
+        return Ok(());
+    }
     for gz in 0..grid.groups.z {
         for gy in 0..grid.groups.y {
             for gx in 0..grid.groups.x {
@@ -50,6 +47,7 @@ pub fn dispatch_compute(grid: Grid, mut kernel: impl FnMut(Thread)) {
             }
         }
     }
+    Ok(())
 }
 
 /// Executes a two-phase workgroup compute kernel with phased shared memory:
@@ -60,8 +58,11 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
     shared: &SharedMem<T, N>,
     mut write_phase: impl FnMut(&Thread, &SharedWrite<'_, T, N>),
     mut read_phase: impl FnMut(&Thread, &SharedRead<'_, T, N>),
-) {
-    validate_coordinates(grid);
+) -> Result<(), LaunchError> {
+    // A checked volume also proves every group * size + local coordinate fits.
+    if check_grid_shape(grid)? == 0 {
+        return Ok(());
+    }
     for gz in 0..grid.groups.z {
         for gy in 0..grid.groups.y {
             for gx in 0..grid.groups.x {
@@ -99,20 +100,20 @@ pub fn dispatch_workgroup_2phase<T: Copy, const N: usize>(
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-#[should_panic(expected = "grid width exceeds u32")]
 fn dispatch_rejects_wrapped_coordinates_before_running_kernel() {
     let grid = Grid::new(uvec3(1 << 31, 1, 1), uvec3(2, 1, 1));
-    dispatch_compute(grid, |_| panic!("kernel ran"));
+    assert_eq!(dispatch_compute(grid, |_| panic!("kernel ran")), Err(LaunchError::GridOverflow));
 }
 
 #[test]
-#[should_panic(expected = "workgroup size exceeds u32")]
 fn phased_dispatch_rejects_wrapped_local_indices_before_writes() {
     let grid = Grid::new(uvec3(1, 1, 1), uvec3(65536, 65536, 1));
-    dispatch_workgroup_2phase(grid, &SharedMem::<u32, 1>::new(0), |_, _| panic!("writer ran"), |_, _| {});
+    let result = dispatch_workgroup_2phase(grid, &SharedMem::<u32, 1>::new(0), |_, _| panic!("writer ran"), |_, _| {});
+    assert!(matches!(result, Err(LaunchError::TooManyThreadsPerGroup { .. })));
 }
 
 #[test]
@@ -122,7 +123,7 @@ fn subgroup_ids_span_rows_and_planes_and_restart_per_group() {
     dispatch_compute(grid, |t| {
         assert_eq!(t.subgroup_id_uniform().into_inner(), (lane % 128) / 32);
         lane += 1;
-    });
+    }).expect("valid grid");
     assert_eq!(lane, 256);
 }
 
@@ -140,9 +141,9 @@ fn partial_writes_do_not_leak_across_workgroups() {
         },
         |t, r| {
             let expected = if t.group().x == 0 { [0, 17] } else { [17, 3] };
-            assert_eq!([r.read(0), r.read(1)], expected);
+            assert_eq!([r.read(0), r.read(1)], expected.map(Some));
         },
-    );
+    ).expect("valid phased grid");
 }
 
 /// Types that support screen-space finite-difference derivatives (`dpdx`, `dpdy`, `fwidth`) across
@@ -307,9 +308,9 @@ pub fn eval_quad_2x2<V>(
     mut fs: impl FnMut(&QuadCtx<'_, V>) -> FragOutcome,
 ) -> [Option<Vec4>; 4] {
     let mut out = [None; 4];
-    for lane in 0..4 {
+    for (lane, dst) in out.iter_mut().enumerate() {
         let ctx = QuadCtx { lanes, lane };
-        out[lane] = match fs(&ctx) {
+        *dst = match fs(&ctx) {
             FragOutcome::Keep(c) => Some(c),
             FragOutcome::Discard => None,
         };
@@ -318,7 +319,8 @@ pub fn eval_quad_2x2<V>(
 }
 
 /// Software triangle rasterizer targeting caller-owned `color` (and optional `depth`) buffers
-/// with zero heap allocations.
+/// with zero heap allocations. Invalid draws (undersized attachments or
+/// unrepresentable vertex indices) are rejected before invoking any shader.
 ///
 /// - Draws `triangle_count` triangles (`vertex_index` `0..3 * triangle_count`) for each of
 ///   `instance_count` instances.
@@ -337,17 +339,13 @@ pub fn rasterize_triangles<V: Copy>(
     interp: impl Fn(&V, &V, &V, Vec3) -> V,
     mut fs: impl FnMut(Vec4, &QuadCtx<'_, V>) -> FragOutcome,
 ) {
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .expect("framebuffer size exceeds usize");
-    assert!(color.len() >= pixel_count, "color framebuffer too small for {width}x{height}");
-    if let Some(ref d) = depth {
-        assert!(d.len() >= pixel_count, "depth buffer too small for {width}x{height}");
-    }
-    if width == 0 || height == 0 || instance_count == 0 {
+    if width == 0 || height == 0 || instance_count == 0 || triangle_count > u32::MAX / 3 {
         return;
     }
-    assert!(triangle_count <= u32::MAX / 3, "vertex index exceeds u32");
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else { return };
+    if color.len() < pixel_count || depth.as_ref().is_some_and(|d| d.len() < pixel_count) {
+        return;
+    }
 
     let fw = width as f32;
     let fh = height as f32;
@@ -438,12 +436,15 @@ pub fn rasterize_triangles<V: Copy>(
                             let ctx = QuadCtx { lanes: &lane_vals, lane };
                             if let FragOutcome::Keep(c) = fs(frag_pos[lane], &ctx) {
                                 let (px, py) = coords[lane];
+                                // Covered pixels are inside the checked width × height product.
                                 let idx = (py as usize) * (width as usize) + (px as usize);
+                                let Some(pixel) = color.get_mut(idx) else { return };
                                 let z = frag_pos[lane].z;
                                 let pass = match depth.as_deref_mut() {
                                     Some(db) => {
-                                        if z < db[idx] {
-                                            db[idx] = z;
+                                        let Some(old_z) = db.get_mut(idx) else { return };
+                                        if z < *old_z {
+                                            *old_z = z;
                                             true
                                         } else {
                                             false
@@ -452,7 +453,7 @@ pub fn rasterize_triangles<V: Copy>(
                                     None => true,
                                 };
                                 if pass {
-                                    color[idx] = c;
+                                    *pixel = c;
                                 }
                             }
                         }
@@ -521,48 +522,45 @@ pub fn execute_scheduled_gemm(
         return Err(ScheduleError::ZeroTileDim);
     }
 
-    let a_req = m.saturating_mul(k);
-    let b_req = k.saturating_mul(n);
-    let c_req = m.saturating_mul(n);
-    if a.len() < a_req {
-        return Err(ScheduleError::BufferTooSmall { required: a_req, actual: a.len() });
-    }
-    if b.len() < b_req {
-        return Err(ScheduleError::BufferTooSmall { required: b_req, actual: b.len() });
-    }
-    if c_out.len() < c_req {
-        return Err(ScheduleError::BufferTooSmall { required: c_req, actual: c_out.len() });
-    }
+    let checked_len = |rows: usize, cols: usize, actual: usize| {
+        rows.checked_mul(cols).ok_or(ScheduleError::BufferTooSmall { required: usize::MAX, actual })
+    };
+    let a_req = checked_len(m, k, a.len())?;
+    let b_req = checked_len(k, n, b.len())?;
+    let c_req = checked_len(m, n, c_out.len())?;
+    let a = a.get(..a_req).ok_or(ScheduleError::BufferTooSmall { required: a_req, actual: a.len() })?;
+    let b = b.get(..b_req).ok_or(ScheduleError::BufferTooSmall { required: b_req, actual: b.len() })?;
+    let actual = c_out.len();
+    let c_out = c_out.get_mut(..c_req).ok_or(ScheduleError::BufferTooSmall { required: c_req, actual })?;
     if m == 0 || n == 0 {
         return Ok(());
     }
-    c_out[..c_req].fill(0.0);
+    c_out.fill(0.0);
     if k == 0 {
         return Ok(());
     }
 
-    // Verify bound CuTe operand layouts cover every intra-tile coordinate.
-    debug_assert!(kernel.tile_a().size() >= cfg.tile_m.saturating_mul(cfg.tile_k));
-    debug_assert!(kernel.tile_b().size() >= cfg.tile_n.saturating_mul(cfg.tile_k));
-
     let mut bm = 0usize;
     while bm < m {
-        let bm_end = (bm + tm).min(m);
+        let bm_end = bm.saturating_add(tm).min(m);
         let mut bn = 0usize;
         while bn < n {
-            let bn_end = (bn + tn).min(n);
+            let bn_end = bn.saturating_add(tn).min(n);
             let mut bk = 0usize;
             while bk < k {
-                let bk_end = (bk + tk).min(k);
-                for i in bm..bm_end {
-                    let a_row = &a[i * k..(i + 1) * k];
-                    let c_row = &mut c_out[i * n..(i + 1) * n];
-                    for j in bn..bn_end {
-                        let mut acc = c_row[j];
-                        for kk in bk..bk_end {
-                            acc += a_row[kk] * b[kk * n + j];
+                let bk_end = bk.saturating_add(tk).min(k);
+                let rows = a.chunks_exact(k).zip(c_out.chunks_exact_mut(n));
+                for (a_row, c_row) in rows.skip(bm).take(bm_end - bm) {
+                    for (j, dst) in c_row.iter_mut().enumerate().take(bn_end).skip(bn) {
+                        let mut acc = *dst;
+                        for (&lhs, b_row) in a_row.iter().zip(b.chunks_exact(n)).take(bk_end).skip(bk) {
+                            let rhs = b_row.get(j).ok_or(ScheduleError::BufferTooSmall {
+                                required: n,
+                                actual: b_row.len(),
+                            })?;
+                            acc += lhs * *rhs;
                         }
-                        c_row[j] = acc;
+                        *dst = acc;
                     }
                 }
                 bk = bk_end;
@@ -589,46 +587,25 @@ pub fn execute_flattened_reduce<M: Monoid + Copy>(
         required: usize::MAX,
         actual: input.len(),
     })?;
-    if input.len() < in_req {
-        return Err(ScheduleError::BufferTooSmall { required: in_req, actual: input.len() });
-    }
-    if out.len() < outer {
-        return Err(ScheduleError::BufferTooSmall { required: outer, actual: out.len() });
-    }
-    if outer == 0 {
-        return Ok(());
-    }
+    let input = input.get(..in_req).ok_or(ScheduleError::BufferTooSmall {
+        required: in_req,
+        actual: input.len(),
+    })?;
+    let actual = out.len();
+    let out = out.get_mut(..outer).ok_or(ScheduleError::BufferTooSmall { required: outer, actual })?;
     if inner == 0 {
-        out[..outer].fill(M::identity());
+        out.fill(M::identity());
         return Ok(());
     }
-
-    match version {
-        FlattenVersion::IntraGroupShared => {
-            for (o, dst) in out[..outer].iter_mut().enumerate() {
-                *dst = reduce_tree(&input[o * inner..(o + 1) * inner]);
+    for (row, dst) in input.chunks_exact(inner).zip(out) {
+        *dst = match version {
+            FlattenVersion::IntraGroupShared => reduce_tree(row),
+            FlattenVersion::SequentialInner => reduce_seq(row),
+            FlattenVersion::FlatSegmented => {
+                let Some((&first, rest)) = row.split_first() else { return Err(ScheduleError::ZeroTileDim) };
+                rest.iter().copied().fold(first, M::combine)
             }
-        }
-        FlattenVersion::SequentialInner => {
-            for (o, dst) in out[..outer].iter_mut().enumerate() {
-                *dst = reduce_seq(&input[o * inner..(o + 1) * inner]);
-            }
-        }
-        FlattenVersion::FlatSegmented => {
-            let mut seg = 0usize;
-            let mut within = 0usize;
-            let mut acc = M::identity();
-            for &val in &input[..in_req] {
-                acc = if within == 0 { val } else { M::combine(acc, val) };
-                within += 1;
-                if within == inner {
-                    out[seg] = acc;
-                    seg += 1;
-                    within = 0;
-                    acc = M::identity();
-                }
-            }
-        }
+        };
     }
     Ok(())
 }

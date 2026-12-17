@@ -52,6 +52,8 @@ impl CompiledCompute {
 /// Typed frontend parse, lowering, or verification error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrontendError {
+    /// Parser or gradient remapping scratch storage could not be allocated.
+    Allocation(blaze_own::AllocFailure),
     /// Encountered unexpected syntax at `line`.
     UnexpectedToken { line: usize, expected: &'static str },
     /// Referenced an undeclared tensor, loop variable, or constant at `line`.
@@ -79,6 +81,7 @@ pub enum FrontendError {
 impl fmt::Display for FrontendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Allocation(error) => write!(f, "compute frontend allocation failed: {error}"),
             Self::UnexpectedToken { line, expected } => {
                 write!(f, "compute frontend error on line {line}: expected {expected}")
             }
@@ -139,7 +142,7 @@ pub fn parse_and_lower_compute(src: &str) -> Result<ComputeGraph, FrontendError>
     let mut ctx = LowerCtx::new(&mut graph);
     let mut parser = Parser::new(src);
 
-    parse_block_items(&mut parser, &mut ctx, NumericPolicy::STRICT, false)?;
+    parse_block_items(&mut parser, &mut ctx, NumericPolicy::STRICT)?;
 
     let out_id = ctx.explicit_output.or(ctx.last_binding).ok_or(FrontendError::EmptyKernel)?;
     ctx.graph.set_output(out_id);
@@ -172,7 +175,8 @@ pub fn problem_spec_for_graph(graph: &ComputeGraph) -> Option<ProblemSpec> {
     }
     let nodes = graph.nodes();
     for idx in (0..nodes.len()).rev() {
-        let id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
+        let Ok(raw_id) = u32::try_from(idx) else { return None };
+        let id = ComputeNodeId(raw_id);
         if graph.is_dead(id) {
             continue;
         }
@@ -185,7 +189,9 @@ pub fn problem_spec_for_graph(graph: &ComputeGraph) -> Option<ProblemSpec> {
 
 fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<ProblemSpec> {
     let node = graph.node(id)?;
-    let elem_bytes = u8::try_from(node.ty.byte_width().clamp(1, 16)).expect("clamped byte width fits in u8");
+    let Ok(elem_bytes) = u8::try_from(node.ty.byte_width().clamp(1, 16)) else {
+        return None;
+    };
     match node.op {
         ComputeOp::FusedFlashAttention { seq_len, head_dim, .. } => {
             let goal = if seq_len <= 64 { SynthGoal::MinLatency } else { SynthGoal::MaxThroughput };
@@ -203,8 +209,10 @@ fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<Prob
         }
         ComputeOp::FusedMapReduce { input, axis, .. } | ComputeOp::Reduce { input, axis, .. } => {
             let in_shape = graph.node(input)?.shape;
-            let k = in_shape.dim(axis).unwrap_or(1).max(1);
-            let outer = crate::numeric::u64_low_u32((in_shape.elem_count() / u64::from(k)).max(1));
+            let k = in_shape.dim(axis)?.max(1);
+            let Ok(outer) = u32::try_from((in_shape.elem_count() / u64::from(k)).max(1)) else {
+                return None;
+            };
             Some(ProblemSpec { m: outer, n: 1, k, elem_bytes, goal: SynthGoal::MaxThroughput })
         }
         ComputeOp::Softmax { rows, cols, .. } => Some(ProblemSpec {
@@ -328,6 +336,14 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
         }
     }
 
+    fn take_slot(&mut self) -> Result<u16, FrontendError> {
+        let slot = self.next_slot;
+        self.next_slot = slot.checked_add(1).ok_or(FrontendError::TooManyBindings {
+            max: usize::from(u16::MAX),
+        })?;
+        Ok(slot)
+    }
+
     fn bind_node(&mut self, name: &'src str, id: ComputeNodeId) -> Result<(), FrontendError> {
         for slot in &mut self.bindings[..self.binding_len] {
             if slot.0 == name {
@@ -390,7 +406,7 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
 }
 
 // ============================================================================
-// Zero-allocation recursive-descent parser over `&str`
+// Token cursor over `&str`
 // ============================================================================
 
 #[derive(Clone, Copy)]
@@ -403,11 +419,6 @@ struct Parser<'src> {
 impl<'src> Parser<'src> {
     const fn new(src: &'src str) -> Self {
         Self { src, pos: 0, line: 1 }
-    }
-
-    #[inline]
-    fn rest(&self) -> &'src str {
-        &self.src[self.pos..]
     }
 
     #[inline]
@@ -428,8 +439,8 @@ impl<'src> Parser<'src> {
     fn skip_ws(&mut self) {
         let bytes = self.bytes();
         loop {
-            while self.pos < bytes.len() {
-                match bytes[self.pos] {
+            while let Some(byte) = self.peek() {
+                match byte {
                     b' ' | b'\t' | b'\r' => self.pos += 1,
                     b'\n' => {
                         self.pos += 1;
@@ -438,10 +449,9 @@ impl<'src> Parser<'src> {
                     _ => break,
                 }
             }
-            if self.pos + 1 < bytes.len() && bytes[self.pos] == b'/' && bytes[self.pos + 1] == b'/'
-            {
+            if bytes.get(self.pos..).is_some_and(|tail| tail.starts_with(b"//")) {
                 self.pos += 2;
-                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
+                while self.peek().is_some_and(|b| b != b'\n') {
                     self.pos += 1;
                 }
                 continue;
@@ -470,7 +480,7 @@ impl<'src> Parser<'src> {
 
     fn starts_with_kw(&mut self, kw: &str) -> bool {
         self.skip_ws();
-        let rest = self.rest();
+        let Some(rest) = self.src.get(self.pos..) else { return false };
         if !rest.starts_with(kw) {
             return false;
         }
@@ -508,10 +518,13 @@ impl<'src> Parser<'src> {
             return Err(FrontendError::UnexpectedToken { line: self.line, expected: "identifier" });
         }
         self.pos += 1;
-        while self.pos < bytes.len() && is_ident_continue(bytes[self.pos]) {
+        while self.peek().is_some_and(is_ident_continue) {
             self.pos += 1;
         }
-        Ok(&self.src[start..self.pos])
+        self.src.get(start..self.pos).ok_or(FrontendError::UnexpectedToken {
+            line: self.line,
+            expected: "identifier",
+        })
     }
 
     fn peek_number_start(&mut self) -> bool {
@@ -535,34 +548,36 @@ impl<'src> Parser<'src> {
             self.pos += 1;
         }
         let digits_start = self.pos;
-        while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
             self.pos += 1;
         }
         if self.pos == digits_start {
             return Err(FrontendError::InvalidNumber { line: self.line });
         }
-        if self.pos < bytes.len() && bytes[self.pos] == b'.' {
+        if self.peek() == Some(b'.') {
             is_float = true;
             self.pos += 1;
-            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
             }
         }
-        if self.pos < bytes.len() && matches!(bytes[self.pos], b'e' | b'E') {
+        if matches!(self.peek(), Some(b'e' | b'E')) {
             is_float = true;
             self.pos += 1;
-            if self.pos < bytes.len() && matches!(bytes[self.pos], b'-' | b'+') {
+            if matches!(self.peek(), Some(b'-' | b'+')) {
                 self.pos += 1;
             }
             let exp_start = self.pos;
-            while self.pos < bytes.len() && bytes[self.pos].is_ascii_digit() {
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
             }
             if self.pos == exp_start {
                 return Err(FrontendError::InvalidNumber { line: self.line });
             }
         }
-        Ok((&self.src[start..self.pos], is_float))
+        let token = self.src.get(start..self.pos)
+            .ok_or(FrontendError::InvalidNumber { line: self.line })?;
+        Ok((token, is_float))
     }
 
     fn parse_u32(&mut self) -> Result<u32, FrontendError> {
@@ -650,31 +665,30 @@ fn parse_block_items<'src>(
     p: &mut Parser<'src>,
     ctx: &mut LowerCtx<'_, 'src>,
     mut policy: NumericPolicy,
-    stop_at_rbrace: bool,
 ) -> Result<(), FrontendError> using alloc: Alloc<'_> {
+    let mut scopes = LinearGuard::new(Vec::new(), |v: Vec<NumericPolicy>| v.drop_with(alloc));
     loop {
         p.skip_ws();
         while p.eat_byte(b';') {
             p.skip_ws();
         }
         if p.is_eof() {
-            if stop_at_rbrace {
+            if !scopes.is_empty() {
                 return Err(FrontendError::UnexpectedToken { line: p.line, expected: "`}`" });
             }
             return Ok(());
         }
-        if stop_at_rbrace && p.peek() == Some(b'}') {
-            p.pos += 1;
-            return Ok(());
-        }
-
-        if p.eat_kw("with") {
+        if p.eat_byte(b'}') {
+            policy = scopes.pop().ok_or(FrontendError::UnexpectedToken {
+                line: p.line,
+                expected: "statement",
+            })?;
+        } else if p.eat_kw("with") {
             let new_policy = parse_with_numeric(p)?;
             if p.eat_byte(b'{') {
-                parse_block_items(p, ctx, new_policy, true)?;
-            } else {
-                policy = new_policy;
+                scopes.try_push(policy).map_err(|err| FrontendError::Allocation(err.why))?;
             }
+            policy = new_policy;
         } else if p.eat_kw("input") {
             parse_input_decl(p, ctx, policy)?;
         } else if p.eat_kw("let") {
@@ -739,7 +753,7 @@ fn parse_with_numeric(p: &mut Parser<'_>) -> Result<NumericPolicy, FrontendError
                 } else {
                     p.parse_u32()?
                 };
-                fast_exp_ulp = u8::try_from(ulp_val).unwrap_or(u8::MAX);
+                fast_exp_ulp = u8::try_from(ulp_val).map_err(|_| FrontendError::InvalidNumber { line })?;
             }
             _ => return Err(FrontendError::UnknownNumericOption { line }),
         }
@@ -804,13 +818,13 @@ fn parse_input_decl<'src>(
             }
         }
         p.expect_byte(b']', "`]`")?;
-        Shape { dims, rank: u8::try_from(rank).expect("rank fits in u8") }
+        let rank = u8::try_from(rank).map_err(|_| FrontendError::UnsupportedShape { line })?;
+        Shape { dims, rank }
     } else {
         Shape::scalar()
     };
     let ty = p.parse_scalar_ty()?;
-    let slot = ctx.next_slot;
-    ctx.next_slot = ctx.next_slot.saturating_add(1);
+    let slot = ctx.take_slot()?;
     let id = ctx.graph.input(slot, shape, ty, policy);
     ctx.bind_node(name, id)?;
     Ok(())
@@ -911,7 +925,7 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("axis") {
                     p.expect_byte(b'=', "`=`")?;
                 }
-                p.parse_u32()?.to_le_bytes()[0]
+                u8::try_from(p.parse_u32()?).map_err(|_| FrontendError::InvalidNumber { line })?
             } else {
                 default_axis
             };
@@ -934,7 +948,7 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("axis") {
                     p.expect_byte(b'=', "`=`")?;
                 }
-                p.parse_u32()?.to_le_bytes()[0]
+                u8::try_from(p.parse_u32()?).map_err(|_| FrontendError::InvalidNumber { line })?
             } else {
                 default_axis
             };
@@ -959,13 +973,13 @@ fn parse_builtin_call<'src>(
                 if p.eat_kw("radius") {
                     p.expect_byte(b'=', "`=`")?;
                     let r = p.parse_u32()?;
-                    radius = u8::try_from(r).unwrap_or(u8::MAX);
+                    radius = u8::try_from(r).map_err(|_| FrontendError::InvalidNumber { line })?;
                 } else if p.eat_kw("boundary") {
                     p.expect_byte(b'=', "`=`")?;
                     boundary = parse_boundary_mode(p)?;
                 } else if pos_idx == 0 && p.peek_number_start() {
                     let r = p.parse_u32()?;
-                    radius = u8::try_from(r).unwrap_or(u8::MAX);
+                    radius = u8::try_from(r).map_err(|_| FrontendError::InvalidNumber { line })?;
                 } else {
                     boundary = parse_boundary_mode(p)?;
                 }
@@ -997,23 +1011,23 @@ fn parse_boundary_mode(p: &mut Parser<'_>) -> Result<BoundaryMode, FrontendError
     }
 }
 
-fn remap_compute_op(op: ComputeOp, remap: &[ComputeNodeId]) -> ComputeOp {
-    let r = |id: ComputeNodeId| remap[id.index()];
-    match op {
+fn remap_compute_op(op: ComputeOp, remap: &[Option<ComputeNodeId>]) -> Option<ComputeOp> {
+    let r = |id: ComputeNodeId| remap.get(id.index()).copied().flatten();
+    Some(match op {
         ComputeOp::Input { .. } => op,
         ComputeOp::Map { inputs: [a, b], arity, kind, space } => ComputeOp::Map {
-            inputs: [r(a), if arity == 2 { r(b) } else { r(a) }],
+            inputs: [r(a)?, if arity == 2 { r(b)? } else { r(a)? }],
             arity,
             kind,
             space,
         },
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
-            ComputeOp::MatMul { lhs: r(lhs), rhs: r(rhs), m, n, k, transpose_rhs }
+            ComputeOp::MatMul { lhs: r(lhs)?, rhs: r(rhs)?, m, n, k, transpose_rhs }
         }
         ComputeOp::Softmax { input, axis, rows, cols } => {
-            ComputeOp::Softmax { input: r(input), axis, rows, cols }
+            ComputeOp::Softmax { input: r(input)?, axis, rows, cols }
         }
-        ComputeOp::Reduce { input, op, axis } => ComputeOp::Reduce { input: r(input), op, axis },
+        ComputeOp::Reduce { input, op, axis } => ComputeOp::Reduce { input: r(input)?, op, axis },
         ComputeOp::FusedFlashAttention {
             q,
             k,
@@ -1024,9 +1038,9 @@ fn remap_compute_op(op: ComputeOp, remap: &[ComputeNodeId]) -> ComputeOp {
             tile_k,
             scale_bits,
         } => ComputeOp::FusedFlashAttention {
-            q: r(q),
-            k: r(k),
-            v: r(v),
+            q: r(q)?,
+            k: r(k)?,
+            v: r(v)?,
             seq_len,
             head_dim,
             causal,
@@ -1034,21 +1048,21 @@ fn remap_compute_op(op: ComputeOp, remap: &[ComputeNodeId]) -> ComputeOp {
             scale_bits,
         },
         ComputeOp::FusedMapReduce { input, map_op, reduce_op, axis } => {
-            ComputeOp::FusedMapReduce { input: r(input), map_op, reduce_op, axis }
+            ComputeOp::FusedMapReduce { input: r(input)?, map_op, reduce_op, axis }
         }
         ComputeOp::Worklist { initial, max_waves, capacity } => {
-            ComputeOp::Worklist { initial: r(initial), max_waves, capacity }
+            ComputeOp::Worklist { initial: r(initial)?, max_waves, capacity }
         }
         ComputeOp::Fft2d { input, width, height, inverse } => {
-            ComputeOp::Fft2d { input: r(input), width, height, inverse }
+            ComputeOp::Fft2d { input: r(input)?, width, height, inverse }
         }
         ComputeOp::Stencil2d { input, width, height, radius, boundary } => {
-            ComputeOp::Stencil2d { input: r(input), width, height, radius, boundary }
+            ComputeOp::Stencil2d { input: r(input)?, width, height, radius, boundary }
         }
         ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
-            ComputeOp::FusedMapStencil { input: r(input), map_op, width, height, radius, boundary }
+            ComputeOp::FusedMapStencil { input: r(input)?, map_op, width, height, radius, boundary }
         }
-    }
+    })
 }
 
 fn lower_grad_builtin(
@@ -1065,26 +1079,26 @@ fn lower_grad_builtin(
         .grad_of(inp_id)
         .ok_or(FrontendError::DiffFailed { line, error: DiffError::InvalidNode })?;
 
+    let invalid = FrontendError::DiffFailed { line, error: DiffError::InvalidNode };
     let mut slot_to_existing = LinearGuard::new(
-        Vec::from_elem(None, usize::from(ctx.next_slot)),
+        Vec::try_from_elem(None, usize::from(ctx.next_slot)).map_err(FrontendError::Allocation)?,
         |v: Vec<Option<ComputeNodeId>>| v.drop_with(alloc),
     );
     for (idx, node) in ctx.graph.nodes().iter().enumerate() {
         if let ComputeOp::Input { slot, .. } = node.op {
             let s = usize::from(slot);
-            if s < slot_to_existing.len() {
-                slot_to_existing[s] = Some(ComputeNodeId(crate::numeric::usize_low_u32(idx)));
-            }
+            let entry = slot_to_existing.as_mut_slice().get_mut(s).ok_or(invalid)?;
+            *entry = Some(ComputeNodeId(u32::try_from(idx).map_err(|_| invalid)?));
         }
     }
 
     let rev_nodes = rev.graph.nodes();
     let mut remap = LinearGuard::new(
-        Vec::from_elem(ComputeNodeId(0), rev_nodes.len()),
-        |v: Vec<ComputeNodeId>| v.drop_with(alloc),
+        Vec::try_from_elem(None, rev_nodes.len()).map_err(FrontendError::Allocation)?,
+        |v: Vec<Option<ComputeNodeId>>| v.drop_with(alloc),
     );
     for (idx, node) in rev_nodes.iter().enumerate() {
-        let rev_id = ComputeNodeId(crate::numeric::usize_low_u32(idx));
+        let rev_id = ComputeNodeId(u32::try_from(idx).map_err(|_| invalid)?);
         if rev.graph.is_dead(rev_id) {
             continue;
         }
@@ -1094,13 +1108,21 @@ fn lower_grad_builtin(
                 if let Some(&Some(existing)) = slot_to_existing.get(s) {
                     existing
                 } else {
-                    let new_slot = ctx.next_slot;
-                    ctx.next_slot = ctx.next_slot.saturating_add(1);
+                    let new_slot = ctx.take_slot()?;
                     ctx.graph.input(new_slot, shape, ty, node.policy)
                 }
             }
-            op => {
-                let remapped_op = remap_compute_op(op, remap.as_slice());
+            ComputeOp::Map { .. }
+            | ComputeOp::MatMul { .. }
+            | ComputeOp::Softmax { .. }
+            | ComputeOp::Reduce { .. }
+            | ComputeOp::FusedFlashAttention { .. }
+            | ComputeOp::FusedMapReduce { .. }
+            | ComputeOp::Worklist { .. }
+            | ComputeOp::Fft2d { .. }
+            | ComputeOp::Stencil2d { .. }
+            | ComputeOp::FusedMapStencil { .. } => {
+                let remapped_op = remap_compute_op(node.op, remap.as_slice()).ok_or(invalid)?;
                 ctx.graph.push_node(ComputeNode {
                     op: remapped_op,
                     shape: node.shape,
@@ -1109,10 +1131,10 @@ fn lower_grad_builtin(
                 })
             }
         };
-        remap[idx] = mapped;
+        *remap.as_mut_slice().get_mut(idx).ok_or(invalid)? = Some(mapped);
     }
 
-    Ok(remap[grad_in_rev.index()])
+    remap.get(grad_in_rev.index()).copied().flatten().ok_or(invalid)
 }
 
 fn parse_arg_node<'src>(
@@ -1354,21 +1376,36 @@ fn parse_map_body_expr<'src>(
     expected_dims: &[LoopDim<'src>],
     line: usize,
 ) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
-    // Unary call inside comprehension: `exp(x[i, j])` or `causal_mask(x[i, j])`.
-    let save = *p;
-    if let Ok(fname) = p.parse_ident() {
-        if p.eat_byte(b'(') {
-            let inner = parse_map_body_expr(p, ctx, policy, expected_dims, line)?;
-            p.expect_byte(b')', "`)`")?;
-            return match fname {
-                "exp" => Ok(ctx.graph.exp(inner, policy)),
-                "causal_mask" => Ok(ctx.graph.causal_mask(inner, policy)),
-                _ => Err(FrontendError::UnknownIdentifier { line }),
-            };
+    // Keep nested unary calls off the native stack.
+    let mut calls = LinearGuard::new(Vec::new(), |v: Vec<&'src str>| v.drop_with(alloc));
+    loop {
+        let save = *p;
+        let name = p.parse_ident()?;
+        if !p.eat_byte(b'(') {
+            *p = save;
+            break;
         }
+        calls.try_push(name).map_err(|err| FrontendError::Allocation(err.why))?;
     }
-    *p = save;
+    let mut inner = parse_map_operands(p, ctx, policy, expected_dims, line)?;
+    while let Some(name) = calls.pop() {
+        p.expect_byte(b')', "`)`")?;
+        inner = match name {
+            "exp" => ctx.graph.exp(inner, policy),
+            "causal_mask" => ctx.graph.causal_mask(inner, policy),
+            _ => return Err(FrontendError::UnknownIdentifier { line }),
+        };
+    }
+    Ok(inner)
+}
 
+fn parse_map_operands<'src>(
+    p: &mut Parser<'src>,
+    ctx: &mut LowerCtx<'_, 'src>,
+    policy: NumericPolicy,
+    expected_dims: &[LoopDim<'src>],
+    line: usize,
+) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     let lhs_ref = parse_indexed_ref(p, ctx)?;
     verify_indexed_ref(ctx.graph, &lhs_ref, expected_dims, line)?;
     let lhs = lhs_ref.node;

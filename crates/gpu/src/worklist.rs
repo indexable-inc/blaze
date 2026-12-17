@@ -98,35 +98,30 @@ pub fn reduce_seq<M: Monoid + Copy>(xs: &[M]) -> M {
 /// Pairwise bottom-up binary-tree monoid reduction matching parallel GPU/SIMD reduction order,
 /// using a fixed O(1) carry stack (zero heap allocations, zero recursion).
 pub fn reduce_tree<M: Monoid + Copy>(xs: &[M]) -> M {
-    if xs.is_empty() {
-        return M::identity();
-    }
-    let mut stack = [M::identity(); 64];
-    let mut mask: u64 = 0;
+    reduce_tree_iter(xs.iter().copied())
+}
 
-    for &x in xs {
+pub(crate) fn reduce_tree_iter<M: Monoid + Copy>(xs: impl ExactSizeIterator<Item = M>) -> M {
+    // Each occupied level represents a set bit of the number of inputs consumed.
+    // An exact-size iterator fits in usize, including for zero-sized elements.
+    let mut stack = [None; usize::BITS as usize];
+    for x in xs {
         let mut acc = x;
-        let mut level: u32 = 0;
-        while level < 63 && (mask & (1u64 << level)) != 0 {
-            acc = M::combine(stack[level as usize], acc);
-            mask &= !(1u64 << level);
-            level += 1;
+        for slot in &mut stack {
+            match slot.take() {
+                Some(left) => acc = M::combine(left, acc),
+                None => {
+                    *slot = Some(acc);
+                    break;
+                }
+            }
         }
-        stack[level as usize] = acc;
-        mask |= 1u64 << level;
     }
 
     // Fold remaining subtrees from right (lowest bit) to left (highest bit) while preserving
     // original left-to-right operand ordering: `combine(left_subtree, right_acc)`.
-    let first = mask.trailing_zeros();
-    let mut acc = stack[first as usize];
-    mask &= !(1u64 << first);
-    while mask != 0 {
-        let bit = mask.trailing_zeros();
-        acc = M::combine(stack[bit as usize], acc);
-        mask &= !(1u64 << bit);
-    }
-    acc
+    stack.into_iter().flatten().reduce(|right, left| M::combine(left, right))
+        .unwrap_or_else(M::identity)
 }
 
 /// Error returned when pushing onto a [`Worklist`] at full capacity.
@@ -227,19 +222,16 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
         P: FnMut(T) -> bool,
     {
         let mut write = 0usize;
-        let mut read = 0usize;
-        while read < self.len {
-            let item = self.items[read].expect("active worklist slot is empty");
-            if keep(item) {
-                self.items[write] = Some(item);
-                write += 1;
+        for read in 0..self.len {
+            if let Some(item) = self.get(read) {
+                if keep(item) {
+                    self.items[write] = Some(item);
+                    write += 1;
+                }
             }
-            read += 1;
         }
-        let mut clear = write;
-        while clear < self.len {
-            self.items[clear] = None;
-            clear += 1;
+        for slot in self.items.iter_mut().take(self.len).skip(write) {
+            *slot = None;
         }
         self.len = write;
         write
@@ -387,9 +379,8 @@ pub fn naive_attention_f32(
         return Ok(());
     }
 
-    for i in 0..seq_q {
-        let q_row = &q[i * head_dim..(i + 1) * head_dim];
-        let out_row = &mut out[i * head_dim..(i + 1) * head_dim];
+    let queries = q.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)).take(seq_q);
+    for (i, (q_row, out_row)) in queries.enumerate() {
         out_row.fill(0.0);
 
         let kv_limit = if causal { (i + 1).min(seq_kv) } else { seq_kv };
@@ -399,8 +390,8 @@ pub fn naive_attention_f32(
 
         // Pass 1: numerical-stability row max across all active keys.
         let mut m_max = f32::NEG_INFINITY;
-        for j in 0..kv_limit {
-            let k_row = &k[j * head_dim..(j + 1) * head_dim];
+        let keys = k.chunks_exact(head_dim).take(kv_limit);
+        for k_row in keys.clone() {
             let s = dot_slice(q_row, k_row) * scale;
             if s > m_max {
                 m_max = s;
@@ -409,9 +400,7 @@ pub fn naive_attention_f32(
 
         // Pass 2: accumulate unnormalized softmax weights and weighted value vectors.
         let mut denom = 0.0f32;
-        for j in 0..kv_limit {
-            let k_row = &k[j * head_dim..(j + 1) * head_dim];
-            let v_row = &v[j * head_dim..(j + 1) * head_dim];
+        for (k_row, v_row) in keys.zip(v.chunks_exact(head_dim)) {
             let p = exp(dot_slice(q_row, k_row) * scale - m_max);
             denom += p;
             for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
@@ -455,26 +444,20 @@ pub fn flash_attention_f32(
         return Ok(());
     }
 
-    for i in 0..seq_q {
-        let q_row = &q[i * head_dim..(i + 1) * head_dim];
-        let out_row = &mut out[i * head_dim..(i + 1) * head_dim];
+    let queries = q.chunks_exact(head_dim).zip(out.chunks_exact_mut(head_dim)).take(seq_q);
+    for (i, (q_row, out_row)) in queries.enumerate() {
         out_row.fill(0.0);
 
         let mut m_i = f32::NEG_INFINITY;
         let mut l_i = 0.0f32;
 
-        let mut tile_start = 0usize;
-        while tile_start < seq_kv {
-            if causal && tile_start > i {
-                break;
-            }
-            let tile_end = (tile_start + bc).min(seq_kv);
-            let active_end = if causal { tile_end.min(i + 1) } else { tile_end };
-
+        let kv_limit = if causal { (i + 1).min(seq_kv) } else { seq_kv };
+        let mut keys = k.chunks_exact(head_dim).take(kv_limit);
+        let mut values = v.chunks_exact(head_dim);
+        while keys.len() != 0 {
             // 1. Local tile maximum `m_tile`.
             let mut m_tile = f32::NEG_INFINITY;
-            for j in tile_start..active_end {
-                let k_row = &k[j * head_dim..(j + 1) * head_dim];
+            for k_row in keys.clone().take(bc) {
                 let s = dot_slice(q_row, k_row) * scale;
                 if s > m_tile {
                     m_tile = s;
@@ -490,9 +473,7 @@ pub fn flash_attention_f32(
             }
 
             // 3. Fused tile `P_tile @ V_tile` accumulation under `m_new`.
-            for j in tile_start..active_end {
-                let k_row = &k[j * head_dim..(j + 1) * head_dim];
-                let v_row = &v[j * head_dim..(j + 1) * head_dim];
+            for (k_row, v_row) in keys.by_ref().take(bc).zip(&mut values) {
                 let p = exp(dot_slice(q_row, k_row) * scale - m_new);
                 l_i += p;
                 for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
@@ -500,7 +481,6 @@ pub fn flash_attention_f32(
                 }
             }
             m_i = m_new;
-            tile_start = tile_end;
         }
 
         // Single final normalization pass (FlashAttention-2).

@@ -285,16 +285,13 @@ fn const_f32_bits(module: &AirGpuModule, v: ValId) -> Option<u32> {
 
 /// Inspects a pure `Map` body region to classify a register-resident bridge (`Relu` or
 /// `ScaleSoftmax`, or `Identity`).
-fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> CoopBridgeOp {
+fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> Option<CoopBridgeOp> {
     let mut has_relu = false;
     let mut has_exp = false;
     let mut scale_bits = 1.0_f32.to_bits();
 
     for &nid in module.region_nodes(body_region) {
-        let Some(kind) = module.node_kind(nid) else {
-            continue;
-        };
-        match kind {
+        match module.node_kind(nid)? {
             NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
                 if is_zero_f32_node(module, lhs) || is_zero_f32_node(module, rhs) {
                     has_relu = true;
@@ -350,13 +347,13 @@ fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> C
         }
     }
 
-    if has_exp {
+    Some(if has_exp {
         CoopBridgeOp::ScaleSoftmax { scale_bits }
     } else if has_relu {
         CoopBridgeOp::Relu
     } else {
         CoopBridgeOp::Identity
-    }
+    })
 }
 
 /// Walks from a `Tile`'s `input` backwards through zero or more pure bridge nodes (`Map` / `Unary` /
@@ -376,7 +373,7 @@ fn trace_chain_bridge(
         };
         match module.node_kind(node)? {
             NodeKind::Map { input, body_region } => {
-                let detected = classify_map_bridge_region(module, body_region);
+                let detected = classify_map_bridge_region(module, body_region)?;
                 if detected != CoopBridgeOp::Identity {
                     bridge = detected;
                 }
@@ -465,18 +462,16 @@ pub fn detect_coop_matmul_chain(
     let mut prev_out: Option<ValId> = None;
 
     for &nid in root_nodes {
+        let kind = module.node_kind(nid)?;
         if matches!(
-            module.node_kind(nid),
-            Some(
-                NodeKind::MatMulTile { .. }
-                    | NodeKind::AttentionTile { .. }
-                    | NodeKind::Tile { cute_tile: Some(_), .. }
-            )
+            kind,
+            NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. }
+                | NodeKind::Tile { cute_tile: Some(_), .. }
         ) {
             return None;
         }
-        let Some(NodeKind::Tile { input, tile_m, tile_n, tile_k, cute_tile: None, .. }) =
-            module.node_kind(nid)
+        let NodeKind::Tile { input, tile_m, tile_n, tile_k, cute_tile: None, .. } = kind
         else {
             continue;
         };
@@ -782,6 +777,12 @@ struct EmitFrame {
     finish: EmitFinish,
 }
 
+fn required_output(outs: &[ValId]) -> Result<ValId, LowerGpuError> {
+    outs.first().copied().ok_or(LowerGpuError::UnsupportedOperation {
+        what: "AIR->GPU: missing node output",
+    })
+}
+
 fn emit_gpu(
     module: &AirGpuModule,
     verified: &VerifiedGpuAir,
@@ -805,6 +806,11 @@ fn emit_gpu(
     });
     let root = func.root_region;
     let root_params = module.region_params(root);
+    // Both ABIs allocate at most one binding per parameter. The WGSL root
+    // uniform replaces at least one scalar binding when present.
+    u32::try_from(root_params.len()).map_err(|_| LowerGpuError::UnsupportedOperation {
+        what: "AIR->GPU: parameter count exceeds 32-bit binding space",
+    })?;
     let used_builtins = scan_used_gpu_builtins(module, root)?;
 
     // Kernel entry points return void. Tensor intermediates must reach an explicit Store;
@@ -847,7 +853,10 @@ fn emit_gpu(
                     what: "AIR->GPU: kernel argument requires a scalar, native vector, tensor or buffer pointer",
                 });
             }
-            None | Some(
+            None => return Err(LowerGpuError::UnsupportedOperation {
+                what: "AIR->GPU: missing kernel parameter type",
+            }),
+            Some(
                 AirGpuTy::Unit | AirGpuTy::State | AirGpuTy::Scalar(_)
                 | AirGpuTy::VecN { .. } | AirGpuTy::Tensor { .. }
                 | AirGpuTy::Ptr { space: AddrSpace::Global | AddrSpace::Uniform | AddrSpace::Constant, .. },
@@ -1142,13 +1151,21 @@ fn emit_gpu(
                     ) => {}
                 }
             }
-            let wg = if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
+            let [x, y, z] =
+                if func.is_gpu_kernel { func.workgroup_size } else { opts.workgroup_size };
+            if x == 0 || y == 0 || z == 0
+                || x.checked_mul(y).and_then(|xy| xy.checked_mul(z)).is_none()
+            {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "AIR->WGSL: workgroup size must be nonzero and fit in u32",
+                });
+            }
             out.push_str("\n@compute @workgroup_size(");
-            push_u32(&mut out, wg[0].max(1));
+            push_u32(&mut out, x);
             out.push_str(", ");
-            push_u32(&mut out, wg[1].max(1));
+            push_u32(&mut out, y);
             out.push_str(", ");
-            push_u32(&mut out, wg[2].max(1));
+            push_u32(&mut out, z);
             out.push_str(")\nfn ");
             out.push_str(entry_name);
             out.push_str("(@builtin(global_invocation_id) gid: vec3<u32>");
@@ -1199,10 +1216,10 @@ fn emit_gpu(
 
         if let Some(&nid) = nodes.get(top.next_node) {
             top.next_node += 1;
-            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
-            let outs = module.node_outputs(nid);
-            let out_range =
-                module.node_output_ranges().get(nid.index()).copied().unwrap_or(RangeU32::EMPTY);
+            let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
+            let out_range = module.node_output_ranges().get(nid.index()).copied()
+                .ok_or(LowerGpuError::ProofMismatch)?;
+            let outs = module.val_slice(out_range);
 
             match kind {
                 NodeKind::If { cond, inputs, then_region, else_region } => {
@@ -1322,10 +1339,12 @@ fn emit_gpu(
                         }
                     }
 
-                    let bp = module.region_params(body_region);
-                    let iv_val = bp[0];
-                    let iv_scalar =
-                        module.val_ty(iv_val).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::U32);
+                    let (&iv_val, carried) = module.region_params(body_region).split_first()
+                        .ok_or(LowerGpuError::UnsupportedOperation {
+                            what: "AIR->GPU: missing loop induction parameter",
+                        })?;
+                    let iv_scalar = module.val_ty(iv_val).and_then(AirGpuTy::scalar)
+                        .ok_or(LowerGpuError::ProofMismatch)?;
                     let iv_ty_s = lang_scalar(lang, iv_scalar)?;
 
                     push_indent(&mut out, indent);
@@ -1373,7 +1392,7 @@ fn emit_gpu(
                     }
 
                     // Bind body's carried params to the loop output variables.
-                    for (&p, &ov) in bp[1..].iter().zip(outs.iter()) {
+                    for (&p, &ov) in carried.iter().zip(outs.iter()) {
                         if let Some(s) = module.val_ty(p).and_then(register_ty) {
                             emit_const_alias(&mut out, indent + 1, lang, s, p, ov)?;
                         }
@@ -1432,7 +1451,7 @@ fn emit_gpu(
                         nid,
                         lhs,
                         rhs,
-                        outs[0],
+                        required_output(outs)?,
                         m,
                         n,
                         k,
@@ -1446,8 +1465,8 @@ fn emit_gpu(
                     q, k, v, seq_len, head_dim, causal, scale_bits, ..
                 } => {
                     emit_attention_tile(
-                        module, &mut out, nid, q, k, v, outs[0], seq_len, head_dim, causal,
-                        scale_bits, indent, lang,
+                        module, &mut out, nid, q, k, v, required_output(outs)?, seq_len,
+                        head_dim, causal, scale_bits, indent, lang,
                     )?;
                 }
 
@@ -1654,7 +1673,12 @@ fn emit_gpu(
                 EmitFinish::WhileCond { body_region, node_outputs } => {
                     push_indent(&mut out, frame.indent);
                     out.push_str("if (!(");
-                    push_val(&mut out, results[0]);
+                    let [condition] = results else {
+                        return Err(LowerGpuError::UnsupportedOperation {
+                            what: "AIR->GPU: while condition requires one result",
+                        });
+                    };
+                    push_val(&mut out, *condition);
                     out.push_str(")) { break; }\n");
                     let outs = module.val_slice(node_outputs);
                     for (&p, &ov) in module.region_params(body_region).iter().zip(outs.iter()) {
@@ -2021,7 +2045,8 @@ fn emit_matmul_tile(
         if transpose_rhs { k } else { n },
     )?;
     let c = matrix_storage(module, dst, m, n)?;
-    let policy = module.node_policies()[node.index()];
+    let policy = module.node_policies().get(node.index()).copied()
+        .ok_or(LowerGpuError::ProofMismatch)?;
     let acc_ty = tensor_accumulator(policy, &[a.elem, b.elem], c.elem, lang)?;
     emit_tensor_output(module, out, dst, lang, indent)?;
     push_indent(out, indent);
@@ -2103,7 +2128,8 @@ fn emit_attention_tile(
     let ks = matrix_storage(module, k, seq_len, head_dim)?;
     let vs = matrix_storage(module, v, seq_len, head_dim)?;
     let ds = matrix_storage(module, dst, seq_len, head_dim)?;
-    let policy = module.node_policies()[node.index()];
+    let policy = module.node_policies().get(node.index()).copied()
+        .ok_or(LowerGpuError::ProofMismatch)?;
     let acc_ty = tensor_accumulator(policy, &[qs.elem, ks.elem, vs.elem], ds.elem, lang)?;
     emit_tensor_output(module, out, dst, lang, indent)?;
     push_indent(out, indent);
@@ -2220,8 +2246,9 @@ fn emit_fused_pipeline(
     lang: GpuLang,
     fuel: bool,
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
-    let acc_val = outs[0];
-    let acc_scalar = module.val_ty(acc_val).and_then(AirGpuTy::scalar).unwrap_or(elem);
+    let acc_val = required_output(outs)?;
+    let acc_scalar = module.val_ty(acc_val).and_then(AirGpuTy::scalar)
+        .ok_or(LowerGpuError::ProofMismatch)?;
 
     // Initialize accumulator before the single fused loop.
     match sink {
@@ -2303,15 +2330,8 @@ fn emit_fused_pipeline(
     out.push_str("];\n");
 
     if let Some(rb) = rhs_buf {
-        let re = match module.val_ty(rb) {
-            Some(AirGpuTy::Ptr { elem: e, .. }) => e,
-            None
-            | Some(
-                AirGpuTy::Unit | AirGpuTy::Scalar(_) | AirGpuTy::VecN { .. }
-                | AirGpuTy::Tensor { .. } | AirGpuTy::State | AirGpuTy::Tuple { .. }
-                | AirGpuTy::Stream { .. } | AirGpuTy::ZippedStream { .. }
-                | AirGpuTy::Tile { .. },
-            ) => elem,
+        let Some(AirGpuTy::Ptr { elem: re, .. }) = module.val_ty(rb) else {
+            return Err(LowerGpuError::ProofMismatch);
         };
         let re_s = lang_scalar(lang, re)?;
         push_indent(out, body_indent);
@@ -2336,48 +2356,46 @@ fn emit_fused_pipeline(
         out.push_str("];\n");
     }
 
-    let mut open_filters = 0u32;
     let mut cur_indent = body_indent;
     let mut current = None;
 
     for &stage in module.fused_stage_slice(stages) {
+        let region = match stage {
+            FusedStage::Map { region }
+            | FusedStage::ZipMap { region }
+            | FusedStage::Filter { region } => region,
+        };
+        let (&p, rest) = module.region_params(region).split_first()
+            .ok_or(LowerGpuError::ProofMismatch)?;
+        let [result] = module.region_results(region) else {
+            return Err(LowerGpuError::ProofMismatch);
+        };
+        emit_fused_input(module, out, p, nid, current, cur_indent, lang)?;
+        if let FusedStage::ZipMap { .. } = stage {
+            let [rhs] = rest else {
+                return Err(LowerGpuError::ProofMismatch);
+            };
+            let ty = module.val_ty(*rhs).ok_or(LowerGpuError::ProofMismatch)?;
+            push_indent(out, cur_indent);
+            emit_decl_prefix(out, lang, lang_value_ty(lang, ty)?, *rhs, true);
+            out.push_str("f_rhs");
+            push_u32(out, nid.0);
+            out.push_str(";\n");
+        } else if !rest.is_empty() {
+            return Err(LowerGpuError::ProofMismatch);
+        }
+        emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
         match stage {
-            FusedStage::Map { region } => {
-                let p = module.region_params(region)[0];
-                emit_fused_input(module, out, p, nid, current, cur_indent, lang)?;
-                emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
-                current = Some(module.region_results(region)[0]);
-            }
-            FusedStage::ZipMap { region } => {
-                let ps = module.region_params(region);
-                emit_fused_input(module, out, ps[0], nid, current, cur_indent, lang)?;
-
-                let p1_ty = lang_value_ty(
-                    lang,
-                    module.val_ty(ps[1]).ok_or(LowerGpuError::UnsupportedOperation {
-                        what: "AIR->GPU: missing zip-map param type",
-                    })?,
-                )?;
-                push_indent(out, cur_indent);
-                emit_decl_prefix(out, lang, p1_ty, ps[1], true);
-                out.push_str("f_rhs");
-                push_u32(out, nid.0);
-                out.push_str(";\n");
-
-                emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
-                current = Some(module.region_results(region)[0]);
-            }
-            FusedStage::Filter { region } => {
-                let p = module.region_params(region)[0];
-                emit_fused_input(module, out, p, nid, current, cur_indent, lang)?;
-                emit_pure_region_stmts(module, out, region, cur_indent, lang)?;
-                let pred = module.region_results(region)[0];
+            FusedStage::Map { .. } | FusedStage::ZipMap { .. } => current = Some(*result),
+            FusedStage::Filter { .. } => {
+                if u32_to_usize(cur_indent - body_indent) >= MAX_REGION_DEPTH {
+                    return Err(LowerGpuError::NestingTooDeep { limit: MAX_REGION_DEPTH });
+                }
                 push_indent(out, cur_indent);
                 out.push_str("if (");
-                push_val(out, pred);
+                push_val(out, *result);
                 out.push_str(") {\n");
                 cur_indent += 1;
-                open_filters += 1;
             }
         }
     }
@@ -2432,9 +2450,8 @@ fn emit_fused_pipeline(
         }
     }
 
-    for _ in 0..open_filters {
-        cur_indent -= 1;
-        push_indent(out, cur_indent);
+    for depth in (body_indent..cur_indent).rev() {
+        push_indent(out, depth);
         out.push_str("}\n");
     }
 
@@ -2539,7 +2556,7 @@ fn emit_pure_region_stmts(
     lang: GpuLang,
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     for &nid in module.region_nodes(region) {
-        let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+        let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
         let outs = module.node_outputs(nid);
         emit_simple_stmt(module, out, kind, outs, indent, lang)?;
     }
@@ -2556,7 +2573,7 @@ fn emit_simple_stmt(
 ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
     match kind {
         NodeKind::ConstI32(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::I32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2564,7 +2581,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::ConstU32(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::U32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2572,7 +2589,7 @@ fn emit_simple_stmt(
             out.push_str("u;\n");
         }
         NodeKind::ConstI64(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::I64)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2580,7 +2597,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::ConstF32(bits) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::F32)?;
             let value = f32::from_bits(bits);
             let runtime_bits = lang == GpuLang::Wgsl && !value.is_finite();
@@ -2606,7 +2623,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::ConstBool(v) => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::Bool)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2614,7 +2631,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::GpuThreadId { axis } => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::U32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2628,7 +2645,7 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::GpuBuiltin { kind, axis } => {
-            let ov = outs[0];
+            let ov = required_output(outs)?;
             let ty_s = lang_scalar(lang, ScalarTy::U32)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2671,8 +2688,8 @@ fn emit_simple_stmt(
             }
         }
         NodeKind::Unary { op, arg } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2773,8 +2790,8 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::Binary { op, lhs, rhs } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let boolean = dst_ty == AirGpuTy::BOOL;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
@@ -2874,8 +2891,8 @@ fn emit_simple_stmt(
             out.push_str(";\n");
         }
         NodeKind::Select { cond, if_true, if_false } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2910,8 +2927,8 @@ fn emit_simple_stmt(
             }
         }
         NodeKind::Load { buf, idx, .. } | NodeKind::SoaField { base: buf, idx, .. } => {
-            let ov = outs[0];
-            let dst_ty = module.val_ty(ov).unwrap_or(AirGpuTy::F32);
+            let ov = required_output(outs)?;
+            let dst_ty = module.val_ty(ov).ok_or(LowerGpuError::ProofMismatch)?;
             let ty_s = lang_value_ty(lang, dst_ty)?;
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
@@ -2955,7 +2972,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -2971,7 +2988,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -2987,7 +3004,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -3003,7 +3020,7 @@ fn emit_simple_stmt(
                 indent,
                 lang,
                 AtomicRmwSpec {
-                    out_val: outs[0],
+                    out_val: required_output(outs)?,
                     buf,
                     idx,
                     val,
@@ -3021,7 +3038,7 @@ fn emit_simple_stmt(
                 }
                 GpuLang::Msl => {
                     let sp_s = msl_atomic_addr_space(module, buf, false)?;
-                    let ov = outs[0];
+                    let ov = required_output(outs)?;
                     push_indent(out, indent);
                     out.push_str("uint _cas_v");
                     push_u32(out, ov.0);
@@ -3567,7 +3584,7 @@ fn scan_used_gpu_builtins(
                 used.needs_f16 |=
                     module.val_ty(v).and_then(extract_elem_scalar) == Some(ScalarTy::F16);
             }
-            let Some(&kind) = module.node_kinds().get(nid.index()) else { continue };
+            let kind = module.node_kind(nid).ok_or(LowerGpuError::ProofMismatch)?;
             match kind {
                 NodeKind::GpuThreadId { .. } => {
                     used.global_id = true;
