@@ -387,8 +387,7 @@ impl<'f, 'buf, C: Complete<'buf>> WaitSet<'f, 'buf, C> {
                 }
             }
         }
-        let WaitSet { unfinished, .. } = self;
-        unfinished.finished();
+        self.cancel_all(cx, cx.deadline());
         Ok(())
     }
 

@@ -1026,12 +1026,18 @@ fn refused(busy: Busy) -> ! {
     }
 }
 
+#[cold]
+#[blaze::nopanic(trusted = "abort_immediate traps on refcount overflow without invoking a panic handler or unwinding")]
+fn refcount_overflow() -> ! {
+    core::intrinsics::abort_immediate()
+}
+
 impl Workers {
     /// Another handle to the same cells: an O(1) reference-count increment.
     fn share(&self) -> Workers {
         // A leaked clone still counts. Never let the counter wrap and free a live mapping.
         if self.core().refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).is_err() {
-            core::intrinsics::abort();
+            refcount_overflow();
         }
         Workers { core: self.core }
     }

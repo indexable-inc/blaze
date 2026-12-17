@@ -393,7 +393,8 @@ pub(crate) fn format_patch_ansi_inline_into<A: Allocator + Copy, W: fmt::Write>(
 
     let scratch = Erased::new(alloc);
     let grant = scratch.handle();
-    let raw_lines = match with alloc = grant { split_lines(patch_text) } {
+    let split_res = with alloc = grant { split_lines(patch_text) };
+    let raw_lines = match split_res {
         Ok(lines) => LinearGuard::new(lines, move |v| v.drop_with(grant)),
         Err(_) => return format_patch_ansi_into(patch_text, out),
     };

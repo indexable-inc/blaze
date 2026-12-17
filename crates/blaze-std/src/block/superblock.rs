@@ -209,7 +209,7 @@ fn encode_slot(
             None,
             BlockKind::InvalidArg { what: "superblock payload exceeds 4032 bytes" },
         ));
-    }
+    };
     page.clear();
     let dst = page.as_mut_slice();
     dst[0..8].copy_from_slice(&magic);

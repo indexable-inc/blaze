@@ -25,14 +25,34 @@ fn exact<T>(value: Result<T, Narrowed>) -> Option<T> {
     }
 }
 
-// Limit the shared implementation to the two original sources. Other integer
-// types also support these conversions but have different signedness or width.
-trait Source: Narrow<u32> + Narrow<u16> + Narrow<u8> + Truncate<u32> + Saturate<u32> {}
+impl IntNarrowExt for u64 {
+    #[blaze::pure]
+    fn try_u32(self) -> Option<u32> {
+        exact(Narrow::<u32>::narrowed(self))
+    }
 
-impl Source for u64 {}
-impl Source for usize {}
+    #[blaze::pure]
+    fn try_u16(self) -> Option<u16> {
+        exact(Narrow::<u16>::narrowed(self))
+    }
 
-impl<T: Source> IntNarrowExt for T {
+    #[blaze::pure]
+    fn try_u8(self) -> Option<u8> {
+        exact(Narrow::<u8>::narrowed(self))
+    }
+
+    #[blaze::pure]
+    fn trunc_u32(self) -> u32 {
+        self.truncated()
+    }
+
+    #[blaze::pure]
+    fn sat_u32(self) -> u32 {
+        self.saturated()
+    }
+}
+
+impl IntNarrowExt for usize {
     #[blaze::pure]
     fn try_u32(self) -> Option<u32> {
         exact(Narrow::<u32>::narrowed(self))
@@ -61,7 +81,7 @@ impl<T: Source> IntNarrowExt for T {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::IntNarrowExt;
 
     fn check(
         value: impl IntNarrowExt,

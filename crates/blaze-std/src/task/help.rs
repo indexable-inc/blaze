@@ -585,15 +585,23 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, T, A, F> {
         let Some(Entry { index, task }) = entry else {
             panic!("bstd::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
         };
-        let Task { name, held, unfinished, .. } = task;
+        let joined = task.take_ended(index);
+        self.left -= 1;
+        (self.each)(joined);
+    }
+}
+
+impl<T> Task<'_, T> {
+    /// The task ended inline or was reported done by the ring, so no wait is needed.
+    #[blaze::consumes]
+    fn take_ended(self, index: u32) -> Joined<T> {
+        let Task { name, held, unfinished, .. } = self;
         unfinished.finished();
         let result = match held {
             Held::Ended(outcome) => outcome,
-            // Ended (it was in the ring): its result is taken, and the handle's drop finds it so.
             Held::Queued(pending) => Scope::outcome(pending.queued.take()),
         };
-        self.left -= 1;
-        (self.each)(Joined { index, name, result });
+        Joined { index, name, result }
     }
 }
 

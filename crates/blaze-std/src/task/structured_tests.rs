@@ -3,7 +3,6 @@
 //! - [`super::join_all`] (deterministic input-order collection + lowest-index fail-fast)
 //! - [`super::race`] & [`super::race2`] (cooperative cancellation + guaranteed loser cleanup before return)
 
-use alloc::{boxed::Box, sync::Arc};
 use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     time::Duration,
@@ -298,9 +297,8 @@ fn race_n_tasks_cancels_losers_runs_cleanup_and_refuses_too_few_tasks() {
     // 1. Refuses < 2 tasks loudly (rule 3 no-fallback).
     let inline = sim_cx(108);
     let single = [("only", |_cx: &Cx| -> Result<u32, Stopped> { Ok(1) })];
-    let err = race(&inline, TASK_FRAME, TestHeap, single).err().expect("race with 1 task must fail");
-    assert_eq!(err.task, "race");
-    assert!(matches!(err.why, TaskWhy::Failed(_)));
+    let refused = race(&inline, TASK_FRAME, TestHeap, single);
+    assert!(matches!(refused, Err(TaskError { task: "race", why: TaskWhy::Failed(_), .. })));
 
     // 2. Multi-worker 3-way race: winner finishes, both losers observe cancel & run cleanup before return.
     let running = flat(4);
@@ -308,96 +306,64 @@ fn race_n_tasks_cancels_losers_runs_cleanup_and_refuses_too_few_tasks() {
     let io = Io::simulated(SimWorld::new(109, Limits::USUAL));
     let cx = root_on(&io, running.pool());
 
-    let cleaned_0 = Arc::new(AtomicBool::new(false));
-    let cleaned_2 = Arc::new(AtomicBool::new(false));
-    let started_0 = Arc::new(AtomicBool::new(false));
-    let started_2 = Arc::new(AtomicBool::new(false));
+    let cleaned_0 = AtomicBool::new(false);
+    let cleaned_2 = AtomicBool::new(false);
+    let started_0 = AtomicBool::new(false);
+    let started_2 = AtomicBool::new(false);
+    let wait_for_cancel = |task_cx: &Cx, value: u32| {
+        let limit = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < limit {
+            if task_cx.cancelled() {
+                return Err(Stopped::Cancelled { span: task_cx.name() });
+            }
+            std::thread::yield_now();
+        }
+        Ok(value)
+    };
 
-    let c0 = Arc::clone(&cleaned_0);
-    let s0 = Arc::clone(&started_0);
-    let c2 = Arc::clone(&cleaned_2);
-    let s2 = Arc::clone(&started_2);
-    let w_s0 = Arc::clone(&started_0);
-    let w_s2 = Arc::clone(&started_2);
+    let tasks = [
+        ("loser_0", Some((&cleaned_0, &started_0, 0))),
+        ("winner_1", None),
+        ("loser_2", Some((&cleaned_2, &started_2, 2))),
+    ]
+    .map(|(name, loser)| {
+        let (started_0, started_2) = (&started_0, &started_2);
+        let task = move |task_cx: &Cx| {
+            if let Some((ran, started, value)) = loser {
+                let _cleanup = CleanupMark { ran };
+                started.store(true, Ordering::Release);
+                return wait_for_cancel(task_cx, value);
+            }
+            let limit = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < limit {
+                if started_0.load(Ordering::Acquire) && started_2.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            task_cx.check()?;
+            Ok(111)
+        };
+        (name, task)
+    });
 
-    type BoxTask = Box<dyn FnOnce(&Cx) -> Result<u32, Stopped> + Send>;
-    let tasks: [(&'static str, BoxTask); 3] = [
-        (
-            "loser_0",
-            Box::new(move |task_cx: &Cx| {
-                let _cleanup = CleanupMark { ran: &c0 };
-                s0.store(true, Ordering::Release);
-                let limit = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < limit {
-                    if task_cx.cancelled() {
-                        return Err(Stopped::Cancelled { span: task_cx.name() });
-                    }
-                    std::thread::yield_now();
-                }
-                Ok(0)
-            }),
-        ),
-        (
-            "winner_1",
-            Box::new(move |task_cx: &Cx| {
-                let limit = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < limit {
-                    if w_s0.load(Ordering::Acquire) && w_s2.load(Ordering::Acquire) {
-                        break;
-                    }
-                    std::thread::yield_now();
-                }
-                task_cx.check()?;
-                Ok(111)
-            }),
-        ),
-        (
-            "loser_2",
-            Box::new(move |task_cx: &Cx| {
-                let _cleanup = CleanupMark { ran: &c2 };
-                s2.store(true, Ordering::Release);
-                let limit = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < limit {
-                    if task_cx.cancelled() {
-                        return Err(Stopped::Cancelled { span: task_cx.name() });
-                    }
-                    std::thread::yield_now();
-                }
-                Ok(2)
-            }),
-        ),
-    ];
-
-    let won = race(&cx, TASK_FRAME, TestHeap, tasks).expect("race_3 succeeded");
+    let won = race(&cx, TASK_FRAME, TestHeap, tasks);
     assert!(cleaned_0.load(Ordering::Acquire), "loser_0 cleanup must finish before race returns");
     assert!(cleaned_2.load(Ordering::Acquire), "loser_2 cleanup must finish before race returns");
-    assert_eq!(won, RaceWinner { index: 1, name: "winner_1", value: 111 });
+    assert_eq!(won, Ok(RaceWinner { index: 1, name: "winner_1", value: 111 }));
 
     // 3. First-to-finish panic still cancels loser, waits for loser cleanup, and returns TaskWhy::Panicked.
-    let panic_loser_cleaned = Arc::new(AtomicBool::new(false));
-    let plc = Arc::clone(&panic_loser_cleaned);
-    let panic_tasks: [(&'static str, BoxTask); 2] = [
-        (
-            "panicker",
-            Box::new(|_cx: &Cx| -> Result<u32, Stopped> {
+    let panic_loser_cleaned = AtomicBool::new(false);
+    let panic_tasks = [("panicker", None), ("clean_loser", Some(&panic_loser_cleaned))].map(|(name, loser)| {
+        let task = move |task_cx: &Cx| {
+            let Some(ran) = loser else {
                 panic!("race winner panicked");
-            }),
-        ),
-        (
-            "clean_loser",
-            Box::new(move |task_cx: &Cx| {
-                let _cleanup = CleanupMark { ran: &plc };
-                let limit = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < limit {
-                    if task_cx.cancelled() {
-                        return Err(Stopped::Cancelled { span: task_cx.name() });
-                    }
-                    std::thread::yield_now();
-                }
-                Ok(9)
-            }),
-        ),
-    ];
+            };
+            let _cleanup = CleanupMark { ran };
+            wait_for_cancel(task_cx, 9)
+        };
+        (name, task)
+    });
     let panic_res = race(&cx, TASK_FRAME, TestHeap, panic_tasks);
     assert!(
         panic_loser_cleaned.load(Ordering::Acquire),

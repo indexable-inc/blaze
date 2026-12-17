@@ -277,7 +277,8 @@ impl<T: SoaRow> Soa<T> {
     #[blaze::consumes]
     pub fn drop_in_bump(mut self) {
         self.clear();
-        let Self { .. } = self;
+        let Self { slab, _row } = self;
+        drop(slab);
     }
 
     pub fn col_slice<V: 'static>(&self, field: SoaField<T, V>) -> &[V] {
