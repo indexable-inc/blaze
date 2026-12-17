@@ -140,7 +140,8 @@ pub(super) fn propagate_and_rewrite_workspace_capabilities(
     let mut modules = BTreeSet::new();
     let mut fns: Vec<FnCapInfo> = Vec::new();
     let mut typed_locals = BTreeSet::new();
-    let mut file_imports: Vec<BTreeMap<String, (String, String)>> = Vec::with_capacity(files.len());
+    let mut file_imports: Vec<BTreeMap<String, (String, String)>> =
+        Vec::with_capacity(files.len().min(crate::MAX_INITIAL_CAPACITY));
 
     for (file_idx, wf) in files.iter().enumerate() {
         let summary_idx = &wf.summary_idx;
@@ -517,7 +518,7 @@ fn format_forwarded_args(
     let caller_has_added = added_by_fn.get(&(file_idx, fn_start));
 
     let existing_params = parameter_caps(&enclosing);
-    let mut args = Vec::with_capacity(callee_added.len());
+    let mut args = Vec::with_capacity(callee_added.len().min(crate::MAX_INITIAL_CAPACITY));
     for &cap in callee_added {
         let in_scope = existing_params.contains(&cap)
             || (caller_is_threadable && caller_has_added.is_some_and(|s| s.contains(&cap)));

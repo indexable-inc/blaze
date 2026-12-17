@@ -366,7 +366,13 @@ pub fn installed() -> bool {
     used.allocations == 1
 }
 
-/// Asserts `f` makes at most `max` allocations on this thread, naming `what` when it doesn't.
+/// Test assertion for a thread-local allocation budget. Use [`measure`] to
+/// inspect the count and handle a budget overrun without panicking.
+///
+/// # Panics
+///
+/// Fails the calling test with `what` and the measured counts when `f` makes
+/// more than `max` allocations on this thread.
 #[track_caller]
 pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
     let (result, used, start) = measure_traced(f);

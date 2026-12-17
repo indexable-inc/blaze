@@ -40,6 +40,27 @@ fn text(text: &str) -> Value<Global> {
     text.to_value(Global)
 }
 
+/// Both report schemas use insertion order. Never present a partial report as success
+/// if a future field cannot be represented in JSON.
+pub(crate) fn report_json(value: &Value<Global>) -> String {
+    let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::COMPACT };
+    match blaze_json::to_string_in(value, options, Global) {
+        Ok(json) => json.as_str().to_owned(),
+        Err(why) => {
+            let diagnostic = text(&why.to_string());
+            match blaze_json::to_string_in(&diagnostic, options, Global) {
+                Ok(message) => format!(r#"{{"ok":false,"error":{}}}"#, message.as_str()),
+                // The two error kinds contain only numbers and fixed variant names,
+                // so their debug forms are safe even when text encoding itself failed.
+                Err(second) => format!(
+                    r#"{{"ok":false,"error":"audit report: {:?}, diagnostic: {:?}"}}"#,
+                    why.what, second.what
+                ),
+            }
+        }
+    }
+}
+
 fn opt_text(text: &Option<String>) -> Value<Global> {
     text.as_deref().to_value(Global)
 }
@@ -276,13 +297,9 @@ impl Report {
         }
     }
 
-    /// The report as JSON, one line.
+    /// The report as JSON, one line. Encoding failures return an `ok: false` error object.
     pub fn json(&self) -> String {
-        let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::COMPACT };
-        match blaze_json::to_string_in(&self.to_value(Global), options, Global) {
-            Ok(json) => json.as_str().to_owned(),
-            Err(why) => unreachable!("a report of strings and numbers has a JSON form: {why}"),
-        }
+        report_json(&self.to_value(Global))
     }
 
     /// The report for people: the answer first, then each finding, then what was not checked.

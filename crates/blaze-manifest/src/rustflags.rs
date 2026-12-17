@@ -341,13 +341,13 @@ pub fn choose<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &
     let with = |cfg: &[(Text<'a>, Option<Text<'a>>)], name: &str, value: Option<&str>| {
         atoms.iter().any(|&(n, v)| n == name && v == value) || cfg.iter().any(|(n, v)| n.as_str() == name && v.as_ref().map(|v| v.as_str()) == value)
     };
-    let has_first = |name: &str, value: Option<&str>| with(&first_cfg[..], name, value);
+    let has_first = |name: &str, value: Option<&str>| with(first_cfg.as_slice(), name, value);
     let (from2, second) = pick(config, env, triple, Some(&has_first), alloc)?;
     if same(&second, &first) {
         return Ok(Chosen { from: from2, cfg: first_cfg, not_applied: first_other, settled: true });
     }
     let (not_applied, cfg) = split(from2, &second, alloc)?;
-    let has_second = |name: &str, value: Option<&str>| with(&cfg[..], name, value);
+    let has_second = |name: &str, value: Option<&str>| with(cfg.as_slice(), name, value);
     let (_, third) = pick(config, env, triple, Some(&has_second), alloc)?;
     Ok(Chosen { from: from2, cfg, not_applied, settled: same(&third, &second) })
 }

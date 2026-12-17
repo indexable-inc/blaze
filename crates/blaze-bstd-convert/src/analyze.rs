@@ -415,7 +415,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
     }
 
     // 2. Analyze each crate.
-    let mut crates = Vec::with_capacity(crate_manifests.len());
+    let mut crates = Vec::with_capacity(crate_manifests.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut external_dep_users: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut total_rs_files = 0usize;
     let mut total_functions = 0usize;
@@ -427,7 +427,7 @@ pub fn analyze_workspace(snapshot: &WorkspaceSnapshot, alloc: Alloc<'_>) -> Work
     let mut total_newtype_candidates = 0usize;
 
     for ((name, dir, manifest_path, is_proc_macro, raw_deps), rs_files) in crate_manifests.into_iter().zip(crate_rs_files) {
-        let mut deps = Vec::with_capacity(raw_deps.len());
+        let mut deps = Vec::with_capacity(raw_deps.len().min(crate::MAX_INITIAL_CAPACITY));
         let mut c_interop = CInteropInfo::default();
         for (pkg, section, has_path_or_ws) in raw_deps {
             if is_c_interop_crate(&pkg) {
@@ -1113,7 +1113,7 @@ fn propagate_transitive_effects(functions: &mut [FnAnalysis]) {
     let mut callers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut pending = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut effects = Vec::with_capacity(functions.len());
+    let mut effects = Vec::with_capacity(functions.len().min(crate::MAX_INITIAL_CAPACITY));
     for (index, function) in functions.iter().enumerate() {
         effects.push(function.transitive_effects.clone());
         for callee in &function.callees {
@@ -1447,7 +1447,7 @@ fn classify_primitive_pairs(
 
     for &(name, ty) in pairs {
         if name.ends_with("_id") && name.len() > 3 {
-            let mut pascal = String::with_capacity(name.len());
+            let mut pascal = String::with_capacity(name.len().min(crate::MAX_INITIAL_CAPACITY));
             write_pascal_id(name, &mut pascal);
             let suggestion = if ty == "u32" {
                 format!("bstd::id::id! {{ pub struct {pascal}; }}")

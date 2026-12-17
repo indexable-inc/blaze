@@ -601,7 +601,7 @@ fn read_c_unit<'a>(
         })
     })?;
     if defines.len() > 1 {
-        let mut names = Vec::with_capacity_in(defines.len(), alloc);
+        let mut names = Vec::with_capacity_in(defines.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
         names.extend(defines.iter().enumerate().map(|(index, define)| (define.name.as_str(), index)));
         names.sort_unstable();
         for (left, right) in names.iter().zip(names.iter().skip(1)) {

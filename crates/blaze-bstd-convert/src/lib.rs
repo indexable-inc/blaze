@@ -23,6 +23,8 @@
 extern crate alloc;
 // Keep byte offsets and token counts within the syntax library's u32 range.
 const MAX_SOURCE_BYTES: usize = 64 << 20;
+// Bound speculative reservations in elements. Larger inputs grow as we process them.
+const MAX_INITIAL_CAPACITY: usize = 1024;
 
 fn source_fits(src: &str) -> bool {
     src.len() <= MAX_SOURCE_BYTES

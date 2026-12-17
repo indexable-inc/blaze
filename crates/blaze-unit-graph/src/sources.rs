@@ -155,7 +155,7 @@ impl fmt::Display for SourceError<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SourceError::NotFetched { package, version, source, key } => {
-                write!(f, "{package} {version}: source not fetched ({source}); the store holds no record {}", blaze_hex::Hex(&key[..]))
+                write!(f, "{package} {version}: source not fetched ({source}); the store holds no record {}", blaze_hex::Hex(key))
             }
             SourceError::NotFetchable { package, version, why } => write!(f, "{package} {version}: no source blaze can verify: {why}"),
             SourceError::Plan { why } => write!(f, "the lock cannot be fetched: {why}"),
@@ -321,7 +321,7 @@ fn open_view_inner<'l, 'b, 'a, R: Records<'b>>(
     alloc: Alloc<'a>,
     id: LockId,
 ) -> Result<(usize, PackView<'b>, &'l LockPackage<'a>), SourceError<'a>> {
-    let (p, location) = lock.packages.get(id.index()).zip(place.get(id.index())).ok_or_else(|| SourceError::Plan {
+    let (p, location) = lock.get_package(id).zip(place.get(id.index())).ok_or_else(|| SourceError::Plan {
         why: blaze_own::format_in!(alloc, "invalid lock ID {}", id.0),
     })?;
     let version = version_text(p, alloc);

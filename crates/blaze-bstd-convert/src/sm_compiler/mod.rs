@@ -282,7 +282,7 @@ fn collect_file_fn_signatures(root: &SourceFile) -> BTreeMap<String, String> {
 }
 
 pub fn to_pascal_case(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut cap_next = true;
     for c in s.chars() {
         if c == '_' || c == '-' || !c.is_ascii_alphanumeric() {

@@ -175,9 +175,13 @@ pub fn scratch<'a, T>(alloc: Alloc<'a>) -> Scratch<'a, T> {
     Scratch { values: CapVec::new(), alloc }
 }
 
+const MAX_INITIAL_CAPACITY: usize = 4096;
+
 fn scratch_capacity<'a, T>(capacity: usize, alloc: Alloc<'a>) -> Scratch<'a, T> {
+    // Manifest and lock lengths are hints. Grow beyond the initial reservation
+    // only as entries are inserted.
     with alloc = alloc {
-        Scratch { values: CapVec::with_capacity(capacity), alloc }
+        Scratch { values: CapVec::with_capacity(capacity.min(MAX_INITIAL_CAPACITY)), alloc }
     }
 }
 
@@ -311,13 +315,13 @@ impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for Scratch<'_, T> 
     type Output = I::Output;
 
     fn index(&self, index: I) -> &Self::Output {
-        &self.as_slice()[index]
+        core::ops::Index::index(self.as_slice(), index)
     }
 }
 
 impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for Scratch<'_, T> {
-    fn index_mut(&mut self, index: I) -> &mut I::Output {
-        &mut self.as_mut_slice()[index]
+    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+        core::ops::IndexMut::index_mut(self.as_mut_slice(), index)
     }
 }
 

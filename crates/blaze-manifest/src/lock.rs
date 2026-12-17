@@ -345,7 +345,7 @@ impl<'a> Lock<'a> {
                 }
             }
             for (at, entries) in wanted.iter().enumerate() {
-                let mut found = Vec::with_capacity_in(entries.len(), alloc);
+                let mut found = Vec::with_capacity_in(entries.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
                 for entry in entries.iter() {
                     match lock.entry(entry) {
                         Some(id) => found.push(id),
@@ -366,12 +366,22 @@ impl<'a> Lock<'a> {
 
     /// Every package named `name`, in the file's order.
     pub fn named<'s>(&'s self, name: &'s str) -> impl Iterator<Item = LockId> + 's {
-        let start = self.by_name.partition_point(|id| self.packages.get(id.index()).is_some_and(|p| p.name.as_str() < name));
-        self.by_name.iter().skip(start).copied().take_while(move |id| self.packages.get(id.index()).is_some_and(|p| p.name.as_str() == name))
+        let start = self.by_name.partition_point(|id| self.get_package(*id).is_some_and(|p| p.name.as_str() < name));
+        self.by_name.iter().skip(start).copied().take_while(move |id| self.get_package(*id).is_some_and(|p| p.name.as_str() == name))
+    }
+
+    /// Look up an id supplied by a caller or decoded from a record.
+    /// An in-range id still needs to belong to this lock's package order.
+    pub fn get_package(&self, id: LockId) -> Option<&LockPackage<'a>> {
+        self.packages.get(id.index())
     }
 
     /// Requires an id from this lock with package order and length unchanged.
-    /// For external indices use `lock.packages.get(id.index())`.
+    /// Use [`Self::get_package`] for external ids.
+    ///
+    /// # Panics
+    ///
+    /// An out-of-range id violates this accessor's precondition.
     pub fn package(&self, id: LockId) -> &LockPackage<'a> {
         &self.packages[id.index()]
     }
@@ -389,7 +399,7 @@ impl<'a> Lock<'a> {
         let Some((name, version, source)) = split_entry(entry) else { return EntryMatch::None };
         let wanted = source.map(source_key);
         let compare = |row: &EntryKey<'a>| {
-            let Some(package) = self.packages.get(row.id.index()) else { return core::cmp::Ordering::Less };
+            let Some(package) = self.get_package(row.id) else { return core::cmp::Ordering::Less };
             let order = package.name.as_str().cmp(name);
             let Some(version) = version else { return order };
             let order = order.then_with(|| row.spelling.as_str().cmp(version));
@@ -559,7 +569,7 @@ pub fn git_url<'a>(url: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
     if core::alloc::Layout::array::<u8>(capacity).is_err() {
         return None;
     }
-    let mut canonical = String::with_capacity_in(capacity, alloc);
+    let mut canonical = String::with_capacity_in(capacity.min(crate::MAX_INITIAL_CAPACITY), alloc);
     canonical.push_str("file:///");
     canonical.push_str(path);
     Some(canonical)
@@ -599,7 +609,7 @@ fn source_of<'a>(source: &str, format: LockFormat, alloc: Alloc<'a>) -> Option<L
         }
         let value = if format.0 == Some(4) {
             // Split query pairs before decoding so an escaped '&' stays in the reference.
-            let mut decoded = Vec::with_capacity_in(value.len(), alloc);
+            let mut decoded = Vec::with_capacity_in(value.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
             let mut bytes = value.bytes();
             while let Some(byte) = bytes.next() {
                 decoded.push(match byte {

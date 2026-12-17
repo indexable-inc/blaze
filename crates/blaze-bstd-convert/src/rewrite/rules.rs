@@ -617,7 +617,7 @@ pub(super) fn rewrite_rust_source_expressions(
                     || rest.starts_with("collections::BTreeSet::") => {
                     rest.split_once("::").map_or(bare, |(_, tail)| tail)
                 }
-                _ => bare,
+                Some(_) | None => bare,
             };
             let mut iter = args.args();
             let Some(arg) = iter.next() else {
@@ -625,7 +625,7 @@ pub(super) fn rewrite_rust_source_expressions(
                     continue;
                 }
                 let replacement = match (path, alloc_arg) {
-                    ("Instant::now" | "std::time::Instant::now", _) => {
+                    ("Instant::now" | "std::time::Instant::now", Some(_) | None) => {
                         let binding = node.parent().and_then(ast::LetStmt::cast).and_then(|stmt| stmt.pat());
                         if let Some(ast::Pat::IdentPat(pat)) = binding {
                             if let (Some(name), Some(scope)) = (pat.name(), node.parent().and_then(|stmt| stmt.parent())) {
@@ -638,8 +638,8 @@ pub(super) fn rewrite_rust_source_expressions(
                         }
                         "clock.now()".to_owned()
                     }
-                    ("SystemTime::now" | "std::time::SystemTime::now", _) => "clock.wall()".to_owned(),
-                    ("rand::thread_rng" | "rand::rng" | "thread_rng", _) => "rng".to_owned(),
+                    ("SystemTime::now" | "std::time::SystemTime::now", Some(_) | None) => "clock.wall()".to_owned(),
+                    ("rand::thread_rng" | "rand::rng" | "thread_rng", Some(_) | None) => "rng".to_owned(),
                     ("Vec::new", Some(a)) => format!("bstd::vec::Vec::new_in({a})"),
                     ("String::new", Some(a)) => format!("bstd::mem::String::new_in({a})"),
                     ("BTreeMap::new", Some(a)) => format!("bstd::map::BTreeMap::new_in({a})"),
@@ -650,7 +650,7 @@ pub(super) fn rewrite_rust_source_expressions(
                     ("HashSet::new" | "FxHashSet::default", Some(a)) => format!(
                         "bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: None }})"
                     ),
-                    _ => continue,
+                    (_, Some(_) | None) => continue,
                 };
                 edits.push(SpanEdit { start, end, replacement });
                 covered_until = end;
@@ -666,7 +666,7 @@ pub(super) fn rewrite_rust_source_expressions(
             }
             let string = arg.syntax().kind() == SyntaxKind::LITERAL && src.get(arg_start..arg_end).is_some_and(|text| text.starts_with('"'));
             let (prefix, suffix) = match (path, alloc_arg) {
-                ("env::var" | "std::env::var", _) if string => {
+                ("env::var" | "std::env::var", Some(_) | None) if string => {
                     // Env::get returns Result<Option<&str>, NotAllowed>. Only
                     // an untyped discard can ignore the change from std's
                     // Result<String, VarError>. var! also validates at compile time.
@@ -696,7 +696,7 @@ pub(super) fn rewrite_rust_source_expressions(
                     format!("bstd::set::Set::new(bstd::set::SetOpts {{ hasher: bstd::hash::FixedState, alloc: {a}, capacity: Some("),
                     ") })".to_owned(),
                 ),
-                _ => continue,
+                (_, Some(_) | None) => continue,
             };
             edits.push(SpanEdit { start, end: arg_start, replacement: prefix });
             edits.push(SpanEdit { start: arg_end, end, replacement: suffix });
@@ -719,8 +719,8 @@ pub(super) fn rewrite_rust_source_expressions(
                 if let ast::Expr::CallExpr(call) = &recv {
                     let Some(callee) = call.expr() else { continue };
                     let callee_end = usize::from(callee.syntax().text_range().end());
-                    if matches!(src.get(start..callee_end), Some("blake3::hash" | "::blake3::hash")) {
-                        let absolute = if src[start..callee_end].starts_with("::") { "::" } else { "" };
+                    if let Some(hash_path @ ("blake3::hash" | "::blake3::hash")) = src.get(start..callee_end) {
+                        let absolute = if hash_path.starts_with("::") { "::" } else { "" };
                         edits.push(SpanEdit { start, end: callee_end, replacement: format!("{absolute}bstd::digest::blake3") });
                         covered_until = callee_end;
                         let deref = node.parent().and_then(ast::PrefixExpr::cast)

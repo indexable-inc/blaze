@@ -65,12 +65,12 @@ impl<'a> PackageMeta<'a> {
 
     /// The values as the variables a crate reads them by.
     pub fn vars(&self) -> PackageMetaVars<'_> {
-        PackageMetaVars::from_values(core::array::from_fn(|i| self.values[i].as_str()))
+        PackageMetaVars::from_values(self.values.each_ref().map(|value| value.as_str()))
     }
 
     /// This metadata copied into `alloc`.
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> PackageMeta<'b> {
-        PackageMeta { values: core::array::from_fn(|i| String::from_str_in(self.values[i].as_str(), alloc)) }
+        PackageMeta { values: self.vars().values().map(|value| String::from_str_in(value, alloc)) }
     }
 }
 
@@ -112,16 +112,8 @@ impl<'s> PackageMetaVars<'s> {
 
     /// The variables of these values, in [`META_KEYS`]' order.
     pub fn from_values(v: [&'s str; 8]) -> PackageMetaVars<'s> {
-        PackageMetaVars {
-            authors: v[0],
-            description: v[1],
-            homepage: v[2],
-            license: v[3],
-            license_file: v[4],
-            readme: v[5],
-            repository: v[6],
-            rust_version: v[7],
-        }
+        let [authors, description, homepage, license, license_file, readme, repository, rust_version] = v;
+        PackageMetaVars { authors, description, homepage, license, license_file, readme, repository, rust_version }
     }
 
     /// The values, in [`META_KEYS`]' order.
@@ -131,8 +123,17 @@ impl<'s> PackageMetaVars<'s> {
 
     /// Each variable with its value, in [`Self::NAMES`]' order.
     pub fn pairs(self) -> [(&'static str, &'s str); 8] {
-        let values = self.values();
-        core::array::from_fn(|i| (Self::NAMES[i], values[i]))
+        let [authors, description, homepage, license, license_file, readme, repository, rust_version] = Self::NAMES;
+        [
+            (authors, self.authors),
+            (description, self.description),
+            (homepage, self.homepage),
+            (license, self.license),
+            (license_file, self.license_file),
+            (readme, self.readme),
+            (repository, self.repository),
+            (rust_version, self.rust_version),
+        ]
     }
 }
 

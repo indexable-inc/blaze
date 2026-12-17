@@ -19,15 +19,6 @@ fn at(major: u64, minor: u64, patch: u64) -> Version<Global> {
     Version::new(major, minor, patch)
 }
 
-/// The least version: `major.minor.patch-0`, below every pre-release of it.
-fn floor(major: u64, minor: u64, patch: u64) -> Version<Global> {
-    let pre = match Prerelease::new_in("0", Global) {
-        Ok(pre) => pre,
-        Err(why) => unreachable!("`0` is a pre-release: {why}"),
-    };
-    Version { pre, ..at(major, minor, patch) }
-}
-
 /// One end of the versions a comparator admits: a version, and whether it is itself in.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct End {
@@ -45,6 +36,12 @@ fn exclusive(at: Version<Global>) -> Option<End> {
 
 /// The interval of versions `c` admits: its low and its high end, none where unbounded.
 pub fn bounds(c: &Comparator<Global>) -> (Option<End>, Option<End>) {
+    // The least version of a release line is major.minor.patch-0. If semver
+    // cannot represent that floor, admit no version as patched or unaffected.
+    let Ok(zero) = Prerelease::new_in("0", Global) else {
+        return (exclusive(at(u64::MAX, u64::MAX, u64::MAX)), None);
+    };
+    let floor = |major, minor, patch| Version { pre: zero.clone(), ..at(major, minor, patch) };
     let (major, minor, patch) = (c.major, c.minor, c.patch);
     let given = Version { pre: c.pre.clone(), ..at(major, minor.unwrap_or(0), patch.unwrap_or(0)) };
     let whole = minor.is_some() && patch.is_some();
