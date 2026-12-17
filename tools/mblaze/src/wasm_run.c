@@ -800,7 +800,7 @@ static MbWasmErr r_byte(MbReader *r, uint8_t *out) {
 }
 
 static MbWasmErr r_bytes(MbReader *r, size_t n, const uint8_t **out) {
-    if (n > r->len - r->pos) return MB_WASM_ERR_TRUNCATED;
+    if (r->pos > r->len || n > r->len - r->pos) return MB_WASM_ERR_TRUNCATED;
     *out = r->buf + r->pos;
     r->pos += n;
     return MB_WASM_OK;
@@ -1211,7 +1211,13 @@ static MbWasmErr validate_and_index_code(const MbWasmModule *mod,
                     goto fail;
                 }
                 if (num_ctrls == ctrl_cap) {
-                    uint32_t ncap = ctrl_cap * 2u;
+                    uint32_t ncap;
+                    if (ctrl_cap > UINT32_MAX / 2u
+                        || (uint64_t)ctrl_cap * 2u > SIZE_MAX / sizeof(*ctrls)) {
+                        err = MB_WASM_ERR_LIMIT_EXCEEDED;
+                        goto fail;
+                    }
+                    ncap = ctrl_cap * 2u;
                     MbWasmCtrlEntry *nc = (MbWasmCtrlEntry *)realloc(
                         ctrls, sizeof(MbWasmCtrlEntry) * ncap);
                     if (!nc) { err = MB_WASM_ERR_OOM; goto fail; }
@@ -1856,7 +1862,7 @@ static MbWasmErr parse_global_section(MbReader *r, MbWasmModule *mod) {
 
     for (i = 0u; i < count; i++) {
         uint8_t vt = 0u, mutb = 0u;
-        MbWasmGlobalDef *gd = &mod->globals[mod->num_globals + i];
+        MbWasmGlobalDef *gd = &mod->globals[mod->num_globals];
         err = r_byte(r, &vt);
         if (err != MB_WASM_OK) return err;
         if (!is_valid_valtype(vt)) return MB_WASM_ERR_BAD_VALTYPE;
@@ -1866,13 +1872,11 @@ static MbWasmErr parse_global_section(MbReader *r, MbWasmModule *mod) {
         gd->val_type = (MbWasmValType)vt;
         gd->is_mut = (mutb != 0u);
         gd->is_imported = false;
+        /* Include this initializer in cleanup even if a later header fails. */
+        mod->num_globals++;
         err = r_const_expr(r, &gd->init_expr, &gd->init_len);
-        if (err != MB_WASM_OK) {
-            mod->num_globals += i + 1u;
-            return err;
-        }
+        if (err != MB_WASM_OK) return err;
     }
-    mod->num_globals += count;
     return MB_WASM_OK;
 }
 
@@ -2629,7 +2633,8 @@ MbWasmErr mb_wasm_instantiate(const MbWasmModule *mod, const MbWasmHost *host,
         for (i = 0u; i < mod->num_tables; i++) {
             const MbWasmLimits *lim = &mod->tables[i].limits;
             uint32_t k;
-            if (lim->min > (uint64_t)inst->cfg.max_table_elems) {
+            if (lim->min > (uint64_t)inst->cfg.max_table_elems
+                || lim->min > SIZE_MAX / sizeof(uint32_t)) {
                 err = MB_WASM_ERR_LIMIT_EXCEEDED;
                 goto fail;
             }
@@ -2811,6 +2816,7 @@ static MbWasmErr wasi_write_ptr(MbWasmMemory *mem, bool ptr64, uint64_t addr, ui
     uint64_t width = ptr64 ? 8ULL : 4ULL;
     MbWasmErr err = mem_check_range(mem, addr, 0ULL, width, &ea);
     if (err != MB_WASM_OK) return err;
+    if (!ptr64 && val > UINT32_MAX) return MB_WASM_ERR_LIMIT_EXCEEDED;
     if (ptr64) write_le64(mem->data + ea, val);
     else       write_le32(mem->data + ea, (uint32_t)val);
     return MB_WASM_OK;
@@ -2919,7 +2925,9 @@ static MbWasmErr invoke_host_import(MbWasmInstance *inst, uint32_t func_idx,
                 }
                 for (k = 0u; k < argc; k++) {
                     const char *s = (argv && argv[k]) ? argv[k] : "";
-                    total += (uint64_t)strlen(s) + 1ULL;
+                    size_t len = strlen(s);
+                    if (len >= UINT64_MAX - total) return MB_WASM_ERR_LIMIT_EXCEEDED;
+                    total += (uint64_t)len + 1ULL;
                 }
                 err = wasi_write_ptr(mem, p64, argc_ptr, (uint64_t)argc);
                 if (err != MB_WASM_OK) return err;
@@ -2955,7 +2963,7 @@ static MbWasmErr invoke_host_import(MbWasmInstance *inst, uint32_t func_idx,
                     if (err != MB_WASM_OK) return err;
                     err = mem_check_range(mem, cur, 0ULL, (uint64_t)slen, &ea);
                     if (err != MB_WASM_OK) return err;
-                    memcpy(mem->data + ea, s, slen);
+                    memmove(mem->data + ea, s, slen);
                     cur += (uint64_t)slen;
                 }
                 results[0] = (uint64_t)MB_WASM_ESUCCESS;
@@ -2969,7 +2977,8 @@ static MbWasmErr invoke_host_import(MbWasmInstance *inst, uint32_t func_idx,
                 uint64_t iovs_len = wasi_arg_ptr(args[2], p64);
                 uint64_t out_ptr = wasi_arg_ptr(args[3], p64);
                 uint64_t total = 0ULL, k;
-                size_t iovs_ea = 0u;
+                const uint64_t max_total = p64 ? UINT64_MAX : UINT32_MAX;
+                size_t iovs_ea = 0u, out_ea = 0u;
                 MbWasmErrno eno = MB_WASM_ESUCCESS;
                 MbWasmErr err;
                 bool is_write = (bind->kind == MB_WASI_FD_WRITE);
@@ -2987,11 +2996,14 @@ static MbWasmErr invoke_host_import(MbWasmInstance *inst, uint32_t func_idx,
                 }
                 err = mem_check_range(mem, iovs_ptr, 0ULL, iovs_len * (2ULL * psz), &iovs_ea);
                 if (err != MB_WASM_OK) return err;
-                (void)iovs_ea;
+                err = mem_check_range(mem, out_ptr, 0ULL, psz, &out_ea);
+                if (err != MB_WASM_OK) return err;
 
-                for (k = 0ULL; k < iovs_len; k++) {
-                    uint64_t entry = iovs_ptr + k * (2ULL * psz);
+                for (k = 0ULL; k < iovs_len && total < max_total; k++) {
+                    uint64_t entry = iovs_ea + k * (2ULL * psz);
+                    uint64_t remaining = max_total - total;
                     uint64_t buf_addr = 0ULL, buf_len = 0ULL;
+                    size_t req_len;
                     size_t ea = 0u;
                     size_t done = 0u;
 
@@ -3003,24 +3015,25 @@ static MbWasmErr invoke_host_import(MbWasmInstance *inst, uint32_t func_idx,
                     if (err != MB_WASM_OK) return err;
 
                     if (buf_len == 0ULL) continue;
+                    req_len = (size_t)(buf_len < remaining ? buf_len : remaining);
                     if (is_write) {
                         eno = inst->host.fd_write(inst->host.ctx, fd,
-                                                  mem->data + ea, (size_t)buf_len, &done);
+                                                  mem->data + ea, req_len, &done);
                     } else {
                         eno = inst->host.fd_read(inst->host.ctx, fd,
-                                                 mem->data + ea, (size_t)buf_len, &done);
+                                                 mem->data + ea, req_len, &done);
                     }
                     if (eno != MB_WASM_ESUCCESS) {
                         results[0] = (uint64_t)eno;
                         return MB_WASM_OK;
                     }
-                    if (done > (size_t)buf_len) return MB_WASM_TRAP_HOST_ERROR;
+                    if (done > req_len) return MB_WASM_TRAP_HOST_ERROR;
                     total += (uint64_t)done;
-                    if (done < (size_t)buf_len) break;
+                    if (done < req_len) break;
                 }
 
-                err = wasi_write_ptr(mem, p64, out_ptr, total);
-                if (err != MB_WASM_OK) return err;
+                if (p64) write_le64(mem->data + out_ea, total);
+                else     write_le32(mem->data + out_ea, (uint32_t)total);
                 results[0] = (uint64_t)MB_WASM_ESUCCESS;
                 return MB_WASM_OK;
             }
@@ -3168,11 +3181,15 @@ static void code_memarg(const uint8_t *code, uint32_t *pc, const MbWasmInstance 
 } while (0)
 
 #define POP(dst) do { \
-    if (inst->val_sp <= frame->val_base) { err = MB_WASM_TRAP_VAL_STACK; goto unwind; } \
+    if (inst->val_sp <= operand_floor) { err = MB_WASM_TRAP_VAL_STACK; goto unwind; } \
     (dst) = inst->vstack[--inst->val_sp]; \
 } while (0)
 
-static MbWasmErr push_wasm_frame(MbWasmInstance *inst, uint32_t func_idx) {
+static bool stack_has_values(const MbWasmInstance *inst, uint32_t base, uint32_t count) {
+    return base <= inst->val_sp && count <= inst->val_sp - base;
+}
+
+static MbWasmErr push_wasm_frame(MbWasmInstance *inst, uint32_t func_idx, uint32_t base) {
     const MbWasmFuncDef *fn = &inst->mod->funcs[func_idx];
     const MbWasmFuncType *ft = &inst->mod->types[fn->type_idx];
     uint32_t nparams = ft->num_params;
@@ -3182,7 +3199,7 @@ static MbWasmErr push_wasm_frame(MbWasmInstance *inst, uint32_t func_idx) {
 
     if (inst->call_sp >= inst->cfg.max_call_depth) return MB_WASM_TRAP_CALL_STACK;
     if (inst->ctrl_sp >= inst->cfg.max_control_depth) return MB_WASM_TRAP_CALL_STACK;
-    if (inst->val_sp < nparams) return MB_WASM_TRAP_VAL_STACK;
+    if (!stack_has_values(inst, base, nparams)) return MB_WASM_TRAP_VAL_STACK;
     if (nlocals > inst->cfg.max_locals_stack - inst->locals_sp) return MB_WASM_TRAP_CALL_STACK;
 
     if (nparams > 0u) {
@@ -3227,8 +3244,9 @@ static MbWasmErr do_branch(MbWasmInstance *inst, uint32_t depth, uint32_t entry_
     target_idx = inst->ctrl_sp - 1u - depth;
     target = inst->ctrl[target_idx];
 
-    if (inst->val_sp < target.stack_height
-        || inst->val_sp - target.stack_height < target.arity) {
+    /* Branch values come from the active label, even for an outer target. */
+    if (!stack_has_values(inst, inst->ctrl[inst->ctrl_sp - 1u].stack_height, target.arity)
+        || !stack_has_values(inst, target.stack_height, target.arity)) {
         return MB_WASM_TRAP_VAL_STACK;
     }
     if (target.arity > 0u && inst->val_sp != target.stack_height + target.arity) {
@@ -3278,11 +3296,14 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
         inst->vstack[inst->val_sp++] = args[k];
     }
 
-    err = push_wasm_frame(inst, func_idx);
+    err = push_wasm_frame(inst, func_idx, entry_val_sp);
     if (err != MB_WASM_OK) goto unwind;
 
     for (;;) {
         MbWasmCallFrame *frame = &inst->frames[inst->call_sp - 1u];
+        /* Each label excludes its parameters from the saved stack height. */
+        const uint32_t operand_floor = inst->ctrl_sp > 0u
+            ? inst->ctrl[inst->ctrl_sp - 1u].stack_height : frame->val_base;
         const MbWasmFuncDef *fn = &inst->mod->funcs[frame->func_idx];
         const uint8_t *code = fn->code;
         uint32_t op_pc = frame->pc;
@@ -3316,7 +3337,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                     err = MB_WASM_TRAP_CALL_STACK;
                     goto unwind;
                 }
-                if (inst->val_sp < frame->val_base + ce->param_arity) {
+                if (!stack_has_values(inst, operand_floor, ce->param_arity)) {
                     err = MB_WASM_TRAP_VAL_STACK;
                     goto unwind;
                 }
@@ -3336,7 +3357,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                 uint64_t cond = 0ULL;
                 if (!ce) { err = MB_WASM_ERR_MALFORMED_CTRL; goto unwind; }
                 POP(cond);
-                if (inst->val_sp < frame->val_base + ce->param_arity) {
+                if (!stack_has_values(inst, operand_floor, ce->param_arity)) {
                     err = MB_WASM_TRAP_VAL_STACK;
                     goto unwind;
                 }
@@ -3473,7 +3494,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                     uint64_t iress[32];
                     uint64_t *ap = iargs;
                     uint64_t *rp = iress;
-                    if (inst->val_sp < frame->val_base + np) {
+                    if (!stack_has_values(inst, operand_floor, np)) {
                         err = MB_WASM_TRAP_VAL_STACK;
                         goto unwind;
                     }
@@ -3506,7 +3527,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                     }
                     if (rp != iress) free(rp);
                 } else {
-                    err = push_wasm_frame(inst, callee_idx);
+                    err = push_wasm_frame(inst, callee_idx, operand_floor);
                     if (err != MB_WASM_OK) goto unwind;
                 }
                 break;
@@ -3530,6 +3551,10 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                     err = MB_WASM_TRAP_UNINIT_ELEM;
                     goto unwind;
                 }
+                if (callee_idx >= inst->mod->num_funcs) {
+                    err = MB_WASM_TRAP_INDIRECT_TYPE;
+                    goto unwind;
+                }
                 callee = &inst->mod->funcs[callee_idx];
                 if (!func_type_eq(&inst->mod->types[callee->type_idx],
                                   &inst->mod->types[expected_tidx])) {
@@ -3544,7 +3569,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                     uint64_t iress[32];
                     uint64_t *ap = iargs;
                     uint64_t *rp = iress;
-                    if (inst->val_sp < frame->val_base + np) {
+                    if (!stack_has_values(inst, operand_floor, np)) {
                         err = MB_WASM_TRAP_VAL_STACK;
                         goto unwind;
                     }
@@ -3577,7 +3602,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                     }
                     if (rp != iress) free(rp);
                 } else {
-                    err = push_wasm_frame(inst, callee_idx);
+                    err = push_wasm_frame(inst, callee_idx, operand_floor);
                     if (err != MB_WASM_OK) goto unwind;
                 }
                 break;
@@ -3619,7 +3644,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
             }
             case 0x22u: { /* local.tee */
                 uint32_t lidx = code_u32(code, &frame->pc);
-                if (inst->val_sp <= frame->val_base) { err = MB_WASM_TRAP_VAL_STACK; goto unwind; }
+                if (inst->val_sp <= operand_floor) { err = MB_WASM_TRAP_VAL_STACK; goto unwind; }
                 inst->locals[frame->locals_base + lidx] = inst->vstack[inst->val_sp - 1u];
                 break;
             }
@@ -4346,7 +4371,8 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
                             break;
                         }
                         if (tbl->has_max && tbl->max_len < max_lim) max_lim = tbl->max_len;
-                        if (old_len > max_lim || delta > (uint64_t)(max_lim - old_len)) {
+                        if (old_len > max_lim || delta > (uint64_t)(max_lim - old_len)
+                            || old_len + delta > SIZE_MAX / sizeof(uint32_t)) {
                             PUSH(tbl->is_64 ? 0xFFFFFFFFFFFFFFFFULL : 0xFFFFFFFFULL);
                         } else {
                             uint32_t nlen = old_len + (uint32_t)delta;
@@ -4400,7 +4426,7 @@ static MbWasmErr exec_func_idx(MbWasmInstance *inst, uint32_t func_idx,
     }
 
 done:
-    if (inst->val_sp < entry_val_sp + nresults) {
+    if (!stack_has_values(inst, entry_val_sp, nresults)) {
         err = MB_WASM_TRAP_VAL_STACK;
         goto unwind;
     }
@@ -4517,7 +4543,7 @@ MbWasmErr mb_wasm_memory_read(const MbWasmInstance *inst, uint32_t mem_idx,
     if (mem_idx >= inst->num_memories) return MB_WASM_ERR_INDEX_OOB;
     err = mem_check_range(&inst->memories[mem_idx], addr, 0ULL, (uint64_t)len, &ea);
     if (err != MB_WASM_OK) return err;
-    if (len > 0u) memcpy(dst, inst->memories[mem_idx].data + ea, len);
+    if (len > 0u) memmove(dst, inst->memories[mem_idx].data + ea, len);
     return MB_WASM_OK;
 }
 
@@ -4529,7 +4555,7 @@ MbWasmErr mb_wasm_memory_write(MbWasmInstance *inst, uint32_t mem_idx,
     if (mem_idx >= inst->num_memories) return MB_WASM_ERR_INDEX_OOB;
     err = mem_check_range(&inst->memories[mem_idx], addr, 0ULL, (uint64_t)len, &ea);
     if (err != MB_WASM_OK) return err;
-    if (len > 0u) memcpy(inst->memories[mem_idx].data + ea, src, len);
+    if (len > 0u) memmove(inst->memories[mem_idx].data + ea, src, len);
     return MB_WASM_OK;
 }
 

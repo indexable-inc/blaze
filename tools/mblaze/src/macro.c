@@ -4,11 +4,13 @@
 
 #include "macro.h"
 #include "ast.h"
+#include "const_eval.h"
 #include "diag.h"
 #include "workspace.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -27,11 +29,15 @@ static void m_diag_report(FILE *err_out, const char *filename,
         char msg[MB_DIAG_MSG_CAP];
         va_list record_args;
         va_copy(record_args, args);
-        (void)vsnprintf(msg, sizeof(msg), fmt, record_args);
+        int n = vsnprintf(msg, sizeof(msg), fmt, record_args);
         va_end(record_args);
+        if (n >= 0 && (size_t)n >= sizeof(msg)) {
+            memcpy(msg + sizeof(msg) - sizeof("..."), "...", sizeof("..."));
+        }
         if (!mb_diag_record(sink, MB_DIAG_MACRO, filename,
                             span != NULL ? span->line : 0u,
-                            span != NULL ? span->col : 0u, msg) ||
+                            span != NULL ? span->col : 0u,
+                            n < 0 ? "failed to format macro diagnostic" : msg) ||
             sink->suppress_stream) {
             va_end(args);
             return;
@@ -71,9 +77,17 @@ static void tv_free(MbTokVec *v) {
     v->cap = 0u;
 }
 
+static size_t macro_grow_count(size_t count, size_t extra, size_t elem_size) {
+    if (extra > SIZE_MAX / elem_size || count > SIZE_MAX / elem_size - extra) {
+        (void)fprintf(stderr, "mblaze error: macro array size overflow\n");
+        abort();
+    }
+    return count + extra;
+}
+
 static void tv_push(MbTokVec *v, MbToken tok) {
     if (v->len == v->cap) {
-        size_t ncap = (v->cap == 0u) ? 64u : v->cap * 2u;
+        size_t ncap = macro_grow_count(v->cap, v->cap ? v->cap : 64u, sizeof(*v->items));
         MbToken *nitems = (MbToken *)realloc(v->items, ncap * sizeof(MbToken));
         if (nitems == NULL) {
             (void)fprintf(stderr, "mblaze error: out of memory in macro expander\n");
@@ -94,8 +108,7 @@ static void tv_push_slice(MbTokVec *v, const MbToken *src, size_t n) {
 }
 
 static MbToken make_syn_tok(MbTokKind kind, const char *text, MbSpan span) {
-    MbToken t;
-    memset(&t, 0, sizeof(t));
+    MbToken t = {0};
     t.kind = kind;
     t.span = span;
     t.text = mb_str_from_cstr(text);
@@ -103,8 +116,7 @@ static MbToken make_syn_tok(MbTokKind kind, const char *text, MbSpan span) {
 }
 
 static MbToken make_str_tok(MbArena *arena, MbStr s, MbSpan span) {
-    MbToken t;
-    memset(&t, 0, sizeof(t));
+    MbToken t = {0};
     t.kind = MB_TOK_STRING;
     t.span = span;
     t.text = mb_arena_copy_str(arena, s);
@@ -113,8 +125,7 @@ static MbToken make_str_tok(MbArena *arena, MbStr s, MbSpan span) {
 }
 
 static MbToken make_byte_str_tok(MbArena *arena, MbStr s, MbSpan span) {
-    MbToken t;
-    memset(&t, 0, sizeof(t));
+    MbToken t = {0};
     t.kind = MB_TOK_BYTE_STRING;
     t.span = span;
     t.text = mb_arena_copy_str(arena, s);
@@ -123,8 +134,7 @@ static MbToken make_byte_str_tok(MbArena *arena, MbStr s, MbSpan span) {
 }
 
 static MbToken make_int_tok(uint64_t val, const char *suffix, MbSpan span) {
-    MbToken t;
-    memset(&t, 0, sizeof(t));
+    MbToken t = {0};
     t.kind = MB_TOK_INT;
     t.span = span;
     t.int_val = val;
@@ -301,7 +311,7 @@ static void macro_env_add(MbMacroEnv *env, MbMacroDef def) {
         return;
     }
     if (env->count == env->cap) {
-        size_t ncap = (env->cap == 0u) ? 16u : env->cap * 2u;
+        size_t ncap = macro_grow_count(env->cap, env->cap ? env->cap : 16u, sizeof(*env->defs));
         MbMacroDef *ndefs = (MbMacroDef *)realloc(env->defs, ncap * sizeof(MbMacroDef));
         if (ndefs == NULL) {
             (void)fprintf(stderr, "mblaze error: out of memory in macro env\n");
@@ -364,26 +374,41 @@ static MbTokKind matching_close(MbTokKind k) {
 
 /* Given toks[open_idx] is '(', '[', or '{', return index of matching closer, or len on error. */
 static size_t find_matching_delim(const MbToken *toks, size_t len, size_t open_idx) {
-    MbTokKind open_k;
-    MbTokKind close_k;
-    size_t depth = 1u;
+    MbTokKind local[32];
+    MbTokKind *stack = local;
+    size_t cap = sizeof(local) / sizeof(local[0]);
+    size_t depth = 0u;
+    size_t result = len;
     size_t i;
     if (open_idx >= len || !is_open_delim(toks[open_idx].kind)) {
         return len;
     }
-    open_k = toks[open_idx].kind;
-    close_k = matching_close(open_k);
-    for (i = open_idx + 1u; i < len; i += 1u) {
-        if (toks[i].kind == open_k) {
-            depth += 1u;
-        } else if (toks[i].kind == close_k) {
-            depth -= 1u;
+    for (i = open_idx; i < len; i += 1u) {
+        MbTokKind kind = toks[i].kind;
+        if (is_open_delim(kind)) {
+            if (depth == cap) {
+                MbTokKind *grown;
+                cap = macro_grow_count(cap, cap, sizeof(*stack));
+                grown = (MbTokKind *)malloc(cap * sizeof(*stack));
+                if (grown == NULL) {
+                    (void)fprintf(stderr, "mblaze error: out of memory matching delimiters\n");
+                    abort();
+                }
+                memcpy(grown, stack, depth * sizeof(*stack));
+                if (stack != local) { free(stack); }
+                stack = grown;
+            }
+            stack[depth++] = matching_close(kind);
+        } else if (kind == MB_TOK_RPAREN || kind == MB_TOK_RBRACKET || kind == MB_TOK_RBRACE) {
+            if (stack[--depth] != kind) { break; }
             if (depth == 0u) {
-                return i;
+                result = i;
+                break;
             }
         }
     }
-    return len;
+    if (stack != local) { free(stack); }
+    return result;
 }
 
 /* -------------------------------------------------------------------------
@@ -703,7 +728,7 @@ static void bind_init(MbMacroBindings *b) {
 
 static void bind_free_cap(MbMacroCapture *c) {
     size_t i;
-    if (c->is_rep && c->reps != NULL) {
+    if (c->reps != NULL) {
         for (i = 0u; i < c->rep_count; i += 1u) {
             bind_free_cap(&c->reps[i]);
         }
@@ -734,7 +759,7 @@ static MbMacroCapture *bind_find(MbMacroBindings *b, MbStr name) {
 
 static MbMacroCapture *bind_add(MbMacroBindings *b, MbStr name) {
     if (b->count == b->cap) {
-        size_t ncap = (b->cap == 0u) ? 16u : b->cap * 2u;
+        size_t ncap = macro_grow_count(b->cap, b->cap ? b->cap : 16u, sizeof(*b->items));
         MbMacroCapture *nitems = (MbMacroCapture *)realloc(b->items, ncap * sizeof(MbMacroCapture));
         if (nitems == NULL) {
             (void)fprintf(stderr, "mblaze error: out of memory in macro bindings\n");
@@ -743,8 +768,7 @@ static MbMacroCapture *bind_add(MbMacroBindings *b, MbStr name) {
         b->items = nitems;
         b->cap = ncap;
     }
-    memset(&b->items[b->count], 0, sizeof(MbMacroCapture));
-    b->items[b->count].name = name;
+    b->items[b->count] = (MbMacroCapture){ .name = name };
     b->count += 1u;
     return &b->items[b->count - 1u];
 }
@@ -756,14 +780,15 @@ static void bind_append_rep(MbMacroBindings *b, MbStr name, MbMacroCapture elem)
         slot = bind_add(b, name);
         slot->is_rep = true;
     }
-    nreps = (MbMacroCapture *)realloc(slot->reps, (slot->rep_count + 1u) * sizeof(MbMacroCapture));
+    size_t count = macro_grow_count(slot->rep_count, 1u, sizeof(*nreps));
+    nreps = (MbMacroCapture *)realloc(slot->reps, count * sizeof(*nreps));
     if (nreps == NULL) {
         (void)fprintf(stderr, "mblaze error: out of memory in macro rep bindings\n");
         abort();
     }
     slot->reps = nreps;
     slot->reps[slot->rep_count] = elem;
-    slot->rep_count += 1u;
+    slot->rep_count = count;
 }
 
 static bool tok_eq_literal(const MbToken *a, const MbToken *b) {
@@ -1314,8 +1339,7 @@ static bool substitute_tmpl(
                 /* `$crate` (or `$ crate`) -> defining extern crate when expanded across crates,
                  * or `crate` when expanded within the same/root crate. */
                 if (def_crate.len > 0u && !mb_str_eq(def_crate, current_crate)) {
-                    MbToken ct;
-                    memset(&ct, 0, sizeof(ct));
+                    MbToken ct = {0};
                     ct.kind = MB_TOK_IDENT;
                     ct.span = tmpl[i + 1u].span;
                     ct.text = def_crate;
@@ -1455,11 +1479,12 @@ static size_t parse_macro_rules_def(
         arm.tmpl = toks + tmpl_open + 1u;
         arm.tmpl_len = tmpl_close - (tmpl_open + 1u);
         if (arm_count == arm_cap) {
-            size_t ncap = (arm_cap == 0u) ? 4u : arm_cap * 2u;
+            size_t ncap = macro_grow_count(arm_cap, arm_cap ? arm_cap : 4u, sizeof(*arms));
             MbMacroArm *narms = (MbMacroArm *)realloc(arms, ncap * sizeof(MbMacroArm));
             if (narms == NULL) {
                 free(arms);
-                return len;
+                (void)fprintf(stderr, "mblaze error: out of memory in macro arms\n");
+                abort();
             }
             arms = narms;
             arm_cap = ncap;
@@ -1618,6 +1643,10 @@ static bool expand_format_args(
     for (j = count - 1u; j > 0u; --j) {
         size_t first = starts[j];
         if (ends[j] - first >= 3u && args[first + 1u].kind == MB_TOK_EQ) {
+            if (args[first].text.ptr == NULL) {
+                m_diag_report(err_out, filename, &span, "missing format argument name");
+                return false;
+            }
             size_t bucket = format_name_bucket(args[first].text, count);
             if (named == NULL) {
                 named = mb_arena_alloc_array(arena, count, sizeof(*named), 8u);
@@ -1628,6 +1657,10 @@ static bool expand_format_args(
         }
     }
     format = args[0].str_val;
+    if (format.len != 0u && format.ptr == NULL) {
+        m_diag_report(err_out, filename, &span, "missing format literal data");
+        return false;
+    }
     tv_init(&pieces);
     tv_init(&captured);
     mb_strbuf_init(&literal);
@@ -1714,6 +1747,7 @@ static bool expand_format_args(
                     tv_push(&captured, ident);
                 }
             }
+            if ((uint64_t)(index - 1u) > (UINT64_MAX >> MB_FMT_SPEC_BITS)) { goto done; }
             if (index < count) { used[index] = true; }
             tv_push(&pieces, make_syn_tok(MB_TOK_COMMA, ",", span));
             tv_push(&pieces, make_str_tok(arena, mb_strbuf_as_str(&literal), span));
@@ -2077,17 +2111,36 @@ static bool expand_builtin_macro(
         }
         mb_strbuf_init(&sb);
         for (k = 0u; k < exp_args.len; k += 1u) {
-            MbTokKind tk = exp_args.items[k].kind;
+            const MbToken *arg = &exp_args.items[k];
+            MbTokKind tk = arg->kind;
             if (tk == MB_TOK_COMMA) {
                 continue;
             }
-            if (tk == MB_TOK_STRING) {
-                mb_strbuf_push_str(&sb, exp_args.items[k].str_val);
-            } else if (tk == MB_TOK_CHAR) {
-                mb_strbuf_push_char(&sb, (char)(uint8_t)exp_args.items[k].int_val);
-            } else if (tk == MB_TOK_INT || tk == MB_TOK_FLOAT ||
-                       tk == MB_TOK_KW_TRUE || tk == MB_TOK_KW_FALSE) {
-                mb_strbuf_push_str(&sb, exp_args.items[k].text);
+            if (tk == MB_TOK_STRING || tk == MB_TOK_CHAR) {
+                mb_strbuf_push_str(&sb, arg->str_val);
+            } else if (tk == MB_TOK_MINUS && k + 1u < exp_args.len &&
+                       (exp_args.items[k + 1u].kind == MB_TOK_INT ||
+                        exp_args.items[k + 1u].kind == MB_TOK_FLOAT)) {
+                mb_strbuf_push_char(&sb, '-');
+            } else if (tk == MB_TOK_INT) {
+                if (arg->text.len >= 2u && arg->text.ptr[0] == 'b' && arg->text.ptr[1] == '\'') {
+                    m_diag_report(err_out, filename, &arg->span, "byte character in concat!");
+                    mb_strbuf_free(&sb);
+                    tv_free(&exp_args);
+                    return false;
+                }
+                /* Includes line! and column!, whose text is a placeholder. */
+                MbConstVal value = mb_cval_u128(mb_u128_make(arg->int_val_hi, arg->int_val));
+                mb_cval_format_into(&sb, &value);
+            } else if (tk == MB_TOK_FLOAT) {
+                /* Keep the original exponent case and trailing dot. */
+                size_t end = arg->text.len;
+                if (arg->int_suffix.len <= end) { end -= arg->int_suffix.len; }
+                for (size_t j = 0u; j < end; ++j) {
+                    if (arg->text.ptr[j] != '_') { mb_strbuf_push_char(&sb, arg->text.ptr[j]); }
+                }
+            } else if (tk == MB_TOK_KW_TRUE || tk == MB_TOK_KW_FALSE) {
+                mb_strbuf_push_str(&sb, arg->text);
             }
         }
         tv_push(out, make_str_tok(arena, mb_strbuf_as_str(&sb), span));
@@ -2123,6 +2176,10 @@ static bool expand_builtin_macro(
         }
         value = exp_args.items[0].str_val;
         tv_free(&exp_args);
+        if (value.len != 0u && value.ptr == NULL) {
+            m_diag_report(err_out, filename, &span, "missing string literal data");
+            return false;
+        }
         if (mb_str_eq_cstr(name, "compile_error")) {
             size_t n = value.len < MB_DIAG_MSG_CAP ? value.len : MB_DIAG_MSG_CAP;
             m_diag_report(err_out, filename, &span, "compile_error!: %.*s",
@@ -2463,12 +2520,13 @@ static bool expand_tokens_rec(
                 MbStr mname = toks[last_ident].text;
                 size_t open_idx = last_ident + 2u;
                 size_t close_idx = find_matching_delim(toks, len, open_idx);
-                if (close_idx == len && mb_str_eq_cstr(mname, "format_args")) {
+                if (close_idx == len) {
+                    int name_prec = (int)(mname.len > MB_DIAG_MSG_CAP ? MB_DIAG_MSG_CAP : mname.len);
                     m_diag_report(err_out, filename, &toks[open_idx].span,
-                                  "unclosed delimiter in format_args!");
+                                  "unclosed or mismatched delimiter in %.*s!",
+                                  name_prec, mname.ptr != NULL ? mname.ptr : "");
                     return false;
-                }
-                if (close_idx < len) {
+                } else {
                     /* Leave [std::|core::]println! / print! intact (stripping path prefix) for the parser */
                     if (mb_str_eq_cstr(mname, "println") || mb_str_eq_cstr(mname, "print")) {
                         tv_push(out, toks[last_ident]);
@@ -2570,9 +2628,13 @@ static bool expand_tokens_rec(
                                 bind_free(&binds);
                             }
                             if (!matched) {
+                                /* A negative precision would read past the token slice.
+                                 * Leave room for the rest of the diagnostic as well. */
+                                size_t n = mname.len > INT_MAX - MB_DIAG_MSG_CAP ? MB_DIAG_MSG_CAP : mname.len;
                                 m_diag_report(err_out, filename, &toks[i].span,
-                                              "no rule matched invocation of '%.*s!'",
-                                              (int)mname.len, mname.ptr);
+                                              "no rule matched invocation of '%.*s%s!'",
+                                              (int)n, n == 0u ? "" : mname.ptr,
+                                              n < mname.len ? "..." : "");
                                 return false;
                             }
                             i = close_idx + 1u;
@@ -2607,7 +2669,8 @@ static bool macro_load_file(MbArena *arena, const char *path, char **out_buf, si
         return false;
     }
     sz = ftell(f);
-    if (sz < 0L || (uintmax_t)sz >= (uintmax_t)PTRDIFF_MAX || fseek(f, 0L, SEEK_SET) != 0) {
+    if (sz < 0L || (uintmax_t)sz >= (uintmax_t)PTRDIFF_MAX ||
+        (uintmax_t)sz >= (uintmax_t)SIZE_MAX || fseek(f, 0L, SEEK_SET) != 0) {
         (void)fclose(f);
         return false;
     }
@@ -2679,6 +2742,7 @@ static void prescan_macro_aliases(const MbTokenList *in, MbMacroEnv *env) {
 }
 
 bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
+    if (toks == NULL || pos_io == NULL) { return false; }
     return eval_cfg(toks, len, pos_io, mb_target_cfg_host().target_arch);
 }
 
@@ -2690,7 +2754,7 @@ void mb_prescan_macros(
 ) {
     size_t i = 0u;
     MbDiagSink *diag;
-    if (arena == NULL || in == NULL || env == NULL) {
+    if (arena == NULL || in == NULL || in->items == NULL || env == NULL) {
         return;
     }
     /* A prescan may see syntax in a cfg-disabled item. Expansion reports real errors. */
@@ -2746,6 +2810,7 @@ static void prescan_mod_child(
     }
     if (custom_path.len > 0u) {
         MbStrBuf psb;
+        if (custom_path.ptr == NULL || memchr(custom_path.ptr, '\0', custom_path.len) != NULL) { return; }
         resolve_rel_path(parent_file, custom_path, &psb);
         if (psb.data != NULL && macro_load_file(arena, psb.data, &src, &src_len)) {
             loaded_path = mb_arena_strdup(arena, mb_strbuf_as_str(&psb));
@@ -2827,7 +2892,7 @@ void mb_prescan_mod_tree(
     bool skip_next_mod = false;
     MbStr custom_mod_path = mb_str_empty();
 
-    if (arena == NULL || in == NULL || env == NULL || depth > 16u) {
+    if (arena == NULL || in == NULL || in->items == NULL || env == NULL || depth > 16u) {
         return;
     }
     mb_prescan_macros(arena, filename, in, env);
@@ -2897,14 +2962,14 @@ bool mb_expand_macros(
 ) {
     MbTokVec tv;
     size_t content_len;
-    MbToken eof_tok;
+    MbToken eof_tok = {0};
 
-    if (arena == NULL || in == NULL || out == NULL || env == NULL) {
+    if (arena == NULL || in == NULL || out == NULL || env == NULL ||
+        (in->len != 0u && in->items == NULL)) {
         return false;
     }
     content_len = in->len;
     env->target_arch = module_arch(in);
-    memset(&eof_tok, 0, sizeof(eof_tok));
     eof_tok.kind = MB_TOK_EOF;
     if (content_len > 0u && in->items[content_len - 1u].kind == MB_TOK_EOF) {
         eof_tok = in->items[content_len - 1u];
