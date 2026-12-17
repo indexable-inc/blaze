@@ -4541,141 +4541,398 @@ impl<
     pub const fn caller(&self) -> ActorId {
         self.caller
     }
+
+    fn caller_ref<M>(&self) -> ActorRef<M> {
+        ActorRef::new(self.caller.program_id, self.caller.instance_id)
+    }
 }
 
-// The handler owns the delivery protocol. Each request specifies only its
-// extra generics, envelope conversion, error type and runtime operation.
-macro_rules! sim_handler {
-    ([$($params:tt)*] $req:ty $(where E: $bound:path)? => $err:ty,
-        |$this:ident, $request:ident| $answer:expr) => {
-        impl<
-            'rt,
-            $($params)*,
-            const MAX_ACTORS: usize,
-            const MAILBOX_CAP: usize,
-            const MAX_CONNS: usize,
-            const BUF_CAP: usize,
-        > Handler<$req> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
-        $(where E: $bound)?
-        {
-            type Error = $err;
+// Keep this trait unnameable downstream while allowing its Error projection in
+// the public Handler impl. Only the scratch borrow is tied to 'ctx. Requests
+// that lend their own buffers retain their original lifetimes in Answer.
+mod sim_dispatch {
+    use super::{Request, SimActorContext};
 
-            fn perform<#[blaze::linear] Out>(
-                &mut $this,
-                #[blaze::consumes] $request: $req,
-                #[blaze::consumes] deliver: impl FnOnce(Perform<<$req as Request>::Answer<'_>>) -> Out,
-            ) -> Result<Out, Self::Error> {
-                let answer = $answer;
-                Ok(deliver(Perform::Answered(answer)))
-            }
-        }
-    };
+    pub trait SimRequest<
+        E,
+        const MAX_ACTORS: usize,
+        const MAILBOX_CAP: usize,
+        const MAX_CONNS: usize,
+        const BUF_CAP: usize,
+    >: Request {
+        type Error;
+
+        #[blaze::consumes]
+        fn execute<'ctx>(
+            self,
+            ctx: &'ctx mut SimActorContext<'_, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
+        ) -> Result<Self::Answer<'ctx>, Self::Error>;
+    }
 }
 
-sim_handler!([E, M] SpawnReq<M> where E: From<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_spawn(request));
-
-sim_handler!([E, M] SendReq<M> where E: From<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_send(request));
-
-sim_handler!([E, M] RecvReq<M> where E: TryInto<M> => core::convert::Infallible,
-    |self, request| {
-        request.consume();
-        self.runtime.exec_recv_by_id::<M>(self.caller)
-    });
-
-sim_handler!([E, const PORT: u16] AcceptReq<PORT> => core::convert::Infallible,
-    |self, request| self.runtime.exec_accept(self.caller, request));
-
-sim_handler!([E, M] RebindConnReq<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_rebind(self.caller, request));
-
-sim_handler!([E] TcpRecvReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_tcp_recv(self.caller, request, &mut self.recv_scratch));
-
-sim_handler!(['a, E] TcpSendReq<'a> => core::convert::Infallible,
-    |self, request| self.runtime.exec_tcp_send(self.caller, request));
-
-sim_handler!([E] TcpCloseReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_tcp_close(self.caller, request));
-
-sim_handler!([E, M] RecvNeed<M> where E: TryInto<M> => ActorError,
-    |self, request| {
-        request.consume();
-        self.runtime.exec_recv_by_id::<M>(self.caller)?
-    });
-
-sim_handler!([E, M] TryRecvReq<M> where E: TryInto<M> => ActorError,
-    |self, request| {
-        request.consume();
-        match self.runtime.exec_recv_by_id::<M>(self.caller) {
-            Ok(msg) => Some(msg),
-            Err(ActorError::MailboxEmpty { .. }) => None,
-            Err(err) => return Err(err),
-        }
-    });
-
-sim_handler!([E] WaitAny2Req => WaitError,
-    |self, request| self.runtime.exec_wait_any2(self.caller, request)?);
-
-sim_handler!([E] WaitAny3Req => WaitError,
-    |self, request| self.runtime.exec_wait_any3(self.caller, request)?);
-
-sim_handler!([E] TimerTickReq => WaitError,
-    |self, request| self.runtime.exec_timer_tick(self.caller, request)?);
-
-sim_handler!([E] HotSafepoint => ActorError,
-    |self, request| self.runtime.exec_hot_safepoint(self.caller, request)?);
-
-sim_handler!(['a, E, M, const CAP: usize] DrainBatchReq<'a, M, CAP> where E: TryInto<M> => ActorError,
-    |self, request| self.runtime.exec_drain_batch(self.caller, request)?);
-
-sim_handler!(['a, E, const CAP: usize] DrainTimersReq<'a, CAP> => ActorError,
-    |self, request| self.runtime.exec_drain_timers(self.caller, request)?);
+use sim_dispatch::SimRequest;
 
 impl<
     'rt,
-    'ev,
-    'tm,
     E,
-    M,
-    const EV_CAP: usize,
-    const TM_CAP: usize,
+    R,
     const MAX_ACTORS: usize,
     const MAILBOX_CAP: usize,
     const MAX_CONNS: usize,
     const BUF_CAP: usize,
-> Handler<WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>>
-    for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
+> Handler<R> for SimActorContext<'rt, E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>
 where
-    E: TryInto<M>,
+    R: SimRequest<E, MAX_ACTORS, MAILBOX_CAP, MAX_CONNS, BUF_CAP>,
 {
-    type Error = WaitError;
+    type Error = R::Error;
 
     fn perform<#[blaze::linear] Out>(
         &mut self,
-        #[blaze::consumes] request: WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>,
-        #[blaze::consumes] deliver: impl FnOnce(Perform<BatchWake<'ev, 'tm, M>>) -> Out,
+        #[blaze::consumes] request: R,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<R::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let wake = self.runtime.exec_wait_batch(self.caller, request)?;
-        Ok(deliver(Perform::Answered(wake)))
+        let answer = request.execute(self)?;
+        Ok(deliver(Perform::Answered(answer)))
     }
 }
 
-sim_handler!(['a, E, M, const CAP: usize] OutboxBatchReq<'a, M, CAP> where E: From<M> => core::convert::Infallible,
-    |self, request| self.runtime.exec_send_batch(request));
+impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for SpawnReq<M>
+{
+    type Error = core::convert::Infallible;
 
-sim_handler!([E] StopReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_stop(request));
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_spawn(self))
+    }
+}
 
-sim_handler!([E] KillReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_kill(request));
+impl<E: From<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for SendReq<M>
+{
+    type Error = core::convert::Infallible;
 
-sim_handler!([E] HibernateReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_hibernate(request));
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_send(self))
+    }
+}
 
-sim_handler!([E] MonitorReq => core::convert::Infallible,
-    |self, request| self.runtime.exec_monitor(self.caller, request));
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for RecvReq<M>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        let caller = ctx.caller_ref();
+        Ok(ctx.runtime.exec_recv(caller, self))
+    }
+}
+
+impl<E, const PORT: u16, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for AcceptReq<PORT>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_accept(ctx.caller, self))
+    }
+}
+
+impl<E, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for RebindConnReq<M>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_rebind(ctx.caller, self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TcpRecvReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_tcp_recv(ctx.caller, self, &mut ctx.recv_scratch))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TcpSendReq<'_>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_tcp_send(ctx.caller, self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TcpCloseReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_tcp_close(ctx.caller, self))
+    }
+}
+
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for RecvNeed<M>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        let caller = ctx.caller_ref();
+        ctx.runtime.exec_recv_need(caller, self)
+    }
+}
+
+impl<E: TryInto<M>, M, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TryRecvReq<M>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        let caller = ctx.caller_ref();
+        ctx.runtime.exec_try_recv(caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for WaitAny2Req
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_wait_any2(ctx.caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for WaitAny3Req
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_wait_any3(ctx.caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for TimerTickReq
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_timer_tick(ctx.caller, self)
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for HotSafepoint
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_hot_safepoint(ctx.caller, self)
+    }
+}
+
+impl<
+    E: TryInto<M>,
+    M,
+    const CAP: usize,
+    const A: usize,
+    const Q: usize,
+    const C: usize,
+    const B: usize,
+>
+    SimRequest<E, A, Q, C, B> for DrainBatchReq<'_, M, CAP>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_drain_batch(ctx.caller, self)
+    }
+}
+
+impl<E, const CAP: usize, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for DrainTimersReq<'_, CAP>
+{
+    type Error = ActorError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_drain_timers(ctx.caller, self)
+    }
+}
+
+impl<
+    'ev,
+    'tm,
+    E: TryInto<M>,
+    M,
+    const EV_CAP: usize,
+    const TM_CAP: usize,
+    const A: usize,
+    const Q: usize,
+    const C: usize,
+    const B: usize,
+>
+    SimRequest<E, A, Q, C, B> for WaitBatchReq<'ev, 'tm, M, EV_CAP, TM_CAP>
+{
+    type Error = WaitError;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        ctx.runtime.exec_wait_batch(ctx.caller, self)
+    }
+}
+
+impl<
+    E: From<M>,
+    M,
+    const CAP: usize,
+    const A: usize,
+    const Q: usize,
+    const C: usize,
+    const B: usize,
+>
+    SimRequest<E, A, Q, C, B> for OutboxBatchReq<'_, M, CAP>
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_send_batch(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for StopReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_stop(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for KillReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_kill(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for HibernateReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_hibernate(self))
+    }
+}
+
+impl<E, const A: usize, const Q: usize, const C: usize, const B: usize>
+    SimRequest<E, A, Q, C, B> for MonitorReq
+{
+    type Error = core::convert::Infallible;
+
+    #[blaze::consumes]
+    fn execute<'ctx>(
+        self,
+        ctx: &'ctx mut SimActorContext<'_, E, A, Q, C, B>,
+    ) -> Result<Self::Answer<'ctx>, Self::Error> {
+        Ok(ctx.runtime.exec_monitor(ctx.caller, self))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 5b. Lexical Structured Concurrency for Actors (`ActorScope`, `actors::scope`)

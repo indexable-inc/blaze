@@ -525,6 +525,25 @@
         "crates/blaze-std/src/tests/narrows.rs",
         "crates/blaze-std/src/vfs.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H507",
+      "severity": "P1",
+      "summary": "Moved bstd::soa::Soa<T> to one physical SoaSlab and removed the last three internal macro_rules! definitions. Preserved all 16 exported macros and 47 layout constants.",
+      "mechanism": "SoaLayout validates field ranges and derives the slab descriptors at compile time. SoaRow supplies the schema. Typed witnesses expose contiguous columns and packed bool words. Fallible insertion preserves ownership on allocation failure, and drop guards retire rows before releasing the slab. Added tests for physical layout, bit packing, zero-sized fields, teardown and allocation failure. Static review only.",
+      "files": [
+        "crates/blaze-std/src/actors.rs",
+        "crates/blaze-std/src/archive.rs",
+        "crates/blaze-std/src/lib.rs",
+        "crates/blaze-std/src/logical_table.rs",
+        "crates/blaze-std/src/own/shared.rs",
+        "crates/blaze-std/src/soa_reflect.rs",
+        "crates/blaze-std/src/soa_reflect/extended.rs",
+        "crates/blaze-std/src/soa_reflect/schema.rs",
+        "crates/blaze-std/src/soa_reflect/slab.rs",
+        "crates/blaze-std/src/tests/forms.rs"
+      ]
     }
   ],
   "open": [
@@ -544,7 +563,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. MetalGpuBackend migrated to scoped callbacks in #4025. H305 retired the ID-based GPU hooks after the remaining blaze-silicon tests migrated. Pack 2 extends the H272 safety module and exposes sorted_entries through map as well. H175 keeps saturation in telemetry/report.rs and buffer validation in the block and frame modules. H210 closed the remaining Stage-0 method and let-chain traps and hardened ARM64 task/deque and task/idle ordering and EINTR/mapped_file I/O. H429 kept one unused_unsafe allowance in cpu.rs because Blaze and rustc differ on NEON calls. Stored Vec signatures remain tied to CBOR writers, external consumers or shared allocators. H451 keeps FieldLens in keyof for logical_table and soa_reflect. The private view module defines the exported packed_flags macros. Stored vectors remain where growth needs Blaze syntax in plain Rust, teardown requires a stored allocator or data crosses an allocator-specific API."
+    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. MetalGpuBackend migrated to scoped callbacks in #4025. H305 retired the ID-based GPU hooks after the remaining blaze-silicon tests migrated. Pack 2 extends the H272 safety module and exposes sorted_entries through map as well. H175 keeps saturation in telemetry/report.rs and buffer validation in the block and frame modules. H210 closed the remaining Stage-0 method and let-chain traps and hardened ARM64 task/deque and task/idle ordering and EINTR/mapped_file I/O. H429 kept one unused_unsafe allowance in cpu.rs because Blaze and rustc differ on NEON calls. Stored Vec signatures remain tied to CBOR writers, external consumers or shared allocators. FieldLens remains in keyof for logical_table. H507 uses typed column witnesses in soa_reflect and delegates slab allocation and layout to blaze-own. The private view module defines the exported packed_flags macros. Stored vectors remain where growth needs Blaze syntax in plain Rust, teardown requires a stored allocator or data crosses an allocator-specific API."
   },
   "conclusions": [
     "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
@@ -572,11 +591,11 @@
     "H372 removed one redundant union_ty allow and narrowed record_ty lint coverage. Four allow attributes remain. cpu accommodates different NEON unsafe requirements across compilers. union_ty generates optional methods that callers can leave unused. record_ty uses caller field names as type parameters, emits optional setters and imports parent names only some expansions reference.",
     "H429 retained 16 macro exports. test::assert_eq, test::assert_ne and test::text alias __bstd_test_assert_eq, __bstd_test_assert_ne and __bstd_test_text. path and var validate literals. main expands through launch_body and __grant_spellings. test expands through __test_setup and __test_body. Both use __made. packed_flags invokes __packed_flags_auto_consts, __packed_flags_methods and __packed_flags_ops. The three distinct dependency macros are mem::format_in (also in the edition prelude), id::id and newtype::newtype. The latter two are emitted by blaze-bstd-convert/src/sm_compiler/scaffold.rs. Both comptime paths to blaze_own::enum_from were removed.",
     "H451 retained the NEON unused_unsafe allowance because Blaze requires unsafe on target-feature calls and rustc can diagnose those blocks as redundant. The remaining numeric test casts are pointer-address and macOS proc_pidinfo conversions. The hidden packed_flags, grant and test expansion helpers have live callers.",
-    "H488 retains define_le_int for eight nominal wire integers and their const codecs, shared for the Arc/Rc linear ownership and allocator contracts, and sim_handler for 21 request-specific linear Handler implementations.",
     "H488 static review replaced five discarded map_err bindings in CIDR parsing, cache field encoding and HTTP authority validation. The public error variants are unchanged.",
     "CheckedLeb128 has 64-bit readers. Relocations allow padding and the new shortest readers require canonical input. SafeRelPath is lexical. SafeUrl::as_str preserves transport spelling, including credentials. Local site references allow interior spaces.",
     "Unix atomic publication already guards exclusive temporary files through unwind and syncs the parent after rename. Windows IOCP still needs stable parents and can leave a temporary file on panic in blaze-core.",
     "H488 added macro-free const constructors SafeRelPath::const_parse (+ Path::from_safe) and EnvVar::const_new (+ EnvVar::to_var_name). Remaining external callers preventing deletion of path! and var! in this crate-scoped pass: path! in blaze-proc-macro/src/record.rs, blaze-ctx/src/bin/blaze-ctx.rs, blaze-cli/src/pkg_selector.rs, and blaze-consteval/examples/census.rs; var! in harness-ghostty-config/src/{driver,lib}.rs and blaze-bstd-convert/src/{rewrite/rules,tests}.rs.",
-    "bstd::soa::Soa<T> physical single-slab columnar storage unification (replacing rows: CapVec<T> AoS backing, removing Index/as_slice AoS projections, making push fallible try_push, and auditing external callers) is queued as a dedicated follow-up lane."
+    "H507 replaced define_le_int with Le<T, N> and eight primitive aliases, expanded Shared and LocalShared explicitly, and routed all 22 simulator requests through SimRequest and one Handler implementation. Only the 16 exported macros remain.",
+    "H507 replaced the row vector in bstd::soa::Soa<T> with blaze_own::cap::SoaSlab. Schemas with bool columns use 64-row blocks. Each bool column occupies one u64 per block, dense slices stay contiguous across blocks and zero-sized columns consume no bytes. Callers use try_push, typed column views and copied rows."
   ]
 }

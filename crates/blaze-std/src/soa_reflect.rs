@@ -1,50 +1,56 @@
-//! Comptime-reflected Structure-of-Arrays ([`Soa<T>`]) over **any plain `struct T`** without
-//! requiring `#[repr(soa)]` on `T` itself (`bstd::soa::Soa`).
-//!
-//! # Layout Separation (2040 Contract)
-//! - Plain domain structs stay plain (`struct Particle { pub x: f32, pub y: f32, pub active: bool }`):
-//!   no `#[repr(soa)]` annotation, no proc-macro derive, and no tuple-rewriting boilerplate.
-//! - **`#[repr(wire)]` / `#[repr(C)]`** are reserved strictly for external wire, disk, and FFI
-//!   boundaries.
-//! - Use [`crate::cap::Table<T>`] when `blaze-whole-opt` should choose AoS, SoA, hybrid hot/cold,
-//!   or bit-packed columns per usage site from PGO telemetry.
-//! - Use [`Soa<T>`] (this module) when an author wants to **explicitly force** Structure-of-Arrays
-//!   columnar layout for any plain `struct T` (with `bool` columns bit-packed via comptime
-//!   `fields_of::<T>()` / `inline for` reflection).
-//! - Use [`crate::cap::Vec<T>`] when an author wants to **explicitly force** contiguous AoS.
-//!
-//! Zero stored allocators (`size_of::<Soa<T>>() == 3 * size_of::<usize>()`), `#![no_std]`,
-//! `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, explicit `using alloc: Alloc<'_>`, and full
-//! [`DropWith`] teardown (`Alloc`, `Bump`, `Arena`).
+//! Single-slab columns for plain structs with a verified [`SoaRow`] layout.
+//! Dense fields form contiguous slices. Boolean fields use one bit per row.
+//! Only the optional reflection plan owns a descriptor buffer.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![blaze::sans_io]
 
 #[cfg(blaze)]
 mod extended;
+mod schema;
+#[expect(unsafe_code, reason = "SoaRow describes field moves and typed borrows over the raw SoaSlab")]
+mod slab;
 
 #[cfg(blaze)]
-pub use extended::{for_each_reflected_field, reflect_fields, soa_column_plan};
+pub use extended::{for_each_reflected_field, reflect_fields, soa_column_plan, verify_soa_row_schema};
+pub use schema::{SOA_BIT_BLOCK, SoaFieldMeta, SoaLayout, SoaSchema};
+pub use slab::SoaRow;
 
+use core::any::TypeId;
 use core::fmt;
-use core::mem::{self, size_of};
-use core::ops::{Index, IndexMut};
+use core::marker::PhantomData;
+use core::mem::{align_of, size_of};
 
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{SoaSlab, Vec as CapVec};
+use blaze_own::soa::Field;
 use blaze_own::{Alloc, AllocFailure, Arena, Bump, DropWith};
 
-use crate::keyof::FieldLens;
-use crate::logical_table::{
-    FieldProj, FieldProjMut, LensProj, LensProjMut, RowId, RowIdIter, TablePushError,
-};
+use crate::logical_table::{RowId, RowIdIter, TablePushError};
 use crate::reflect::{FieldDesc, TypeTag, type_schema_hash};
 
-/// Error returned by [`Soa::try_push`] preserving ownership of `#[blaze::linear]` rows.
+/// Error returned by [`Soa::try_push`] preserving ownership of the row.
 pub type SoaPushError<T> = TablePushError<T>;
 
-// ---------------------------------------------------------------------------
-// 1. Comptime-Reflected Column Layout Plan (zero `#[repr(soa)]` on `T`)
-// ---------------------------------------------------------------------------
+/// Owns the fields of exactly `len` rows. In packed mode each slab unit
+/// represents a block of 64 rows, including the final partially filled block.
+///
+/// Keep the original allocator alive and use it for all growth and release.
+/// Tear down explicitly with [`Soa::free`] or [`DropWith`]. In a bump allocator,
+/// [`Soa::drop_in_bump`] drops the rows and leaves slab reclamation to the bump.
+///
+/// [`RowId`] identifies a position. Swap removal moves the last row into the
+/// removed position, and later pushes can reuse positions vacated by shrinking.
+#[blaze::linear]
+#[must_use]
+pub struct Soa<T: SoaRow> {
+    slab: SoaSlab,
+    len: u32,
+    _row: PhantomData<T>,
+}
+
+const fn units_for(rows: usize, packed: bool) -> usize {
+    if packed && rows != 0 { (rows - 1) / SOA_BIT_BLOCK + 1 } else { rows }
+}
 
 /// Physical column storage strategy derived from a reflected [`FieldDesc`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +63,38 @@ pub enum SoaColumnStorage {
     Dense { elem_size: usize, elem_align: usize },
 }
 
+impl SoaColumnStorage {
+    const fn classify(size: usize, align: usize, tag: TypeTag) -> Self {
+        if size == 0 {
+            Self::ZeroSized
+        } else if matches!(tag, TypeTag::Bool) && size == 1 && align == 1 {
+            Self::BitPacked1
+        } else {
+            Self::Dense { elem_size: size, elem_align: align }
+        }
+    }
+
+    const fn physical_align(self) -> usize {
+        match self {
+            Self::ZeroSized => 1,
+            Self::BitPacked1 => align_of::<u64>(),
+            Self::Dense { elem_align, .. } => elem_align,
+        }
+    }
+
+    const fn slab_field(self, source_align: usize, packed: bool) -> Option<Field> {
+        match self {
+            Self::ZeroSized => Some(Field::new(0, source_align)),
+            Self::BitPacked1 => Some(Field::of::<u64>()),
+            Self::Dense { elem_size, elem_align } => {
+                let width = if packed { SOA_BIT_BLOCK } else { 1 };
+                let Some(stride) = elem_size.checked_mul(width) else { return None };
+                Some(Field::new(stride, elem_align))
+            }
+        }
+    }
+}
+
 /// One planned physical column inside a comptime-reflected [`Soa<T>`] slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SoaColumnDesc {
@@ -66,7 +104,7 @@ pub struct SoaColumnDesc {
     pub field_index: usize,
     /// Physical storage strategy chosen for this column.
     pub storage: SoaColumnStorage,
-    /// Alignment requirement in bytes (`1` for bit-packed/ZST columns).
+    /// Slab alignment, including the original alignment for a zero-sized field.
     pub align: usize,
 }
 
@@ -111,6 +149,34 @@ impl SoaColumnPlan {
     #[must_use]
     pub const fn max_align(&self) -> usize {
         self.max_align
+    }
+
+    /// Allocation size at a logical capacity, rounded up to whole bit blocks when needed.
+    pub fn slab_bytes_for(&self, cap: usize) -> Option<usize> {
+        let packed = self.bit_columns != 0;
+        let stride = self.columns().iter().try_fold(0usize, |sum, col| {
+            let field = col.storage.slab_field(col.align, packed)?;
+            blaze_own::soa::checked_row_size(&[field])?.checked_add(sum)
+        })?;
+        if stride == 0 || cap == 0 { return Some(0) }
+        // The sorted columns already form a packed byte sequence. Carry slab
+        // alignment separately because the stride can be odd even for aligned slabs.
+        let packed_fields = [Field::new(0, self.max_align), Field::new(stride, 1)];
+        blaze_own::soa::slab_layout(&packed_fields, units_for(cap, packed)).map(|layout| layout.size())
+    }
+
+    /// Byte offset by declaration index. The plan is already in slab order.
+    pub fn column_offset_in_slab(&self, field_index: usize, cap: usize) -> Option<usize> {
+        self.slab_bytes_for(cap)?;
+        let packed = self.bit_columns != 0;
+        let mut prefix = 0usize;
+        for col in self.columns() {
+            if col.field_index == field_index {
+                return prefix.checked_mul(units_for(cap, packed));
+            }
+            prefix = prefix.checked_add(col.storage.slab_field(col.align, packed)?.size)?;
+        }
+        None
     }
 
     /// Deallocates the column plan's backing buffer through `using alloc`.
@@ -159,15 +225,17 @@ pub fn plan_soa_columns(
     let mut max_align = 1usize;
 
     for f in fields {
-        let (storage, align) = if f.size == 0 {
-            (SoaColumnStorage::ZeroSized, 1)
-        } else if f.type_tag == TypeTag::Bool {
-            bit_columns += 1;
-            (SoaColumnStorage::BitPacked1, size_of::<u64>())
-        } else {
-            dense_row_bytes = dense_row_bytes.saturating_add(f.size);
-            let a = if f.align == 0 { 1 } else { f.align };
-            (SoaColumnStorage::Dense { elem_size: f.size, elem_align: a }, a)
+        let storage = SoaColumnStorage::classify(f.size, f.align, f.type_tag);
+        let align = match storage {
+            SoaColumnStorage::ZeroSized => f.align,
+            SoaColumnStorage::BitPacked1 => {
+                bit_columns += 1;
+                storage.physical_align()
+            }
+            SoaColumnStorage::Dense { elem_size, elem_align } => {
+                dense_row_bytes = dense_row_bytes.saturating_add(elem_size);
+                elem_align
+            }
         };
         if align > max_align {
             max_align = align;
@@ -191,347 +259,164 @@ pub fn plan_soa_columns(
     Ok(SoaColumnPlan { columns, dense_row_bytes, bit_columns, max_align })
 }
 
-// ---------------------------------------------------------------------------
-// 2. Comptime-Reflected `Soa<T>` for ANY plain `struct T`
-// ---------------------------------------------------------------------------
-
-/// Explicit Structure-of-Arrays container over **any plain `struct T`** (no `#[repr(soa)]`
-/// required on `T`), with zero stored allocator (`using alloc: Alloc<'_>`) and comptime
-/// `#[blaze::reflect]` / `inline for` column layout lowering.
-///
-/// Annotated with `#[blaze::soa_columns]` and `#[blaze::whole_opt(layout = "soa")]` so Blaze
-/// always lowers physical storage to alignment-sorted columns (with automatic `bool` bit-packing)
-/// while keeping plain `struct T` definitions completely free of layout attributes.
-#[blaze::soa_columns]
-#[blaze::whole_opt(layout = "soa")]
-pub struct Soa<T> {
-    rows: CapVec<T>,
+// Invariance prevents subtyping from changing the row or value type after
+// the TypeId check. A witness stores no row or field value.
+fn field_index<T: SoaRow>(name: &str) -> Option<usize> {
+    T::LAYOUT.fields().iter().position(|meta| meta.name == name)
 }
 
-const _: () = assert!(size_of::<Soa<u64>>() == 3 * size_of::<usize>());
+/// Proof that a column holds a contiguous sequence of `V` values.
+pub struct SoaField<T: SoaRow, V: 'static> {
+    index: usize,
+    _types: PhantomData<fn(T, V) -> (T, V)>,
+}
 
-impl<T> Soa<T> {
-    /// Deterministic 32-byte structural schema hash of row type `T` for PGO layout keying.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub const fn row_schema_hash() -> [u8; 32]
-    where
-        T: 'static,
-    {
-        type_schema_hash::<T>()
+impl<T: SoaRow, V: 'static> SoaField<T, V> {
+    pub fn by_name(name: &str) -> Option<Self> {
+        Self::by_index(field_index::<T>(name)?)
     }
 
-    /// Creates an empty container with zero allocation.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub const fn new() -> Self { Self { rows: CapVec::new() } }
+    pub fn by_index(index: usize) -> Option<Self> {
+        let meta = T::LAYOUT.fields().get(index)?;
+        (meta.storage() != SoaColumnStorage::BitPacked1
+            && meta.type_id() == TypeId::of::<V>()
+            && meta.size == size_of::<V>()
+            && meta.align == align_of::<V>())
+            .then_some(Self { index, _types: PhantomData })
+    }
+}
 
-    /// Number of rows currently stored in this container.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub fn len(&self) -> usize { self.rows.len() }
+/// Proof that a column holds bit-packed booleans.
+pub struct SoaBitField<T: SoaRow> {
+    index: usize,
+    _row: PhantomData<fn(T) -> T>,
+}
 
-    /// Returns `true` when this container contains zero rows.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub fn is_empty(&self) -> bool { self.rows.is_empty() }
-
-    /// Currently reserved row capacity.
-    #[blaze::max_complexity(O(1))]
-    #[inline(always)]
-    #[must_use]
-    pub fn capacity(&self) -> usize { self.rows.capacity() }
-
-    /// Drops all rows without freeing reserved backing storage.
-    #[blaze::max_complexity(O(N))]
-    #[inline]
-    pub fn clear(&mut self) { self.rows.clear(); }
-
-    /// Iterates every valid [`RowId<T>`] in dense order `0..self.len()`.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn ids(&self) -> RowIdIter<T> { RowIdIter::new(self.rows.len()) }
-
-    /// Project one shared column across all rows (`|r| &r.field`).
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn project<'a, F, V: 'a>(&'a self, field: F) -> FieldProj<'a, T, V, F>
-    where
-        F: Fn(&'a T) -> &'a V,
-    {
-        FieldProj::new(self.rows.as_slice(), field)
+impl<T: SoaRow> SoaBitField<T> {
+    pub fn by_name(name: &str) -> Option<Self> {
+        Self::by_index(field_index::<T>(name)?)
     }
 
-    /// Projects a single mutable field column across all rows via a closure (`|r| &mut r.field`).
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn project_mut<'a, F, V: 'a>(&'a mut self, field: F) -> FieldProjMut<'a, T, V, F>
-    where
-        F: Fn(&'a mut T) -> &'a mut V,
-    {
-        FieldProjMut::new(self.rows.as_mut_slice(), field)
+    pub fn by_index(index: usize) -> Option<Self> {
+        let meta = T::LAYOUT.fields().get(index)?;
+        (meta.storage() == SoaColumnStorage::BitPacked1 && meta.type_id() == TypeId::of::<bool>())
+            .then_some(Self { index, _row: PhantomData })
     }
-
-    /// Drop every row without reclaiming bump storage.
-    #[inline]
-    pub fn drop_in_bump(self) { self.rows.drop_in_bump(); }
 }
 
-impl<T> Default for Soa<T> {
-    #[inline(always)]
-    fn default() -> Self { Self::new() }
+impl<T: SoaRow, V: 'static> Copy for SoaField<T, V> {}
+impl<T: SoaRow, V: 'static> Clone for SoaField<T, V> {
+    fn clone(&self) -> Self { *self }
 }
-
-impl<T: PartialEq> PartialEq for Soa<T> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool { self.rows.as_slice() == other.rows.as_slice() }
+impl<T: SoaRow, V: 'static> PartialEq for SoaField<T, V> {
+    fn eq(&self, other: &Self) -> bool { self.index == other.index }
 }
-
-impl<T: Eq> Eq for Soa<T> {}
-
-impl<T: fmt::Debug> fmt::Debug for Soa<T> {
+impl<T: SoaRow, V: 'static> Eq for SoaField<T, V> {}
+impl<T: SoaRow, V: 'static> fmt::Debug for SoaField<T, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.rows.as_slice().iter()).finish()
+        f.debug_tuple("SoaField").field(&self.index).finish()
     }
 }
 
-impl<T> Index<RowId<T>> for Soa<T> {
-    type Output = T;
-
-    #[inline]
-    fn index(&self, id: RowId<T>) -> &T { &self.rows.as_slice()[id.index()] }
+impl<T: SoaRow> Copy for SoaBitField<T> {}
+impl<T: SoaRow> Clone for SoaBitField<T> {
+    fn clone(&self) -> Self { *self }
 }
-
-impl<T> IndexMut<RowId<T>> for Soa<T> {
-    #[inline]
-    fn index_mut(&mut self, id: RowId<T>) -> &mut T { &mut self.rows.as_mut_slice()[id.index()] }
+impl<T: SoaRow> PartialEq for SoaBitField<T> {
+    fn eq(&self, other: &Self) -> bool { self.index == other.index }
 }
-
-impl<'a, T> DropWith<Alloc<'a>> for Soa<T> {
-    #[inline]
-    fn drop_with(self, alloc: Alloc<'a>) { self.rows.drop_with(alloc); }
-}
-
-impl<'a, T> DropWith<Bump<'a>> for Soa<T> {
-    #[inline]
-    fn drop_with(self, bump: Bump<'a>) { self.rows.drop_with(bump); }
-}
-
-impl<'a, T> DropWith<Arena<'a>> for Soa<T> {
-    #[inline]
-    fn drop_with(self, arena: Arena<'a>) { self.rows.drop_with(arena); }
-}
-
-impl<T> Soa<T> {
-    /// Creates an empty `Soa<T>` pre-reserved for at least `capacity` rows.
-    #[inline]
-    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
-        Ok(Self { rows: CapVec::try_with_capacity(capacity)? })
-    }
-
-    /// Creates an empty `Soa<T>` pre-reserved for at least `capacity` rows.
-    #[inline]
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
-        Self { rows: CapVec::with_capacity(capacity) }
-    }
-
-    /// Ensures room for at least `additional` more rows, returning [`AllocFailure`] on OOM.
-    #[inline]
-    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
-        self.rows.try_reserve(additional)
-    }
-
-    /// Ensures room for at least `additional` more rows.
-    #[inline]
-    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
-        self.rows.reserve(additional);
-    }
-
-    /// Appends `row` into all columns and returns its branded [`RowId<T>`], returning ownership on
-    /// failure so linear values are never lost. Valid row indices span `0..u32::MAX`.
-    #[inline]
-    pub fn try_push(&mut self, row: T) -> Result<RowId<T>, SoaPushError<T>> using alloc: Alloc<'_> {
-        crate::logical_table::try_push_row(&mut self.rows, row)
-    }
-
-    /// Appends `row` into all columns and returns its branded [`RowId<T>`].
-    #[inline]
-    pub fn push(&mut self, row: T) -> RowId<T> using alloc: Alloc<'_> {
-        let raw = u32::try_from(self.rows.len())
-            .ok()
-            .filter(|&r| r < u32::MAX)
-            .expect("Soa<T> exceeded maximum 2^32 - 1 rows");
-        self.rows.push(row);
-        RowId::from_raw(raw)
-    }
-
-    /// Removes and returns the last row, or `None` if empty.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn pop(&mut self) -> Option<T> {
-        self.rows.pop()
-    }
-
-    /// Borrows the row at dense index `index`, or `None` if out of bounds.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    #[must_use]
-    pub fn get(&self, index: usize) -> Option<&T> {
-        self.rows.as_slice().get(index)
-    }
-
-    /// Mutably borrows the row at dense index `index`, or `None` if out of bounds.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    #[must_use]
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.rows.as_mut_slice().get_mut(index)
-    }
-
-    /// Borrows the row at branded [`RowId<T>`], or `None` if out of bounds.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    #[must_use]
-    pub fn get_row(&self, id: RowId<T>) -> Option<&T> {
-        self.rows.as_slice().get(id.index())
-    }
-
-    /// Mutably borrows the row at branded [`RowId<T>`], or `None` if out of bounds.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    #[must_use]
-    pub fn get_row_mut(&mut self, id: RowId<T>) -> Option<&mut T> {
-        self.rows.as_mut_slice().get_mut(id.index())
-    }
-
-    /// Replaces the row at `index` and returns `Ok(previous)`, or returns `Err(row)` if out of
-    /// bounds so linear / `DropWith` rows are never silently discarded.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn replace(&mut self, index: usize, row: T) -> Result<T, T> {
-        match self.rows.as_mut_slice().get_mut(index) {
-            Some(slot) => Ok(mem::replace(slot, row)),
-            None => Err(row),
-        }
-    }
-
-    /// Removes and returns row `index` in O(1) by swapping the last row into its slot.
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn remove_swap(&mut self, index: usize) -> Option<T> {
-        if index < self.rows.len() {
-            Some(self.rows.remove_swap(index))
-        } else {
-            None
-        }
-    }
-
-    // --- Column Projections (lowered directly to dense SoA column loops by Blaze) ---
-
-    /// Streams a single shared column via a typed [`FieldLens<T, V>`].
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn column_iter<'a, V: 'a>(&'a self, lens: FieldLens<T, V>) -> LensProj<'a, T, V> {
-        LensProj::new(self.rows.as_slice(), lens)
-    }
-
-    /// Streams a single mutable column via a typed [`FieldLens<T, V>`].
-    #[blaze::max_complexity(O(1))]
-    #[inline]
-    pub fn column_iter_mut<'a, V: 'a>(
-        &'a mut self,
-        lens: FieldLens<T, V>,
-    ) -> LensProjMut<'a, T, V> {
-        LensProjMut::new(self.rows.as_mut_slice(), lens)
-    }
-
-    /// Visits `(index, &V)` across one column with zero intermediate allocation.
-    #[blaze::max_complexity(O(N))]
-    #[inline]
-    pub fn for_each_column<V>(&self, lens: FieldLens<T, V>, mut visit: impl FnMut(usize, &V)) {
-        for (idx, row) in self.rows.as_slice().iter().enumerate() {
-            visit(idx, lens.get(row));
-        }
-    }
-
-    /// Mutably visits `(index, &mut V)` across one column with zero intermediate allocation.
-    #[blaze::max_complexity(O(N))]
-    #[inline]
-    pub fn for_each_column_mut<V>(
-        &mut self,
-        lens: FieldLens<T, V>,
-        mut visit: impl FnMut(usize, &mut V),
-    ) {
-        for (idx, row) in self.rows.as_mut_slice().iter_mut().enumerate() {
-            visit(idx, lens.get_mut(row));
-        }
-    }
-
-    /// Reduces one column via `f` with zero intermediate allocation.
-    #[blaze::max_complexity(O(N))]
-    #[inline]
-    pub fn fold_column<V, Acc>(
-        &self,
-        lens: FieldLens<T, V>,
-        mut acc: Acc,
-        mut f: impl FnMut(Acc, &V) -> Acc,
-    ) -> Acc {
-        for row in self.rows.as_slice() {
-            acc = f(acc, lens.get(row));
-        }
-        acc
-    }
-
-    /// Materializes a single `Copy` column into a contiguous [`CapVec<V>`] in one pre-sized
-    /// allocation.
-    #[blaze::max_complexity(O(N))]
-    #[inline]
-    pub fn materialize_column<V: Copy>(
-        &self,
-        lens: FieldLens<T, V>,
-    ) -> Result<CapVec<V>, AllocFailure> using alloc: Alloc<'_> {
-        crate::logical_table::copy_column(self.rows.as_slice(), lens)
-    }
-
-    /// Drops every row and deallocates backing storage through `using alloc`.
-    #[inline]
-    pub fn free(self) using alloc: Alloc<'_> {
-        self.rows.free();
+impl<T: SoaRow> Eq for SoaBitField<T> {}
+impl<T: SoaRow> fmt::Debug for SoaBitField<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SoaBitField").field(&self.index).finish()
     }
 }
 
-impl<T> Index<usize> for Soa<T> {
-    type Output = T;
+fn read_bit(word: u64, row: usize) -> bool {
+    word & (1u64 << (row % SOA_BIT_BLOCK)) != 0
+}
 
-    #[inline]
-    fn index(&self, index: usize) -> &T {
-        &self.rows.as_slice()[index]
+fn write_bit(word: &mut u64, row: usize, value: bool) {
+    let mask = 1u64 << (row % SOA_BIT_BLOCK);
+    *word = if value { *word | mask } else { *word & !mask };
+}
+
+/// A shared view of one packed boolean column.
+#[derive(Clone, Copy, Debug)]
+pub struct SoaBitCol<'a> {
+    words: &'a [u64],
+    len: usize,
+}
+
+impl<'a> SoaBitCol<'a> {
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    /// Least significant bit first. Bits beyond the live rows are unspecified.
+    pub fn words(&self) -> &'a [u64] { self.words }
+
+    pub fn get(&self, row: usize) -> Option<bool> {
+        if row >= self.len { return None }
+        Some(read_bit(*self.words.get(row / SOA_BIT_BLOCK)?, row))
+    }
+
+    pub fn count_ones(&self) -> usize {
+        let Some((&last, full)) = self.words.split_last() else { return 0 };
+        let tail = self.len % SOA_BIT_BLOCK;
+        let mask = if tail == 0 { u64::MAX } else { (1u64 << tail) - 1 };
+        full.iter().map(|word| blaze_int::idx(word.count_ones())).sum::<usize>()
+            + blaze_int::idx((last & mask).count_ones())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = bool> + 'a {
+        self.words.iter()
+            .flat_map(|&word| (0..SOA_BIT_BLOCK).map(move |bit| read_bit(word, bit)))
+            .take(self.len)
     }
 }
 
-impl<T> IndexMut<usize> for Soa<T> {
-    #[inline]
-    fn index_mut(&mut self, index: usize) -> &mut T {
-        &mut self.rows.as_mut_slice()[index]
+/// An exclusive view of one packed boolean column.
+#[derive(Debug)]
+pub struct SoaBitColMut<'a> {
+    words: &'a mut [u64],
+    len: usize,
+}
+
+impl SoaBitColMut<'_> {
+    fn shared(&self) -> SoaBitCol<'_> {
+        SoaBitCol { words: self.words, len: self.len }
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn words(&self) -> &[u64] { self.words }
+    pub fn get(&self, row: usize) -> Option<bool> { self.shared().get(row) }
+    pub fn count_ones(&self) -> usize { self.shared().count_ones() }
+
+    /// Returns false without changing the column if the row is out of bounds.
+    pub fn set(&mut self, row: usize, value: bool) -> bool {
+        if row >= self.len { return false }
+        let Some(word) = self.words.get_mut(row / SOA_BIT_BLOCK) else { return false };
+        write_bit(word, row, value);
+        true
     }
 }
 
 #[cfg(test)]
+#[expect(unsafe_code, reason = "Test rows attest exact field types and offsets to SoaRow")]
 mod tests {
-    use core::mem::size_of;
+    use core::mem::{align_of, offset_of, size_of, size_of_val};
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use blaze_own::{DropWith as _, Erased, Inline};
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{DropWith as _, Erased, Inline, LinearGuard};
 
-    use super::{Soa, SoaColumnStorage, plan_soa_columns};
-    use crate::keyof::FieldLens;
+    use super::{
+        Soa, SoaBitField, SoaColumnStorage, SoaField, SoaFieldMeta, SoaLayout, SoaPushError,
+        SoaRow, SoaSchema, plan_soa_columns,
+    };
     use crate::reflect::{FieldDesc, TypeTag};
 
-    // Plain struct: ZERO `#[repr(soa)]`, ZERO proc macros!
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Particle {
         x: f32,
@@ -539,61 +424,372 @@ mod tests {
         active: bool,
     }
 
-    const LENS_X: FieldLens<Particle, f32> = FieldLens::new("x", 0, |p| &p.x, |p| &mut p.x);
-
-    #[test]
-    fn soa_works_over_plain_struct_without_repr_soa() {
-        assert_eq!(size_of::<Soa<Particle>>(), 3 * size_of::<usize>());
-
-        let scratch = Inline::<4096>::new();
-        let erased = Erased::new(&scratch);
-        let handle = erased.handle();
-        with alloc = handle {
-            let mut particles = Soa::<Particle>::with_capacity(4);
-            let id0 = particles.push(Particle { x: 1.0, y: 2.0, active: true });
-            let id1 = particles.push(Particle { x: 3.0, y: 4.0, active: false });
-            assert_eq!(particles.len(), 2);
-            assert_eq!(particles[id0].x, 1.0);
-            assert!(!particles[id1].active);
-
-            for x in particles.column_iter_mut(LENS_X) {
-                *x *= 2.0;
-            }
-            let sum_x = particles.fold_column(LENS_X, 0.0f32, |acc, &v| acc + v);
-            assert_eq!(sum_x, 8.0);
-
-            let xs = particles.materialize_column(LENS_X).expect("materialize");
-            assert_eq!(xs.as_slice(), &[2.0, 6.0]);
-            xs.free();
-
-            particles.drop_with(handle);
-        }
+    // SAFETY: exact declaration order, offsets and types, with only active packed.
+    unsafe impl SoaRow for Particle {
+        const LAYOUT: SoaSchema = {
+            const LAYOUT: SoaLayout<3> = SoaLayout::new::<Particle>([
+                SoaFieldMeta::of::<f32>("x", 0, offset_of!(Particle, x), TypeTag::F32),
+                SoaFieldMeta::of::<f32>("y", 1, offset_of!(Particle, y), TypeTag::F32),
+                SoaFieldMeta::of::<bool>("active", 2, offset_of!(Particle, active), TypeTag::Bool),
+            ]);
+            LAYOUT.as_schema()
+        };
     }
 
     #[test]
-    fn soa_column_plan_sorts_by_alignment_and_bitpacks_bools() {
+    fn contiguous_columns_survive_growth_across_bit_blocks() -> Result<(), &'static str> {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Soa<Particle>>(), 3 * size_of::<usize>());
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let mut rows = LinearGuard::new(
+            with alloc = handle { Soa::<Particle>::try_with_capacity(1) }
+                .map_err(|_| "initial block")?,
+            |rows| rows.drop_with(handle),
+        );
+        assert_eq!(rows.capacity(), 64);
+        for i in 0u16..130 {
+            let row = Particle { x: f32::from(i), y: -f32::from(i), active: i % 3 == 0 };
+            let id = with alloc = handle { rows.try_push(row) }.map_err(|_| "growth")?;
+            assert_eq!(rows.get_row_copy(id), Some(row));
+        }
+        // Relocate while only two dense slots in the third block are live.
+        let old_base = rows.slab.base();
+        let old_cap = rows.capacity();
+        let additional = old_cap - rows.len() + 1;
+        with alloc = handle { rows.try_reserve(additional) }.map_err(|_| "partial block growth")?;
+        assert_ne!(rows.slab.base(), old_base);
+        assert!(rows.capacity() > old_cap);
+        let reserved = (rows.slab.base(), rows.capacity(), counting.allocations());
+        let overflow = with alloc = handle { rows.try_reserve(usize::MAX) };
+        assert!(matches!(overflow, Err(blaze_own::AllocFailure::CapacityOverflow { .. })));
+        assert_eq!((rows.slab.base(), rows.capacity(), counting.allocations()), reserved);
+        assert_eq!(rows.len(), 130);
+        assert_eq!(counting.live(), 1);
+        assert_eq!(counting.live_bytes(), rows.slab_bytes());
+        assert_eq!(rows.slab.len(), 3);
+        let base = rows.slab.base().as_ptr() as usize;
+        let cap = rows.capacity();
+        let xs = rows.try_col_slice::<f32>("x").ok_or("x")?;
+        let ys = rows.try_col_slice::<f32>("y").ok_or("y")?;
+        let flags = rows.try_bit_col("active").ok_or("active")?;
+        assert_eq!(
+            Particle::LAYOUT.column_offset(0, cap),
+            Some(xs.as_ptr() as usize - base),
+        );
+        assert_eq!(
+            Particle::LAYOUT.column_offset(1, cap),
+            Some(ys.as_ptr() as usize - base),
+        );
+        assert_eq!(
+            Particle::LAYOUT.column_offset(2, cap),
+            Some(flags.words().as_ptr() as usize - base),
+        );
+        if align_of::<u64>() > align_of::<f32>() {
+            assert_eq!(flags.words().as_ptr() as usize, base);
+            assert_eq!(xs.as_ptr() as usize, base + cap / 8);
+            assert_eq!(ys.as_ptr() as usize, base + cap / 8 + cap * size_of::<f32>());
+            assert_eq!(ys.as_ptr() as usize + cap * size_of::<f32>(), base + rows.slab_bytes());
+        } else {
+            assert_eq!(xs.as_ptr() as usize, base);
+            assert_eq!(ys.as_ptr() as usize, base + cap * size_of::<f32>());
+            assert_eq!(flags.words().as_ptr() as usize, base + 2 * cap * size_of::<f32>());
+            assert_eq!(
+                flags.words().as_ptr() as usize + cap / 8,
+                base + rows.slab_bytes(),
+            );
+        }
+        let [first, second, ..] = xs else { return Err("missing x samples") };
+        let stride = core::ptr::from_ref(second) as usize - core::ptr::from_ref(first) as usize;
+        assert_eq!(stride, size_of::<f32>());
+        assert_ne!(stride, size_of::<Particle>());
+        assert!(xs.iter().copied().eq((0u16..130).map(f32::from)));
+        assert!(ys.iter().copied().eq((0u16..130).map(|i| -f32::from(i))));
+        assert_eq!(flags.words().len(), 3);
+        assert_eq!(size_of_val(flags.words()), 24);
+        assert!(flags.iter().eq((0..130).map(|i| i % 3 == 0)));
+        assert_eq!(flags.count_ones(), 44);
+        assert_eq!(flags.get(130), None);
+        assert!(rows.try_col_slice::<bool>("active").is_none());
+        assert!(rows.try_col_slice::<u32>("x").is_none());
+        assert!(rows.try_bit_col("x").is_none());
+        assert!(SoaBitField::<Particle>::by_index(3).is_none());
+
+        let mut bits = rows.try_bit_col_mut("active").ok_or("active")?;
+        assert!(bits.set(64, true));
+        assert!(!bits.set(130, true));
+        assert_eq!(bits.get(64), Some(true));
+        assert_eq!(bits.count_ones(), 45);
+        assert_eq!(rows.pop(), Some(Particle { x: 129.0, y: -129.0, active: true }));
+        // The popped high bit may still be set in the partial final word.
+        assert_eq!(rows.try_bit_col("active").ok_or("active")?.count_ones(), 44);
+        assert_eq!(rows.remove_swap(64), Some(Particle { x: 64.0, y: -64.0, active: true }));
+        assert_eq!(rows.get_copy(64), Some(Particle { x: 128.0, y: -128.0, active: false }));
+        assert_eq!(rows.slab.len(), 2);
+        let next = Particle { x: 9.0, y: 7.0, active: false };
+        let id = with alloc = handle { rows.try_push(next) }.map_err(|_| "reuse block")?;
+        assert_eq!(rows.try_bit_col("active").ok_or("active")?.words().last(), Some(&0));
+        assert_eq!(rows.remove_swap_row(id), Some(next));
+
+        let x = SoaField::<Particle, f32>::by_name("x").ok_or("x")?;
+        let y = SoaField::<Particle, f32>::by_index(1).ok_or("y")?;
+        assert!(rows.disjoint_col_slices_mut(x, x).is_none());
+        let (xs, ys) = rows.disjoint_col_slices_mut(x, y).ok_or("distinct columns")?;
+        xs.fill(7.0);
+        ys.fill(8.0);
+        assert_eq!(rows.get_copy(64), Some(Particle { x: 7.0, y: 8.0, active: false }));
+        LinearGuard::dismiss(rows).drop_with(handle);
+        counting.assert_empty();
+        Ok(())
+    }
+
+    struct Mixed {
+        byte: u8,
+        wide: u64,
+        half: u16,
+        flag: bool,
+        word: u32,
+        marker: (),
+    }
+
+    // SAFETY: every field, including the zero-sized marker, appears once at its own offset.
+    unsafe impl SoaRow for Mixed {
+        const LAYOUT: SoaSchema = {
+            const LAYOUT: SoaLayout<6> = SoaLayout::new::<Mixed>([
+                SoaFieldMeta::of::<u8>("byte", 0, offset_of!(Mixed, byte), TypeTag::U8),
+                SoaFieldMeta::of::<u64>("wide", 1, offset_of!(Mixed, wide), TypeTag::U64),
+                SoaFieldMeta::of::<u16>("half", 2, offset_of!(Mixed, half), TypeTag::U16),
+                SoaFieldMeta::of::<bool>("flag", 3, offset_of!(Mixed, flag), TypeTag::Bool),
+                SoaFieldMeta::of::<u32>("word", 4, offset_of!(Mixed, word), TypeTag::U32),
+                SoaFieldMeta::of::<()>("marker", 5, offset_of!(Mixed, marker), TypeTag::Tuple),
+            ]);
+            LAYOUT.as_schema()
+        };
+    }
+
+    #[test]
+    fn exact_offsets_in_alignment_order() -> Result<(), &'static str> {
+        let inline = Inline::<4096>::new();
+        let erased = Erased::new(&inline);
+        let handle = erased.handle();
+        let mut rows = LinearGuard::new(
+            with alloc = handle { Soa::<Mixed>::try_with_capacity(65) }
+                .map_err(|_| "two blocks")?,
+            |rows| rows.drop_with(handle),
+        );
+        let row = Mixed { byte: 1, wide: 2, half: 3, flag: true, word: 4, marker: () };
+        let pushed = with alloc = handle { rows.try_push(row) };
+        assert!(pushed.is_ok());
+        assert_eq!(rows.capacity(), 128);
+        assert_eq!(rows.slab_bytes(), 128 * 15 + 16);
+        assert_eq!(Mixed::LAYOUT.slab_bytes_for(65), Some(rows.slab_bytes()));
+        let base = rows.slab.base().as_ptr() as usize;
+        let wide = rows.try_col_slice::<u64>("wide").ok_or("wide")?;
+        let flags = rows.try_bit_col("flag").ok_or("flag")?;
+        let word = rows.try_col_slice::<u32>("word").ok_or("word")?;
+        let half = rows.try_col_slice::<u16>("half").ok_or("half")?;
+        let byte = rows.try_col_slice::<u8>("byte").ok_or("byte")?;
+        let marker = rows.try_col_slice::<()>("marker").ok_or("marker")?;
+        assert_eq!(marker, &[()]);
+        assert_eq!(size_of_val(marker), 0);
+        for (index, ptr, align, expected) in [
+            (1, wide.as_ptr() as usize, align_of::<u64>(), 0),
+            (3, flags.words().as_ptr() as usize, align_of::<u64>(), 1024),
+            (4, word.as_ptr() as usize, align_of::<u32>(), 1040),
+            (2, half.as_ptr() as usize, align_of::<u16>(), 1552),
+            (0, byte.as_ptr() as usize, align_of::<u8>(), 1808),
+        ] {
+            assert_eq!(ptr % align, 0);
+            assert_eq!(ptr - base, expected);
+            assert_eq!(Mixed::LAYOUT.column_offset(index, 65), Some(expected));
+        }
+        with alloc = handle { LinearGuard::dismiss(rows).free() };
+        Ok(())
+    }
+
+    static ZST_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    struct Marker {
+        unit: (),
+    }
+
+    impl Drop for Marker {
+        fn drop(&mut self) { ZST_DROPS.fetch_add(1, Relaxed); }
+    }
+
+    // SAFETY: the sole field is exactly the unit value at this offset.
+    unsafe impl SoaRow for Marker {
+        const LAYOUT: SoaSchema = {
+            const LAYOUT: SoaLayout<1> = SoaLayout::new::<Marker>([
+                SoaFieldMeta::of::<()>("unit", 0, offset_of!(Marker, unit), TypeTag::Tuple),
+            ]);
+            LAYOUT.as_schema()
+        };
+    }
+
+    #[test]
+    fn zero_sized_rows_own_drops_without_allocating() -> Result<(), &'static str> {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let mut rows = LinearGuard::new(Soa::new(), |rows| rows.drop_with(handle));
+        for _ in 0..130 {
+            let result = with alloc = handle { rows.try_push(Marker { unit: () }) };
+            assert!(result.is_ok());
+        }
+        assert_eq!(rows.try_col_slice::<()>("unit").ok_or("unit")?.len(), 130);
+        assert_eq!(rows.slab_bytes(), 0);
+        rows.truncate(3);
+        assert_eq!(ZST_DROPS.load(Relaxed), 127);
+        LinearGuard::dismiss(rows).drop_with(handle);
+        assert_eq!(ZST_DROPS.load(Relaxed), 130);
+        assert_eq!(counting.allocations(), 0);
+        counting.assert_empty();
+        Ok(())
+    }
+
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+    struct Tracked {
+        id: u8,
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            let bit = 1usize << self.id;
+            assert_eq!(DROPPED.fetch_or(bit, Relaxed) & bit, 0, "duplicate drop");
+            assert_ne!(self.id, 12, "planted row panic");
+        }
+    }
+
+    // SAFETY: id is the entire row and is stored as u8.
+    unsafe impl SoaRow for Tracked {
+        const LAYOUT: SoaSchema = {
+            const LAYOUT: SoaLayout<1> = SoaLayout::new::<Tracked>([
+                SoaFieldMeta::of::<u8>("id", 0, offset_of!(Tracked, id), TypeTag::U8),
+            ]);
+            LAYOUT.as_schema()
+        };
+    }
+
+    #[test]
+    fn moves_drop_exactly_once_and_cleanup_survives_unwind() -> Result<(), &'static str> {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let mut rows = LinearGuard::new(
+            with alloc = handle { Soa::<Tracked>::try_with_capacity(7) }
+                .map_err(|_| "reserve ids")?,
+            |rows| rows.drop_with(handle),
+        );
+        assert_eq!(rows.capacity(), 7);
+        for id in 0..7 {
+            let result = with alloc = handle { rows.try_push(Tracked { id }) };
+            assert!(result.is_ok());
+        }
+        assert_eq!(rows.slab.len(), 7);
+        let popped = rows.pop().ok_or("pop")?;
+        let removed = rows.remove_swap(1).ok_or("swap")?;
+        let replaced = rows.replace(1, Tracked { id: 7 }).map_err(|_| "replace")?;
+        assert_eq!((popped.id, removed.id, replaced.id), (6, 1, 5));
+        assert_eq!(DROPPED.load(Relaxed), 0);
+        drop((popped, removed, replaced));
+        assert_eq!(DROPPED.load(Relaxed), 0b0110_0010);
+        rows.truncate(2);
+        assert_eq!(DROPPED.load(Relaxed), 0b0111_1110);
+        rows.clear();
+        assert_eq!(DROPPED.load(Relaxed), 0xff);
+        let result = with alloc = handle { rows.try_push(Tracked { id: 8 }) };
+        assert!(result.is_ok());
+        LinearGuard::dismiss(rows).drop_with(handle);
+        assert_eq!(DROPPED.load(Relaxed), 0x1ff);
+        counting.assert_empty();
+
+        let inline = Inline::<128>::new();
+        let bump = Erased::new(&inline);
+        let mut rows = Soa::new();
+        for id in 9..11 {
+            let result = with alloc = bump.handle() { rows.try_push(Tracked { id }) };
+            assert!(result.is_ok());
+        }
+        rows.drop_with(bump.bump());
+        assert_eq!(DROPPED.load(Relaxed), 0x7ff);
+        assert!(inline.used() > 0);
+
+        #[cfg(panic = "unwind")]
+        {
+            let mut rows = Soa::new();
+            for id in 11..14 {
+                let result = with alloc = handle { rows.try_push(Tracked { id }) };
+                assert!(result.is_ok());
+            }
+            let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                rows.drop_with(handle);
+            }));
+            assert!(result.is_err());
+            assert_eq!(DROPPED.load(Relaxed), 0x3fff);
+            counting.assert_empty();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_growth_returns_row_and_preserves_previous_block() -> Result<(), &'static str> {
+        // One 520-byte block plus alignment slack, with no room for another.
+        let inline = Inline::<528>::new();
+        let counting = Counting::new(&inline);
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        let mut rows = LinearGuard::new(
+            with alloc = handle { Soa::<Particle>::try_with_capacity(64) }
+                .map_err(|_| "first block")?,
+            |rows| rows.drop_with(handle),
+        );
+        let first = Particle { x: 5.0, y: 6.0, active: true };
+        for _ in 0..64 {
+            let result = with alloc = handle { rows.try_push(first) };
+            assert!(result.is_ok());
+        }
+        let rejected = Particle { x: 7.0, y: 8.0, active: false };
+        let result = with alloc = handle { rows.try_push(rejected) };
+        let Err(SoaPushError::Alloc { value, .. }) = result else { return Err("expected OOM") };
+        assert_eq!(value, rejected);
+        assert_eq!((rows.len(), rows.capacity()), (64, 64));
+        assert!(rows.ids().all(|id| rows.get_row_copy(id) == Some(first)));
+        LinearGuard::dismiss(rows).drop_with(handle);
+        counting.assert_empty();
+        Ok(())
+    }
+
+    #[test]
+    fn soa_column_plan_sorts_by_alignment_and_bitpacks_bools() -> Result<(), &'static str> {
         let fields = [
             FieldDesc::new("flag", 0, 0, 1, 1, "bool", TypeTag::Bool),
-            FieldDesc::new("id", 1, 8, 8, 8, "u64", TypeTag::U64),
+            FieldDesc::new("id", 1, 8, 8, align_of::<u64>(), "u64", TypeTag::U64),
             FieldDesc::new("x", 2, 16, 4, 4, "f32", TypeTag::F32),
             FieldDesc::new("marker", 3, 20, 0, 1, "()", TypeTag::Tuple),
         ];
-
         let scratch = Inline::<4096>::new();
         let erased = Erased::new(&scratch);
         let handle = erased.handle();
-        with alloc = handle {
-            let plan = plan_soa_columns(&fields).expect("plan");
-            assert_eq!(plan.bit_columns(), 1);
-            assert_eq!(plan.dense_row_bytes(), 12);
-            assert_eq!(plan.max_align(), 8);
-            assert_eq!(plan.columns().len(), 4);
-            assert_eq!(plan.columns()[0].field_name, "flag");
-            assert_eq!(plan.columns()[0].storage, SoaColumnStorage::BitPacked1);
-            assert_eq!(plan.columns()[1].field_name, "id");
-            assert_eq!(plan.columns()[2].field_name, "x");
-            assert_eq!(plan.columns()[3].storage, SoaColumnStorage::ZeroSized);
-            plan.drop_with(handle);
-        }
+        let plan = LinearGuard::new(
+            with alloc = handle { plan_soa_columns(&fields) }.map_err(|_| "plan")?,
+            |plan| plan.drop_with(handle),
+        );
+        assert_eq!(plan.bit_columns(), 1);
+        assert_eq!(plan.dense_row_bytes(), 12);
+        assert_eq!(plan.max_align(), align_of::<u64>());
+        let [flag, id, x, marker] = plan.columns() else { return Err("wrong column count") };
+        assert_eq!(flag.field_name, "flag");
+        assert_eq!(flag.storage, SoaColumnStorage::BitPacked1);
+        assert_eq!(id.field_name, "id");
+        assert_eq!(x.field_name, "x");
+        assert_eq!(marker.storage, SoaColumnStorage::ZeroSized);
+        assert_eq!(plan.slab_bytes_for(130), Some(24 + 192 * 12));
+        assert_eq!(plan.column_offset_in_slab(1, 130), Some(24));
+        assert_eq!(plan.column_offset_in_slab(2, 130), Some(24 + 192 * 8));
+        LinearGuard::dismiss(plan).drop_with(handle);
+        Ok(())
     }
 }

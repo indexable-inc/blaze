@@ -6,7 +6,7 @@
 //! | type | layout contract | reach for it when |
 //! |---|---|---|
 //! | [`Table<T>`] | **layout-free** (`#[blaze::layout_free]`): `blaze-whole-opt` may materialize each site as AoS, SoA, hybrid hot/cold split, or bit-packed columns from PGO telemetry | default for in-memory entity/record collections that index by [`RowId<T>`] and scan rows or projected fields |
-//! | [`crate::soa::Soa<T>`] | **forced SoA** (`#[blaze::soa_columns]`): comptime-reflected columnar storage for any plain `struct T` without requiring `#[repr(soa)]` on `T` | explicit SIMD/GPU/cache-line columnar hot loops |
+//! | [`crate::soa::Soa<T>`] | **forced SoA** stores [`crate::soa::SoaRow`] fields in one slab of contiguous columns with packed booleans | explicit SIMD/GPU/cache-line columnar hot loops |
 //! | [`crate::cap::Vec<T>`] | **forced AoS**: guaranteed contiguous `&[T]` / `&mut [T]` slice | FFI, wire/disk buffers (`#[repr(wire)]` / `#[repr(C)]`), or APIs requiring `&[T]` |
 //!
 //! Because [`Table<T>`] intentionally omits a raw `&[T]` slice escape hatch and accesses fields
@@ -43,7 +43,7 @@ use crate::reflect::type_schema_hash;
 // 1. Branded 4-byte `RowId<T>`
 // ---------------------------------------------------------------------------
 
-/// Branded 4-byte row handle indexing exclusively into a [`Table<T>`].
+/// Four-byte row index branded by the row type of a [`Table<T>`] or [`crate::soa::Soa<T>`].
 ///
 /// Remains `Copy`, `Eq`, `Ord`, `Hash`, and `Debug` regardless of whether `T` implements those
 /// traits, and statically prevents indexing a `Table<U>` with a `RowId<T>`.
@@ -349,7 +349,7 @@ impl<T> Table<T> {
     where
         F: Fn(&'a T) -> &'a V,
     {
-        FieldProj::new(self.rows.as_slice(), field)
+        FieldProj { iter: self.rows.as_slice().iter(), field, _val: PhantomData }
     }
 
     /// Projects a single mutable field column across all rows via a closure (`|r| &mut r.field`).
@@ -359,7 +359,7 @@ impl<T> Table<T> {
     where
         F: Fn(&'a mut T) -> &'a mut V,
     {
-        FieldProjMut::new(self.rows.as_mut_slice(), field)
+        FieldProjMut { iter: self.rows.as_mut_slice().iter_mut(), field, _val: PhantomData }
     }
 
     /// Drop every row without reclaiming bump storage.
@@ -412,35 +412,6 @@ impl<'a, T> DropWith<Arena<'a>> for Table<T> {
     fn drop_with(self, arena: Arena<'a>) { self.rows.drop_with(arena); }
 }
 
-#[inline]
-pub(crate) fn try_push_row<T>(
-    rows: &mut CapVec<T>,
-    row: T,
-) -> Result<RowId<T>, TablePushError<T>> using alloc: Alloc<'_> {
-    let Some(raw) = u32::try_from(rows.len()).ok().filter(|&r| r < u32::MAX) else {
-        return Err(TablePushError::IndexOverflow { value: row });
-    };
-    if let Err(refused) = rows.try_push(row) {
-        return Err(TablePushError::Alloc { value: refused.value, why: refused.why });
-    }
-    Ok(RowId::from_raw(raw))
-}
-
-#[inline]
-pub(crate) fn copy_column<T, V: Copy>(
-    rows: &[T],
-    lens: FieldLens<T, V>,
-) -> Result<CapVec<V>, AllocFailure> using alloc: Alloc<'_> {
-    let mut out = CapVec::try_with_capacity(rows.len())?;
-    for row in rows {
-        if let Err(refused) = out.try_push(*lens.get(row)) {
-            out.free();
-            return Err(refused.why);
-        }
-    }
-    Ok(out)
-}
-
 impl<T> Table<T> {
     /// Compile-time witness that `blaze-whole-opt` may choose any physical layout for this table.
     pub const LAYOUT_FREE: bool = true;
@@ -474,7 +445,14 @@ impl<T> Table<T> {
     /// Valid row indices span `0..u32::MAX` so [`Table::ids`] covers every pushed row exactly.
     #[inline]
     pub fn try_push(&mut self, row: T) -> Result<RowId<T>, TablePushError<T>> using alloc: Alloc<'_> {
-        try_push_row(&mut self.rows, row)
+        let raw = match u32::try_from(self.rows.len()) {
+            Ok(index) if index < u32::MAX => index,
+            Ok(_) | Err(_) => return Err(TablePushError::IndexOverflow { value: row }),
+        };
+        if let Err(refused) = self.rows.try_push(row) {
+            return Err(TablePushError::Alloc { value: refused.value, why: refused.why });
+        }
+        Ok(RowId::from_raw(raw))
     }
 
     /// Appends `row` and returns its branded [`RowId<T>`].
@@ -647,7 +625,14 @@ impl<T> Table<T> {
         &self,
         lens: FieldLens<T, V>,
     ) -> Result<CapVec<V>, AllocFailure> using alloc: Alloc<'_> {
-        copy_column(self.rows.as_slice(), lens)
+        let mut out = CapVec::try_with_capacity(self.rows.len())?;
+        for row in self.rows.as_slice() {
+            if let Err(refused) = out.try_push(*lens.get(row)) {
+                out.free();
+                return Err(refused.why);
+            }
+        }
+        Ok(out)
     }
 
     /// Drops every row and deallocates the table's backing storage through `using alloc`.
@@ -779,13 +764,6 @@ impl<'a, T> Iterator for TableEntries<'a, T> {
 impl<T> ExactSizeIterator for TableEntries<'_, T> {}
 impl<T> FusedIterator for TableEntries<'_, T> {}
 
-impl<'a, T, V, F> FieldProj<'a, T, V, F> {
-    #[inline]
-    pub(crate) fn new(slice: &'a [T], field: F) -> Self {
-        Self { iter: slice.iter(), field, _val: PhantomData }
-    }
-}
-
 impl<'a, T, V: 'a, F> Iterator for FieldProj<'a, T, V, F>
 where
     F: Fn(&'a T) -> &'a V,
@@ -809,13 +787,6 @@ impl<'a, T, V: 'a, F> FusedIterator for FieldProj<'a, T, V, F>
 where
     F: Fn(&'a T) -> &'a V,
 {}
-
-impl<'a, T, V> LensProj<'a, T, V> {
-    #[inline]
-    pub(crate) fn new(slice: &'a [T], lens: FieldLens<T, V>) -> Self {
-        Self { iter: slice.iter(), lens }
-    }
-}
 
 impl<'a, T, V: 'a> Iterator for LensProj<'a, T, V> {
     type Item = &'a V;
@@ -863,13 +834,6 @@ impl<'a, T> Iterator for TableEntriesMut<'a, T> {
 impl<T> ExactSizeIterator for TableEntriesMut<'_, T> {}
 impl<T> FusedIterator for TableEntriesMut<'_, T> {}
 
-impl<'a, T, V, F> FieldProjMut<'a, T, V, F> {
-    #[inline]
-    pub(crate) fn new(slice: &'a mut [T], field: F) -> Self {
-        Self { iter: slice.iter_mut(), field, _val: PhantomData }
-    }
-}
-
 impl<'a, T, V: 'a, F> Iterator for FieldProjMut<'a, T, V, F>
 where
     F: Fn(&'a mut T) -> &'a mut V,
@@ -893,13 +857,6 @@ impl<'a, T, V: 'a, F> FusedIterator for FieldProjMut<'a, T, V, F>
 where
     F: Fn(&'a mut T) -> &'a mut V,
 {}
-
-impl<'a, T, V> LensProjMut<'a, T, V> {
-    #[inline]
-    pub(crate) fn new(slice: &'a mut [T], lens: FieldLens<T, V>) -> Self {
-        Self { iter: slice.iter_mut(), lens }
-    }
-}
 
 impl<'a, T, V: 'a> Iterator for LensProjMut<'a, T, V> {
     type Item = &'a mut V;
