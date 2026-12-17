@@ -1,4 +1,5 @@
-//! Checked values, bounded recursion, wire reads and atomic publication.
+//! Checked values, relative source spans, slice operations, deterministic map traversal,
+//! bounded recursion, wire reads and atomic publication.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +8,16 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::num::NonZeroUsize;
 
+mod entries;
+mod narrow;
+mod slice;
+mod span;
 mod wire;
+
+pub use entries::sorted_entries;
+pub use narrow::IntNarrowExt;
+pub use slice::{LenMismatch, SliceSafeExt};
+pub use span::{FileOffset, RelSpan};
 pub use wire::WireSlice;
 
 pub use crate::sync::{MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize};

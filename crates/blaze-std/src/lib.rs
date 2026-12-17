@@ -433,7 +433,8 @@ pub(crate) mod rt;
 pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub mod router;
-/// Checked numeric values, recursion limits, bounded wire reads and named atomics.
+/// Checked numbers, relative source spans, slice operations, deterministic map traversal,
+/// recursion limits, bounded wire reads and named atomics.
 pub mod safety;
 /// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
 pub mod secret;
@@ -661,6 +662,8 @@ pub mod paths {
 /// | [`map::BTreeMap`] | `alloc`'s `BTreeMap`, a sorted `Vec` with inserts after the build | a B-tree of up to 15 entries a node, keys and values in separate columns, a node on a cache line: lookup, insert and remove O(log n), ranges |
 /// | a [`map::HashMap`] keyed by an [`id::Sharded`] id | a `HashMap<String, V>` | the key text stored once, the key a 4-byte id: a hit allocates nothing and compares an integer |
 pub mod map {
+    /// Borrow a hash map's entries in ascending key order.
+    pub use crate::safety::sorted_entries;
     /// Sorted by key, changed after it is built, with ranges: blaze-own's B-tree.
     pub use blaze_own::BTreeMap;
     pub use blaze_own::sorted::NotSorted;
@@ -1171,8 +1174,9 @@ pub use crate::{
     path::Path,
     pending::Pending,
     safety::{
-        Align, Depth, DepthExceeded, FiniteF32, FiniteF64, MonotonicCounter, PublishedBool,
-        PublishedU64, PublishedUsize, WireSlice,
+        Align, Depth, DepthExceeded, FileOffset, FiniteF32, FiniteF64, IntNarrowExt, LenMismatch,
+        MonotonicCounter, PublishedBool, PublishedU64, PublishedUsize, RelSpan, SliceSafeExt,
+        WireSlice, sorted_entries,
     },
     task::{Scope, Task},
 };

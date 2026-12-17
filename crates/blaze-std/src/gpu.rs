@@ -38,7 +38,7 @@ use core::{
     fmt,
     marker::PhantomData,
     mem::{align_of, size_of},
-    ops::{Deref, DerefMut, Range},
+    ops::Range,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -1935,39 +1935,6 @@ impl<T: Pod> GpuBuf<T> {
         backend.read_vram(self.id, bytes_of_slice_mut(dst))
     }
 
-    /// Zero-copy read-only CPU slice borrow on unified-memory devices ([`MemoryKind::Unified`]).
-    ///
-    /// Verifies [`Gpu::unified_memory`] and delegates to [`GpuBackend::unified_slice`] (returning
-    /// `Err(GpuError::NotUnifiedMemory)` on discrete VRAM — zero silent copy fallback). The
-    /// returned [`UnifiedSlice`] borrow guard holds `&self` and registers an active host borrow on
-    /// `backend` until dropped, forbidding [`GpuBuf::free`], [`GpuBuf::upload`], and GPU kernel
-    /// dispatches referencing this buffer while the CPU slice borrow is alive.
-    pub fn as_unified_slice<'a, 'b, B: GpuBackend>(
-        &'a self,
-        gpu: &Gpu,
-        backend: &'b B,
-    ) -> Result<UnifiedSlice<'a, 'b, T, B>, GpuError> {
-        let unified = gpu.unified_memory()?;
-        self.as_unified_slice_with(unified, backend)
-    }
-
-    /// Zero-copy exclusive mutable CPU slice borrow on unified-memory devices
-    /// ([`MemoryKind::Unified`]).
-    ///
-    /// Verifies [`Gpu::unified_memory`] and delegates to [`GpuBackend::unified_slice_mut`]
-    /// (returning `Err(GpuError::NotUnifiedMemory)` on discrete VRAM — zero silent copy fallback).
-    /// The returned [`UnifiedSliceMut`] borrow guard holds `&mut self` (statically forbidding both
-    /// `bind_ro` and `bind_rw` GPU dispatches, `upload`, `download`, and `free` at compile time)
-    /// and tracks the exclusive host borrow on `backend` until dropped.
-    pub fn as_unified_slice_mut<'a, 'b, B: GpuBackend>(
-        &'a mut self,
-        gpu: &Gpu,
-        backend: &'b B,
-    ) -> Result<UnifiedSliceMut<'a, 'b, T, B>, GpuError> {
-        let unified = gpu.unified_memory()?;
-        self.as_unified_slice_mut_with(unified, backend)
-    }
-
     /// Runs a callback while holding a shared host borrow of the buffer.
     pub fn with_unified_slice<B: GpuBackend, R>(
         &self,
@@ -2006,52 +1973,6 @@ impl<T: Pod> GpuBuf<T> {
             return Err(GpuError::LengthMismatch { expected: self.len, actual });
         }
         Ok(slice)
-    }
-
-    /// Zero-copy read-only CPU slice borrow using a pre-checked [`GpuUnifiedMemory`] proof token.
-    pub fn as_unified_slice_with<'a, 'b, B: GpuBackend>(
-        &'a self,
-        unified: GpuUnifiedMemory,
-        backend: &'b B,
-    ) -> Result<UnifiedSlice<'a, 'b, T, B>, GpuError> {
-        let raw = backend.unified_slice(self.id, self.byte_len)?;
-        // Own the release before validation. The temporary views below end before
-        // this guard drops on either an error or an unwind.
-        let mut guard = UnifiedSlice {
-            id: self.id,
-            slice: None,
-            backend,
-            _buf: PhantomData,
-            _proof: unified,
-        };
-        let bytes = raw.into_bytes();
-        let cast = try_cast_slice::<u8, T>(bytes);
-        guard.slice = Some(self.validate_unified_slice(cast, bytes.len())?);
-        Ok(guard)
-    }
-
-    /// Zero-copy exclusive mutable CPU slice borrow using a pre-checked [`GpuUnifiedMemory`] proof
-    /// token.
-    pub fn as_unified_slice_mut_with<'a, 'b, B: GpuBackend>(
-        &'a mut self,
-        unified: GpuUnifiedMemory,
-        backend: &'b B,
-    ) -> Result<UnifiedSliceMut<'a, 'b, T, B>, GpuError> {
-        let raw = backend.unified_slice_mut(self.id, self.byte_len)?;
-        // Own the release before validation. The temporary views below end before
-        // this guard drops on either an error or an unwind.
-        let mut guard = UnifiedSliceMut {
-            id: self.id,
-            slice: None,
-            backend,
-            _buf: PhantomData,
-            _proof: unified,
-        };
-        let bytes = raw.into_bytes_mut();
-        let actual_bytes = bytes.len();
-        let cast = try_cast_slice_mut::<u8, T>(bytes);
-        guard.slice = Some(self.validate_unified_slice(cast, actual_bytes)?);
-        Ok(guard)
     }
 
     /// Explicitly frees this VRAM buffer back to `backend`, consuming the linear handle.
@@ -2111,294 +2032,6 @@ const fn map_unified_cast_error<T: Pod>(
                 None => 0,
             },
         },
-    }
-}
-
-/// Zero-copy read-only byte view returned by [`GpuBackend::unified_slice`].
-///
-/// ```compile_fail,E0515
-/// fn escape<'a>(view: bstd::gpu::UnifiedBytes<'a>) -> &'a [u8] {
-///     view.as_bytes()
-/// }
-/// ```
-pub struct UnifiedBytes<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> UnifiedBytes<'a> {
-    /// Wraps a pinned unified-memory read-only byte slice from a backend driver.
-    #[inline]
-    pub const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// Underlying read-only byte slice.
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8] {
-        self.bytes
-    }
-
-    /// Borrows a typed view after checking alignment and length.
-    pub fn try_as_slice<T: Pod>(&self) -> Result<&[T], CastError> {
-        try_cast_slice(self.as_bytes())
-    }
-
-    // Only the typed guard may take over the backend lifetime.
-    fn into_bytes(self) -> &'a [u8] {
-        self.bytes
-    }
-}
-
-/// Zero-copy exclusive mutable byte view returned by [`GpuBackend::unified_slice_mut`].
-///
-/// ```compile_fail,E0515
-/// fn escape<'a>(mut view: bstd::gpu::UnifiedBytesMut<'a>) -> &'a mut [u8] {
-///     view.as_bytes_mut()
-/// }
-/// ```
-pub struct UnifiedBytesMut<'a> {
-    bytes: &'a mut [u8],
-}
-
-impl<'a> UnifiedBytesMut<'a> {
-    /// Wraps a pinned unified-memory exclusive mutable byte slice from a backend driver.
-    #[inline]
-    pub const fn new(bytes: &'a mut [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// Underlying read-only byte view.
-    #[inline]
-    pub const fn as_bytes(&self) -> &[u8] {
-        self.bytes
-    }
-
-    /// Underlying exclusive mutable byte view.
-    #[inline]
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        self.bytes
-    }
-
-    /// Borrows a typed view after checking alignment and length.
-    pub fn try_as_slice<T: Pod>(&self) -> Result<&[T], CastError> {
-        try_cast_slice(self.as_bytes())
-    }
-
-    /// Exclusively borrows a typed view after checking alignment and length.
-    pub fn try_as_slice_mut<T: Pod>(&mut self) -> Result<&mut [T], CastError> {
-        try_cast_slice_mut(self.as_bytes_mut())
-    }
-
-    // Only the typed guard may take over the backend lifetime.
-    fn into_bytes_mut(self) -> &'a mut [u8] {
-        self.bytes
-    }
-}
-
-macro_rules! unified_bytes_guard {
-    ($guard:ident, $view:ident, $release:ident) => {
-        /// A pinned host borrow. All byte and typed views expire with this guard.
-        #[must_use]
-        pub struct $guard<'b, B: GpuBackend + ?Sized> {
-            bytes: Option<$view<'b>>,
-            id: GpuBufId,
-            backend: &'b B,
-        }
-
-        impl<B: GpuBackend + ?Sized> $guard<'_, B> {
-            /// Borrows the underlying bytes for the lifetime of this guard borrow.
-            pub fn as_bytes(&self) -> &[u8] {
-                self.bytes.as_ref().map($view::as_bytes).unwrap_or_default()
-            }
-
-            /// Borrows a typed view after checking alignment and length.
-            pub fn try_as_slice<T: Pod>(&self) -> Result<&[T], CastError> {
-                try_cast_slice(self.as_bytes())
-            }
-        }
-
-        impl<B: GpuBackend + ?Sized> Drop for $guard<'_, B> {
-            fn drop(&mut self) {
-                self.bytes = None;
-                self.backend.$release(self.id);
-            }
-        }
-    };
-}
-
-unified_bytes_guard!(UnifiedBytesGuard, UnifiedBytes, release_unified_slice);
-unified_bytes_guard!(UnifiedBytesMutGuard, UnifiedBytesMut, release_unified_slice_mut);
-
-impl<B: GpuBackend + ?Sized> UnifiedBytesMutGuard<'_, B> {
-    /// Exclusively borrows the underlying bytes.
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
-        self.bytes.as_mut().map(UnifiedBytesMut::as_bytes_mut).unwrap_or_default()
-    }
-
-    /// Exclusively borrows a typed view after checking alignment and length.
-    pub fn try_as_slice_mut<T: Pod>(&mut self) -> Result<&mut [T], CastError> {
-        try_cast_slice_mut(self.as_bytes_mut())
-    }
-}
-
-/// Proof-checked zero-copy read-only host borrow guard for a unified-memory [`GpuBuf<T>`].
-///
-/// While alive, holds a shared borrow of the [`GpuBuf`] (statically forbidding [`GpuBuf::free`],
-/// [`GpuBuf::upload`], and [`DispatchEncoder::bind_rw`]) and an active host borrow on `backend`
-/// (refusing any GPU kernel dispatch reading or writing this buffer with
-/// [`GpuError::BufferHostBorrowed`]).
-///
-/// ```compile_fail,E0502
-/// use bstd::gpu::{
-///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
-///     SafeKernelRef, SimGpuBackend,
-/// };
-///
-/// let limits = GpuLimits::DEFAULT;
-/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
-/// let backend = SimGpuBackend::new(limits);
-/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
-///     kernel_id: 1,
-///     safety_cert_digest: [0x22; 32],
-///     uniform_schema_hash: 0,
-///     workgroup_size: [64, 1, 1],
-///     max_gpu_fuel: 10_000,
-/// }).unwrap();
-///
-/// let mut buf = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 4).unwrap();
-/// let view = buf.as_unified_slice(&gpu, &backend).unwrap();
-/// let mut enc = DispatchEncoder::new(&kernel);
-/// let _ = enc.bind_rw(0, &mut buf); // E0502: cannot mutably bind `buf` while `view` is alive
-/// let _ = view.len();
-/// ```
-#[must_use = "unified-memory borrow guard holds the zero-copy CPU slice lease until dropped"]
-pub struct UnifiedSlice<'a, 'b, T: Pod, B: GpuBackend> {
-    id: GpuBufId,
-    slice: Option<&'b [T]>,
-    backend: &'b B,
-    _buf: PhantomData<&'a GpuBuf<T>>,
-    _proof: GpuUnifiedMemory,
-}
-
-macro_rules! unified_slice_access {
-    ($guard:ident) => {
-        impl<T: Pod, B: GpuBackend> $guard<'_, '_, T, B> {
-            /// Returns the zero-copy read-only host slice bounded by the guard lifetime.
-            #[inline]
-            pub fn as_slice(&self) -> &[T] {
-                self.slice.as_deref().unwrap_or_default()
-            }
-
-            /// Returns the [`GpuUnifiedMemory`] proof token that authorized this borrow.
-            #[inline]
-            pub const fn unified_proof(&self) -> GpuUnifiedMemory {
-                self._proof
-            }
-        }
-
-        impl<T: Pod, B: GpuBackend> Deref for $guard<'_, '_, T, B> {
-            type Target = [T];
-
-            #[inline]
-            fn deref(&self) -> &[T] {
-                self.as_slice()
-            }
-        }
-
-        impl<T: Pod, B: GpuBackend> AsRef<[T]> for $guard<'_, '_, T, B> {
-            #[inline]
-            fn as_ref(&self) -> &[T] {
-                self.as_slice()
-            }
-        }
-
-        impl<T: Pod + fmt::Debug, B: GpuBackend> fmt::Debug for $guard<'_, '_, T, B> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_struct(core::stringify!($guard))
-                    .field("id", &self.id)
-                    .field("slice", &self.as_slice())
-                    .finish()
-            }
-        }
-    };
-}
-
-unified_slice_access!(UnifiedSlice);
-
-impl<T: Pod, B: GpuBackend> Drop for UnifiedSlice<'_, '_, T, B> {
-    fn drop(&mut self) {
-        self.slice = None;
-        self.backend.release_unified_slice(self.id);
-    }
-}
-
-/// Proof-checked zero-copy exclusive mutable host borrow guard for a unified-memory [`GpuBuf<T>`].
-///
-/// While alive, holds an exclusive `&mut` borrow of the [`GpuBuf`] (statically forbidding both
-/// [`DispatchEncoder::bind_ro`] and [`DispatchEncoder::bind_rw`], [`GpuBuf::upload`],
-/// [`GpuBuf::download`], and [`GpuBuf::free`] at compile time) and marks the buffer exclusively
-/// host-borrowed on `backend` until dropped.
-///
-/// ```compile_fail,E0502
-/// use bstd::gpu::{
-///     Backend, DispatchEncoder, Gpu, GpuBuf, GpuLimits, MemoryKind, SafeKernelDesc,
-///     SafeKernelRef, SimGpuBackend,
-/// };
-///
-/// let limits = GpuLimits::DEFAULT;
-/// let gpu = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Unified, limits).unwrap();
-/// let backend = SimGpuBackend::new(limits);
-/// let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
-///     kernel_id: 1,
-///     safety_cert_digest: [0x22; 32],
-///     uniform_schema_hash: 0,
-///     workgroup_size: [64, 1, 1],
-///     max_gpu_fuel: 10_000,
-/// }).unwrap();
-///
-/// let mut buf = GpuBuf::<f32>::alloc_zeroed(&gpu, &backend, 4).unwrap();
-/// let mut view = buf.as_unified_slice_mut(&gpu, &backend).unwrap();
-/// let mut enc = DispatchEncoder::new(&kernel);
-/// let _ = enc.bind_ro(0, &buf); // E0502: cannot bind `buf` for GPU reading while `view` is alive
-/// view[0] = 1.0;
-/// ```
-#[must_use = "unified-memory borrow guard holds the exclusive zero-copy CPU slice lease until dropped"]
-pub struct UnifiedSliceMut<'a, 'b, T: Pod, B: GpuBackend> {
-    id: GpuBufId,
-    slice: Option<&'b mut [T]>,
-    backend: &'b B,
-    _buf: PhantomData<&'a mut GpuBuf<T>>,
-    _proof: GpuUnifiedMemory,
-}
-
-unified_slice_access!(UnifiedSliceMut);
-
-impl<T: Pod, B: GpuBackend> UnifiedSliceMut<'_, '_, T, B> {
-    /// Returns the zero-copy exclusive mutable host slice bounded by the guard lifetime.
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.slice.as_deref_mut().unwrap_or_default()
-    }
-}
-
-impl<T: Pod, B: GpuBackend> DerefMut for UnifiedSliceMut<'_, '_, T, B> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T: Pod, B: GpuBackend> AsMut<[T]> for UnifiedSliceMut<'_, '_, T, B> {
-    #[inline]
-    fn as_mut(&mut self) -> &mut [T] {
-        self.as_mut_slice()
-    }
-}
-
-impl<T: Pod, B: GpuBackend> Drop for UnifiedSliceMut<'_, '_, T, B> {
-    fn drop(&mut self) {
-        self.slice = None;
-        self.backend.release_unified_slice_mut(self.id);
     }
 }
 
@@ -3362,53 +2995,9 @@ pub trait GpuBackend {
     /// Number of submissions currently in flight.
     fn in_flight_dma(&self) -> u32;
 
-    /// Pins a shared byte view until the returned guard drops.
-    fn borrow_unified_bytes(
-        &self,
-        id: GpuBufId,
-        byte_len: u64,
-    ) -> Result<UnifiedBytesGuard<'_, Self>, GpuError>
-    where
-        Self: Sized,
-    {
-        let expected = usize::try_from(byte_len)
-            .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
-        let guard = UnifiedBytesGuard {
-            bytes: Some(self.unified_slice(id, byte_len)?),
-            id,
-            backend: self,
-        };
-        let actual = guard.as_bytes().len();
-        if actual != expected {
-            return Err(GpuError::LengthMismatch { expected, actual });
-        }
-        Ok(guard)
-    }
-
-    /// Pins an exclusive byte view until the returned guard drops.
-    fn borrow_unified_bytes_mut(
-        &self,
-        id: GpuBufId,
-        byte_len: u64,
-    ) -> Result<UnifiedBytesMutGuard<'_, Self>, GpuError>
-    where
-        Self: Sized,
-    {
-        let expected = usize::try_from(byte_len)
-            .map_err(|_| GpuError::OutOfMemory { asked: byte_len })?;
-        let guard = UnifiedBytesMutGuard {
-            bytes: Some(self.unified_slice_mut(id, byte_len)?),
-            id,
-            backend: self,
-        };
-        let actual = guard.as_bytes().len();
-        if actual != expected {
-            return Err(GpuError::LengthMismatch { expected, actual });
-        }
-        Ok(guard)
-    }
-
-    /// Runs a callback with a shared host borrow of the buffer.
+    /// Runs `f` with exactly `byte_len` bytes of unified memory. The backend must keep
+    /// the buffer pinned and reject frees, dispatches and conflicting borrows until
+    /// the callback returns or unwinds. Backends without host access refuse the borrow.
     fn with_unified_bytes<R>(
         &self,
         id: GpuBufId,
@@ -3418,11 +3007,11 @@ pub trait GpuBackend {
     where
         Self: Sized,
     {
-        let guard = self.borrow_unified_bytes(id, byte_len)?;
-        Ok(f(guard.as_bytes()))
+        let _ = (id, byte_len, f);
+        Err(GpuError::NotUnifiedMemory)
     }
 
-    /// Runs a callback with an exclusive host borrow of the buffer.
+    /// Like [`Self::with_unified_bytes`], with exclusive access for the callback.
     fn with_unified_bytes_mut<R>(
         &self,
         id: GpuBufId,
@@ -3432,55 +3021,8 @@ pub trait GpuBackend {
     where
         Self: Sized,
     {
-        let mut guard = self.borrow_unified_bytes_mut(id, byte_len)?;
-        Ok(f(guard.as_bytes_mut()))
-    }
-
-    /// Driver hook for a zero-copy read-only byte view. Callers use
-    /// [`Self::borrow_unified_bytes`] or [`Self::with_unified_bytes`].
-    ///
-    /// Discrete-VRAM backends return `Err(GpuError::NotUnifiedMemory)` by default (Rule 3: zero
-    /// silent staging-copy fallback). Unified-memory backends must keep the buffer pinned and
-    /// refuse freeing or GPU dispatches on `id` until [`Self::release_unified_slice`] runs.
-    fn unified_slice(&self, id: GpuBufId, byte_len: u64) -> Result<UnifiedBytes<'_>, GpuError> {
-        let _ = (id, byte_len);
+        let _ = (id, byte_len, f);
         Err(GpuError::NotUnifiedMemory)
-    }
-
-    /// Driver hook for a zero-copy exclusive byte view. Callers use
-    /// [`Self::borrow_unified_bytes_mut`] or [`Self::with_unified_bytes_mut`].
-    ///
-    /// Discrete-VRAM backends return `Err(GpuError::NotUnifiedMemory)` by default. Unified-memory
-    /// backends must enforce exclusive host access and refuse freeing, reads/writes, or GPU
-    /// dispatches on `id` until [`Self::release_unified_slice_mut`] runs.
-    fn unified_slice_mut(
-        &self,
-        id: GpuBufId,
-        byte_len: u64,
-    ) -> Result<UnifiedBytesMut<'_>, GpuError> {
-        let _ = (id, byte_len);
-        Err(GpuError::NotUnifiedMemory)
-    }
-
-    /// Releases a read-only unified-memory host borrow acquired via [`Self::unified_slice`].
-    ///
-    /// Guards release only after clearing their views. Direct release can invalidate
-    /// live references. Use [`Self::with_unified_bytes`]. Metal's regression test
-    /// (`crates/blaze-silicon/src/tests.rs:1864`) calls this hook to verify that it
-    /// cannot release a callback's borrow.
-    fn release_unified_slice(&self, id: GpuBufId) {
-        let _ = id;
-    }
-
-    /// Releases an exclusive mutable unified-memory host borrow acquired via
-    /// [`Self::unified_slice_mut`].
-    ///
-    /// Guards release only after clearing their views. Direct release can invalidate
-    /// live references. Use [`Self::with_unified_bytes_mut`]. Metal's regression test
-    /// (`crates/blaze-silicon/src/tests.rs:1848`) calls this hook to verify that it
-    /// cannot release a callback's borrow.
-    fn release_unified_slice_mut(&self, id: GpuBufId) {
-        let _ = id;
     }
 }
 
@@ -4858,22 +4400,16 @@ mod tests {
         let backend = SimGpuBackend::new(limits);
         let mut buf = GpuBuf::<u32>::alloc_from_slice(&gpu_unified, &backend, &[1, 2, 3, 4])
             .expect("alloc buf");
-        assert_eq!(
-            buf.as_unified_slice(&gpu_discrete, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.as_unified_slice_mut(&gpu_discrete, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.as_unified_slice(&gpu_unified, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            buf.as_unified_slice_mut(&gpu_unified, &backend).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
+        for gpu in [&gpu_discrete, &gpu_unified] {
+            assert_eq!(
+                buf.with_unified_slice(gpu, &backend, |_| ()),
+                Err(GpuError::NotUnifiedMemory)
+            );
+            assert_eq!(
+                buf.with_unified_slice_mut(gpu, &backend, |_| ()),
+                Err(GpuError::NotUnifiedMemory)
+            );
+        }
         buf.free(&gpu_unified, &backend).expect("free buf");
     }
 }
@@ -4884,140 +4420,6 @@ mod unified_lease_tests {
 
     use super::*;
 
-    // One logical u32 buffer. Give each writer a disjoint stack slot so even
-    // deliberately broken release ordering cannot create aliased test references.
-    struct LeaseBackend<'a> {
-        sim: SimGpuBackend,
-        reads: [u32; 2],
-        writes: RefCell<core::slice::IterMut<'a, [u32; 2]>>,
-        window: Cell<(usize, usize)>,
-        borrows: Cell<i32>, // -1 for an exclusive writer, otherwise reader count
-        acquired: Cell<u32>,
-        released: Cell<u32>,
-    }
-
-    impl<'a> LeaseBackend<'a> {
-        fn new(slots: &'a mut [[u32; 2]]) -> Self {
-            Self {
-                sim: SimGpuBackend::new(GpuLimits::DEFAULT),
-                reads: [7, 0],
-                writes: RefCell::new(slots.iter_mut()),
-                window: Cell::new((0, 4)),
-                borrows: Cell::new(0),
-                acquired: Cell::new(0),
-                released: Cell::new(0),
-            }
-        }
-
-        fn idle(&self, id: GpuBufId) -> Result<(), GpuError> {
-            if self.borrows.get() != 0 {
-                return Err(GpuError::BufferHostBorrowed { buf_id: id });
-            }
-            Ok(())
-        }
-
-        fn assert_pinned(&self, id: GpuBufId) {
-            let busy = GpuError::BufferHostBorrowed { buf_id: id };
-            assert_eq!(self.free_vram(id, 4), Err(busy));
-            assert_eq!(self.borrow_unified_bytes_mut(id, 4).err(), Some(busy));
-        }
-
-        fn assert_balanced(&self) {
-            assert_eq!(self.borrows.get(), 0);
-            assert_eq!(self.acquired.get(), self.released.get());
-        }
-    }
-
-    macro_rules! simulated_gpu_methods {
-        () => {
-            fn alloc_vram(&self, len: u64, max: u64) -> Result<GpuBufId, GpuError> {
-                self.sim.alloc_vram(len, max)
-            }
-            fn free_vram(&self, id: GpuBufId, len: u64) -> Result<(), GpuError> {
-                self.idle(id)?;
-                self.sim.free_vram(id, len)
-            }
-            fn write_vram(&self, id: GpuBufId, bytes: &[u8]) -> Result<(), GpuError> {
-                self.idle(id)?;
-                self.sim.write_vram(id, bytes)
-            }
-            fn read_vram(&self, id: GpuBufId, dst: &mut [u8]) -> Result<(), GpuError> {
-                self.idle(id)?;
-                self.sim.read_vram(id, dst)
-            }
-            fn build_accel_struct(
-                &self,
-                id: GpuBufId,
-                count: u32,
-                max: u64,
-            ) -> Result<(AccelStructId, u64), GpuError> {
-                self.idle(id)?;
-                self.sim.build_accel_struct(id, count, max)
-            }
-            fn free_accel_struct(&self, id: AccelStructId, len: u64) -> Result<(), GpuError> {
-                self.sim.free_accel_struct(id, len)
-            }
-            fn submit_need(&self, need: GpuDispatchNeed) -> Result<SubmissionId, GpuError> {
-                self.sim.submit_need(need)
-            }
-            fn complete_submission(&self, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError> {
-                self.sim.complete_submission(id)
-            }
-            fn vram_bytes(&self) -> u64 {
-                self.sim.vram_bytes()
-            }
-            fn live_buffers(&self) -> u32 {
-                self.sim.live_buffers()
-            }
-            fn live_accel_structs(&self) -> u32 {
-                self.sim.live_accel_structs()
-            }
-            fn in_flight_dma(&self) -> u32 {
-                self.sim.in_flight_dma()
-            }
-        };
-    }
-
-    impl GpuBackend for LeaseBackend<'_> {
-        fn unified_slice(&self, id: GpuBufId, len: u64) -> Result<UnifiedBytes<'_>, GpuError> {
-            assert_eq!(len, 4);
-            if self.borrows.get() < 0 {
-                return Err(GpuError::BufferHostBorrowed { buf_id: id });
-            }
-            self.borrows.set(self.borrows.get() + 1);
-            self.acquired.set(self.acquired.get() + 1);
-            let (start, end) = self.window.get();
-            Ok(UnifiedBytes::new(&bytes_of_slice(&self.reads)[start..end]))
-        }
-
-        fn unified_slice_mut(
-            &self,
-            id: GpuBufId,
-            len: u64,
-        ) -> Result<UnifiedBytesMut<'_>, GpuError> {
-            assert_eq!(len, 4);
-            self.idle(id)?;
-            let slot = self.writes.borrow_mut().next().expect("writer slot");
-            self.borrows.set(-1);
-            self.acquired.set(self.acquired.get() + 1);
-            let (start, end) = self.window.get();
-            Ok(UnifiedBytesMut::new(&mut bytes_of_slice_mut(slot)[start..end]))
-        }
-
-        fn release_unified_slice(&self, _: GpuBufId) {
-            assert!(self.borrows.get() > 0);
-            self.borrows.set(self.borrows.get() - 1);
-            self.released.set(self.released.get() + 1);
-        }
-
-        fn release_unified_slice_mut(&self, _: GpuBufId) {
-            assert_eq!(self.borrows.replace(0), -1);
-            self.released.set(self.released.get() + 1);
-        }
-
-        simulated_gpu_methods!();
-    }
-
     // The RefCell borrow itself owns the lease. No raw view or release hook exists.
     struct ScopedBackend {
         sim: SimGpuBackend,
@@ -5026,6 +4428,14 @@ mod unified_lease_tests {
     }
 
     impl ScopedBackend {
+        fn new() -> Self {
+            Self {
+                sim: SimGpuBackend::new(GpuLimits::DEFAULT),
+                words: RefCell::new([0; 2]),
+                window: Cell::new((0, 4)),
+            }
+        }
+
         fn idle(&self, id: GpuBufId) -> Result<(), GpuError> {
             self.words.try_borrow_mut().map(drop)
                 .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })
@@ -5033,7 +4443,65 @@ mod unified_lease_tests {
     }
 
     impl GpuBackend for ScopedBackend {
-        simulated_gpu_methods!();
+        fn alloc_vram(&self, len: u64, max: u64) -> Result<GpuBufId, GpuError> {
+            self.sim.alloc_vram(len, max)
+        }
+
+        fn free_vram(&self, id: GpuBufId, len: u64) -> Result<(), GpuError> {
+            self.idle(id)?;
+            self.sim.free_vram(id, len)
+        }
+
+        fn write_vram(&self, id: GpuBufId, bytes: &[u8]) -> Result<(), GpuError> {
+            self.idle(id)?;
+            self.sim.write_vram(id, bytes)
+        }
+
+        fn read_vram(&self, id: GpuBufId, dst: &mut [u8]) -> Result<(), GpuError> {
+            self.idle(id)?;
+            self.sim.read_vram(id, dst)
+        }
+
+        fn build_accel_struct(
+            &self,
+            id: GpuBufId,
+            count: u32,
+            max: u64,
+        ) -> Result<(AccelStructId, u64), GpuError> {
+            self.idle(id)?;
+            self.sim.build_accel_struct(id, count, max)
+        }
+
+        fn free_accel_struct(&self, id: AccelStructId, len: u64) -> Result<(), GpuError> {
+            self.sim.free_accel_struct(id, len)
+        }
+
+        fn submit_need(&self, need: GpuDispatchNeed) -> Result<SubmissionId, GpuError> {
+            for binding in need.bindings.iter().flatten() {
+                self.idle(binding.buf_id)?;
+            }
+            self.sim.submit_need(need)
+        }
+
+        fn complete_submission(&self, id: SubmissionId) -> Result<GpuDispatchOutcome, GpuError> {
+            self.sim.complete_submission(id)
+        }
+
+        fn vram_bytes(&self) -> u64 {
+            self.sim.vram_bytes()
+        }
+
+        fn live_buffers(&self) -> u32 {
+            self.sim.live_buffers()
+        }
+
+        fn live_accel_structs(&self) -> u32 {
+            self.sim.live_accel_structs()
+        }
+
+        fn in_flight_dma(&self) -> u32 {
+            self.sim.in_flight_dma()
+        }
 
         fn with_unified_bytes<R>(
             &self,
@@ -5065,14 +4533,25 @@ mod unified_lease_tests {
     #[test]
     fn typed_callbacks_work_with_scoped_byte_hooks_only() {
         let gpu = Gpu::cpu();
-        let backend = ScopedBackend {
-            sim: SimGpuBackend::new(GpuLimits::DEFAULT),
-            words: RefCell::new([0; 2]),
-            window: Cell::new((0, 4)),
-        };
+        let backend = ScopedBackend::new();
         let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
         let id = buf.id();
         let busy = GpuError::BufferHostBorrowed { buf_id: id };
+        let kernel = SafeKernelRef::from_verified(SafeKernelDesc {
+            kernel_id: 1,
+            safety_cert_digest: [1; 32],
+            uniform_schema_hash: 0,
+            workgroup_size: [1, 1, 1],
+            max_gpu_fuel: 1_000,
+        }).expect("kernel");
+        let mut encoder = DispatchEncoder::new(&kernel);
+        encoder.bind_ro(0, &buf).expect("bind");
+        let need = encoder.into_need(&gpu, [1, 1, 1], 1_000).expect("dispatch");
+        let dispatch = || {
+            let sub = backend.submit_need(need).expect("submit after host borrow");
+            let outcome = backend.complete_submission(sub).expect("complete");
+            assert_eq!(outcome.status, GpuDispatchStatus::Completed);
+        };
         let discrete = Gpu::grant_for_host(Backend::Cpu, MemoryKind::Discrete, GpuLimits::DEFAULT)
             .expect("discrete gpu");
         assert_eq!(
@@ -5084,14 +4563,22 @@ mod unified_lease_tests {
             Err(GpuError::NotUnifiedMemory)
         );
         buf.with_unified_slice_mut(&gpu, &backend, |words| {
-            assert_eq!(backend.idle(id), Err(busy));
+            assert_eq!(backend.submit_need(need), Err(busy));
+            assert_eq!(backend.free_vram(id, 4), Err(busy));
+            assert_eq!(backend.with_unified_bytes(id, 4, |_| ()), Err(busy));
+            assert_eq!(backend.with_unified_bytes_mut(id, 4, |_| ()), Err(busy));
             words[0] = 42;
         })
         .expect("write");
+        dispatch();
         assert_eq!(buf.with_unified_slice(&gpu, &backend, |words| {
-            assert_eq!(backend.idle(id), Err(busy));
+            assert_eq!(backend.submit_need(need), Err(busy));
+            assert_eq!(backend.free_vram(id, 4), Err(busy));
+            assert_eq!(backend.with_unified_bytes(id, 4, |bytes| bytes.len()), Ok(4));
+            assert_eq!(backend.with_unified_bytes_mut(id, 4, |_| ()), Err(busy));
             words[0]
         }), Ok(42));
+        dispatch();
         for (window, error) in [
             ((1, 5), GpuError::MisalignedUnifiedBuffer { required_align: 4 }),
             ((0, 3), GpuError::LengthMismatch { expected: 1, actual: 0 }),
@@ -5105,141 +4592,20 @@ mod unified_lease_tests {
     }
 
     #[test]
-    fn unified_guards_pin_until_last_reader_or_writer_drops() {
-        let gpu = Gpu::cpu();
-        let mut slots = [[0; 2]; 2];
-        let backend = LeaseBackend::new(&mut slots);
-        let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
-        let id = buf.id();
-        let busy = GpuError::BufferHostBorrowed { buf_id: id };
-        {
-            let bytes = backend.borrow_unified_bytes(id, 4).expect("read bytes");
-            assert_eq!(bytes.try_as_slice::<u32>().expect("words"), &[7]);
-            let view = buf.as_unified_slice(&gpu, &backend).expect("read");
-            assert_eq!(view.as_ref(), &[7]);
-            assert_eq!(backend.borrows.get(), 2);
-            drop(view);
-            backend.assert_pinned(id);
-            assert_eq!(buf.as_unified_slice_mut(&gpu, &backend).err(), Some(busy));
-        }
-        backend.assert_balanced();
-        {
-            let mut bytes = backend.borrow_unified_bytes_mut(id, 4).expect("write bytes");
-            bytes.try_as_slice_mut::<u32>().expect("words")[0] = 42;
-            assert_eq!(bytes.try_as_slice::<u32>().expect("read back"), &[42]);
-            backend.assert_pinned(id);
-            assert_eq!(buf.as_unified_slice(&gpu, &backend).err(), Some(busy));
-            assert_eq!(buf.as_unified_slice_mut(&gpu, &backend).err(), Some(busy));
-        }
-        {
-            let mut view = buf.as_unified_slice_mut(&gpu, &backend).expect("write");
-            view.as_mut()[0] = 3;
-            assert_eq!(view[0], 3);
-            backend.assert_pinned(id);
-        }
-        backend.assert_balanced();
-        buf.free(&gpu, &backend).expect("free");
-    }
-
-    #[test]
-    fn scoped_views_release_at_callback_return() {
-        let gpu = Gpu::cpu();
-        let mut slots = [[0; 2]; 2];
-        let backend = LeaseBackend::new(&mut slots);
-        let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
-        let id = buf.id();
-        assert_eq!(buf.with_unified_slice(&gpu, &backend, |words| {
-            backend.assert_pinned(id);
-            words[0]
-        }), Ok(7));
-        backend.assert_balanced();
-        assert_eq!(buf.with_unified_slice_mut(&gpu, &backend, |words| {
-            backend.assert_pinned(id);
-            words[0] = 9;
-            words[0]
-        }), Ok(9));
-        backend.assert_balanced();
-        assert_eq!(backend.with_unified_bytes(id, 4, |bytes| {
-            backend.assert_pinned(id);
-            bytes.len()
-        }), Ok(4));
-        assert_eq!(backend.with_unified_bytes_mut(id, 4, |bytes| {
-            backend.assert_pinned(id);
-            bytes.fill(1);
-            bytes[0]
-        }), Ok(1));
-        backend.assert_balanced();
-        buf.free(&gpu, &backend).expect("free");
-    }
-
-    #[test]
     #[cfg(panic = "unwind")]
     fn scoped_lease_releases_when_callback_unwinds() {
         let gpu = Gpu::cpu();
-        let mut slots = [[0; 2]; 1];
-        let backend = LeaseBackend::new(&mut slots);
+        let backend = ScopedBackend::new();
         let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
+        let entered = Cell::new(false);
         let result = crate::rt::catch_unwind(core::panic::AssertUnwindSafe(|| {
             buf.with_unified_slice_mut(&gpu, &backend, |_| -> () {
+                entered.set(true);
                 panic!("planted callback panic");
             })
         }));
         assert!(result.is_err());
-        assert_eq!(backend.acquired.get(), 1);
-        backend.assert_balanced();
+        assert!(entered.get());
         buf.free(&gpu, &backend).expect("free");
-    }
-
-    #[test]
-    fn unified_cast_and_length_failures_release_both_kinds_of_borrow() {
-        let gpu = Gpu::cpu();
-        let mut slots = [[0; 2]; 5];
-        let backend = LeaseBackend::new(&mut slots);
-        let mut buf = GpuBuf::<u32>::alloc_zeroed(&gpu, &backend, 1).expect("allocate");
-        for window in [(1, 5), (0, 3), (0, 8)] {
-            backend.window.set(window);
-            let read = buf.as_unified_slice(&gpu, &backend).err();
-            backend.assert_balanced();
-            let write = buf.as_unified_slice_mut(&gpu, &backend).err();
-            backend.assert_balanced();
-            assert_eq!(read, write);
-            if window.0 != 0 {
-                assert_eq!(read, Some(GpuError::MisalignedUnifiedBuffer { required_align: 4 }));
-            } else {
-                assert!(matches!(read, Some(GpuError::LengthMismatch { .. })));
-            }
-        }
-        assert_eq!(backend.acquired.get(), 6);
-        let id = buf.id();
-        assert!(matches!(
-            backend.borrow_unified_bytes(id, 4).err(),
-            Some(GpuError::LengthMismatch { .. })
-        ));
-        backend.assert_balanced();
-        assert!(matches!(
-            backend.borrow_unified_bytes_mut(id, 4).err(),
-            Some(GpuError::LengthMismatch { .. })
-        ));
-        backend.assert_balanced();
-        backend.window.set((0, 4));
-        drop(buf.as_unified_slice_mut(&gpu, &backend).expect("reacquire"));
-        backend.assert_balanced();
-        buf.free(&gpu, &backend).expect("free");
-    }
-
-    #[test]
-    fn unified_byte_views_reject_misalignment_and_partial_words() {
-        let mut words = [0u32; 2];
-        let bytes = bytes_of_slice_mut(&mut words);
-        for (range, error) in [
-            (1..5, CastError::AlignmentMismatch),
-            (0..3, CastError::OutputSliceWouldHaveSlop),
-        ] {
-            let mut view = UnifiedBytesMut::new(&mut bytes[range]);
-            assert_eq!(view.try_as_slice_mut::<u32>().err(), Some(error));
-            assert_eq!(view.try_as_slice::<u32>().err(), Some(error));
-            let read = UnifiedBytes::new(view.as_bytes());
-            assert_eq!(read.try_as_slice::<u32>().err(), Some(error));
-        }
     }
 }
