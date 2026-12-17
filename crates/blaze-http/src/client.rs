@@ -103,7 +103,7 @@ pub struct Config<'a> {
     pub user_agent: &'a str,
     /// How long a connection or a transfer may go without a byte, cargo's `http.timeout`.
     pub timeout: Duration,
-    /// How many redirects one request follows.
+    /// How many redirects one request follows, capped at [`REDIRECTS`].
     pub redirects: usize,
     /// How long an idle connection is kept.
     pub idle_for: Duration,
@@ -142,8 +142,8 @@ impl<'a> Config<'a> {
     }
 }
 
-/// A request and its redirects. Credentials stay on the original origin. A 303 retrieves
-/// the new resource without replaying the request body.
+/// A request and its redirects. Credentials stay on the original origin. A 303, or a
+/// 301/302 after POST, retrieves the new resource without replaying the request body.
 #[derive(Clone)]
 pub struct Request<'a> {
     pub method: Method,
@@ -157,12 +157,13 @@ pub struct Request<'a> {
     pub headers: Vec<(String<SharedAlloc<'a>>, String<SharedAlloc<'a>>), SharedAlloc<'a>>,
     pub body: Vec<u8, SharedAlloc<'a>>,
     /// Whether gzip is asked for (`Accept-Encoding: gzip`) and a gzip body decoded. Without it
-    /// a body comes as it was sent, whatever its `Content-Encoding`.
+    /// a body comes as it was sent, whatever its `Content-Encoding`. Automatic decoding
+    /// limits output to 256 MiB and to 256 times the input size plus 4096 bytes.
     pub gzip: bool,
-    /// The most bytes its body may be, as sent and once decoded: past it reading stops
-    /// ([`Kind::TooBig`]).
+    /// The most bytes its body may be, as sent and once decoded, in addition to the
+    /// automatic gzip limits. Reading past this bound fails with [`Kind::TooBig`].
     pub most: u64,
-    /// Whether it is asked, and its redirects followed, over HTTPS only.
+    /// Require HTTPS even for the initial request. Redirects never downgrade HTTPS.
     pub https_only: bool,
 }
 
@@ -175,16 +176,11 @@ fn sensitive(name: &str) -> bool {
 
 impl fmt::Debug for Request<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut request = f.debug_struct("Request");
-        request.field("method", &self.method);
-        if self.headers.iter().any(|(name, _)| sensitive(name)) {
-            return request.finish_non_exhaustive();
-        }
-        request
-            .field("url", &self.url)
+        f.debug_struct("Request")
+            .field("method", &self.method)
             .field("range", &self.range)
-            .field("headers", &self.headers)
-            .field("body", &self.body)
+            .field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len())
             .field("gzip", &self.gzip)
             .field("most", &self.most)
             .field("https_only", &self.https_only)
@@ -193,7 +189,8 @@ impl fmt::Debug for Request<'_> {
 }
 
 impl<'a> Request<'a> {
-    /// A `GET` of `url`, gzip asked for, with no bound; its copy of `url` in `alloc` (the
+    /// A `GET` of `url`, gzip asked for, with only the automatic gzip limits.
+    /// Its copy of `url` is in `alloc` (the
     /// client's), its headers and body empty (nothing allocated).
     pub fn get(url: &str, alloc: SharedAlloc<'a>) -> Request<'a> {
         Request {
@@ -210,7 +207,7 @@ impl<'a> Request<'a> {
 }
 
 /// IO the client asks its driver for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Io<'a> {
     /// A TCP connection to `host` (a name to resolve, or an IP address without brackets) at
     /// `port`: [`Completion::Connected`] or [`Completion::ConnectFailed`].
@@ -226,6 +223,22 @@ pub enum Io<'a> {
     Recv { conn: ConnId },
     /// `conn` dropped, what is in flight on it abandoned; no completion.
     Close { conn: ConnId },
+}
+
+impl fmt::Debug for Io<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect { conn, host, port } => f.debug_struct("Connect")
+                .field("conn", conn).field("host", host).field("port", port).finish(),
+            Self::Resolve { conn, host } => f.debug_struct("Resolve")
+                .field("conn", conn).field("host", host).finish(),
+            // A send may carry plaintext proxy credentials, headers or a request body.
+            Self::Send { conn, bytes } => f.debug_struct("Send")
+                .field("conn", conn).field("len", &bytes.len()).finish(),
+            Self::Recv { conn } => f.debug_struct("Recv").field("conn", conn).finish(),
+            Self::Close { conn } => f.debug_struct("Close").field("conn", conn).finish(),
+        }
+    }
 }
 
 /// How an [`Io`] went (the bytes of an [`Io::Recv`] go in borrowed, [`Client::received`]).
@@ -260,7 +273,7 @@ pub enum Completion<'a> {
 }
 
 /// What the client tells a request's asker.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Event<'a> {
     /// The final answer's head: `url` is the address that answered, after redirects; header
     /// names are in lower case.
@@ -282,6 +295,20 @@ pub enum Event<'a> {
         request: RequestId,
         error: Error<'a>,
     },
+}
+
+impl fmt::Debug for Event<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Head { request, status, .. } => f.debug_struct("Head")
+                .field("request", request).field("status", status).finish_non_exhaustive(),
+            Self::Body { request, bytes } => f.debug_struct("Body")
+                .field("request", request).field("len", &bytes.len()).finish(),
+            Self::Done { request } => f.debug_struct("Done").field("request", request).finish(),
+            Self::Failed { request, error } => f.debug_struct("Failed")
+                .field("request", request).field("error", error).finish(),
+        }
+    }
 }
 
 impl Event<'_> {
@@ -312,14 +339,14 @@ pub struct Retries {
 /// Why a request failed: `url` is the address it was asking then (the given one, or where a
 /// redirect led), as given, credentials and all, so it is never part of the message; the asker
 /// names it, redacted as it redacts.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Error<'a> {
     pub url: String<SharedAlloc<'a>>,
     pub kind: Kind<'a>,
 }
 
 /// What went wrong. Only [`Kind::transient`] ones are worth asking again.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Kind<'a> {
     /// Not an address this client asks: why.
     Url(UrlRefused<'a>),
@@ -327,7 +354,7 @@ pub enum Kind<'a> {
     Header(HeaderRefused<'a>),
     /// Not `https://`, and the request is over HTTPS only.
     NotHttps,
-    /// A redirect to `to`, which is not `https://`, and the request is over HTTPS only.
+    /// A redirect to `to` would leave HTTPS.
     Downgraded { to: String<SharedAlloc<'a>> },
     /// More than `most` redirects.
     Redirects { most: usize },
@@ -512,7 +539,7 @@ impl fmt::Display for Kind<'_> {
                 f.write_str("not an https:// address, and this is fetched over HTTPS only")
             }
             Kind::Downgraded { .. } => {
-                f.write_str("it redirects off https://, and this is fetched over HTTPS only")
+                f.write_str("it redirects off https://, and HTTPS downgrades are forbidden")
             }
             Kind::Redirects { most } => write!(f, "more than {most} redirects"),
             Kind::RedirectsNowhere { status } => {
@@ -539,6 +566,19 @@ impl fmt::Display for Kind<'_> {
             Kind::Gzip(why) => write!(f, "its body is not the gzip its head says: {why}"),
             Kind::InUse => f.write_str("its request id is another request's, still in flight"),
         }
+    }
+}
+
+// Use the same redaction for both formatters, including a downgrade's target URL.
+impl fmt::Debug for Kind<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Debug for Error<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
@@ -1004,7 +1044,7 @@ impl<'a> Client<'a> {
         }
         // The proxy every connection to this origin goes through: the config's, which never
         // changes, so a pooled connection went the way a new one would.
-        let proxy = self.config.proxies.of(origin.https, &origin.host);
+        let proxy = self.config.proxies.of_port(origin.https, &origin.host, origin.port);
         // An `http` origin through an HTTP proxy: each request to the proxy, in absolute form.
         let forward = proxy.filter(|it| !origin.https && it.kind == ProxyKind::Http);
         let proxy_authorization = match proxy.map(|via| via.check_size()).transpose()
@@ -1467,9 +1507,12 @@ impl<'a> Client<'a> {
         let follow = blaze_h1::is_redirect(status) || (status == 300 && location.is_some());
         let now = self.now;
         let timeout = self.config.timeout;
-        let redirects = self.config.redirects;
+        let redirects = self.config.redirects.min(REDIRECTS);
         let Some(exchange) = self.exchanges.get_mut(&request) else { return self.close(conn) };
         if follow {
+            if exchange.hops >= redirects {
+                return self.fail(request, Kind::Redirects { most: redirects });
+            }
             let Some(location) = location else {
                 return self.fail(request, Kind::RedirectsNowhere { status });
             };
@@ -1477,9 +1520,6 @@ impl<'a> Client<'a> {
                 Ok(next) => next,
                 Err(kind) => return self.fail(request, kind),
             };
-            if exchange.hops >= redirects {
-                return self.fail(request, Kind::Redirects { most: redirects });
-            }
             // Keep the current URL ready for a terminal error, including a
             // timeout or allocation refusal, before committing the redirect.
             exchange.request.url = joined;
@@ -1492,13 +1532,14 @@ impl<'a> Client<'a> {
             if !same_origin {
                 exchange.request.headers.retain(|(name, _)| !sensitive(name));
             }
-            if status == 303 {
+            if status == 303 || (matches!(status, 301 | 302) && exchange.request.method == Method::Post) {
                 if exchange.request.method != Method::Head {
                     exchange.request.method = Method::Get;
                 }
                 exchange.request.body.clear();
                 exchange.request.headers.retain(|(name, _)| {
-                    !["content-type", "content-encoding", "content-language", "content-location",
+                    !["content-length", "transfer-encoding", "content-type", "content-encoding",
+                      "content-language", "content-location",
                       "content-range", "content-digest", "repr-digest", "digest", "content-md5",
                       "expect", "trailer"]
                         .iter()
@@ -1686,7 +1727,7 @@ fn refuse_header<'a>(name: &str, value: &str, alloc: SharedAlloc<'a>) -> Option<
 
 /// Where `from` redirecting to `location` (its `Location`) leads: an absolute URL, a
 /// scheme-relative `//host/path` or an absolute path `/path`; a relative path is not followed
-/// (blaze-h1's rule: no server blaze asks sends one). With `https_only`, a redirect off HTTPS
+/// (blaze-h1's rule: no server blaze asks sends one). A redirect off HTTPS
 /// is [`Kind::Downgraded`]. What a message holds is in `alloc`.
 pub(crate) fn redirect_to<'a>(
     from: &Url,
@@ -1724,7 +1765,7 @@ pub(crate) fn redirect_to<'a>(
         return Err(Kind::Url(UrlRefused::RelativeRedirect));
     };
     let next = Url::parse(&joined).map_err(|e| Kind::Url(UrlRefused::Redirect(e.why)))?;
-    if https_only && next.scheme().as_str() != "https" {
+    if (https_only || scheme == "https") && next.scheme().as_str() != "https" {
         let host = host_of(&next, alloc).map_err(refused)?;
         let to = absolute_of(&next, &host, alloc).map_err(refused)?;
         return Err(Kind::Downgraded { to });

@@ -902,7 +902,6 @@ const TAG_UDP_SEND_BASE: u64 = UDP_BASE + 2;
 const PROBE_SLOTS: Slots = Slots { most: 16, size: 64 };
 
 /// One request's answer, collected whole on the driver's thread ([`Handle::fetch`]).
-#[derive(Debug)]
 pub enum Fetched<'a> {
     /// `url` answered (after redirects) with `status`, `headers` and all of `body`.
     Answered {
@@ -914,6 +913,17 @@ pub enum Fetched<'a> {
     Failed(Error<'a>),
     /// The asker's deadline passed first.
     TimedOut,
+}
+
+impl fmt::Debug for Fetched<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Answered { status, body, .. } => f.debug_struct("Answered")
+                .field("status", status).field("body_len", &body.len()).finish_non_exhaustive(),
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            Self::TimedOut => f.write_str("TimedOut"),
+        }
+    }
 }
 
 /// Unified event delivered by a [`Handle`] spawned with [`Handle::spawn_with_peer`].

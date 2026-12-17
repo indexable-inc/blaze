@@ -15,20 +15,17 @@ use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 
 use super::{
-    Halt, HpackFault, get_int, huffman,
+    Halt, HpackFault, MAX_FIELD_SIZE, MAX_FIELDS, get_int, huffman,
     table::{ENTRY_OVERHEAD, STATIC, STATIC_LEN, Side, Table, entry_size},
 };
 use crate::{Buffer, head::Fields};
-
-/// Bound per-field metadata independently of the decoded byte budget.
-const MAX_FIELDS: usize = 256;
 
 /// What one block decoded to, beside the fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Decoded {
     /// The decoded list's size by section 4.1's accounting, all of it (past the cap too).
     pub list_size: u64,
-    /// Whether the list passed the byte or field count cap. Only the prefix was copied.
+    /// Whether a field, list size or field count exceeded its cap. Only the prefix was copied.
     pub over: bool,
 }
 
@@ -79,7 +76,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decodes `block` into `out` (appended), copying fields while the list is at most
-    /// `most_list` bytes and at most 256 fields.
+    /// `most_list` bytes and at most 256 fields, each at most 64 KiB including overhead.
     pub fn decode(&mut self, block: &[u8], out: &mut Fields<'_>, most_list: u32) -> Result<Decoded, Halt> {
         let mut at = 0;
         let mut fields_seen = 0usize;
@@ -125,7 +122,9 @@ impl<'a> Decoder<'a> {
                 let never = !indexed && first & 0x10 != 0;
                 let remaining = if decoded.over { 0 } else { u64::from(most_list).saturating_sub(decoded.list_size) };
                 let table_limit = if indexed { u64::from(self.table.max()) } else { 0 };
-                let size = self.literal(block, &mut at, if indexed { 6 } else { 4 }, remaining.max(table_limit))?;
+                // Retain enough to synchronize the table even when the output budget is smaller.
+                let budget = remaining.min(MAX_FIELD_SIZE).max(table_limit);
+                let size = self.literal(block, &mut at, if indexed { 6 } else { 4 }, budget)?;
                 emit(out, self.name.as_slice(), self.value.as_slice(), never, size, most_list, &mut decoded)?;
                 if indexed {
                     if size > table_limit {
@@ -216,7 +215,7 @@ fn emit(
     decoded: &mut Decoded,
 ) -> Result<(), Halt> {
     decoded.list_size = decoded.list_size.saturating_add(size);
-    if decoded.list_size > u64::from(most_list) {
+    if size > MAX_FIELD_SIZE || decoded.list_size > u64::from(most_list) {
         decoded.over = true;
     }
     if !decoded.over {

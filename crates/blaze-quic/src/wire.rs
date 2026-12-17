@@ -964,7 +964,6 @@ pub struct AckFrame<'a> {
 }
 
 /// Decoded QUIC frame (RFC 9000 §19 + RFC 9221).
-#[derive(Debug)]
 pub enum Frame<'a, 'alloc> {
     Padding,
     Ping,
@@ -988,6 +987,41 @@ pub enum Frame<'a, 'alloc> {
     ConnectionCloseApp { error_code: VarInt, reason: &'a [u8] },
     HandshakeDone,
     Datagram { data: &'a [u8], encoded_len: usize },
+}
+
+// NEW_TOKEN carries a bearer credential. CRYPTO and STREAM can carry
+// tickets and application secrets, so log metadata only for opaque data.
+impl core::fmt::Debug for Frame<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Padding => f.write_str("Padding"),
+            Self::Ping => f.write_str("Ping"),
+            Self::Ack(ack) => f.debug_tuple("Ack").field(ack).finish(),
+            Self::ResetStream { id, error_code, final_size } =>
+                write!(f, "ResetStream({id:?}, {error_code:?}, {final_size})"),
+            Self::StopSending { id, error_code } => write!(f, "StopSending({id:?}, {error_code:?})"),
+            Self::Crypto { offset, data } => write!(f, "Crypto(offset={offset}, len={})", data.len()),
+            Self::NewToken(_) => f.write_str("NewToken([REDACTED])"),
+            Self::Stream { id, offset, fin, data } =>
+                write!(f, "Stream({id:?}, offset={offset}, fin={fin}, len={})", data.len()),
+            Self::MaxData(limit) => write!(f, "MaxData({limit})"),
+            Self::MaxStreamData { id, limit } => write!(f, "MaxStreamData({id:?}, {limit})"),
+            Self::MaxStreams { dir, limit } => write!(f, "MaxStreams({dir:?}, {limit})"),
+            Self::DataBlocked(limit) => write!(f, "DataBlocked({limit})"),
+            Self::StreamDataBlocked { id, limit } => write!(f, "StreamDataBlocked({id:?}, {limit})"),
+            Self::StreamsBlocked { dir, limit } => write!(f, "StreamsBlocked({dir:?}, {limit})"),
+            Self::NewConnectionId { seq, retire_prior_to, cid } =>
+                write!(f, "NewConnectionId({seq}, {retire_prior_to}, {cid:?})"),
+            Self::RetireConnectionId(seq) => write!(f, "RetireConnectionId({seq})"),
+            Self::PathChallenge(_) => f.write_str("PathChallenge([REDACTED])"),
+            Self::PathResponse(_) => f.write_str("PathResponse([REDACTED])"),
+            Self::ConnectionCloseTransport { error_code, frame_type, .. } =>
+                write!(f, "ConnectionCloseTransport({error_code:?}, {frame_type})"),
+            Self::ConnectionCloseApp { error_code, .. } => write!(f, "ConnectionCloseApp({error_code:?})"),
+            Self::HandshakeDone => f.write_str("HandshakeDone"),
+            Self::Datagram { encoded_len, .. } => write!(f, "Datagram(encoded_len={encoded_len})"),
+        }
+    }
 }
 
 impl Frame<'_, '_> {
@@ -1074,8 +1108,9 @@ pub fn decode_frame_detailed<'a, 'alloc>(
             let delay = take_vi(&mut pos)?.into_inner();
             let range_count = take_vi(&mut pos)?.into_inner();
             let first_range = take_vi(&mut pos)?.into_inner();
-            // Each additional range consumes a gap and length, and starts at
-            // least two packet numbers below the preceding range's start.
+            // RFC 9000 §19.3 excludes the first range from the count. Bound
+            // allocation by the actual frame bytes (at most MAX_UDP_PAYLOAD).
+            // Each additional range needs two bytes and two packet numbers.
             let mut smallest = largest.checked_sub(first_range)
                 .ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;
             let min_bytes = range_count.checked_mul(2).ok_or(TransportErrorCode::FRAME_ENCODING_ERROR)?;

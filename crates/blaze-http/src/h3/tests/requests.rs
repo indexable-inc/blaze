@@ -349,7 +349,10 @@ impl World {
             Some(range) => {
                 let at = usize::try_from(range.at).expect("range starts inside the test object");
                 let last = usize::try_from(range.last().expect("closed range")).expect("range ends inside the test object");
-                (206, &object.as_slice()[at..=last])
+                let Some(bytes) = object.as_slice().get(at..=last) else {
+                    return self.server.respond(request, 416, &[], &[]);
+                };
+                (206, bytes)
             }
             None => (200, object.as_slice()),
         };
@@ -596,6 +599,7 @@ fn invalid_request_fields_are_refused_before_queueing() {
 #[test]
 fn malformed_response_fields_fail_before_the_client_sees_a_head() {
     for field in [
+        (":status", "200"),
         ("content-length", "0"),
         ("content-range", "bytes 0-0/1"),
         ("etag", "\"v1\""),
@@ -624,6 +628,8 @@ fn malformed_response_fields_fail_before_the_client_sees_a_head() {
 #[test]
 fn malformed_request_fields_are_refused_before_dispatch() {
     let cases: &[&[(&str, &str)]] = &[
+        &[(":method", "GET")],
+        &[("user-agent", "test"), (":path", "/")],
         &[("content-length", "0"), ("content-length", "0")],
         &[("host", AUTHORITY), ("host", AUTHORITY)],
         &[("range", "bytes=0-0"), ("range", "bytes=0-0")],
@@ -635,8 +641,11 @@ fn malformed_request_fields_are_refused_before_dispatch() {
         let conn = world.client.connect_requests(SERVER, NAME).unwrap();
         world.run(DEADLINE, |it| it.client.peer_settings(conn).is_some());
         let mut request = Scratch::from_slice_in(&[
-            (":method", "GET"), (":scheme", "https"), (":authority", AUTHORITY), (":path", "/"),
+            (":method", "GET"), (":scheme", "https"), (":authority", AUTHORITY),
         ], alloc());
+        if !fields.iter().any(|&(name, _)| name == ":path") {
+            request.push((":path", "/"));
+        }
         request.extend_from_slice(fields);
         let mut head = Scratch::new(alloc());
         qpack::encode(request.as_slice(), &mut head);
@@ -769,7 +778,7 @@ fn long_types(mut datagram: &[u8]) -> Scratch<'static, u8> {
         for _ in 0..fields {
             let Some((len, n)) = varint::get(rest) else { return out };
             let Ok(len) = usize::try_from(len) else { return out };
-            let Some(tail) = rest[n..].get(len..) else { return out };
+            let Some(tail) = rest.get(n..).and_then(|bytes| bytes.get(len..)) else { return out };
             rest = tail;
         }
         datagram = rest;

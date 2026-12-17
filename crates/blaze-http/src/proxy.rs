@@ -19,7 +19,8 @@
 //!   case-insensitive and `http_proxy` is that same variable, neither is. curl reads no
 //!   `HTTP_PROXY` at all; it is read here outside CGI, as cargo's and most clients read it.
 //! - `no_proxy`, then `NO_PROXY`: names, addresses and CIDR ranges, split by commas or spaces,
-//!   asked directly. A name is itself and its subdomains (a leading `.` or `*.` says the same);
+//!   asked directly. A name is itself and its subdomains (a leading `.` or `*.` says the same).
+//!   Names and individual addresses may specify a port (bracket IPv6 before a port).
 //!   `*` is every origin.
 //!
 //! The variables come in through the caller's `get` ([`Proxies::from_vars`]), which lends each
@@ -114,6 +115,13 @@ impl Credentials<'_> {
         let encoded = blaze_base64::STANDARD.encoded_len(size).ok_or(TunnelWhy::BudgetExceeded)?;
         let total = encoded.saturating_add(b"Basic ".len());
         check_budget(total)?;
+        // RFC 7617 splits at the first colon, including one decoded from %3A.
+        if self.user.contains(':') {
+            return Err(TunnelWhy::Credentials(ProxyWhy::BasicUserColon));
+        }
+        if self.user.bytes().chain(password.bytes()).any(|byte| byte.is_ascii_control()) {
+            return Err(TunnelWhy::Credentials(ProxyWhy::BasicControl));
+        }
         let mut pair = Scratch::new(alloc);
         pair.try_reserve(size).map_err(TunnelWhy::Alloc)?;
         pair.try_extend_from_slice(self.user.as_bytes()).map_err(TunnelWhy::Alloc)?;
@@ -157,6 +165,7 @@ impl Proxy<'_> {
     /// owned fields before cloning it or encoding the authorization field.
     pub(crate) fn check_size(&self) -> Result<(), TunnelWhy> {
         check_budget(self.host.len())?;
+        let _ = tunnel_host(&self.host, self.port)?;
         if let Some(auth) = &self.auth {
             let password = auth.password.as_deref().unwrap_or_default();
             let pair = auth.user.len().saturating_add(password.len()).saturating_add(1);
@@ -181,6 +190,7 @@ impl Proxy<'_> {
 
     /// `host:port`, an IPv6 host in brackets, in `alloc`: how a message names it.
     pub fn at<'b>(&self, alloc: SharedAlloc<'b>) -> Result<String<SharedAlloc<'b>>, TunnelWhy> {
+        let _ = tunnel_host(&self.host, self.port)?;
         authority(&self.host, self.port, alloc)
     }
 }
@@ -190,7 +200,7 @@ impl fmt::Debug for Proxy<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Proxy")
             .field("kind", &self.kind)
-            .field("host", &self.host)
+            .field("host", &tunnel_host(&self.host, self.port).map(|_| self.host.as_str()).unwrap_or("<invalid>"))
             .field("port", &self.port)
             .field("auth", &self.auth.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -199,10 +209,19 @@ impl fmt::Debug for Proxy<'_> {
 
 /// A variable's value as the environment holds it: its text, or that it is not Unicode. Lent
 /// by the driver for one call of the callback [`Proxies::from_vars`] hands it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Var<'v> {
     Text(&'v str),
     NotUnicode,
+}
+
+impl fmt::Debug for Var<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Var::Text(_) => "Text(<redacted>)",
+            Var::NotUnicode => "NotUnicode",
+        })
+    }
 }
 
 /// The proxies a client's connections go through, by the origin's scheme, and the origins
@@ -224,10 +243,14 @@ impl<'a> Proxies<'a> {
     }
 
     /// The proxy a connection to `host` (an IPv6 address without its brackets), over `https`
-    /// or plain `http`, goes through; `None` for one that goes direct.
+    /// or plain `http`, goes through on the scheme's default port.
     pub fn of(&self, https: bool, host: &str) -> Option<&Proxy<'a>> {
+        self.of_port(https, host, if https { 443 } else { 80 })
+    }
+
+    pub(crate) fn of_port(&self, https: bool, host: &str, port: u16) -> Option<&Proxy<'a>> {
         let proxy = if https { self.https.as_ref() } else { self.http.as_ref() }?;
-        (!self.no_proxy.matches(host)).then_some(proxy)
+        (!self.no_proxy.matches_port(host, Some(port))).then_some(proxy)
     }
 
     /// The proxies the variables `get` reads name, as curl and cargo read them (the module's
@@ -309,7 +332,7 @@ impl<'a> Proxies<'a> {
 pub struct NoProxy<'a> {
     /// `*`: every origin.
     all: bool,
-    entries: crate::Scratch<'a, Bypass<'a>>,
+    entries: crate::Scratch<'a, (Bypass<'a>, Option<u16>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,8 +364,23 @@ impl<'a> NoProxy<'a> {
                 no.all = true;
                 continue;
             }
+            // Never split the final group of an unbracketed IPv6 address off as a port.
+            let invalid = |why| ProxyError { var, why: ProxyWhy::HostPort(why) };
+            let (entry, port) = match entry.rsplit_once(':') {
+                Some((host, digits)) if !host.contains(':') || host.ends_with(']') => {
+                    let port = digits.parse::<u16>().map_err(|_| invalid(HostPortWhy::BadPort))?;
+                    if port == 0 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(invalid(HostPortWhy::BadPort));
+                    }
+                    (host, Some(port))
+                }
+                Some(_) | None => (entry, None),
+            };
             let bare = entry.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(entry);
             let bypass = if let Some((net, bits)) = bare.split_once('/') {
+                if port.is_some() {
+                    return Err(ProxyError { var, why: ProxyWhy::NotRange { nth } });
+                }
                 let net = net.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(net);
                 let (Ok(net), Ok(bits)) = (net.parse::<IpAddr>(), bits.parse::<u8>()) else {
                     return Err(ProxyError { var, why: ProxyWhy::NotRange { nth } });
@@ -352,41 +390,52 @@ impl<'a> NoProxy<'a> {
                     return Err(ProxyError { var, why: ProxyWhy::RangeBits { nth, most } });
                 }
                 Bypass::Range { net, bits }
-            } else if let Ok(address) = bare.trim_end_matches('.').parse::<IpAddr>() {
+            } else if let Ok(address) = bare.strip_suffix('.').unwrap_or(bare).parse::<IpAddr>() {
                 Bypass::Range { net: address, bits: if address.is_ipv4() { 32 } else { 128 } }
             } else {
-                let name =
-                    entry.trim_start_matches('*').trim_start_matches('.').trim_end_matches('.');
-                if name.is_empty() {
-                    continue;
-                }
+                let name = entry.strip_prefix("*.").or_else(|| entry.strip_prefix('.')).unwrap_or(entry);
+                let name = name.strip_suffix('.').unwrap_or(name);
+                HostPort::new(name, port.unwrap_or(80)).map_err(|e| invalid(e.why))?;
                 // One per `no_proxy` name, read once as a client is made.
                 let mut lower = String::try_from_str_in(name, alloc)
                     .map_err(|why| ProxyError { var, why: ProxyWhy::Alloc(why) })?;
                 lower.make_ascii_lowercase();
                 Bypass::Name(lower)
             };
-            no.entries.try_push(bypass).map_err(|why| ProxyError { var, why: ProxyWhy::Alloc(why) })?;
+            no.entries.try_push((bypass, port)).map_err(|why| ProxyError { var, why: ProxyWhy::Alloc(why) })?;
         }
         Ok(no)
     }
 
-    /// Whether `host` (a name, or an address without brackets) is asked directly.
+    /// Whether `host` is asked directly. A port-specific rule requires an explicit port.
     pub fn matches(&self, host: &str) -> bool {
+        if let Ok(at) = HostPort::parse(host) {
+            return self.matches_port(at.host(), Some(at.port()));
+        }
+        self.matches_port(host, None)
+    }
+
+    fn matches_port(&self, host: &str, port: Option<u16>) -> bool {
         if self.all {
             return true;
         }
-        let host = host.trim_end_matches('.');
+        let host = host.strip_prefix('[').and_then(|it| it.strip_suffix(']')).unwrap_or(host);
+        let host = host.strip_suffix('.').unwrap_or(host);
         let address = host.parse::<IpAddr>();
-        self.entries.as_slice().iter().any(|entry| match (entry, &address) {
-            (Bypass::Range { net, bits }, Ok(address)) => within(*address, *net, *bits),
-            (Bypass::Range { .. }, Err(_)) | (Bypass::Name(_), Ok(_)) => false,
-            (Bypass::Name(name), Err(_)) => {
-                host.eq_ignore_ascii_case(name)
-                    || host.len().checked_sub(name.len()).is_some_and(|start| {
-                        host.as_bytes().get(..start).is_some_and(|prefix| prefix.ends_with(b"."))
-                            && host.get(start..).is_some_and(|suffix| suffix.eq_ignore_ascii_case(name))
-                    })
+        self.entries.as_slice().iter().any(|(entry, required)| {
+            if required.is_some() && *required != port {
+                return false;
+            }
+            match (entry, &address) {
+                (Bypass::Range { net, bits }, Ok(address)) => within(*address, *net, *bits),
+                (Bypass::Range { .. }, Err(_)) | (Bypass::Name(_), Ok(_)) => false,
+                (Bypass::Name(name), Err(_)) => {
+                    host.eq_ignore_ascii_case(name)
+                        || host.len().checked_sub(name.len()).is_some_and(|start| {
+                            host.as_bytes().get(..start).is_some_and(|prefix| prefix.ends_with(b"."))
+                                && host.get(start..).is_some_and(|suffix| suffix.eq_ignore_ascii_case(name))
+                        })
+                }
             }
         })
     }
@@ -435,6 +484,10 @@ pub enum ProxyWhy {
     HostPort(HostPortWhy),
     /// The user or password is not UTF-8 once percent-decoded.
     NotUtf8(core::str::Utf8Error),
+    /// A colon in an HTTP Basic user would change the password boundary.
+    BasicUserColon,
+    /// HTTP Basic credentials cannot contain control bytes.
+    BasicControl,
     /// A password for SOCKS4, which has none.
     Socks4Password,
     /// A user with a NUL in it, which SOCKS4 can't send.
@@ -460,6 +513,8 @@ impl fmt::Display for ProxyWhy {
             ProxyWhy::NoHost => f.write_str("it names no host"),
             ProxyWhy::HostPort(why) => write!(f, "its host and port {}", why.says()),
             ProxyWhy::NotUtf8(why) => write!(f, "its percent-decoded user or password is not UTF-8: {why}"),
+            ProxyWhy::BasicUserColon => f.write_str("the HTTP proxy user contains a colon"),
+            ProxyWhy::BasicControl => f.write_str("the HTTP proxy user or password contains a control byte"),
             ProxyWhy::Socks4Password => f.write_str(
                 "SOCKS4 has no password, only a user: name it socks5:// or socks5h:// for a user and password",
             ),
@@ -567,6 +622,19 @@ fn percent_decoded<'a>(part: &str, alloc: SharedAlloc<'a>) -> Result<String<Shar
     String::try_from_str_in(text, alloc).map_err(ProxyWhy::Alloc)
 }
 
+/// Validate a socket host before using it in an authority or a diagnostic.
+fn tunnel_host(host: &str, port: u16) -> Result<Option<IpAddr>, TunnelWhy> {
+    match host.parse::<IpAddr>() {
+        Ok(ip) if port != 0 => Ok(Some(ip)),
+        Err(_) if !host.contains(['[', ']'])
+            && HostPort::new(host.strip_suffix('.').unwrap_or(host), port).is_ok() => Ok(None),
+        Ok(_) | Err(_) => Err(TunnelWhy::ConnectAnswer(blaze_h1::Error {
+            at: 0,
+            why: blaze_h1::Why::Host,
+        })),
+    }
+}
+
 /// `host:port`, an IPv6 host in brackets, in `alloc`.
 fn authority<'b>(host: &str, port: u16, alloc: SharedAlloc<'b>) -> Result<String<SharedAlloc<'b>>, TunnelWhy> {
     use core::fmt::Write;
@@ -647,7 +715,7 @@ impl fmt::Display for TunnelWhy {
             TunnelWhy::BudgetExceeded => write!(f, "proxy data exceeds {} bytes", crate::client::ANSWER.most_head),
             TunnelWhy::EarlyBytes => f.write_str("it sent bytes before it was asked anything"),
             TunnelWhy::ConnectAnswer(why) if why.why == blaze_h1::Why::Host => {
-                f.write_str("the tunnel destination has an invalid host or port")
+                f.write_str("the proxy or tunnel destination has an invalid host or port")
             }
             TunnelWhy::ConnectAnswer(why) => write!(f, "it answered CONNECT with {why}"),
             TunnelWhy::ConnectRefused { status } => {
@@ -776,14 +844,7 @@ impl<'a> Handshake<'a> {
         if host.len() > 255 && matches!(proxy.kind, ProxyKind::Socks5 { remote_dns: true }) {
             return Err(TunnelWhy::Socks5NameTooLong);
         }
-        let address = match host.parse::<IpAddr>() {
-            Ok(ip) if port != 0 => Some(ip),
-            Err(_) if !host.contains(['[', ']'])
-                && HostPort::new(host.strip_suffix('.').unwrap_or(host), port).is_ok() => None,
-            Ok(_) | Err(_) => {
-                return Err(TunnelWhy::ConnectAnswer(blaze_h1::Error { at: 0, why: blaze_h1::Why::Host }));
-            }
-        };
+        let address = tunnel_host(host, port)?;
         let mut it = Handshake {
             // One per connection through a proxy, the proxy it goes through.
             proxy: proxy.try_clone_in(alloc).map_err(TunnelWhy::Alloc)?,
@@ -898,7 +959,9 @@ impl<'a> Handshake<'a> {
                             self.state = State::Connect { taken };
                             return Ok(None);
                         };
-                        if (byte == b'\n') != (self.input.as_slice().last() == Some(&b'\r')) {
+                        if (byte == b'\n') != (self.input.as_slice().last() == Some(&b'\r'))
+                            || (byte.is_ascii_control() && !matches!(byte, b'\t' | b'\r' | b'\n'))
+                        {
                             return Err(TunnelWhy::ConnectAnswer(blaze_h1::Error {
                                 at: u64::from(taken),
                                 why: blaze_h1::Why::HeaderLine,
@@ -1118,5 +1181,95 @@ fn socks5_says(reply: u8) -> &'static str {
         7 => "it does not take the command (CONNECT)",
         8 => "it does not take the address's kind",
         _ => "a reply RFC 1928 has no meaning for",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Handshake, NoProxy, Proxies, ProxyWhy, TunnelWhy, Var, parse_proxy};
+    use blaze_own::{String, format_in, testing::heap};
+
+    #[test]
+    fn no_proxy_respects_ports_and_label_boundaries() {
+        let alloc = heap().shared();
+        let proxy = parse_proxy("all_proxy", "proxy.test", alloc).unwrap();
+        let no_proxy = NoProxy::parse(
+            "NO_PROXY", "  *.Example.test.:443,\t[::1]:8080 , 192.0.2.1:80,::2", alloc,
+        ).unwrap();
+        let proxies = Proxies { http: Some(proxy.clone()), https: Some(proxy), no_proxy };
+        assert!(proxies.of(true, "a.EXAMPLE.test").is_none());
+        assert!(proxies.of(false, "example.test").is_some());
+        assert!(proxies.of(true, "evil-example.test").is_some());
+        assert!(proxies.of_port(true, "example.test", 8443).is_some());
+        assert!(proxies.of_port(false, "::1", 8080).is_none());
+        assert!(proxies.of_port(false, "[::1]", 8081).is_some());
+        assert!(proxies.of(false, "::2").is_none());
+        assert!(proxies.of(false, "192.0.2.1").is_none());
+        assert!(proxies.of(true, "192.0.2.1").is_some());
+        assert!(proxies.no_proxy.matches("[::1]:8080"));
+        assert!(!proxies.no_proxy.matches("[::1]"));
+        for rule in ["*example.test", "**.example.test", "example.test:0", "[::1]:65536"] {
+            assert!(NoProxy::parse("NO_PROXY", rule, alloc).is_err());
+        }
+    }
+
+    #[test]
+    fn proxy_diagnostics_hide_credentials_even_before_parsing() {
+        let alloc = heap().shared();
+        let raw = "http://hidden:secret@proxy.test";
+        let mut proxy = parse_proxy("https_proxy", raw, alloc).unwrap();
+        let var = Var::Text(raw);
+        let debug = format_in!(alloc, "{var:?} {proxy:?}");
+        assert!(!debug.contains("hidden") && !debug.contains("secret"));
+        proxy.host = String::from_str_in(raw, alloc);
+        assert!(!format_in!(alloc, "{proxy:?}").contains("secret"));
+        assert!(proxy.at(alloc).is_err());
+        assert!(Handshake::new(&proxy, "example.test", 443, alloc).is_err());
+    }
+
+    #[test]
+    fn basic_auth_rejects_decoded_controls_before_connect() {
+        let alloc = heap().shared();
+        let proxy = parse_proxy("https_proxy", "a%3Ab:p@proxy.test", alloc).unwrap();
+        assert_eq!(proxy.auth.unwrap().basic(alloc), Err(TunnelWhy::Credentials(ProxyWhy::BasicUserColon)));
+        let proxy = parse_proxy("https_proxy", "a:b%3Ac@proxy.test", alloc).unwrap();
+        assert!(proxy.auth.unwrap().basic(alloc).is_ok());
+        for raw in ["a%00b:p@proxy.test", "a:p%0D%0A@proxy.test", "a:%7F@proxy.test"] {
+            let proxy = parse_proxy("https_proxy", raw, alloc).unwrap();
+            assert_eq!(proxy.auth.as_ref().unwrap().basic(alloc), Err(TunnelWhy::Credentials(ProxyWhy::BasicControl)));
+            assert!(Handshake::new(&proxy, "example.test", 443, alloc).is_err());
+        }
+    }
+
+    #[test]
+    fn connect_rejects_controls_before_buffering_a_whole_line() {
+        let alloc = heap().shared();
+        let proxy = parse_proxy("https_proxy", "proxy.test", alloc).unwrap();
+        for byte in [0, 1, 11, 31, 127] {
+            let mut tunnel = Handshake::new(&proxy, "example.test", 443, alloc).unwrap();
+            assert!(!tunnel.outgoing().is_empty());
+            assert!(tunnel.received(b"HTTP/1.1 200 OK\r\nX: ").unwrap().is_none());
+            assert!(tunnel.received(&[byte]).is_err());
+            assert!(tunnel.received(b"\r\n\r\n").is_err());
+        }
+    }
+
+    #[test]
+    fn connect_keeps_one_head_budget_and_rejects_ambiguous_framing() {
+        let alloc = heap().shared();
+        let proxy = parse_proxy("https_proxy", "proxy.test", alloc).unwrap();
+        let mut tunnel = Handshake::new(&proxy, "example.test", 443, alloc).unwrap();
+        assert!(!tunnel.outgoing().is_empty());
+        let ambiguous = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(tunnel.received(ambiguous).is_err());
+
+        let mut tunnel = Handshake::new(&proxy, "example.test", 443, alloc).unwrap();
+        assert!(!tunnel.outgoing().is_empty());
+        let interim = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+        let most = usize::try_from(crate::client::ANSWER.most_head).unwrap();
+        for _ in 0..most.saturating_sub(1) / interim.len() {
+            assert!(tunnel.received(interim).unwrap().is_none());
+        }
+        assert!(tunnel.received(b"HTTP/1.1 200 Connection Established\r\n\r\n").is_err());
     }
 }

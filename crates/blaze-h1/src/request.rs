@@ -8,7 +8,7 @@
 use crate::{
     error::{Error, Why},
     out::Out,
-    redirect::{Origin, endpoint},
+    redirect::{Origin, endpoint, split_authority, valid_path_query},
 };
 
 /// Bytes `first..=last` of a resource, or from `first` to its end.
@@ -75,23 +75,26 @@ pub fn write_request<O: Out + ?Sized>(request: &Request<'_>, out: &mut O) -> Res
         return Err(fail(Why::Method));
     }
     let t = request.target.as_bytes();
-    if !t.iter().all(|&b| b.is_ascii_graphic() && b != b'#' && b != b'\\') {
-        return Err(fail(Why::Target));
-    }
     let h = request.host.as_bytes();
     let host = endpoint(Origin { scheme: "http", authority: request.host }).ok_or(fail(Why::Host))?;
-    if !t.starts_with(b"/") {
+    let path_query = if t.starts_with(b"/") {
+        request.target
+    } else {
         // Only a plain HTTP proxy gets absolute form. Its routing authority must
         // agree with Host even when one spelling omits the default port.
         let (scheme, rest) = request.target.split_once("://").ok_or(fail(Why::Target))?;
         if !scheme.eq_ignore_ascii_case("http") {
             return Err(fail(Why::Target));
         }
-        let authority = rest.split(['/', '?']).next().ok_or(fail(Why::Target))?;
+        let (authority, tail) = split_authority(rest).ok_or(fail(Why::Target))?;
         let proxy = endpoint(Origin { scheme: "http", authority }).ok_or(fail(Why::Target))?;
         if !host.same(proxy) {
             return Err(fail(Why::Target));
         }
+        tail
+    };
+    if !valid_path_query(path_query) {
+        return Err(fail(Why::Target));
     }
     if request.headers.len() > usize::from(u16::MAX) {
         return Err(fail(Why::HeadersOver { most: u16::MAX }));
@@ -189,4 +192,24 @@ fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
         digits = rest;
     }
     digits
+}
+
+#[test]
+fn invalid_request_uri_is_refused_before_output() {
+    let mut out = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let request = Request {
+        method: "GET",
+        target: "/",
+        host: "example.test",
+        range: None,
+        headers: &[],
+        body_len: None,
+        close: false,
+    };
+    for target in ["/%", "/%a", "/?q=%2x", "/a|b", "/x\r", "/x\n", "http://example.test/%zz"] {
+        assert_eq!(write_request(&Request { target, ..request }, &mut out).map_err(|e| e.why), Err(Why::Target));
+        assert!(out.is_empty());
+    }
+    let proxy = Request { target: "HTTP://EXAMPLE.test:80/%2F?a=%23?b", ..request };
+    assert!(write_request(&proxy, &mut out).is_ok());
 }

@@ -28,12 +28,13 @@ use blaze_pqc::zeroize_bytes;
 
 use crate::error::{AlertDescription, HandshakeError, RecordError, TlsError};
 use crate::handshake::{
-    AlpnList, EXT_ALPN, EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY,
+    AlpnList, EXT_ALPN, EXT_CERTIFICATE_AUTHORITIES, EXT_EARLY_DATA, EXT_KEY_SHARE,
+    EXT_OID_FILTERS, EXT_POST_HANDSHAKE_AUTH, EXT_PRE_SHARED_KEY, EXT_SIGNATURE_ALGORITHMS_CERT,
     EXT_PSK_KEY_EXCHANGE_MODES, EXT_QUIC_TRANSPORT_PARAMETERS, EXT_SERVER_NAME,
     EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, HT_CERTIFICATE, HT_CERTIFICATE_VERIFY,
     HT_CLIENT_HELLO, HT_ENCRYPTED_EXTENSIONS, HT_FINISHED, HT_KEY_UPDATE, HT_SERVER_HELLO,
     MAX_ALPN_LEN, NamedGroup, ProtocolVersion, Reader, SeenExtensions, SignatureScheme,
-    TLS_VERSION_13, TlsPolicy, Writer,
+    TLS_VERSION_13, TlsPolicy, Writer, mark_codepoint, validate_authorities, validate_codepoints,
 };
 use crate::key_schedule::{
     Digest, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
@@ -439,13 +440,17 @@ pub(crate) fn parse_client_hello<'a>(
     policy: TlsPolicy,
     server_alpn: &AlpnList,
 ) -> Result<ParsedClientHello<'a>, TlsError> {
-    let [HT_CLIENT_HELLO, _, _, _, body @ ..] = raw_msg else {
+    let mut header = Reader::new(raw_msg);
+    let kind = header.read_u8("ClientHello type")?;
+    if kind != HT_CLIENT_HELLO {
         return Err(HandshakeError::UnexpectedMessage {
             expected: "ClientHello",
-            got: raw_msg.first().copied().unwrap_or(0),
+            got: kind,
         }
         .into());
-    };
+    }
+    let body = header.read_vec_u24("ClientHello length")?;
+    header.expect_empty("ClientHello trailing bytes")?;
     let mut r = Reader::new(body);
     let legacy_version = r.read_u16("ClientHello.legacy_version")?;
     if legacy_version != LEGACY_VERSION_TLS12 {
@@ -593,15 +598,27 @@ pub(crate) fn parse_client_hello<'a>(
                 let list = sr.read_vec_u16("SNI list")?;
                 sr.expect_empty("SNI trailing")?;
                 let mut lr = Reader::new(list);
-                while !lr.is_empty() {
-                    let kind = lr.read_u8("SNI name_type")?;
-                    let name = lr.read_vec_u16("SNI host_name")?;
-                    if kind == 0 {
-                        if let Ok(s) = core::str::from_utf8(name) {
-                            sni = Some(s);
-                        }
-                    }
+                // RFC 6066 §3 defines only host_name and forbids duplicate name types.
+                if lr.read_u8("SNI name_type")? != 0 {
+                    return Err(HandshakeError::MalformedMessage("SNI name_type").into());
                 }
+                let name = lr.read_vec_u16("SNI host_name")?;
+                lr.expect_empty("SNI extra name")?;
+                let Ok(host) = core::str::from_utf8(name) else {
+                    return Err(TlsError::InvalidServerName);
+                };
+                if host.ends_with('.') || crate::ServerName::try_from_str(host)?.as_dns_str().is_none() {
+                    return Err(TlsError::InvalidServerName);
+                }
+                sni = Some(host);
+            }
+            EXT_OID_FILTERS => return Err(HandshakeError::UnexpectedExtension(ext_type).into()),
+            EXT_CERTIFICATE_AUTHORITIES => validate_authorities(ext_data)?,
+            EXT_SIGNATURE_ALGORITHMS_CERT => {
+                validate_codepoints(ext_data, "signature_algorithms_cert")?;
+            }
+            EXT_POST_HANDSHAKE_AUTH => {
+                Reader::new(ext_data).expect_empty("post_handshake_auth")?;
             }
             EXT_QUIC_TRANSPORT_PARAMETERS => {
                 quic_transport_params = Some(ext_data);
@@ -727,17 +744,11 @@ pub(crate) fn parse_client_hello<'a>(
         if share.is_empty() {
             return Err(HandshakeError::InvalidKeyShare.into());
         }
-        let byte = gcode.checked_div(8).ok_or(HandshakeError::InvalidKeyShare)?;
-        let slot = seen_groups
-            .get_mut(usize::from(byte))
-            .ok_or(HandshakeError::InvalidKeyShare)?;
-        let bit = 1u8
-            .checked_shl(u32::from(gcode % 8))
-            .ok_or(HandshakeError::InvalidKeyShare)?;
-        if *slot & bit != 0 {
-            return Err(HandshakeError::MalformedMessage("duplicate key_share group").into());
-        }
-        *slot |= bit;
+        mark_codepoint(
+            &mut seen_groups,
+            gcode,
+            HandshakeError::MalformedMessage("duplicate key_share group"),
+        )?;
         // RFC 8446 §4.2.8: shares form an ordered subset, including unknown codes.
         if let Some(ref mut remaining) = advertised {
             if !remaining.any(|code| code == gcode.to_be_bytes()) {
@@ -1318,8 +1329,8 @@ impl TlsServerConnection {
         }
 
         let mut scratch = [0u8; HS_REASSEMBLY_CAP];
-        while let Some((kind, msg)) = self.hs_buf.pop_handshake(&mut scratch)? {
-            let key_change = match self.phase {
+        while let Some((kind, msg)) = self.hs_buf.pop_record_handshake(&mut scratch)? {
+            match self.phase {
                 ServerPhase::ExpectClientHello => self.on_client_hello(msg)?,
                 ServerPhase::ExpectClientFinished => self.on_client_finished(msg)?,
                 ServerPhase::Connected => {
@@ -1332,18 +1343,12 @@ impl TlsServerConnection {
                     }
                     self.on_key_update(msg)?
                 }
-            };
-            if key_change && !self.hs_buf.is_empty() {
-                return Err(HandshakeError::MalformedMessage(
-                    "coalesced handshake bytes across key-change boundary",
-                )
-                .into());
             }
         }
         Ok(())
     }
 
-    fn on_client_hello(&mut self, raw_ch: &[u8]) -> Result<bool, TlsError> {
+    fn on_client_hello(&mut self, raw_ch: &[u8]) -> Result<(), TlsError> {
         let parsed = parse_client_hello(raw_ch, self.config.policy, &self.config.alpn)?;
         if !parsed.has_signature_algorithms {
             return Err(HandshakeError::MissingExtension(EXT_SIGNATURE_ALGORITHMS).into());
@@ -1487,10 +1492,10 @@ impl TlsServerConnection {
         self.client_app_secret = Some(client_app);
         self.server_app_secret = Some(server_app);
         self.phase = ServerPhase::ExpectClientFinished;
-        Ok(true)
+        Ok(())
     }
 
-    fn on_client_finished(&mut self, raw_cf: &[u8]) -> Result<bool, TlsError> {
+    fn on_client_finished(&mut self, raw_cf: &[u8]) -> Result<(), TlsError> {
         let [HT_FINISHED, _, _, _, body @ ..] = raw_cf else {
             return Err(HandshakeError::UnexpectedMessage {
                 expected: "Finished",
@@ -1519,11 +1524,11 @@ impl TlsServerConnection {
             .ok_or(HandshakeError::MalformedMessage("missing client_app_secret"))?;
         self.recv_cipher = Some(RecordCipher::from_traffic_secret(suite, client_app));
         self.phase = ServerPhase::Connected;
-        Ok(true)
+        Ok(())
     }
 
     /// Handle RFC 8446 §4.6.3 post-handshake `KeyUpdate` from the client.
-    fn on_key_update(&mut self, raw_ku: &[u8]) -> Result<bool, TlsError> {
+    fn on_key_update(&mut self, raw_ku: &[u8]) -> Result<(), TlsError> {
         let &[HT_KEY_UPDATE, _, _, _, req] = raw_ku else {
             return Err(HandshakeError::MalformedMessage("KeyUpdate length").into());
         };
@@ -1564,7 +1569,7 @@ impl TlsServerConnection {
             self.send_cipher = Some(RecordCipher::from_traffic_secret(suite, &next_server));
             self.server_app_secret = Some(next_server);
         }
-        Ok(true)
+        Ok(())
     }
 }
 

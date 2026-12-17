@@ -119,7 +119,7 @@ pub struct Transmit {
 }
 
 /// A WebTransport CONNECT as the server's asker sees it, in the endpoint's allocator.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionRequest<'a> {
     pub peer: SocketAddr,
     pub authority: String<SharedAlloc<'a>>,
@@ -129,6 +129,32 @@ pub struct SessionRequest<'a> {
     pub user_agent: Option<String<SharedAlloc<'a>>>,
     /// Every field, pseudo-fields too, in the order sent.
     pub headers: Scratch<'a, (String<SharedAlloc<'a>>, String<SharedAlloc<'a>>)>,
+}
+
+impl fmt::Debug for SessionRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionRequest")
+            .field("peer", &self.peer)
+            .field("header_count", &self.headers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[test]
+fn session_request_debug_omits_headers_and_query() {
+    let alloc = blaze_own::testing::heap().shared();
+    let text = |value: &str| String::from_str_in(value, alloc);
+    let mut headers = Scratch::new(alloc);
+    headers.push((text("authorization"), text("Bearer private-token")));
+    let request = SessionRequest {
+        peer: SocketAddr::from(([127, 0, 0, 1], 443)),
+        authority: text("example.test"),
+        path: text("/?private-query"),
+        origin: None,
+        user_agent: None,
+        headers,
+    };
+    assert!(!format_in!(alloc, "{request:?}").contains("private"));
 }
 
 /// How a session ended.
@@ -351,8 +377,8 @@ enum Kind {
     Control,
     /// The peer's control stream.
     PeerControl,
-    /// The peer's QPACK streams: with no dynamic table, nothing on them matters.
-    Drain,
+    /// Only zero-capacity updates and stream cancellations are valid, respectively.
+    Qpack(Instructions),
     /// A CONNECT stream, this side's or the peer's.
     Request,
     /// A WebTransport stream; `open` once its session is open and the asker told.
@@ -361,6 +387,57 @@ enum Kind {
     Get(u64),
     /// A plain request this server was handed, by its number.
     Serve(u64),
+}
+
+/// Static QPACK permits only zero capacity updates on the encoder stream
+/// and stream cancellations on the decoder stream. Leave a split ID buffered.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Instructions {
+    Encoder,
+    Decoder,
+}
+
+impl Instructions {
+    #[blaze::pure]
+    fn consumed(self, input: &[u8]) -> Result<usize, u64> {
+        match self {
+            Self::Encoder => {
+                if input.iter().any(|&byte| byte != 0x20) {
+                    return Err(code::QPACK_ENCODER_STREAM_ERROR);
+                }
+                Ok(input.len())
+            }
+            Self::Decoder => {
+                let mut at = 0;
+                while let Some(&first) = input.get(at) {
+                    // Section acknowledgments use a seven-bit prefix, so e.g.
+                    // 0xbf is already complete and must not wait for another byte.
+                    if first >> 6 != 1 {
+                        return Err(code::QPACK_DECODER_STREAM_ERROR);
+                    }
+                    let start = at;
+                    match qpack::get_int(input, &mut at, 6) {
+                        Ok((1, stream_id)) if stream_id <= varint::MAX => {}
+                        Err(qpack::QpackError::CutInteger) => return Ok(start),
+                        Ok(_) | Err(_) => return Err(code::QPACK_DECODER_STREAM_ERROR),
+                    }
+                }
+                Ok(at)
+            }
+        }
+    }
+}
+
+#[test]
+fn static_qpack_consumes_only_complete_permitted_instructions() {
+    use Instructions::{Decoder, Encoder};
+    assert_eq!(Encoder.consumed(&[0x20, 0x20]), Ok(2));
+    assert_eq!(Encoder.consumed(&[0x20, 0x21]), Err(code::QPACK_ENCODER_STREAM_ERROR));
+    assert_eq!(Decoder.consumed(&[0x40, 0x7f, 0x80]), Ok(1));
+    assert_eq!(Decoder.consumed(&[0x7f, 0x80, 1]), Ok(3));
+    for byte in [0, 1, 0x3f, 0x80, 0xbf, 0xff] {
+        assert_eq!(Decoder.consumed(&[byte]), Err(code::QPACK_DECODER_STREAM_ERROR));
+    }
 }
 
 struct Stream<'a> {
@@ -1820,7 +1897,7 @@ impl<'a> Conn<'a> {
             // A request is sent whole with its FIN, so a server that stops it wants nothing
             // more of it; a refusal comes as the reset of its answer, which ends it.
             Kind::Get(_) | Kind::PeerUni | Kind::PeerBidi | Kind::PeerControl
-            | Kind::Drain | Kind::Wt { open: false, .. } => {}
+            | Kind::Qpack(_) | Kind::Wt { open: false, .. } => {}
         }
     }
 
@@ -1838,7 +1915,7 @@ impl<'a> Conn<'a> {
                 // Held for a session not yet open: read no further than its header.
                 Kind::Wt { open: false, .. } => 0,
                 Kind::PeerUni | Kind::PeerBidi | Kind::PeerControl | Kind::Control
-                | Kind::Drain | Kind::Request | Kind::Serve(_) => WINDOW,
+                | Kind::Qpack(_) | Kind::Request | Kind::Serve(_) => WINDOW,
             };
             if room == 0 {
                 return;
@@ -1929,7 +2006,7 @@ impl<'a> Conn<'a> {
         let Some(stream) = self.streams.get(&id) else { return };
         let Some(end) = end else { return };
         match stream.kind {
-            Kind::PeerControl | Kind::Drain => {
+            Kind::PeerControl | Kind::Qpack(_) => {
                 self.fail(
                     code::H3_CLOSED_CRITICAL_STREAM,
                     Step::Stream,
@@ -2054,8 +2131,12 @@ impl<'a> Conn<'a> {
                                 );
                             }
                             *slot = Some(id);
-                            stream.inbuf.clear();
-                            stream.kind = Kind::Drain;
+                            stream.inbuf.discard_prefix(n);
+                            stream.kind = if ty == frame::STREAM_QPACK_ENCODER {
+                                Kind::Qpack(Instructions::Encoder)
+                            } else {
+                                Kind::Qpack(Instructions::Decoder)
+                            };
                         }
                         frame::STREAM_PUSH => {
                             // No MAX_PUSH_ID is ever sent, so no push ID is allowed (RFC 9114,
@@ -2120,8 +2201,12 @@ impl<'a> Conn<'a> {
                 Kind::Request => return self.request_frames(id, cx),
                 Kind::Get(n) => return self.get_frames(id, n, cx),
                 Kind::Serve(n) => return self.serve_frames(id, n, cx),
-                Kind::Drain => {
-                    stream.inbuf.clear();
+                Kind::Qpack(instructions) => {
+                    match instructions.consumed(stream.inbuf.as_slice()) {
+                        Ok(n) => stream.inbuf.discard_prefix(n),
+                        Err(code) => return self.fail(code, Step::Stream,
+                            format_args!("invalid QPACK instruction for static fields"), cx),
+                    }
                     return;
                 }
                 Kind::Wt { open: true, .. } => return self.deliver(id, cx),

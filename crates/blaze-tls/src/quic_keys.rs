@@ -1618,7 +1618,7 @@ impl QuicTlsClient {
         let mut inter_count = 0usize;
         while !lr.is_empty() {
             let data = lr.read_vec_u24("Cert.entry")?;
-            let _exts = lr.read_vec_u16("Cert.entry_exts")?;
+            crate::handshake::check_certificate_extensions(lr.read_vec_u16("Cert.entry_exts")?)?;
             if data.is_empty() {
                 return Err(HandshakeError::MalformedMessage("empty cert entry").into());
             }
@@ -1742,28 +1742,17 @@ impl QuicTlsClient {
         let exts = r.read_vec_u16("NST.exts")?;
         r.expect_empty("NST.trailing")?;
 
-        // Parse NST extensions: RFC 9001 §4.6.1 requires early_data max_early_data_size == 0xFFFF_FFFF.
-        let mut early_data_allowed = false;
-        let mut er = Reader::new(exts);
-        while !er.is_empty() {
-            let et = er.read_u16("NST ext type")?;
-            let ed = er.read_vec_u16("NST ext data")?;
-            if et == EXT_EARLY_DATA {
-                if early_data_allowed {
-                    return Err(HandshakeError::UnexpectedExtension(et).into());
-                }
-                if ed.len() != 4 {
-                    return Err(HandshakeError::MalformedMessage("NST early_data len").into());
-                }
-                if ed != u32::MAX.to_be_bytes() {
-                    return Err(HandshakeError::QUIC_INVALID_EARLY_DATA_SIZE.into());
-                }
-                early_data_allowed = true;
-            }
+        if ticket.is_empty() {
+            return Err(HandshakeError::MalformedMessage("empty NST ticket").into());
         }
+        let early_data_allowed = match crate::handshake::ticket_early_data(exts)? {
+            None => false,
+            Some(u32::MAX) => true,
+            Some(_) => return Err(HandshakeError::QUIC_INVALID_EARLY_DATA_SIZE.into()),
+        };
 
         // RFC 8446 §4.6.1: ignore zero-lifetime tickets; cap lifetime to 7 days.
-        if lifetime_s == 0 || ticket.is_empty() || ticket.len() > MAX_OPAQUE_TICKET_LEN {
+        if lifetime_s == 0 || ticket.len() > MAX_OPAQUE_TICKET_LEN {
             return Ok(());
         }
         let lifetime_s = lifetime_s.min(MAX_TICKET_LIFETIME_SECS);
@@ -2741,6 +2730,25 @@ mod tests {
         assert_eq!(ip.on_encrypted_extensions(&empty, &empty), invalid);
         assert_eq!(dns.on_encrypted_extensions(&nonempty, &nonempty), invalid);
         dns.on_encrypted_extensions(&empty, &empty).unwrap();
+    }
+
+    #[test]
+    fn ticket_requires_identity_and_unique_extension_types() {
+        let (mut c, _) = client("example.com", None, ISSUED);
+        let mut out = QuicTlsOutput::empty();
+        assert_eq!(
+            c.on_new_session_ticket(&[0; 13], &mut out),
+            Err(HandshakeError::MalformedMessage("empty NST ticket").into())
+        );
+        let duplicate = [
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 7, 0, 8,
+            0xfa, 0xfa, 0, 0, 0xfa, 0xfa, 0, 0,
+        ];
+        assert_eq!(
+            c.on_new_session_ticket(&duplicate, &mut out),
+            Err(HandshakeError::UnexpectedExtension(0xfafa).into())
+        );
+        assert!(out.new_ticket.is_none());
     }
 
     #[test]

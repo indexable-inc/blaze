@@ -232,6 +232,26 @@ impl<const N: usize> ByteBuf<N> {
         Ok(Some((kind, copied)))
     }
 
+    /// RFC 8446 §5.1. Check the record boundary before installing keys or emitting replies.
+    fn pop_record_handshake<'a>(
+        &mut self,
+        scratch: &'a mut [u8; N],
+    ) -> Result<Option<(u8, &'a [u8])>, HandshakeError> {
+        use handshake::{HT_CLIENT_HELLO, HT_FINISHED, HT_KEY_UPDATE, HT_SERVER_HELLO};
+
+        let Some((kind, message)) = self.pop_handshake(scratch)? else {
+            return Ok(None);
+        };
+        if matches!(kind, HT_CLIENT_HELLO | HT_SERVER_HELLO | HT_FINISHED | HT_KEY_UPDATE)
+            && !self.is_empty()
+        {
+            return Err(HandshakeError::MalformedMessage(
+                "coalesced handshake bytes across key-change boundary",
+            ));
+        }
+        Ok(Some((kind, message)))
+    }
+
     pub(crate) fn clear(&mut self) {
         self.len = 0;
     }
@@ -690,8 +710,8 @@ impl TlsClientConnection {
         }
 
         let mut scratch = [0u8; HS_REASSEMBLY_CAP];
-        while let Some((_, message)) = self.hs_buf.pop_handshake(&mut scratch)? {
-            let step = self.hs.handle_message(
+        while let Some((_, message)) = self.hs_buf.pop_record_handshake(&mut scratch)? {
+            let emit_len = self.hs.handle_message(
                 message,
                 verifier,
                 &mut self.send_cipher,
@@ -699,15 +719,7 @@ impl TlsClientConnection {
                 self.max_record_size,
                 self.out_wire.spare_mut(),
             )?;
-            self.out_wire.commit(step.emit_len);
-
-            // RFC 8446 §5.1: handshake messages MUST NOT span key-change boundaries.
-            if step.key_change_boundary && !self.hs_buf.is_empty() {
-                return Err(HandshakeError::MalformedMessage(
-                    "coalesced handshake bytes across key-change boundary",
-                )
-                .into());
-            }
+            self.out_wire.commit(emit_len);
         }
         Ok(())
     }

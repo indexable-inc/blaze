@@ -303,12 +303,21 @@ impl<'a> DropWith<Alloc<'a>> for TaskResultRecord {
 /// Untrusted until passed through [`verify_slice_response`] to obtain a
 /// [`VerifiedSliceResponse`].
 #[blaze::linear]
-#[derive(Debug, Eq)]
+#[derive(Eq)]
 pub struct SignedSliceResponse {
     pub slice_id: u64,
     pub records: Vec<TaskResultRecord>,
     pub worker_key_id: WorkerKeyId,
     pub auth_tag: AuthTag,
+}
+
+impl fmt::Debug for SignedSliceResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedSliceResponse")
+            .field("slice_id", &self.slice_id)
+            .field("record_count", &self.records.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for SignedSliceResponse {
@@ -554,31 +563,8 @@ pub(crate) fn verify_slice_response_planted<
 
     // A signature authenticates the sequence, but each task must bind to exactly
     // one record. The scheduler checks membership against the outstanding slice.
-    let count = response.records.len();
-    if count == 0 {
-        return Err(VerifyError::MalformedResponse(ProtocolError::Truncated {
-            needed: RESULT_RECORD_MIN_WIRE_LEN,
-            remaining: 0,
-        }));
-    }
-    if count > 1 {
-        let ids = Vec::<Digest>::try_with_capacity(count)
-            .map_err(|err| VerifyError::MalformedResponse(ProtocolError::AllocFailed(err)))?;
-        let mut ids = LinearGuard::new(ids, |v| v.drop_with(alloc));
-        for record in response.records.as_slice() {
-            ids.try_push(record.task_id).map_err(|refused| {
-                VerifyError::MalformedResponse(ProtocolError::AllocFailed(refused.why))
-            })?;
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        if ids.len() != count {
-            return Err(VerifyError::MalformedResponse(ProtocolError::TooManyTasks {
-                count,
-                limit: ids.len(),
-            }));
-        }
-    }
+    validate_task_ids(response.records.as_slice(), |record| record.task_id, RESULT_RECORD_MIN_WIRE_LEN)
+        .map_err(VerifyError::MalformedResponse)?;
 
     if !plant.has(ClusterPlant::SkipOutputDigestVerify) {
         for record in response.records.as_slice() {
@@ -592,6 +578,41 @@ pub(crate) fn verify_slice_response_planted<
     }
 
     Ok(VerifiedSliceResponse { inner: LinearGuard::dismiss(response) })
+}
+
+// The caller has already checked the wire count cap. Preserve the original
+// order (including signed record order) and sort only the fixed-width IDs.
+fn distinct_count<T>(
+    entries: &[T],
+    id: impl Fn(&T) -> Digest,
+) -> Result<usize, ProtocolError> using alloc: Alloc<'_> {
+    if entries.len() < 2 {
+        return Ok(entries.len());
+    }
+    let ids = Vec::<Digest>::try_with_capacity(entries.len())?;
+    let mut ids = LinearGuard::new(ids, |v| v.drop_with(alloc));
+    for entry in entries {
+        ids.try_push(id(entry)).map_err(|refused| ProtocolError::AllocFailed(refused.why))?;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids.len())
+}
+
+fn validate_task_ids<T>(
+    entries: &[T],
+    id: impl Fn(&T) -> Digest,
+    minimum: usize,
+) -> Result<(), ProtocolError> using alloc: Alloc<'_> {
+    let count = entries.len();
+    if count == 0 {
+        return Err(ProtocolError::Truncated { needed: minimum, remaining: 0 });
+    }
+    let limit = distinct_count(entries, id)?;
+    if limit != count {
+        return Err(ProtocolError::TooManyTasks { count, limit });
+    }
+    Ok(())
 }
 
 /// All canonical wire frames exchanged between coordinator and compute workers.
@@ -632,6 +653,26 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, ProtocolError> using allo
 }
 
 impl WireFrame {
+    fn validate_lists(&self) -> Result<(), ProtocolError> using alloc: Alloc<'_> {
+        match self {
+            WireFrame::HaveBlobsOffer(HaveBlobsOffer { digests, .. })
+            | WireFrame::WantBlobsReply(WantBlobsReply { missing_digests: digests, .. }) => {
+                let count = digests.len();
+                let limit = distinct_count(digests.as_slice(), |digest| *digest)?;
+                if limit != count {
+                    return Err(ProtocolError::TooManyBlobs { count, limit });
+                }
+                Ok(())
+            }
+            WireFrame::TaskSliceRequest(req) => {
+                validate_task_ids(req.tasks.as_slice(), |task| task.task_id, TASK_SPEC_WIRE_LEN)
+            }
+            // The verifier rejects missing or duplicate signed results so the
+            // scheduler can quarantine the peer without aborting the transport.
+            WireFrame::SignedSliceResponse(_) | WireFrame::BlobChunk(_) => Ok(()),
+        }
+    }
+
     /// Encodes this frame into a newly allocated canonical byte vector in `alloc`.
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> using alloc: Alloc<'_> {
         let mut out = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(alloc));
@@ -653,6 +694,7 @@ impl WireFrame {
             return Err(ProtocolError::FrameTooLarge { len: total_len, limit: MAX_FRAME_BYTES });
         }
         let payload_len_u32 = u32::try_from(payload_len)?;
+        self.validate_lists()?;
 
         let start = out.len();
         start.checked_add(total_len).ok_or(ProtocolError::LengthOverflow)?;
@@ -778,11 +820,10 @@ impl WireFrame {
             _ => return Err(ProtocolError::UnknownFrameTag { tag }),
         };
 
-        if let Err(err) = reader.require_remaining(0) {
-            frame.drop_with(alloc);
-            return Err(err);
-        }
-        Ok(frame)
+        let frame = LinearGuard::new(frame, |v| v.drop_with(alloc));
+        reader.require_remaining(0)?;
+        frame.validate_lists()?;
+        Ok(LinearGuard::dismiss(frame))
     }
 
     fn frame_tag(&self) -> u8 {

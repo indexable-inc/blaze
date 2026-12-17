@@ -83,7 +83,8 @@ impl<T> Drop for Buffer<'_, T> {
 
 impl<T: fmt::Debug> fmt::Debug for Buffer<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_slice(), f)
+        // Incoming and ConnectionEvent can contain a plaintext Initial token.
+        f.debug_struct("Buffer").field("len", &self.len()).finish_non_exhaustive()
     }
 }
 
@@ -624,13 +625,23 @@ pub enum Event<'a> {
 }
 
 /// Event emitted from a connection back to its [`crate::Endpoint`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EndpointEvent {
     Drained,
     /// Register the authenticated server token for packets without a routable DCID.
     StatelessResetToken(crate::wire::StatelessResetToken),
     /// Check & atomically reserve a 0-RTT ticket replay nonce for multi-packet PQ `ClientHello`.
     CheckTicketNonce([u8; 8]),
+}
+
+impl fmt::Debug for EndpointEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Drained => "Drained",
+            Self::StatelessResetToken(_) => "StatelessResetToken([REDACTED])",
+            Self::CheckTicketNonce(_) => "CheckTicketNonce([REDACTED])",
+        })
+    }
 }
 
 /// Event routed from [`crate::Endpoint`] into a [`crate::Connection`].

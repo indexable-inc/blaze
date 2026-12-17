@@ -54,8 +54,9 @@ fn parse_planted(
     let mut from = 0;
     for &cut in cuts.iter().chain(core::iter::once(&response.len())) {
         let cut = cut.clamp(from, response.len());
-        let fed = r.feed_planted(&response[from..cut], &mut out, plant)?;
-        if fed.done && fed.consumed < cut - from {
+        let part = response.get(from..cut).expect("clamped split");
+        let fed = r.feed_planted(part, &mut out, plant)?;
+        if fed.done && fed.consumed < part.len() {
             return Err(Error { at: 0, why: Why::AfterEnd });
         }
         from = cut;
@@ -68,17 +69,18 @@ fn parse_planted(
 /// trailer now and then.
 fn chunked(tape: &Tape, body: &[u8]) -> Bytes {
     let mut out = Vec::from_slice_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-A: b\r\n\r\n", heap());
-    let mut at = 0;
-    while at < body.len() {
-        let size = tape.int_in(1usize..=300, "chunk").min(body.len() - at);
+    let mut rest = body;
+    while !rest.is_empty() {
+        let size = tape.int_in(1usize..=300, "chunk").min(rest.len());
         out.extend_from_slice(format_in!(heap(), "{size:x}").as_bytes());
         if tape.coin("extension") {
             out.extend_from_slice(b";name=value");
         }
         out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&body[at..at + size]);
+        let (data, tail) = rest.get(..size).zip(rest.get(size..)).expect("bounded chunk");
+        out.extend_from_slice(data);
         out.extend_from_slice(b"\r\n");
-        at += size;
+        rest = tail;
     }
     out.extend_from_slice(b"0\r\n");
     if tape.coin("trailer") {
@@ -297,14 +299,14 @@ fn redirects(tape: &Tape) -> Result<(), Broken<CapBroken>> {
 /// many, and each is a parse of under 100 bytes.
 #[test]
 fn every_cap_refuses_exactly_what_passes_it() {
-    check(Config::cases(4000).must_reach_points(<CapPoint as Point>::IDS), caps);
+    check(Config::cases(4000).must_reach_points(CapPoint::IDS), caps);
 }
 
 #[test]
 fn length_close_and_empty_bodies() {
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
     let (status, body) = parse(r, &[3, 30], false).expect("length");
-    assert_eq!((status, body.as_slice()), (200, &b"hello"[..]));
+    assert_eq!((status, body.as_slice()), (200, b"hello".as_slice()));
     let r = b"HTTP/1.0 200 OK\r\n\r\nuntil the end";
     assert_eq!(parse(r, &[], false).expect("close").1.as_slice(), b"until the end");
     let r = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
@@ -360,9 +362,72 @@ fn ambiguous_framing_is_refused() {
 }
 
 #[test]
+fn singleton_fields_cannot_repeat_or_move_into_trailers() {
+    let singletons = [
+        ("Content-Type", "content-type"), ("Content-Location", "content-location"),
+        ("Authorization", "authorization"), ("Proxy-Authorization", "proxy-authorization"),
+    ];
+    for (name, lower) in singletons {
+        let wire = format_in!(heap(), "HTTP/1.1 200 OK\r\n{name}: one\r\n{lower}: two\r\n\r\n");
+        assert_eq!(parse(wire.as_bytes(), &[], false).map_err(|e| e.why), Err(Why::HeaderLine), "{name}");
+        let request = Request {
+            method: "GET", target: "/", host: "example.org", range: None, body_len: None, close: true,
+            headers: &[(name, "one"), (lower, "two")],
+        };
+        let result = write_request(&request, &mut Vec::new_in(heap())).map_err(|e| e.why);
+        assert_eq!(result, Err(Why::HeaderName { index: 1 }), "{lower}");
+    }
+    for name in singletons.into_iter().map(|(name, _)| name).chain([
+        "TE", "Expect", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range",
+    ]) {
+        let wire = format_in!(heap(), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{name}: x\r\n\r\n");
+        assert_eq!(parse(wire.as_bytes(), &[], false).map_err(|e| e.why), Err(Why::HeaderLine), "{name}");
+    }
+}
+
+#[test]
+fn bodyless_transfer_codings_are_checked_in_order() {
+    for (status, head) in [(200, true), (304, false)] {
+        for coding in [
+            "chunked, gzip", "gzip, CHUNKED, chunked", "chunked;ext=x", ", ,", "chunked,,gzip",
+            "bad/name", "foo;a=\"open", "foo;a=", "chunked\r\nTransfer-Encoding: chunked",
+        ] {
+            let wire = format_in!(heap(), "HTTP/1.1 {status} OK\r\nTransfer-Encoding: {coding}\r\n\r\n");
+            assert_eq!(parse(wire.as_bytes(), &[], head).map_err(|e| e.why), Err(Why::TransferEncoding), "{coding}");
+        }
+        let wire = format_in!(heap(), "HTTP/1.1 {status} OK\r\nTransfer-Encoding: foo;a=\"x,\\\"y\", CHUNKED\r\n\r\n");
+        assert!(parse(wire.as_bytes(), &[], head).expect("quoted parameter").1.is_empty());
+        for coding in [",gzip,,chunked, ", "gzip\r\nTransfer-Encoding: chunked", "gzip"] {
+            let wire = format_in!(heap(), "HTTP/1.1 {status} OK\r\nTransfer-Encoding: {coding}\r\n\r\n");
+            assert!(parse(wire.as_bytes(), &[], head).expect("coding metadata").1.is_empty());
+        }
+    }
+}
+
+#[test]
+fn chunk_size_width_and_trailer_bytes_have_exact_bounds() {
+    let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n00000000000000001\r\nx\r\n00000000000000000\r\n\r\n";
+    assert_eq!(parse(wire, &[], false).expect("leading zeroes").1.as_slice(), b"x");
+    let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: 01234567890123456789\r\nY: 01234567890123456789\r\n\r\n";
+    for cut in 0..=wire.len() {
+        let read = |most_head| parse_planted(Limits { most_head, ..LIMITS }, wire, &[cut], false, NoPlant);
+        assert!(read(52).is_ok());
+        assert_eq!(read(51).map_err(|e| e.why), Err(Why::HeadOver { most: 51 }));
+    }
+}
+
+#[test]
 fn line_and_framing_errors_survive_every_split() {
     for (wire, why) in [
         ("HTTP/1.1 200 OK\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 200 O\rK\r\n\r\n", Why::StatusLine),
+        ("HTTP/1.1 302 Found\r\nLocation: /a\nb\r\n\r\n", Why::HeaderLine),
+        ("HTTP/1.1 200 OK\r\nContent-Length: -0\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 200 OK\r\nContent-Length: ０\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0, 1\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 103 Early\r\nContent-Length: 0\r\n\r\n", Why::ContentLength),
+        ("HTTP/1.1 204 Empty\r\nTransfer-Encoding: chunked\r\n\r\n", Why::TransferEncoding),
+        ("HTTP/1.1 304 Cached\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", Why::LengthAndChunked),
         ("HTTP/1.1 200\tOK\r\n\r\n", Why::StatusLine),
         ("HTTP/1.1 200 O\x7fK\r\n\r\n", Why::StatusLine),
         ("HTTP/1.1 600 Invalid\r\n\r\n", Why::StatusLine),
@@ -388,6 +453,12 @@ fn line_and_framing_errors_survive_every_split() {
         ("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", Why::TransferEncoding),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", Why::LengthAndChunked),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;x=\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;x=\"a\\\"\r\n\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;x=\"a\\\x01\"\r\n\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;x=a,b\r\n\r\n", Why::ChunkSize),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\n", Why::ChunkEnd),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r0", Why::ChunkEnd),
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: a\rb\r\n\r\n", Why::HeaderLine),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n", Why::ChunkSize),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\n\r\n", Why::ChunkSize),
         ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: a\n\r\n", Why::HeaderLine),
@@ -528,8 +599,8 @@ fn requests_are_written_in_one_order_and_checked() {
     };
     write_request(&request, &mut out).expect("written");
     assert_eq!(
-        &out[..],
-        &b"GET /pack/abc HTTP/1.1\r\nHost: cache.example:8443\r\nRange: bytes=10-19\r\nUser-Agent: blaze\tclient\r\nAccept: */*\r\nConnection: close\r\n\r\n"[..]
+        out.as_slice(),
+        b"GET /pack/abc HTTP/1.1\r\nHost: cache.example:8443\r\nRange: bytes=10-19\r\nUser-Agent: blaze\tclient\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     let refuse = |r: Request<'_>| write_request(&r, &mut Vec::new_in(heap())).map_err(|e| e.why);
     for value in ["a\0b", "a\x0bb", "a\x7fb"] {
@@ -569,11 +640,11 @@ fn the_head_alone_is_taken_and_the_connection_kept_by_the_rules() {
     let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX:\ta\tb\t\r\nContent-Length: 3\r\n\r\nabc";
     for cut in 1..bytes.len() {
         let mut r = parser(LIMITS, Method::Other);
-        let first = r.feed_head(&bytes[..cut]).expect("a head");
-        let second = r.feed_head(&bytes[first.consumed..]).expect("a head");
+        let first = r.feed_head(bytes.get(..cut).expect("prefix")).expect("a head");
+        let second = r.feed_head(bytes.get(first.consumed..).expect("remainder")).expect("a head");
         assert_eq!(first.consumed + second.consumed, bytes.len() - 3, "cut at {cut}");
         assert!(r.has_head() && !second.done && r.content_length() == Some(3), "cut at {cut}");
-        assert_eq!(r.header("X"), Some(&b"a\tb"[..]));
+        assert_eq!(r.header("X"), Some(b"a\tb".as_slice()));
         let mut out = Vec::new_in(heap());
         assert_eq!(r.feed(b"abc", &mut out).map(|it| it.done), Ok(true));
         assert_eq!(out.as_slice(), b"abc");

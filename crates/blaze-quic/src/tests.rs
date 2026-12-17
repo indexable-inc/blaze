@@ -114,7 +114,7 @@ fn make_test_identity(seed_byte: u8) -> (Vec<u8, SharedAlloc<'static>>, [u8; 67]
         &exts,
     ]);
     let (sig, sig_len) = key.sign_sha256_der(&tbs);
-    let cert_der = der_seq(&[&tbs, alg, &der_bit_string(&sig[..sig_len])]);
+    let cert_der = der_seq(&[&tbs, alg, &der_bit_string(sig.get(..sig_len).unwrap())]);
     let pin = blaze_sha256::digest(&cert_der);
     (cert_der, key.to_pkcs8_der(), pin)
 }
@@ -339,10 +339,10 @@ fn varint_roundtrip_all_widths() {
         let written = vi.encode(&mut buf).unwrap();
         assert_eq!(written, expected_len);
         for end in 0..written {
-            assert!(VarInt::decode(&buf[..end]).is_none());
-            assert!(vi.encode(&mut buf[..end]).is_none());
+            assert!(VarInt::decode(buf.get(..end).unwrap()).is_none());
+            assert!(vi.encode(buf.get_mut(..end).unwrap()).is_none());
         }
-        let (decoded, used) = VarInt::decode(&buf[..written]).unwrap();
+        let (decoded, used) = VarInt::decode(buf.get(..written).unwrap()).unwrap();
         assert_eq!(decoded.into_inner(), val);
         assert_eq!(used, expected_len);
     }
@@ -386,13 +386,116 @@ fn frame_bounds_and_ack_underflow() {
     assert!(decode_frame(&[2, 2, 0, 1, 0, 0, 1], alloc()).is_err());
     assert!(decode_frame(&[2, 2, 0, 1, 0, 0, 0], alloc()).is_ok());
     let mut crypto = [0xff; 11];
-    crypto[0] = 6;
-    crypto[9] = 1;
+    *crypto.first_mut().unwrap() = 6;
+    *crypto.get_mut(9).unwrap() = 1;
     assert!(decode_frame(&crypto, alloc()).is_err());
     let mut stream = [0xff; 11];
-    stream[0] = 0x0c;
-    stream[1] = 0;
+    *stream.first_mut().unwrap() = 0x0c;
+    *stream.get_mut(1).unwrap() = 0;
     assert!(decode_frame(&stream, alloc()).is_err());
+}
+
+#[test]
+fn ack_receive_budget_tracks_available_wire_bytes() {
+    use crate::wire::{FRAME_ACK, FRAME_ACK_ECN, Frame, decode_frame, put_varint};
+
+    for ty in [FRAME_ACK, FRAME_ACK_ECN] {
+        for extra in [1023u64, 1024] {
+            let mut bytes = Buffer::new(alloc());
+            for field in [ty, 2048, 0, extra, 0] {
+                put_varint(&mut bytes, field).unwrap();
+            }
+            for _ in 0..extra {
+                bytes.try_extend_from_slice(&[0, 0]).unwrap();
+            }
+            if ty == FRAME_ACK_ECN {
+                bytes.try_extend_from_slice(&[0, 0, 0]).unwrap();
+            }
+            let (Frame::Ack(ack), used) = decode_frame(bytes.as_slice(), alloc()).unwrap()
+            else { panic!("expected ACK") };
+            assert_eq!(ack.ranges.len(), usize::try_from(extra).unwrap() + 1);
+            assert_eq!(used, bytes.len());
+            let (_, truncated) = bytes.as_slice().split_last().unwrap();
+            assert_eq!(decode_frame(truncated, alloc()).unwrap_err(), crate::TransportErrorCode::FRAME_ENCODING_ERROR);
+        }
+    }
+}
+
+#[test]
+fn debug_redacts_new_token_buffers_and_ticket_nonces() {
+    use core::fmt::{self, Write};
+
+    struct Output(Vec<u8, SharedAlloc<'static>>);
+    impl Write for Output {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut out = Output(Vec::new_in(alloc()));
+    let (frame, _) = crate::wire::decode_frame(&[7, 3, 11, 22, 33], alloc()).unwrap();
+    write!(&mut out, "{frame:?}").unwrap();
+    assert_eq!(out.0.as_slice(), b"NewToken([REDACTED])");
+
+    let render = |byte: u8| {
+        let mut bytes = Buffer::new(alloc());
+        bytes.try_extend_from_slice(&[byte; 8]).unwrap();
+        let event = crate::EndpointEvent::CheckTicketNonce([byte; 8]);
+        let mut output = Output(Vec::new_in(alloc()));
+        write!(&mut output, "{bytes:?} {event:?}").unwrap();
+        output.0
+    };
+    assert_eq!(render(11).as_slice(), render(22).as_slice());
+}
+
+#[test]
+fn version_negotiation_requires_whole_versions_and_bounded_cids() {
+    use crate::wire::inspect_packet;
+
+    let packet = [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    for end in 7..packet.len() {
+        assert!(inspect_packet(packet.get(..end).unwrap(), 0).is_err());
+    }
+    assert!(inspect_packet(&packet, 0).is_ok());
+    let mut long_cid = [0u8; 32];
+    *long_cid.first_mut().unwrap() = 0x80;
+    *long_cid.get_mut(5).unwrap() = 21;
+    *long_cid.last_mut().unwrap() = 2;
+    assert!(inspect_packet(&long_cid, 0).is_err());
+}
+
+#[test]
+fn version_negotiation_requires_an_initial_and_no_v1_echo() {
+    use crate::wire::{PacketHeader, inspect_packet};
+
+    // Read the deterministic IDs without advancing the client under test.
+    let mut initial = Buffer::new(alloc());
+    let (original, local) = {
+        let mut reference = LoopbackPair::new();
+        let tx = reference.client_conn.poll_transmit(reference.now, 1, &mut initial).unwrap();
+        initial.truncate(tx.size);
+        let PacketHeader::Long { dcid, scid, .. } = inspect_packet(initial.as_slice(), 0).unwrap()
+        else { panic!("expected Initial") };
+        (dcid, scid)
+    };
+    let mut vn = Vec::from_slice_in(&[0x80, 0, 0, 0, 0], alloc());
+    for cid in [local, original] {
+        vn.push(u8::try_from(cid.len()).unwrap());
+        vn.extend_from_slice(cid.as_bytes());
+    }
+    vn.extend_from_slice(&2u32.to_be_bytes());
+    let mut pair = LoopbackPair::new();
+    pair.deliver_to_client(&vn);
+    assert!(!pair.client_conn.is_closed());
+
+    initial.clear();
+    assert!(pair.client_conn.poll_transmit(pair.now, 1, &mut initial).is_some());
+    let without_echo = vn.len();
+    vn.extend_from_slice(&crate::QUIC_VERSION_1.to_be_bytes());
+    pair.deliver_to_client(&vn);
+    assert!(!pair.client_conn.is_closed());
+    pair.deliver_to_client(vn.as_slice().get(..without_echo).unwrap());
+    assert!(pair.client_conn.is_drained());
 }
 
 #[test]
@@ -413,7 +516,7 @@ fn transport_params_roundtrip() {
     let tp = TransportParams::from_config(&cfg, scid, Some(orig), 1200);
     let mut buf = [0u8; 256];
     let n = tp.encode(&mut buf).unwrap();
-    let decoded = TransportParams::decode(&buf[..n]).unwrap();
+    let decoded = TransportParams::decode(buf.get(..n).unwrap()).unwrap();
     assert_eq!(decoded.orig_dcid, Some(orig));
     assert_eq!(decoded.initial_scid, Some(scid));
     assert_eq!(decoded.initial_max_data, cfg.initial_max_data);
@@ -456,7 +559,7 @@ fn closing_before_server_flight_sends_one_datagram_per_level() {
     let mut pair = LoopbackPair::new();
     let mut buf = Buffer::new(alloc());
     while let Some(tx) = pair.client_conn.poll_transmit(pair.now, 1, &mut buf) {
-        if let Some(ev) = pair.route_to_server(&buf.as_slice()[..tx.size]) {
+        if let Some(ev) = pair.route_to_server(buf.as_slice().get(..tx.size).unwrap()) {
             pair.server_conn.as_mut().unwrap().handle_event(ev);
         }
         buf.clear();
@@ -470,7 +573,7 @@ fn closing_before_server_flight_sends_one_datagram_per_level() {
     for expected in [Some(LongPacketType::Initial), Some(LongPacketType::Handshake), None] {
         let start = buf.len();
         let tx = server.poll_transmit(pair.now, 1, &mut buf).unwrap();
-        let packet = &buf.as_slice()[start..];
+        let packet = buf.as_slice().get(start..).unwrap();
         assert_eq!(tx.size, packet.len());
         assert!(tx.size <= 1200);
         let (level, end) = match inspect_packet(packet, crate::DEFAULT_CID_LEN).unwrap() {
@@ -500,7 +603,7 @@ fn loopback_handshake_streams_datagrams_and_close() {
     });
     let mut off = 0;
     while off < payload.len() {
-        off += pair.client_conn.send_stream(sid).write(&payload[off..]).unwrap();
+        off += pair.client_conn.send_stream(sid).write(payload.get(off..).unwrap()).unwrap();
     }
     pair.client_conn.send_stream(sid).finish().unwrap();
     pair.pump();
@@ -696,7 +799,7 @@ fn initial_padding_and_exhausted_clock() {
     assert!(packet.is_empty());
     let tx = pair.client_conn.poll_transmit(pair.now, 1, &mut packet).unwrap();
     assert_eq!(tx.size, 1200);
-    assert!(pair.server_ep.handle(pair.now, CLIENT_ADDR, &packet.as_slice()[..1199]).is_none());
+    assert!(pair.server_ep.handle(pair.now, CLIENT_ADDR, packet.as_slice().get(..1199).unwrap()).is_none());
     pair.client_conn.close(Duration::MAX, VarInt::ZERO, b"done");
     assert_eq!(pair.client_conn.poll_timeout(), Some(Duration::MAX));
     pair.client_conn.handle_timeout(Duration::MAX);
@@ -733,8 +836,10 @@ fn retry_rfc9001_appendix_a4() {
         panic!("expected Retry");
     };
     assert_eq!(scid.as_bytes(), &source);
-    let (aad_packet, tag) = packet.split_at(packet_end - 16);
-    assert_eq!(&aad_packet[pn_offset..], b"token");
+    let tag_offset = packet_end.checked_sub(16).unwrap();
+    let aad_packet = packet.as_slice().get(..tag_offset).unwrap();
+    let tag = packet.as_slice().get(tag_offset..).unwrap();
+    assert_eq!(aad_packet.get(pn_offset..).unwrap(), b"token");
     assert!(blaze_tls::verify_quic_retry_integrity_tag(&odcid, aad_packet, tag));
     assert!(inspect_packet(&retry_packet(&odcid, &[], &source, b""), 0).is_err());
 }
@@ -777,7 +882,7 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
             let opened = unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote).unwrap();
             assert_eq!(opened.pn, next_pn);
             next_pn += 1;
-            let payload = &packet.as_slice()[opened.payload_start..opened.payload_end];
+            let payload = packet.as_slice().get(opened.payload_start..opened.payload_end).unwrap();
             let (Frame::Crypto { offset, data }, _) = decode_frame(payload, alloc()).unwrap() else {
                 panic!("expected ClientHello CRYPTO");
             };
@@ -801,7 +906,7 @@ fn only_first_authenticated_retry_rekeys_and_replays_client_hello() {
         let mut forged = retry_packet(odcid, dcid, retry_scid, b"forged");
         *forged.last_mut().unwrap() ^= 1;
         let mut modified = retry_packet(odcid, dcid, retry_scid, b"modified");
-        modified[0] ^= 1; // Even the unused Retry bits are covered by the tag.
+        *modified.first_mut().unwrap() ^= 1; // Even the unused Retry bits are covered by the tag.
         for bytes in [
             forged,
             modified,
@@ -852,7 +957,7 @@ fn authenticated_server_initial_precludes_retry_even_with_matching_scid() {
     assert_eq!(dcid, server);
     assert!(initial_token(packet.as_slice()).unwrap().is_empty());
     let opened = unprotect_and_open(packet.as_mut_slice(), pn_offset, true, None, &keys.remote).unwrap();
-    let payload = &packet.as_slice()[opened.payload_start..opened.payload_end];
+    let payload = packet.as_slice().get(opened.payload_start..opened.payload_end).unwrap();
     assert!(matches!(decode_frame(payload, alloc()), Ok((Frame::Ack(_), _))));
 }
 

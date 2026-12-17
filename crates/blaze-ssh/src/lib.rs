@@ -30,7 +30,7 @@ pub use config::{
 pub use known_hosts::{KnownHost, parse_known_hosts};
 pub use proto::{FrameCodec, FrameError, FrameLimits, Message, RemoteCompletion, RemoteGitSummary};
 
-use core::{fmt, ops::Deref};
+use core::fmt;
 
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard};
@@ -61,20 +61,10 @@ impl<'a, T: for<'b> DropWith<Alloc<'b>>> Guarded<'a, T> {
     }
 }
 
-impl<T> Deref for Guarded<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.inner.0
-    }
-}
-
-impl<T: Deref> fmt::Debug for Guarded<'_, T>
-where
-    T::Target: fmt::Debug,
-{
+// Commands, terminal output and proxy arguments may all carry credentials.
+impl<T> fmt::Debug for Guarded<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.inner.0.deref(), f)
+        f.write_str("[redacted]")
     }
 }
 
@@ -90,6 +80,18 @@ impl<T: Eq> Eq for Guarded<'_, T> {}
 pub type Text<'a> = Guarded<'a, String>;
 
 impl<'a> Guarded<'a, String> {
+    pub fn as_str(&self) -> &str {
+        self.inner.0.as_str()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_str().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
     pub fn try_from_str(value: &str) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         Ok(Self::guard(String::try_from_str(value)?))
     }
@@ -99,6 +101,22 @@ impl<'a> Guarded<'a, String> {
 pub type List<'a, T> = Guarded<'a, Vec<T>>;
 
 impl<'a, T> Guarded<'a, Vec<T>> {
+    pub fn as_slice(&self) -> &[T] {
+        self.inner.0.as_slice()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
     pub fn new() -> Self using alloc: Alloc<'a> {
         Self::guard(Vec::<T>::new())
     }

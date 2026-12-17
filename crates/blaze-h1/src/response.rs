@@ -115,33 +115,33 @@ impl Field {
     }
 }
 
-/// Non-framing singletons in one head. Framing fields have their own typed slots.
+/// Non-framing singletons in one head. Only ETag may appear in a trailer.
+const SINGLETONS: [(&[u8], Why); 9] = [
+    (b"host", Why::HeaderLine),
+    (b"range", Why::HeaderLine),
+    (b"etag", Why::HeaderLine),
+    (b"location", Why::Location),
+    (b"content-range", Why::ContentRange),
+    (b"content-type", Why::HeaderLine),
+    (b"content-location", Why::HeaderLine),
+    (b"authorization", Why::HeaderLine),
+    (b"proxy-authorization", Why::HeaderLine),
+];
+
 #[derive(Default)]
 pub(crate) struct Singletons {
-    host: bool,
-    range: bool,
-    etag: bool,
-    location: bool,
-    content_range: bool,
+    seen: [bool; SINGLETONS.len()],
 }
 
 impl Singletons {
     /// Record a header, identifying the repeated singleton on a duplicate.
     pub(crate) fn record(&mut self, name: &[u8]) -> Option<Why> {
-        let (slot, why) = if name.eq_ignore_ascii_case(b"etag") {
-            (&mut self.etag, Why::HeaderLine)
-        } else if name.eq_ignore_ascii_case(b"location") {
-            (&mut self.location, Why::Location)
-        } else if name.eq_ignore_ascii_case(b"content-range") {
-            (&mut self.content_range, Why::ContentRange)
-        } else if name.eq_ignore_ascii_case(b"host") {
-            (&mut self.host, Why::HeaderLine)
-        } else if name.eq_ignore_ascii_case(b"range") {
-            (&mut self.range, Why::HeaderLine)
-        } else {
-            return None;
-        };
-        core::mem::replace(slot, true).then_some(why)
+        for (&(field, why), slot) in SINGLETONS.iter().zip(self.seen.iter_mut()) {
+            if name.eq_ignore_ascii_case(field) {
+                return core::mem::replace(slot, true).then_some(why);
+            }
+        }
+        None
     }
 }
 
@@ -602,15 +602,16 @@ impl<A: Allocator> Response<A> {
                     return Err(Why::HeadersOver { most: self.limits.most_headers });
                 }
                 let (name, _) = field_parts(self.line.strip_suffix(b"\r\n").ok_or(Why::HeaderLine)?)?;
-                let forbidden: &[&[u8]] = &[
-                    b"content-length", b"transfer-encoding", b"host", b"connection", b"trailer",
-                    b"upgrade", b"content-range", b"content-encoding", b"content-type", b"range", b"location",
-                ];
-                if forbidden.iter().any(|field| name.eq_ignore_ascii_case(field)) {
-                    return Err(Why::HeaderLine);
-                }
                 let is_etag = name.eq_ignore_ascii_case(b"etag");
-                if etag && is_etag {
+                let forbidden: &[&[u8]] = &[
+                    b"content-length", b"transfer-encoding", b"connection", b"trailer", b"upgrade",
+                    b"content-encoding", b"te", b"expect", b"if-match", b"if-none-match",
+                    b"if-modified-since", b"if-unmodified-since", b"if-range",
+                ];
+                if (is_etag && etag)
+                    || (!is_etag && SINGLETONS.iter().any(|(field, _)| name.eq_ignore_ascii_case(field)))
+                    || forbidden.iter().any(|field| name.eq_ignore_ascii_case(field))
+                {
                     return Err(Why::HeaderLine);
                 }
                 let line_len = u32::try_from(self.line.len()).map_err(Why::Size)?;
@@ -689,13 +690,18 @@ impl<A: Allocator> Response<A> {
 
     /// How the body of a response of `status` is framed, and the `Content-Length` its head gave.
     fn framing(&self, version: Version, status: u16) -> Result<(Framing, Option<u64>), Why> {
+        let forbidden = status < 200 || status == 204;
+        let empty = self.method == Method::Head || forbidden || status == 304;
+        let mut metadata_chunked = None;
         let mut coding: Option<&[u8]> = None;
         let mut length: Option<u64> = None;
         let mut seen = Singletons::default();
         for field in self.fields.iter() {
             let (name, value) = field.parts(&self.head).ok_or(Why::HeaderLine)?;
             if name.eq_ignore_ascii_case(b"transfer-encoding") {
-                if coding.is_some() {
+                if empty {
+                    metadata_chunked = check_coding_metadata(value, metadata_chunked)?;
+                } else if coding.is_some() {
                     return Err(Why::TransferEncoding);
                 }
                 coding = Some(value);
@@ -709,15 +715,14 @@ impl<A: Allocator> Response<A> {
                 return Err(why);
             }
         }
-        let forbidden = status < 200 || status == 204;
-        let empty = self.method == Method::Head || forbidden || status == 304;
         if let Some(coding) = coding {
             if length.is_some() {
                 return Err(Why::LengthAndChunked);
             }
             // On HEAD and 304 the coding describes a hypothetical GET body (RFC 9112 §6.1).
             // No decoder is needed, but conflicting framing remains an error.
-            if forbidden || version == Version::Http10 || coding.is_empty()
+            if forbidden || version == Version::Http10
+                || (empty && metadata_chunked.is_none())
                 || (!empty && !coding.eq_ignore_ascii_case(b"chunked"))
             {
                 return Err(Why::TransferEncoding);
@@ -809,18 +814,65 @@ fn strip_trailing_ows(mut rest: &[u8]) -> &[u8] {
     rest
 }
 
-fn after_token(rest: &[u8]) -> Result<&[u8], Why> {
-    let end = rest.iter().position(|&b| matches!(b, b';' | b'=' | b' ' | b'\t')).unwrap_or(rest.len());
-    if !is_token(rest.get(..end).ok_or(Why::ChunkSize)?) {
-        return Err(Why::ChunkSize);
+fn take_token(rest: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = rest.iter().position(|&b| matches!(b, b',' | b';' | b'=' | b' ' | b'\t')).unwrap_or(rest.len());
+    let (token, tail) = rest.get(..end).zip(rest.get(end..))?;
+    is_token(token).then_some((token, tail))
+}
+
+/// Both chunk extensions and transfer parameters allow a token or quoted-string.
+/// read_line already excluded controls other than HTAB, including in quoted-pairs.
+fn after_value(input: &[u8]) -> Option<&[u8]> {
+    let Some(mut quoted) = input.strip_prefix(b"\"") else {
+        return take_token(input).map(|(_, tail)| tail);
+    };
+    loop {
+        if let Some(tail) = quoted.strip_prefix(b"\"") {
+            return Some(tail);
+        }
+        let pair = quoted.strip_prefix(b"\\").unwrap_or(quoted);
+        quoted = pair.get(1..)?;
     }
-    rest.get(end..).ok_or(Why::ChunkSize)
+}
+
+/// HEAD and 304 can describe codings we cannot decode. A comma inside a quoted
+/// parameter is data. Across field lines, None means no coding yet and Some(true)
+/// means chunked ended the list. The head limit bounds ignored empty elements.
+fn check_coding_metadata(mut rest: &[u8], mut chunked: Option<bool>) -> Result<Option<bool>, Why> {
+    loop {
+        rest = skip_ows(rest);
+        while let Some(tail) = rest.strip_prefix(b",") {
+            rest = skip_ows(tail);
+        }
+        if rest.is_empty() {
+            return Ok(chunked);
+        }
+        if chunked == Some(true) {
+            return Err(Why::TransferEncoding);
+        }
+        let (coding, tail) = take_token(rest).ok_or(Why::TransferEncoding)?;
+        rest = skip_ows(tail);
+        chunked = Some(coding.eq_ignore_ascii_case(b"chunked"));
+        if chunked == Some(true) && rest.starts_with(b";") {
+            return Err(Why::TransferEncoding);
+        }
+        while let Some(param) = rest.strip_prefix(b";") {
+            let (_, tail) = take_token(skip_ows(param)).ok_or(Why::TransferEncoding)?;
+            let raw = skip_ows(tail).strip_prefix(b"=").ok_or(Why::TransferEncoding)?;
+            rest = skip_ows(after_value(skip_ows(raw)).ok_or(Why::TransferEncoding)?);
+        }
+        if rest.is_empty() {
+            return Ok(chunked);
+        }
+        rest = rest.strip_prefix(b",").ok_or(Why::TransferEncoding)?;
+    }
 }
 
 /// RFC 9112 §7.1.1 permits whitespace around separators, not after the last extension.
 fn chunk_size(line: &[u8]) -> Result<u64, Why> {
     let mut value = 0u64;
     let mut rest = line;
+    // The line budget bounds leading zeroes. Checked arithmetic bounds the value.
     while let [byte, tail @ ..] = rest {
         let Some(digit) = char::from(*byte).to_digit(16) else {
             break;
@@ -833,19 +885,10 @@ fn chunk_size(line: &[u8]) -> Result<u64, Why> {
     }
     while !rest.is_empty() {
         let name = skip_ows(rest).strip_prefix(b";").ok_or(Why::ChunkSize)?;
-        rest = after_token(skip_ows(name))?;
+        let (_, tail) = take_token(skip_ows(name)).ok_or(Why::ChunkSize)?;
+        rest = tail;
         if let Some(raw) = skip_ows(rest).strip_prefix(b"=") {
-            let input = skip_ows(raw);
-            rest = match input.strip_prefix(b"\"") {
-                None => after_token(input)?,
-                Some(mut quoted) => loop {
-                    if let Some(tail) = quoted.strip_prefix(b"\"") {
-                        break tail;
-                    }
-                    let pair = quoted.strip_prefix(b"\\").unwrap_or(quoted);
-                    quoted = pair.get(1..).ok_or(Why::ChunkSize)?;
-                },
-            };
+            rest = after_value(skip_ows(raw)).ok_or(Why::ChunkSize)?;
         }
     }
     Ok(value)

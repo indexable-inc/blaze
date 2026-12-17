@@ -127,7 +127,7 @@ fn include_depth_and_request_are_owned_by_the_loader() {
     let LoadStep::Done(cfg) = loader.poll() else { panic!("unexpected nested request") };
     let hosts = cfg.list_hosts(8, alloc);
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].alias.as_str(), "accepted");
+    assert_eq!(hosts.as_slice().first().map(|h| h.alias.as_str()), Some("accepted"));
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn includes_skip_oversized_files_without_applying_a_prefix() {
     let LoadStep::Done(cfg) = loader.poll() else { panic!("unexpected request") };
     let hosts = cfg.list_hosts(8, alloc);
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].alias.as_str(), "ok");
+    assert_eq!(hosts.as_slice().first().map(|h| h.alias.as_str()), Some("ok"));
 }
 
 #[test]
@@ -201,10 +201,10 @@ github.com,140.82.121.3 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAA
 ";
     let hosts = parse_known_hosts(raw, 32, alloc);
     assert_eq!(hosts.len(), 3);
-    assert_eq!(hosts[0].host.as_str(), "github.com");
-    assert_eq!(hosts[0].port, None);
-    assert_eq!(hosts[2].host.as_str(), "blaze-vm.local");
-    assert_eq!(hosts[2].port, Some(2222));
+    assert_eq!(hosts.as_slice().first().map(|h| h.host.as_str()), Some("github.com"));
+    assert_eq!(hosts.as_slice().first().map(|h| h.port), Some(None));
+    assert_eq!(hosts.as_slice().get(2).map(|h| h.host.as_str()), Some("blaze-vm.local"));
+    assert_eq!(hosts.as_slice().get(2).map(|h| h.port), Some(Some(2222)));
 }
 
 #[test]
@@ -223,7 +223,7 @@ example,example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAA
 ";
     let hosts = parse_known_hosts(raw, 32, heap().alloc());
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].host.as_str(), "example");
+    assert_eq!(hosts.as_slice().first().map(|h| h.host.as_str()), Some("example"));
 }
 
 #[test]
@@ -296,12 +296,12 @@ fn bsh1_invalid_outbound_messages_leave_existing_bytes_unchanged() {
         let client_id = allocated(Text::try_from_str("client"));
         let hello = Message::Hello { version: 2, client_id };
         assert_eq!(FrameCodec::encode(&hello, wire.data_mut()), Err(FrameError::BadMagic));
-        assert_eq!(&wire[..], b"prefix");
+        assert_eq!(wire.as_slice(), b"prefix");
 
         let line = allocated(Text::try_from_str("é"));
         let request = Message::CompleteReq { req_id: 1, line, cursor: 1 };
         assert_eq!(FrameCodec::encode(&request, wire.data_mut()), Err(FrameError::InvalidCursor(1)));
-        assert_eq!(&wire[..], b"prefix");
+        assert_eq!(wire.as_slice(), b"prefix");
     };
 }
 
@@ -349,7 +349,8 @@ fn bsh1_receive_limit_failure_is_sticky() {
     let mut wire = [0_u8; 3 * 17];
     // Each Ping fits individually, but the batch exceeds the receive limit.
     for frame in wire.chunks_exact_mut(17) {
-        frame[..9].copy_from_slice(b"BSH1\x08\0\0\0\x0b");
+        let Some(header) = frame.get_mut(..9) else { panic!("short fixture") };
+        header.copy_from_slice(b"BSH1\x08\0\0\0\x0b");
     }
     let mut codec = with alloc = heap().alloc() {
         FrameCodec::new(FrameLimits { max_payload_bytes: 16 })
@@ -359,7 +360,8 @@ fn bsh1_receive_limit_failure_is_sticky() {
     assert_eq!(codec.next_message(), Ok(Some(Message::Ping { seq: 0 })));
     let error = FrameError::PayloadTooLarge { len: wire.len(), max: 50 };
     assert_eq!(codec.next_message(), Err(error));
-    codec.push_bytes(&wire[..17]);
+    let Some(first) = wire.get(..17) else { panic!("short fixture") };
+    codec.push_bytes(first);
     assert_eq!(codec.next_message(), Err(error));
 }
 
@@ -402,16 +404,16 @@ fn round_trip() -> Result<(), FrameError> using alloc: Alloc<'_> {
     let mut codec = FrameCodec::new(FrameLimits::SHIPPED);
     let mut decoded = List::new();
     // Feed 3 bytes at a time to test streaming reassembly.
-    for chunk in wire.chunks(3) {
+    for chunk in wire.as_slice().chunks(3) {
         codec.push_bytes(chunk);
         while let Some(msg) = codec.next_message()? {
             decoded.try_push(msg).map_err(FrameError::Allocation)?;
         }
     }
     assert_eq!(decoded.len(), 3);
-    assert_eq!(decoded[0], m1);
-    assert_eq!(decoded[1], m2);
-    assert_eq!(decoded[2], m3);
+    assert_eq!(decoded.as_slice().first(), Some(&m1));
+    assert_eq!(decoded.as_slice().get(1), Some(&m2));
+    assert_eq!(decoded.as_slice().get(2), Some(&m3));
     Ok(())
 }
 
@@ -442,7 +444,8 @@ fn sim_hostile_ssh_config_and_frames_never_panic() {
         let alphabet = b"HostName User Port Include Match * ! ? = \" # \n\t a1.-/%";
         for _ in 0..len {
             let idx = tape.index(alphabet.len(), "ch");
-            assert!(input.try_push(char::from(alphabet[idx])).is_ok());
+            let Some(&byte) = alphabet.get(idx) else { panic!("invalid tape index") };
+            assert!(input.try_push(char::from(byte)).is_ok());
         }
         let s = input.as_str();
         let cfg = parse_config(s, ConfigLimits::SHIPPED, alloc);
@@ -457,4 +460,70 @@ fn sim_hostile_ssh_config_and_frames_never_panic() {
             assert_eq!(codec.next_message(), Err(error));
         }
     });
+}
+
+#[test]
+fn bsh1_rejects_command_controls_on_both_paths() {
+    with alloc = heap().alloc() {
+        let command = allocated(Text::try_from_str("echo\tok"));
+        let msg = Message::Exec { job_id: 1, command };
+        let mut wire = List::new();
+        assert_eq!(FrameCodec::encode(&msg, wire.data_mut()), Ok(()));
+        let mut codec = FrameCodec::new(FrameLimits::SHIPPED);
+        codec.push_bytes(wire.as_slice());
+        assert_eq!(codec.next_message(), Ok(Some(msg)));
+
+        for value in ["a\0b", "a\rb", "a\nb", "a\x1bb", "a\x7fb"] {
+            let command = allocated(Text::try_from_str(value));
+            let msg = Message::Exec { job_id: 1, command };
+            let mut wire = List::new();
+            assert_eq!(FrameCodec::encode(&msg, wire.data_mut()), Err(FrameError::Truncated));
+            assert!(wire.is_empty());
+
+            let mut codec = FrameCodec::new(FrameLimits::SHIPPED);
+            codec.push_bytes(b"BSH1\x0f\0\0\0\x03");
+            codec.push_bytes(&1_u64.to_le_bytes());
+            codec.push_bytes(&3_u32.to_le_bytes());
+            codec.push_bytes(value.as_bytes());
+            assert_eq!(codec.next_message(), Err(FrameError::Truncated));
+        }
+    };
+}
+
+#[test]
+fn bsh1_welcome_validates_host_and_path() {
+    with alloc = heap().alloc() {
+        for (host, cwd) in [("-a", "/"), ("a ", "/"), ("a\0", "/"), ("ab", "\0")] {
+            let mut codec = FrameCodec::new(FrameLimits::SHIPPED);
+            codec.push_bytes(b"BSH1\x0d\0\0\0\x02\x01\0\x02\0\0\0");
+            codec.push_bytes(host.as_bytes());
+            codec.push_bytes(&1_u32.to_le_bytes());
+            codec.push_bytes(cwd.as_bytes());
+            assert_eq!(codec.next_message(), Err(FrameError::Truncated));
+        }
+    };
+}
+
+#[test]
+fn bsh1_debug_redacts_commands_and_preserves_opaque_output() {
+    use core::fmt::Write;
+    with alloc = heap().alloc() {
+        let command = allocated(Text::try_from_str("secret"));
+        let msg = Message::Exec { job_id: 3, command };
+        let mut formatted = FixedString::<256>::new();
+        assert!(write!(&mut formatted, "{msg:?}").is_ok());
+        assert!(!formatted.as_str().contains("secret"));
+
+        let mut codec = FrameCodec::new(FrameLimits::SHIPPED);
+        codec.push_bytes(b"BSH1\x10\0\0\0\x04");
+        codec.push_bytes(&3_u64.to_le_bytes());
+        codec.push_bytes(b"\0\x03\0\0\0\0\xff\n");
+        let Ok(Some(Message::ExecOutput { chunk, .. })) = codec.next_message() else {
+            panic!("missing binary output");
+        };
+        assert_eq!(chunk.as_slice(), b"\0\xff\n");
+        let mut output = FixedString::<64>::new();
+        assert!(write!(&mut output, "{chunk:?}").is_ok());
+        assert_eq!(output.as_str(), "[redacted]");
+    };
 }

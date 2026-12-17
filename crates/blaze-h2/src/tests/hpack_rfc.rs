@@ -442,6 +442,50 @@ fn acknowledged_shrink_survives_a_raise_before_the_next_block() {
 }
 
 #[test]
+fn an_empty_block_cannot_skip_an_acknowledged_table_reduction() -> Result<(), crate::H2Error> {
+    use crate::{Connection, ErrorCode, H2Error, Instant, Limits, Rule, frame::PREFACE};
+
+    let now = Instant::ZERO;
+    let mut server = Connection::server(Limits { hpack_table: 0, ..Limits::DEFAULT }, now, alloc())?;
+    // Before ACK the client may still insert ":authority: a" in the initial table.
+    server.received(&cat(&[PREFACE, &hex("000000 04 00 00000000 000006 01 05 00000001 82 87 84 41 01 61")]), now)?;
+    assert_eq!(server.decoder().table().len(), 1);
+    assert!(server.transmit(&mut [0; 128]) > 0);
+    server.received(&hex("000000 04 01 00000000"), now)?;
+    let result = server.received(&hex("000000 01 05 00000003"), now);
+    assert!(matches!(result, Err(H2Error::Connection(fault))
+        if fault.code == ErrorCode::COMPRESSION_ERROR && fault.rule == Rule::Compression(HpackFault::SizeUpdateMissing)));
+    Ok(())
+}
+
+#[test]
+fn a_large_list_budget_does_not_lift_the_decoded_field_limit() -> Result<(), crate::hpack::Halt> {
+    // One byte of name and 32 bytes of overhead. Huffman 'a' costs only five bits.
+    for strings in [Strings::Raw, Strings::Huffman] {
+        for (len, over) in [(65_503usize, false), (65_504, true)] {
+            let value = alloc::vec![b'a'; len];
+            let mut encoder = Encoder::agreed(4096, strings, alloc());
+            let mut block = Buffer::new_in(alloc());
+            let fields = [Field::new(b"x", &value), Field::new(b"y", b"z")];
+            with alloc = block.alloc() {
+                encoder.encode(fields.into_iter(), block.vec_mut())?;
+            }
+            let mut decoder = Decoder::new(4096, alloc());
+            let mut got = Fields::new_in(alloc());
+            let decoded = decoder.decode(block.as_slice(), &mut got, u32::MAX)?;
+            assert_eq!(decoded.over, over);
+            assert_eq!(decoded.list_size, if over { 65_537 + 34 } else { 65_536 + 34 });
+            assert_eq!(got.len(), if over { 0 } else { 2 });
+            // The following incremental insertion survives even on the discarded stream.
+            let mut next = Fields::new_in(alloc());
+            decoder.decode(&[0xbe], &mut next, 34)?;
+            assert_eq!(next.get(0), Some(Field::new(b"y", b"z")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn discarded_literals_still_validate_and_update_the_table() {
     use crate::hpack::Halt;
     let mut d = Decoder::new(34, alloc());

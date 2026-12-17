@@ -1,7 +1,7 @@
 {
   "crate": "blaze-h1",
   "status": "clean",
-  "lane": "H433",
+  "lane": "H462",
   "edition_2026_11_ready": true,
   "wave": 4,
   "last_pr": 4173,
@@ -101,6 +101,19 @@
       "mechanism": "Use blaze_own::format_in! and Vec with the test heap. Return the parser output directly and compare slices with the tape's bytes.",
       "files": [
         "crates/blaze-h1/src/lib.rs",
+        "crates/blaze-h1/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H462",
+      "severity": "P1",
+      "summary": "Validate transfer codings on HEAD and 304, check chunk overflow and reject malformed URI bytes, repeated singleton fields and forbidden trailers.",
+      "mechanism": "Parse coding lists and quoted parameters, requiring chunked to be bare, unique and final when present. Combine coding metadata across field lines and ignore empty list elements. Bound chunk sizes by checked u64 arithmetic and the configured line limit, allowing leading zeroes. Check URI characters and percent escapes in request targets and redirects before output or fragment removal. Reject repeated Content-Type, Content-Location, Authorization and Proxy-Authorization and exclude them, TE, Expect and request preconditions from trailers. Added split-input and boundary cases. Static review only.",
+      "files": [
+        "crates/blaze-h1/src/error.rs",
+        "crates/blaze-h1/src/redirect.rs",
+        "crates/blaze-h1/src/request.rs",
+        "crates/blaze-h1/src/response.rs",
         "crates/blaze-h1/src/tests.rs"
       ]
     }

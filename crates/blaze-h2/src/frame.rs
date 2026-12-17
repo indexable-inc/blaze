@@ -271,9 +271,23 @@ fn payload_len(bytes: usize) -> Result<u32, AllocFailure> {
     Ok(len)
 }
 
+/// Stream-specific frames cannot use identifier zero on the wire, even when the
+/// caller supplied a nonzero word with just the reserved bit set.
+fn require_stream(stream: StreamId) -> Result<(), AllocFailure> {
+    if stream.0 & MAX_31 == 0 {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "HTTP/2 frame requires a nonzero 31-bit stream identifier",
+            len: 0,
+            additional: usize::try_from(stream.0).unwrap_or(usize::MAX),
+        });
+    }
+    Ok(())
+}
+
 /// Appends a DATA frame.
 pub fn write_data(out: &mut Vec<u8>, stream: StreamId, bytes: &[u8], end: bool) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    require_stream(stream)?;
     let len = payload_len(bytes.len())?;
     out.try_reserve(framed_len(bytes.len(), usize::MAX)?)?;
     let flags = if end { flags::END_STREAM } else { 0 };
@@ -291,6 +305,7 @@ pub fn write_headers(
     end_stream: bool,
     max_frame: u32,
 ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+    require_stream(stream)?;
     let max = usize::try_from(max_frame.min(MOST_FRAME)).unwrap_or(usize::MAX);
     out.try_reserve(framed_len(block.len(), max)?)?;
     // framed_len rejects zero. Even an empty block needs one HEADERS frame.
@@ -351,22 +366,32 @@ using alloc: Alloc<'_> {
 /// Appends a RST_STREAM (section 6.4).
 pub fn write_rst(out: &mut Vec<u8>, stream: StreamId, code: ErrorCode) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    require_stream(stream)?;
     out.try_reserve(HEADER_LEN + 4)?;
     write_header(out, 4, FrameKind::RstStream, 0, stream)?;
     out.try_extend_from_slice(&code.0.to_be_bytes())
 }
 
-/// Appends a WINDOW_UPDATE (section 6.9).
+/// Appends a WINDOW_UPDATE (section 6.9). Reject values outside the nonzero 31-bit
+/// range before writing anything. Masking an oversized increment would change the credit.
 pub fn write_window_update(out: &mut Vec<u8>, stream: StreamId, increment: u32) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    if !(1..=MAX_31).contains(&increment) {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "HTTP/2 WINDOW_UPDATE increment outside 1..=2147483647",
+            len: 0,
+            additional: usize::try_from(increment).unwrap_or(usize::MAX),
+        });
+    }
     out.try_reserve(HEADER_LEN + 4)?;
     write_header(out, 4, FrameKind::WindowUpdate, 0, stream)?;
-    out.try_extend_from_slice(&(increment & MAX_31).to_be_bytes())
+    out.try_extend_from_slice(&increment.to_be_bytes())
 }
 
 /// Appends a PRIORITY frame (section 6.3); only tests send one.
 pub fn write_priority(out: &mut Vec<u8>, stream: StreamId, priority: Priority) -> Result<(), AllocFailure>
 using alloc: Alloc<'_> {
+    require_stream(stream)?;
     out.try_reserve(HEADER_LEN + 5)?;
     write_header(out, 5, FrameKind::Priority, 0, stream)?;
     let word = (priority.depends_on.0 & MAX_31) | if priority.exclusive { 1 << 31 } else { 0 };

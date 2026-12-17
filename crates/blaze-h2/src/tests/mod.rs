@@ -64,6 +64,7 @@ fn request_targets_and_authority_agree_in_both_directions() {
         (b"OPTIONS", b"*", b"example.org", true),
         (b"GET", b"/a%20b?q=1&k=v", b"[::1]:8443", true),
         (b"GET", b"*", b"example.org", false),
+        (b"GET", b"", b"example.org", false),
         (b"GET", b"/bad%ff%", b"example.org", false),
         (b"GET", b"/#fragment", b"example.org", false),
         (b"GET", b"/", b"user@example.org", false),
@@ -101,7 +102,7 @@ fn request_targets_and_authority_agree_in_both_directions() {
     wire.push(b":scheme", b"urn", false).unwrap();
     wire.push(b":path", b"example:thing", false).unwrap();
     head::check_request(&wire).unwrap();
-    let request = RequestHead { fields: &fields[..1], ..request };
+    let request = RequestHead { fields: core::slice::from_ref(&host), ..request };
     assert!(head::check_outgoing_request(&request).is_ok());
     let request = RequestHead { authority: Some(b"example.org"), ..request };
     assert!(head::check_outgoing_request(&request).is_ok());
@@ -179,6 +180,12 @@ fn representation_and_trailer_fields_belong_in_the_head() {
         Field::new(b"content-type", b"text/plain"),
         Field::new(b"content-encoding", b"gzip"),
         Field::new(b"trailer", b"etag"),
+        Field::new(b"expect", b"100-continue"),
+        Field::new(b"if-match", b"*"),
+        Field::new(b"if-none-match", b"*"),
+        Field::new(b"if-modified-since", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+        Field::new(b"if-unmodified-since", b"Sun, 06 Nov 1994 08:49:37 GMT"),
+        Field::new(b"if-range", b"\"v1\""),
     ] {
         head::check_outgoing_fields(&[field]).unwrap();
         assert_eq!(head::check_outgoing_trailers(&[field]).unwrap_err().why, HeadWhy::ForbiddenTrailer);
@@ -200,6 +207,10 @@ fn repeated_singletons_fail_before_delivery_or_encoding() {
         (Field::new(b"content-range", b"bytes 0-1/2"), RepeatedField, ForbiddenTrailer),
         (Field::new(b"etag", b"\"v1\""), RepeatedField, RepeatedField),
         (Field::new(b"location", b"/next"), RepeatedField, ForbiddenTrailer),
+        (Field::new(b"content-type", b"text/plain"), RepeatedField, ForbiddenTrailer),
+        (Field::new(b"content-location", b"/here"), RepeatedField, ForbiddenTrailer),
+        (Field::new(b"authorization", b"Basic YTpi"), RepeatedField, ForbiddenTrailer),
+        (Field::new(b"proxy-authorization", b"Basic YTpi"), RepeatedField, ForbiddenTrailer),
     ] {
         let fields = [field, Field::new(b"x", b"ok"), field];
         let request = RequestHead {
@@ -231,4 +242,103 @@ fn repeated_singletons_fail_before_delivery_or_encoding() {
         assert_eq!(head::check_response(&res), Err(why));
         assert_eq!(head::check_trailers(&trailers), Err(trailer_why));
     }
+}
+
+#[test]
+fn te_allows_only_trailers_across_request_field_lines() {
+    use crate::{Field, Fields, HeadWhy, RequestHead, head};
+
+    let fields = [Field::new(b"te", b"trailers"), Field::new(b"te", b"Trailers")];
+    let request = RequestHead {
+        method: b"GET",
+        scheme: Some(b"https"),
+        authority: Some(b"example.org"),
+        path: Some(b"/"),
+        fields: &fields,
+    };
+    head::check_outgoing_request(&request).unwrap();
+    let invalid = [Field::new(b"te", b"trailers"), Field::new(b"te", b"gzip")];
+    let fault = head::check_outgoing_request(&RequestHead { fields: &invalid, ..request }).unwrap_err();
+    assert_eq!(fault.index, Some(1));
+    assert_eq!(fault.why, HeadWhy::TeNotTrailers);
+    let mut wire = Fields::new_in(alloc());
+    wire.push(b":method", b"GET", false).unwrap();
+    wire.push(b":scheme", b"https", false).unwrap();
+    wire.push(b":authority", b"example.org", false).unwrap();
+    wire.push(b":path", b"/", false).unwrap();
+    wire.push(b"te", b"trailers", false).unwrap();
+    head::check_request(&wire).unwrap();
+    wire.push(b"te", b"Trailers", false).unwrap();
+    head::check_request(&wire).unwrap();
+    wire.push(b"te", b"gzip", false).unwrap();
+    assert_eq!(head::check_request(&wire), Err(fault.why));
+    assert_eq!(head::check_regular(b"te", b"trailers,\tTrailers"), Ok(()));
+    assert_eq!(head::check_regular(b"te", b"trailers, gzip"), Err(HeadWhy::TeNotTrailers));
+    assert_eq!(head::check_regular(b"te", b","), Err(HeadWhy::TeNotTrailers));
+}
+
+#[test]
+fn pseudo_fields_are_unique_before_regular_fields_and_absent_in_trailers() {
+    use crate::{Field, Fields, HeadWhy, head::{self, Pseudo}};
+
+    let request = [
+        (Field::new(b":method", b"GET"), Pseudo::Method),
+        (Field::new(b":scheme", b"https"), Pseudo::Scheme),
+        (Field::new(b":authority", b"example.org"), Pseudo::Authority),
+        (Field::new(b":path", b"/"), Pseudo::Path),
+    ];
+    let response = [(Field::new(b":status", b"200"), Pseudo::Status)];
+    for (field, which) in request.into_iter().chain(response) {
+        let mut wire = Fields::new_in(alloc());
+        wire.push(b"x", b"ok", false).unwrap();
+        wire.push(field.name, field.value, false).unwrap();
+        assert_eq!(head::check_trailers(&wire), Err(HeadWhy::PseudoInTrailers));
+        let prefix = if which == Pseudo::Status { response.as_slice() } else { request.as_slice() };
+        for late in [false, true] {
+            wire.clear();
+            for (header, _) in prefix {
+                wire.push(header.name, header.value, false).unwrap();
+            }
+            if late {
+                wire.push(b"x", b"ok", false).unwrap();
+            }
+            wire.push(field.name, field.value, false).unwrap();
+            let result = if which == Pseudo::Status { head::check_response(&wire) } else { head::check_request(&wire) };
+            let why = if late { HeadWhy::PseudoAfterRegular } else { HeadWhy::PseudoTwice { which } };
+            assert_eq!(result, Err(why));
+        }
+    }
+}
+
+#[test]
+fn regular_field_boundaries_match_in_both_directions() {
+    use crate::{Field, Fields, HeadWhy, ResponseHead, head};
+
+    for (field, why) in [
+        (Field::new(b"keep-alive", b"timeout=5"), HeadWhy::ConnectionSpecific),
+        (Field::new(b"proxy-connection", b"close"), HeadWhy::ConnectionSpecific),
+        (Field::new(b"upgrade", b"h2c"), HeadWhy::ConnectionSpecific),
+        (Field::new(b"http2-settings", b"x"), HeadWhy::ConnectionSpecific),
+        (Field::new(b"x", b" a"), HeadWhy::ValueEdgeSpace),
+        (Field::new(b"x", b"a "), HeadWhy::ValueEdgeSpace),
+        (Field::new(b"x", b"\ta"), HeadWhy::ValueEdgeSpace),
+        (Field::new(b"x", b"a\t"), HeadWhy::ValueEdgeSpace),
+        (Field::new(b"x", b"a\0b"), HeadWhy::ValueByte { byte: 0 }),
+        (Field::new(b"x", b"a\rb"), HeadWhy::ValueByte { byte: b'\r' }),
+        (Field::new(b"x", b"a\nb"), HeadWhy::ValueByte { byte: b'\n' }),
+        (Field::new(b"x", b"a\x1fb"), HeadWhy::ValueByte { byte: 31 }),
+        (Field::new(b"content-length", b"+1"), HeadWhy::ContentLength),
+        (Field::new(b"content-length", b"-0"), HeadWhy::ContentLength),
+        (Field::new(b"content-length", b"18446744073709551616"), HeadWhy::ContentLength),
+    ] {
+        let mut wire = Fields::new_in(alloc());
+        wire.push(b":status", b"200", false).unwrap();
+        wire.push(field.name, field.value, false).unwrap();
+        assert_eq!(head::check_response(&wire), Err(why));
+        let response = ResponseHead { status: 200, fields: core::slice::from_ref(&field) };
+        assert_eq!(head::check_outgoing_response(&response).unwrap_err().why, why);
+    }
+    let length = Field::new(b"content-length", b"18446744073709551615");
+    let response = ResponseHead { status: 200, fields: &[length] };
+    assert_eq!(head::check_outgoing_response(&response), Ok(Some(u64::MAX)));
 }
