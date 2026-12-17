@@ -20,6 +20,56 @@ fn expect(rule: Rule, text: &str, count: usize) {
     assert!(out.list.iter().all(|f| f.rule() == rule && !f.range.of(text).is_empty()));
 }
 
+fn blaze_spans(rule: Rule, text: &str, expected: &[&str]) {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let unit = Unit { text, holes: &[], scope: FILE.in_blaze_edition() };
+    assert!(lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out).is_ok(), "{rule:?} in {text}");
+    assert_eq!(out.list.len(), expected.len(), "{rule:?} in {text}");
+    for (hit, &span) in out.list.iter().zip(expected) {
+        assert_eq!(hit.rule(), rule);
+        assert_eq!(hit.range.of(text), span, "{rule:?} in {text}");
+    }
+}
+
+#[test]
+fn blaze_expressions_leave_enum_wildcards_to_type_checking() {
+    let rule = Rule::WildcardEnumMatch;
+    let marks = RootMarks::read("#![deny(blaze::wildcard_enum_match)]");
+    assert!(rule.typed() && marks.denies(rule));
+    assert!(!marks.rules(Step::Rust.rules()).runs(rule));
+    let text = "comptime fn identity(comptime T: type) -> type { T }
+        fn a(x: E) { x.match { A => 1, B => 2 } |> consume }
+        fn b(x: E) { x.match { A => 1, _ => 2 } }";
+    for gate in [Rule::Casts, Rule::BlazeEditionAsCast, Rule::BlazeEditionMacroRules, Rule::NoMacrosInBlazeEdition] {
+        blaze_spans(gate, text, &[]);
+    }
+    for gate in [Rule::BlazeEditionMacroRules, Rule::NoMacrosInBlazeEdition] {
+        blaze_spans(gate, "macro_rules! m { () => {} }", &["macro_rules! m"]);
+    }
+}
+
+#[test]
+fn cast_rules_reach_comptime_bodies_pipe_operands_and_postfix_arms() {
+    let text = "comptime fn a(comptime T: type) -> type { let n = x as u8; T }
+        fn b() { (x as u16) |> f(y as u32); z.match { A => a as u64, _ => b as usize } }";
+    for rule in [Rule::Casts, Rule::BlazeEditionAsCast] {
+        blaze_spans(rule, text, &["as u8", "as u16", "as u32", "as u64", "as usize"]);
+    }
+    let local = r#"#[expect(blaze::blaze_edition_as_cast, reason = "migration")]
+        comptime fn a(comptime T: type) -> type { let n = x as u8; T }
+        fn b() { y as u16 }"#;
+    blaze_spans(Rule::BlazeEditionAsCast, local, &["as u16"]);
+}
+
+#[test]
+fn pipe_is_neither_a_comparison_nor_a_closure_binding() {
+    let casts = "fn g() { (x |> f) as u8; (x > y |> f) as u8; (x > y) as u8 }";
+    blaze_spans(Rule::BoolAsInt, casts, &["(x > y) as u8"]);
+    let text = "fn g(v: &mut blaze_own::cap::Vec<u8>) { v |> f; v.remove(0) }";
+    blaze_spans(Rule::Renamed, text, &["remove"]);
+}
+
 #[test]
 fn legacy_vec_default_reaches_imports_types_and_constructors() {
     let alloc = blaze_own::testing::heap().alloc();

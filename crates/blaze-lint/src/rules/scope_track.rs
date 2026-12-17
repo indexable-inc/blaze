@@ -176,7 +176,10 @@ pub(crate) fn annotated_end(view: &View<'_, '_>, mut at: usize) -> usize {
                     }
                     continue;
                 }
-                "default" | "const" | "async" | "unsafe" => {
+                modifier if crate::engine::is_fn_modifier(modifier)
+                    && (matches!(modifier, "default" | "const" | "async" | "unsafe")
+                        || view.ident(at + 1).is_some()) =>
+                {
                     at += 1;
                     continue;
                 }

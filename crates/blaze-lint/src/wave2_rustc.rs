@@ -30,7 +30,7 @@ syntax_checks! {
     UnusedUnsafe => "unused_unsafe" @ Anchor::Word("unsafe"),
 }
 
-fn check(
+pub(super) fn check(
     check: Check,
     v: Tokens<'_>,
     i: usize,

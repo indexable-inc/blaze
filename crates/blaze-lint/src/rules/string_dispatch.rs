@@ -20,7 +20,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::StringDispatch,
     name: "string-dispatch",
     lint: "string_dispatch",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "string-dispatch",
@@ -144,12 +144,30 @@ fn find_body_open(view: &View<'_, '_>, start: usize) -> Option<usize> {
     None
 }
 
-/// Inspects `match <expr> { ... }` with `match` at `at`.
+/// Inspects `match <expr> { ... }` and `<expr>.match { ... }` with `match` at `at`.
 fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
     let n = view.len();
     let mut open = at + 1;
+    let receiver_end = view.match_receiver_end(at);
+    if let Some(last) = receiver_end {
+        let receiver = matches!(
+            view.kind(last),
+            Some(K::Ident | K::Raw | K::Lit | K::Int | K::Float | K::P(b')' | b']' | b'}' | b'?'))
+        );
+        if !receiver {
+            return;
+        }
+    } else if view.tok(at).is_some_and(|t| t.after_dot()) {
+        return;
+    }
     // Bounded: each turn moves `open` forward (brackets jump to their close).
     while open < n {
+        // The inner suffix owns its arms in `match s.match { ... } { ... }`.
+        if view.is_ident(open, "match") && view.match_receiver_end(open).is_some() {
+            let Some(end) = view.closing(open + 1) else { return };
+            open = end + 1;
+            continue;
+        }
         if view.punct(open, b'{') {
             break;
         }
@@ -164,7 +182,7 @@ fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
         }
         open += 1;
     }
-    if open >= n || open == at + 1 {
+    if open >= n || (receiver_end.is_none() && open == at + 1) {
         return;
     }
     let Some(close) = view.closing(open) else { return };
@@ -230,7 +248,7 @@ fn check_match(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
 }
 
 /// Finds the first top-level `=>` in `from..to`, skipping balanced brackets.
-fn find_top_level_arrow(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
+pub(super) fn find_top_level_arrow(view: &View<'_, '_>, from: usize, to: usize) -> Option<usize> {
     let mut k = from;
     // Bounded: each turn moves `k` forward (brackets jump to their close).
     while k < to {
@@ -297,6 +315,24 @@ mod tests {
     use crate::{RootMarks, Rule, Scope, TestBits};
 
     const R: Rule = Rule::StringDispatch;
+
+    #[test]
+    fn postfix_dispatch_requires_an_immediate_arm_block() {
+        let scope = FILE.in_blaze_edition();
+        let src = r#"fn f(s: &str) { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#;
+        assert_eq!(found(R, src, scope), [("string-dispatch", "match")]);
+        let piped = r#"fn f(s: &str) { s |> match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#;
+        assert_eq!(found(R, piped, scope), [("string-dispatch", "match")]);
+        let nested = r#"fn f(s: &str) { match s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } { _ => 1 } }"#;
+        assert_eq!(found(R, nested, scope), [("string-dispatch", "match")]);
+        for src in [
+            r#"fn parse(s: &str) { s.match { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5, _ => 0 } }"#,
+            r#"fn f() { s.r#match() { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5 } }"#,
+            r#"fn f() { s.match() { "a" => 1, "b" => 2, "c" => 3, "d" => 4, "e" => 5 } }"#,
+        ] {
+            assert!(found(R, src, scope).is_empty());
+        }
+    }
 
     #[test]
     fn flags_five_or_more_string_arm_dispatch_tables() {

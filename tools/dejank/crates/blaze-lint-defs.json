@@ -112,6 +112,13 @@
         "crates/blaze-lint-defs/src/names.rs",
         "crates/blaze-lint-defs/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H421",
+      "severity": "P1",
+      "summary": "Audit Rule 138 container use and preserve the public lint options API.",
+      "mechanism": "Static inspection found no legacy container references or private allocator-storing containers in blaze-lint-defs. The registry uses inline FixedVec storage. LintOptions::opts publicly exposes alloc::vec::Vec<(String, Level)> and tests consume the field directly. No source changes were needed.",
+      "files": []
     }
   ],
   "open": [],
@@ -130,6 +137,7 @@
     "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
     "H328 Pack 2 keeps the Rust and Clippy definitions unchanged and pins the Blaze edition defaults and lookup identities in registry tests. Verification was static only.",
     "H362 Pack 3 verified exact index round trips with zero collisions across 1,910 keys in six PHF tables using BigInt arithmetic.",
-    "H400 Pack 4 verified 1,911 exact index round trips with zero collisions and rejected 5,732 negative probes in a BigInt simulation of four registry and two sequence PHF tables."
+    "H400 Pack 4 verified 1,911 exact index round trips with zero collisions and rejected 5,732 negative probes in a BigInt simulation of four registry and two sequence PHF tables.",
+    "H421 found no runtime uses of FrameSortedMap or FrameVecIdx in either crate. All hits in blaze-lint are rule name tables or test fixtures. LINT_COUNT and the PHF tables are unchanged."
   ]
 }

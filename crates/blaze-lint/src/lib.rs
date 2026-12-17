@@ -42,7 +42,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![allow(internal_features, reason = "read repr integer tags with the safe discriminant_value intrinsic")]
+#![expect(internal_features, reason = "read repr integer tags with the safe discriminant_value intrinsic")]
 #![feature(core_intrinsics)]
 #![feature(allocator_api, variant_count, register_tool, custom_inner_attributes)]
 // `#![blaze::spelling_table = ".."]` on rules/path_by_spelling.rs: the module rules' file marks.
@@ -80,6 +80,23 @@ pub mod scan;
 mod sequences;
 mod units;
 mod variants;
+
+// Keep each wave's dispatch order, registry IDs and trigger bits in lockstep.
+macro_rules! syntax_checks {
+    ($($check:ident => $name:literal @ $anchor:expr),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(super) enum Check { $($check),+ }
+
+        pub(super) const CHECKS: &[Check] = &[$(Check::$check),+];
+        pub(super) const IDS: &[blaze_lint_defs::LintId] = &[
+            $(blaze_lint_defs::LintId::named($name)),+
+        ];
+        pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] =
+            crate::wave1::class_masks(&[$($anchor),+]);
+    };
+}
+
 mod wave1;
 mod wave2;
 
@@ -842,7 +859,7 @@ impl Rule {
             Rule::Ambient => ("ambient", Some("std_use"), 1, TestBits::ANY),
             Rule::UnsafeComment => ("unsafe-comment", None, 1, TestBits::NONE),
             Rule::FormatMacro => ("format-macro", None, 1, TestBits::ANY),
-            Rule::Renamed => ("renamed", None, 3, TestBits::ANY),
+            Rule::Renamed => ("renamed", None, 4, TestBits::ANY),
             Rule::AmbientHeap => ("ambient-heap", Some("implicit_allocator"), 3, TestBits::ANY),
             Rule::NoAsync => ("no-async", Some("async_fn"), 1, TestBits::ANY),
             Rule::AmbientRead => ("ambient-read", None, 2, TestBits::ANY),
@@ -870,7 +887,7 @@ impl Rule {
             Rule::RawSandboxExec => ("raw-sandbox-exec", Some("raw_sandbox_exec"), 1, TestBits::ANY),
             Rule::MutRef => ("mut-ref", Some("mut_ref"), 1, TestBits::NONE),
             Rule::MagicSliceLen => ("magic-slice-len", Some("magic_slice_len"), 1, TestBits::ANY),
-            Rule::BoolAsInt => ("bool-as-int", Some("bool_as_int"), 1, TestBits::ANY),
+            Rule::BoolAsInt => ("bool-as-int", Some("bool_as_int"), 2, TestBits::ANY),
             Rule::ManualSliceIdioms => ("manual-slice-idioms", Some("manual_slice_idioms"), 2, TestBits::ANY),
             Rule::TestAmbientLeak => ("test-ambient-leak", Some("test_ambient_leak"), 1, TestBits::NONE),
             Rule::MutForUniqBorrow => ("mut-for-uniq-borrow", Some("mut_for_uniq_borrow"), 1, TestBits::NONE),
@@ -2291,7 +2308,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 11");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 12");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {

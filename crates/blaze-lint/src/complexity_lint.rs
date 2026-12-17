@@ -993,8 +993,7 @@ fn discover_functions<'t>(
     owners.free();
 }
 
-/// Walks backward from `fn_idx` over visibility/qualifiers (`pub`, `pub(...)`, `const`, `async`,
-/// `unsafe`, `default`, `extern "..."`) and reads every attached outer attribute `#[...]`.
+/// Walks backward from `fn_idx` over visibility, modifiers and ABI to read outer attributes.
 fn scan_fn_outer_attrs(
     text: &str,
     toks: &[Tok],
@@ -1004,8 +1003,7 @@ fn scan_fn_outer_attrs(
     out: &mut Vec<ComplexityFinding>,
 ) -> (Option<ComplexityClass>, u8) using alloc: Alloc<'_> {
     let mut cur = fn_idx;
-    // 1. Step backward over item qualifiers (`pub`, `pub(crate)`, `const`, `async`, `unsafe`,
-    // `default`, `extern`, `extern "C"`).
+    // 1. Step backward over item qualifiers.
     // Bounded: strictly decrements `cur`.
     while cur > 0 {
         let prev = toks[cur - 1];
@@ -1023,14 +1021,12 @@ fn scan_fn_outer_attrs(
             cur -= 2;
             continue;
         }
-        if prev.kind == TokenKind::Ident
-            && matches!(
-                tok_str(text, prev),
-                "pub" | "const" | "async" | "unsafe" | "default" | "extern"
-            )
-        {
-            cur -= 1;
-            continue;
+        if prev.kind == TokenKind::Ident {
+            let word = tok_str(text, prev);
+            if matches!(word, "pub" | "extern") || crate::engine::is_fn_modifier(word) {
+                cur -= 1;
+                continue;
+            }
         }
         break;
     }
