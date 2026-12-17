@@ -240,7 +240,7 @@ fn sort_symbols_by(
     // Pop in reverse order and sort descending so the final pops recover
     // ascending order, including original positions for equal symbols.
     let mut rows = Vec::try_with_capacity(n)
-        .map_err(|_| DiffError::Unsupported("Mach-O symbol sort allocation"))?;
+        .map_err(|cause| DiffError::Allocation { field: "Mach-O symbol sort", cause })?;
     while let Some(symbol) = symbols.pop() {
         rows.push((symbols.len(), symbol));
     }
@@ -336,7 +336,7 @@ fn export_node<'a>(
                     let valid = rest.get(..split).ok_or(DiffError::Malformed("Mach-O export name prefix"))?;
                     let tail = rest.get(split..).ok_or(DiffError::Malformed("Mach-O export name suffix"))?;
                     decoded.push_str(core::str::from_utf8(valid)
-                        .map_err(|_| DiffError::Malformed("Mach-O export name prefix"))?);
+                        .map_err(|cause| DiffError::Encoding { field: "Mach-O export name prefix", cause })?);
                     // An incomplete final sequence consumes the entire remaining suffix.
                     let invalid = error.error_len().unwrap_or(tail.len());
                     names.charge('\u{fffd}'.len_utf8().saturating_sub(invalid))?;

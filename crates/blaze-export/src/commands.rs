@@ -184,9 +184,9 @@ pub(crate) struct Written {
     pub uuid_at: usize,
 }
 
-/// Why the load commands could not be written.
+/// Why a Mach-O load command could not be written or validated.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum CommandsError {
+pub enum CommandsError {
     /// The header and load commands need `need` bytes; the layout kept `room` (where the first
     /// section starts).
     Room { need: u64, room: u64 },

@@ -198,18 +198,18 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
     let table_end = shoff.checked_add(table_len).filter(|&end| end <= bytes.len())
         .ok_or(ReadError::Truncated { at: at32(shoff) })?;
 
-    let mut headers = LinearGuard::new(Vec::<Shdr>::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?, move |v| v.drop_with(alloc));
+    let mut headers = LinearGuard::new(Vec::<Shdr>::try_with_capacity(shnum).map_err(ReadError::Alloc)?, move |v| v.drop_with(alloc));
     for n in 0..shnum {
-        headers.try_push(shdr_at(bytes, shoff + n * SHDR_LEN)?).map_err(|_| ReadError::Alloc)?;
+        push(&mut headers, shdr_at(bytes, shoff + n * SHDR_LEN)?)?;
     }
     let names_header = *headers.get(shstrndx).ok_or(ReadError::Malformed { what: "e_shstrndx names no section", at: 62 })?;
     if names_header.kind != SHT_STRTAB {
         return Err(ReadError::Malformed { what: "e_shstrndx's section is not SHT_STRTAB", at: at32(names_header.at) });
     }
-    let names = LinearGuard::new(Names::new(contents(bytes, &names_header)?, 0)?, |v| v.drop_with(alloc));
+    let names = LinearGuard::new(Names::new(contents(bytes, &names_header)?, 0).map_err(ReadError::Alloc)?, |v| v.drop_with(alloc));
 
     let mut object = LinearGuard::new(Object {
-        sections: Vec::try_with_capacity(shnum).map_err(|_| ReadError::Alloc)?,
+        sections: Vec::try_with_capacity(shnum).map_err(ReadError::Alloc)?,
         symbols: Vec::new(),
         relocs: Vec::new(),
         unwind: Vec::new(),
@@ -272,7 +272,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
         if strings_header.kind != SHT_STRTAB {
             return Err(ReadError::Malformed { what: "SHT_SYMTAB's sh_link is not SHT_STRTAB", at: at32(h.at + 40) });
         }
-        let strings = LinearGuard::new(Names::new(contents(bytes, &strings_header)?, 0)?, |v| v.drop_with(alloc));
+        let strings = LinearGuard::new(Names::new(contents(bytes, &strings_header)?, 0).map_err(ReadError::Alloc)?, |v| v.drop_with(alloc));
         let entries = contents(bytes, &h)?;
         if entries.len() % SYM_LEN != 0 {
             return Err(ReadError::Malformed { what: "SHT_SYMTAB's size is not a multiple of sizeof(Elf64_Sym)", at: at32(h.at + 32) });
@@ -290,7 +290,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
         for n in 0..entries.len() / SYM_LEN {
             let (symbol, section) = read_symbol(bytes, base + n * SYM_LEN, n, &strings, extended, sections)?;
             push(symbols, symbol)?;
-            section_of.try_push(section).map_err(|_| ReadError::Alloc)?;
+            push(&mut section_of, section)?;
         }
     }
 
@@ -300,7 +300,7 @@ pub fn read_for<'a>(platform: Platform, bytes: &'a [u8]) -> Result<Object<'a>, R
                 let group = read_group(bytes, h, symtab, symbols, &section_of, sections)?;
                 groups.try_push(group).map_err(|refused| {
                     refused.value.drop_with(alloc);
-                    ReadError::Alloc
+                    ReadError::Alloc(refused.why)
                 })?;
             }
             SHT_RELA => read_relas(platform, bytes, h, symtab, symbols, &section_of, sections, relocs)?,
@@ -496,7 +496,7 @@ fn read_group<'a>(
         if number == 0 || index(u64::from(number), h.at + 24)? >= sections.len() {
             return Err(ReadError::Malformed { what: "an SHT_GROUP member names no section", at: at32(h.at + 24) });
         }
-        members.try_push(number).map_err(|_| ReadError::Alloc)?;
+        push(&mut members, number)?;
     }
     Ok(Group { signature, sections: LinearGuard::dismiss(members) })
 }

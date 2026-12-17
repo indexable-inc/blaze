@@ -45,6 +45,7 @@ const A64_BR_X16: u32 = 0xD61F_0200;
 /// Why encoding or decoding a `BZOV01` overlay failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OverlayCodecError {
+    Allocation { what: &'static str, cause: blaze_own::AllocFailure },
     Integer { what: &'static str, cause: core::num::TryFromIntError },
     Truncated { need: usize, have: usize },
     TrailingBytes { extra: usize },
@@ -99,6 +100,7 @@ impl fmt::Display for OverlayCodecError {
                 write!(f, "BZOV01 overlay entry {symbol} ISA does not match overlay platform")
             }
             OverlayCodecError::Integer { what, cause } => write!(f, "BZOV01 overlay {what}: {cause}"),
+            OverlayCodecError::Allocation { what, cause } => write!(f, "BZOV01 overlay {what}: {cause}"),
             OverlayCodecError::TooLarge { what } => {
                 write!(f, "BZOV01 overlay {what} exceeds representable size")
             }
@@ -111,6 +113,7 @@ impl core::error::Error for OverlayCodecError {}
 /// Why planning or verifying a `BZOV01` overlay against a baseline [`SlotTable`] failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OverlayApplyError {
+    Allocation { what: &'static str, cause: blaze_own::AllocFailure },
     Integer { what: &'static str, cause: core::num::TryFromIntError },
     PlatformMismatch { overlay: Platform, baseline: Platform },
     BinaryUuidMismatch { overlay: [u8; 16], baseline: [u8; 16] },
@@ -212,6 +215,7 @@ impl fmt::Display for OverlayApplyError {
                 write!(f, "BZOV01 overlay symbol {symbol} relocation failed: {error}")
             }
             OverlayApplyError::Integer { what, cause } => write!(f, "BZOV01 overlay {what}: {cause}"),
+            OverlayApplyError::Allocation { what, cause } => write!(f, "BZOV01 overlay {what}: {cause}"),
             OverlayApplyError::AddressOverflow { what } => {
                 write!(f, "BZOV01 overlay address arithmetic overflowed ({what})")
             }
@@ -264,7 +268,7 @@ impl<'b> ManifestEntries<'b> {
         let mut guard = LinearGuard::new((state, alloc), release);
         with alloc = alloc {
             guard.0.entries.try_reserve_exact(cap)
-                .map_err(|_| OverlayCodecError::TooLarge { what: "overlay entries" })?;
+                .map_err(|cause| OverlayCodecError::Allocation { what: "entries", cause })?;
         }
         Ok(guard)
     }
@@ -416,7 +420,7 @@ pub fn encode_overlay(
     let entry_count = u32::try_from(entries.len())
         .map_err(|cause| OverlayCodecError::Integer { what: "entry count", cause })?;
     let rows = CapVec::try_from_slice(entries)
-        .map_err(|_| OverlayCodecError::TooLarge { what: "overlay entry table" })?;
+        .map_err(|cause| OverlayCodecError::Allocation { what: "entry table", cause })?;
     let mut sorted = LinearGuard::new(rows, move |v| v.drop_with(alloc));
     sorted.sort_unstable_by_key(|e| e.symbol);
     for (left, right) in sorted.iter().zip(sorted.iter().skip(1)) {
@@ -443,7 +447,7 @@ pub fn encode_overlay(
     }
 
     let mut out = LinearGuard::new(CapVec::try_with_capacity(total)
-        .map_err(|_| OverlayCodecError::TooLarge { what: "overlay byte length" })?, move |v| v.drop_with(alloc));
+        .map_err(|cause| OverlayCodecError::Allocation { what: "encoded bytes", cause })?, move |v| v.drop_with(alloc));
     let platform_tag: u32 = match platform {
         Platform::MacosArm64 => 0,
         Platform::LinuxArm64 => 1,
@@ -527,9 +531,9 @@ impl OverlayPlanBuffers {
         let mut guard = LinearGuard::new((state, alloc), release);
         with alloc = alloc {
             guard.0.code_bytes.try_reserve_exact(code_cap)
-                .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay slab capacity" })?;
+                .map_err(|cause| OverlayApplyError::Allocation { what: "slab", cause })?;
             guard.0.got_swaps.try_reserve_exact(swaps_cap)
-                .map_err(|_| OverlayApplyError::AddressOverflow { what: "overlay GOT capacity" })?;
+                .map_err(|cause| OverlayApplyError::Allocation { what: "GOT swaps", cause })?;
         }
         Ok(guard)
     }
@@ -786,7 +790,7 @@ fn plan_overlay<'a>(
         return Err(OverlayApplyError::AddressOverflow { what: "unaligned GOT base" });
     }
     let mut entry_offsets = LinearGuard::new(CapVec::try_with_capacity(entries.len())
-        .map_err(|_| OverlayApplyError::AddressOverflow { what: "entry offset capacity" })?,
+        .map_err(|cause| OverlayApplyError::Allocation { what: "entry offsets", cause })?,
         move |v| v.drop_with(alloc));
     let mut cursor: u64 = 0;
     for entry in entries {
@@ -875,7 +879,7 @@ fn plan_overlay<'a>(
                     });
                 }
                 veneer_targets.try_push((target_abs, target.symbol))
-                    .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer target capacity" })?;
+                    .map_err(|e| OverlayApplyError::Allocation { what: "veneer targets", cause: e.why })?;
             }
         }
     }
@@ -894,7 +898,7 @@ fn plan_overlay<'a>(
         .ok_or(OverlayApplyError::AddressOverflow { what: "overlay slab address" })?;
 
     let mut placed_veneers = LinearGuard::new(CapVec::try_with_capacity(veneer_count)
-        .map_err(|_| OverlayApplyError::AddressOverflow { what: "veneer capacity" })?,
+        .map_err(|cause| OverlayApplyError::Allocation { what: "veneers", cause })?,
         move |v| v.drop_with(alloc));
     for (i, &(target_addr, symbol)) in veneer_targets.iter().enumerate() {
         let off = code_end + usize_to_u64(i) * OVERLAY_VENEER_LEN;

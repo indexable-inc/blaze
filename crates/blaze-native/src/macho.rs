@@ -236,7 +236,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Object<'a>, ReadError> using alloc: A
     }
 
     if let Some((symoff, nsyms, stroff, strsize)) = symtab {
-        let strtab = LinearGuard::new(Names::new(slice(bytes, stroff, strsize)?, 0)?, |v| v.drop_with(alloc));
+        let strtab = LinearGuard::new(Names::new(slice(bytes, stroff, strsize)?, 0).map_err(ReadError::Alloc)?, |v| v.drop_with(alloc));
         for n in 0..nsyms {
             let symbol = read_symbol(bytes, symoff + n * NLIST_LEN, &strtab, &addresses, sections)?;
             push(symbols, symbol)?;
@@ -307,7 +307,7 @@ fn read_section<'a>(
         push(ranges, (file_offset, file_offset + contents.len()))?;
     }
     push(sections, Section { segment, name, kind, align_log2, bytes: contents, size, relocs: 0..0 })?;
-    addresses.try_push(addr).map_err(|_| ReadError::Alloc)?;
+    push(addresses, addr)?;
     if nreloc > 0 {
         let end = offset(reloff, nreloc, RELOC_LEN, at + 56)?;
         if end > bytes.len() {
@@ -315,7 +315,7 @@ fn read_section<'a>(
         }
         push(ranges, (reloff, end))?;
         if kind != SectionKind::Skip {
-            tables.try_push(Table { section: number, reloff, nreloc }).map_err(|_| ReadError::Alloc)?;
+            push(tables, Table { section: number, reloff, nreloc })?;
         }
     }
     Ok(())
@@ -511,13 +511,20 @@ fn target(raw: Raw, addresses: &[u64], nsyms: usize) -> Result<(RelocTo, u64), R
     Ok((RelocTo::Section(raw.symbolnum - 1), base))
 }
 
+/// Keep both the relocation's file offset and the failing section-relative read.
+fn at_relocation(error: ReadError, at: usize) -> ReadError {
+    if let ReadError::Truncated { at: place } = error {
+        return ReadError::TruncatedPlace { at: at32(at), place };
+    }
+    error
+}
+
 /// The signed value of `width` bytes at a relocation's place (an `UNSIGNED`'s addend).
 fn embedded(section: &Section<'_>, place: u32, width: usize, at: usize) -> Result<i64, ReadError> {
     let place = index(u64::from(place), at)?;
-    let truncated = ReadError::Malformed { what: "a mach-o relocation's place is outside its section's bytes", at: at32(at) };
     match width {
-        4 => Ok(i64::from(i32::from_ne_bytes(u32_at(section.bytes, place).map_err(|_| truncated)?.to_ne_bytes()))),
-        8 => Ok(i64::from_ne_bytes(u64_at(section.bytes, place).map_err(|_| truncated)?.to_ne_bytes())),
+        4 => Ok(i64::from(i32::from_ne_bytes(u32_at(section.bytes, place).map_err(|e| at_relocation(e, at))?.to_ne_bytes()))),
+        8 => Ok(i64::from_ne_bytes(u64_at(section.bytes, place).map_err(|e| at_relocation(e, at))?.to_ne_bytes())),
         _ => Err(ReadError::Malformed { what: "invalid mach-o embedded addend width", at: at32(at) }),
     }
 }
@@ -635,9 +642,7 @@ fn delta(minus: Raw, plus: Raw, number: u32, section: &Section<'_>, addresses: &
 /// "Load/store register (unsigned immediate)"; lld's `encodePageOff12`).
 fn pageoff_scale(section: &Section<'_>, place: u32, at: usize) -> Result<u8, ReadError> {
     let p = index(u64::from(place), at)?;
-    let insn = u32_at(section.bytes, p).map_err(|_| ReadError::Malformed {
-        what: "a PAGEOFF12's place is outside its section's bytes", at: at32(at),
-    })?;
+    let insn = u32_at(section.bytes, p).map_err(|e| at_relocation(e, at))?;
     if insn & 0x7fc0_0000 == 0x1100_0000 {
         return Ok(0);
     }

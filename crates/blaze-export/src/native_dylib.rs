@@ -14,10 +14,13 @@
 //!     TooLarge { what: &'static str, len: u64 },      // a field of the format too narrow
 //!     Slot { what: &'static str, value: u64, at: u64 }, // a chained slot's value its field cannot hold
 //!     Alloc(blaze_own::AllocFailure),                   // the output could not be reserved
+//!     Runner { what: &'static str, error: crate::RunnerError },
+//!     IncompleteWorker { what: &'static str },
 //!     Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
 //!     Identifier { len: usize },                      // not 64 lowercase hex digits
 //!     TlsRelocs { count: usize },                     // ELF TLS relocations in a Mach-O image
 //!     Shape { what: &'static str, at: u64 },          // the image breaks a promise of image.rs
+//!     HeaderRoom { need: u64, room: u64 },
 //! }
 //! pub const FLAT_LOOKUP: u16;   // 0xFFFE: every import's ordinal (BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
 //! pub const MIN_MACOS: u32;     // 0x000E_0000: macOS 14.0 in LC_BUILD_VERSION
@@ -69,7 +72,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use crate::bytes;
 use crate::par::usize_to_u64;
 use crate::commands::{Command, Commands, CommandsError, Header, Section, Segment};
-use crate::macho::{self, Chain, ChainImport, ChainSeg, ImportRows, PAGE};
+use crate::macho::{self, Chain, ChainError, ChainImport, ChainSeg, ImportRows, PAGE};
 use crate::sign;
 
 /// Why the image could not be written as a dylib; each names the thing and the rule.
@@ -88,6 +91,9 @@ pub enum DylibError<'a> {
     Slot { what: &'static str, value: u64, at: u64 },
     /// The output's room could not be reserved.
     Alloc(blaze_own::AllocFailure),
+    /// Chained fixup computation failed or did not produce all requested rows.
+    Runner { what: &'static str, error: crate::RunnerError },
+    IncompleteWorker { what: &'static str },
     /// Integer conversion for a Mach-O field, with its image address when known.
     Integer { what: &'static str, len: u64, at: Option<u64>, cause: core::num::TryFromIntError },
     /// The identifier is not a record id's 64 lowercase hex digits (NATIVE.md 3.10).
@@ -327,10 +333,15 @@ pub fn write<'a>(image: &Image<'a>, identifier: &str, out: &mut Vec<u8>) -> Resu
         all_imports.push(ChainImport { lead: b"", name: row.name, ordinal: FLAT_LOOKUP, weak: row.weak, addend });
     }
     let (blob, slots) = macho::chained_fixups(&chains, |c: &(u64, Chain)| *c, &chain_segs, ImportRows::Addend64, &all_imports)
-        .map_err(|e| match (e.cause, e.at) {
-            (Some(cause), at) => DylibError::Integer { what: e.what, len: e.len, at, cause },
-            (None, Some(at)) => DylibError::Slot { what: e.what, value: e.len, at },
-            (None, None) => DylibError::TooLarge { what: e.what, len: e.len },
+        .map_err(|error| match error {
+            ChainError::Allocation { cause, .. } => DylibError::Alloc(cause),
+            ChainError::Runner { what, error } => DylibError::Runner { what, error },
+            ChainError::Incomplete { what } => DylibError::IncompleteWorker { what },
+            ChainError::Format(e) => match (e.cause, e.at) {
+                (Some(cause), at) => DylibError::Integer { what: e.what, len: e.len, at, cause },
+                (None, Some(at)) => DylibError::Slot { what: e.what, value: e.len, at },
+                (None, None) => DylibError::TooLarge { what: e.what, len: e.len },
+            },
         })?;
 
     // The exports: the trie dyld and dlsym search, and the symbol table tools read.

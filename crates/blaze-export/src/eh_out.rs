@@ -2032,7 +2032,7 @@ mod par_tests {
                         main_sym
                     } else {
                         name_buf.clear();
-                        let _ = write!(name_buf, "fn_{idx}");
+                        assert_eq!(write!(name_buf, "fn_{idx}"), Ok(()));
                         Symbol::of_name(name_buf.as_str())
                     };
                     let mut r = Emitted::new_in(alloc);
@@ -2040,7 +2040,7 @@ mod par_tests {
                     r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp x29, x30, [sp, #-16]!
                     r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov x29, sp
                     name_buf.clear();
-                    let _ = write!(name_buf, "fn_{}", (idx + 1) % num_fns);
+                    assert_eq!(write!(name_buf, "fn_{}", (idx + 1) % num_fns), Ok(()));
                     let next_sym = Symbol::of_name(name_buf.as_str());
                     let target = u32::try_from(r.targets.len()).unwrap();
                     r.targets.push(Target { space: Space::Func, symbol: if idx + 1 == num_fns { main_sym } else { next_sym } });
@@ -2231,7 +2231,7 @@ mod par_tests {
                     main_sym
                 } else {
                     name_buf.clear();
-                    let _ = write!(name_buf, "room_fn_{idx}");
+                    assert_eq!(write!(name_buf, "room_fn_{idx}"), Ok(()));
                     Symbol::of_name(name_buf.as_str())
                 };
                 let mut r = Emitted::new_in(alloc);

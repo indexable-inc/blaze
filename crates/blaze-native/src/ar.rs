@@ -22,7 +22,7 @@
 
 #![forbid(unsafe_code)]
 
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::Vec};
 
 /// The most members one archive may hold (the largest tempo links, rocksdb's, has a few
 /// hundred); more is refused [`ArError::TooMany`], never truncated.
@@ -63,12 +63,12 @@ pub enum ArError {
     Truncated { at: u32 },
     /// A header breaks the format; `why` names the field.
     Header { at: u32, why: &'static str },
-    /// A GNU `/<decimal>` name with no `//` table before it, or an offset outside it.
+    /// A GNU `/<decimal>` name with no `//` table before it.
     LongName { at: u32 },
     /// More than [`MOST_MEMBERS`] members.
     TooMany { most: u32 },
     /// The caller's allocator refused.
-    Alloc,
+    Alloc(AllocFailure),
 }
 
 use blaze_coff::AR_GLOBAL_HEADER as GLOBAL_HEADER;
@@ -119,7 +119,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
             if long_names.is_some() {
                 return Err(ArError::Header { at: at32, why: "a second GNU long-name table (`//`)" });
             }
-            let names = Names::new(data, b'\n').map_err(|_| ArError::Alloc)?;
+            let names = Names::new(data, b'\n').map_err(ArError::Alloc)?;
             long_names = Some(LinearGuard::new(names, |v| v.drop_with(alloc)));
             continue;
         }
@@ -132,7 +132,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
             // GNU long name: `/<offset>` into the `//` table, ended by `\n` (after a `/`).
             let offset = decimal(offset).ok_or(ArError::Header { at: at32, why: "a GNU `/<offset>` name is not a decimal number" })?;
             let table = long_names.as_ref().ok_or(ArError::LongName { at: at32 })?;
-            let entry = table.at(offset, header_at).map_err(|_| ArError::LongName { at: at32 })?;
+            let entry = table.at(offset, header_at).map_err(|error| ArError::Header { at: at32, why: error.what })?;
             (strip_slash(entry), data)
         } else {
             // A short name: BSD's as written, GNU's with its ending `/`.
@@ -144,7 +144,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         if members.len() >= most {
             return Err(ArError::TooMany { most: MOST_MEMBERS });
         }
-        members.try_push(Member { name, offset: at32, bytes: body }).map_err(|_| ArError::Alloc)?;
+        members.try_push(Member { name, offset: at32, bytes: body }).map_err(|e| ArError::Alloc(e.why))?;
     }
     Ok(Archive { members: LinearGuard::dismiss(members) })
 }
@@ -181,9 +181,9 @@ fn strip_slash(name: &[u8]) -> &[u8] {
 /// Shared by GNU archive and object string tables. Each reader supplies its own
 /// diagnostic position and translates failures into its format's error type.
 #[derive(Debug)]
-pub(crate) enum NameError {
-    Alloc,
-    Malformed { what: &'static str, at: usize },
+pub(crate) struct NameError {
+    pub(crate) what: &'static str,
+    pub(crate) at: usize,
 }
 
 /// Index only long entries. Repeated or suffix references scan at most one cache line
@@ -205,13 +205,13 @@ impl<'a> DropWith<Alloc<'a>> for Names<'_> {
 impl<'a> Names<'a> {
     const SHORT: usize = 64;
 
-    pub(crate) fn new(table: &'a [u8], terminator: u8) -> Result<Self, NameError> using alloc: Alloc<'_> {
+    pub(crate) fn new(table: &'a [u8], terminator: u8) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
         let mut ends = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
         let mut start = 0;
         for (i, &byte) in table.iter().enumerate() {
             if byte == terminator {
                 if i - start >= Self::SHORT {
-                    ends.try_push(i).map_err(|_| NameError::Alloc)?;
+                    ends.try_push(i).map_err(|e| e.why)?;
                 }
                 start = i + 1;
             }
@@ -220,30 +220,26 @@ impl<'a> Names<'a> {
     }
 
     pub(crate) fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], NameError> {
-        let rest = self.table.get(offset..).ok_or(NameError::Malformed { what: "a name's offset is outside its string table", at })?;
+        let rest = self.table.get(offset..).ok_or(NameError { what: "a name's offset is outside its string table", at })?;
         if let Some(len) = rest.iter().take(Self::SHORT).position(|&b| b == self.terminator) {
-            return rest.get(..len).ok_or(NameError::Malformed { what: "invalid name range", at });
+            return rest.get(..len).ok_or(NameError { what: "invalid name range", at });
         }
         let i = self.ends.partition_point(|&end| end < offset);
-        let end = *self.ends.get(i).ok_or(NameError::Malformed { what: "a name runs past the end of its string table", at })?;
-        self.table.get(offset..end).ok_or(NameError::Malformed { what: "invalid name range", at })
+        let end = *self.ends.get(i).ok_or(NameError { what: "a name runs past the end of its string table", at })?;
+        self.table.get(offset..end).ok_or(NameError { what: "invalid name range", at })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn indexed_names_stop_at_the_terminator_and_reject_missing_ends() {
-        let mut table = [b'x'; 130];
-        table[64] = b'\n';
-        let alloc = blaze_own::testing::heap().alloc();
-        let names = with alloc = alloc { Names::new(&table, b'\n').expect("name index") };
-        let names = LinearGuard::new(names, |v| v.drop_with(alloc));
-        assert_eq!(names.at(0, 0).expect("indexed"), &table[..64]);
-        assert_eq!(names.at(1, 0).expect("short suffix"), &table[1..64]);
-        assert!(matches!(names.at(65, 7), Err(NameError::Malformed { at: 7, .. })));
-        assert!(matches!(names.at(usize::MAX, 8), Err(NameError::Malformed { at: 8, .. })));
-    }
+#[test]
+fn indexed_names_stop_at_the_terminator_and_reject_missing_ends() {
+    let mut table = [b'x'; 130];
+    table[64] = b'\n';
+    let alloc = blaze_own::testing::heap().alloc();
+    let names = with alloc = alloc { Names::new(&table, b'\n').expect("name index") };
+    let names = LinearGuard::new(names, |v| v.drop_with(alloc));
+    assert_eq!(names.at(0, 0).expect("indexed"), &table[..64]);
+    assert_eq!(names.at(1, 0).expect("short suffix"), &table[1..64]);
+    assert!(matches!(names.at(65, 7), Err(NameError { at: 7, .. })));
+    assert!(matches!(names.at(usize::MAX, 8), Err(NameError { at: 8, .. })));
 }

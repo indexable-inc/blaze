@@ -1025,7 +1025,7 @@ fn the_oracle_catches_merge_non_identical_icf() {
 
             let planted = plant::with(Plant::MergeNonIdenticalIcf, fold);
             assert_eq!(planted.rep.as_slice(), &[0, 0, 2, 3]);
-            assert_eq!(verify(&planted), Err((0, 1)));
+            assert_eq!(verify(&planted), Err(icf::VerifyError::InvalidFold { canonical: 0, member: 1 }));
         }
     });
 }
