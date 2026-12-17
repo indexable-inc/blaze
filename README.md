@@ -24,7 +24,6 @@
 <p>
   <a href="https://ix.dev/blaze/">Site</a> ·
   <a href="docs/paper/blaze.pdf" title="Blaze paper (PDF)">Paper</a> ·
-  <a href="https://ix.dev/blaze/charter">Charter</a> ·
   <a href="https://discord.gg/KWnzdyJpZ3">Discord</a> ·
   <a href="https://x.com/andrewgazelka">@andrewgazelka</a>
 </p>

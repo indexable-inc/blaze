@@ -10,7 +10,7 @@ as static assets. The normal site build needs no TypeScript, Bun or Node.
   - Declares every page, RFC, nav group, citation (`RefEntry`), and film chapter in
     `crates/blaze-ecs` (`World`, non-fragmenting `Parent` hierarchy, `Page`/`Rfc` prefabs,
     and typed `Status`/`Cites`/`DependsOn`/`InGroup` relations).
-  - Generates every HTML5 page (`index.html`, `charter.html`, `install.html`, `rfcs.html`,
+  - Generates every HTML5 page (`index.html`, `install.html`, `rfcs.html`,
     `rfcs/*.html`, `404.html`, `explore.html`, `graph.html`, `v0.2/index.html`), typed CSS
     stylesheets (`site.css`, `blaze-home.css`, `explore/explore.css`, `graph/graph.css`),
     `search.json`, `sitemap.xml`, and `.gen/{site,build}.json`.
@@ -73,3 +73,29 @@ cmp site/static/_headers site/dist/_headers
 The [site workflow](../.github/workflows/site.yaml) builds pull requests and pushes to `main`
 that match its path filters. It also supports manual runs. Pushes and manual runs on `main`
 deploy the verified `site/dist` artifact to Cloudflare Workers using `site/wrangler.jsonc`.
+
+## Preview and verify a release
+
+From the repository root, serve the candidate at the production path on the Mac.
+The preview directory and symlink can be reused after rebuilding.
+
+```sh
+mkdir -p site/.gen/preview
+ln -sfn ../../dist site/.gen/preview/blaze
+ruby -run -e httpd -- -b 127.0.0.1 -p 4863 "$PWD/site/.gen/preview"
+```
+
+Open http://127.0.0.1:4863/blaze/ at desktop and phone widths. Check the
+endorsement under the wordmark, the paper link and the 1, 10 and 100 agent
+examples. Compare the published files with the candidate from another shell.
+
+```sh
+curl -fsSL -A Mozilla/5.0 -H 'Accept: text/html' https://ix.dev/blaze/ | rg 'Can your builds keep up'
+curl -fsSL https://ix.dev/blaze/blaze-home.css | cmp - site/dist/blaze-home.css
+curl -fsSL https://ix.dev/blaze/paper.pdf | cmp - docs/paper/blaze.pdf
+curl -fsSL https://ix.dev/blaze/ | cmp - site/dist/install.sh
+```
+
+The last command checks the installer without running it. The production Worker
+serves an installer to curl and a page to browsers. A static preview cannot test
+that routing. Preserve the Worker and its bindings when publishing asset changes.

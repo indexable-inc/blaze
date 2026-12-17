@@ -2,7 +2,7 @@
 //!
 //! Generates every stylesheet shipped in `site/dist/`:
 //! - `site.css` (fonts + design tokens + syntax roles + docs base/blocks/shell)
-//! - `blaze-home.css` (fonts + homepage & charter isometric pixel-art manual system)
+//! - `blaze-home.css` (fonts + homepage isometric pixel-art manual system)
 //! - `explore/explore.css` (WebGPU timeline/explorer canvas chrome)
 //! - `graph/graph.css` (force-directed code graph chrome)
 
@@ -186,7 +186,7 @@ pub fn emit_site_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFail
     docs::emit_site_css(alloc)
 }
 
-/// Generate `dist/blaze-home.css` (homepage `/` and `/charter`).
+/// Generate `dist/blaze-home.css` (homepage `/`).
 pub fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, AllocFailure> {
     home::emit_home_css(alloc)
 }

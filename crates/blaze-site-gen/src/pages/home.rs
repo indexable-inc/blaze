@@ -1,4 +1,4 @@
-//! Pure Blaze HTML renderer for `/` (`index.html`) and `/charter` (`charter.html`).
+//! Pure Blaze HTML renderer for `/` (`index.html`).
 //!
 //! Replaces `site/gen/home.ts` and `site/gen/film.ts` cleanly using `SiteWorld` (`blaze-ecs`)
 //! and typed HTML builders.
@@ -9,8 +9,8 @@ use blaze_own::text::format_into;
 use blaze_own::Alloc;
 
 use super::push_json_str;
-use crate::html::{HtmlDoc, write_escaped, write_href};
-use crate::schema::{Block, Description, FilmBeat, FilmChapter, FilmNum, FilmText, Served};
+use crate::html::{HtmlDoc, write_href};
+use crate::schema::{FilmBeat, FilmChapter, FilmNum, FilmText, Served};
 use crate::world::SiteWorld;
 use crate::{BuildInputs, RenderBuffer, SiteGenError};
 
@@ -228,23 +228,17 @@ pub(super) fn write_wordmark<'a>(out: &mut RenderBuffer<'a>, served: Served, the
     format_into(out, format_args!("\" width=\"{}\" height=\"{}\" alt=\"blaze\" /></picture>", mark.width, mark.height));
 }
 
-fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served, is_charter: bool) {
+fn write_bar<'a>(out: &mut RenderBuffer<'a>, served: Served) {
     out.push_str("<header class=\"bar\"><div class=\"bar-left\"><a class=\"logo wordmark lnk\" href=\"");
     write_href(out, served, "/");
     out.push_str("\">");
-    write_wordmark(out, served, is_charter);
+    write_wordmark(out, served, false);
     out.push_str("</a><a class=\"bar-by lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><img src=\"");
     write_href(out, served, "/brand/yc.svg");
     out.push_str("\" width=\"14\" height=\"14\" alt=\"\" />Backed by Y Combinator</a></div><nav class=\"bar-links\" aria-label=\"Primary\">");
     out.push_str("<a class=\"lnk hud-chip paper-link\" title=\"What Blaze is for (one-page PDF)\" href=\"");
     write_href(out, served, "/paper.pdf");
-    out.push_str("\">Paper</a><a class=\"lnk hud-chip");
-    if is_charter {
-        out.push_str(" lnk-here\" aria-current=\"page");
-    }
-    out.push_str("\" href=\"");
-    write_href(out, served, "/charter");
-    out.push_str("\">Charter</a><a class=\"lnk hud-chip\" href=\"");
+    out.push_str("\">Paper</a><a class=\"lnk hud-chip\" href=\"");
     write_href(out, served, "/rfcs");
     out.push_str("\">RFCs</a><a class=\"lnk hud-chip\" href=\"https://github.com/indexable-inc/blaze\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub<span class=\"chip-ext\" aria-hidden=\"true\">\u{2197}</span></a></nav></header>\n");
 }
@@ -402,7 +396,7 @@ pub(crate) fn render_home<'a>(
 
     // Hero
     doc.raw("<section class=\"hero machine\" id=\"top\">\n");
-    write_bar(&mut doc.buf, served, false);
+    write_bar(&mut doc.buf, served);
     doc.raw("<figure class=\"print\"><picture class=\"print-still\"><source media=\"(max-width: 700px)\" srcset=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire-phone.webp");
     doc.raw("\" width=\"400\" height=\"500\" /><img src=\"");
@@ -488,8 +482,6 @@ pub(crate) fn render_home<'a>(
     doc.raw("</a><span class=\"footer-links\" id=\"next\"><a class=\"lnk\" href=\"https://ix.dev\">Indexable</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/paper.pdf");
     doc.raw("\">Paper</a><a class=\"lnk\" href=\"");
-    write_href(&mut doc.buf, served, "/charter");
-    doc.raw("\">Charter</a><a class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/install");
     doc.raw("\">Install guide</a><a id=\"opt-in\" class=\"lnk\" href=\"");
     write_href(&mut doc.buf, served, "/rfcs");
@@ -500,77 +492,5 @@ pub(crate) fn render_home<'a>(
     doc.raw("<script type=\"application/json\" id=\"film-script\">");
     write_film_json(sw, &mut doc.buf)?;
     doc.raw("</script>\n</body>\n</html>\n");
-    Ok(doc.finish()?)
-}
-
-/// Render `/charter` (`dist/charter.html`) directly from the `blaze-ecs` `page_charter` entity.
-pub(crate) fn render_charter<'a>(
-    sw: &SiteWorld<'a>,
-    served: Served,
-    alloc: Alloc<'a>,
-) -> Result<RenderBuffer<'a>, SiteGenError> {
-    let desc = sw
-        .world
-        .get::<Description>(sw.page_charter)?
-        .map(|d| d.text)
-        .unwrap_or("The blaze engineering charter.");
-
-    let mut doc = HtmlDoc::new_in(12 * 1024, alloc);
-    doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
-        .meta("viewport", "width=device-width, initial-scale=1")
-        .meta("color-scheme", "light dark")
-        .raw("<title>blaze Charter</title>\n")
-        .meta("description", desc);
-    write_head_assets(&mut doc.buf, served, false);
-    doc.script_module_shim(served, "/blaze_shim.js", "/blaze_site.wasm");
-    doc.raw("</head>\n<body class=\"charter\">\n");
-    write_defs(&mut doc.buf);
-    doc.raw("<main class=\"page page-doc\">\n");
-    write_bar(&mut doc.buf, served, true);
-    doc.raw("<section class=\"hero-charter\"><div class=\"charter-head\"><h1 class=\"title\">Charter</h1></div></section>\n<nav class=\"charter-toc\" aria-label=\"Charter sections\">");
-
-    for &sec_ent in sw.world.parent_children_slice(sw.page_charter) {
-        if let Some(Block::Section { id, title }) = sw.world.get::<Block>(sec_ent)? {
-            let (num, name) = title.split_once(". ").unwrap_or(("", title));
-            doc.raw("<a class=\"ctoc-item\" href=\"#");
-            write_escaped(&mut doc.buf, id);
-            doc.raw("\"><span class=\"ctoc-num\">");
-            write_escaped(&mut doc.buf, num);
-            doc.raw("</span><span>");
-            write_escaped(&mut doc.buf, name);
-            doc.raw("</span></a>");
-        }
-    }
-    doc.raw("</nav>\n");
-
-    let mut cites = crate::html::Citations::new(crate::world::ALL_REFS, alloc);
-    for &sec_ent in sw.world.parent_children_slice(sw.page_charter) {
-        if let Some(Block::Section { id, title }) = sw.world.get::<Block>(sec_ent)? {
-            doc.raw("<section class=\"sec sec-prose\" id=\"");
-            write_escaped(&mut doc.buf, id);
-            doc.raw("\"><h2 class=\"sec-title\"><a class=\"lnk\" href=\"#");
-            write_escaped(&mut doc.buf, id);
-            doc.raw("\">");
-            write_escaped(&mut doc.buf, title);
-            doc.raw("</a></h2>");
-            for &kid in sw.world.parent_children_slice(sec_ent) {
-                if let Some(Block::Paragraph(body)) = sw.world.get::<Block>(kid)? {
-                    doc.raw("<p class=\"charter-body\">");
-                    crate::html::render_inline(body, served, &mut cites, &mut doc.buf)?;
-                    doc.raw("</p>");
-                }
-            }
-            doc.raw("</section>\n");
-        }
-    }
-
-    doc.raw("<footer class=\"footer\">");
-    write_dither(&mut doc.buf, "dither-foot", "moss");
-    doc.raw("<span class=\"footer-links\"><a class=\"lnk\" href=\"");
-    write_href(&mut doc.buf, served, "/");
-    doc.raw("\">\u{2190} blaze</a><a class=\"lnk\" href=\"");
-    write_href(&mut doc.buf, served, "/paper.pdf");
-    doc.raw("\">Paper</a></span><span class=\"footer-copy\">&copy; 2026 Indexable, Inc.</span></footer>\n</main>\n</body>\n</html>\n");
-
     Ok(doc.finish()?)
 }

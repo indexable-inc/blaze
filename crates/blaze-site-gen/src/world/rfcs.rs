@@ -34,15 +34,14 @@ pub(crate) fn populate_rfcs<'a>(
     w: &mut World<'a>,
     rfc_prefab: Entity,
     page_rfcs: Entity,
-    page_charter: Entity,
     refs_root: Entity,
     status_draft: Entity,
     status_open: Entity,
 ) -> Result<(Entity, Entity, Entity, Entity), SiteGenError>
 using alloc: Alloc<'a> {
-    let rfc_cap = build_rfc_capabilities(w, rfc_prefab, page_rfcs, page_charter, refs_root, status_draft, status_open)?;
-    let rfc_lin = build_rfc_linear_types(w, rfc_prefab, page_rfcs, page_charter, rfc_cap, refs_root, status_draft, status_open)?;
-    let rfc_lean = build_rfc_lean(w, rfc_prefab, page_rfcs, page_charter, rfc_cap, rfc_lin, refs_root, status_draft, status_open)?;
+    let rfc_cap = build_rfc_capabilities(w, rfc_prefab, page_rfcs, refs_root, status_draft, status_open)?;
+    let rfc_lin = build_rfc_linear_types(w, rfc_prefab, page_rfcs, rfc_cap, refs_root, status_draft, status_open)?;
+    let rfc_lean = build_rfc_lean(w, rfc_prefab, page_rfcs, rfc_cap, rfc_lin, refs_root, status_draft, status_open)?;
     let rfc_specs = build_rfc_specs(w, rfc_prefab, page_rfcs, rfc_cap, rfc_lean, refs_root, status_draft, status_open)?;
     Ok((rfc_cap, rfc_lin, rfc_lean, rfc_specs))
 }
@@ -51,7 +50,6 @@ fn build_rfc_capabilities<'a>(
     w: &mut World<'a>,
     rfc_prefab: Entity,
     page_rfcs: Entity,
-    page_charter: Entity,
     refs_root: Entity,
     status_draft: Entity,
     status_open: Entity,
@@ -65,7 +63,6 @@ using alloc: Alloc<'a> {
     w.set(rfc, Description { text: "A function's signature says what it may touch. Effects on the surface, capabilities underneath; pure code is cacheable by construction." })?;
     w.set(rfc, RfcNumber { value: 1 })?;
     w.relate::<Status>(rfc, status_draft)?;
-    w.relate::<DependsOn>(rfc, page_charter)?;
 
     add_block(w, rfc, Block::Lede("In the new edition, a function's signature says what it may touch: the filesystem, the network, the clock, randomness. You write effects; the compiler passes capabilities. A function that names none is pure, so blaze can cache it, sandbox it and run it sync or async without being told."))?;
 
@@ -127,7 +124,7 @@ using alloc: Alloc<'a> {
     add_block(w, ul, Block::Li("[[effects_init]]: the Rust project's work on effect generics (`const`, `async`)."))?;
 
     let issues = add_block(w, rfc, Block::Section { id: "issues", title: "Open issues" })?;
-    add_issue(w, issues, refs_root, status_open, "issues.granularity", "How fine are capabilities?", &[("`Fs` or `FsRead` and `FsWrite`? A directory, like cap-std's `Dir`, or the whole filesystem? Finer is more checkable and more to write; the charter says to pay for checkability, but only for guarantees someone relies on.", &[])])?;
+    add_issue(w, issues, refs_root, status_open, "issues.granularity", "How fine are capabilities?", &[("`Fs` or `FsRead` and `FsWrite`? A directory, like cap-std's `Dir`, or the whole filesystem? Finer permissions take more effort to write. Which guarantees justify that effort?", &[])])?;
     add_issue(w, issues, refs_root, status_open, "issues.old_editions", "Calling old-edition code", &[("Code in editions 2015 to 2024 has ambient authority: it may do anything. Calling it from the new edition needs a capability that means everything (`/ Ambient`?), which makes caching and sandboxing impossible through it. How much of std and crates.io can be given precise effects, and how?", &[])])?;
     add_issue(w, issues, refs_root, status_open, "issues.inference", "Inference and semver", &[("Must every function spell out its effects, or can private functions infer them? Inferred effects on public functions would make adding a log line a breaking change; explicit ones are noise. One option: explicit at crate boundaries, inferred inside.", &[])])?;
     add_issue(w, issues, refs_root, status_open, "issues.dynamic", "Trait objects and function pointers", &[("A `dyn Fn` or `fn()` hides what it uses. Effects have to be part of the type (`dyn Fn() / Fs`), and a pure `fn()` must not be able to hold an effectful one.", &[])])?;
@@ -151,7 +148,6 @@ fn build_rfc_linear_types<'a>(
     w: &mut World<'a>,
     rfc_prefab: Entity,
     page_rfcs: Entity,
-    page_charter: Entity,
     rfc_cap: Entity,
     refs_root: Entity,
     status_draft: Entity,
@@ -166,7 +162,6 @@ using alloc: Alloc<'a> {
     w.set(rfc, Description { text: "Types that cannot be forgotten or silently dropped, following Rust's 2026 Move/Destruct/Forget goal, in the new edition." })?;
     w.set(rfc, RfcNumber { value: 2 })?;
     w.relate::<Status>(rfc, status_draft)?;
-    w.relate::<DependsOn>(rfc, page_charter)?;
     w.relate::<DependsOn>(rfc, rfc_cap)?;
 
     let lede = add_block(w, rfc, Block::Lede("Every Rust value today can be dropped without a word and leaked with `mem::forget`, safely. In the new edition, a type can opt out: a transaction that must be committed or rolled back, a task handle that must be joined, an effect that must be handled. We follow the Rust 2026 goal's design and names, so this can go back upstream."))?;
@@ -229,7 +224,6 @@ fn build_rfc_lean<'a>(
     w: &mut World<'a>,
     rfc_prefab: Entity,
     page_rfcs: Entity,
-    page_charter: Entity,
     rfc_cap: Entity,
     rfc_lin: Entity,
     refs_root: Entity,
@@ -245,14 +239,13 @@ using alloc: Alloc<'a> {
     w.set(rfc, Description { text: "Rust is the program language and Lean is the proof language. blaze owns the compiler, so it joins them at MIR: each function becomes a Lean definition as it compiles, and its spec becomes a theorem." })?;
     w.set(rfc, RfcNumber { value: 3 })?;
     w.relate::<Status>(rfc, status_draft)?;
-    w.relate::<DependsOn>(rfc, page_charter)?;
     w.relate::<DependsOn>(rfc, rfc_cap)?;
     w.relate::<DependsOn>(rfc, rfc_lin)?;
 
     add_block(w, rfc, Block::Lede("In the new edition, a function can say what it does, not only what it touches: `requires` and `ensures`, written in Rust. blaze translates each function's MIR to Lean as it compiles it, and Lean checks the claim. Easy claims are proved by tactics with no help. Hard ones carry a Lean proof next to the code, in the same file. Rust stays the language programs are written in; Lean is the language proofs are written in."))?;
 
     let mot = add_block(w, rfc, Block::Section { id: "motivation", title: "Motivation" })?;
-    add_block(w, mot, Block::Paragraph("The charter says checkable over short: a few more words are a good trade when they let the compiler prove something. Types and capabilities prove a lot, but not that `sort` sorts or that an index is in bounds. Proofs do."))?;
+    add_block(w, mot, Block::Paragraph("A few more words are a good trade when they let the compiler prove something. Types and capabilities prove a lot, but not that `sort` sorts or that an index is in bounds. Proofs do."))?;
     add_block(w, mot, Block::Paragraph("Proofs used to be the expensive part. Language models change that. They write tactic proofs well, and Lean tells them exactly what is left to prove, so they can try, read the goal and try again. Writing a proof is becoming as cheap as writing a test, and a proof covers every input."))?;
     let p = add_block(w, mot, Block::Paragraph("Today, proving things about Rust means a separate tool: a fork of the compiler, a translator run by hand, a different spec language, proofs in another repository. The proof drifts from the code, and almost nobody runs it."))?;
     cite_keys(w, refs_root, p, &["verus", "aeneas", "creusot"])?;

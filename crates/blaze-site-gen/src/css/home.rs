@@ -1,4 +1,4 @@
-//! Typed Blaze CSS definitions for `/` and `/charter` (`blaze-home.css`) — replaces
+//! Typed Blaze CSS definitions for `/` (`blaze-home.css`) — replaces
 //! `site/styles/home.css`.
 
 use blaze_own::{Alloc, AllocFailure};
@@ -144,7 +144,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".lnk-u:hover", &[("color", "var(--fire-ink)")]);
     s.rule("a:focus-visible,button:focus-visible,[tabindex]:focus-visible", &[("outline", "3px solid var(--focus)"), ("outline-offset", "3px")]);
     s.rule(".page", &[("max-width", "1440px"), ("margin", "0 auto"), ("padding", "0 var(--gutter) 56px"), ("box-sizing", "border-box")]);
-    s.rule(".page-doc", &[("max-width", "calc(720px + 2 * var(--gutter))")]);
 
     // Pixel details & animations
     s.rule(".px", &[("display", "inline-block"), ("flex", "none"), ("shape-rendering", "crispEdges")]);
@@ -168,7 +167,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
         ("0%,100%", &[("translate", "0 0")]),
         ("50%", &[("translate", "3px 0")]),
     ]);
-    s.rule(".hud-chip,.ctoc-num", &[("font-family", "var(--pixel)"), ("font-weight", "400"), ("font-variant-ligatures", "none")]);
+    s.rule(".hud-chip", &[("font-family", "var(--pixel)"), ("font-weight", "400"), ("font-variant-ligatures", "none")]);
     s.rule(".dither", &[("display", "block"), ("width", "100%"), ("height", "16px"), ("border-top", "var(--px) solid var(--moss)"), ("shape-rendering", "crispEdges")]);
     s.rule(".dz-moss", &[("fill", "var(--moss)")]);
     s.rule(".dz-page", &[("fill", "var(--page)")]);
@@ -182,12 +181,10 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".bar-links .lnk", &[("min-height", "44px"), ("min-width", "44px"), ("justify-content", "center")]);
     s.rule(".bar-links", &[("gap", "clamp(20px,2.4vw,38px)")]);
     s.rule(".bar .hud-chip", &[("gap", "8px"), ("font", "400 14px/1 var(--pixel)"), ("text-decoration", "none")]);
-    s.rule(".bar .lnk:is(:hover,:focus-visible),.bar .lnk-here", &[("color", "var(--nav-accent,var(--fire-ink))")]);
-    s.rule(".bar .hud-chip:not(:last-child):is(:hover,:focus-visible),.bar .lnk-here", &[("text-decoration", "underline"), ("text-underline-offset", "6px"), ("text-decoration-thickness", "2px")]);
+    s.rule(".bar .lnk:is(:hover,:focus-visible)", &[("color", "var(--nav-accent,var(--fire-ink))")]);
+    s.rule(".bar .hud-chip:not(:last-child):is(:hover,:focus-visible)", &[("text-decoration", "underline"), ("text-underline-offset", "6px"), ("text-decoration-thickness", "2px")]);
     s.rule(".bar .hud-chip:last-child", &[("padding-inline", "16px"), ("min-height", "38px"), ("background", "var(--forest-ink)"), ("color", "var(--amber)"), ("box-shadow", "2px 0 var(--forest-edge),-2px 0 var(--forest-edge),0 2px var(--forest-edge),0 -2px var(--forest-edge)")]);
     s.rule(".bar .hud-chip:last-child:is(:hover,:focus-visible)", &[("background", "var(--forest-panel)"), ("box-shadow", "2px 0 var(--amber),-2px 0 var(--amber),0 2px var(--amber),0 -2px var(--amber)")]);
-    s.rule(".page-doc .bar", &[("--bar-h", "82px"), ("box-sizing", "border-box"), ("padding-bottom", "3px"), ("background", "repeating-linear-gradient(90deg,var(--shade) 0 6px,transparent 6px 12px) left bottom / 100% 3px no-repeat")]);
-    s.rule(".page-doc .bar-links", &[("gap", "18px")]);
 
     // Hero & ending title screen
     s.rule(".hero,.ending", &[
@@ -313,7 +310,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".score-details a", &[("color", "var(--amber)")]);
     s.rule(".score-details p", &[("max-width", "76ch"), ("margin", "10px 0")]);
 
-    // Ending, Charter, Footer
+    // Ending, Footer
     s.rule(".dither-end", &[("position", "absolute"), ("top", "0"), ("left", "0"), ("height", "16px"), ("pointer-events", "none")]);
     s.rule(".ending-still", &[("z-index", "-2")]);
     s.rule(".ending .repo", &[("color", "var(--cream)"), ("text-shadow", "1px 1px 0 var(--forest-ink),-1px -1px 0 var(--forest-ink)")]);
@@ -328,16 +325,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
     s.rule(".sign-line,.sign-contact", &[("margin", "0"), ("font-size", "var(--fs-small)"), ("line-height", "1.6"), ("color", "var(--crt-dim)")]);
     s.rule(".sign-contact", &[("display", "flex"), ("gap", "0 24px"), ("flex-wrap", "wrap")]);
     s.rule(".sign-contact .lnk", &[("color", "var(--hud-ink)"), ("text-decoration", "underline"), ("text-decoration-color", "var(--crt-fire)")]);
-    s.rule(".hero-charter", &[("padding", "clamp(40px,7vw,80px) 0 0")]);
-    s.rule(".charter-head", &[("padding-bottom", "28px"), ("border-bottom", "var(--px) solid var(--line)")]);
-    s.rule(".charter-head .title", &[("font-size", "60px"), ("line-height", "0.9"), ("color", "var(--ink)"), ("text-shadow", "none")]);
-    s.rule(".charter-toc", &[("margin-top", "32px"), ("display", "grid"), ("grid-template-columns", "repeat(2,minmax(0,1fr))"), ("gap", "2px 24px")]);
-    s.rule(".ctoc-item", &[("display", "flex"), ("align-items", "baseline"), ("gap", "12px"), ("padding-block", "10px"), ("color", "var(--ink-soft)"), ("text-decoration", "none")]);
-    s.rule(".ctoc-num", &[("flex", "none"), ("width", "16px"), ("font-size", "11px"), ("color", "var(--fire-ink)")]);
-    s.rule(".sec-prose", &[("margin-top", "56px"), ("padding-top", "44px"), ("background", "repeating-linear-gradient(90deg,var(--shade) 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat")]);
-    s.rule(".sec-title", &[("margin", "0"), ("font", "400 clamp(32px,3vw,44px)/1.08 var(--display)"), ("color", "var(--ink)")]);
-    s.rule(".charter-body", &[("margin", "16px 0 0"), ("line-height", "1.7"), ("color", "var(--ink-soft)")]);
-    s.rule(".charter-body code", &[("padding", "1px 6px 2px"), ("background", "var(--deep)"), ("font-family", "var(--mono)"), ("font-size", "0.86em")]);
     s.rule(".footer", &[("margin-top", "clamp(72px,9vw,128px)"), ("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 24px"), ("flex-wrap", "wrap"), ("font-size", "var(--fs-small)")]);
     s.rule(".footer-night", &[("font", "400 12px/1.5 var(--pixel)"), ("display", "block"), ("margin-top", "0"), ("padding", "22px 0 28px"), ("background", "var(--night) repeating-linear-gradient(90deg,var(--forest-edge) 0 6px,transparent 6px 12px) 0 0 / 100% 3px no-repeat"), ("color", "var(--hud-ink)")]);
     s.rule(".footer-in", &[("display", "flex"), ("align-items", "center"), ("justify-content", "space-between"), ("gap", "8px 24px"), ("flex-wrap", "wrap"), ("max-width", "1440px"), ("margin", "0 auto"), ("padding", "0 var(--gutter)")]);
@@ -358,9 +345,9 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
         m.rule(".hero,.ending", &[("--col", "49vw"), ("--title-px", "0.35vw"), ("--text-size", "clamp(22px,2.45vw,27px)"), ("--cmd-size", "14px")]);
     });
     s.media("(max-width: 900px)", |m| {
-        m.rule(".bar,.hero .bar,.page-doc .bar", &[("height", "auto"), ("flex-direction", "column"), ("gap", "8px"), ("padding-block", "12px 14px")]);
+        m.rule(".bar,.hero .bar", &[("height", "auto"), ("flex-direction", "column"), ("gap", "8px"), ("padding-block", "12px 14px")]);
         m.rule(".bar-links", &[("width", "100%"), ("justify-content", "center")]);
-        m.rule(".hero .bar-links,.page-doc .bar-links", &[("gap", "clamp(6px,calc(10vw - 26px),30px)"), ("flex-wrap", "wrap")]);
+        m.rule(".hero .bar-links", &[("gap", "clamp(6px,calc(10vw - 26px),30px)"), ("flex-wrap", "wrap")]);
         m.rule(".bar .hud-chip:last-child", &[("padding-inline", "12px"), ("min-height", "32px")]);
     });
     s.media("(max-width: 820px)", |m| {
@@ -383,7 +370,6 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> Result<RenderBuffer<'a>, Al
         m.rule(".pick .sr", &[("position", "static"), ("width", "auto"), ("height", "auto"), ("clip", "auto")]);
         m.rule(".board-run", &[("font-size", "12px"), ("padding-inline", "16px")]);
         m.rule(".run-btn", &[("flex-shrink", "0")]);
-        m.rule(".charter-toc", &[("grid-template-columns", "1fr")]);
     });
     s.media("(max-width: 700px)", |m| {
         m.rule(".hero .bar", &[("padding-block", "6px"), ("gap", "4px")]);
