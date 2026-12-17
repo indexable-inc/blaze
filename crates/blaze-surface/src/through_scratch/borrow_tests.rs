@@ -139,7 +139,7 @@ fn cold(graph: &[Spec]) -> (usize, usize, bool) {
 /// hold 0 bytes more than chains of 1; 4x the edges hold only their slots' bytes more), growth
 /// on the warm pass 0`.
 #[test]
-fn the_scratch_copies_no_edge_and_no_chain() {
+fn the_scratch_copies_no_edge_and_no_chain() -> Result<(), core::num::TryFromIntError> {
     let short = ring(1, 1);
     let long = ring(64, 1);
     let many = ring(1, 4);
@@ -147,11 +147,12 @@ fn the_scratch_copies_no_edge_and_no_chain() {
     let (long_bytes, _, long_ok) = cold(&long);
     let (many_bytes, many_slots, many_ok) = cold(&many);
     assert!(short_ok && long_ok && many_ok, "every ring's walk reaches the value");
-    let chain_bytes = i64::try_from(long_bytes).unwrap() - i64::try_from(short_bytes).unwrap();
+    let short_bytes = i64::try_from(short_bytes)?;
+    let chain_bytes = i64::try_from(long_bytes)? - short_bytes;
     assert_eq!(chain_bytes, 0, "a chain 63 modules longer per node holds {chain_bytes} bytes more: a chain is copied");
-    let edge_bytes = i64::try_from(many_bytes).unwrap() - i64::try_from(short_bytes).unwrap();
-    let slot_bytes = (i64::try_from(many_slots).unwrap() - i64::try_from(short_slots).unwrap())
-        * i64::try_from(core::mem::size_of::<u32>()).unwrap();
+    let edge_bytes = i64::try_from(many_bytes)? - short_bytes;
+    let slot_bytes = (i64::try_from(many_slots)? - i64::try_from(short_slots)?)
+        * i64::try_from(core::mem::size_of::<u32>())?;
     assert_eq!(edge_bytes, slot_bytes, "four times the edges hold {edge_bytes} bytes more, their slots {slot_bytes}: an edge is copied");
 
     // One scratch kept across worlds that do not outlive it, and a warm walk allocates nothing.
@@ -175,4 +176,5 @@ fn the_scratch_copies_no_edge_and_no_chain() {
         "through scratch: walks {}, scratches made 1, bytes copied {chain_bytes} (chains of 64 hold {chain_bytes} bytes more than chains of 1; 4x the edges hold only their slots' {slot_bytes} bytes more), growth on the warm pass {growth}",
         scratch.walks()
     );
+    Ok(())
 }

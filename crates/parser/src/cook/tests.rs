@@ -281,11 +281,11 @@ fn fmt_reference(src: &str, end: u32, kind: LiteralKind) -> (LitKind, String, bo
 /// The shared cooking as blaze-fmt now takes it: a fatal error is reported and the literal is
 /// an error with all its text.
 fn fmt_now(src: &str) -> (LitKind, String, bool) {
-    let (cooked, errors) = cook(src).expect("a literal");
+    let Some((cooked, errors)) = cook(src) else { panic!("expected a literal: {src:?}") };
     match cooked {
         Ok((kind, sym)) => (kind, sym, !errors.is_empty()),
         Err(_) => {
-            let (_, _, suffix_start) = literal(src).expect("a literal");
+            let Some((_, _, suffix_start)) = literal(src) else { panic!("expected a literal: {src:?}") };
             (LitKind::Err, src[..crate::wide(suffix_start)].to_owned(), true)
         }
     }
@@ -293,7 +293,7 @@ fn fmt_now(src: &str) -> (LitKind, String, bool) {
 
 fn agrees(src: &str) {
     let Some((kind, len, suffix_start)) = literal(src) else { return };
-    let (cooked, errors) = cook(src).expect("a literal");
+    let Some((cooked, errors)) = cook(src) else { panic!("expected a literal: {src:?}") };
     let messages: Vec<String> = errors.iter().map(|e| e.message.to_string()).collect();
     for e in &errors {
         assert!(
@@ -309,7 +309,9 @@ fn agrees(src: &str) {
             assert_eq!(old_errors, messages, "{src:?}");
         }
         (Err(macro_eval::Fatal), Err(fatal)) => {
-            let (last, before) = old_errors.split_last().expect("a fatal error is pushed");
+            let Some((last, before)) = old_errors.split_last() else {
+                panic!("expected a fatal error for {src:?}");
+            };
             assert_eq!(*last, fatal.message, "{src:?}");
             assert_eq!(before, &messages[..], "{src:?}");
         }
@@ -413,14 +415,14 @@ fn agrees_with_both_old_copies() {
 
 #[test]
 fn ranges_are_rustcs() {
-    let (cooked, errors) = cook("0b1201").unwrap();
-    assert_eq!(cooked.unwrap(), (LitKind::Err, "0b1201".to_owned()));
+    let Some((cooked, errors)) = cook("0b1201") else { panic!("expected a binary literal") };
+    assert_eq!(cooked, Ok((LitKind::Err, "0b1201".to_owned())));
     assert_eq!(errors.iter().map(|e| e.range.clone()).collect::<Vec<_>>(), [3..4]);
-    let (_, errors) = cook("\"a\\qb\"").unwrap();
+    let Some((_, errors)) = cook("\"a\\qb\"") else { panic!("expected a string literal") };
     assert_eq!(errors, [CookError::new(2..4, "unknown character escape: `q`")]);
-    let (cooked, _) = cook("r#~\"x\"#").unwrap();
+    let Some((Err(error), _)) = cook("r#~\"x\"#") else { panic!("expected a raw delimiter error") };
     assert_eq!(
-        cooked.unwrap_err().message,
+        error.message,
         "found invalid character; only `#` is allowed in raw string delimitation: ~"
     );
 }

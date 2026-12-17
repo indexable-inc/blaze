@@ -165,11 +165,17 @@ mod tests {
     }
 
     fn osa(a: &str, b: &str, limit: usize) -> Option<usize> {
-        osa_distance_in(a, b, limit, heap()).ok().expect("the test heap grants")
+        let Ok(distance) = osa_distance_in(a, b, limit, heap()) else {
+            panic!("test heap allocation failed for OSA distance");
+        };
+        distance
     }
 
     fn cargo(a: &str, b: &str, limit: usize) -> Option<usize> {
-        cargo_distance_in(a, b, limit, heap()).ok().expect("the test heap grants")
+        let Ok(distance) = cargo_distance_in(a, b, limit, heap()) else {
+            panic!("test heap allocation failed for Cargo distance");
+        };
+        distance
     }
 
     /// rustc's `edit_distance` as `rustc_span` writes it, the oracle (stdx's tests' copy).

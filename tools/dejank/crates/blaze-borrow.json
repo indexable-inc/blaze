@@ -99,6 +99,34 @@
         "crates/blaze-borrow/src/lower/mod.rs",
         "crates/blaze-borrow/src/lower/state_recipe.rs"
       ]
+    },
+    {
+      "lane": "H502",
+      "severity": "P1",
+      "summary": "Removed all 302 unwrap, expect, unwrap_err and expect_err calls in scope. Found 0 macro_rules! definitions in scope.",
+      "mechanism": "Test helpers match Option and Result and preserve caller locations and failure details. HC12 owns crates/blaze-borrow/src/lower/linear.rs, which was excluded and untouched. Static review only. No builds or tests ran.",
+      "files": [
+        "crates/blaze-borrow/src/lib.rs",
+        "crates/blaze-borrow/src/lower/horde_h3_soundness_tests.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs",
+        "crates/blaze-borrow/src/lower/tests/adversarial_soundness_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/callable_index_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/closure_requirements_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/core_review_l3c_soundness_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests/await_operand.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests/await_value.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests/send.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests/state_recipe.rs",
+        "crates/blaze-borrow/src/lower/tests/drop_facts_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/record_multi_spread_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/region_fixture.rs",
+        "crates/blaze-borrow/src/lower/tests/test_support.rs",
+        "crates/blaze-borrow/src/lower/tests/text_reader_ban_tests.rs",
+        "crates/blaze-borrow/src/lower/tests/top100_soundness_tests.rs",
+        "crates/blaze-borrow/src/self_ref.rs",
+        "crates/blaze-borrow/src/tests.rs"
+      ]
     }
   ],
   "open": [

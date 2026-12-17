@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn use_<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     p.bump(T![use]);
     use_tree(p, true);
-    p.expect(T![;]);
+    p.expect_token(T![;]);
     m.complete(p, USE);
 }
 

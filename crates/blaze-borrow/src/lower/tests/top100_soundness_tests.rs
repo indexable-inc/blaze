@@ -276,7 +276,7 @@ fn context_call_shortens_elements_without_returning_scratch() {
             let result = b.local(long);
             b.block(&[statement], Some(result))
         };
-        run_world(&fx, &b, caller, root, &world, &decls).expect("context call lowers precisely")
+        crate::must_ok(run_world(&fx, &b, caller, root, &world, &decls), "context call lowers precisely")
     };
     let ok = run(&[Variance::Co], false);
     assert!(ok.lines.is_empty() && ok.coarse.is_none(), "{ok:?}");
@@ -464,19 +464,19 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
         run_world(&fx, &b, f, root, &world, &decls)
     }
 
-    let ok_ref = run_case(Case::RefOk).expect("POSITIVE: Pin<&'a mut &'b S> deref lowers cleanly");
+    let ok_ref = crate::must_ok(run_case(Case::RefOk), "POSITIVE: Pin<&'a mut &'b S> deref lowers cleanly");
     assert!(ok_ref.coarse.is_none(), "POSITIVE: must NOT record coarse DerefTarget: {:?}", ok_ref.coarse);
     assert!(ok_ref.lines.is_empty(), "POSITIVE: expected 0 findings, got {:?}", ok_ref.lines);
 
-    let ok_box = run_case(Case::PinBoxOk).expect("POSITIVE: nested Pin<MyBox<&'a S, Frame<'alloc>>> deref lowers cleanly");
+    let ok_box = crate::must_ok(run_case(Case::PinBoxOk), "POSITIVE: nested Pin<MyBox<&'a S, Frame<'alloc>>> deref lowers cleanly");
     assert!(ok_box.coarse.is_none(), "POSITIVE: nested Pin<Box> must NOT record coarse DerefTarget: {:?}", ok_box.coarse);
     assert!(ok_box.lines.is_empty(), "POSITIVE: expected 0 findings, got {:?}", ok_box.lines);
 
-    let bad_ref = run_case(Case::RefBadOutlives).expect("NEGATIVE: unrelated &'c S must produce borrow finding");
+    let bad_ref = crate::must_ok(run_case(Case::RefBadOutlives), "NEGATIVE: unrelated &'c S must produce borrow finding");
     assert!(bad_ref.coarse.is_none(), "NEGATIVE: exact mapping keeps coarse=None: {:?}", bad_ref.coarse);
     assert!(bad_ref.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad_ref.lines);
 
-    let bad_mut = run_case(Case::MutWriteBad).expect("NEGATIVE: writing &'a S into &'b S through Pin::deref_mut must fail");
+    let bad_mut = crate::must_ok(run_case(Case::MutWriteBad), "NEGATIVE: writing &'a S into &'b S through Pin::deref_mut must fail");
     assert!(bad_mut.coarse.is_none(), "NEGATIVE: exact DerefMut mapping keeps coarse=None: {:?}", bad_mut.coarse);
     assert!(bad_mut.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE: expected UnprovenOutlives, got {:?}", bad_mut.lines);
 }
@@ -599,9 +599,9 @@ fn inst_copy_unknown_single_move_passes_and_invalid_copy_or_move_refuses_bound()
         run_world(&fx, &b, f, root, &world, &decls)
     }
 
-    let ok1 = run_case(Case::SingleMove).expect("POSITIVE: single move of InstCopy::Unknown must pass");
+    let ok1 = crate::must_ok(run_case(Case::SingleMove), "POSITIVE: single move of InstCopy::Unknown must pass");
     assert!(ok1.lines.is_empty(), "POSITIVE single move: {:?}", ok1.lines);
-    let ok2 = run_case(Case::ReturnMove).expect("POSITIVE: return move of InstCopy::Unknown must pass");
+    let ok2 = crate::must_ok(run_case(Case::ReturnMove), "POSITIVE: return move of InstCopy::Unknown must pass");
     assert!(ok2.lines.is_empty(), "POSITIVE return move: {:?}", ok2.lines);
 
     assert!(
@@ -693,13 +693,13 @@ fn legacy_const_generics_call_strips_zero_slot_const_args_soundly() {
         run_world(&fx, &b, f, root, &world, &decls)
     }
 
-    let ok_neon = run_case(Case::NeonVgetOk).expect("POSITIVE: vget_lane_u64(v, 0) must not hit ValueArgs");
+    let ok_neon = crate::must_ok(run_case(Case::NeonVgetOk), "POSITIVE: vget_lane_u64(v, 0) must not hit ValueArgs");
     assert!(ok_neon.lines.is_empty(), "POSITIVE neon: {:?}", ok_neon.lines);
 
-    let ok_lt = run_case(Case::LifetimeOk).expect("POSITIVE: lifetime-bearing legacy const call passes");
+    let ok_lt = crate::must_ok(run_case(Case::LifetimeOk), "POSITIVE: lifetime-bearing legacy const call passes");
     assert!(ok_lt.lines.is_empty(), "POSITIVE lifetime: {:?}", ok_lt.lines);
 
-    let bad_lt = run_case(Case::LifetimeBadEscape).expect("NEGATIVE: returning &'a u8 as &'static u8 through legacy const call must fail");
+    let bad_lt = crate::must_ok(run_case(Case::LifetimeBadEscape), "NEGATIVE: returning &'a u8 as &'static u8 through legacy const call must fail");
     assert!(bad_lt.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE lifetime: {:?}", bad_lt.lines);
 
     // NEGATIVE control: genuine arity mismatch (no legacy const generic on callee) still refuses `ValueArgs`.
@@ -953,22 +953,22 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok_until = run_case(Case::WaitWhileUntilOk).expect("POSITIVE: wait_while_until resolves R: 'g via ExProj + MutexGuard field");
+    let ok_until = crate::must_ok(run_case(Case::WaitWhileUntilOk), "POSITIVE: wait_while_until resolves R: 'g via ExProj + MutexGuard field");
     assert!(ok_until.lines.is_empty(), "POSITIVE wait_while_until: {:?}", ok_until.lines);
 
-    let ok_while = run_case(Case::WaitWhileOk).expect("POSITIVE: wait_while proves C::RawMutex: 'g via ADT-implied alias bound");
+    let ok_while = crate::must_ok(run_case(Case::WaitWhileOk), "POSITIVE: wait_while proves C::RawMutex: 'g via ADT-implied alias bound");
     assert!(ok_while.lines.is_empty(), "POSITIVE wait_while: {:?}", ok_while.lines);
 
-    let ok_digest = run_case(Case::DigestOutputSizeOk).expect("POSITIVE: digest::output_size proves OutputSize: 'static via ArraySize -> Unsigned -> 'static");
+    let ok_digest = crate::must_ok(run_case(Case::DigestOutputSizeOk), "POSITIVE: digest::output_size proves OutputSize: 'static via ArraySize -> Unsigned -> 'static");
     assert!(ok_digest.lines.is_empty(), "POSITIVE digest output_size: {:?}", ok_digest.lines);
 
-    let bad_until = run_case(Case::WaitWhileUntilBadStatic).expect("NEGATIVE: R: 'static not implied by MutexGuard<'g, C::RawMutex, T>");
+    let bad_until = crate::must_ok(run_case(Case::WaitWhileUntilBadStatic), "NEGATIVE: R: 'static not implied by MutexGuard<'g, C::RawMutex, T>");
     assert!(bad_until.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE wait_while_until static: {:?}", bad_until.lines);
 
-    let bad_while = run_case(Case::WaitWhileBadStatic).expect("NEGATIVE: C::RawMutex: 'static not implied by MutexGuard<'g, C::RawMutex, T>");
+    let bad_while = crate::must_ok(run_case(Case::WaitWhileBadStatic), "NEGATIVE: C::RawMutex: 'static not implied by MutexGuard<'g, C::RawMutex, T>");
     assert!(bad_while.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE wait_while static: {:?}", bad_while.lines);
 
-    let bad_plain = run_case(Case::DigestOutputSizeBadPlain).expect("NEGATIVE: PlainBound without : 'static must still fail UnprovenOutlives");
+    let bad_plain = crate::must_ok(run_case(Case::DigestOutputSizeBadPlain), "NEGATIVE: PlainBound without : 'static must still fail UnprovenOutlives");
     assert!(bad_plain.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE plain assoc bound: {:?}", bad_plain.lines);
 }
 
@@ -1045,10 +1045,10 @@ fn c_variadic_call_accepts_lifetime_bearing_trailing_args_soundly() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(Case::SyscallRefOk).expect("POSITIVE: c_variadic syscall(SYS, &x, op) must not hit ValueArgs");
+    let ok = crate::must_ok(run_case(Case::SyscallRefOk), "POSITIVE: c_variadic syscall(SYS, &x, op) must not hit ValueArgs");
     assert!(ok.lines.is_empty(), "POSITIVE syscall: {:?}", ok.lines);
 
-    let conflict = run_case(Case::SyscallRefConflict).expect("NEGATIVE: mutating x while &x is passed to c_variadic must be checked");
+    let conflict = crate::must_ok(run_case(Case::SyscallRefConflict), "NEGATIVE: mutating x while &x is passed to c_variadic must be checked");
     assert!(!conflict.lines.is_empty(), "NEGATIVE conflict must report a borrow error");
 
     let err = run_case(Case::NonVariadicRefuses);
@@ -1165,17 +1165,17 @@ fn slice_index_exproj_get_avoids_param_outlives_unread_end_to_end() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(Case::ExProjOk).expect("POSITIVE: R: SliceIndex<Bytes, Output = Bytes> must check cleanly");
+    let ok = crate::must_ok(run_case(Case::ExProjOk), "POSITIVE: R: SliceIndex<Bytes, Output = Bytes> must check cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE get_range: {:?}", ok.lines);
 
-    let unread = run_case(Case::NoExProjDemandsParamOutlives).expect("NEGATIVE CONTROL 1: without Output = Bytes, must check and fail UnprovenOutlives on ρ_R");
+    let unread = crate::must_ok(run_case(Case::NoExProjDemandsParamOutlives), "NEGATIVE CONTROL 1: without Output = Bytes, must check and fail UnprovenOutlives on ρ_R");
     assert!(
         unread.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE CONTROL 1: without Output = Bytes, unnormalized alias must still demand ρ_R: 'a (UnprovenOutlives), got {:?}",
         unread.lines
     );
 
-    let bad_lt = run_case(Case::BadLifetimeOutlives).expect("NEGATIVE CONTROL 2: unrelated lifetimes must check and report error");
+    let bad_lt = crate::must_ok(run_case(Case::BadLifetimeOutlives), "NEGATIVE CONTROL 2: unrelated lifetimes must check and report error");
     assert!(
         bad_lt.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE CONTROL 2: returning &'a mut Bytes as &'b mut Bytes must report UnprovenOutlives: {:?}",
@@ -1258,7 +1258,7 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
         let px = b.param("x");
         let lx = b.local(px);
         let b_p0 = b.ty(PNode::Param(0));
-        let b_p0_l = b.t.intern_list(&[b_p0]).expect("p0 list");
+        let b_p0_l = crate::must_ok(b.t.intern_list(&[b_p0]), "p0 list");
         let b_tc = b.ty(PNode::Adt(tc_k, b_p0_l));
         let pf = b.path_args("pass_item", &[b_tc]);
         let call = b.call(pf, &[lx]);
@@ -1269,8 +1269,8 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
         // Inject the exact `Keyed::Unknown` non-`Impl` row at `call`: `<<T as HasComb>::Comb as Iter>::Item`
         // (`Selected::Generic`) alongside `<TC<T> as Iter>::Item` (removing any auto-filed Impl row).
         c.selected.retain(|r| !(r.expr == call && r.trait_ == iter_tr));
-        let comb_ty = c.types.intern(PNode::Alias { trait_: has_comb, name: Name::of("Comb"), args: List::EMPTY }).expect("alias");
-        let comb_args = c.types.intern_list(&[comb_ty]).expect("comb args");
+        let comb_ty = crate::must_ok(c.types.intern(PNode::Alias { trait_: has_comb, name: Name::of("Comb"), args: List::EMPTY }), "alias");
+        let comb_args = crate::must_ok(c.types.intern_list(&[comb_ty]), "comb args");
         c.selected.push(Projected {
             expr: call,
             at: 0,
@@ -1284,10 +1284,10 @@ fn loose_generic_row_at_call_does_not_shadow_owner_trait_impl() {
         region_fixture::lower(&fx, &view, &mut c, &*world, &decls, Plant::None)
     }
 
-    let ok = run_case(Case::WithOtiOk).expect("POSITIVE: loose Generic row on alias must not shadow owner_trait_impl");
+    let ok = crate::must_ok(run_case(Case::WithOtiOk), "POSITIVE: loose Generic row on alias must not shadow owner_trait_impl");
     assert!(ok.lines.is_empty(), "POSITIVE tc_fold: {:?}", ok.lines);
 
-    let bad_lt = run_case(Case::WithOtiBadLifetime).expect("NEGATIVE CONTROL 1: unrelated lifetimes must check and fail");
+    let bad_lt = crate::must_ok(run_case(Case::WithOtiBadLifetime), "NEGATIVE CONTROL 1: unrelated lifetimes must check and fail");
     assert!(
         bad_lt.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE CONTROL 1: returning &'a T as &'b T must report UnprovenOutlives: {:?}",
@@ -1383,8 +1383,8 @@ fn param_env_exproj_lays_visitor_value_regions_for_serde() {
 
         // Record `Selected::ParamEnv { clause: 0 }` at `root` (exact `serde` signature selection).
         c.selected.retain(|r| !(r.expr == root && r.trait_ == visitor_tr));
-        let b_p0 = c.types.intern(PNode::Param(0)).expect("p0");
-        let b_args = c.types.intern_list(&[b_p0]).expect("args");
+        let b_p0 = crate::must_ok(c.types.intern(PNode::Param(0)), "p0");
+        let b_args = crate::must_ok(c.types.intern_list(&[b_p0]), "args");
         c.selected.push(Projected {
             expr: root,
             at: 0,
@@ -1398,18 +1398,18 @@ fn param_env_exproj_lays_visitor_value_regions_for_serde() {
         region_fixture::lower(&fx, &view, &mut c, &*world, &decls, Plant::None)
     }
 
-    let ok = run_case(Case::MatchingDeOk).expect("POSITIVE: ParamEnv ExProj Visitor<'de, Value = Content<'de>> must lay 'de cleanly");
+    let ok = crate::must_ok(run_case(Case::MatchingDeOk), "POSITIVE: ParamEnv ExProj Visitor<'de, Value = Content<'de>> must lay 'de cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE serde deserialize_any: {:?}", ok.lines);
     assert!(ok.coarse.is_none(), "POSITIVE serde must not be coarse: {:?}", ok.coarse);
 
-    let bad_ret = run_case(Case::WrongReturnLifetimeBad).expect("NEGATIVE CONTROL 1: Content<'other> as Content<'de> must check and fail");
+    let bad_ret = crate::must_ok(run_case(Case::WrongReturnLifetimeBad), "NEGATIVE CONTROL 1: Content<'other> as Content<'de> must check and fail");
     assert!(
         bad_ret.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE CONTROL 1: returning Content<'other> as V::Value (= Content<'de>) must report UnprovenOutlives: {:?}",
         bad_ret.lines
     );
 
-    let bad_clause = run_case(Case::MismatchedClauseLifetimeBad).expect("NEGATIVE CONTROL 2: mismatched Visitor<'other> clause must not match Visitor<'de>");
+    let bad_clause = crate::must_ok(run_case(Case::MismatchedClauseLifetimeBad), "NEGATIVE CONTROL 2: mismatched Visitor<'other> clause must not match Visitor<'de>");
     assert!(
         bad_clause.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE CONTROL 2: Visitor<'other, Value = Content<'other>> must NOT match Visitor<'de>::Value: {:?}",
@@ -1613,10 +1613,10 @@ fn mut_empty_slice_index_promotion_and_non_empty_negative() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(true).expect("POSITIVE: `&mut [][..]` as `&'static mut [u8]` must lower cleanly");
+    let ok = crate::must_ok(run_case(true), "POSITIVE: `&mut [][..]` as `&'static mut [u8]` must lower cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE `&mut [][..]`: expected 0 borrow errors, got {:?}", ok.lines);
 
-    let bad = run_case(false).expect("NEGATIVE: `&mut [1u8][..]` lowers cleanly so borrowck rejects it");
+    let bad = crate::must_ok(run_case(false), "NEGATIVE: `&mut [1u8][..]` lowers cleanly so borrowck rejects it");
     assert!(
         !bad.lines.is_empty(),
         "NEGATIVE: `&mut [1u8][..]` as `&'static mut [u8]` MUST fail borrowck as returning ref to local"
@@ -1747,13 +1747,13 @@ fn winnow_direct_match_fndef_and_multi_arm_enum_callable_soundness() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok1 = run_case(Case::DirectMatchOk).expect("POSITIVE 1: direct match over FnDef leaves lowers cleanly");
+    let ok1 = crate::must_ok(run_case(Case::DirectMatchOk), "POSITIVE 1: direct match over FnDef leaves lowers cleanly");
     assert!(ok1.lines.is_empty(), "POSITIVE 1 direct match: {:?}", ok1.lines);
 
-    let bad1 = run_case(Case::DirectMatchBadStatic).expect("NEGATIVE 1: lowers so borrowck enforces static arm");
+    let bad1 = crate::must_ok(run_case(Case::DirectMatchBadStatic), "NEGATIVE 1: lowers so borrowck enforces static arm");
     assert!(!bad1.lines.is_empty(), "NEGATIVE 1: static arm in direct match MUST fail borrowck on local &mut s");
 
-    let ok2 = run_case(Case::EnumMatchTupleOk).expect("POSITIVE 2: multi-arm match tuple enum field lowers cleanly");
+    let ok2 = crate::must_ok(run_case(Case::EnumMatchTupleOk), "POSITIVE 2: multi-arm match tuple enum field lowers cleanly");
     assert!(ok2.lines.is_empty(), "POSITIVE 2 enum match tuple: {:?}", ok2.lines);
 
     let bad2 = run_case(Case::EnumMatchTupleDisagree);
@@ -1847,10 +1847,10 @@ fn prettyplease_reassigned_mut_fndef_local_soundness() {
         region_fixture::run(&fx, &view, &*world, &decls, Plant::None)
     }
 
-    let ok = run_case(Case::Ok).expect("POSITIVE: directly reassigned mut FnDef local lowers cleanly");
+    let ok = crate::must_ok(run_case(Case::Ok), "POSITIVE: directly reassigned mut FnDef local lowers cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE reassigned mut FnDef: {:?}", ok.lines);
 
-    let bad_static = run_case(Case::BadStaticReassign).expect("NEGATIVE 1: lowers so borrowck enforces static reassignment");
+    let bad_static = crate::must_ok(run_case(Case::BadStaticReassign), "NEGATIVE 1: lowers so borrowck enforces static reassignment");
     assert!(!bad_static.lines.is_empty(), "NEGATIVE 1: reassigned &'static mut S fn MUST fail borrowck");
 
     let bad_borrow = run_case(Case::BadMutBorrowed);
@@ -1958,7 +1958,7 @@ fn written_callable_box_dyn_and_turbofish_cast_soundness() {
 
         let mut view = b.view(caller, root);
         view.types = fx.t.view();
-        let in0 = ClosureParamRegion::push_step(ClosureParamRegion::ROOT, 0).expect("in0");
+        let in0 = crate::must_some(ClosureParamRegion::push_step(ClosureParamRegion::ROOT, 0), "in0");
         let written_hr = [ClosureParamRegion { closure: cast_call, param: ClosureParamRegion::WRITTEN_CALLABLE, path: in0, own: 0, kind: WrittenRegion::Late(0) }];
         let written_static = [ClosureParamRegion { closure: cast_call, param: ClosureParamRegion::WRITTEN_CALLABLE, path: in0, own: 0, kind: WrittenRegion::Static }];
         let written_named = [ClosureParamRegion { closure: cast_call, param: ClosureParamRegion::WRITTEN_CALLABLE, path: in0, own: 0, kind: WrittenRegion::Named }];
@@ -1971,10 +1971,10 @@ fn written_callable_box_dyn_and_turbofish_cast_soundness() {
         region_fixture::run(&fx, &view, &*world, &decls, Plant::None)
     }
 
-    let ok = run_case(Case::BoxDynHrOk).expect("POSITIVE: WRITTEN_CALLABLE Late(0) on Box<dyn Fn(&mut S)> lowers cleanly");
+    let ok = crate::must_ok(run_case(Case::BoxDynHrOk), "POSITIVE: WRITTEN_CALLABLE Late(0) on Box<dyn Fn(&mut S)> lowers cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE Box<dyn Fn>: {:?}", ok.lines);
 
-    let bad_static = run_case(Case::BoxDynStaticBad).expect("NEGATIVE 1: lowers so borrowck enforces &'static mut S");
+    let bad_static = crate::must_ok(run_case(Case::BoxDynStaticBad), "NEGATIVE 1: lowers so borrowck enforces &'static mut S");
     assert!(!bad_static.lines.is_empty(), "NEGATIVE 1: Box<dyn Fn(&'static mut S)> MUST reject &mut local_s");
 
     let bad_named = run_case(Case::BoxDynNamedRefuses);
@@ -2085,10 +2085,10 @@ fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
         region_fixture::run(&fx, &view, &*world, &decls, Plant::None)
     };
 
-    let op_ok = run_opaque(false).expect("POSITIVE 1: opaque impl Fn(I) -> I with I=&S lowers cleanly");
+    let op_ok = crate::must_ok(run_opaque(false), "POSITIVE 1: opaque impl Fn(I) -> I with I=&S lowers cleanly");
     assert!(op_ok.lines.is_empty(), "POSITIVE 1 opaque Fn(I) -> I: {:?}", op_ok.lines);
 
-    let op_bad = run_opaque(true).expect("NEGATIVE 1: lowers so borrowck catches mutation while opaque return is live");
+    let op_bad = crate::must_ok(run_opaque(true), "NEGATIVE 1: lowers so borrowck catches mutation while opaque return is live");
     assert!(!op_bad.lines.is_empty(), "NEGATIVE 1: mutating s while r = op(&s) is live MUST fail borrowck");
 
     // Part B: `yoke` `impl<'a> Yokeable<'a> for u8 { type Output = Self; fn transform_mut<F>(&'a mut self, f: F) where F: for<'b> FnOnce(&'b mut Self::Output) { f(self) } }`.
@@ -2144,7 +2144,7 @@ fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
     let call_f = b.call(lf, &[lself]);
     let st = b.semi(call_f);
     let root = b.block(&[st], None);
-    let yoke_ok = run_world(&fx, &b, transform_mut, root, &world, &decls).expect("POSITIVE 2: yoke primitive SelfShape::Uint(U8) lowers cleanly");
+    let yoke_ok = crate::must_ok(run_world(&fx, &b, transform_mut, root, &world, &decls), "POSITIVE 2: yoke primitive SelfShape::Uint(U8) lowers cleanly");
     assert!(yoke_ok.lines.is_empty(), "POSITIVE 2 yoke transform_mut: {:?}", yoke_ok.lines);
 }
 
@@ -2350,24 +2350,24 @@ fn wave24b_toml_dearray_index_resolved_alias_slot_match_soundness() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(Case::DeArrayIndexOk).expect("POSITIVE: toml DeArray<'i>::index must check cleanly via resolved lockstep alias match");
+    let ok = crate::must_ok(run_case(Case::DeArrayIndexOk), "POSITIVE: toml DeArray<'i>::index must check cleanly via resolved lockstep alias match");
     assert!(ok.lines.is_empty(), "POSITIVE DeArray::index: {:?}", ok.lines);
 
-    let bad_ret = run_case(Case::BadUnrelatedReturnLt).expect("NEGATIVE 1: unrelated return lifetime lowers and reports UnprovenOutlives");
+    let bad_ret = crate::must_ok(run_case(Case::BadUnrelatedReturnLt), "NEGATIVE 1: unrelated return lifetime lowers and reports UnprovenOutlives");
     assert!(
         bad_ret.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE 1 unrelated return lifetime: {:?}",
         bad_ret.lines
     );
 
-    let bad_static = run_case(Case::BadStaticOutlives).expect("NEGATIVE 2: static requirement on &'a I::Output lowers and reports UnprovenOutlives");
+    let bad_static = crate::must_ok(run_case(Case::BadStaticOutlives), "NEGATIVE 2: static requirement on &'a I::Output lowers and reports UnprovenOutlives");
     assert!(
         bad_static.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE 2 static outlives: {:?}",
         bad_static.lines
     );
 
-    let bad_diff = run_case(Case::BadDifferentUniversalInnerLt).expect("NEGATIVE 3: distinct universal inner lifetime lowers and reports UnprovenOutlives");
+    let bad_diff = crate::must_ok(run_case(Case::BadDifferentUniversalInnerLt), "NEGATIVE 3: distinct universal inner lifetime lowers and reports UnprovenOutlives");
     assert!(
         bad_diff.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE 3 distinct universal inner lifetime: {:?}",
@@ -2486,17 +2486,17 @@ fn wave24b_syn_iter_mut_adt_return_implied_outlives_soundness() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(Case::IterMutReturnOk).expect("POSITIVE: IterMut<'a, T: 'a> return type implies T: 'a");
+    let ok = crate::must_ok(run_case(Case::IterMutReturnOk), "POSITIVE: IterMut<'a, T: 'a> return type implies T: 'a");
     assert!(ok.lines.is_empty(), "POSITIVE syn empty_punctuated_iter_mut: {:?}", ok.lines);
 
-    let bad_static = run_case(Case::IterMutReturnBadStatic).expect("NEGATIVE 1: IterMut<'a, T: 'a> must NOT imply T: 'static");
+    let bad_static = crate::must_ok(run_case(Case::IterMutReturnBadStatic), "NEGATIVE 1: IterMut<'a, T: 'a> must NOT imply T: 'static");
     assert!(
         bad_static.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE 1 IterMut static: {:?}",
         bad_static.lines
     );
 
-    let bad_unbounded = run_case(Case::IterMutUnboundedBad).expect("NEGATIVE 2: IterMutUnbounded<'a, T> without T: 'a must fail UnprovenOutlives");
+    let bad_unbounded = crate::must_ok(run_case(Case::IterMutUnboundedBad), "NEGATIVE 2: IterMutUnbounded<'a, T> without T: 'a must fail UnprovenOutlives");
     assert!(
         bad_unbounded.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE 2 IterMutUnbounded: {:?}",
@@ -2851,10 +2851,10 @@ fn wave26c_combine_tuple_param_callable_and_soundness() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(false).expect("POSITIVE (combine): (pair.0)(x) must lower cleanly");
+    let ok = crate::must_ok(run_case(false), "POSITIVE (combine): (pair.0)(x) must lower cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE (combine): expected 0 findings, got {:?}", ok.lines);
 
-    let bad = run_case(true).expect("NEGATIVE (combine): returning &'b from elem0 (&'a) must lower and report error");
+    let bad = crate::must_ok(run_case(true), "NEGATIVE (combine): returning &'b from elem0 (&'a) must lower and report error");
     assert!(
         bad.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE (combine): expected UnprovenOutlives when returning &'b from elem0 (&'a), got {:?}",
@@ -2980,10 +2980,10 @@ fn wave26c_equator_vtable_adt_param_callable_and_soundness() {
         run_world(&fx, &b, caller, root, &world, &decls)
     }
 
-    let ok = run_case(Mode::Ok).expect("POSITIVE (equator): (vtable.lhs)(x) must lower cleanly");
+    let ok = crate::must_ok(run_case(Mode::Ok), "POSITIVE (equator): (vtable.lhs)(x) must lower cleanly");
     assert!(ok.lines.is_empty(), "POSITIVE (equator): expected 0 findings, got {:?}", ok.lines);
 
-    let bad_ret = run_case(Mode::BadRetB).expect("NEGATIVE 1 (equator): returning &'b from lhs (&'a) must lower and report error");
+    let bad_ret = crate::must_ok(run_case(Mode::BadRetB), "NEGATIVE 1 (equator): returning &'b from lhs (&'a) must lower and report error");
     assert!(
         bad_ret.lines.iter().any(|l| l.contains("UnprovenOutlives")),
         "NEGATIVE 1 (equator): expected UnprovenOutlives, got {:?}",

@@ -1525,9 +1525,9 @@ mod tests {
             b.stmt(StmtKind::Drop(Place(2)), span);
             b.assign(Place(0), Operand::Const, span);
             b.ret(span);
-            let flow = b.finish().unwrap();
+            let flow = crate::must_ok(b.finish(), "well-formed flow");
             assert_eq!(&flow.local_origins[..], &[(Local(2), held)]);
-            let record = crate::record::check(&flow, alloc).unwrap();
+            let record = crate::must_ok(crate::record::check(&flow, alloc), "borrow analysis");
             assert!(record.moves.is_empty());
             let conflict = record.borrows.iter().any(|finding| matches!(
                 *finding,
@@ -1552,13 +1552,13 @@ mod tests {
         builder.goto(exit, Span::default());
         builder.start(exit);
         builder.ret(Span::default());
-        let air = builder.finish().unwrap();
+        let air = crate::must_ok(builder.finish(), "well-formed flow");
         assert_eq!(air.place(field).parent, Some(Place(1)));
         assert_eq!(air.entry(), assign);
         assert_eq!(air.nth_block_succ(entry, 0), Some(exit));
         assert_eq!(air.nth_block_succ(exit, 0), None);
         let mut printed = blaze_own::FixedString::<32>::new();
-        air.write_place(fields, &mut printed).unwrap();
+        crate::must_ok(air.write_place(fields, &mut printed), "print place");
         assert_eq!(printed.as_str(), "_1.{0x10000000000000002}");
     }
 
@@ -1580,8 +1580,8 @@ mod tests {
         let entry = b.block();
         b.start(entry);
         b.ret(Span::default());
-        let flow = b.finish().expect("well-formed flow");
-        assert_eq!(flow.places.len(), usize::try_from(3 + 2 * WIDTH).unwrap());
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
+        assert_eq!(flow.places.len(), crate::must_ok(usize::try_from(3 + 2 * WIDTH), "place count fits usize"));
         for pair in flow.places[3..].chunks_exact(2) {
             assert!(pair[0].of_drop_type && !pair[1].of_drop_type);
         }
@@ -1601,7 +1601,7 @@ mod tests {
         builder.subset(b, c);
         builder.subset_at(assign, a, b);
         builder.subset_at(assign, a, c);
-        let air = builder.finish().unwrap();
+        let air = crate::must_ok(builder.finish(), "well-formed flow");
         assert_eq!(&air.subsets[..], &[(assign, a, b), (assign, a, c), (ret, b, c)]);
     }
 }

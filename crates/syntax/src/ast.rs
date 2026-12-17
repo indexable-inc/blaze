@@ -58,7 +58,10 @@ pub trait AstNode {
     where
         Self: Sized,
     {
-        Self::cast(self.syntax().clone_subtree()).unwrap()
+        let Some(node) = Self::cast(self.syntax().clone_subtree()) else {
+            panic!("cloned subtree must retain its AST type");
+        };
+        node
     }
 }
 
@@ -166,6 +169,18 @@ mod support {
 }
 
 #[cfg(test)]
+fn parse_first<N: AstNode>(text: &str) -> N {
+    let file = match SourceFile::parse(text, parser::Edition::CURRENT).ok() {
+        Ok(file) => file,
+        Err(errors) => panic!("invalid fixture: {errors:?}"),
+    };
+    let Some(node) = file.syntax().descendants().find_map(N::cast) else {
+        panic!("missing {} in {text}", core::any::type_name::<N>());
+    };
+    node
+}
+
+#[cfg(test)]
 fn doc_comment_text(owner: &impl HasAttrs) -> Option<std::string::String> {
     let mut docs = std::string::String::new();
     for (index, comment) in owner.doc_comments().enumerate() {
@@ -179,16 +194,12 @@ fn doc_comment_text(owner: &impl HasAttrs) -> Option<std::string::String> {
 
 #[test]
 fn test_doc_comment_none() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         // non-doc
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
+    );
     assert!(doc_comment_text(&module).is_none());
 }
 
@@ -196,67 +207,57 @@ fn test_doc_comment_none() {
 /// of it, and a block's value drops the CR of each CR LF (parser::line_break).
 #[test]
 fn a_doc_comment_s_text_in_a_cr_lf_file() {
-    let file = SourceFile::parse("/// a\r\n/** b\r\n c */\r\nmod foo {}\r\n", parser::Edition::CURRENT).ok().unwrap();
+    let file = parse_first::<SourceFile>("/// a\r\n/** b\r\n c */\r\nmod foo {}\r\n");
     let docs: Vec<_> = file.syntax().descendants().filter_map(DocComment::cast).collect();
     assert_eq!(docs.len(), 2, "{docs:?}");
     assert_eq!(docs[0].text(), " a");
     let token = docs[1].text_with_markers();
     assert_eq!(docs[1].text(), " b\r\n c ", "raw");
-    let value: std::string::String =
-        parser::line_break::doc_comment_value(token, false).expect("a doc comment").collect();
+    let Some(parts) = parser::line_break::doc_comment_value(token, false) else {
+        panic!("expected a doc comment");
+    };
+    let value: std::string::String = parts.collect();
     assert_eq!(value, " b\n c ");
 }
 
 #[test]
 fn test_outer_doc_comment_of_items() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         /// doc
         // non-doc
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" doc", doc_comment_text(&module).unwrap());
+    );
+    assert_eq!(doc_comment_text(&module).as_deref(), Some(" doc"));
 }
 
 #[test]
 fn test_inner_doc_comment_of_items() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         //! doc
         // non-doc
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
+    );
     assert!(doc_comment_text(&module).is_none());
 }
 
 #[test]
 fn test_doc_comment_of_statics() {
-    let file = SourceFile::parse(
+    let st = parse_first::<Static>(
         r#"
         /// Number of levels
         static LEVELS: i32 = 0;
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let st = file.syntax().descendants().find_map(Static::cast).unwrap();
-    assert_eq!(" Number of levels", doc_comment_text(&st).unwrap());
+    );
+    assert_eq!(doc_comment_text(&st).as_deref(), Some(" Number of levels"));
 }
 
 #[test]
 fn test_doc_comment_preserves_indents() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         /// doc1
         /// ```
@@ -266,20 +267,16 @@ fn test_doc_comment_preserves_indents() {
         /// ```
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
+    );
     assert_eq!(
-        " doc1\n ```\n fn foo() {\n     // ...\n }\n ```",
-        doc_comment_text(&module).unwrap()
+        doc_comment_text(&module).as_deref(),
+        Some(" doc1\n ```\n fn foo() {\n     // ...\n }\n ```"),
     );
 }
 
 #[test]
 fn test_doc_comment_preserves_newlines() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         /// this
         /// is
@@ -287,47 +284,35 @@ fn test_doc_comment_preserves_newlines() {
         /// foo
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" this\n is\n mod\n foo", doc_comment_text(&module).unwrap());
+    );
+    assert_eq!(doc_comment_text(&module).as_deref(), Some(" this\n is\n mod\n foo"));
 }
 
 #[test]
 fn test_doc_comment_single_line_block_strips_suffix() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         /** this is mod foo*/
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" this is mod foo", doc_comment_text(&module).unwrap());
+    );
+    assert_eq!(doc_comment_text(&module).as_deref(), Some(" this is mod foo"));
 }
 
 #[test]
 fn test_doc_comment_single_line_block_strips_suffix_whitespace() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         /** this is mod foo */
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" this is mod foo ", doc_comment_text(&module).unwrap());
+    );
+    assert_eq!(doc_comment_text(&module).as_deref(), Some(" this is mod foo "));
 }
 
 #[test]
 fn test_doc_comment_multi_line_block_strips_suffix() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         /**
         this
@@ -336,54 +321,44 @@ fn test_doc_comment_multi_line_block_strips_suffix() {
         */
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
+    );
     assert_eq!(
-        "\n        this\n        is\n        mod foo\n        ",
-        doc_comment_text(&module).unwrap()
+        doc_comment_text(&module).as_deref(),
+        Some("\n        this\n        is\n        mod foo\n        "),
     );
 }
 
 #[test]
 fn test_comments_preserve_trailing_whitespace() {
-    let file = SourceFile::parse(
-        "\n/// Representation of a Realm.   \n/// In the specification these are called Realm Records.\nstruct Realm {}", parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let def = file.syntax().descendants().find_map(Struct::cast).unwrap();
+    let def = parse_first::<Struct>(
+        "\n/// Representation of a Realm.   \n/// In the specification these are called Realm Records.\nstruct Realm {}",
+    );
     assert_eq!(
-        " Representation of a Realm.   \n In the specification these are called Realm Records.",
-        doc_comment_text(&def).unwrap()
+        doc_comment_text(&def).as_deref(),
+        Some(" Representation of a Realm.   \n In the specification these are called Realm Records."),
     );
 }
 
 #[test]
 fn test_four_slash_line_comment() {
-    let file = SourceFile::parse(
+    let module = parse_first::<Module>(
         r#"
         //// too many slashes to be a doc comment
         /// doc comment
         mod foo {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let module = file.syntax().descendants().find_map(Module::cast).unwrap();
-    assert_eq!(" doc comment", doc_comment_text(&module).unwrap());
+    );
+    assert_eq!(doc_comment_text(&module).as_deref(), Some(" doc comment"));
 }
 
 #[test]
 fn test_where_predicates() {
-    fn assert_bound(text: &str, bound: Option<TypeBound>) {
-        assert_eq!(text, bound.unwrap().syntax().text().to_string());
+    fn assert_text(text: &str, node: Option<impl AstNode>) {
+        let Some(node) = node else { panic!("missing node for {text}") };
+        assert_eq!(text, node.syntax().text().to_string());
     }
 
-    let file = SourceFile::parse(
+    let where_clause = parse_first::<WhereClause>(
         r#"
 fn foo()
 where
@@ -395,59 +370,54 @@ where
    for<'a> F: Fn(&'a str)
 {}
         "#,
-        parser::Edition::CURRENT,
-    )
-    .ok()
-    .unwrap();
-    let where_clause = file.syntax().descendants().find_map(WhereClause::cast).unwrap();
+    );
 
     let mut predicates = where_clause.predicates();
+    let mut next_predicate = || {
+        let Some(pred) = predicates.next() else { panic!("missing where predicate") };
+        let Some(list) = pred.type_bound_list() else { panic!("missing bounds on {pred}") };
+        (pred, list.bounds())
+    };
 
-    let pred = predicates.next().unwrap();
-    let mut bounds = pred.type_bound_list().unwrap().bounds();
+    let (pred, mut bounds) = next_predicate();
 
     assert!(pred.for_binder().is_none());
-    assert_eq!("T", pred.ty().unwrap().syntax().text().to_string());
-    assert_bound("Clone", bounds.next());
-    assert_bound("Copy", bounds.next());
-    assert_bound("Debug", bounds.next());
-    assert_bound("'static", bounds.next());
+    assert_text("T", pred.ty());
+    assert_text("Clone", bounds.next());
+    assert_text("Copy", bounds.next());
+    assert_text("Debug", bounds.next());
+    assert_text("'static", bounds.next());
 
-    let pred = predicates.next().unwrap();
-    let mut bounds = pred.type_bound_list().unwrap().bounds();
+    let (pred, mut bounds) = next_predicate();
 
-    assert_eq!("'a", pred.lifetime().unwrap().lifetime_ident_token().unwrap().text());
+    let Some(ident) = pred.lifetime().and_then(|lt| lt.lifetime_ident_token()) else {
+        panic!("missing lifetime identifier");
+    };
+    assert_eq!("'a", ident.text());
 
-    assert_bound("'b", bounds.next());
-    assert_bound("'c", bounds.next());
+    assert_text("'b", bounds.next());
+    assert_text("'c", bounds.next());
 
-    let pred = predicates.next().unwrap();
-    let mut bounds = pred.type_bound_list().unwrap().bounds();
+    let (pred, mut bounds) = next_predicate();
 
-    assert_eq!("Iterator::Item", pred.ty().unwrap().syntax().text().to_string());
-    assert_bound("'a", bounds.next());
+    assert_text("Iterator::Item", pred.ty());
+    assert_text("'a", bounds.next());
 
-    let pred = predicates.next().unwrap();
-    let mut bounds = pred.type_bound_list().unwrap().bounds();
+    let (pred, mut bounds) = next_predicate();
 
-    assert_eq!("Iterator::Item", pred.ty().unwrap().syntax().text().to_string());
-    assert_bound("Debug", bounds.next());
-    assert_bound("'a", bounds.next());
+    assert_text("Iterator::Item", pred.ty());
+    assert_text("Debug", bounds.next());
+    assert_text("'a", bounds.next());
 
-    let pred = predicates.next().unwrap();
-    let mut bounds = pred.type_bound_list().unwrap().bounds();
+    let (pred, mut bounds) = next_predicate();
 
-    assert_eq!("<T as Iterator>::Item", pred.ty().unwrap().syntax().text().to_string());
-    assert_bound("Debug", bounds.next());
-    assert_bound("'a", bounds.next());
+    assert_text("<T as Iterator>::Item", pred.ty());
+    assert_text("Debug", bounds.next());
+    assert_text("'a", bounds.next());
 
-    let pred = predicates.next().unwrap();
-    let mut bounds = pred.type_bound_list().unwrap().bounds();
+    let (pred, mut bounds) = next_predicate();
 
-    assert_eq!(
-        "<'a>",
-        pred.for_binder().unwrap().generic_param_list().unwrap().syntax().text().to_string()
-    );
-    assert_eq!("F", pred.ty().unwrap().syntax().text().to_string());
-    assert_bound("Fn(&'a str)", bounds.next());
+    assert_text("<'a>", pred.for_binder().and_then(|binder| binder.generic_param_list()));
+    assert_text("F", pred.ty());
+    assert_text("Fn(&'a str)", bounds.next());
 }

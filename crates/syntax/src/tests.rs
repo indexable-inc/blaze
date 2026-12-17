@@ -22,9 +22,15 @@ mod uniq;
 use crate::{AstNode, SourceFile, SyntaxError, Text, TextRange, TextSize, ast, fuzz};
 
 /// The test pool's workers: a fixed count, so a test's split does not read the machine.
-const WORKERS: NonZeroU32 = NonZeroU32::new(8).expect("eight workers");
+const WORKERS: NonZeroU32 = match NonZeroU32::new(8) {
+    Some(count) => count,
+    None => panic!("eight workers"),
+};
 /// Items a chunk of a test's loop takes at least: a file each is parsed in whole.
-const GRAIN_ITEMS: NonZeroUsize = NonZeroUsize::new(4).expect("four items");
+const GRAIN_ITEMS: NonZeroUsize = match NonZeroUsize::new(4) {
+    Some(count) => count,
+    None => panic!("four items"),
+};
 /// Each chunk's task's frame: the work allocates nothing in it.
 const CHUNK_FRAME: usize = 1 << 16;
 
@@ -42,7 +48,12 @@ pub(crate) fn par_map<T: Sync, O: Send>(items: &[T], make: impl Fn(&T) -> O + Sy
         let joined = scope.join(cx);
         mapped.unwrap_or_else(|error| panic!("a test's parallel loop: {error}"));
         joined.unwrap_or_else(|error| panic!("a test's parallel loop's scope: {error}"));
-        out.into_iter().map(|it| it.expect("map_into writes every item's result")).collect()
+        out.into_iter()
+            .map(|it| match it {
+                Some(value) => value,
+                None => panic!("map_into must write every item's result"),
+            })
+            .collect()
     })
 }
 
@@ -66,14 +77,18 @@ fn match_forms_share_the_scrutinee_and_arms() {
         ("x.foo().match { 0 => 1, _ => 2 }", true, false),
         ("x.foo() |> match { 0 => 1, _ => 2 }", false, true),
     ] {
-        let expr = ast::Expr::parse(text, Edition::CURRENT).ok().unwrap();
-        let ast::Expr::MatchExpr(m) = expr else { panic!("{text}") };
+        let Ok(ast::Expr::MatchExpr(m)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
+            panic!("{text}")
+        };
         assert_eq!(m.is_postfix(), dot);
         assert_eq!(m.dot_token().is_some(), dot);
         assert_eq!(m.pipe_gt_token().is_some(), pipe);
-        assert_eq!(m.match_token().unwrap().text(), "match");
-        assert_eq!(m.expr().unwrap().syntax().text(), "x.foo()");
-        assert_eq!(m.match_arm_list().unwrap().arms().count(), 2);
+        let Some(keyword) = m.match_token() else { panic!("missing match keyword in {text}") };
+        let Some(expr) = m.expr() else { panic!("missing scrutinee in {text}") };
+        let Some(arms) = m.match_arm_list() else { panic!("missing match arms in {text}") };
+        assert_eq!(keyword.text(), "match");
+        assert_eq!(expr.syntax().text(), "x.foo()");
+        assert_eq!(arms.arms().count(), 2);
         assert_eq!(m.syntax().text(), text);
     }
 }
@@ -88,8 +103,9 @@ fn pipe_placeholder_is_a_direct_argument_of_the_target() {
         ("x |> f(g(_))", false),
         ("x + f(_)", false),
     ] {
-        let expr = ast::Expr::parse(text, Edition::CURRENT).ok().unwrap();
-        let ast::Expr::BinExpr(bin) = expr else { panic!("{text}") };
+        let Ok(ast::Expr::BinExpr(bin)) = ast::Expr::parse(text, Edition::CURRENT).ok() else {
+            panic!("{text}")
+        };
         assert_eq!(bin.has_placeholder(), expected, "{text}");
     }
 }
@@ -98,16 +114,21 @@ fn pipe_placeholder_is_a_direct_argument_of_the_target() {
 fn pipes_group_left_between_assignment_and_logic() {
     for assignment in ["=", "+="] {
         let text = format!("out {assignment} a + b < c || d |> f |> g");
-        let expr = ast::Expr::parse(&text, Edition::CURRENT).ok().unwrap();
-        let ast::Expr::BinExpr(assign) = expr else { panic!("{text}") };
-        assert_eq!(assign.op_token().unwrap().text(), assignment);
+        let Ok(ast::Expr::BinExpr(assign)) = ast::Expr::parse(&text, Edition::CURRENT).ok() else {
+            panic!("{text}")
+        };
+        let Some(op) = assign.op_token() else { panic!("{text}") };
+        assert_eq!(op.text(), assignment);
         let Some(ast::Expr::BinExpr(outer)) = assign.rhs() else { panic!("{text}") };
         assert_eq!(outer.op_kind(), Some(ast::BinaryOp::Pipe));
-        assert_eq!(outer.rhs().unwrap().syntax().text(), "g");
+        let Some(last) = outer.rhs() else { panic!("{text}") };
+        assert_eq!(last.syntax().text(), "g");
         let Some(ast::Expr::BinExpr(inner)) = outer.lhs() else { panic!("{text}") };
         assert_eq!(inner.op_kind(), Some(ast::BinaryOp::Pipe));
-        assert_eq!(inner.lhs().unwrap().syntax().text(), "a + b < c || d");
-        assert_eq!(inner.rhs().unwrap().syntax().text(), "f");
+        let Some(first) = inner.lhs() else { panic!("{text}") };
+        let Some(middle) = inner.rhs() else { panic!("{text}") };
+        assert_eq!(first.syntax().text(), "a + b < c || d");
+        assert_eq!(middle.syntax().text(), "f");
     }
 }
 
@@ -143,7 +164,7 @@ fn a_reparse_onto_a_known_edit_is_the_whole_parse() {
 fn a_weak_parse_upgrades_to_the_same_parse_while_the_tree_is_held() {
     let parse = SourceFile::parse("fn f() { 1 + }", Edition::CURRENT);
     let weak = parse.downgrade();
-    let upgraded = weak.upgrade().expect("the parse holds its tree");
+    let Some(upgraded) = weak.upgrade() else { panic!("the parse holds its tree") };
     assert_eq!(upgraded, parse);
     assert_eq!(upgraded.errors(), parse.errors());
 }
@@ -190,8 +211,10 @@ fn parser_fuzz_tests() {
 
 #[test]
 fn reparse_fuzz_tests() {
-    for (_, text) in collect_rust_files(&test_data_dir(), &["reparse/fuzz-failures"]) {
-        let check = fuzz::CheckReparse::from_data(text.as_bytes()).unwrap();
+    for (path, text) in collect_rust_files(&test_data_dir(), &["reparse/fuzz-failures"]) {
+        let Some(check) = fuzz::CheckReparse::from_data(text.as_bytes()) else {
+            panic!("invalid reparse fixture at {}", path.display());
+        };
         check.run();
     }
 }
@@ -260,7 +283,8 @@ fn self_hosting_parsing() -> std::io::Result<()> {
 
     if !errors.is_empty() {
         let errors = errors.into_iter().fold(String::new(), |mut acc, (path, err)| {
-            writeln!(acc, "{}: {:?}", path.display(), err[0]).expect("writing to a String");
+            let Some(first) = err.first() else { panic!("no error for {}", path.display()) };
+            assert!(writeln!(acc, "{}: {first:?}", path.display()).is_ok());
             acc
         });
         panic!("Parsing errors:\n{errors}\n");
@@ -279,7 +303,7 @@ fn outline_is_the_full_parse() -> std::io::Result<()> {
     );
     let mut sources = Vec::new();
     for dir in ["crates/syntax/src", "crates/parser/src"] {
-        rust_files_under(&root.join(dir), &mut sources);
+        rust_files_under(&root.join(dir), &mut sources)?;
     }
     files.extend(sources.into_iter().map(|path| {
         let text = read_text(&path);
@@ -290,7 +314,7 @@ fn outline_is_the_full_parse() -> std::io::Result<()> {
     let lazies: usize = par_map(&files, |(path, text)| {
         let full = SourceFile::parse(&text, Edition::CURRENT);
         let outline = SourceFile::parse_outline(Text::from(text.as_str()), Edition::CURRENT);
-        let tree = outline.tree.as_ref().unwrap().flat().clone();
+        let tree = outline.syntax_tree().flat().clone();
         let _ = outline.errors();
         assert!(
             tree.lazies().all(|at| !tree.is_parsed(at)),
@@ -344,7 +368,7 @@ fn m() -> u8 { if true { 1 } else { 2 } }
 fn k() { #[a] }
 ";
     let outline = SourceFile::parse_outline(Text::from(text), Edition::CURRENT);
-    let tree = outline.tree.as_ref().unwrap().flat().clone();
+    let tree = outline.syntax_tree().flat().clone();
     let lazy: Vec<&str> = tree.lazies().map(|at| &text[tree.range(at)]).collect();
     assert_eq!(lazy, ["{ 1 }", "{ 2 }", "{}", "{ if true { 1 } else { 2 } }"]);
     let errors = sorted_errors(outline.errors());
@@ -371,8 +395,13 @@ fn k() { #[a] }
         })
         .flatten()
         .collect();
-    let names: Vec<_> =
-        fns.iter().map(|it| (it.name().unwrap().to_string(), it.body_is_lazy())).collect();
+    let names: Vec<_> = fns
+        .iter()
+        .map(|it| {
+            let Some(name) = it.name() else { panic!("missing function name") };
+            (name.to_string(), it.body_is_lazy())
+        })
+        .collect();
     assert_eq!(
         names,
         [
@@ -386,8 +415,9 @@ fn k() { #[a] }
 
     assert_eq!(sorted_errors(outline.errors_with_bodies()), errors, "the bodies have none");
     assert!(tree.lazies().all(|at| tree.is_parsed(at)));
-    let m = fns[2].body().unwrap();
-    assert!(fns[2].body_is_lazy() && m.tail_expr().is_some());
+    let Some(method) = fns.get(2) else { panic!("missing method m") };
+    let Some(m) = method.body() else { panic!("missing body of m") };
+    assert!(method.body_is_lazy() && m.tail_expr().is_some());
 }
 
 fn sorted_errors(errors: Vec<SyntaxError>) -> Vec<(crate::TextRange, String)> {
@@ -397,15 +427,16 @@ fn sorted_errors(errors: Vec<SyntaxError>) -> Vec<(crate::TextRange, String)> {
 }
 
 /// The `.rs` files under `dir`, at any depth.
-fn rust_files_under(dir: &Path, acc: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+pub(crate) fn rust_files_under(dir: &Path, acc: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
         if path.is_dir() {
-            rust_files_under(&path, acc);
+            rust_files_under(&path, acc)?;
         } else if path.extension().unwrap_or_default() == "rs" {
             acc.push(path);
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -415,7 +446,7 @@ fn crate_prefix_in_nested_use_lists() {
     assert_eq!(errors.len(), 2, "{errors:?}");
     for (error, path) in errors.iter().zip(["crate::c", "crate::d"]) {
         assert_eq!(error.to_string(), "The `crate` keyword is only allowed as the first segment of a path");
-        assert_eq!(usize::from(error.range().start()), text.find(path).unwrap());
+        assert_eq!(Some(usize::from(error.range().start())), text.find(path));
     }
 }
 
@@ -437,7 +468,10 @@ fn doc_comment_on_literal_expr() {
 }
 
 fn test_data_dir() -> PathBuf {
-    repo_root().expect("locate workspace root").join("crates/syntax/test_data")
+    match repo_root() {
+        Ok(root) => root.join("crates/syntax/test_data"),
+        Err(error) => panic!("locating workspace root: {error}"),
+    }
 }
 
 fn assert_errors_are_present(errors: &[SyntaxError], path: &Path) {
@@ -481,9 +515,15 @@ fn collect_rust_files(root_dir: &Path, paths: &[&str]) -> Vec<(PathBuf, String)>
 /// Collects paths to all `.rs` files from `dir` in a sorted `Vec<PathBuf>`.
 fn rust_files_in_dir(dir: &Path) -> Vec<PathBuf> {
     let mut acc = Vec::new();
-    for file in fs::read_dir(dir).unwrap() {
-        let file = file.unwrap();
-        let path = file.path();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => panic!("opening {}: {error}", dir.display()),
+    };
+    for file in entries {
+        let path = match file {
+            Ok(file) => file.path(),
+            Err(error) => panic!("reading {}: {error}", dir.display()),
+        };
         if path.extension().unwrap_or_default() == "rs" {
             acc.push(path);
         }
@@ -518,7 +558,8 @@ fn exact_errors_allocate_only_their_box() {
     let want = parse.errors();
     assert!(!want.is_empty());
     assert_eq!(parse.errors_exact().as_deref(), Some(&want[..]));
-    blaze_alloc_count::assert_at_most(1 + u64::try_from(want.len()).unwrap(), "exact errors", || {
+    let Ok(count) = u64::try_from(want.len()) else { panic!("error count exceeds u64") };
+    blaze_alloc_count::assert_at_most(1 + count, "exact errors", || {
         core::hint::black_box(parse.errors_exact());
     });
     let clean = SourceFile::parse("fn f() {}", Edition::CURRENT);
@@ -657,16 +698,21 @@ fn direct_flat_tree_sink_matches_output_builder_bit_for_bit() {
             true => parser::TopEntryPoint::SourceFile.parse_outline(&input),
             false => parser::TopEntryPoint::SourceFile.parse(&input),
         };
-        let range = TextRange::up_to(TextSize::of(&**text).unwrap());
+        let Ok(len) = TextSize::of(&**text) else { panic!("source exceeds TextSize") };
+        let range = TextRange::up_to(len);
         let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), range);
         lexed.intersperse_trivia_outline(&output, &mut |step| match step {
             OutlineStrStep::Step(StrStep::Token { kind, text }) => builder.token(kind, text),
             OutlineStrStep::Step(StrStep::Enter { kind }) => builder.start_node(kind),
             OutlineStrStep::Step(StrStep::Exit) => builder.finish_node(),
             OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
-                builder.error(msg.to_owned(), TextSize::try_from(pos).unwrap())
+                let Ok(at) = TextSize::try_from(pos) else { panic!("invalid error offset {pos}") };
+                builder.error(msg.to_owned(), at)
             }
-            OutlineStrStep::Lazy { kind, text } => builder.lazy(kind, TextSize::of(text).unwrap()),
+            OutlineStrStep::Lazy { kind, text } => {
+                let Ok(len) = TextSize::of(text) else { panic!("lazy body exceeds TextSize") };
+                builder.lazy(kind, len)
+            }
         });
         let (tree, mut errors) = builder.finish_raw(
             edition,
@@ -754,9 +800,9 @@ fn verification_tokens_match_in_handles_views_and_lazy_bodies() {
     ] {
         assert_eq!(parse.verification(), enabled);
         assert_eq!(parse.clone().verification(), enabled);
-        assert_eq!(parse.downgrade().upgrade().unwrap().verification(), enabled);
+        assert_eq!(parse.downgrade().upgrade().map(|it| it.verification()), Some(enabled));
         if parse.is_outline() {
-            let tree = parse.tree.as_ref().unwrap().flat();
+            let tree = parse.syntax_tree().flat();
             assert_eq!(tree.lazies().count(), 2);
             assert!(tree.lazies().all(|at| !tree.is_parsed(at)));
         }
@@ -789,12 +835,15 @@ fn verification_tokens_match_in_handles_views_and_lazy_bodies() {
         assert_eq!(blocks, [(false, false), (false, false), (true, false), (false, true)]);
         assert_eq!(borrowed, blocks);
 
-        let binding = root.descendants().find_map(ast::LetStmt::cast).unwrap();
-        let view = parse.root().descendants().find_map(view::LetStmt::cast).unwrap();
-        assert_eq!(
-            binding.ghost_token().unwrap().text_range(),
-            view.ghost_token().unwrap().text_range()
-        );
+        let Some(binding) = root.descendants().find_map(ast::LetStmt::cast) else {
+            panic!("missing owned let statement")
+        };
+        let Some(view) = parse.root().descendants().find_map(view::LetStmt::cast) else {
+            panic!("missing borrowed let statement")
+        };
+        let Some(owned) = binding.ghost_token() else { panic!("missing owned ghost token") };
+        let Some(borrowed) = view.ghost_token() else { panic!("missing borrowed ghost token") };
+        assert_eq!(owned.text_range(), borrowed.text_range());
         assert!(parse.errors_with_bodies().is_empty());
     }
 }
@@ -805,7 +854,9 @@ fn only_the_first_verification_qualifier_is_a_function_token() {
         let text = format!("{prefix} fn f() {{}}");
         let parse = SourceFile::parse(&text, Edition::CURRENT);
         assert!(parse.has_parser_errors());
-        let function = parse.syntax_node().descendants().find_map(ast::Fn::cast).unwrap();
+        let Some(function) = parse.syntax_node().descendants().find_map(ast::Fn::cast) else {
+            panic!("missing function in {text}")
+        };
         assert_eq!(function.spec_token().is_some(), spec);
         assert_eq!(function.proof_token().is_some(), !spec);
     }
@@ -846,11 +897,11 @@ fn verification_is_a_parse_choice_even_when_the_tree_is_identical() {
 }
 
 #[test]
-fn verification_survives_incremental_body_edits() {
+fn verification_survives_incremental_body_edits() -> Result<(), core::num::TryFromIntError> {
     use crate::{Extensions, VerificationEnabled};
 
     let before = "proof fn f() { let x = 1; ghost { x } }";
-    let at = TextSize::of("proof fn f() { let x = 1; ").unwrap();
+    let at = TextSize::of("proof fn f() { let x = 1; ")?;
     let insert = "proof { ghost let y = x; } ";
     let after = "proof fn f() { let x = 1; proof { ghost let y = x; } ghost { x } }";
     let edition = Edition::CURRENT;
@@ -868,17 +919,27 @@ fn verification_survives_incremental_body_edits() {
             ),
         };
         let old = parse(before);
-        let edited = old
-            .incremental_reparse(TextRange::empty(at), insert, &Text::from(after), edition)
-            .expect("the enclosing function body can be reparsed alone");
+        let Some(edited) = old.incremental_reparse(
+            TextRange::empty(at),
+            insert,
+            &Text::from(after),
+            edition,
+        ) else {
+            panic!("the enclosing function body can be reparsed alone")
+        };
         assert_eq!(edited.verification(), enabled);
         assert_eq!(edited, parse(after));
         assert!(edited.errors_with_bodies().is_empty());
-        let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ").unwrap();
+        let inner = TextSize::of("proof fn f() { let x = 1; proof { ghost let y = x; ")?;
         let expected = "proof fn f() { let x = 1; proof { ghost let y = x; ghost { y } } ghost { x } }";
-        let nested = edited
-            .incremental_reparse(TextRange::empty(inner), "ghost { y } ", &Text::from(expected), edition)
-            .expect("editing inside a proof block can reparse the enclosing body");
+        let Some(nested) = edited.incremental_reparse(
+            TextRange::empty(inner),
+            "ghost { y } ",
+            &Text::from(expected),
+            edition,
+        ) else {
+            panic!("editing inside a proof block can reparse the enclosing body")
+        };
         assert_eq!(nested, parse(expected));
         assert!(nested.errors_with_bodies().is_empty());
         assert_eq!(
@@ -894,4 +955,5 @@ fn verification_survives_incremental_body_edits() {
                 .any(|block| block.proof_token().is_some())
         );
     }
+    Ok(())
 }

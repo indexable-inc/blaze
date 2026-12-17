@@ -42,8 +42,10 @@ fn adjacent_items_give_two_ordered_ancestor_chains() {
     let parse = crate::SourceFile::parse("struct A;struct B;", crate::Edition::CURRENT);
     let root = parse.syntax_node();
     let mut ancestors = ancestors_at_offset(&root, TextSize::new(9));
-    assert_eq!(ancestors.next().unwrap().text().to_string(), "struct A;");
-    assert_eq!(ancestors.next().unwrap().text().to_string(), "struct B;");
+    for expected in ["struct A;", "struct B;"] {
+        let Some(node) = ancestors.next() else { panic!("missing ancestor for {expected}") };
+        assert_eq!(node.text().to_string(), expected);
+    }
     assert_eq!(ancestors.next().as_ref(), Some(&root));
     assert_eq!(ancestors.next().as_ref(), Some(&root));
     assert!(ancestors.next().is_none());

@@ -158,7 +158,7 @@ pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
                 if blocklike.is_block() {
                     p.eat(T![;]);
                 } else {
-                    p.expect(T![;]);
+                    p.expect_token(T![;]);
                 }
             }
             Semicolon::Optional => {
@@ -213,7 +213,7 @@ pub(super) fn let_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
             p.eat(T![;]);
         }
         Semicolon::Required => {
-            p.expect(T![;]);
+            p.expect_token(T![;]);
         }
     }
 }
@@ -254,7 +254,7 @@ fn region_stmt<S: Sink>(p: &mut Parser<'_, S>, with_semi: Semicolon) {
             p.eat(T![;]);
         }
         Semicolon::Required => {
-            p.expect(T![;]);
+            p.expect_token(T![;]);
         }
     }
 }
@@ -720,7 +720,7 @@ fn postfix_dot_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> (CompletedMark
     } else if p.eat(T!['[']) {
         // Reflected field `x.[f]` (blaze_comptime).
         expr(p);
-        p.expect(T![']']);
+        p.expect_token(T![']']);
         m.complete(p, INDEX_EXPR)
     } else if p.eat(T![await]) {
         // test await_expr
@@ -793,7 +793,7 @@ fn index_expr<S: Sink>(p: &mut Parser<'_, S>, lhs: CompletedMarker) -> Completed
             }
         }
     }
-    p.expect(T![']']);
+    p.expect_token(T![']']);
     m.complete(p, INDEX_EXPR)
 }
 
@@ -961,7 +961,7 @@ pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
             //     S { 0::default() };
             // }
             m.abandon(p);
-            p.expect(T![..]);
+            p.expect_token(T![..]);
             expr(p);
         } else if field && p.nth_at(1, T![..]) {
             // test_err record_literal_before_ellipsis_recovery
@@ -1041,9 +1041,9 @@ pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
             m.abandon(p);
         }
         if !p.at(T!['}']) {
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, RECORD_EXPR_FIELD_LIST);
 }

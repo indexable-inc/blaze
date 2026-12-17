@@ -70,6 +70,6 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
     // static C: u32 = 0
     // where i32: Copy;
 
-    p.expect(T![;]);
+    p.expect_token(T![;]);
     m.complete(p, if is_const { CONST } else { STATIC });
 }

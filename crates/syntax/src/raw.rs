@@ -81,7 +81,7 @@ mod tests {
             for &(range, text) in edits.iter().rev() {
                 expected.replace_range(usize::from(range.start())..usize::from(range.end()), text);
             }
-            assert_eq!(&*super::spliced(source, edits).unwrap(), expected);
+            assert_eq!(super::spliced(source, edits).as_deref(), Ok(expected.as_str()));
         }
     }
 }

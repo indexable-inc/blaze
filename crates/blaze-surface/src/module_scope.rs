@@ -28,13 +28,13 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, Int, LinearGuard};
 use crate::scratch::{scoped_vec, scratch_map};
 
 use crate::column::{
-    Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_increasing, check_text,
+    Column, NONE, RecordBytes, Strings, Text, at_of_record, check_increasing, check_text,
     finish_with, key_of_word, key_word, text_of,
 };
 use crate::error::BuildError;
 use crate::kind::{
     AmbiguityKind, Binding, BindingState, Def, DefKind, DefKindTag, MacroShapes, Namespace, Origin,
-    ScopeEntry, StateTag, Visibility, VisibilityTag, byte_enum,
+    ScopeEntry, StateTag, Visibility, VisibilityTag, check_byte_enum,
 };
 use crate::module_decls::NO_TEXT;
 use crate::path::{Path, PathRow, PathTable, PathView, Paths};
@@ -124,17 +124,114 @@ pub enum Unresolved {
     DeriveAfterAttrMacro,
 }
 
-byte_enum! {
-    /// [`Unresolved`]'s byte in a record; an ambiguity's kind is a field beside it.
-    pub(crate) enum UnresolvedTag, refused as "a byte that is no unresolved reason" {
-        NotFound = 0 => "not found",
-        Private = 1 => "private",
-        NotAModule = 2 => "not a module",
-        NoParent = 3 => "no parent",
-        NoCrate = 4 => "no crate",
-        Ambiguous = 6 => "ambiguous",
-        WrongMacroKind = 7 => "wrong macro kind",
-        DeriveAfterAttrMacro = 8 => "derive after attribute macro",
+/// [`Unresolved`]'s byte in a record; an ambiguity's kind is a field beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum UnresolvedTag {
+    NotFound = 0,
+    Private = 1,
+    NotAModule = 2,
+    NoParent = 3,
+    NoCrate = 4,
+    Ambiguous = 6,
+    WrongMacroKind = 7,
+    DeriveAfterAttrMacro = 8,
+}
+
+impl UnresolvedTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::NotFound,
+        Self::Private,
+        Self::NotAModule,
+        Self::NoParent,
+        Self::NoCrate,
+        Self::Ambiguous,
+        Self::WrongMacroKind,
+        Self::DeriveAfterAttrMacro,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::NotFound),
+            1 => Some(Self::Private),
+            2 => Some(Self::NotAModule),
+            3 => Some(Self::NoParent),
+            4 => Some(Self::NoCrate),
+            6 => Some(Self::Ambiguous),
+            7 => Some(Self::WrongMacroKind),
+            8 => Some(Self::DeriveAfterAttrMacro),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::NotFound => 0,
+            Self::Private => 1,
+            Self::NotAModule => 2,
+            Self::NoParent => 3,
+            Self::NoCrate => 4,
+            Self::Ambiguous => 6,
+            Self::WrongMacroKind => 7,
+            Self::DeriveAfterAttrMacro => 8,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::NotFound => "not found",
+            Self::Private => "private",
+            Self::NotAModule => "not a module",
+            Self::NoParent => "no parent",
+            Self::NoCrate => "no crate",
+            Self::Ambiguous => "ambiguous",
+            Self::WrongMacroKind => "wrong macro kind",
+            Self::DeriveAfterAttrMacro => "derive after attribute macro",
+        }
+    }
+}
+
+impl fmt::Display for UnresolvedTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for UnresolvedTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for UnresolvedTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("UnresolvedTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("NotFound"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Private"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("NotAModule"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("NoParent"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("NoCrate"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("Ambiguous"),
+        blaze_format::Part::U64(6),
+        blaze_format::Part::Str("WrongMacroKind"),
+        blaze_format::Part::U64(7),
+        blaze_format::Part::Str("DeriveAfterAttrMacro"),
+        blaze_format::Part::U64(8),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no unresolved reason")
     }
 }
 
@@ -351,30 +448,214 @@ impl<N, P> ScopeError<N, P> {
     }
 }
 
-byte_enum! {
-    /// [`ScopeError`]'s byte in a record.
-    pub(crate) enum ErrorTag, refused as "a byte that is no scope error" {
-        Import = 0 => "import",
-        Macro = 1 => "macro",
-        ExternCrate = 2 => "extern crate",
-        RestrictedNotAncestor = 3 => "restricted to no ancestor",
-        Duplicate = 4 => "duplicate",
-        WiderReexport = 5 => "wider re-export",
-        Ambiguous = 6 => "ambiguous",
-        Inconsistent = 7 => "inconsistent",
-        RecursionLimit = 8 => "recursion limit",
-        RefusedScript = 9 => "refused: build script outputs",
-        RefusedEnv = 10 => "refused: unknown env",
-        RefusedExpansion = 11 => "refused expansion",
+/// [`ScopeError`]'s byte in a record.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum ErrorTag {
+    Import = 0,
+    Macro = 1,
+    ExternCrate = 2,
+    RestrictedNotAncestor = 3,
+    Duplicate = 4,
+    WiderReexport = 5,
+    Ambiguous = 6,
+    Inconsistent = 7,
+    RecursionLimit = 8,
+    RefusedScript = 9,
+    RefusedEnv = 10,
+    RefusedExpansion = 11,
+}
+
+impl ErrorTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 12] = [
+        Self::Import,
+        Self::Macro,
+        Self::ExternCrate,
+        Self::RestrictedNotAncestor,
+        Self::Duplicate,
+        Self::WiderReexport,
+        Self::Ambiguous,
+        Self::Inconsistent,
+        Self::RecursionLimit,
+        Self::RefusedScript,
+        Self::RefusedEnv,
+        Self::RefusedExpansion,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Import),
+            1 => Some(Self::Macro),
+            2 => Some(Self::ExternCrate),
+            3 => Some(Self::RestrictedNotAncestor),
+            4 => Some(Self::Duplicate),
+            5 => Some(Self::WiderReexport),
+            6 => Some(Self::Ambiguous),
+            7 => Some(Self::Inconsistent),
+            8 => Some(Self::RecursionLimit),
+            9 => Some(Self::RefusedScript),
+            10 => Some(Self::RefusedEnv),
+            11 => Some(Self::RefusedExpansion),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Import => 0,
+            Self::Macro => 1,
+            Self::ExternCrate => 2,
+            Self::RestrictedNotAncestor => 3,
+            Self::Duplicate => 4,
+            Self::WiderReexport => 5,
+            Self::Ambiguous => 6,
+            Self::Inconsistent => 7,
+            Self::RecursionLimit => 8,
+            Self::RefusedScript => 9,
+            Self::RefusedEnv => 10,
+            Self::RefusedExpansion => 11,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::Macro => "macro",
+            Self::ExternCrate => "extern crate",
+            Self::RestrictedNotAncestor => "restricted to no ancestor",
+            Self::Duplicate => "duplicate",
+            Self::WiderReexport => "wider re-export",
+            Self::Ambiguous => "ambiguous",
+            Self::Inconsistent => "inconsistent",
+            Self::RecursionLimit => "recursion limit",
+            Self::RefusedScript => "refused: build script outputs",
+            Self::RefusedEnv => "refused: unknown env",
+            Self::RefusedExpansion => "refused expansion",
+        }
     }
 }
 
-byte_enum! {
-    /// [`Site`]'s byte in a record, `None` for an error made at no site.
-    pub(crate) enum SiteTag, refused as "a byte that is no resolution site" {
-        None = 0 => "none",
-        Import = 1 => "import",
-        Call = 2 => "call",
+impl fmt::Display for ErrorTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for ErrorTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for ErrorTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("ErrorTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Import"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Macro"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("ExternCrate"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("RestrictedNotAncestor"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("Duplicate"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("WiderReexport"),
+        blaze_format::Part::U64(5),
+        blaze_format::Part::Str("Ambiguous"),
+        blaze_format::Part::U64(6),
+        blaze_format::Part::Str("Inconsistent"),
+        blaze_format::Part::U64(7),
+        blaze_format::Part::Str("RecursionLimit"),
+        blaze_format::Part::U64(8),
+        blaze_format::Part::Str("RefusedScript"),
+        blaze_format::Part::U64(9),
+        blaze_format::Part::Str("RefusedEnv"),
+        blaze_format::Part::U64(10),
+        blaze_format::Part::Str("RefusedExpansion"),
+        blaze_format::Part::U64(11),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no scope error")
+    }
+}
+
+/// [`Site`]'s byte in a record, `None` for an error made at no site.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum SiteTag {
+    None = 0,
+    Import = 1,
+    Call = 2,
+}
+
+impl SiteTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 3] = [Self::None, Self::Import, Self::Call];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::None),
+            1 => Some(Self::Import),
+            2 => Some(Self::Call),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Import => 1,
+            Self::Call => 2,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Import => "import",
+            Self::Call => "call",
+        }
+    }
+}
+
+impl fmt::Display for SiteTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for SiteTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for SiteTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("SiteTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("None"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Import"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Call"),
+        blaze_format::Part::U64(2),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no resolution site")
     }
 }
 
@@ -1197,7 +1478,8 @@ mod prefix_probe {
                     continue;
                 }
                 bound.push((ns, name.as_str()));
-                let key = ItemKey(ContentId([u8::try_from(n).expect("at most 40 names"); 32]));
+                let byte = u8::try_from(n).map_err(|why| Broke::Oracle(format!("name index {n}: {why}")))?;
+                let key = ItemKey(ContentId([byte; 32]));
                 let binding = Binding { def: Def { key, kind: DefKind::Other }, vis: Visibility::Public, origin: Origin::Declared, expansion: 0, state: BindingState::Determined };
                 builder.bindings.push(ScopeEntry { ns, name: name.as_str(), binding });
             }
@@ -1267,14 +1549,20 @@ mod prefix_probe {
             });
             builder.errors.push(ScopeError::ExternCrate { name: "absent_extern_crate" });
 
-            let expected = builder.write(heap).expect("write");
+            let expected = match builder.write(heap) {
+                Ok(bytes) => bytes,
+                Err(why) => panic!("write: {why:?}"),
+            };
             assert_eq!(builder.encoded_len(), expected.len(), "encoded_len must match exact serialized length");
 
             let mut scratch = RecordBytes::with_capacity_in(builder.encoded_len(), heap);
             let scratch_ptr = scratch.as_ptr();
             let mut dst = RecordBytes::with_capacity_in(builder.encoded_len(), heap);
             let dst_ptr = dst.as_ptr();
-            let written = builder.write_into(&mut scratch, &mut dst, heap).expect("write_into");
+            let written = match builder.write_into(&mut scratch, &mut dst, heap) {
+                Ok(len) => len,
+                Err(why) => panic!("write_into: {why:?}"),
+            };
             assert_eq!(written, expected.len());
             assert_eq!(dst.as_slice(), expected.as_slice(), "write_into must be byte-identical to write");
             assert_eq!(scratch.as_ptr(), scratch_ptr, "scratch must not reallocate");

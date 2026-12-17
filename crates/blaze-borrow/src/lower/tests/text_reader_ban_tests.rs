@@ -41,12 +41,12 @@ fn uses<'t>(file: &'t str, text: &'t str, out: &mut Vec<(&'t str, usize, &'stati
 fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
     let mut work = std::vec![dir.to_path_buf()];
     while let Some(d) = work.pop() {
-        for entry in std::fs::read_dir(&d).expect("the crate's src directory is readable") {
-            let p = entry.expect("a directory entry").path();
+        for entry in crate::must_ok(std::fs::read_dir(&d), "the crate's src directory is readable") {
+            let p = crate::must_ok(entry, "a directory entry").path();
             if p.is_dir() {
                 work.push(p);
             } else if p.extension().is_some_and(|e| e == "rs") && p.file_name().is_some_and(|f| f != OWN) {
-                let text = std::fs::read_to_string(&p).expect("a source file is UTF-8");
+                let text = crate::must_ok(std::fs::read_to_string(&p), "a source file is UTF-8");
                 out.push((p.display().to_string(), text));
             }
         }

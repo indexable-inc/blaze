@@ -560,7 +560,10 @@ fn fits(text: &str) -> Result<(), TokenKeyError> {
 
 /// A count or offset within a text [`fits`] checked.
 fn narrow(n: usize) -> u32 {
-    u32::try_from(n).expect("a count within a text of at most u32::MAX bytes (checked by `fits`)")
+    let Ok(n) = u32::try_from(n) else {
+        panic!("a count within a text of at most u32::MAX bytes (checked by `fits`)");
+    };
+    n
 }
 
 #[cfg(test)]

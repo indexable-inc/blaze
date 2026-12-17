@@ -415,7 +415,7 @@ fn integer_shapes_have_one_encoding_per_width_and_sign() {
                 0..=5 => Some(Shape::Uint([Usize, U8, U16, U32, U64, U128][usize::from(code)])),
                 6..=128 | 136 | 144 | 160 | 192 => None,
                 _ => {
-                    let width = NonZeroU8::new(code - 128).expect("code above 128");
+                    let Some(width) = NonZeroU8::new(code - 128) else { panic!("code above 128") };
                     Some(if tag == 3 { Shape::IntBits(width) } else { Shape::UintBits(width) })
                 }
             };
@@ -428,7 +428,7 @@ fn integer_shapes_have_one_encoding_per_width_and_sign() {
         }
     }
     for bits in 1..=u8::MAX {
-        let width = NonZeroU8::new(bits).expect("positive bit count");
+        let Some(width) = NonZeroU8::new(bits) else { panic!("positive bit count") };
         let invalid = matches!(bits, 8 | 16 | 32 | 64 | 128..=255);
         assert_eq!(SelfShape::new(Shape::IntBits(width)).is_err(), invalid);
         assert_eq!(SelfShape::new(Shape::UintBits(width)).is_err(), invalid);

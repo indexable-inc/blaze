@@ -39,13 +39,13 @@ fn straight_line_parameter_calls_leave_field_sources_lazy() {
     let regions = decls.lay(fx.t.view(), &mut ck.types);
     let facts = WithRegions { base: &AdvFacts::default(), regions: &regions };
     let mut lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
-    lower.run().expect("lower parameter calls");
+    crate::must_ok(lower.run(), "lower parameter calls");
     assert_eq!(lower.stats.calls_by_signature, 128);
     assert_eq!(lower.stats.calls_unified, 0);
     assert!(lower.pat_fields.get().is_none());
-    let flow = lower.take_flow(crate::lower::range_of(&view, root)).expect("finish flow");
-    lower.verify_copy_unknown(&flow).expect("copyable arguments");
-    let record = blaze_flow::record::check(&flow, alloc()).expect("bounded flow");
+    let flow = crate::must_ok(lower.take_flow(crate::lower::range_of(&view, root)), "finish flow");
+    crate::must_ok(lower.verify_copy_unknown(&flow), "copyable arguments");
+    let record = crate::must_ok(blaze_flow::record::check(&flow, alloc()), "bounded flow");
     assert!(record.moves.is_empty() && record.borrows.is_empty());
 }
 
@@ -131,7 +131,7 @@ fn binding_sources_distinguish_annotations_tuple_positions_and_invalid_patterns(
         let mut broken = b.view(owner, root);
         broken.pat_lists = &planted;
         let lower = Lower::<_, _, Production>::new(&broken, &ck, &facts, alloc());
-        assert_eq!(lower.binding_tuple_init(y, true).expect_err("invalid pattern").form, form);
+        assert_eq!(crate::must_err(lower.binding_tuple_init(y, true), "invalid pattern").form, form);
         assert_eq!(lower.binding_tuple_init(c, false), Ok(None));
     }
 }
@@ -171,7 +171,7 @@ fn direct_assignments_check_even_an_overwritten_middle_leaf() {
         let root = b.block(&stmts, Some(call));
         let mut view = b.view(owner, root);
         view.types = fx.t.view();
-        let result = run(&fx, &view, &AdvFacts::default(), &decls, Plant::None).expect("lower all leaves");
+        let result = crate::must_ok(run(&fx, &view, &AdvFacts::default(), &decls, Plant::None), "lower all leaves");
         assert_eq!(result.stats.calls_by_signature, 3);
         if middle == "short" {
             assert!(result.lines.is_empty(), "{:?}", result.lines);
@@ -221,7 +221,8 @@ fn match_and_closure_queries_keep_distinct_uniqueness_rules() {
         let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
         assert_eq!(lower.binding_tuple_init(iter, true), Ok(None));
         assert_eq!(lower.for_loop_iter_head(borrow), Ok(Some(head)));
-        let (_, site) = lower.callable_index().closure(p).unwrap().unwrap();
+        let site = crate::must_ok(lower.callable_index().closure(p), "valid callable index");
+        let (_, site) = crate::must_some(site, "closure site for binding");
         assert_eq!(site.call, Some((first, 1)));
         assert_eq!(lower.closure_param_call_receiver_for_leaves(p), Ok(Some((receiver, Some(1)))));
     }
@@ -255,6 +256,6 @@ fn nested_wildcard_mentions_distinguish_deep_places_dereferences_and_cycles() {
     let lower = Lower::<_, _, Production>::new(&view, &ck, &facts, alloc());
     assert_eq!(lower.is_uncaptured_place_no_deref(place), Ok(true));
     assert_eq!(lower.is_uncaptured_place_no_deref(deref), Ok(false));
-    assert_eq!(lower.is_uncaptured_place_no_deref(cycle).unwrap_err().form, Form::Bound);
-    assert_eq!(lower.is_place_expr(cycle).unwrap_err().form, Form::Bound);
+    assert_eq!(crate::must_err(lower.is_uncaptured_place_no_deref(cycle), "cyclic place").form, Form::Bound);
+    assert_eq!(crate::must_err(lower.is_place_expr(cycle), "cyclic expression").form, Form::Bound);
 }

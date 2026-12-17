@@ -1,5 +1,6 @@
 //! Differential checks over the Stage A ownership input, before any flow analysis.
 
+use crate::{must_ok, must_some};
 use crate::flow::{
     BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, Point, Proj, Span,
     Stmt, StmtKind, Value,
@@ -70,7 +71,7 @@ fn straight_line(t: &Tape, reborrow: bool, use_after_move: bool) -> Air {
     b.assign(Place(0), Operand::Copy(read), S);
     b.stmt(StmtKind::Drop(Place(2)), S);
     b.ret(S);
-    b.finish().expect("terminated straight-line AIR")
+    must_ok(b.finish(), "terminated straight-line AIR")
 }
 
 fn cyclic(t: &Tape, conflict: bool) -> Air {
@@ -141,7 +142,7 @@ fn cyclic(t: &Tape, conflict: bool) -> Air {
     b.start(detached);
     b.stmt(StmtKind::Drop(Place(4)), S);
     b.stmt(StmtKind::Unreachable, S);
-    b.finish().expect("terminated cyclic AIR")
+    must_ok(b.finish(), "terminated cyclic AIR")
 }
 
 fn bit(p: Place) -> u16 {
@@ -156,7 +157,7 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
     let mut descendants = [0; MAX_PLACES];
     let mut overlaps = [0; MAX_PLACES];
     for (index, row) in flow.places.iter().enumerate() {
-        let p = Place(u32::try_from(index).expect("tiny place table"));
+        let p = Place(must_ok(u32::try_from(index), "tiny place table"));
         if (1..=flow.args).contains(&row.local.0) {
             initial |= bit(p);
         }
@@ -200,7 +201,7 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
 
     let mut expected = with alloc = alloc { crate::guarded(Vec::new()) };
     for (index, row) in flow.stmts.iter().enumerate() {
-        let s = Stmt(u32::try_from(index).expect("tiny statement table"));
+        let s = Stmt(must_ok(u32::try_from(index), "tiny statement table"));
         let masks = states.iter().filter_map(|&(at, mask)| (at == s).then_some(mask));
         if let StmtKind::Drop(p) = row.kind {
             let (mut initialized, mut uninitialized) = (0, 0);
@@ -268,28 +269,29 @@ fn path_verdicts(flow: &Air, st: &Inits<Alloc<'static>>, found: &[MoveFinding]) 
 fn differential(flow: &Air, linear: bool, has_cycle: bool, clean: bool) -> Case {
     let alloc = crate::test_alloc();
     let fast = try_certify_linear_flow(flow);
-    let actual = check_air(flow, alloc).expect("tiny AIR fits checker bounds");
+    let actual = must_ok(check_air(flow, alloc), "tiny AIR fits checker bounds");
     if fast.is_some() != linear || (linear && actual.proof.and_then(|p| p.tcb_proof()) != fast) {
         return Err(broke!(oracle: "unexpected linear certificate dispatch"));
     }
 
-    let init = inits(flow, Plant::None, alloc).expect("tiny move lattice converges");
+    let init = must_ok(inits(flow, Plant::None, alloc), "tiny move lattice converges");
     let moves = check_moves_with_inits(flow, &init, Plant::None, alloc);
     path_verdicts(flow, &init, &moves)?;
-    let facts = facts_with_inits(flow, init, Plant::None, alloc).expect("tiny facts converge");
+    let facts = must_ok(facts_with_inits(flow, init, Plant::None, alloc), "tiny facts converge");
     let mut subset_steps = 0;
-    let tier = tier_one_with_squaring_steps(flow, &facts, Plant::None, alloc, &mut subset_steps)
-        .expect("tiny location-insensitive closure converges");
+    let tier = must_ok(
+        tier_one_with_squaring_steps(flow, &facts, Plant::None, alloc, &mut subset_steps),
+        "tiny location-insensitive closure converges",
+    );
     // In this test build, tier_two cross-checks its complete findings with the dense
     // statement-point Polonius oracle. Run it even when Tier 1 accepts.
     let borrows =
-        tier_two(flow, &facts, Plant::None, alloc).expect("tiny Polonius graph converges");
+        must_ok(tier_two(flow, &facts, Plant::None, alloc), "tiny Polonius graph converges");
     if has_cycle {
         // The only effect of KnownIgnored here (there are no signature placeholders)
         // is selecting the reference worklists in place of repeated squaring.
-        let init = inits(flow, Plant::None, alloc).expect("unplanted initialization");
-        let reference = facts_with_inits(flow, init, Plant::KnownIgnored, alloc)
-            .expect("reference facts converge");
+        let init = must_ok(inits(flow, Plant::None, alloc), "unplanted initialization");
+        let reference = must_ok(facts_with_inits(flow, init, Plant::KnownIgnored, alloc), "reference facts converge");
         let (live_steps, active_steps) = facts.squaring_steps();
         if live_steps == 0
             || active_steps == 0
@@ -299,9 +301,9 @@ fn differential(flow: &Air, linear: bool, has_cycle: bool, clean: bool) -> Case 
             return Err(broke!(oracle: "cyclic case missed a squaring path"));
         }
         for i in 0..flow.stmts.len() {
-            let s = Stmt(u32::try_from(i).expect("tiny statement table"));
+            let s = Stmt(must_ok(u32::try_from(i), "tiny statement table"));
             for loan in 0..flow.loans.len() {
-                let loan = crate::Loan(u32::try_from(loan).expect("tiny loan table"));
+                let loan = crate::Loan(must_ok(u32::try_from(loan), "tiny loan table"));
                 if facts.is_active(flow, s, loan) != reference.is_active(flow, s, loan) {
                     return Err(
                         broke!(oracle: "activation disagrees with worklist at statement ", s.0),
@@ -318,8 +320,10 @@ fn differential(flow: &Air, linear: bool, has_cycle: bool, clean: bool) -> Case 
                 }
             }
         }
-        let reference_tier = tier_one(flow, &reference, Plant::KnownIgnored, alloc)
-            .expect("reference subsets converge");
+        let reference_tier = must_ok(
+            tier_one(flow, &reference, Plant::KnownIgnored, alloc),
+            "reference subsets converge",
+        );
         if tier != reference_tier || tier == TierOne::Accepted && !borrows.is_empty() {
             return Err(broke!(oracle: "location-insensitive verdict disagrees with reference"));
         }
@@ -394,14 +398,14 @@ fn control_case(t: &Tape, omit: Omit, planted: bool) -> Case {
         }
     };
     b.ret(S);
-    let mut flow = b.finish().expect("terminated control AIR");
+    let mut flow = must_ok(b.finish(), "terminated control AIR");
     if explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc).is_none() {
         return Err(broke!(harness: "control has no concrete counterexample"));
     }
     if planted {
         match omit {
             Omit::Subset => {
-                flow.subsets.pop().expect("single subset edge");
+                must_some(flow.subsets.pop(), "single subset edge");
             }
             Omit::MoveKill => {
                 // Preserve the operand read and destination gen. Delete just the move kill.
@@ -411,7 +415,7 @@ fn control_case(t: &Tape, omit: Omit, planted: bool) -> Case {
         }
     }
     // Disable the linear shortcut so both controls exercise the shipped general analysis.
-    let checked = check_planted(&flow, Plant::KnownIgnored, alloc).expect("tiny control converges");
+    let checked = must_ok(check_planted(&flow, Plant::KnownIgnored, alloc), "tiny control converges");
     let lost = match omit {
         Omit::Subset => checked.borrows.is_empty(),
         Omit::MoveKill => checked.moves.is_empty(),

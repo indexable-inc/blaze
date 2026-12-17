@@ -608,12 +608,12 @@ mod tests {
         let c = FieldMask::bit(2);
         let d = FieldMask::bit(3);
         let kind = ViewLoanKind::Mut;
-        let l_b1 = b1.issue_view(0, a.union(b), kind, 1).unwrap();
-        let l_b2 = b2.issue_view(0, c.union(d), kind, 2).unwrap();
-        let child1 = b1.reborrow_narrow(l_b1, a, kind, 3).unwrap();
-        let child2 = b2.reborrow_narrow(l_b2, c, kind, 4).unwrap();
-        let nested1 = b1.reborrow_narrow(child1, a, kind, 5).unwrap();
-        let nested2 = b2.reborrow_narrow(child2, c, kind, 6).unwrap();
+        let l_b1 = crate::must_ok(b1.issue_view(0, a.union(b), kind, 1), "issue view");
+        let l_b2 = crate::must_ok(b2.issue_view(0, c.union(d), kind, 2), "issue view");
+        let child1 = crate::must_ok(b1.reborrow_narrow(l_b1, a, kind, 3), "narrow reborrow");
+        let child2 = crate::must_ok(b2.reborrow_narrow(l_b2, c, kind, 4), "narrow reborrow");
+        let nested1 = crate::must_ok(b1.reborrow_narrow(child1, a, kind, 5), "narrow reborrow");
+        let nested2 = crate::must_ok(b2.reborrow_narrow(child2, c, kind, 6), "narrow reborrow");
         assert_eq!([l_b1, l_b2, child1, child2, nested1, nested2], [0, 1, 2, 3, 4, 5]);
 
         b1.merge_branch(&b2);
@@ -853,9 +853,9 @@ mod tests {
         let mut b1 = ViewLoanSet::new_in(&counter, &inline);
         let mask = FieldMask::bit(0);
         let kind = ViewLoanKind::Mut;
-        let a = b1.issue_view(0, mask, kind, 0).unwrap();
-        let b = b1.reborrow_narrow(a, mask, kind, 1).unwrap();
-        let c = b1.reborrow_narrow(b, mask, kind, 2).unwrap();
+        let a = crate::must_ok(b1.issue_view(0, mask, kind, 0), "issue view");
+        let b = crate::must_ok(b1.reborrow_narrow(a, mask, kind, 1), "narrow reborrow");
+        let c = crate::must_ok(b1.reborrow_narrow(b, mask, kind, 2), "narrow reborrow");
         let mut b2 = b1.clone_in(&inline);
         assert!(b1.kill_loan(b));
         assert!(b2.kill_loan(a));

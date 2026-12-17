@@ -261,10 +261,10 @@ pub(super) fn fn_ret_type<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     if at_named_ret_type(p) {
         p.bump(T!['(']);
         patterns::pattern(p);
-        p.expect(T![:]);
+        p.expect_token(T![:]);
         types::type_no_bounds(p);
         opt_refinement_clause(p);
-        p.expect(T![')']);
+        p.expect_token(T![')']);
     } else if at_type_item(p) {
         // Leave a following type item for its enclosing item list. In particular,
         // `-> type {` starts a body, while `-> type Foo =` is missing a return type.

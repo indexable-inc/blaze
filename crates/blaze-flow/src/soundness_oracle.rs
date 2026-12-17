@@ -2008,6 +2008,14 @@ pub fn check_flow_soundness_against_oracle<'a>(
 
 // --------------------------------------------------------------------------- hard regression gallery
 
+#[track_caller]
+fn finish_fixture<'a>(builder: FlowBuilder<Alloc<'a>>, context: &str) -> Flow<Alloc<'a>> {
+    match builder.finish() {
+        Ok(flow) => flow,
+        Err(error) => panic!("{context}: {error:?}"),
+    }
+}
+
 /// Builds Dave Plummer's nested-index UAF flow on `arr: [[Box<T>; 2]; 2]`:
 /// `let [row, _] = arr;` (`ConstantIndex(0)` move) followed by `&mut arr[i][j]` (`Index`, `Index` borrow).
 pub fn build_dave_plummer_nested_index_uaf<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
@@ -2028,7 +2036,7 @@ pub fn build_dave_plummer_nested_index_uaf<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid dave plummer flow")
+    finish_fixture(b, "valid dave plummer flow")
 }
 
 /// Builds `Subslice(0..1)` move followed by `Index` borrow (`UseAfterMoveOrUninit`).
@@ -2049,7 +2057,7 @@ pub fn build_subslice_move_then_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid subslice uaf flow")
+    finish_fixture(b, "valid subslice uaf flow")
 }
 
 /// Builds `ConstantIndex { offset: 1, from_end: true }` move followed by `Index` borrow.
@@ -2071,7 +2079,7 @@ pub fn build_from_end_move_then_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<Alloc
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid from_end uaf flow")
+    finish_fixture(b, "valid from_end uaf flow")
 }
 
 /// Builds write to `arr[0]` while `&mut arr[0]` is live (`WriteWhileBorrowed`).
@@ -2092,7 +2100,7 @@ pub fn build_write_while_mut_borrowed<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>> {
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid write-while-mut-borrowed flow")
+    finish_fixture(b, "valid write-while-mut-borrowed flow")
 }
 
 /// Builds write to `arr[0]` while `&arr[i]` is live (`WriteWhileBorrowed`).
@@ -2114,7 +2122,7 @@ pub fn build_write_while_index_borrowed<'a>(alloc: Alloc<'a>) -> Flow<Alloc<'a>>
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid write-while-index-borrowed flow")
+    finish_fixture(b, "valid write-while-index-borrowed flow")
 }
 
 /// Builds simultaneous `&mut arr[0]` and `&arr[i]` with both kept live (`MutAliasing`).
@@ -2140,7 +2148,7 @@ pub fn build_simultaneous_mut_and_index_borrow<'a>(alloc: Alloc<'a>) -> Flow<All
     let dest_ret = b.local(0);
     b.assign(dest_ret, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
-    b.finish().expect("valid mut-aliasing flow")
+    finish_fixture(b, "valid mut-aliasing flow")
 }
 
 // --------------------------------------------------------------------------- deterministic PRNG
@@ -2421,7 +2429,7 @@ fn generate_structured_safe_or_boundary_flow<'a>(
         }
     }
 
-    b.finish().expect("valid structured flow")
+    finish_fixture(b, "valid structured flow")
 }
 
 /// Archetype 1: adversarial pair-interaction multi-block flows pairing arbitrary projections
@@ -2578,7 +2586,7 @@ fn generate_adversarial_pair_flow<'a>(
         }
     }
 
-    b.finish().expect("valid adversarial pair flow")
+    finish_fixture(b, "valid adversarial pair flow")
 }
 
 /// Archetype 2: general free-form multi-block randomized flow mixing all statement kinds
@@ -2717,7 +2725,7 @@ fn generate_freeform_multiblock_flow<'a>(
     b.assign(ret_place, Operand::Const, ZERO_SPAN);
     b.ret(ZERO_SPAN);
 
-    b.finish().expect("valid freeform flow")
+    finish_fixture(b, "valid freeform flow")
 }
 
 /// Runs the full deterministic soundness-hole hunter suite:
@@ -2764,7 +2772,9 @@ pub fn run_soundness_hunter_suite<'a>(
                 summary.soundness_holes = summary.soundness_holes.saturating_add(1);
                 if summary.first_hole.is_none() {
                     let mut description = HoleDescription { text: guard(String::new()) };
-                    write!(description, "gallery[{name}]: {trace}").expect("format gallery witness");
+                    if let Err(error) = write!(description, "gallery[{name}]: {trace}") {
+                        panic!("format gallery witness: {error:?}");
+                    }
                     summary.first_hole_description = Some(description);
                     summary.first_hole = Some(trace);
                 }
@@ -2795,8 +2805,12 @@ pub fn run_soundness_hunter_suite<'a>(
                 summary.soundness_holes = summary.soundness_holes.saturating_add(1);
                 if summary.first_hole.is_none() {
                     let mut description = HoleDescription { text: guard(String::new()) };
-                    write!(description, "random[{idx}]: {trace}\n--- FLOW ---\n").expect("format random witness");
-                    flow.print(&mut description).expect("format witness flow");
+                    if let Err(error) = write!(description, "random[{idx}]: {trace}\n--- FLOW ---\n") {
+                        panic!("format random witness: {error:?}");
+                    }
+                    if let Err(error) = flow.print(&mut description) {
+                        panic!("format witness flow: {error:?}");
+                    }
                     summary.first_hole_description = Some(description);
                     summary.first_hole = Some(trace);
                 }
@@ -2871,15 +2885,17 @@ mod tests {
 
         // 1. Dave Plummer's nested-index UAF: ConstantIndex(0) move + Index/Index borrow -> cell 0.
         let dave = build_dave_plummer_nested_index_uaf(alloc);
-        let trace = explore_concrete_ub(&dave, DEFAULT_MAX_STATES, alloc)
-            .expect("concrete oracle must detect Dave Plummer nested-index UAF");
+        let trace = crate::must_some(
+            explore_concrete_ub(&dave, DEFAULT_MAX_STATES, alloc),
+            "concrete oracle must detect Dave Plummer nested-index UAF",
+        );
         assert_eq!(
             trace.kind,
             UbKind::UseAfterMoveOrUninit { stmt: Stmt(1), local: Local(1), cell: 0 },
             "expected concrete UseAfterMoveOrUninit at cell 0, got {}",
             trace,
         );
-        let rec = record::check(&dave, alloc).expect("record::check should complete");
+        let rec = crate::must_ok(record::check(&dave, alloc), "record::check should complete");
         assert!(
             rec.proof.is_none() && !rec.moves.is_empty(),
             "blaze_flow::record::check must reject Dave Plummer nested-index UAF",
@@ -2888,54 +2904,64 @@ mod tests {
 
         // 2. Subslice(0..1) move + Index borrow -> UseAfterMoveOrUninit at cell 0.
         let sub = build_subslice_move_then_index_borrow(alloc);
-        let sub_ub = explore_concrete_ub(&sub, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch Subslice(0..1) + Index UAF");
+        let sub_ub = crate::must_some(
+            explore_concrete_ub(&sub, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch Subslice(0..1) + Index UAF",
+        );
         assert!(matches!(
             sub_ub.kind,
             UbKind::UseAfterMoveOrUninit { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&sub, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&sub, alloc), "check").proof.is_none());
         assert!(check_flow_soundness_against_oracle(&sub, alloc).is_sound());
 
         // 3. ConstantIndex(from_end: true) move + Index borrow -> UseAfterMoveOrUninit.
         let from_end = build_from_end_move_then_index_borrow(alloc);
-        let fe_ub = explore_concrete_ub(&from_end, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch from_end + Index UAF");
+        let fe_ub = crate::must_some(
+            explore_concrete_ub(&from_end, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch from_end + Index UAF",
+        );
         assert!(matches!(
             fe_ub.kind,
             UbKind::UseAfterMoveOrUninit { local: Local(1), .. }
         ));
-        assert!(record::check(&from_end, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&from_end, alloc), "check").proof.is_none());
         assert!(check_flow_soundness_against_oracle(&from_end, alloc).is_sound());
 
         // 4. Write to arr[0] while &mut arr[0] or &arr[i] is live -> WriteWhileBorrowed.
         let w_mut = build_write_while_mut_borrowed(alloc);
-        let wm_ub = explore_concrete_ub(&w_mut, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch write while &mut arr[0] live");
+        let wm_ub = crate::must_some(
+            explore_concrete_ub(&w_mut, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch write while &mut arr[0] live",
+        );
         assert!(matches!(
             wm_ub.kind,
             UbKind::WriteWhileBorrowed { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&w_mut, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&w_mut, alloc), "check").proof.is_none());
 
         let w_idx = build_write_while_index_borrowed(alloc);
-        let wi_ub = explore_concrete_ub(&w_idx, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch write while &arr[i] live");
+        let wi_ub = crate::must_some(
+            explore_concrete_ub(&w_idx, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch write while &arr[i] live",
+        );
         assert!(matches!(
             wi_ub.kind,
             UbKind::WriteWhileBorrowed { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&w_idx, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&w_idx, alloc), "check").proof.is_none());
 
         // 5. Simultaneous &mut arr[0] and &arr[i] -> MutAliasing.
         let alias = build_simultaneous_mut_and_index_borrow(alloc);
-        let al_ub = explore_concrete_ub(&alias, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must catch simultaneous &mut arr[0] and &arr[i]");
+        let al_ub = crate::must_some(
+            explore_concrete_ub(&alias, DEFAULT_MAX_STATES, alloc),
+            "oracle must catch simultaneous &mut arr[0] and &arr[i]",
+        );
         assert!(matches!(
             al_ub.kind,
             UbKind::MutAliasing { local: Local(1), cell: 0, .. }
         ));
-        assert!(record::check(&alias, alloc).expect("check").proof.is_none());
+        assert!(crate::must_ok(record::check(&alias, alloc), "check").proof.is_none());
         assert!(check_flow_soundness_against_oracle(&alias, alloc).is_sound());
     }
 
@@ -2989,17 +3015,19 @@ mod tests {
         b.aggregate(p_tmp, &[Operand::Move(p_arg), Operand::Move(p_arg)], span);
         b.assign(p_ret, Operand::Const, span);
         b.ret(span);
-        let flow = b.finish().expect("valid double-move aggregate flow");
+        let flow = crate::must_ok(b.finish(), "valid double-move aggregate flow");
 
         // Real unplanted checker rejects it cleanly.
         assert!(check_flow_soundness_against_oracle(&flow, alloc).is_sound());
 
         // Planted buggy checker accepts `(move _1, move _1)`, while our concrete oracle catches
         // `UbKind::DoubleMove` — proving the soundness check detects real checker bugs.
-        let planted = record::check_planted(&flow, Plant::OperandsAtEntry, alloc).expect("planted");
+        let planted = crate::must_ok(record::check_planted(&flow, Plant::OperandsAtEntry, alloc), "planted");
         assert!(planted.proof.is_some(), "planted bug should wrongly accept double-move");
-        let trace = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc)
-            .expect("oracle must detect DoubleMove in aggregate operands");
+        let trace = crate::must_some(
+            explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc),
+            "oracle must detect DoubleMove in aggregate operands",
+        );
         assert!(matches!(
             trace.kind,
             UbKind::DoubleMove { stmt: Stmt(0), local: Local(1), cell: 0 }

@@ -321,8 +321,11 @@ pub(crate) fn edit_between(old: &str, new: &str) -> (TextRange, usize) {
     while !old.is_char_boundary(a_end - suffix) {
         suffix -= 1;
     }
-    let to_offset = |at: usize| TextSize::try_from(at).expect("a text under 4 GiB");
-    let delete = TextRange::new(to_offset(prefix), to_offset(a_end - suffix));
+    let (Ok(start), Ok(end)) = (TextSize::try_from(prefix), TextSize::try_from(a_end - suffix))
+    else {
+        panic!("edit range exceeds TextSize");
+    };
+    let delete = TextRange::new(start, end);
     (delete, b_end - suffix - prefix)
 }
 
@@ -908,7 +911,7 @@ mod tests {
     use test_utils::{assert_eq_text, extract_range};
 
     use super::*;
-    use crate::{Parse, SourceFile, Tree};
+    use crate::{Parse, SourceFile, Tree, tests::rust_files_under};
 
     fn do_check(before: &str, replace_with: &str, reparsed_len: u32) {
         let (range, before) = extract_range(before);
@@ -921,8 +924,8 @@ mod tests {
         let fully_reparsed = SourceFile::parse(&after, Edition::CURRENT);
         let incrementally_reparsed: Parse<SourceFile> = {
             let before = SourceFile::parse(&before, Edition::CURRENT);
-            let (tree, new_errors, range) = incremental_reparse(
-                before.tree.as_ref().unwrap().flat(),
+            let Some((tree, new_errors, range)) = incremental_reparse(
+                before.syntax_tree().flat(),
                 range,
                 replace_with,
                 &Text::from(after.as_str()),
@@ -931,8 +934,9 @@ mod tests {
                 Extensions::NONE,
                 VerificationEnabled::Disabled,
                 None,
-            )
-            .unwrap();
+            ) else {
+                panic!("expected incremental reparse of {range:?} with {replace_with:?}");
+            };
             assert_eq!(range.len(), reparsed_len.into(), "reparsed fragment has wrong length");
             Parse::new(Tree::new(std::sync::Arc::new(tree)), new_errors)
         };
@@ -944,17 +948,17 @@ mod tests {
         assert_eq!(fully_reparsed.errors(), incrementally_reparsed.errors());
 
         let outline = SourceFile::parse_outline(Text::from(before), Edition::CURRENT);
-        check_same(
-            &outline.reparse(range, replace_with, Edition::CURRENT).unwrap(),
-            &SourceFile::parse_outline(Text::from(after), Edition::CURRENT),
-        );
+        let Ok(edited) = outline.reparse(range, replace_with, Edition::CURRENT) else {
+            panic!("outline rejected edit of {range:?} with {replace_with:?}");
+        };
+        check_same(&edited, &SourceFile::parse_outline(Text::from(after), Edition::CURRENT));
     }
 
     /// `reparsed` and `parsed` are the same parse: their trees, which of their nodes are lazy,
     /// and their errors (in another order, see `merge_errors`).
     fn check_same(reparsed: &Parse<SourceFile>, parsed: &Parse<SourceFile>) {
         let lazies = |parse: &Parse<SourceFile>| {
-            let tree = parse.tree.as_ref().unwrap().flat();
+            let tree = parse.syntax_tree().flat();
             tree.lazies().map(|it| tree.range(it)).collect::<Vec<_>>()
         };
         assert_eq!(lazies(reparsed), lazies(parsed), "different lazy nodes");
@@ -978,7 +982,7 @@ mod tests {
     /// The nodes of `parse` large enough that they may keep their subtree hashes: all those
     /// that do, and more.
     fn large(parse: &Parse<SourceFile>) -> impl Iterator<Item = u32> + '_ {
-        let tree = parse.tree.as_ref().unwrap().flat();
+        let tree = parse.syntax_tree().flat();
         (0..tree.len()).filter(move |&it| {
             !tree.is_token(it)
                 && (tree.end(it) - it >= 64 || tree.range(it).len() >= TextSize::new(1024))
@@ -987,7 +991,7 @@ mod tests {
 
     /// Asks the large nodes of `parse` for their hashes, so the edits of it carry them.
     fn hash_large(parse: &Parse<SourceFile>) {
-        let tree = parse.tree.as_ref().unwrap().flat();
+        let tree = parse.syntax_tree().flat();
         for at in large(parse) {
             let _ = tree.subtree_hash(at);
         }
@@ -996,8 +1000,7 @@ mod tests {
     /// The large nodes of `reparsed`, the same tree as `parsed`, have the hashes they have in
     /// `parsed`: those an edit carried, those it made again, and those hashed when asked.
     fn same_hashes(reparsed: &Parse<SourceFile>, parsed: &Parse<SourceFile>) {
-        let (of, again) =
-            (reparsed.tree.as_ref().unwrap().flat(), parsed.tree.as_ref().unwrap().flat());
+        let (of, again) = (reparsed.syntax_tree().flat(), parsed.syntax_tree().flat());
         assert_eq!(of.len(), again.len(), "different trees");
         for at in large(parsed) {
             assert_eq!(of.subtree_hash(at), again.subtree_hash(at), "the hash of element {at}");
@@ -1232,38 +1235,38 @@ enum Foo {
     }
 
     #[test]
-    fn reparse_pipe_match_after_arm_arrow_changes() {
+    fn reparse_pipe_match_after_arm_arrow_changes() -> Result<(), crate::EditError> {
         let edition = Edition::CURRENT;
         for (prefix, suffix) in [
             ("fn f() { if x |> match { Some(value)", " } {} {} }"),
             ("fn f() { if x |> match {} { Some(value)", " } {} }"),
         ] {
-            let parse = |tail: &str| SourceFile::parse(&format!("{prefix}{tail}{suffix}"), edition);
-            let range = TextRange::checked_at(TextSize::of(prefix).unwrap(), TextSize::of(" => 1").unwrap()).unwrap();
-            let before = parse(" => 1");
-            let after = parse("");
+            let (range, text) = extract_range(&format!("{prefix}$0 => 1$0{suffix}"));
+            let before = SourceFile::parse(&text, edition);
+            let after = SourceFile::parse(&format!("{prefix}{suffix}"), edition);
             assert!(before.errors().is_empty());
             assert!(after.errors().is_empty());
-            check_same(&before.reparse(range, "", edition).unwrap(), &after);
-            check_same(&after.reparse(TextRange::empty(range.start()), " => 1", edition).unwrap(), &before);
+            check_same(&before.reparse(range, "", edition)?, &after);
+            let at = TextRange::empty(range.start());
+            check_same(&after.reparse(at, &text[range], edition)?, &before);
         }
+        Ok(())
     }
 
     #[test]
-    fn reparse_keeps_contract_functions_eager() {
+    fn reparse_keeps_contract_functions_eager() -> Result<(), crate::EditError> {
         let edition = Edition::CURRENT;
         let parse = |text: &str| SourceFile::parse_outline_with_verification(
             text, edition, Extensions::ALL_BLAZE, VerificationEnabled::Enabled,
         );
-        let prefix = "fn f() requires ({ fn g() { let y = ";
-        let before = parse("fn f() requires ({ fn g() { let y = 1; } true }) {}");
-        let range = TextRange::checked_at(TextSize::of(prefix).unwrap(), TextSize::of("1").unwrap()).unwrap();
-        let edited = before.reparse(range, ".Some(2)", edition).unwrap();
+        let (range, text) = extract_range("fn f() requires ({ fn g() { let y = $01$0; } true }) {}");
+        let edited = parse(&text).reparse(range, ".Some(2)", edition)?;
         let fresh = parse("fn f() requires ({ fn g() { let y = .Some(2); } true }) {}");
-        assert_eq!(fresh.tree.as_ref().unwrap().flat().lazy_nodes().len(), 1);
+        assert_eq!(fresh.syntax_tree().flat().lazy_nodes().len(), 1);
         assert_eq!(edited.extensions(), Extensions::ALL_BLAZE);
         assert_eq!(edited.verification(), VerificationEnabled::Enabled);
         check_same(&edited, &fresh);
+        Ok(())
     }
 
     #[test]
@@ -1271,10 +1274,10 @@ enum Foo {
         let before = "fn f() {\n    let x = 1;\n}\nfn g() {}\n";
         let after = "fn f() {\n    let x = 2 + 3;\n}\nfn g() {}\n";
         let outline = SourceFile::parse_outline(Text::from(before), Edition::CURRENT);
-        let at = TextRange::checked_at(TextSize::new(21), TextSize::new(1)).unwrap();
+        let at = TextRange::new(TextSize::new(21), TextSize::new(22));
         assert_eq!(&before[at], "1");
-        let (tree, errors, range) = incremental_reparse(
-            outline.tree.as_ref().unwrap().flat(),
+        let Some((tree, errors, range)) = incremental_reparse(
+            outline.syntax_tree().flat(),
             at,
             "2 + 3",
             &Text::from(after),
@@ -1283,8 +1286,9 @@ enum Foo {
             Extensions::NONE,
             VerificationEnabled::Disabled,
             Some(Edition::CURRENT),
-        )
-        .unwrap();
+        ) else {
+            panic!("expected incremental reparse of lazy body at {at:?}");
+        };
         assert_eq!(range, TextRange::new(TextSize::new(7), TextSize::new(25)), "f's body");
         let reparsed = Parse::with_outline(
             Tree::new(std::sync::Arc::new(tree)),
@@ -1295,7 +1299,7 @@ enum Foo {
             VerificationEnabled::Disabled,
         );
         let parsed = SourceFile::parse_outline(Text::from(after), Edition::CURRENT);
-        assert_eq!(parsed.tree.as_ref().unwrap().flat().lazies().count(), 2);
+        assert_eq!(parsed.syntax_tree().flat().lazies().count(), 2);
         check_same(&reparsed, &parsed);
     }
 
@@ -1349,10 +1353,10 @@ enum Foo {
         let root = test_utils::repo_root()?;
         let mut files = Vec::new();
         for dir in ["crates/syntax/src", "crates/parser/src"] {
-            collect_rs(&root.join(dir), &mut files);
+            rust_files_under(&root.join(dir), &mut files)?;
         }
         for dir in ["ok", "inline/ok"] {
-            collect_rs(&root.join("crates/parser/test_data/parser").join(dir), &mut files);
+            rust_files_under(&root.join("crates/parser/test_data/parser").join(dir), &mut files)?;
         }
         files.sort();
         assert!(files.len() > 100, "the sources and test data of syntax and parser");
@@ -1369,14 +1373,18 @@ enum Foo {
                 let mut after = text.clone();
                 after.replace_range(Range::<usize>::from(delete), &insert);
                 let check = || {
-                    let reparsed = full.reparse(delete, &insert, Edition::CURRENT).unwrap();
+                    let Ok(reparsed) = full.reparse(delete, &insert, Edition::CURRENT) else {
+                        panic!("full parse rejected random edit");
+                    };
                     let parsed = SourceFile::parse(&after, Edition::CURRENT);
                     assert_eq_text!(
                         &format!("{:#?}", parsed.tree().syntax()),
                         &format!("{:#?}", reparsed.tree().syntax()),
                     );
                     same_hashes(&reparsed, &parsed);
-                    let reparsed = outline.reparse(delete, &insert, Edition::CURRENT).unwrap();
+                    let Ok(reparsed) = outline.reparse(delete, &insert, Edition::CURRENT) else {
+                        panic!("outline rejected random edit");
+                    };
                     let parsed =
                         SourceFile::parse_outline(Text::from(after.as_str()), Edition::CURRENT);
                     check_same(&reparsed, &parsed);
@@ -1396,7 +1404,7 @@ enum Foo {
     fn reparse_to_random_edits() -> std::io::Result<()> {
         let root = test_utils::repo_root()?;
         let mut files = Vec::new();
-        collect_rs(&root.join("crates/syntax/src"), &mut files);
+        rust_files_under(&root.join("crates/syntax/src"), &mut files)?;
         files.sort();
         let mut rng = SplitMix64::new(0x9e37_79b9_7f4a_7c15);
         for file in &files {
@@ -1421,7 +1429,7 @@ enum Foo {
                     );
                     assert_eq!(reparsed.errors(), parsed.errors());
                     same_hashes(&reparsed, &parsed);
-                    assert!(reparsed.tree.as_ref().unwrap().flat().source().ptr_eq(&shared));
+                    assert!(reparsed.syntax_tree().flat().source().ptr_eq(&shared));
                     let reparsed = outline.reparse_to(shared.clone(), Edition::CURRENT);
                     let parsed = SourceFile::parse_outline(shared.clone(), Edition::CURRENT);
                     check_same(&reparsed, &parsed);
@@ -1440,7 +1448,7 @@ enum Foo {
     fn reparse_all_random_edits() -> std::io::Result<()> {
         let root = test_utils::repo_root()?;
         let mut files = Vec::new();
-        collect_rs(&root.join("crates/syntax/src"), &mut files);
+        rust_files_under(&root.join("crates/syntax/src"), &mut files)?;
         files.sort();
         let mut rng = SplitMix64::new(0x6a09_e667_f3bc_c908);
         for file in &files {
@@ -1469,10 +1477,15 @@ enum Foo {
                 }
                 let check = || {
                     for parse in [&full, &outline] {
-                        let at_once = parse.reparse_all(&edits, Edition::CURRENT).unwrap();
+                        let Ok(at_once) = parse.reparse_all(&edits, Edition::CURRENT) else {
+                            panic!("reparse rejected disjoint edits");
+                        };
                         let mut one_by_one = parse.clone();
                         for &(delete, insert) in edits.iter().rev() {
-                            one_by_one = one_by_one.reparse(delete, insert, Edition::CURRENT).unwrap();
+                            let Ok(next) = one_by_one.reparse(delete, insert, Edition::CURRENT) else {
+                                panic!("reparse rejected single edit at {delete:?}");
+                            };
+                            one_by_one = next;
                         }
                         let after = Text::from(after.as_str());
                         let parsed = match parse.is_outline() {
@@ -1481,9 +1494,10 @@ enum Foo {
                         };
                         check_same(&at_once, &parsed);
                         check_same(&at_once, &one_by_one);
-                        let flat =
-                            |it: &Parse<SourceFile>| it.tree.as_ref().unwrap().flat().clone();
-                        assert!(*flat(&at_once) == *flat(&one_by_one), "the same tree");
+                        assert!(
+                            at_once.syntax_tree().flat() == one_by_one.syntax_tree().flat(),
+                            "the same tree"
+                        );
                     }
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).is_err() {
@@ -1505,7 +1519,7 @@ enum Foo {
             SourceFile::parse_outline(old, Edition::CURRENT),
         ] {
             let reparsed = parse.reparse_to(new.clone(), Edition::CURRENT);
-            assert!(reparsed.tree.as_ref().unwrap().flat().source().ptr_eq(&new));
+            assert!(reparsed.syntax_tree().flat().source().ptr_eq(&new));
             check_same(&reparsed, &parse);
         }
     }
@@ -1568,10 +1582,10 @@ enum Foo {
             }
         }
         assert_eq!(edit_between(&format!("{long}a{long}"), &format!("{long}bb{long}")).0, {
-            TextRange::checked_at(TextSize::new(200), TextSize::new(1)).unwrap()
+            TextRange::new(TextSize::new(200), TextSize::new(201))
         });
         assert_eq!(edit_between(&format!("{huge}a{huge}"), &format!("{huge}bb{huge}")).0, {
-            TextRange::checked_at(TextSize::new(9000), TextSize::new(1)).unwrap()
+            TextRange::new(TextSize::new(9000), TextSize::new(9001))
         });
     }
 
@@ -1592,19 +1606,11 @@ enum Foo {
             }
             _ => INSERTS[rng.index(INSERTS.len())].to_owned(),
         };
-        let delete = TextRange::new(start.try_into().unwrap(), end.try_into().unwrap());
+        let (Ok(start), Ok(end)) = (TextSize::try_from(start), TextSize::try_from(end)) else {
+            panic!("random edit exceeds TextSize");
+        };
+        let delete = TextRange::new(start, end);
         (delete, insert)
-    }
-
-    fn collect_rs(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                collect_rs(&path, files);
-            } else if path.extension().is_some_and(|it| it == "rs") {
-                files.push(path);
-            }
-        }
     }
 
     /// A warm edit allocates the trees it makes alone: for a block parsed again, the block's

@@ -59,7 +59,9 @@ fn cloning_a_sourced_prefix_excludes_the_file_suffix() {
     builder.finish_node();
     let tree = Arc::new(builder.finish());
     let copy = Cursor::new_flat_root(Arc::clone(&tree)).clone_subtree();
-    let copied = copy.flat_tree().unwrap();
+    let Some(copied) = copy.flat_tree() else {
+        panic!("cloning the subtree should produce a flat tree");
+    };
     assert_eq!(copied.text(), "é");
     assert_eq!(&**copied, &View::root(&tree).subtree());
 }
@@ -85,8 +87,8 @@ fn empty_siblings_at_a_token_boundary_resolve_by_kind() {
         assert_eq!(range, TextRange::new(2.into(), 2.into()));
         assert_eq!(ptr.try_to_node(&cursor), Some(child.clone()));
         assert_eq!(cursor.descendant_at_range(range, ptr.kind()), Some(child));
-        let found = view.descendant_at_range(range, ptr.kind()).unwrap();
-        assert_eq!((found.text_range(), found.kind()), (range, ptr.kind()));
+        let found = view.descendant_at_range(range, ptr.kind());
+        assert_eq!(found.map(|node| (node.text_range(), node.kind())), Some((range, ptr.kind())));
     }
     assert!(view.descendant_at_range(TextRange::new(2.into(), 2.into()), OPEN).is_none());
 }
@@ -106,7 +108,7 @@ fn deep_debug_keeps_depth_without_quadratic_padding() {
     let shown = format!("{cursor:#?}");
     assert_eq!(shown, format!("{:#?}", View::root(&tree)));
     assert_eq!(shown.lines().count(), 513);
-    assert!(shown.lines().last().unwrap().starts_with("[depth 512] "));
+    assert!(shown.lines().last().is_some_and(|line| line.starts_with("[depth 512] ")));
     assert_eq!(cursor.to_string(), "é");
 }
 
@@ -118,7 +120,10 @@ fn group_text(rng: &mut SplitMix64, depth: u32, out: &mut String) {
             0 if depth < 3 => group_text(rng, depth + 1, out),
             1 => out.push(' '),
             _ => {
-                let len = 1 + u8::try_from(rng.below(4)).unwrap();
+                let Ok(extra) = u8::try_from(rng.below(4)) else {
+                    panic!("a value below four must fit in u8");
+                };
+                let len = 1 + extra;
                 (0..len).for_each(|it| out.push(char::from(b'a' + it)));
             }
         }
@@ -141,7 +146,10 @@ fn build(
             b'[' => {
                 let end = close_of(source, at);
                 if lazy() {
-                    builder.lazy(LAZY, u32::try_from(end - at).unwrap());
+                    let Ok(len) = u32::try_from(end - at) else {
+                        panic!("lazy group length exceeds u32");
+                    };
+                    builder.lazy(LAZY, len);
                     at = end;
                     continue;
                 }
@@ -215,7 +223,9 @@ fn tree(seed: u64) -> Arc<FlatTree> {
         }
     }
     let source = Text::from(text);
-    let mut builder = FlatTreeBuilder::sourced(source.clone()).unwrap();
+    let Ok(mut builder) = FlatTreeBuilder::sourced(source.clone()) else {
+        panic!("generated source exceeds the tree size limit");
+    };
     builder.expand_with(expand, 0);
     builder.start_node(ROOT);
     let mut lazy = || rng.below(3) == 0;
@@ -469,12 +479,12 @@ fn check(tree: &Arc<FlatTree>) {
                         );
                     }
                 }
-                assert_eq!(&v.subtree(), &**c.clone_subtree().flat_tree().unwrap());
+                assert_eq!(Some(&v.subtree()), c.clone_subtree().flat_tree().map(Arc::as_ref));
                 let elided: Vec<View<'_>> = v.children().step_by(2).collect();
                 let elided_cursors: Vec<Cursor> = c.children().step_by(2).collect();
                 assert_eq!(
-                    &v.subtree_without(&elided),
-                    &**c.clone_subtree_without(&elided_cursors).flat_tree().unwrap(),
+                    Some(&v.subtree_without(&elided)),
+                    c.clone_subtree_without(&elided_cursors).flat_tree().map(Arc::as_ref),
                     "{i} subtree without every other child"
                 );
             }
@@ -522,10 +532,12 @@ fn a_walk_with_ranges_gives_each_elements_text_range() {
 
 #[test]
 fn a_lazy_node_is_entered_only_when_walked_into() {
-    let tree = (0u64..)
+    let Some(tree) = (0u64..)
         .map(tree)
         .find(|it| View::root(it).children().any(|it| it.kind() == LAZY))
-        .unwrap();
+    else {
+        panic!("expected a seed with a lazy child");
+    };
     let root = View::root(&tree);
     let lazies: Vec<_> = root.children().filter(|it| it.kind() == LAZY).collect();
     for lazy in &lazies {
@@ -539,7 +551,9 @@ fn a_lazy_node_is_entered_only_when_walked_into() {
     assert!(tree.lazies().all(|it| tree.is_parsed(it)));
     for lazy in lazies {
         assert!(!lazy.is_lazy());
-        let first = lazy.first_child_or_token().unwrap();
+        let Some(first) = lazy.first_child_or_token() else {
+            panic!("expanded lazy group has no opening token");
+        };
         assert_eq!(first.kind(), OPEN);
         assert_eq!(first.parent(), Some(lazy));
         assert_eq!(lazy.id().part, NodeId::FILE);
@@ -560,7 +574,13 @@ fn views_are_small_copy_and_shared_across_threads() {
     let counts: Vec<usize> = std::thread::scope(|scope| {
         let walks: Vec<_> =
             (0..4).map(|_| scope.spawn(move || root.descendants_with_tokens().count())).collect();
-        walks.into_iter().map(|it| it.join().unwrap()).collect()
+        walks
+            .into_iter()
+            .map(|walk| match walk.join() {
+                Ok(count) => count,
+                Err(payload) => std::panic::resume_unwind(payload),
+            })
+            .collect()
     });
     assert!(counts.windows(2).all(|it| it[0] == it[1]));
 }
@@ -610,8 +630,12 @@ fn an_elided_body_of_another_kind_leaves_the_copy_with_one_placeholder_the_same(
         Arc::new(builder.finish())
     }
     let copies = |tree: &Arc<FlatTree>| {
-        let group = View::root(tree).first_child().expect("the item");
-        let body = group.children().next().expect("the body");
+        let Some(group) = View::root(tree).first_child() else {
+            panic!("missing item");
+        };
+        let Some(body) = group.children().next() else {
+            panic!("missing body");
+        };
         (
             Arc::new(group.subtree_without_as(&[body], PLACEHOLDER)),
             Arc::new(group.subtree_without(&[body])),
@@ -621,7 +645,9 @@ fn an_elided_body_of_another_kind_leaves_the_copy_with_one_placeholder_the_same(
     let ((literal_as, literal_own), (binary_as, binary_own)) = (copies(&literal), copies(&binary));
     assert_eq!(literal_as, binary_as, "one placeholder kind: the copies are the same");
     assert_eq!(View::root(&literal_as).to_string(), "k ;");
-    let placeholder = View::root(&literal_as).children().next().expect("the placeholder");
+    let Some(placeholder) = View::root(&literal_as).children().next() else {
+        panic!("missing placeholder");
+    };
     assert_eq!((placeholder.kind(), placeholder.text_range().is_empty()), (PLACEHOLDER, true));
     assert_ne!(literal_own, binary_own, "each node's kind kept: the copies differ by it");
 }

@@ -498,7 +498,8 @@ fn refuse_enum(id: TypeId, name: &'static str) -> ! {
         panic!("{}", join(&[why, name, cannot, "`impl blaze_text::DebugForm for ", short_name(name), " { .. }`"]));
     }
     // `blaze_text::debug_variants!(Name { A, B, C });`
-    let room = count.checked_mul(2).expect("enum too large").checked_add(6).expect("enum too large");
+    let Some(variant_pieces) = count.checked_mul(2) else { panic!("enum too large") };
+    let Some(room) = variant_pieces.checked_add(6) else { panic!("enum too large") };
     let mut pieces = Table::new(room);
     pieces.push(why);
     pieces.push(name);
@@ -574,7 +575,9 @@ struct Table<T> {
 impl<T: Copy + 'static> Table<T> {
     #[rustc_comptime]
     fn new(capacity: usize) -> Self {
-        let bytes = size_of::<T>().checked_mul(capacity).expect("debug table size overflow");
+        let Some(bytes) = size_of::<T>().checked_mul(capacity) else {
+            panic!("debug table size overflow");
+        };
         assert!(bytes != 0 && bytes <= usize::from_ne_bytes(isize::MAX.to_ne_bytes()), "invalid debug table size");
         // SAFETY: the nonempty allocation fits in isize, and T supplies its alignment.
         let at = unsafe { core::intrinsics::const_allocate(bytes, align_of::<T>()).cast::<T>() };
@@ -1163,7 +1166,15 @@ macro_rules! debug_variants {
     };
 }
 
-debug_variants!(core::cmp::Ordering { Less, Equal, Greater });
+impl DebugForm for core::cmp::Ordering {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str(match self {
+            Self::Less => "Less",
+            Self::Equal => "Equal",
+            Self::Greater => "Greater",
+        });
+    }
+}
 
 /// `3..7`, as `{:?}` writes a range.
 impl<T> DebugForm for Range<T> {
@@ -1234,7 +1245,10 @@ fn join(pieces: &[&str]) -> &'static str {
     let mut len = 0usize;
     let mut i = 0;
     while i < pieces.len() {
-        len = len.checked_add(pieces[i].len()).expect("debug message length overflow");
+        let Some(next) = len.checked_add(pieces[i].len()) else {
+            panic!("debug message length overflow");
+        };
+        len = next;
         i += 1;
     }
     if len == 0 {

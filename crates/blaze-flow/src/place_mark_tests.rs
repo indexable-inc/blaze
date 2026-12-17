@@ -9,6 +9,7 @@
 
 use blaze_own::Inline;
 
+use crate::must_ok;
 use crate::flow::{FlowBuilder, PlaceMark, Proj, Span};
 
 const BYTES: usize = 1 << 14;
@@ -43,7 +44,7 @@ fn each_mark_is_its_own_fact() {
     let bb = b.block();
     b.start(bb);
     b.ret(S);
-    let f = b.finish().expect("a well-formed flow");
+    let f = must_ok(b.finish(), "a well-formed flow");
     crate::loans::assert_tiers_equal_for_fixture(&f);
     let (e, d, p, o) = (f.place(elem), f.place(field), f.place(plain), f.place(old));
     assert!(e.of_slice && !e.of_drop_type, "{e:?}");

@@ -30,7 +30,7 @@ fn attr<S: Sink>(p: &mut Parser<'_, S>, inner: bool) {
         p.bump(T![!]);
     }
 
-    if p.expect(T!['[']) {
+    if p.expect_token(T!['[']) {
         meta(p);
         p.unwind_closer(T![']']);
     }
@@ -83,7 +83,7 @@ pub(super) fn cfg_predicate<S: Sink>(p: &mut Parser<'_, S>) {
                 expressions::literal(p);
                 m.complete(p, CFG_ATOM);
             } else {
-                p.expect(T![ident]);
+                p.expect_token(T![ident]);
                 if p.eat(T![=]) {
                     if p.at(T![ident]) {
                         // This is required for completion, that inserts an identifier, to work in cases like
@@ -95,7 +95,7 @@ pub(super) fn cfg_predicate<S: Sink>(p: &mut Parser<'_, S>) {
                     } else {
                         // test cfg_key_value_pred
                         // #![cfg(key = "value")]
-                        p.expect(T![string]);
+                        p.expect_token(T![string]);
                     }
                     m.complete(p, CFG_ATOM);
                 } else if p.at(T!['(']) {
@@ -208,7 +208,7 @@ pub(super) fn meta<S: Sink>(p: &mut Parser<'_, S>) {
         'parse: loop {
             let m = p.start();
             if p.eat(T![unsafe]) {
-                p.expect(T!['(']);
+                p.expect_token(T!['(']);
                 stack.push(m.into_raw());
                 stack.push(META_UNSAFE);
                 continue 'parse;
@@ -221,7 +221,7 @@ pub(super) fn meta<S: Sink>(p: &mut Parser<'_, S>) {
                     p.eat_contextual_kw(T![cfg_attr]);
                     p.bump(T!['(']);
                     cfg_predicate(p);
-                    p.expect(T![,]);
+                    p.expect_token(T![,]);
                     stack.push(m.into_raw());
                     stack.push(META_CFG_ATTR);
                     if !p.at(T![')']) && !p.at(EOF) {

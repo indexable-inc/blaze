@@ -361,7 +361,7 @@ mod tests {
         assert!(BitMatrixView::new(1, 1, &[]).is_err());
         assert!(BitMatrixView::new(1, 1, &[2]).is_err());
         let mut data = [0];
-        let mut matrix = BitMatrixMut::new(1, 1, &mut data).expect("one bit");
+        let mut matrix = crate::must_ok(BitMatrixMut::new(1, 1, &mut data), "one bit");
         assert!(matrix.set(0, 1).is_err());
         assert!(matrix.as_view().row(1).is_err());
         with alloc = test_alloc() {
@@ -373,12 +373,17 @@ mod tests {
 
     fn check_reachability(n: usize, edges: &[(usize, usize)]) {
         let alloc = test_alloc();
-        let mut adj_data = with alloc = alloc { guarded(alloc_bit_matrix(n, n).expect("bounded test graph")) };
-        let mut adj = BitMatrixMut::new(n, n, &mut adj_data).expect("zeroed adjacency");
+        let mut adj_data = with alloc = alloc {
+            guarded(crate::must_ok(alloc_bit_matrix(n, n), "bounded test graph"))
+        };
+        let mut adj = crate::must_ok(BitMatrixMut::new(n, n, &mut adj_data), "zeroed adjacency");
         for &(b, s) in edges {
-            adj.set(b, s).expect("valid graph edge");
+            crate::must_ok(adj.set(b, s), "valid graph edge");
         }
-        let (closure, stats) = with alloc = alloc { reflexive_transitive_closure(adj.as_view()) }.expect("valid test graph");
+        let (closure, stats) = crate::must_ok(
+            with alloc = alloc { reflexive_transitive_closure(adj.as_view()) },
+            "valid test graph",
+        );
         let closure = with alloc = alloc { guarded(closure) };
         assert!(stats.squaring_steps <= squaring_limit(n));
 
@@ -389,9 +394,8 @@ mod tests {
         }
         let (expected, _) = worklist(n, edges, &seeds, &vec![u64::MAX; seeds.len()], words);
         let actual = with alloc = alloc {
-            guarded(apply_closure_to_rows(
-                BitMatrixView::new(n, n, &closure).expect("square closure"), &seeds, words,
-            ).expect("one seed row per vertex"))
+            let view = crate::must_ok(BitMatrixView::new(n, n, &closure), "square closure");
+            guarded(crate::must_ok(apply_closure_to_rows(view, &seeds, words), "one seed row per vertex"))
         };
         assert_eq!(actual.as_slice(), expected.as_slice());
     }
@@ -403,7 +407,10 @@ mod tests {
         let trans = vec![u64::MAX; n];
         let (expected, rounds) = worklist(n, edges, &seeds, &trans, 1);
         let alloc = test_alloc();
-        let (actual, stats) = with alloc = alloc { solve_gen_kill_squaring(n, edges, &seeds, &trans, 1) }.expect("valid test graph");
+        let (actual, stats) = crate::must_ok(
+            with alloc = alloc { solve_gen_kill_squaring(n, edges, &seeds, &trans, 1) },
+            "valid test graph",
+        );
         let actual = with alloc = alloc { guarded(actual) };
         let steps = stats.squaring_steps;
         assert_eq!(actual.as_slice(), expected.as_slice());
@@ -429,7 +436,10 @@ mod tests {
         let words = seeds.len() / n;
         let (expected, _) = worklist(n, edges, seeds, trans, words);
         let alloc = test_alloc();
-        let (result, stats) = with alloc = alloc { solve_gen_kill_squaring(n, edges, seeds, trans, words) }.expect("valid test graph");
+        let (result, stats) = crate::must_ok(
+            with alloc = alloc { solve_gen_kill_squaring(n, edges, seeds, trans, words) },
+            "valid test graph",
+        );
         let result = with alloc = alloc { guarded(result) };
         assert_eq!(result.as_slice(), expected.as_slice());
         assert!(stats.squaring_steps <= squaring_limit(n));

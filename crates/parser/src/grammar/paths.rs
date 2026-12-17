@@ -112,7 +112,7 @@ fn path_segment<S: Sink>(p: &mut Parser<'_, S>, mode: Mode, first: bool) -> Opti
                 p.error("expected a trait");
             }
         }
-        p.expect(T![>]);
+        p.expect_token(T![>]);
         m.complete(p, TYPE_ANCHOR);
         if !p.at(T![::]) {
             p.error("expected `::`");
@@ -189,7 +189,7 @@ pub(crate) fn opt_path_type_args<S: Sink>(p: &mut Parser<'_, S>) {
         // {}
         p.bump(T!['(']);
         p.bump(T![..]);
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         m.complete(p, RETURN_TYPE_SYNTAX);
     } else {
         // test path_fn_trait_args

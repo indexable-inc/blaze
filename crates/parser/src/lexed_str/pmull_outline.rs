@@ -395,7 +395,8 @@ mod tests {
     fn script_headers_are_opaque_to_the_body_scan() {
         for header in ["#!/bin/tool {\n", "---\n# {\n---\n", "#!/bin/tool }\r\n---\r\n# {\r\n---\r\n"] {
             let source = format!("{header}fn a(){{}}");
-            let start = u32::try_from(header.len()).unwrap() + 6;
+            let Ok(len) = u32::try_from(header.len()) else { panic!("header too long") };
+            let start = len + 6;
             assert_eq!(LexedStr::scan_top_level_body_spans(&source), [start..start + 2]);
         }
     }
@@ -416,7 +417,7 @@ mod tests {
                     assert!((0..lexed.len()).any(|i| {
                         lexed.kind(i) == SyntaxKind::STRING && lexed.text(i) == "r\"\\\""
                     }));
-                    let end = u32::try_from(source.len()).unwrap();
+                    let Ok(end) = u32::try_from(source.len()) else { panic!("source too long") };
                     assert_eq!(
                         LexedStr::scan_top_level_body_spans_for(edition, &source),
                         [0..end - 3, end - 2..end],
@@ -432,7 +433,8 @@ mod tests {
         use crate::Edition;
 
         let source = r#"fn a(){ m!(cr#"}"); } fn b(){}"#;
-        let end = u32::try_from(source.find("} fn b").unwrap()).unwrap() + 1;
+        let Some(close) = source.find("} fn b") else { panic!("missing first closing brace") };
+        let Ok(end) = u32::try_from(close + 1) else { panic!("source too long") };
         for edition in [Edition::Edition2015, Edition::Edition2018] {
             assert_eq!(
                 LexedStr::scan_top_level_body_spans_for(edition, source),
@@ -449,7 +451,8 @@ mod tests {
             r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#,
             r##"fn a(){ m!(re#"\"} fn fake"#); } fn b(){}"##,
         ] {
-            let end = u32::try_from(source.find("} fn b").unwrap()).unwrap() + 1;
+            let Some(close) = source.find("} fn b") else { panic!("missing first closing brace") };
+            let Ok(end) = u32::try_from(close + 1) else { panic!("source too long") };
             for edition in [Edition::Edition2018, Edition::Edition2021] {
                 assert_eq!(
                     LexedStr::scan_top_level_body_spans_for(edition, source),
@@ -474,7 +477,7 @@ mod tests {
                 let padding = " ".repeat(pad);
                 let first = format!("fn f(){{let p={padding}{expr};}}");
                 let source = format!("{first} fn g(){{}}");
-                let end = u32::try_from(first.len()).unwrap();
+                let Ok(end) = u32::try_from(first.len()) else { panic!("first item too long") };
                 assert_eq!(
                     LexedStr::scan_top_level_body_spans(&source),
                     [6..end, end + 7..end + 9],

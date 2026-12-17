@@ -74,7 +74,7 @@ fn outline_steps(lexed: &LexedStr<'_>, edition: Edition) -> (u64, usize) {
     let mut steps = 0usize;
     lexed.intersperse_trivia_outline(&output, &mut |step: OutlineStrStep<'_>| {
         steps += 1;
-        write!(hash, "{step:?};").expect("a hash takes every byte");
+        assert_eq!(write!(hash, "{step:?};"), Ok(()), "a hash takes every byte");
     });
     (hash.get(), steps)
 }
@@ -176,7 +176,9 @@ fn a_long_body_is_one_token() {
         buffer[at..at + piece.len()].copy_from_slice(piece.as_bytes());
         at += piece.len();
     }
-    let text = core::str::from_utf8(&buffer[..at]).expect("ASCII");
+    let Ok(text) = core::str::from_utf8(&buffer[..at]) else {
+        panic!("expected ASCII fixture");
+    };
     let whole = LexedStr::new(edition, text);
     let outline = LexedStr::new_outline(edition, text);
     let head = LexedStr::new(edition, HEAD);

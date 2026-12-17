@@ -783,7 +783,14 @@ enum Swapped {
     B = 0,
 }
 
-debug_variants!(Swapped { A, B });
+impl crate::DebugForm for Swapped {
+    fn debug_form(&self, out: &mut dyn Put) {
+        out.put_str(match self {
+            Self::A => "A",
+            Self::B => "B",
+        });
+    }
+}
 
 #[test]
 fn an_enum_with_set_discriminants_is_named_right_or_not_built() {

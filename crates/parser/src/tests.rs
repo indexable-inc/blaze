@@ -45,10 +45,21 @@ impl<D: core::fmt::Debug> Drop for Case<D> {
     }
 }
 
+#[track_caller]
+fn read_fixture(path: &Path) -> String {
+    match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => panic!("reading {}: {error}", path.display()),
+    }
+}
+
 fn infer_edition(file_path: &Path) -> Edition {
-    let file_content = std::fs::read_to_string(file_path).unwrap();
+    let file_content = read_fixture(file_path);
     if let Some(edition) = file_content.strip_prefix("//@ edition: ") {
-        edition[..4].parse().expect("invalid edition directive")
+        let Ok(edition) = edition[..4].parse() else {
+            panic!("invalid edition directive in {}", file_path.display());
+        };
+        edition
     } else {
         Edition::CURRENT
     }
@@ -82,7 +93,7 @@ fn lex(text: &str, edition: Edition) -> String {
         let error = lexed.error(i);
 
         let error = error.map(|err| format!(" error: {err}")).unwrap_or_default();
-        writeln!(res, "{kind:?} {text:?}{error}").unwrap();
+        assert_eq!(writeln!(res, "{kind:?} {text:?}{error}"), Ok(()));
     }
     res
 }
@@ -92,12 +103,19 @@ fn sources() -> Vec<String> {
     let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut out = Vec::new();
     while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => panic!("reading directory {}: {error}", dir.display()),
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => panic!("reading entry in {}: {error}", dir.display()),
+            };
             if path.is_dir() {
                 dirs.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
-                out.push(fs::read_to_string(&path).unwrap());
+                out.push(read_fixture(&path));
             }
         }
     }
@@ -191,12 +209,12 @@ fn parse(entry: TopEntryPoint, text: &str, edition: Edition) -> (String, bool) {
         crate::StrStep::Token { kind, text } => {
             assert!(depth > 0);
             len += text.len();
-            writeln!(buf, "{indent}{kind:?} {text:?}").unwrap();
+            assert_eq!(writeln!(buf, "{indent}{kind:?} {text:?}"), Ok(()));
         }
         crate::StrStep::Enter { kind } => {
             assert!(depth > 0 || len == 0);
             depth += 1;
-            writeln!(buf, "{indent}{kind:?}").unwrap();
+            assert_eq!(writeln!(buf, "{indent}{kind:?}"), Ok(()));
             indent.push_str("  ");
         }
         crate::StrStep::Exit => {
@@ -277,7 +295,10 @@ fn a_break_of_a_labeled_loop_takes_it_as_its_value() {
         has_run(&tree, &["BREAK_EXPR", "BREAK_KW \"break\"", "WHITESPACE \" \"", "LIFETIME"]),
         "the inner `break 'a 42` keeps its label: {tree:#?}"
     );
-    let end = text.find("42; }").unwrap() + "42; }".len();
+    let Some(start) = text.find("42; }") else {
+        panic!("missing labeled loop tail in {text}");
+    };
+    let end = start + "42; }".len();
     assert_eq!(errors, [format!("error {end}: {LABELED_LOOP_IN_BREAK}")]);
 }
 
@@ -289,7 +310,10 @@ fn every_labeled_value_of_a_break_is_parenthesized() {
         for value in ["'a: loop {}", "'a: while x {}", "'a: for x in y {}", "'a: {}"] {
             let text = format!("fn f() {{ loop {{ break {value}; }} }}");
             let (tree, errors) = parse_lines(&text, edition);
-            let end = text.find(value).unwrap() + value.len();
+            let Some(start) = text.find(value) else {
+                panic!("missing {value} in {text}");
+            };
+            let end = start + value.len();
             assert_eq!(errors, [format!("error {end}: {LABELED_LOOP_IN_BREAK}")], "{value}");
             assert!(!tree.iter().any(|it| it == "ERROR"), "{value}: {tree:#?}");
         }
@@ -345,12 +369,15 @@ impl TestCase {
         let read_dir = fs::read_dir(&dir)
             .unwrap_or_else(|err| panic!("can't `read_dir` {}: {err}", dir.display()));
         for file in read_dir {
-            let file = file.unwrap();
+            let file = match file {
+                Ok(file) => file,
+                Err(error) => panic!("reading entry in {}: {error}", dir.display()),
+            };
             let path = file.path();
             if path.extension().unwrap_or_default() == "rs" {
                 let rs = path;
                 let rast = rs.with_extension("rast");
-                let text = fs::read_to_string(&rs).unwrap();
+                let text = read_fixture(&rs);
                 res.push(TestCase { rs, rast, text });
             }
         }
@@ -372,7 +399,7 @@ fn run_and_expect_errors(path: &str) {
 #[track_caller]
 fn run_and_expect_no_errors_with_edition(path: &str, edition: Edition) {
     let path = PathBuf::from(path);
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = read_fixture(&path);
     let (actual, errors) = parse(TopEntryPoint::SourceFile, &text, edition);
     assert!(!errors, "errors in an OK file {}:\n{actual}", path.display());
     let mut p = PathBuf::from("..");
@@ -384,7 +411,7 @@ fn run_and_expect_no_errors_with_edition(path: &str, edition: Edition) {
 #[track_caller]
 fn run_and_expect_errors_with_edition(path: &str, edition: Edition) {
     let path = PathBuf::from(path);
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = read_fixture(&path);
     let (actual, errors) = parse(TopEntryPoint::SourceFile, &text, edition);
     assert!(errors, "no errors in an ERR file {}:\n{actual}", path.display());
     let mut p = PathBuf::from("..");
@@ -611,7 +638,11 @@ mod termination {
             })
         };
         match wait.recv_timeout(DEADLINE) {
-            Ok(()) => worker.join().unwrap(),
+            Ok(()) => {
+                if let Err(panic) = worker.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
             Err(blaze_core::chan::RecvTimeoutError::Disconnected) => match worker.join() {
                 Ok(()) => unreachable!("the runs end by sending"),
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -794,14 +825,14 @@ fn ref_binding_consumes_at_most_one_mut() {
 /// Long `else if` chains and deeply nested macro token trees parse iteratively in O(1) call
 /// stack without hitting the recursion depth limit or overflowing a 2 MiB thread stack.
 #[test]
-fn deep_iterative_constructs_parse_without_errors() {
-    std::thread::Builder::new()
+fn deep_iterative_constructs_parse_without_errors() -> std::io::Result<()> {
+    let worker = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             // 5,204-arm `else if` chain (matches rustc's stress test).
             let mut else_if = String::from("fn f(x: u32) -> u32 {\n    if x == 0 { 0 }");
             for i in 1..5_204 {
-                writeln!(else_if, " else if x == {i} {{ {i} }}").unwrap();
+                assert_eq!(writeln!(else_if, " else if x == {i} {{ {i} }}"), Ok(()));
             }
             else_if.push_str(" else { 0 }\n}\n");
             let errors = parse_errors_only(TopEntryPoint::SourceFile, &else_if);
@@ -823,17 +854,18 @@ fn deep_iterative_constructs_parse_without_errors() {
                 "deep token tree had errors: {:?}",
                 &errors[..errors.len().min(5)]
             );
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+        })?;
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
 }
 
 /// Hostile deeply nested syntax in every recursive grammar family stops cleanly at the parser's
 /// recursion limit with `"recursion limit exceeded"` instead of overflowing a 2 MiB stack.
 #[test]
-fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
-    std::thread::Builder::new()
+fn hostile_deep_nesting_hits_recursion_limit_cleanly() -> std::io::Result<()> {
+    let worker = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let binders = format!("{}Copy{}", "for<U: ".repeat(600), "> ".repeat(600));
@@ -882,8 +914,9 @@ fn hostile_deep_nesting_hits_recursion_limit_cleanly() {
                     "{name}: expected recursion limit error, got {errors:?}"
                 );
             }
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+        })?;
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+    Ok(())
 }

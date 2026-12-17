@@ -2446,22 +2446,23 @@ mod tests {
         b.start(exit);
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed cyclic flow");
-        let (squared, closures) = with alloc = alloc { super::build_candidate_witness_counted(&flow, &[], 4) }
-            .expect("squaring witness");
+        let flow = crate::must_ok(b.finish(), "well-formed cyclic flow");
+        let (squared, closures) = crate::must_ok(
+            with alloc = alloc { super::build_candidate_witness_counted(&flow, &[], 4) },
+            "squaring witness",
+        );
         assert!(closures > 0, "certificate subset closure must run");
-        let (reference, reference_closures) = with alloc = alloc {
+        let (reference, reference_closures) = crate::must_ok(with alloc = alloc {
             super::build_candidate_witness_counted(&flow, &[], usize::MAX)
-        }
-        .expect("worklist witness");
+        }, "worklist witness");
         assert_eq!(reference_closures, 0);
         assert_eq!(squared.origin_loans_at_point[..], reference.origin_loans_at_point[..]);
         assert_eq!(squared.live_loans_at_point[..], reference.live_loans_at_point[..]);
         assert_eq!(squared.active_loans_at_point[..], reference.active_loans_at_point[..]);
         assert!(squared.is_loan_live(use_stmt, loan));
         assert!(!squared.is_loan_live(after_kill, loan));
-        let proof = verify_safety_witness(&flow, &squared).expect("cyclic witness verifies");
-        let checked = crate::check(&flow, alloc).expect("cyclic flow checks");
+        let proof = crate::must_ok(verify_safety_witness(&flow, &squared), "cyclic witness verifies");
+        let checked = crate::must_ok(crate::check(&flow, alloc), "cyclic flow checks");
         assert!(checked.moves.is_empty());
         assert!(checked.borrows.is_empty());
         assert_eq!(checked.proof.and_then(crate::Checked::tcb_proof), Some(proof));
@@ -2516,14 +2517,14 @@ mod tests {
         b.assign(Place(0), Operand::Copy(Place(2)), S); // x init on both arms
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
-        let (witness, proof) = with alloc = alloc { certify_flow(&flow) }.expect("safe flow must certify");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
+        let (witness, proof) = crate::must_ok(with alloc = alloc { certify_flow(&flow) }, "safe flow must certify");
         assert!(proof.points_checked() > 0);
         assert!(proof.edges_checked() > 0);
         assert!(proof.loans_checked() > 0);
         assert_ne!(proof.witness_hash(), 0);
         // Re-verifying the emitted witness deterministically produces the exact same proof.
-        let proof2 = verify_safety_witness(&flow, &witness).expect("re-verification succeeds");
+        let proof2 = crate::must_ok(verify_safety_witness(&flow, &witness), "re-verification succeeds");
         assert_eq!(proof, proof2);
     }
 
@@ -2558,13 +2559,13 @@ mod tests {
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
-        let (mut witness, _proof) = with alloc = alloc { certify_flow(&flow) }.expect("valid flow certifies");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
+        let (mut witness, _proof) = crate::must_ok(with alloc = alloc { certify_flow(&flow) }, "valid flow certifies");
         assert!(witness.is_loan_live(use_m, loan));
 
         // Plant bug: silently drop the live `&mut` loan at the branch target `use_m`.
         witness.set_loan_live(use_m, loan, false);
-        let err = verify_safety_witness(&flow, &witness).expect_err("dropped loan must be rejected");
+        let err = crate::must_err(verify_safety_witness(&flow, &witness), "dropped loan must be rejected");
         assert_eq!(
             err,
             FlowCertError::EdgeNotPreserved {
@@ -2593,17 +2594,20 @@ mod tests {
         b.assign(Place(0), Operand::Copy(r_deref), S); // uses *r!
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
         assert_eq!(with alloc = alloc { emit_safety_witness(&flow) }.err(), Some(EmitWitnessError::UnsafeFlow));
 
         // Craft a witness with valid edge invariants -> TCB catches LoanConflict at `bad_write`.
-        let mut witness = with alloc = alloc { build_candidate_witness(&flow, &[]) }.expect("candidate builds");
-        let err = verify_safety_witness(&flow, &witness).expect_err("write while borrowed fails");
+        let mut witness = crate::must_ok(
+            with alloc = alloc { build_candidate_witness(&flow, &[]) },
+            "candidate builds",
+        );
+        let err = crate::must_err(verify_safety_witness(&flow, &witness), "write while borrowed fails");
         assert_eq!(err, FlowCertError::LoanConflict { point: bad_write.0, loan: loan.0 });
 
         // Trying to lie by clearing the live loan at `bad_write` fails EdgeNotPreserved instead.
         witness.set_loan_live(bad_write, loan, false);
-        let err_lie = verify_safety_witness(&flow, &witness).expect_err("lying witness rejected");
+        let err_lie = crate::must_err(verify_safety_witness(&flow, &witness), "lying witness rejected");
         assert!(matches!(err_lie, FlowCertError::EdgeNotPreserved { kind: "live_loans", .. }));
     }
 
@@ -2621,16 +2625,19 @@ mod tests {
         let bad_read = b.assign(Place(0), Operand::Copy(Place(1)), S);
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
         assert_eq!(with alloc = alloc { emit_safety_witness(&flow) }.err(), Some(EmitWitnessError::UnsafeFlow));
 
-        let mut witness = with alloc = alloc { build_candidate_witness(&flow, &[]) }.expect("candidate builds");
-        let err = verify_safety_witness(&flow, &witness).expect_err("use after move fails");
+        let mut witness = crate::must_ok(
+            with alloc = alloc { build_candidate_witness(&flow, &[]) },
+            "candidate builds",
+        );
+        let err = crate::must_err(verify_safety_witness(&flow, &witness), "use after move fails");
         assert_eq!(err, FlowCertError::UseAfterMoveOrUninit { point: bad_read.0, local: 1 });
 
         // Trying to lie by clearing uninit bit fails EdgeNotPreserved.
         witness.set_uninit(bad_read, Local(1), false);
-        let err_lie = verify_safety_witness(&flow, &witness).expect_err("lying witness rejected");
+        let err_lie = crate::must_err(verify_safety_witness(&flow, &witness), "lying witness rejected");
         assert!(matches!(err_lie, FlowCertError::EdgeNotPreserved { kind: "uninit", .. }));
     }
 
@@ -2656,22 +2663,27 @@ mod tests {
         let leak_assign = b.assign(Place(0), Operand::Const, S);
         let leak_ret = b.ret(S); // leaks linear _1!
 
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
         let linear = [Local(1)];
         assert_eq!(
             with alloc = alloc { emit_safety_witness_with_linear(&flow, &linear) }.err(),
             Some(EmitWitnessError::UnsafeFlow)
         );
 
-        let mut witness = with alloc = alloc { build_candidate_witness(&flow, &linear) }.expect("candidate builds");
-        let err = verify_safety_witness_with_linear(&flow, &linear, &witness)
-            .expect_err("linear leak on early return must fail");
+        let mut witness = crate::must_ok(
+            with alloc = alloc { build_candidate_witness(&flow, &linear) },
+            "candidate builds",
+        );
+        let err = crate::must_err(
+            verify_safety_witness_with_linear(&flow, &linear, &witness),
+            "linear leak on early return must fail",
+        );
         assert_eq!(err, FlowCertError::LinearLeakAtExit { point: leak_ret.0, local: 1 });
 
         // Lying by clearing `linear_live` on the leak arm fails EdgeNotPreserved.
         witness.set_linear_live(leak_assign, Local(1), false);
         witness.set_linear_live(leak_ret, Local(1), false);
-        let err_lie = verify_safety_witness(&flow, &witness).expect_err("lying witness rejected");
+        let err_lie = crate::must_err(verify_safety_witness(&flow, &witness), "lying witness rejected");
         assert_eq!(
             err_lie,
             FlowCertError::EdgeNotPreserved {
@@ -2694,9 +2706,11 @@ mod tests {
         b2.start(c2);
         b2.call(&[Operand::Move(Place(1))], Place(0), S);
         b2.ret(S);
-        let safe_flow = b2.finish().expect("well-formed flow");
-        let (_w, proof) =
-            with alloc = alloc { certify_flow_with_linear(&safe_flow, &linear) }.expect("consumed on all paths");
+        let safe_flow = crate::must_ok(b2.finish(), "well-formed flow");
+        let (_w, proof) = crate::must_ok(
+            with alloc = alloc { certify_flow_with_linear(&safe_flow, &linear) },
+            "consumed on all paths",
+        );
         assert!(proof.points_checked() > 0);
     }
 
@@ -2715,8 +2729,8 @@ mod tests {
             let op = if by_move { Operand::Move(field) } else { Operand::Copy(field) };
             let at = b.assign(Place(0), op, S);
             b.ret(S);
-            let flow = b.finish().expect("well-formed union field access");
-            let record = crate::check(&flow, alloc).expect("bounded flow");
+            let flow = crate::must_ok(b.finish(), "well-formed union field access");
+            let record = crate::must_ok(crate::check(&flow, alloc), "bounded flow");
             let certificate = with alloc = alloc { certify_flow(&flow) };
             if mark == PlaceMark::DropField && by_move {
                 assert!(record.proof.is_none());
@@ -2756,13 +2770,15 @@ mod tests {
         b.assign(Place(0), Operand::Const, S);
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
         let bad_borrow_stmt = flow.loan(loan).at.0;
         assert_eq!(with alloc = alloc { emit_safety_witness(&flow) }.err(), Some(EmitWitnessError::UnsafeFlow));
 
-        let witness = with alloc = alloc { build_candidate_witness(&flow, &[]) }.expect("candidate builds");
-        let err = verify_safety_witness(&flow, &witness)
-            .expect_err("ConstantIndex move + Index borrow must be rejected by TCB");
+        let witness = crate::must_ok(with alloc = alloc { build_candidate_witness(&flow, &[]) }, "candidate builds");
+        let err = crate::must_err(
+            verify_safety_witness(&flow, &witness),
+            "ConstantIndex move + Index borrow must be rejected by TCB",
+        );
         assert_eq!(
             err,
             FlowCertError::UseAfterMoveOrUninit {
@@ -2820,8 +2836,11 @@ mod tests {
         b.start(end);
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
-        let (_witness, proof) = with alloc = alloc { certify_flow(&flow) }.expect("Polonius case #3 certifies");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
+        let (_witness, proof) = crate::must_ok(
+            with alloc = alloc { certify_flow(&flow) },
+            "Polonius case #3 certifies",
+        );
         assert!(proof.points_checked() > 0);
         assert!(proof.edges_checked() > 0);
         assert!(proof.loans_checked() > 0);
@@ -2852,15 +2871,18 @@ mod tests {
         let use_stmt = b.assign(Place(0), Operand::Copy(r3_deref), S);
         b.ret(S);
 
-        let flow = b.finish().expect("well-formed flow");
-        let (mut witness, _proof) = with alloc = alloc { certify_flow(&flow) }.expect("valid bridge certifies");
+        let flow = crate::must_ok(b.finish(), "well-formed flow");
+        let (mut witness, _proof) = crate::must_ok(
+            with alloc = alloc { certify_flow(&flow) },
+            "valid bridge certifies",
+        );
         assert!(witness.is_origin_loan(use_stmt, o1, loan));
 
         // Corrupt `origin_loans_at_point[use_stmt, o1]` to clear `loan`: TCB must catch it!
         let lw = witness.loan_words();
         let row = use_stmt.index() * witness.num_origins + o1.index();
         witness.origin_loans_at_point[row * lw] &= !(1u64 << (loan.index() % 64));
-        let err = verify_safety_witness(&flow, &witness).expect_err("corrupted origin_loans must fail");
+        let err = crate::must_err(verify_safety_witness(&flow, &witness), "corrupted origin_loans must fail");
         assert_eq!(
             err,
             FlowCertError::EdgeNotPreserved {

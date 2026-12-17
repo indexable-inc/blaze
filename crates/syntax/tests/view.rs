@@ -27,7 +27,12 @@ static ALLOC: blaze_alloc_count::Counting = blaze_alloc_count::Counting;
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("reading {dir:?}: {e}"));
-    let mut entries: Vec<_> = entries.map(|it| it.expect("a directory entry").path()).collect();
+    let mut entries: Vec<_> = entries
+        .map(|it| match it {
+            Ok(entry) => entry.path(),
+            Err(e) => panic!("reading an entry in {dir:?}: {e}"),
+        })
+        .collect();
     entries.sort();
     for path in entries {
         if path.is_dir() {
@@ -40,7 +45,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Every parser fixture, and the sources of `syntax`, `parser` and `blaze-zir`.
 fn corpus() -> Vec<(PathBuf, String)> {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let Some(crates) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
+        panic!("syntax crate has no parent directory");
+    };
     let mut paths = Vec::new();
     for dir in ["parser/test_data", "syntax/src", "parser/src", "blaze-zir/src"] {
         rust_files(&crates.join(dir), &mut paths);
@@ -261,8 +268,12 @@ fn views_match_handles_for_record_and_union_types() {
         check(Path::new("record_and_union.rs"), &parse);
         assert!(parse.errors_with_bodies().is_empty());
         let root = parse.root();
-        let record = root.descendants().find_map(view::RecordType::cast).expect("record type");
-        let union = root.descendants().find_map(view::UnionType::cast).expect("union type");
+        let Some(record) = root.descendants().find_map(view::RecordType::cast) else {
+            panic!("missing record type");
+        };
+        let Some(union) = root.descendants().find_map(view::UnionType::cast) else {
+            panic!("missing union type");
+        };
         assert!(record.record_field_list().is_some());
         assert_eq!(union.types().count(), 2);
     }

@@ -10,13 +10,14 @@
 use std::format;
 use std::string::String;
 
+use crate::must_ok;
 use crate::flow::{Block, BorrowKind, Flow, FlowBuilder, Local, Operand, Place, Span, Stmt, StmtKind};
 use crate::suspend::{SavedPlant, saved, saved_planted};
 
 const S: Span = Span { lo: 0, hi: 0 };
 
 fn finish(b: FlowBuilder<blaze_own::Alloc<'static>>) -> Flow<blaze_own::Alloc<'static>> {
-    let flow = b.finish().expect("a well-formed suspend fixture");
+    let flow = must_ok(b.finish(), "a well-formed suspend fixture");
     crate::loans::assert_tiers_equal_for_fixture(&flow);
     flow
 }
@@ -82,7 +83,7 @@ fn activation_after_resume_keeps_the_reservation_until_storage_dead() {
     b.stmt(StmtKind::StorageDead(Local(2)), S);
     b.ret(S);
     let flow = finish(b);
-    let got = saved(&flow, crate::test_alloc()).expect("saved reservation");
+    let got = must_ok(saved(&flow, crate::test_alloc()), "saved reservation");
     assert!(got.is_saved(Local(1)));
     assert!(got.is_saved(Local(2)));
 }
@@ -266,7 +267,7 @@ fn unreachable_storage_and_borrows_do_not_change_a_reachable_suspend() {
     b.start(cancel);
     b.ret(S);
     let flow = finish(b);
-    let got = saved(&flow, crate::test_alloc()).expect("reachable suspend");
+    let got = must_ok(saved(&flow, crate::test_alloc()), "reachable suspend");
     assert!(got.is_saved(Local(1)), "the reachable lifetime starts at entry");
     assert!(!got.is_saved(Local(2)), "only a dead predecessor borrows _2");
 }
@@ -285,7 +286,7 @@ fn disconnected_suspend_counts_but_saves_no_locals() {
     b.assign(Place(0), Operand::Copy(Place(1)), S);
     b.ret(S);
     let flow = finish(b);
-    let got = saved(&flow, crate::test_alloc()).expect("disconnected suspend");
+    let got = must_ok(saved(&flow, crate::test_alloc()), "disconnected suspend");
     assert_eq!(got.suspends, 1);
     assert!(!got.is_saved(Local(1)));
 }
@@ -336,7 +337,7 @@ fn saved_plan_disjoint_suspends_have_no_storage_conflict() {
     b.ret(S);
 
     let flow = finish(b);
-    let plan = crate::suspend::saved_plan(&flow, crate::test_alloc()).expect("saved_plan");
+    let plan = must_ok(crate::suspend::saved_plan(&flow, crate::test_alloc()), "saved_plan");
     assert_eq!(plan.locals.as_slice(), &[Local(1), Local(2), Local(3)]);
     let conflicts = |i: usize, j: usize| plan.conflicts[i] & (1u64 << j) != 0;
     assert!(!conflicts(0, 1) && !conflicts(1, 0), "_1 and _2 are storage-disjoint and must not conflict");

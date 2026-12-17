@@ -740,12 +740,29 @@ mod tests {
     /// `tree` written at byte `skew` (0 or 8) of fresh bytes.
     fn stored(tree: &FlatTree, skew: usize) -> (Bytes, usize) {
         let mut out = vec![0u8; skew];
-        let at = tree.write_image(&mut out).unwrap().start;
+        let at = match tree.write_image(&mut out) {
+            Ok(record) => record.start,
+            Err(error) => panic!("could not write tree image: {error}"),
+        };
         (Bytes::from(Arc::<[u8]>::from(out)), at)
     }
 
     fn read(tree: &FlatTree, bytes: &Bytes, at: usize) -> Result<FlatTree, ImageError> {
         FlatTree::from_image(bytes, at, tree.source.clone(), flat::expand)
+    }
+
+    fn rejection(tree: &FlatTree, bytes: &Bytes, at: usize) -> &'static str {
+        let Err(error) = read(tree, bytes, at) else {
+            panic!("accepted a malformed tree record at byte {at}");
+        };
+        error.what
+    }
+
+    fn image_word(bytes: &[u8], at: usize) -> u32 {
+        let Some(word) = super::u32_at(bytes, at) else {
+            panic!("missing image word at byte {at}");
+        };
+        word
     }
 
     /// A tree read in place is the tree written: every column, the kept hashes made before it
@@ -827,11 +844,14 @@ mod tests {
             let tree = flat::build_flat(&flat::big_shape(seed), true);
             let (bytes, at) = stored(&tree, 0);
             let (read, used) = blaze_alloc_count::measure(|| read(&tree, &bytes, at));
-            let read = read.expect("a tree");
+            let read = match read {
+                Ok(tree) => tree,
+                Err(error) => panic!("failed to read seed {seed}: {error}"),
+            };
             // The stored bytes' owner; the block (for the kept hashes) is `Kept`.
             assert_eq!(used.allocations, 1, "seed {seed}: {} bytes", used.bytes);
             let budget = 64 + read.kept.elements.len() * 16;
-            assert!(usize::try_from(used.bytes).unwrap() < budget, "seed {seed}");
+            assert!(usize::try_from(used.bytes).is_ok_and(|n| n < budget), "seed {seed}");
         }
     }
 
@@ -841,10 +861,13 @@ mod tests {
     fn bytes_that_are_not_a_tree_are_refused() {
         let tree = flat::build_flat(&flat::random_shape(7), true);
         let mut out = Vec::new();
-        let record = tree.write_image(&mut out).unwrap();
+        let record = match tree.write_image(&mut out) {
+            Ok(record) => record,
+            Err(error) => panic!("could not write tree image: {error}"),
+        };
         let refused = |bytes: Vec<u8>, at: usize| {
             let bytes = Bytes::from(Arc::<[u8]>::from(bytes));
-            read(&tree, &bytes, at).expect_err("refused").what
+            rejection(&tree, &bytes, at)
         };
         assert_eq!(refused(out[..HEAD * 4 - 1].to_vec(), 0), "a record past the end of its bytes");
         assert_eq!(refused(out.clone(), usize::MAX), "a record past the end of its bytes");
@@ -881,11 +904,11 @@ mod tests {
             (super::Column::Kinds, 6, "invalid extended kind padding"),
         ] {
             let entry = start + 4 * (super::FIXED + 2 * column.index());
-            let offset = super::wide(super::u32_at(&bytes, entry).unwrap());
+            let offset = super::wide(image_word(&bytes, entry));
             let mut damaged = bytes.to_vec();
             damaged[start + offset + padding] = 1;
             let damaged = Bytes::from(Arc::<[u8]>::from(damaged));
-            assert_eq!(read(&tree, &damaged, start).unwrap_err().what, reason);
+            assert_eq!(rejection(&tree, &damaged, start), reason);
         }
     }
 
@@ -902,13 +925,13 @@ mod tests {
         let tree = builder.finish();
         let (bytes, start) = stored(&tree, 0);
         let column = |col: super::Column| {
-            super::wide(super::u32_at(&bytes, 4 * (super::FIXED + 2 * col.index())).unwrap())
+            super::wide(image_word(&bytes, 4 * (super::FIXED + 2 * col.index())))
         };
         let refused = |at: usize, value: u32| {
             let mut out = bytes.to_vec();
             out[at..at + 4].copy_from_slice(&value.to_le_bytes());
             let damaged = Bytes::from(Arc::<[u8]>::from(out));
-            read(&tree, &damaged, start).expect_err("invalid packed element").what
+            rejection(&tree, &damaged, start)
         };
         // The second node points to itself instead of the root.
         assert_eq!(
@@ -920,7 +943,7 @@ mod tests {
             "invalid bit column rank or padding"
         );
         let token = column(super::Column::Words) + 8;
-        let split = super::u32_at(&bytes, token).unwrap() - (1 << super::VALUE);
+        let split = image_word(&bytes, token) - (1 << super::VALUE);
         assert_eq!(refused(token, split), "leaf ends outside a source character boundary");
     }
 
@@ -935,23 +958,23 @@ mod tests {
             let _ = tree.part(at);
             let (bytes, start) = stored(&tree, 0);
             let mut out = bytes.to_vec();
-            let word = |out: &[u8], at: usize| super::wide(super::u32_at(out, at).unwrap());
+            let word = |out: &[u8], at: usize| super::wide(image_word(out, at));
             let rows = word(&out, 4 * (super::FIXED + 2 * super::Column::Parts.index()));
             let tree_at = word(&out, rows + 4);
             let mut nested = out.clone();
             nested[tree_at + 12..tree_at + 16].copy_from_slice(&1u32.to_le_bytes());
             let nested = Bytes::from(Arc::<[u8]>::from(nested));
             assert_eq!(
-                read(&tree, &nested, start).expect_err("nested lazy tree").what,
+                rejection(&tree, &nested, start),
                 "a parsed part cannot have lazy nodes"
             );
             // The part's root's first mark: its start, moved one byte on.
             let marks = tree_at + 4 * (super::FIXED + 2 * super::Column::Marks.index());
             let marks = tree_at + word(&out, marks);
-            let mark = super::u32_at(&out, marks).unwrap();
+            let mark = image_word(&out, marks);
             out[marks..marks + 4].copy_from_slice(&(mark + 1).to_le_bytes());
             let bytes = Bytes::from(Arc::<[u8]>::from(out));
-            let what = read(&tree, &bytes, start).expect_err("refused").what;
+            let what = rejection(&tree, &bytes, start);
             assert_eq!(what, "a part that is not its lazy node over its text", "seed {seed}");
             return;
         }

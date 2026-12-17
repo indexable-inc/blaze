@@ -159,7 +159,8 @@ impl Column {
 fn column_distance_includes_the_root_field_offset() {
     let column = Column { at: 64, len: 1 };
     let root = 64 + (1u64 << 31) - 8;
-    assert_eq!(column.try_slice::<u8>(root, 8).unwrap().offset, i32::MIN);
+    let Ok(slice) = column.try_slice::<u8>(root, 8) else { panic!("i32::MIN should fit") };
+    assert_eq!(slice.offset, i32::MIN);
     assert!(column.try_slice::<u8>(root, 9).is_err());
 }
 
@@ -237,7 +238,10 @@ pub(crate) fn text_in(strings: &str, text: Text) -> Option<&str> {
 
 /// The text `text` names in `strings`, which the view's `read` checked with [`check_text`].
 pub(crate) fn text_of(strings: &str, text: Text) -> &str {
-    text_in(strings, text).expect("every name of a record is checked when its view is read")
+    let Some(name) = text_in(strings, text) else {
+        panic!("every name of a record is checked when its view is read");
+    };
+    name
 }
 
 /// [`text_in`], refused as a [`FormatError`] naming the row it is in.

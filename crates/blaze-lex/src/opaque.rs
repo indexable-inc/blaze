@@ -167,7 +167,9 @@ mod tests {
             (guarded, false, guarded.len()),
             (guarded, true, guarded.len() - 2),
         ] {
-            let literal = scan(text, regex, token_len).unwrap();
+            let Some(literal) = scan(text, regex, token_len) else {
+                panic!("expected a literal in {text:?} with regex={regex}");
+            };
             assert_eq!(literal.error, None);
             assert_eq!(literal.len, end);
         }
@@ -177,7 +179,9 @@ mod tests {
     fn interpolation_rejects_invalid_cursor_progress() {
         let text = "f\"{é}\"";
         for len in [0, 1, usize::MAX] {
-            let literal = scan(text, true, |_| len).unwrap();
+            let Some(literal) = scan(text, true, |_| len) else {
+                panic!("expected an interpolated literal for token length {len}");
+            };
             assert_eq!(literal.error, Some(Error::NoProgress));
             assert_eq!(literal.len, text.len());
         }
@@ -190,8 +194,12 @@ mod tests {
             frame.copy_from_slice(b"f\"{");
         }
         bytes[MAX_STRINGS * 3..].copy_from_slice(b"f\"");
-        let text = core::str::from_utf8(&bytes).unwrap();
-        let literal = scan(text, true, |_| unreachable!()).unwrap();
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            panic!("nested string fixture must be ASCII");
+        };
+        let Some(literal) = scan(text, true, |_| unreachable!()) else {
+            panic!("expected a nested interpolated literal");
+        };
         assert_eq!(literal.error, Some(Error::DepthLimit));
         assert_eq!(literal.len, text.len());
     }

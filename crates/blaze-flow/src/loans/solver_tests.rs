@@ -3,6 +3,7 @@
 
 use blaze_own::{Inline, cap};
 
+use crate::{must_err, must_ok, must_some};
 use crate::flow::{BorrowKind, Bound, Flow, FlowBuilder, Loan, Local, Operand, Place, Point, Proj, Span, Stmt, StmtKind};
 use crate::record::Plant;
 
@@ -38,15 +39,15 @@ fn disconnected_predecessor_cannot_lend_or_relate_origins_at_a_live_join() {
     b.subset(bridge, z);
     b.ret(SPAN);
 
-    let flow = b.finish().expect("terminated join");
-    let f = facts(&flow, alloc).expect("join facts");
+    let flow = must_ok(b.finish(), "terminated join");
+    let f = must_ok(facts(&flow, alloc), "join facts");
     assert!(f.is_live(&flow, Point::start(write), bridge));
     let mut queries = LocalBorrowQueries::new(&flow, alloc);
     assert_eq!(queries.local_borrow_state(&f, write, Local(1)), LocalBorrowState::Unborrowed);
     // The reachable loan of _2 would be live only via the disconnected subset.
     assert_eq!(queries.local_borrow_state(&f, write, Local(2)), LocalBorrowState::Unborrowed);
     // A leaked loan reports an invalidation. A leaked subset proves a spurious a -> z.
-    assert!(tier_two(&flow, &f, Plant::None, alloc).expect("join analysis").is_empty());
+    assert!(must_ok(tier_two(&flow, &f, Plant::None, alloc), "join analysis").is_empty());
 }
 
 #[test]
@@ -65,12 +66,12 @@ fn issue_start_sees_the_previous_iteration_only_on_a_back_edge() {
         } else {
             b.ret(SPAN);
         }
-        let flow = b.finish().expect("terminated entry");
-        let f = facts(&flow, alloc).expect("entry facts");
+        let flow = must_ok(b.finish(), "terminated entry");
+        let f = must_ok(facts(&flow, alloc), "entry facts");
         let mut queries = LocalBorrowQueries::new(&flow, alloc);
         let state = queries.local_borrow_state(&f, flow.loan(loan).at, Local(1));
         assert_eq!(state, if loops { LocalBorrowState::MutablyBorrowed } else { LocalBorrowState::Unborrowed });
-        assert_eq!(tier_two(&flow, &f, Plant::None, alloc).expect("loan analysis").is_empty(), !loops);
+        assert_eq!(must_ok(tier_two(&flow, &f, Plant::None, alloc), "loan analysis").is_empty(), !loops);
     }
 }
 
@@ -97,13 +98,13 @@ fn storage_live_invalidates_a_loan_carried_across_the_back_edge() {
         b.assign(Place(2), Operand::Const, SPAN);
         let loan = b.borrow(Place(1), BorrowKind::Shared, Place(2), held, SPAN);
         b.goto(head, SPAN);
-        let flow = b.finish().expect("loop with fresh storage");
-        let record = crate::check(&flow, alloc).expect("borrow analysis");
+        let flow = must_ok(b.finish(), "loop with fresh storage");
+        let record = must_ok(crate::check(&flow, alloc), "borrow analysis");
         assert!(record.moves.is_empty());
         let cert = with alloc = alloc { certify_flow(&flow) };
         let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
         if use_after {
-            assert!(matches!(ub.expect("old reference used").kind,
+            assert!(matches!(must_some(ub, "old reference used").kind,
                 UbKind::WriteWhileBorrowed { stmt, local: Local(2), .. } if stmt == reset));
             assert_eq!(record.borrows.as_slice(), &[BorrowFinding::Invalidated {
                 at: Point::start(reset), loan, span: SPAN, returned: false,
@@ -133,7 +134,7 @@ fn logging_body(n: u32) -> Flow<blaze_own::Alloc<'static>> {
         builder.call(&[Operand::Copy(Place(tmp))], Place(0), SPAN);
     }
     builder.ret(SPAN);
-    builder.finish().expect("one terminated block")
+    must_ok(builder.finish(), "one terminated block")
 }
 
 /// The location-insensitive filter scans the N loans on the shared place at
@@ -159,15 +160,17 @@ fn dense_steps(n: u32) -> u64 {
 fn generated_logging_bodies_stay_within_quadratic_steps() {
     for n in [16, 64, 256, 1024] {
         let flow = logging_body(n);
-        let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
+        let facts = must_ok(facts(&flow, crate::test_alloc()), "liveness and activation converge");
         assert_eq!(tier_one(&flow, &facts, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
         let bound = step_bound(n);
         let mut meter = Meter::new(bound.min(LIMIT));
-        let found = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter)
-            .expect("short consecutive loans fit the quadratic work bound");
-        assert_eq!(found.len(), usize::try_from(n).expect("u32 fits in usize"));
+        let found = must_ok(
+            solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter),
+            "short consecutive loans fit the quadratic work bound",
+        );
+        assert_eq!(found.len(), must_ok(usize::try_from(n), "u32 fits in usize"));
         for (i, item) in found.iter().enumerate() {
-            let i = u32::try_from(i).expect("index fits in u32");
+            let i = must_ok(u32::try_from(i), "index fits in u32");
             assert_eq!(
                 *item,
                 BorrowFinding::Invalidated {
@@ -192,13 +195,17 @@ fn single_bit_control_exceeds_the_same_quadratic_bound() {
     // visits at this size, small enough to run even with debug assertions.
     let n = 16;
     let flow = logging_body(n);
-    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
+    let facts = must_ok(facts(&flow, crate::test_alloc()), "liveness and activation converge");
     let mut cells = 0;
-    let dense = tier_two_oracle_counted(&flow, &facts, Plant::None, crate::test_alloc(), &mut cells)
-        .expect("the dense oracle converges");
+    let dense = must_ok(
+        tier_two_oracle_counted(&flow, &facts, Plant::None, crate::test_alloc(), &mut cells),
+        "the dense oracle converges",
+    );
     let mut meter = Meter::new(step_bound(n));
-    let sparse = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("the sparse solver meets the bound");
+    let sparse = must_ok(
+        solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter),
+        "the sparse solver meets the bound",
+    );
     assert_eq!(dense.as_slice(), sparse.as_slice());
     assert_eq!(cells, dense_steps(n));
     assert!(cells > step_bound(n));
@@ -207,20 +214,28 @@ fn single_bit_control_exceeds_the_same_quadratic_bound() {
 #[test]
 fn exhausted_budget_names_function_and_dimensions() {
     let flow = logging_body(16);
-    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
+    let facts = must_ok(facts(&flow, crate::test_alloc()), "liveness and activation converge");
     let mut meter = Meter::new(step_bound(16));
-    let full = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("the completed check supplies its exact work");
+    let full = must_ok(
+        solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut meter),
+        "the completed check supplies its exact work",
+    );
     let exact = meter.used();
-    let at_limit = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(exact))
-        .expect("the last allowed step succeeds");
+    let at_limit = must_ok(
+        solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(exact)),
+        "the last allowed step succeeds",
+    );
     assert_eq!(at_limit.as_slice(), full.as_slice());
-    let budget = exact.checked_sub(1).expect("the solver processed a loan");
-    let refusal = solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(budget))
-        .expect_err("one fewer step refuses the body");
+    let budget = must_some(exact.checked_sub(1), "the solver processed a loan");
+    let refusal = must_err(
+        solve(BODY, &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(budget)),
+        "one fewer step refuses the body",
+    );
     assert_eq!(refusal, Bound::TierTwo { function: BODY, points: 98, origins: 16, loans: 16, budget });
-    let anonymous = solve((), &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(budget))
-        .expect_err("the driver's anonymous flow carries the same dimensions");
+    let anonymous = must_err(
+        solve((), &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(budget)),
+        "the driver's anonymous flow carries the same dimensions",
+    );
     assert_eq!(refusal, anonymous.in_function(BODY));
     assert_eq!(
         std::format!("{refusal}"),
@@ -250,11 +265,16 @@ fn subset_survives_a_dead_bridge_and_cycles_are_point_local() {
     builder.subset(local, b);
     let reverse = builder.ret(SPAN);
     builder.subset(b, a);
-    let flow = builder.finish().expect("one terminated block");
-    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
-    let found = solve("outlives", &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(u64::MAX))
-        .expect("the two relations converge");
-    let oracle = tier_two_oracle(&flow, &facts, Plant::None, crate::test_alloc()).expect("two placeholder relations");
+    let flow = must_ok(builder.finish(), "one terminated block");
+    let facts = must_ok(facts(&flow, crate::test_alloc()), "liveness and activation converge");
+    let found = must_ok(
+        solve("outlives", &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(u64::MAX)),
+        "the two relations converge",
+    );
+    let oracle = must_ok(
+        tier_two_oracle(&flow, &facts, Plant::None, crate::test_alloc()),
+        "two placeholder relations",
+    );
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert_eq!(found.as_slice(), &[
         BorrowFinding::UnprovenOutlives { at: Point::mid(forward), from: a, into: b, span: SPAN },
@@ -282,15 +302,20 @@ fn later_return_marks_invalidated_loans_on_both_sides_of_word_boundary() {
     builder.assign(Place(0), Operand::Copy(Place(2)), SPAN);
     builder.subset(shared, returned);
     builder.ret(SPAN);
-    let flow = builder.finish().expect("one terminated block");
-    let facts = facts(&flow, crate::test_alloc()).expect("liveness and activation converge");
-    let found = solve("returned", &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(u64::MAX))
-        .expect("all loans reach the return origin");
-    let oracle = tier_two_oracle(&flow, &facts, Plant::None, crate::test_alloc()).expect("65 loans reach the return origin");
+    let flow = must_ok(builder.finish(), "one terminated block");
+    let facts = must_ok(facts(&flow, crate::test_alloc()), "liveness and activation converge");
+    let found = must_ok(
+        solve("returned", &flow, &facts, Plant::None, crate::test_alloc(), &mut Meter::new(u64::MAX)),
+        "all loans reach the return origin",
+    );
+    let oracle = must_ok(
+        tier_two_oracle(&flow, &facts, Plant::None, crate::test_alloc()),
+        "65 loans reach the return origin",
+    );
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert_eq!(found.len(), 65);
     for (l, item) in found.iter().enumerate() {
-        let l = u32::try_from(l).expect("index fits in u32");
+        let l = must_ok(u32::try_from(l), "index fits in u32");
         assert_eq!(
             *item,
             BorrowFinding::Invalidated {
@@ -325,12 +350,15 @@ fn candidates_keep_an_unloaned_placeholder_bridge_and_drop_an_unobservable_loan(
     b.subset(a, bridge);
     b.subset(bridge, z);
     b.subset(a, leaf);
-    let flow = b.finish().expect("terminated block");
-    let facts = facts(&flow, &heap).unwrap();
-    let keep = super::filter::candidates(&flow, &facts, Plant::None, &mut Meter::new(LIMIT), &heap).unwrap();
+    let flow = must_ok(b.finish(), "terminated block");
+    let facts = must_ok(facts(&flow, &heap), "facts converge");
+    let keep = must_ok(
+        super::filter::candidates(&flow, &facts, Plant::None, &mut Meter::new(LIMIT), &heap),
+        "candidate filter fits budget",
+    );
     assert_eq!(keep.loans.as_slice(), &[true, false]);
     assert_eq!(keep.origins.as_slice(), &[true, false, true, true, true, false]);
-    let found = super::tier_two(&flow, &facts, Plant::None, &heap).unwrap();
+    let found = must_ok(super::tier_two(&flow, &facts, Plant::None, &heap), "loan analysis converges");
     assert_eq!(found.as_slice(), &[
         BorrowFinding::Invalidated { at: Point::start(write), loan: Loan(0), span: SPAN, returned: false },
         BorrowFinding::UnprovenOutlives { at: Point::mid(end), from: a, into: z, span: SPAN },
@@ -404,16 +432,18 @@ fn huge_multi_placeholder_hot_local_body_stays_far_below_tier_two_budget() {
         }
     }
 
-    let flow = b.finish().expect("huge body builds");
+    let flow = must_ok(b.finish(), "huge body builds");
     assert!(flow.stmts.len() >= 19_000);
     assert_eq!(flow.loans.len(), N_BLOCKS * BORROWS_PER_BLOCK + 1);
-    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
     assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
 
     // Must complete in well under 2,000,000 steps (< 6% of `LIMIT = 33,554,432`).
     let mut meter = Meter::new(2_000_000);
-    let found = solve("blaze::engine_bodies_sim", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("huge body stays far below Tier Two budget");
+    let found = must_ok(
+        solve("blaze::engine_bodies_sim", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+        "huge body stays far below Tier Two budget",
+    );
     assert_eq!(
         found.as_slice(),
         &[BorrowFinding::Invalidated {
@@ -555,7 +585,7 @@ fn nested_chain_body(n: u32, origins_per_leaf: u32, force_tier_two: bool) -> Flo
         b.stmt(crate::flow::StmtKind::StorageDead(Local(ref_l)), SPAN);
     }
     b.ret(SPAN);
-    b.finish().expect("nested chain flow builds")
+    must_ok(b.finish(), "nested chain flow builds")
 }
 
 /// Rule 23 scaling & soundness regression for Bevy `QueryData::iter_access` nested `Chain`
@@ -575,16 +605,18 @@ fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
     // 1. Clean nested `Chain` bodies: full `check` + TCB certification must pass cleanly and stay fast.
     for &n in &[8u32, 10, 12] {
         let flow = nested_chain_body(n, 4, false);
-        let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+        let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
         let step_cap = 128 * u64::from(n).pow(2);
         let mut meter = Meter::new(step_cap);
-        let t2 = solve("iter_access", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-            .expect("clean nested chain fits quadratic Tier-2 step budget");
+        let t2 = must_ok(
+            solve("iter_access", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+            "clean nested chain fits quadratic Tier-2 step budget",
+        );
         assert!(t2.is_empty(), "clean nested chain must report 0 borrow findings");
         assert!(meter.used() > 0 && meter.used() <= step_cap);
 
         let t0 = Instant::now();
-        let rec = crate::check(&flow, crate::test_alloc()).expect("full check succeeds");
+        let rec = must_ok(crate::check(&flow, crate::test_alloc()), "full check succeeds");
         let elapsed = t0.elapsed();
         assert!(rec.moves.is_empty() && rec.borrows.is_empty());
         assert!(rec.proof.is_some_and(|p| p.tcb_proof().is_some()), "TCB proof must mint on N={n}");
@@ -599,12 +631,14 @@ fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
     // 2. Forced Tier-2 nested `Chain` bodies: all `O(N^2)` origins survive `filter::candidates`.
     for &n in &[8u32, 10, 12] {
         let flow = nested_chain_body(n, 4, true);
-        let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+        let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
         assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
         let step_cap = 600 * u64::from(n).pow(2);
         let mut meter = Meter::new(step_cap);
-        let found = solve("iter_access_unproven", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-            .expect("forced Tier-2 nested chain stays within quadratic step budget");
+        let found = must_ok(
+            solve("iter_access_unproven", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+            "forced Tier-2 nested chain stays within quadratic step budget",
+        );
         assert_eq!(found.len(), 1, "must catch exact UnprovenOutlives finding at N={n}: {found:?}");
         assert!(matches!(found[0], BorrowFinding::UnprovenOutlives { .. }));
         assert!(meter.used() > 0 && meter.used() <= step_cap);
@@ -632,12 +666,13 @@ fn nested_chain_origins_scale_without_n5_blowup_and_stay_sound() {
         }
     }
     let mut build_meter = Meter::new(LIMIT);
-    graph.build(&edges, &mut build_meter).expect("dead-bridge graph builds");
+    must_ok(graph.build(&edges, &mut build_meter), "dead-bridge graph builds");
     let mut out = crate::ScratchVec::new_in(alloc);
     let mut proj_meter = Meter::new(2_000);
-    graph
-        .project(|o| o.0 < l_count, &mut out, &mut proj_meter)
-        .expect("dead-end dead chain must be pruned in O(L + D), not O(L * D) = ~16,384 steps");
+    must_ok(
+        graph.project(|o| o.0 < l_count, &mut out, &mut proj_meter),
+        "dead-end dead chain must be pruned in O(L + D), not O(L * D) = ~16,384 steps",
+    );
     assert!(out.is_empty(), "dead-end dead chain emits no projected edges");
     assert!(proj_meter.used() < 2_000, "pruned project steps={} must stay linear", proj_meter.used());
 }
@@ -686,14 +721,16 @@ fn polonius_alpha_nll_problem_case_3_conditional_mut_return() {
     b.start(exit_blk);
     b.ret(SPAN);
 
-    let flow = b.finish().expect("NLL problem case #3 flow builds");
-    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    let flow = must_ok(b.finish(), "NLL problem case #3 flow builds");
+    let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
     assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
 
     let mut meter = Meter::new(LIMIT);
-    let (found, stats) = solve_with_stats("nll_problem_case_3", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("lazy Polonius Alpha solver converges");
-    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    let (found, stats) = must_ok(
+        solve_with_stats("nll_problem_case_3", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+        "lazy Polonius Alpha solver converges",
+    );
+    let oracle = must_ok(tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()), "oracle converges");
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert!(found.is_empty(), "conditional &mut return must be accepted by Polonius Alpha: {found:?}");
     assert!(stats.loans_traversed >= 1, "at least one candidate loan must be lazily traversed");
@@ -709,7 +746,7 @@ fn polonius_alpha_nll_problem_case_3_conditional_mut_return() {
         crate::soundness_oracle::check_flow_soundness_against_oracle(&flow, crate::test_alloc()).is_sound(),
         "soundness oracle must agree on NLL problem case #3"
     );
-    let rec = crate::check(&flow, crate::test_alloc()).expect("full check succeeds");
+    let rec = must_ok(crate::check(&flow, crate::test_alloc()), "full check succeeds");
     assert!(rec.proof.is_some(), "clean conditional &mut return must mint proof");
 }
 
@@ -763,14 +800,16 @@ fn polonius_alpha_lending_iterator_loop_pattern() {
     b.start(out);
     b.ret(SPAN);
 
-    let flow = b.finish().expect("lending iterator flow builds");
-    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    let flow = must_ok(b.finish(), "lending iterator flow builds");
+    let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
     assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
 
     let mut meter = Meter::new(LIMIT);
-    let (found, stats) = solve_with_stats("lending_iterator_next", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("lazy Polonius Alpha solver converges on lending iterator loop");
-    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    let (found, stats) = must_ok(
+        solve_with_stats("lending_iterator_next", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+        "lazy Polonius Alpha solver converges on lending iterator loop",
+    );
+    let oracle = must_ok(tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()), "oracle converges");
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert!(found.is_empty(), "lending iterator loop must be accepted: {found:?}");
     assert!(stats.loans_traversed >= 1);
@@ -779,7 +818,7 @@ fn polonius_alpha_lending_iterator_loop_pattern() {
         crate::soundness_oracle::check_flow_soundness_against_oracle(&flow, crate::test_alloc()).is_sound(),
         "soundness oracle must agree on lending iterator loop"
     );
-    let rec = crate::check(&flow, crate::test_alloc()).expect("full check succeeds");
+    let rec = must_ok(crate::check(&flow, crate::test_alloc()), "full check succeeds");
     assert!(rec.proof.is_some(), "lending iterator loop must mint proof");
 }
 
@@ -840,14 +879,16 @@ fn polonius_alpha_lazy_traversal_skips_unreachable_dead_region_point_pairs() {
     b.start(exit_blk);
     b.ret(SPAN);
 
-    let flow = b.finish().expect("sparse lazy-skip flow builds");
-    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    let flow = must_ok(b.finish(), "sparse lazy-skip flow builds");
+    let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
     assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
 
     let mut meter = Meter::new(LIMIT);
-    let (found, stats) = solve_with_stats("lazy_skip_dead_pairs", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("lazy traversal succeeds");
-    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    let (found, stats) = must_ok(
+        solve_with_stats("lazy_skip_dead_pairs", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+        "lazy traversal succeeds",
+    );
+    let oracle = must_ok(tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()), "oracle converges");
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert_eq!(
         found.as_slice(),
@@ -908,15 +949,17 @@ fn polonius_alpha_opaque_escaping_region_dead_bridge_soundness_negative_control(
     let dead_conflict = b.stmt(StmtKind::StorageDead(Local(1)), SPAN);
     b.ret(SPAN);
 
-    let flow = b.finish().expect("opaque dead-region soundness control builds");
+    let flow = must_ok(b.finish(), "opaque dead-region soundness control builds");
     let mut_conflict = flow.loan(mut_loan).at;
-    let f = facts(&flow, crate::test_alloc()).expect("facts converge");
+    let f = must_ok(facts(&flow, crate::test_alloc()), "facts converge");
     assert_eq!(tier_one(&flow, &f, Plant::None, crate::test_alloc()), Ok(TierOne::Refused));
 
     let mut meter = Meter::new(LIMIT);
-    let (found, stats) = solve_with_stats("opaque_dead_region_control", &flow, &f, Plant::None, crate::test_alloc(), &mut meter)
-        .expect("lazy solver converges on opaque dead-region control");
-    let oracle = tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()).expect("oracle converges");
+    let (found, stats) = must_ok(
+        solve_with_stats("opaque_dead_region_control", &flow, &f, Plant::None, crate::test_alloc(), &mut meter),
+        "lazy solver converges on opaque dead-region control",
+    );
+    let oracle = must_ok(tier_two_oracle(&flow, &f, Plant::None, crate::test_alloc()), "oracle converges");
     assert_eq!(found.as_slice(), oracle.as_slice());
     assert_eq!(
         found.as_slice(),
@@ -944,6 +987,6 @@ fn polonius_alpha_opaque_escaping_region_dead_bridge_soundness_negative_control(
         crate::soundness_oracle::check_flow_soundness_against_oracle(&flow, crate::test_alloc()).is_sound(),
         "soundness oracle must confirm no soundness hole on opaque escaping region"
     );
-    let rec = crate::check(&flow, crate::test_alloc()).expect("full check runs");
+    let rec = must_ok(crate::check(&flow, crate::test_alloc()), "full check runs");
     assert!(rec.proof.is_none(), "dangling opaque-region borrow MUST be refused");
 }

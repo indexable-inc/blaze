@@ -471,8 +471,10 @@ mod tests {
         }];
         let spec = SelfRefStructSpec { struct_id: 42, fields: &fields, edges: &edges };
 
-        let plan = verify_self_ref_struct(&spec, h.alloc())
-            .expect("ParsedFile with Box<[u8]> backing must verify");
+        let plan = crate::must_ok(
+            verify_self_ref_struct(&spec, h.alloc()),
+            "ParsedFile with Box<[u8]> backing must verify",
+        );
         assert!(plan.is_movable);
         assert_eq!(plan.drop_order.as_slice(), &[FieldIdx::new(1), FieldIdx::new(0)]);
         assert_eq!(plan.owner_fields, FieldSet::singleton(0));
@@ -533,8 +535,10 @@ mod tests {
             borrow_kind: SelfBorrowKind::RelPtr,
         }];
         let ok_spec = SelfRefStructSpec { struct_id: 2, fields: &slab_fields, edges: &rel_edges };
-        let plan = verify_self_ref_struct(&ok_spec, h.alloc())
-            .expect("RelPtr<'self, T> into RelPtrSlab must verify");
+        let plan = crate::must_ok(
+            verify_self_ref_struct(&ok_spec, h.alloc()),
+            "RelPtr<'self, T> into RelPtrSlab must verify",
+        );
         assert!(plan.is_movable);
         assert_eq!(plan.drop_order.as_slice(), &[FieldIdx::new(1), FieldIdx::new(0)]);
 
@@ -579,7 +583,7 @@ mod tests {
             borrow_kind: SelfBorrowKind::RawRef,
         }];
         let spec = SelfRefStructSpec { struct_id: 9, fields: &fields, edges: &edges };
-        let plan = verify_self_ref_struct(&spec, h.alloc()).expect("Lexer must verify");
+        let plan = crate::must_ok(verify_self_ref_struct(&spec, h.alloc()), "Lexer must verify");
 
         // Shared reads on owner, dependent, and unrelated fields all succeed.
         assert_eq!(check_self_field_access(&plan, SelfFieldAccess::SharedField(FieldIdx(0))), Ok(()));
@@ -733,7 +737,7 @@ mod tests {
         ];
         let chain_spec =
             SelfRefStructSpec { struct_id: 78, fields: &chain_fields, edges: &chain_edges };
-        let plan = verify_self_ref_struct(&chain_spec, h.alloc()).expect("chain must verify");
+        let plan = crate::must_ok(verify_self_ref_struct(&chain_spec, h.alloc()), "chain must verify");
         assert_eq!(
             plan.drop_order.as_slice(),
             &[FieldIdx::new(2), FieldIdx::new(1), FieldIdx::new(0)]

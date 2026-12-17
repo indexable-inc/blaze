@@ -25,11 +25,15 @@ impl ChunkPar for StdScopedChunkPar {
             }
             let mut slots: Vec<_> = (0..count).map(|_| None).collect();
             for job in jobs {
-                for (i, value) in job.join().expect("chunk worker panicked") {
+                let Ok(chunk) = job.join() else { panic!("chunk worker panicked") };
+                for (i, value) in chunk {
                     slots[i] = Some(value);
                 }
             }
-            slots.into_iter().map(|slot| slot.expect("missing chunk")).collect()
+            let Some(chunks) = slots.into_iter().collect::<Option<Vec<_>>>() else {
+                panic!("missing chunk");
+            };
+            chunks
         })
     }
 }

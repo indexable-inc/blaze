@@ -40,7 +40,7 @@ fn struct_or_union<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_struct: bool) {
         // test tuple_struct_where
         // struct S<T>(T) where T: Clone;
         generic_params::opt_where_clause(p);
-        p.expect(T![;]);
+        p.expect_token(T![;]);
     } else {
         p.error(if is_struct { "expected `;`, `{`, or `(`" } else { "expected `{`" });
     }
@@ -71,10 +71,10 @@ pub(crate) fn variant_list<S: Sink>(p: &mut Parser<'_, S>) {
         }
         variant(p);
         if !p.at(T!['}']) {
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, VARIANT_LIST);
 
     fn variant<S: Sink>(p: &mut Parser<'_, S>) {
@@ -125,10 +125,10 @@ pub(crate) fn record_field_list<S: Sink>(p: &mut Parser<'_, S>) {
         }
         record_field(p);
         if !p.at(T!['}']) {
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     m.complete(p, RECORD_FIELD_LIST);
 
     fn record_field<S: Sink>(p: &mut Parser<'_, S>) {
@@ -163,7 +163,7 @@ pub(crate) fn record_field_list<S: Sink>(p: &mut Parser<'_, S>) {
 
         if p.at(IDENT) {
             name(p);
-            p.expect(T![:]);
+            p.expect_token(T![:]);
             types::type_maybe_refined(p);
             // test record_field_default_values
             // struct S { f: f32 = 0.0 }

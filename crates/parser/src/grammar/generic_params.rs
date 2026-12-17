@@ -131,7 +131,7 @@ fn lifetime_bounds<S: Sink>(p: &mut Parser<'_, S>) {
 // test type_param_bounds
 // struct S<T: 'a + ?Sized + (Copy) + [const] Drop>;
 pub(super) fn bounds<S: Sink>(p: &mut Parser<'_, S>) {
-    p.expect(T![:]);
+    p.expect_token(T![:]);
     bounds_without_colon(p);
 }
 
@@ -201,7 +201,7 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
         }
     }
     if has_paren {
-        p.expect(T![')']);
+        p.expect_token(T![')']);
     }
     m.complete(p, TYPE_BOUND);
 
@@ -212,13 +212,13 @@ fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 /// rustc's `as_str`, for its `PolarityAndModifiers` error.
 fn path_type_bound<S: Sink>(p: &mut Parser<'_, S>) -> Result<(), ()> {
     let constness = if p.eat(T![~]) {
-        p.expect(T![const]);
+        p.expect_token(T![const]);
         "[const]"
     } else if p.eat(T!['[']) {
         // test maybe_const_trait_bound
         // const fn foo(_: impl [const] Trait) {}
-        p.expect(T![const]);
-        p.expect(T![']']);
+        p.expect_token(T![const]);
+        p.expect_token(T![']']);
         "[const]"
     } else if p.eat(T![const]) {
         // test const_trait_bound

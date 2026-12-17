@@ -22,8 +22,11 @@ const VALUED: [(&str, &[(u32, u32, u8)], u8); 3] = [
     ("COMBINING_CLASS", tables::COMBINING_CLASS, 0),
 ];
 
-fn ch(cp: u32) -> Option<char> {
-    char::from_u32(cp)
+fn scalar(cp: u32) -> char {
+    let Some(c) = char::from_u32(cp) else {
+        panic!("invalid Unicode scalar U+{cp:04X}");
+    };
+    c
 }
 
 #[test]
@@ -32,7 +35,10 @@ fn every_table_is_sorted_disjoint_and_holds_no_surrogate() {
         assert!(!set.is_empty(), "{name} is empty");
         for (at, &(first, last)) in set.iter().enumerate() {
             assert!(first <= last && last <= 0x10ffff, "{name}[{at}] is no range");
-            assert!(ch(first).is_some() && ch(last).is_some(), "{name}[{at}] ends on a surrogate");
+            assert!(
+                char::from_u32(first).is_some() && char::from_u32(last).is_some(),
+                "{name}[{at}] ends on a surrogate"
+            );
             if at > 0 {
                 assert!(set[at - 1].1 < first, "{name}[{at}] is not past the one before");
             }
@@ -73,10 +79,10 @@ fn range_ends_are_the_boundaries() {
     for (name, read, set) in reads {
         for &(first, last) in set {
             for inside in [first, last] {
-                assert!(read(ch(inside).expect("checked above")), "{name} U+{inside:04X}");
+                assert!(read(scalar(inside)), "{name} U+{inside:04X}");
             }
             for outside in [first.checked_sub(1), last.checked_add(1)].into_iter().flatten() {
-                if let Some(c) = ch(outside) {
+                if let Some(c) = char::from_u32(outside) {
                     assert!(!read(c), "{name} U+{outside:04X} is past a range's end");
                 }
             }
@@ -271,10 +277,10 @@ fn nfd_by_insertion(s: &str, out: &mut String) {
         if (S_BASE..S_BASE + S_COUNT).contains(&cp) {
             let index = cp - S_BASE;
             for part in [0x1100 + index / (21 * 28), 0x1161 + index % (21 * 28) / 28] {
-                out.push(char::from_u32(part).expect("a Hangul jamo"));
+                out.push(scalar(part));
             }
             if index % 28 != 0 {
-                out.push(char::from_u32(0x11a7 + index % 28).expect("a Hangul jamo"));
+                out.push(scalar(0x11a7 + index % 28));
             }
             run = out.len();
             continue;
@@ -284,7 +290,7 @@ fn nfd_by_insertion(s: &str, out: &mut String) {
             Some(&(key, start, len)) if key == cp => {
                 let start = usize::from(start);
                 for &part in &tables::NFD_CHARS[start..start + usize::from(len)] {
-                    put(out, &mut run, char::from_u32(part).expect("a decomposition is characters"));
+                    put(out, &mut run, scalar(part));
                 }
             }
             Some(_) | None => put(out, &mut run, c),
@@ -323,8 +329,8 @@ fn composition_obeys_blocking_exclusions_and_hangul() {
         assert_eq!(normalized(source), expected);
     }
     for &(a, b, c) in composition::PAIRS {
-        let pair = alloc::format!("{}{}", ch(a).unwrap(), ch(b).unwrap());
-        assert_eq!(normalized(&pair), ch(c).unwrap().to_string(), "{pair}");
+        let pair = alloc::format!("{}{}", scalar(a), scalar(b));
+        assert_eq!(normalized(&pair), scalar(c).to_string(), "{pair}");
     }
 }
 

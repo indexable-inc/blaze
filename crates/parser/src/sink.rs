@@ -98,14 +98,22 @@ pub trait Sink {
 /// The parent must come strictly later in the event stream.
 #[inline]
 fn fwd_parent(child: u32, parent: u32) -> NonZeroU32 {
-    parent.checked_sub(child).and_then(NonZeroU32::new).expect("forward parent must follow child")
+    let Some(distance) = parent.checked_sub(child).and_then(NonZeroU32::new) else {
+        panic!("forward parent must follow child");
+    };
+    distance
 }
 
 /// Even the exclusive end of the last node must fit in a `Done` handle.
 #[inline]
 fn next_event_end(len: usize) -> u32 {
-    u32::try_from(len).expect("parser event count exceeds u32")
-        .checked_add(1).expect("parser event count exceeds u32")
+    let Ok(len) = u32::try_from(len) else {
+        panic!("parser event count exceeds u32");
+    };
+    let Some(end) = len.checked_add(1) else {
+        panic!("parser event count exceeds u32");
+    };
+    end
 }
 
 /// The sink of a parse whose tree is built: the flat list of events ([`Event`]) that
@@ -527,7 +535,10 @@ mod tests {
         let cut = kinds(text, true);
         assert_eq!(cut.iter().filter(|&&kind| kind == MACRO_CALL).count(), 1);
         assert!(!cut.contains(&CALL_EXPR) && !cut.contains(&LET_STMT), "{cut:?}");
-        let upto = cut.iter().position(|&kind| kind == MACRO_CALL).expect("the call") + 1;
+        let Some(call) = cut.iter().position(|&kind| kind == MACRO_CALL) else {
+            panic!("missing macro call in {cut:?}");
+        };
+        let upto = call + 1;
         assert_eq!(cut[..upto], whole[..upto], "the same parse up to the call");
         assert_eq!(cut.last(), Some(&BLOCK_EXPR), "the block itself is finished: {cut:?}");
     }

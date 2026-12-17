@@ -9,7 +9,7 @@ use blaze_sim::{Broke, Config, Tape};
 use crate::scratch::ScratchVec;
 use crate::testing::{Fact, MemSurface};
 use crate::{
-    AnyItem, Binding, BindingState, Def, DefKind, Edition, FileItems, HasText, ItemIndex,
+    AnyItem, Binding, BindingState, BuildError, Def, DefKind, Edition, FileItems, HasText, ItemIndex,
     ItemKind, Items, KeyEntry, KeyIndex, KeyIndexView, LocalTable, MacroDef, MacroDefHead,
     MacroDefView, MacroKind, ModuleFile, ModuleFileView, Namespace, NotBuilt, Origin, Place,
     ScopeEntry, Source, SurfaceError, TextualEntry, TextualEntryView, Visibility,
@@ -36,11 +36,15 @@ const NAMES: [&str; 8] = ["a", "b", "main", "Vec", "é", "r#fn", "_", "zz"];
 const SPACES: [Namespace; 3] = [Namespace::Types, Namespace::Values, Namespace::Macros];
 
 fn name(tape: &Tape) -> &'static str {
-    tape.pick(&NAMES, "name").copied().expect("NAMES is not empty")
+    let Some(&name) = tape.pick(&NAMES, "name") else { panic!("NAMES is empty") };
+    name
 }
 
-fn small(tape: &Tape, below: u32, label: &'static str) -> u32 {
-    u32::try_from(tape.below(u64::from(below), label)).expect("a draw below a u32 fits one")
+pub(crate) fn small(tape: &Tape, below: u32, label: &'static str) -> u32 {
+    let Ok(n) = u32::try_from(tape.below(u64::from(below), label)) else {
+        panic!("draw for {label} below {below} exceeds u32")
+    };
+    n
 }
 
 /// `FileItems`' promises: in the module below, beside the record's own types.
@@ -86,7 +90,8 @@ mod tool_attrs {
     #[test]
     fn known_names_classify_as_known() {
         for (i, k) in KNOWN.iter().enumerate() {
-            assert_eq!(classify(k.name), BlazeAttr::Known(u16::try_from(i).unwrap()), "{}", k.name);
+            let Ok(index) = u16::try_from(i) else { panic!("attribute index {i} exceeds u16") };
+            assert_eq!(classify(k.name), BlazeAttr::Known(index), "{}", k.name);
         }
     }
 
@@ -113,7 +118,8 @@ fn a_key_index_answers_each_key_in_one_probe() {
     blaze_sim::check(Config::cases(300), |tape| {
         let alloc = blaze_own::testing::heap().alloc();
         let mut entries = ScratchVec::new_in(alloc);
-        for n in 0..u8::try_from(tape.below(24, "keys")).expect("below 24") {
+        let Ok(count) = u8::try_from(tape.below(24, "keys")) else { panic!("key count exceeds u8") };
+        for n in 0..count {
             let index = ItemIndex(small(tape, 50, "index"));
             let place = match tape.coin("expanded") {
                 false => Place::File { file: file(n % 3), index },
@@ -124,15 +130,15 @@ fn a_key_index_answers_each_key_in_one_probe() {
                 entries.push(KeyEntry { key: key(n), place, parent });
             }
         }
-        let turn = usize::try_from(tape.below(25, "turn")).expect("below 25").min(entries.len());
+        let turn = tape.index(25, "turn").min(entries.len());
         let write = |rows: &[KeyEntry]| {
             let mut out = KeyIndex::new_in(key(255), blaze_own::testing::heap().alloc());
             rows.iter().for_each(|row| out.entry(*row));
-            out.finish().expect("distinct keys")
+            out.finish().map_err(|error| Broke::Oracle(error.to_string()))
         };
-        let bytes = write(&entries);
+        let bytes = write(&entries)?;
         entries.rotate_left(turn);
-        if bytes != write(&entries) {
+        if bytes != write(&entries)? {
             return Err(Broke::Oracle("two orders of one page wrote different bytes".into()));
         }
         let buffer = Aligned::copy_from(&bytes);
@@ -158,7 +164,8 @@ fn surface(rows: &[ScopeEntry<&str>]) -> MemSurface<'static> {
         messages: &[],
         file_flags: crate::file_items::ItemFlags::NONE,
     };
-    surface.insert(Fact::FileItems, &items.write(blaze_own::testing::heap().alloc()).expect("small")).expect("a written record");
+    let Ok(bytes) = items.write(blaze_own::testing::heap().alloc()) else { panic!("writing file items failed") };
+    assert_eq!(surface.insert(Fact::FileItems, &bytes), Ok(()));
     surface.insert_text(file(0), "fn a() {}");
     let mut page = KeyIndex::new_in(key(200), blaze_own::testing::heap().alloc());
     page.entry(KeyEntry {
@@ -171,8 +178,9 @@ fn surface(rows: &[ScopeEntry<&str>]) -> MemSurface<'static> {
         place: Place::Expansion { expansion: ContentId([9; 32]), index: ItemIndex(0) },
         parent: Some(key(200)),
     });
-    surface.insert(Fact::KeyIndex, &page.finish().expect("distinct keys")).expect("a written record");
-    surface.insert(Fact::ModuleScope, &write_scope(rows, Plant::None)).expect("a written record");
+    let Ok(bytes) = page.finish() else { panic!("writing distinct keys failed") };
+    assert_eq!(surface.insert(Fact::KeyIndex, &bytes), Ok(()));
+    assert_eq!(surface.insert(Fact::ModuleScope, &write_scope(rows, Plant::None)), Ok(()));
     surface
 }
 
@@ -241,7 +249,7 @@ fn source_reads_an_items_text_only_with_its_crates_proof() {
 }
 
 #[test]
-fn a_local_is_its_key_within_one_task() {
+fn a_local_is_its_key_within_one_task() -> Result<(), SurfaceError> {
     let binding = Binding {
         def: Def { key: key(1), kind: DefKind::Other },
         vis: Visibility::Public,
@@ -252,49 +260,56 @@ fn a_local_is_its_key_within_one_task() {
     let rows = [ScopeEntry { ns: Namespace::Values, name: "a", binding }];
     let surface = surface(&rows);
     let mut locals: LocalTable<'static, AnyItem> = LocalTable::new_in(blaze_own::testing::heap().alloc());
-    let module = locals.intern(key(200)).expect("room");
+    let module = locals.intern(key(200))?;
     assert_eq!(locals.intern(key(200)), Ok(module));
-    let found = surface.local_lookup(&mut locals, module, Namespace::Values, "a").expect("bound");
+    let found = surface.local_lookup(&mut locals, module, Namespace::Values, "a")?;
     let Some((item, found)) = found else { panic!("`a` is bound") };
     assert_eq!(found, binding);
     assert_eq!(locals.key(item), Ok(key(1)));
     assert_eq!(surface.local_kind(&locals, item), Ok(ItemKind::Function));
     assert_eq!(surface.local_parent(&mut locals, item), Ok(Some(module)));
     let mut other: LocalTable<'static, AnyItem> = LocalTable::new_in(blaze_own::testing::heap().alloc());
-    let foreign = other.intern(key(1)).and_then(|_| other.intern(key(2))).expect("room");
+    other.intern(key(1))?;
+    let foreign = other.intern(key(2))?;
     assert_eq!(locals.len(), 2);
     assert_eq!(surface.local_kind(&locals, foreign), Ok(ItemKind::Function));
     let mut third: LocalTable<'static, AnyItem> = LocalTable::new_in(blaze_own::testing::heap().alloc());
-    let far = (0..5).map(|n| third.intern(key(n + 10))).last().expect("five").expect("room");
+    for n in 10..14 {
+        third.intern(key(n))?;
+    }
+    let far = third.intern(key(14))?;
     assert_eq!(locals.key(far), Err(SurfaceError::NoLocal { local: 4 }));
+    Ok(())
 }
 
 #[test]
-fn a_textual_entry_answers_the_last_definition_of_a_name() {
+fn a_textual_entry_answers_the_last_definition_of_a_name() -> Result<(), BuildError> {
     let mut out = TextualEntry::new_in(key(200), blaze_own::testing::heap().alloc());
-    out.push("m", key(1)).expect("small");
-    out.push("n", key(2)).expect("small");
-    out.push("m", key(3)).expect("small");
-    let buffer = Aligned::copy_from(&out.finish().expect("small"));
-    let view = TextualEntryView::read(&buffer).expect("a written record");
+    out.push("m", key(1))?;
+    out.push("n", key(2))?;
+    out.push("m", key(3))?;
+    let buffer = Aligned::copy_from(&out.finish()?);
+    let Ok(view) = TextualEntryView::read(&buffer) else { panic!("invalid textual entry") };
     assert_eq!((view.get("m"), view.get("n"), view.get("o")), (Some(key(3)), Some(key(2)), None));
     assert_eq!(view.macros().count(), 3);
+    Ok(())
 }
 
 #[test]
-fn a_module_file_reads_back_with_its_absent_paths_sorted() {
-    let mut out = ModuleFile::new_in(key(200), file(1), "src/a.rs", None, blaze_own::testing::heap().alloc()).expect("small");
-    out.absent("src/a/mod.rs").expect("small");
-    out.absent("src/a.rs.in").expect("small");
-    out.absent("src/a/mod.rs").expect("small");
-    let buffer = Aligned::copy_from(&out.finish().expect("small"));
-    let view = ModuleFileView::read(&buffer).expect("a written record");
+fn a_module_file_reads_back_with_its_absent_paths_sorted() -> Result<(), BuildError> {
+    let mut out = ModuleFile::new_in(key(200), file(1), "src/a.rs", None, blaze_own::testing::heap().alloc())?;
+    out.absent("src/a/mod.rs")?;
+    out.absent("src/a.rs.in")?;
+    out.absent("src/a/mod.rs")?;
+    let buffer = Aligned::copy_from(&out.finish()?);
+    let Ok(view) = ModuleFileView::read(&buffer) else { panic!("invalid module file") };
     assert_eq!((view.module(), view.file(), view.path(), view.inline()), (key(200), file(1), "src/a.rs", None));
     assert!(view.absent().eq(["src/a.rs.in", "src/a/mod.rs"]));
+    Ok(())
 }
 
 #[test]
-fn a_macro_def_reads_back_with_its_helpers_in_order() {
+fn a_macro_def_reads_back_with_its_helpers_in_order() -> Result<(), BuildError> {
     let krate = CrateItemKey(ContentId([7; 32]));
     let head = MacroDefHead {
         item: key(5),
@@ -313,10 +328,10 @@ fn a_macro_def_reads_back_with_its_helpers_in_order() {
         params: None,
     };
     let mut out = MacroDef::new_in(head, blaze_own::testing::heap().alloc());
-    out.helper("serde").expect("small");
-    out.helper("allow").expect("small");
-    let buffer = Aligned::copy_from(&out.finish().expect("small"));
-    let view = MacroDefView::read(&buffer).expect("a written record");
+    out.helper("serde")?;
+    out.helper("allow")?;
+    let buffer = Aligned::copy_from(&out.finish()?);
+    let Ok(view) = MacroDefView::read(&buffer) else { panic!("invalid macro definition") };
     assert_eq!(view.head(), head);
     assert!(view.helpers().eq(["serde", "allow"]));
     let builtin = MacroDefHead {
@@ -324,14 +339,15 @@ fn a_macro_def_reads_back_with_its_helpers_in_order() {
         kind: MacroKind::BuiltinDerive(BuiltinDerive::Clone),
         ..head
     };
-    let buffer = Aligned::copy_from(&MacroDef::new_in(builtin, blaze_own::testing::heap().alloc()).finish().expect("small"));
-    assert_eq!(MacroDefView::read(&buffer).expect("a written record").head(), builtin);
+    let buffer = Aligned::copy_from(&MacroDef::new_in(builtin, blaze_own::testing::heap().alloc()).finish()?);
+    assert_eq!(MacroDefView::read(&buffer).map(|view| view.head()), Ok(builtin));
     let foreign = MacroDefHead {
         kind: MacroKind::Rules,
         dollar_crate: Some(CrateItemKey(ContentId([11; 32]))),
         ..head
     };
-    let buffer = Aligned::copy_from(&MacroDef::new_in(foreign, blaze_own::testing::heap().alloc()).finish().expect("small"));
-    assert_eq!(MacroDefView::read(&buffer).expect("a written record").head(), foreign);
+    let buffer = Aligned::copy_from(&MacroDef::new_in(foreign, blaze_own::testing::heap().alloc()).finish()?);
+    assert_eq!(MacroDefView::read(&buffer).map(|view| view.head()), Ok(foreign));
+    Ok(())
 }
 

@@ -1812,8 +1812,8 @@ fn out_initialized_guard_keeps_a_borrow_live_until_drop() {
     let write = b.assign(x, Operand::Const, span);
     b.stmt(StmtKind::Drop(guard), span);
     b.ret(span);
-    let flow = b.finish().expect("terminated block");
-    let record = crate::check(&flow, alloc).expect("borrow analysis");
+    let flow = crate::must_ok(b.finish(), "terminated block");
+    let record = crate::must_ok(crate::check(&flow, alloc), "borrow analysis");
     assert!(record.moves.is_empty());
     assert!(record.borrows.iter().any(|finding| matches!(
         *finding,
@@ -1861,13 +1861,12 @@ fn cyclic_facts_match_worklist_at_every_point() {
     builder.start(detached);
     let detached_activate = builder.stmt(StmtKind::Activate(loan), span);
     builder.goto(header, span);
-    let flow = builder.finish().expect("terminated blocks");
+    let flow = crate::must_ok(builder.finish(), "terminated blocks");
 
-    let clean = facts(&flow, alloc).expect("cyclic facts");
+    let clean = crate::must_ok(facts(&flow, alloc), "cyclic facts");
     // Keep unplanted init data and use a non-clean dispatch to select both worklists.
-    let init = crate::moves::inits(&flow, Plant::None, alloc).expect("unplanted initialization");
-    let reference = facts_with_inits(&flow, init, Plant::KnownIgnored, alloc)
-        .expect("worklist facts");
+    let init = crate::must_ok(crate::moves::inits(&flow, Plant::None, alloc), "unplanted initialization");
+    let reference = crate::must_ok(facts_with_inits(&flow, init, Plant::KnownIgnored, alloc), "worklist facts");
     let (live_steps, active_steps) = clean.squaring_steps();
     assert!(live_steps > 0 && active_steps > 0, "liveness={live_steps}, activation={active_steps}");
     assert_eq!(reference.squaring_steps(), (0, 0));
@@ -2851,8 +2850,8 @@ fn tier_two_oracle<A: Allocator + Copy>(
 #[cfg(test)]
 pub(crate) fn assert_tiers_equal_for_fixture<A: Allocator + Copy>(flow: &Flow<A>) {
     let alloc = *flow.stmts.allocator();
-    let facts = facts(flow, alloc).expect("fixture liveness converges");
-    tier_two(flow, &facts, Plant::None, alloc).expect("fixture loan analysis converges");
+    let facts = crate::must_ok(facts(flow, alloc), "fixture liveness converges");
+    crate::must_ok(tier_two(flow, &facts, Plant::None, alloc), "fixture loan analysis converges");
 }
 
 /// The original pointwise rules, kept as a test oracle.

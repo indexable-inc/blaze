@@ -279,7 +279,13 @@ fn over_files(files: &[(PathBuf, Vec<u8>)], check: impl Fn(&Path, &[u8]) -> Resu
                 })
             })
             .collect();
-        handles.into_iter().map(|handle| handle.join().expect("a checking thread panicked")).collect()
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                Err(_) => panic!("a checking thread panicked"),
+            })
+            .collect()
     })
 }
 
@@ -322,7 +328,10 @@ fn fn_bodies(text: &str) -> Vec<usize> {
 #[test]
 fn body_fixtures_ignore_raw_names_declarations_and_quoted_braces() {
     let text = r#"r#fn {} fn f(); {} fn g(#[doc = "{"] x: u8 /* { */) {}"#;
-    assert_eq!(fn_bodies(text), vec![text.rfind('{').unwrap()]);
+    let Some(open) = text.rfind('{') else {
+        panic!("missing function body in {text:?}");
+    };
+    assert_eq!(fn_bodies(text), vec![open]);
 }
 
 /// The refinement: every lexer, skipper, UTF-8 validator, and byte classifier SIMD/scalar path agrees with `rustc_lexer::tokenize`, `core::str::from_utf8`, and the scalar predicates across all boundaries.
@@ -426,7 +435,7 @@ fn shared_byte_scanner_preserves_tokens_and_newline_offsets() {
 }
 
 #[test]
-fn token_spans_match_at_every_word_offset() {
+fn token_spans_match_at_every_word_offset() -> Result<(), Broke> {
     let fastest = widest();
     for len in 0..=72 {
         let run = "a".repeat(len);
@@ -458,11 +467,11 @@ fn token_spans_match_at_every_word_offset() {
         for ending in ["\n", "\r\n", "\r\n ", "\u{200e}"] {
             let text = format!("{spaces}{ending}---toml\nx\n---\nfn f() {{}}");
             for cpu in fastest.and_narrower() {
-                same_tokens("leading whitespace", &text, FrontmatterAllowed::Yes, cpu, Plant::Clean)
-                    .expect("frontmatter matches rustc_lexer");
+                same_tokens("leading whitespace", &text, FrontmatterAllowed::Yes, cpu, Plant::Clean)?;
             }
         }
     }
+    Ok(())
 }
 
 const PIECES: &[&str] = &[
@@ -612,7 +621,7 @@ const SEQUENCES: &[&[u8]] = &[
 ];
 
 #[test]
-fn utf8_after_ascii_runs_at_unaligned_offsets() {
+fn utf8_after_ascii_runs_at_unaligned_offsets() -> Result<(), Broke> {
     let fastest = widest();
     let mut bytes = [b'x'; 7 + 72 + 4 + 8];
     for offset in 0..8 {
@@ -621,20 +630,18 @@ fn utf8_after_ascii_runs_at_unaligned_offsets() {
             bytes[at..at + 4].copy_from_slice("🦀".as_bytes());
             for cpu in fastest.and_narrower() {
                 for end in at..=at + 4 {
-                    same_utf8("ASCII and a possibly truncated scalar", &bytes[offset..end], cpu)
-                        .expect("validity and first error offset match core");
+                    same_utf8("ASCII and a possibly truncated scalar", &bytes[offset..end], cpu)?;
                 }
-                same_utf8("UTF-8 between ASCII runs", &bytes[offset..at + 12], cpu)
-                    .expect("mixed word matches core");
+                same_utf8("UTF-8 between ASCII runs", &bytes[offset..at + 12], cpu)?;
             }
             bytes[at] = 0xff;
             for cpu in fastest.and_narrower() {
-                same_utf8("invalid lead between ASCII runs", &bytes[offset..at + 12], cpu)
-                    .expect("first error offset matches core");
+                same_utf8("invalid lead between ASCII runs", &bytes[offset..at + 12], cpu)?;
             }
             bytes[at..at + 4].fill(b'x');
         }
     }
+    Ok(())
 }
 
 fn utf8_case(tape: &Tape) -> Vec<u8> {
@@ -766,7 +773,10 @@ fn brace_counts_preserve_order_and_yield_to_hazards() {
 fn legacy_c_prefix_leaves_the_ordinary_string_visible() {
     let source = r#"fn a(){ m!(cr#"}"); } fn b(){}"#;
     let body = &source[6..];
-    let expected = Ok(body.find("} fn b").unwrap());
+    let Some(close) = body.find("} fn b") else {
+        panic!("missing closing brace before fn b");
+    };
+    let expected = Ok(close);
     assert_eq!(counted(body), expected);
     for cpu in cpus() {
         assert_eq!(skip_body_with(cpu, body, SkipOptions::RUST_2015), expected);
@@ -800,7 +810,12 @@ fn hashes_before_quotes_keep_string_braces_hidden() {
 fn literal_prefixes_follow_the_selected_edition() {
     let source = r#"fn a(){ m!(re"\"} fn fake"); } fn b(){}"#;
     let body = &source["fn a()".len()..];
-    let close = body.find("} fn b").unwrap();
+    let Some(close) = body.find("} fn b") else {
+        panic!("missing closing brace before fn b");
+    };
+    let Some(fake) = body.find("} fn fake") else {
+        panic!("missing closing brace before fn fake");
+    };
     let interpolation = r#"{f"{"}"}"}"#;
     let regex = r##"{re#"["}]"#}"##;
     for cpu in cpus() {
@@ -813,7 +828,7 @@ fn literal_prefixes_follow_the_selected_edition() {
             assert_eq!(skip_body_with(cpu, interpolation, options), Ok(interpolation.len() - 1));
         }
         assert_eq!(skip_body_with(cpu, regex, SkipOptions::CURRENT), Ok(regex.len() - 1));
-        assert_eq!(skip_body_with(cpu, body, SkipOptions::CURRENT), Ok(body.find("} fn fake").unwrap()));
+        assert_eq!(skip_body_with(cpu, body, SkipOptions::CURRENT), Ok(fake));
     }
 }
 
@@ -844,7 +859,7 @@ fn interpolated_comments_and_raw_strings_end_before_the_next_item() {
 }
 
 #[test]
-fn the_skipper_refuses_a_text_not_at_a_brace() {
+fn the_skipper_refuses_a_text_not_at_a_brace() -> Result<(), Broke> {
     assert_eq!(skip_body(widest(), "fn f() {}"), Err(SkipError::NotAtBrace));
     assert_eq!(skip_body(widest(), ""), Err(SkipError::NotAtBrace));
     assert_eq!(skip_body(widest(), "{ \"}\" '}' /* } */ // }\n }"), Ok(24));
@@ -859,9 +874,10 @@ fn the_skipper_refuses_a_text_not_at_a_brace() {
         "{ \"a\"suffix } ",
     ] {
         for cpu in cpus() {
-            same_skip("skip edge", edge, cpu, Plant::Clean).expect("matches rustc_lexer");
+            same_skip("skip edge", edge, cpu, Plant::Clean)?;
         }
     }
+    Ok(())
 }
 
 // ---- Planted-bug controls (rule 53).
@@ -991,7 +1007,7 @@ fn advance_token_by_first_byte_is_the_char_match() {
 }
 
 #[test]
-fn nested_comments_hide_braces_until_the_last_close() {
+fn nested_comments_hide_braces_until_the_last_close() -> Result<(), Broke> {
     // Cross a 64-byte boundary at the first opener and exceed u16 nesting.
     let pad = " ".repeat(62);
     let opens = "/*".repeat(65_536);
@@ -1000,12 +1016,12 @@ fn nested_comments_hide_braces_until_the_last_close() {
     let finished = format!("{unfinished}*/}}");
     for cpu in cpus() {
         for text in [&unfinished, &finished] {
-            same_tokens("deep comment", text, FrontmatterAllowed::No, cpu, Plant::Clean)
-                .expect("comment span and termination match rustc_lexer");
+            same_tokens("deep comment", text, FrontmatterAllowed::No, cpu, Plant::Clean)?;
         }
         assert_eq!(skip_body(cpu, &unfinished), Err(SkipError::Unclosed));
         assert_eq!(skip_body(cpu, &finished), Ok(finished.len() - 1));
     }
+    Ok(())
 }
 
 /// SWAR/SIMD hexadecimal digit scanning and raw string hash matching produce 100% bit-identical

@@ -105,11 +105,11 @@ pub(super) fn opt_effect_row<S: Sink>(p: &mut Parser<'_, S>) -> bool {
                     p.err_and_bump("expected effect name");
                     continue;
                 }
-                if !p.at(T!['}']) && !p.at(T![|]) && !p.expect(T![,]) {
+                if !p.at(T!['}']) && !p.at(T![|]) && !p.expect_token(T![,]) {
                     break;
                 }
             }
-            p.expect(T!['}']);
+            p.expect_token(T!['}']);
         } else if p.at(IDENT) {
             name_ref(p);
         }
@@ -294,7 +294,7 @@ fn record_type<S: Sink>(p: &mut Parser<'_, S>) {
         } else if p.at(IDENT) {
             let field = p.start();
             name(p);
-            p.expect(T![:]);
+            p.expect_token(T![:]);
             type_(p);
             if p.eat(T![=]) {
                 let default = p.start();
@@ -307,10 +307,10 @@ fn record_type<S: Sink>(p: &mut Parser<'_, S>) {
             continue;
         }
         if !p.at(T!['}']) {
-            p.expect(T![,]);
+            p.expect_token(T![,]);
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
     list.complete(p, RECORD_FIELD_LIST);
     m.complete(p, RECORD_TYPE);
 }
@@ -381,7 +381,7 @@ fn paren_or_tuple_type<S: Sink>(p: &mut Parser<'_, S>) {
             has_comma = true;
         }
     });
-    p.expect(T![')']);
+    p.expect_token(T![')']);
 
     let kind = if has_type && !has_comma {
         // test paren_type
@@ -446,7 +446,7 @@ fn array_or_slice_type<S: Sink>(p: &mut Parser<'_, S>) {
         let m = p.start();
         expressions::expr(p);
         m.complete(p, CONST_ARG);
-        p.expect(T![']']);
+        p.expect_token(T![']']);
         ARRAY_TYPE
     } else {
         // test_err array_type_missing_semi
@@ -788,7 +788,7 @@ fn pattern_type<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump_remap(T![builtin]);
     p.bump(T![#]);
     if p.eat_contextual_kw(T![pattern_type]) {
-        p.expect(T!['(']);
+        p.expect_token(T!['(']);
         // The `is` after the base is this builtin's: a path at the end of the base (`u8`, the
         // `T` of `*const T`) must not take it as a bare pattern type
         // (`#![blaze::pattern_types]`), or every pattern type of core (`NonNull`'s pointer,
@@ -804,7 +804,7 @@ fn pattern_type<S: Sink>(p: &mut Parser<'_, S>) {
         } else {
             pat_top(p);
         }
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         m.complete(p, PATTERN_TYPE);
     } else {
         p.error("expected `pattern_type`");
@@ -847,7 +847,7 @@ fn const_set_expr<S: Sink>(p: &mut Parser<'_, S>) {
         let m = p.start();
         p.bump(T!['(']);
         expressions::expr(p);
-        p.expect(T![')']);
+        p.expect_token(T![')']);
         m.complete(p, PAREN_EXPR);
     } else if paths::is_path_start(p) {
         let m = p.start();

@@ -251,7 +251,10 @@ mod tests {
             .children()
             .filter_map(ast::Fn::cast)
             .collect();
-        let parsed = |it: &ast::Fn| !it.body().unwrap().syntax().is_lazy();
+        let parsed = |it: &ast::Fn| {
+            let Some(body) = it.body() else { panic!("missing function body") };
+            !body.syntax().is_lazy()
+        };
         assert!(fns.iter().all(|it| it.body_is_lazy() && !parsed(it)));
 
         assert_eq!(attrs_including_inner(&fns[0]).count(), 0);
@@ -264,12 +267,9 @@ mod tests {
     fn the_outer_attributes_come_first_then_the_inner_ones() {
         let text = "/// outer\n#[a]\n#[b]\nmod m {\n    #![c]\n    //! inner\n    #![d]\n    #[e]\n    fn f() {}\n}\n";
         let file = SourceFile::parse(text, Edition::CURRENT);
-        let module = file
-            .tree()
-            .syntax()
-            .children()
-            .find_map(ast::Module::cast)
-            .unwrap();
+        let Some(module) = file.tree().syntax().children().find_map(ast::Module::cast) else {
+            panic!("missing module");
+        };
         let with_doc: Vec<(bool, bool)> = attrs_with_doc_including_inner(&module)
             .map(|it| (it.kind().is_inner(), matches!(it, ast::AnyAttr::DocComment(_))))
             .collect();
@@ -285,7 +285,12 @@ mod tests {
             ]
         );
         let names = |attrs: AttrsIncludingInner| -> Vec<String> {
-            attrs.map(|it| it.meta().unwrap().syntax().text().to_string()).collect()
+            attrs
+                .map(|it| {
+                    let Some(meta) = it.meta() else { panic!("missing attribute meta") };
+                    meta.syntax().text().to_string()
+                })
+                .collect()
         };
         assert_eq!(names(attrs_including_inner(&module)), ["a", "b", "c", "d"]);
         let any = ast::AnyHasAttrs::new(module);

@@ -136,7 +136,10 @@ fn value(text: &str, start: usize, token: &str, kind: SyntaxKind, map: &[usize],
                 out.push(token[3..token.len() - 2].to_owned());
             }
             Rule::Clean | Rule::ContinuationLfOnly | Rule::BlockDocRaw => {
-                out.push(doc_comment_value(token, followed_by_lf).expect("a doc comment").collect());
+                let Some(value) = doc_comment_value(token, followed_by_lf) else {
+                    panic!("expected a doc comment: {token:?}");
+                };
+                out.push(value.collect());
             }
         }
     }
@@ -164,16 +167,23 @@ fn seen(text: &str, rule: Rule) -> Vec<Seen> {
 /// A drawn source: its LF form, and the same with each line break CR LF where the tape says.
 fn drawn(tape: &Tape) -> (String, String) {
     let shebang = tape.one_in(4, "shebang");
-    let frontmatter = match tape.one_in(4, "frontmatter") {
-        true => Some(*tape.pick(FRONTMATTERS, "which frontmatter").expect("frontmatters")),
-        false => None,
+    let frontmatter = if tape.one_in(4, "frontmatter") {
+        let Some(&header) = tape.pick(FRONTMATTERS, "which frontmatter") else {
+            panic!("expected frontmatter choices");
+        };
+        header
+    } else {
+        ""
     };
-    let pieces = tape.vec(1..=12, "pieces", |tape| *tape.pick(PIECES, "piece").expect("pieces"));
+    let pieces = tape.vec(1..=12, "pieces", |tape| {
+        let Some(&piece) = tape.pick(PIECES, "piece") else { panic!("expected piece choices") };
+        piece
+    });
     let mut lf = String::new();
     if shebang {
         lf.push_str("#!/usr/bin/env run\n");
     }
-    lf.push_str(frontmatter.unwrap_or(""));
+    lf.push_str(frontmatter);
     lf.push_str(&pieces.join(" "));
     let mut mixed = String::with_capacity(lf.len() * 2);
     for c in lf.chars() {
@@ -232,7 +242,9 @@ fn the_oracle_catches_a_block_doc_comment_that_keeps_its_crs() {
 #[test]
 fn a_frontmatter_fence_before_cr_lf_is_no_error() {
     let text = "---\r\n[package]\r\n---\r\nfn f() {}\r\n";
-    let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::Yes).next().expect("a token");
+    let Some(token) = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::Yes).next() else {
+        panic!("expected a frontmatter token");
+    };
     assert!(
         matches!(token.kind, rustc_lexer::TokenKind::Frontmatter { invalid_infostring: true, .. }),
         "rustc_lexer's flag, which the parser does not read: {token:?}"
@@ -263,7 +275,10 @@ fn a_continuation_before_cr_lf_is_no_error() {
     let text = "let s = \"a \\\r\n    b\";\r\n";
     assert!(lexed(text).iter().all(|(_, e)| e.is_none()), "{:?}", lexed(text));
     let mut value = String::new();
-    unescape_str_breaking("a \\\r\n    b", line_break_len, |_, c| value.push(c.expect("no error")));
+    unescape_str_breaking("a \\\r\n    b", line_break_len, |_, c| {
+        let Ok(ch) = c else { panic!("unexpected line continuation error: {c:?}") };
+        value.push(ch);
+    });
     assert_eq!(value, "a b");
 }
 
@@ -282,7 +297,8 @@ fn a_raw_string_with_cr_lf_holds_lf() {
         if c == Ok('\n') {
             assert_eq!(r, 1..3, "the break's value comes from both its bytes");
         }
-        value.push(c.expect("no error"));
+        let Ok(ch) = c else { panic!("unexpected raw string error: {c:?}") };
+        value.push(ch);
     });
     assert_eq!(value, "a\nb");
     assert!(lexed("r\"a\r\nb\"").iter().all(|(_, e)| e.is_none()));

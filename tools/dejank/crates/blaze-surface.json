@@ -110,6 +110,33 @@
         "crates/blaze-surface/src/path.rs",
         "crates/blaze-surface/src/scratch.rs"
       ]
+    },
+    {
+      "lane": "H502",
+      "severity": "P2",
+      "summary": "Replaced all 28 byte_enum! invocations with plain Rust enums. Zero macro_rules! definitions and zero unwrap, expect, unwrap_err or expect_err calls remain under src, including tests.",
+      "mechanism": "Preserve repr(u8) discriminants, display names, refusal messages and ordered schema inputs. Each Record implementation delegates byte validation to check_byte_enum. Handle Option and Result explicitly. Static review only.",
+      "files": [
+        "crates/blaze-surface/src/column.rs",
+        "crates/blaze-surface/src/crate_graph.rs",
+        "crates/blaze-surface/src/file_items.rs",
+        "crates/blaze-surface/src/impl_index.rs",
+        "crates/blaze-surface/src/impl_row.rs",
+        "crates/blaze-surface/src/kind.rs",
+        "crates/blaze-surface/src/lang_items.rs",
+        "crates/blaze-surface/src/macro_def.rs",
+        "crates/blaze-surface/src/module_decls.rs",
+        "crates/blaze-surface/src/module_links.rs",
+        "crates/blaze-surface/src/module_scope.rs",
+        "crates/blaze-surface/src/path.rs",
+        "crates/blaze-surface/src/shape.rs",
+        "crates/blaze-surface/src/testing.rs",
+        "crates/blaze-surface/src/tests.rs",
+        "crates/blaze-surface/src/tests/file_items.rs",
+        "crates/blaze-surface/src/tests/scope_records.rs",
+        "crates/blaze-surface/src/through_scratch/borrow_tests.rs",
+        "crates/blaze-surface/src/through_scratch/tests.rs"
+      ]
     }
   ],
   "open": [

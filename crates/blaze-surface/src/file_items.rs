@@ -38,8 +38,7 @@ use crate::column::{
     finish_with, index_of, index_word, text_of, wide,
 };
 use crate::error::BuildError;
-// `byte_enum!` names `fmt`, `Portable`, `FormatError` and `at_of` where it is called.
-use crate::kind::{ItemIndex, ItemKind, Range, WrittenVis, WrittenVisTag, byte_enum};
+use crate::kind::{ItemIndex, ItemKind, Range, WrittenVis, WrittenVisTag, check_byte_enum};
 use crate::path::Rename;
 
 /// What an entry is, and what each kind has that the others have not. Every range is relative
@@ -455,23 +454,166 @@ pub enum AttrKind {
     Other,
 }
 
-byte_enum! {
-    /// [`AttrKind`]'s byte in a record; a `#[path]`'s literal is a field beside it.
-    pub(crate) enum AttrTag, refused as "a byte that is no attribute kind" {
-        Doc = 0 => "doc",
-        Cfg = 1 => "cfg",
-        CfgAttr = 2 => "cfg_attr",
-        Path = 3 => "path",
-        MacroExport = 4 => "macro_export",
-        Other = 5 => "other",
+/// [`AttrKind`]'s byte in a record; a `#[path]`'s literal is a field beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub(crate) enum AttrTag {
+    Doc = 0,
+    Cfg = 1,
+    CfgAttr = 2,
+    Path = 3,
+    MacroExport = 4,
+    Other = 5,
+}
+
+impl AttrTag {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Doc,
+        Self::Cfg,
+        Self::CfgAttr,
+        Self::Path,
+        Self::MacroExport,
+        Self::Other,
+    ];
+
+    /// The value whose byte is `byte`, if any.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Doc),
+            1 => Some(Self::Cfg),
+            2 => Some(Self::CfgAttr),
+            3 => Some(Self::Path),
+            4 => Some(Self::MacroExport),
+            5 => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Doc => 0,
+            Self::Cfg => 1,
+            Self::CfgAttr => 2,
+            Self::Path => 3,
+            Self::MacroExport => 4,
+            Self::Other => 5,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Doc => "doc",
+            Self::Cfg => "cfg",
+            Self::CfgAttr => "cfg_attr",
+            Self::Path => "path",
+            Self::MacroExport => "macro_export",
+            Self::Other => "other",
+        }
     }
 }
 
-byte_enum! {
-    /// Which stage found a syntax error.
-    pub enum ErrorOrigin, refused as "a byte that is no syntax error's origin" {
-        Lexer = 0 => "lexer",
-        Parser = 1 => "parser",
+impl fmt::Display for AttrTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for AttrTag {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for AttrTag {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("AttrTag"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Doc"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Cfg"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("CfgAttr"),
+        blaze_format::Part::U64(2),
+        blaze_format::Part::Str("Path"),
+        blaze_format::Part::U64(3),
+        blaze_format::Part::Str("MacroExport"),
+        blaze_format::Part::U64(4),
+        blaze_format::Part::Str("Other"),
+        blaze_format::Part::U64(5),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no attribute kind")
+    }
+}
+
+/// Which stage found a syntax error.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[repr(u8)]
+pub enum ErrorOrigin {
+    Lexer = 0,
+    Parser = 1,
+}
+
+impl ErrorOrigin {
+    /// Every value, in byte order: an array, so `for x in T::ALL` yields values.
+    pub const ALL: [Self; 2] = [Self::Lexer, Self::Parser];
+
+    /// The value whose byte is `byte`, if any.
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Lexer),
+            1 => Some(Self::Parser),
+            _ => None,
+        }
+    }
+
+    /// Its byte, as a record holds it.
+    pub const fn byte(self) -> u8 {
+        match self {
+            Self::Lexer => 0,
+            Self::Parser => 1,
+        }
+    }
+
+    /// Its name, as an error or a report prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Lexer => "lexer",
+            Self::Parser => "parser",
+        }
+    }
+}
+
+impl fmt::Display for ErrorOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// SAFETY: a value is its one byte, the same on every host and in every snapshot; it
+// names nothing interned.
+unsafe impl Portable for ErrorOrigin {}
+
+// SAFETY: `#[repr(u8)]` and fieldless: one byte, no padding, no reference. `check`
+// accepts exactly the bytes of the declared variants, so every byte it accepts is a
+// valid value; `PLAIN` and `SHALLOW_PLAIN` stay false, so no byte is read unchecked.
+unsafe impl blaze_format::Record for ErrorOrigin {
+    const SCHEMA: blaze_format::SchemaHash = blaze_format::schema_of(&[
+        blaze_format::Part::Str("ErrorOrigin"),
+        blaze_format::Part::U64(1),
+        blaze_format::Part::Str("Lexer"),
+        blaze_format::Part::U64(0),
+        blaze_format::Part::Str("Parser"),
+        blaze_format::Part::U64(1),
+    ]);
+
+    fn check(bytes: &[u8], buffer: &[u8]) -> Result<(), FormatError> {
+        check_byte_enum(bytes, buffer, Self::from_byte, "a byte that is no syntax error's origin")
     }
 }
 

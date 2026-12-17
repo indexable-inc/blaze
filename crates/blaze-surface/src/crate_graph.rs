@@ -870,6 +870,7 @@ mod tests {
     use super::*;
     use crate::column::{at_of, at_of_record};
     use blaze_format::Aligned;
+    use core::num::TryFromIntError;
 
     fn graph() -> Aligned {
         let key = |n| CrateItemKey(ContentId([n; 32]));
@@ -883,7 +884,10 @@ mod tests {
             CrateInput { key: key(3), edition: Edition::E2021, flags: CrateFlags::NONE, deps: &deps },
             CrateInput { key: key(4), edition: Edition::E2021, flags: CrateFlags::NONE, deps: &deps[..1] },
         ];
-        Aligned::copy_from(&build_crate_graph(&input, blaze_own::testing::heap().alloc()).unwrap())
+        let Ok(bytes) = build_crate_graph(&input, blaze_own::testing::heap().alloc()) else {
+            panic!("failed to build the four-crate graph");
+        };
+        Aligned::copy_from(&bytes)
     }
 
     fn reject(bytes: &[u8], at: usize, replacement: &[u8]) {
@@ -905,100 +909,109 @@ mod tests {
         });
         for _ in 0..2 {
             let result = build_crate_graph(&input, blaze_own::testing::heap().alloc());
-            assert_eq!(result.unwrap_err(), GraphError::Cycle { krate: key(2) });
+            let Err(error) = result else { panic!("accepted a cyclic graph") };
+            assert_eq!(error, GraphError::Cycle { krate: key(2) });
             input.reverse();
         }
     }
 
     #[test]
     fn empty_graph_still_has_canonical_column_offsets() {
-        let bytes = build_crate_graph(&[], blaze_own::testing::heap().alloc()).unwrap();
+        let Ok(bytes) = build_crate_graph(&[], blaze_own::testing::heap().alloc()) else {
+            panic!("failed to build the empty graph");
+        };
         let bytes = Aligned::copy_from(&bytes);
-        assert!(CrateGraphView::read(&bytes).unwrap().is_empty());
-        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+        let Ok(view) = CrateGraphView::read(&bytes) else { panic!("failed to read the empty graph") };
+        assert!(view.is_empty());
+        let Ok(header) = blaze_format::header(&bytes) else { panic!("failed to read graph header") };
+        let Ok(root) = usize::try_from(header.root) else { panic!("root offset exceeds usize") };
         reject(&bytes, root + offset_of!(GraphRoot, edges), &i32::MAX.to_le_bytes());
     }
 
     #[test]
-    fn graph_requires_exact_layout_and_partitions() {
+    fn graph_requires_exact_layout_and_partitions() -> Result<(), TryFromIntError> {
         let bytes = graph();
-        let view = CrateGraphView::read(&bytes).unwrap();
+        let Ok(view) = CrateGraphView::read(&bytes) else { panic!("failed to read graph") };
         for end in 0..bytes.len() {
             assert!(CrateGraphView::read(&bytes[..end]).is_err());
         }
         let mut longer = bytes.to_vec();
         longer.extend_from_slice(&[0; blaze_format::ALIGN]);
-        let len = u64::try_from(longer.len()).unwrap();
+        let len = u64::try_from(longer.len())?;
         let len_at = offset_of!(blaze_format::Header, len);
         longer[len_at..len_at + 8].copy_from_slice(&len.to_le_bytes());
         assert!(CrateGraphView::read(&Aligned::copy_from(&longer)).is_err());
-        let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+        let Ok(header) = blaze_format::header(&bytes) else { panic!("failed to read graph header") };
+        let root = usize::try_from(header.root)?;
         reject(&bytes, root + offset_of!(GraphRoot, words), &u32::MAX.to_le_bytes());
         reject(&bytes, root + offset_of!(GraphRoot, names) + 4, &u32::MAX.to_le_bytes());
         reject(&bytes, root + offset_of!(GraphRoot, names) + 4, &4u32.to_le_bytes());
         let field = root + offset_of!(GraphRoot, dependents);
-        let closure = i32::try_from(at_of_record(&view.closure[0], &bytes)).unwrap();
-        reject(&bytes, field, &(closure - i32::try_from(field).unwrap()).to_le_bytes());
-        let last = usize::try_from(at_of_record(&view.crates[3], &bytes)).unwrap();
+        let closure = i32::try_from(at_of_record(&view.closure[0], &bytes))?;
+        reject(&bytes, field, &(closure - i32::try_from(field)?).to_le_bytes());
+        let last = usize::try_from(at_of_record(&view.crates[3], &bytes))?;
         for start in [0u32, 1, 3, u32::MAX] {
             reject(&bytes, last + offset_of!(CrateRow, edges_at), &start.to_le_bytes());
         }
         for len in [0u32, u32::MAX] {
             reject(&bytes, last + offset_of!(CrateRow, edges_len), &len.to_le_bytes());
         }
-        let second = usize::try_from(at_of_record(&view.edges[1], &bytes)).unwrap();
+        let second = usize::try_from(at_of_record(&view.edges[1], &bytes))?;
         for start in [0u32, 2, u32::MAX] {
             reject(&bytes, second + offset_of!(EdgeRow, name_at), &start.to_le_bytes());
         }
         for len in [0u32, 2, 256, u32::MAX] {
             reject(&bytes, second + offset_of!(EdgeRow, name_len), &len.to_le_bytes());
         }
+        let names_at = usize::try_from(at_of(view.names, &bytes))?;
         for names in [b"aa", b"ba", b"a\xff"] {
-            reject(&bytes, usize::try_from(at_of(view.names, &bytes)).unwrap(), names);
+            reject(&bytes, names_at, names);
         }
+        Ok(())
     }
 
     #[test]
-    fn transitive_loads_cross_word_boundaries() {
+    fn transitive_loads_cross_word_boundaries() -> Result<(), TryFromIntError> {
         let key = |n| CrateItemKey(ContentId([n; 32]));
-        let mut input: [CrateInput<'_>; 65] = core::array::from_fn(|i| CrateInput {
-            key: key(u8::try_from(i + 1).unwrap()),
-            edition: Edition::E2021,
-            flags: CrateFlags::NONE,
-            deps: &[],
+        let mut input: [CrateInput<'_>; 65] = core::array::from_fn(|i| {
+            let Ok(id) = u8::try_from(i + 1) else { panic!("crate number exceeds u8") };
+            CrateInput { key: key(id), edition: Edition::E2021, flags: CrateFlags::NONE, deps: &[] }
         });
         let first = [DepInput { on: key(1), name: "first", flags: EdgeFlags::NONE }];
         let second = [DepInput { on: key(2), name: "second", flags: EdgeFlags::NONE }];
         input[1].deps = &first;
         input[64].deps = &second;
-        let bytes = build_crate_graph(&input, blaze_own::testing::heap().alloc()).unwrap();
+        let Ok(bytes) = build_crate_graph(&input, blaze_own::testing::heap().alloc()) else {
+            panic!("failed to build the 65-crate graph");
+        };
         let bytes = Aligned::copy_from(&bytes);
-        let view = CrateGraphView::read(&bytes).unwrap();
+        let Ok(view) = CrateGraphView::read(&bytes) else { panic!("failed to read graph") };
         let loads = view.closure_row(CrateIndex(64));
         let loaded_by = view.dependents_row(CrateIndex(0));
         assert_eq!(loads, &[3, 1]);
         assert_eq!(loaded_by, &[3, 1]);
         // Dropping just the transitive edge in both matrices preserves the transpose.
         let mut shortened = bytes.to_vec();
-        shortened[usize::try_from(at_of_record(&loads[0], &bytes)).unwrap()] = 2;
-        reject(&shortened, usize::try_from(at_of_record(&loaded_by[1], &bytes)).unwrap(), &[0]);
+        shortened[usize::try_from(at_of_record(&loads[0], &bytes))?] = 2;
+        reject(&shortened, usize::try_from(at_of_record(&loaded_by[1], &bytes))?, &[0]);
+        Ok(())
     }
 
     #[test]
-    fn graph_rejects_bad_tags_indices_order_and_matrices() {
+    fn graph_rejects_bad_tags_indices_order_and_matrices() -> Result<(), TryFromIntError> {
         let bytes = graph();
-        let view = CrateGraphView::read(&bytes).unwrap();
-        let first = usize::try_from(at_of_record(&view.crates[0], &bytes)).unwrap();
+        let Ok(view) = CrateGraphView::read(&bytes) else { panic!("failed to read graph") };
+        let first = usize::try_from(at_of_record(&view.crates[0], &bytes))?;
         reject(&bytes, first + offset_of!(CrateRow, edition), &0u16.to_le_bytes());
         reject(&bytes, first + offset_of!(CrateRow, flags), &16u16.to_le_bytes());
-        let edge = usize::try_from(at_of_record(&view.edges[0], &bytes)).unwrap();
+        let edge = usize::try_from(at_of_record(&view.edges[0], &bytes))?;
         for flags in [8u32, 65536] {
             reject(&bytes, edge + offset_of!(EdgeRow, flags), &flags.to_le_bytes());
         }
         for dep in [2u32, 3, u32::MAX] {
             reject(&bytes, edge + offset_of!(EdgeRow, dep), &dep.to_le_bytes());
         }
-        let prefix = usize::try_from(at_of_record(&view.prefixes[0], &bytes)).unwrap();
+        let prefix = usize::try_from(at_of_record(&view.prefixes[0], &bytes))?;
         reject(&bytes, prefix, &[2; 8]);
         for index in [1u32, u32::MAX] {
             reject(&bytes, prefix + offset_of!(PrefixRow, index), &index.to_le_bytes());
@@ -1008,17 +1021,20 @@ mod tests {
         reject(&reserved, first, &[0; 8]);
         // Even a consistent prefix index must not permit skipping a smaller ready crate.
         let mut reversed = bytes.to_vec();
-        let second = usize::try_from(at_of_record(&view.crates[1], &bytes)).unwrap();
+        let second = usize::try_from(at_of_record(&view.crates[1], &bytes))?;
         reversed[first..first + 8].fill(2);
         reversed[second..second + 8].fill(1);
         let index = prefix + offset_of!(PrefixRow, index);
         reversed[index..index + 4].copy_from_slice(&1u32.to_le_bytes());
         reject(&reversed, index + core::mem::size_of::<PrefixRow>(), &0u32.to_le_bytes());
+        let closure = usize::try_from(at_of_record(&view.closure[2], &bytes))?;
         for bits in [1u64, 4, 7, 5 | (1 << 63)] {
-            reject(&bytes, usize::try_from(at_of_record(&view.closure[2], &bytes)).unwrap(), &bits.to_le_bytes());
+            reject(&bytes, closure, &bits.to_le_bytes());
         }
+        let dependents = usize::try_from(at_of_record(&view.dependents[0], &bytes))?;
         for bits in [9u64, 15, 13 | (1 << 63)] {
-            reject(&bytes, usize::try_from(at_of_record(&view.dependents[0], &bytes)).unwrap(), &bits.to_le_bytes());
+            reject(&bytes, dependents, &bits.to_le_bytes());
         }
+        Ok(())
     }
 }

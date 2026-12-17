@@ -520,7 +520,10 @@ mod tests {
         }
         let mut expanded = Vec::new();
         for &from in &targets {
-            graph.for_each_target(from, &mut meter, |into| expanded.push((from, into))).unwrap();
+            crate::must_ok(
+                graph.for_each_target(from, &mut meter, |into| expanded.push((from, into))),
+                "expand component targets",
+            );
         }
         expanded.sort_unstable();
         assert_eq!(expanded, expected);

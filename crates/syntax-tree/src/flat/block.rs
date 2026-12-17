@@ -104,14 +104,16 @@ pub(super) fn room<T>(bytes: usize, len: usize) -> usize {
 }
 
 fn column_range<T>(bytes: usize, len: usize) -> core::ops::Range<usize> {
-    let size = len.checked_mul(size_of::<T>()).expect("a column of under usize::MAX bytes");
-    let at = Layout::from_size_align(bytes, align_of::<T>())
-        .expect("aligned column offset exceeds isize::MAX")
-        .pad_to_align()
-        .size();
-    let end = at.checked_add(size)
-        .filter(|&end| isize::try_from(end).is_ok())
-        .expect("column end exceeds isize::MAX");
+    let Some(size) = len.checked_mul(size_of::<T>()) else {
+        panic!("a column of under usize::MAX bytes");
+    };
+    let Ok(layout) = Layout::from_size_align(bytes, align_of::<T>()) else {
+        panic!("aligned column offset exceeds isize::MAX");
+    };
+    let at = layout.pad_to_align().size();
+    let Some(end) = at.checked_add(size).filter(|&end| isize::try_from(end).is_ok()) else {
+        panic!("column end exceeds isize::MAX");
+    };
     at..end
 }
 
@@ -136,6 +138,13 @@ unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
 impl Block {
+    fn layout(size: usize) -> Layout {
+        let Ok(layout) = Layout::from_size_align(size, ALIGN) else {
+            panic!("a block of under isize::MAX bytes");
+        };
+        layout
+    }
+
     /// A block of `size` bytes ([`room`]); none is allocated for 0. Its bytes are [`Kept`]: a
     /// tree lives as long as what holds it (a query's result, a lazy node's part), past any
     /// request, and dies on its own.
@@ -146,8 +155,7 @@ impl Block {
             let ptr = NonNull::<core::sync::atomic::AtomicU64>::dangling().cast();
             return Block { ptr, size, filled: 0, tag, held: None };
         }
-        let layout =
-            Layout::from_size_align(size, ALIGN).expect("a block of under isize::MAX bytes");
+        let layout = Self::layout(size);
         // A panic, not `handle_alloc_error`, whose default aborts the process: a block blaze-mem
         // cannot give (its size class's region used up, as in coord-98, or the system out of
         // memory) fails the job parsing this tree, and the daemon goes on serving the rest
@@ -182,8 +190,10 @@ impl Block {
     /// The bytes it holds in memory, which its tag counts: [`Block::size`] rounded up to its
     /// [`Kept`] block's class.
     pub(super) fn held(&self) -> usize {
-        let layout = Layout::from_size_align(self.size, ALIGN).expect("as `new` made it");
-        Kept::held(layout).expect("as `new` made it")
+        match Kept::held(Self::layout(self.size)) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("invalid layout for an allocated block: {error:?}"),
+        }
     }
 
     /// What its bytes count against.
@@ -275,7 +285,7 @@ impl Block {
 impl Drop for Block {
     fn drop(&mut self) {
         if self.size != 0 {
-            let layout = Layout::from_size_align(self.size, ALIGN).expect("as `new` made it");
+            let layout = Self::layout(self.size);
             // SAFETY: `ptr` was allocated by `new` from `Kept(tag)` with `layout` and is freed
             // only here, once; no column's values need dropping, and no column outlives its
             // tree's block (the module's invariant). A wrong layout or a second free corrupts
@@ -336,7 +346,9 @@ impl<T> Col<T> {
         // taking a pointer distance across allocations.
         let base = block.ptr.as_ptr();
         let start = self.ptr.as_ptr().cast::<u8>();
-        let bytes = size_of::<T>().checked_mul(self.len).expect("column size overflow");
+        let Some(bytes) = size_of::<T>().checked_mul(self.len) else {
+            panic!("column size overflow");
+        };
         assert!(
             bytes <= block.filled && base <= start && start <= base.wrapping_add(block.filled - bytes),
             "column outside writable storage"
@@ -388,6 +400,20 @@ mod tests {
         start..start.wrapping_add(col.len * size_of::<T>())
     }
 
+    fn below(rng: &mut SplitMix64, bound: u16) -> u16 {
+        let Ok(value) = u16::try_from(rng.below(u64::from(bound))) else {
+            panic!("random draw exceeded its u16 bound {bound}");
+        };
+        value
+    }
+
+    fn as_u64(n: usize) -> u64 {
+        let Ok(value) = u64::try_from(n) else {
+            panic!("test value {n} exceeds u64");
+        };
+        value
+    }
+
     /// A tree of `seed`: nodes nested up to 12 deep with kinds past a word's kind bits, tokens
     /// past a word's length bits, and top-level runs long enough that a token's parent is far
     /// back, so every column of a tree has values.
@@ -400,7 +426,7 @@ mod tests {
         for _ in 0..rng.index(3000) {
             match rng.index(8) {
                 0 if depth < 12 => {
-                    builder.start_node(SyntaxKind(u16::try_from(rng.below(1100)).unwrap()));
+                    builder.start_node(SyntaxKind(below(&mut rng, 1100)));
                     depth += 1;
                 }
                 1 if depth > 1 => {
@@ -409,7 +435,7 @@ mod tests {
                 }
                 2 => builder.token(SyntaxKind(3), &long[..1000 + rng.index(100)]),
                 _ => {
-                    let kind = SyntaxKind(u16::try_from(rng.below(1100)).unwrap());
+                    let kind = SyntaxKind(below(&mut rng, 1100));
                     builder.token(kind, &long[..1 + rng.index(8)])
                 }
             }
@@ -499,7 +525,7 @@ mod tests {
     fn columns_read_back_what_they_were_made_of() {
         for seed in 0..500 {
             let mut rng = SplitMix64::new(seed);
-            let mut len = || u16::try_from(rng.below(70)).unwrap();
+            let mut len = || below(&mut rng, 70);
             let words: Vec<u32> = (0..len()).map(|it| u32::from(it) ^ 0x5a5a_0000).collect();
             let wide: Vec<u64> = (0..len()).map(|it| u64::from(it) << 40 | 7).collect();
             let pairs: Vec<(u32, u32)> = (0..len()).map(u32::from).map(|it| (it, !it)).collect();
@@ -529,7 +555,7 @@ mod tests {
                     1 => b = block.put(&wide),
                     2 => c = block.put(&pairs),
                     3 => d = block.put(&kinds),
-                    _ => e = block.fill(filled, |n| u64::try_from(n).unwrap() * 3),
+                    _ => e = block.fill(filled, |n| as_u64(n) * 3),
                 }
             }
             assert_eq!(block.filled, block.size(), "seed {seed}");
@@ -548,9 +574,9 @@ mod tests {
     fn a_joined_column_is_its_parts_one_after_another() {
         for seed in 0..500 {
             let mut rng = SplitMix64::new(seed ^ 0x51ce);
-            let parts: Vec<Vec<u32>> = (0..u32::try_from(rng.below(6)).unwrap())
+            let parts: Vec<Vec<u32>> = (0..u32::from(below(&mut rng, 6)))
                 .map(|n| {
-                    let count = u32::try_from(rng.below(40)).unwrap();
+                    let count = u32::from(below(&mut rng, 40));
                     (0..count).map(|it| n << 16 | it).collect()
                 })
                 .collect();
@@ -589,7 +615,9 @@ mod tests {
         let mut block = Block::holding(4, Bytes::from_static(&WORD.0));
         let mut owned = block.put(&[0u32]);
         owned.as_mut_in(&block)[0] = 1;
-        let mut shared = block.borrow::<u32>(0, 1).expect("aligned stored word");
+        let Some(mut shared) = block.borrow::<u32>(0, 1) else {
+            panic!("expected an aligned stored word");
+        };
         assert_eq!(shared[0], 0);
         let _ = shared.as_mut_in(&block);
     }
@@ -611,17 +639,19 @@ mod tests {
     fn a_holding_block_keeps_its_allocation() {
         let tag = Tag::Fuzz;
         let before = tag::snapshot().get(tag).live;
-        let (block, col) = std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             frame::task(tag, |_| {
                 let mut block = Block::holding(room::<u64>(0, 64), Bytes::from_static(b"stored"));
-                let col = block.fill(64, |n| u64::try_from(n).unwrap() * 7);
+                let col = block.fill(64, |n| as_u64(n) * 7);
                 (block, col)
             })
-        })
-        .join()
-        .expect("the thread ran");
+        });
+        let (block, col) = match worker.join() {
+            Ok(pair) => pair,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         assert!(block.is_held());
-        assert_eq!(tag::snapshot().get(tag).live, before + u64::try_from(block.held()).unwrap());
+        assert_eq!(tag::snapshot().get(tag).live, before + as_u64(block.held()));
         let others: Vec<Vec<u64>> = (0..16).map(|_| vec![u64::MAX; 64]).collect();
         assert!(col.iter().copied().eq((0u64..).step_by(7).take(64)), "overwritten");
         drop(others);

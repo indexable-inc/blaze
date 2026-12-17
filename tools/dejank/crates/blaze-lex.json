@@ -131,6 +131,7 @@
     "H391 P2 files under crates/blaze-lex/src include tests.rs.",
     "H423 No macro_rules definitions or blaze-own containers. The lexer's interpolation frames hold scanner state. Static review only, no compilation or tests.",
     "H449 Static review covered table construction, SIMD block boundaries and bracket scanning. The delimiter lookup avoids a Stage-0 let-chain. ZIR reads Utf8 through as_str() and the cost example does not consume Utf8. Production remains no_std. The std_use lint exempts tests and the harness has no explicit extern crate std. Compilation, parity tests and SIMD performance remain unverified.",
-    "H490 Static review of PR #4323 and current sources. Reviewed scalar and SIMD tokenization, UTF-8 tails, raw delimiters and nested comments. No production change. Added coverage for 65536 nested comments at a 64-byte boundary, with and without the final close, and raw string, byte and C terminators one hash short through the 255-hash limit and beyond. No compilation or test execution."
+    "H490 Static review of PR #4323 and current sources. Reviewed scalar and SIMD tokenization, UTF-8 tails, raw delimiters and nested comments. No production change. Added coverage for 65536 nested comments at a 64-byte boundary, with and without the final close, and raw string, byte and C terminators one hash short through the 255-hash limit and beyond. No compilation or test execution.",
+    "H502 Removed unwrap/expect calls from lexer sources and tests. Two expect calls in examples/cost.rs at lines 50 and 168 remain outside this lane’s ownership. Zero internal macro_rules! definitions and zero unwrap, expect, unwrap_err or expect_err calls in src and tests. Static review only, no builds or tests."
   ]
 }

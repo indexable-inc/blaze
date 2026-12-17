@@ -105,7 +105,7 @@ fn list_in<S: Sink>(p: &mut Parser<'_, S>, flavor: Flavor) {
         m.abandon(p);
     }
 
-    p.expect(ket);
+    p.expect_token(ket);
     list_marker.complete(p, PARAM_LIST);
 }
 
@@ -321,7 +321,7 @@ fn opt_self_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> Result<(), Marke
     }
     m.complete(p, SELF_PARAM);
     if !p.at(T![')']) {
-        p.expect(T![,]);
+        p.expect_token(T![,]);
     }
     Ok(())
 }
@@ -405,11 +405,11 @@ pub(super) fn field_view_braces<S: Sink>(p: &mut Parser<'_, S>) {
             }
             bump_view_field_name(p, "expected a field name in view type");
         }
-        if !p.at(T!['}']) && !p.expect(T![,]) {
+        if !p.at(T!['}']) && !p.expect_token(T![,]) {
             break;
         }
     }
-    p.expect(T!['}']);
+    p.expect_token(T!['}']);
 }
 
 fn bump_view_field_name<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {

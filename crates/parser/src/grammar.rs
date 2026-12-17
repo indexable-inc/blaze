@@ -326,7 +326,7 @@ fn opt_visibility_inner<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) ->
     p.bump(T!['(']);
     p.eat(T![in]);
     paths::vis_path(p);
-    p.expect(T![')']);
+    p.expect_token(T![')']);
     m.complete(p, VISIBILITY_INNER);
     true
 }
@@ -409,7 +409,7 @@ fn interp_name<S: Sink>(p: &mut Parser<'_, S>) {
             p.in_full(|p| {
                 expressions::expr(p);
             });
-            p.expect(T!['}']);
+            p.expect_token(T!['}']);
         } else {
             p.bump(IDENT);
         }
@@ -605,5 +605,5 @@ fn delimited<S: Sink>(
         }
         m.complete(p, ERROR);
     }
-    p.expect(ket);
+    p.expect_token(ket);
 }

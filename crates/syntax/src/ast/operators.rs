@@ -218,7 +218,13 @@ mod tests {
     /// hir-ty's `binary_code`, as it was.
     fn infer_code(op: BinaryOp) -> u32 {
         let arith = |op: ArithOp| {
-            u32::try_from(ArithOp::ALL.iter().position(|it| *it == op).unwrap()).unwrap()
+            let Some(index) = ArithOp::ALL.iter().position(|it| *it == op) else {
+                panic!("missing {op:?} in ArithOp::ALL");
+            };
+            let Ok(code) = u32::try_from(index) else {
+                panic!("operator index {index} exceeds u32");
+            };
+            code
         };
         match op {
             BinaryOp::LogicOp(LogicOp::And) => 0,
@@ -256,7 +262,9 @@ mod tests {
     #[test]
     fn codes_are_the_ones_persisted() {
         for code in 0..BinaryOp::CODES {
-            let op = BinaryOp::from_code(code).expect("every code below CODES is an operator");
+            let Some(op) = BinaryOp::from_code(code) else {
+                panic!("missing operator for code {code}");
+            };
             assert_eq!(op.code(), code);
             assert_eq!(infer_code(op), code, "hir-ty's code of {op:?}");
             assert_eq!(column_word(Some(op)), code + 1, "hir-def's word of {op:?}");

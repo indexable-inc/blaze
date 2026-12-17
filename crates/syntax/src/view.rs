@@ -176,7 +176,7 @@ impl<T> Parse<T> {
     /// The root of the tree, borrowed.
     #[inline]
     pub fn root(&self) -> Node<'_> {
-        Node::root(self.tree.as_ref().expect("a parse holds its tree until dropped").flat())
+        Node::root(self.syntax_tree().flat())
     }
 }
 
@@ -188,7 +188,10 @@ impl<T: Typed> Parse<T> {
     /// When the root is not a `T` (an `ERROR` root of a fragment that did not parse).
     #[inline]
     pub fn view<'t>(&'t self) -> T::Of<'t> {
-        <T::Of<'t> as AstNode<'t>>::cast(self.root()).expect("a parse's root is of its type")
+        let Some(root) = <T::Of<'t> as AstNode<'t>>::cast(self.root()) else {
+            panic!("a parse's root is of its type");
+        };
+        root
     }
 }
 
@@ -311,7 +314,10 @@ impl<N: crate::AstNode + Typed> AstPtr<N> {
     #[inline]
     pub fn of<'t>(node: N::Of<'t>) -> AstPtr<N> {
         let syntax = <N::Of<'t> as AstNode<'t>>::syntax(&node);
-        AstPtr::try_from_raw(ptr(syntax)).expect("a view casts to its handle type")
+        let Some(pointer) = AstPtr::try_from_raw(ptr(syntax)) else {
+            panic!("a view casts to its handle type");
+        };
+        pointer
     }
 
     /// The node this points at under `root`, as a view.
@@ -322,7 +328,10 @@ impl<N: crate::AstNode + Typed> AstPtr<N> {
     #[inline]
     pub fn to_view<'t>(&self, root: Node<'t>) -> N::Of<'t> {
         let node = to_node(self.syntax_node_ptr(), root);
-        <N::Of<'t> as AstNode<'t>>::cast(node).expect("a pointer's node is of its type")
+        let Some(view) = <N::Of<'t> as AstNode<'t>>::cast(node) else {
+            panic!("a pointer's node is of its type");
+        };
+        view
     }
 
     #[inline]

@@ -219,23 +219,30 @@ fn without_the_extension_each_form_is_the_error_it_was() {
 }
 
 #[test]
-fn an_edit_that_makes_a_block_a_record_is_the_whole_parse() {
+fn an_edit_that_makes_a_block_a_record_is_the_whole_parse() -> Result<(), core::num::TryFromIntError> {
     // `,` inserted after `a`: the block `{ a }` is the record `{ a, }`.
     let before = "fn f(a: u8) { let x = { a }; }\n";
     let after = "fn f(a: u8) { let x = { a, }; }\n";
-    let at = TextSize::try_from(before.find(" };").unwrap()).unwrap();
+    let Some(offset) = before.find(" };") else { panic!("missing block end") };
+    let at = TextSize::try_from(offset)?;
     let edited = on(before).reparse_onto(TextRange::empty(at), after, Edition::CURRENT);
     assert_eq!(edited.extensions(), Extensions::RECORDS);
     assert_eq!(tree(&edited), tree(&on(after)));
     assert_eq!(pathless(&edited, SyntaxKind::RECORD_EXPR), 1);
     // And back: the `,` deleted.
-    let comma = TextSize::try_from(after.find(", }").unwrap()).unwrap();
-    let back = on(after).reparse_onto(TextRange::checked_at(comma, TextSize::of(',').unwrap()).unwrap(), before, Edition::CURRENT);
+    let Some(offset) = after.find(", }") else { panic!("missing record comma") };
+    let comma = TextSize::try_from(offset)?;
+    let Some(delete) = TextRange::checked_at(comma, TextSize::of(',')?) else {
+        panic!("comma range exceeds TextSize")
+    };
+    let back = on(after).reparse_onto(delete, before, Edition::CURRENT);
     assert_eq!(tree(&back), tree(&on(before)));
     assert_eq!(pathless(&back, SyntaxKind::RECORD_EXPR), 0);
     // An edit past the tokens that decide leaves a record value a record value.
     let longer = "fn f(a: u8) { let x = { a, b: 1 }; }\n";
-    let end = TextSize::try_from(after.find(" };").unwrap()).unwrap();
+    let Some(offset) = after.find(" };") else { panic!("missing record end") };
+    let end = TextSize::try_from(offset)?;
     let grown = on(after).reparse_onto(TextRange::empty(end), longer, Edition::CURRENT);
     assert_eq!(tree(&grown), tree(&on(longer)));
+    Ok(())
 }
