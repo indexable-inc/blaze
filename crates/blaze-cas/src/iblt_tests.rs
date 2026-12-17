@@ -129,10 +129,11 @@ fn iblt_set_difference_ignores_input_order_and_duplicates() {
         let universe = [[0; 32], [1; 32], [2; 32], [3; 32]];
         for local_mask in 0u32..16 {
             for remote_mask in 0u32..16 {
-                let mut local = cap::Vec::new();
-                let mut remote = cap::Vec::new();
-                let mut local_only = cap::Vec::new();
-                let mut remote_only = cap::Vec::new();
+                // Each local key is deliberately inserted twice.
+                let mut local = cap::Vec::with_capacity(2 * universe.len());
+                let mut remote = cap::Vec::with_capacity(universe.len());
+                let mut local_only = cap::Vec::with_capacity(universe.len());
+                let mut remote_only = cap::Vec::with_capacity(universe.len());
                 for (index, key) in universe.iter().copied().enumerate() {
                     let bit = 1 << index;
                     let in_local = local_mask & bit != 0;

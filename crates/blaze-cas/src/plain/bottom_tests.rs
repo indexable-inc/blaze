@@ -25,7 +25,7 @@ use blaze_core::{
 };
 use blaze_ids::ContentId;
 use blaze_keyed::kind::{Namespace, Tag};
-use blaze_own::{Alloc, DropWith, Erased, cap, replace_linear};
+use blaze_own::{Alloc, DropWith, Erased, Vec as OwnedVec, cap};
 use blaze_sim::{Broken, Config, Tape, check, controls};
 
 use super::{
@@ -97,7 +97,10 @@ fn device() -> FileName {
 
 impl Rig for Block {
     fn open(sim: Sim, plant: BottomPlant) -> Result<Self, Broken<Bottomed>> {
-        OverBlock::open(sim, device(), Limits::SIMULATED, System, plant).map_err(|e| broke("opening the device", e))
+        match OverBlock::open(sim, device(), Limits::SIMULATED, System, plant) {
+            Ok(block) => Ok(block),
+            Err(error) => Err(broke("opening the device", error)),
+        }
     }
 
     fn heads(&self) -> Option<(Generation, Generation)> {
@@ -185,7 +188,7 @@ struct Ledger {
 }
 
 /// Every key the ledger knows, and one never put, read and judged.
-fn judge<R: Rig>(store: &mut Driven<R, System>, ledger: &Ledger) -> Result<(), Broken<Bottomed>> using alloc: Alloc<'_> {
+fn judge<R: Rig>(#[blaze::consumes] store: &mut Driven<R, System>, ledger: &Ledger) -> Result<(), Broken<Bottomed>> using alloc: Alloc<'_> {
     for key_n in 0..=ledger.next {
         let found = store.get(&key(key_n)).map_err(|e| broke("a read", e))?;
         let bytes = found.map(|found| store.got(found).bytes);
@@ -207,13 +210,16 @@ fn judge<R: Rig>(store: &mut Driven<R, System>, ledger: &Ledger) -> Result<(), B
 }
 
 /// The store over `bottom`, opened.
-fn store<R: Rig>(bottom: R, opens: u64) -> Result<Driven<R, System>, Broken<Bottomed>> {
-    Driven::with(bottom, Path::new("/sim"), cfg(opens), System).map_err(|e| broke("opening the store", e))
+fn store<R: Rig>(#[blaze::consumes] bottom: R, opens: u64) -> Result<Driven<R, System>, Broken<Bottomed>> {
+    match Driven::with(bottom, Path::new("/sim"), cfg(opens), System) {
+        Ok(store) => Ok(store),
+        Err(error) => Err(broke("opening the store", error)),
+    }
 }
 
 /// A power cut: the store and the bottom let go of, the simulation crashed, both opened again,
 /// and the head the new open read judged against the last two generations.
-fn crash<R: Rig>(open: Driven<R, System>, plant: BottomPlant, opens: &mut u64) -> Result<Driven<R, System>, Broken<Bottomed>> {
+fn crash<R: Rig>(#[blaze::consumes] open: Driven<R, System>, plant: BottomPlant, opens: &mut u64) -> Result<Driven<R, System>, Broken<Bottomed>> {
     let bottom = open.into_driver();
     let heads = bottom.heads();
     let mut sim = bottom.into_inner();
@@ -431,7 +437,10 @@ impl Driver for Cutter {
 type Stepped = OverBlock<Cutter, System, BottomPlant>;
 
 fn open_stepped(sim: Sim, plant: BottomPlant) -> Result<Stepped, Broken<Bottomed>> {
-    OverBlock::open(Cutter { sim, left: None, cut: false }, device(), Limits::SIMULATED, System, plant).map_err(|e| broke("opening the device", e))
+    match OverBlock::open(Cutter { sim, left: None, cut: false }, device(), Limits::SIMULATED, System, plant) {
+        Ok(block) => Ok(block),
+        Err(error) => Err(broke("opening the device", error)),
+    }
 }
 
 /// A file of the stepped programme, and its bytes: `len` of them, other bytes for each `n`.
@@ -451,8 +460,10 @@ fn ask(bottom: &mut Stepped, effect: Effect, tag: EffectTag) -> Result<Option<Do
     for _ in 0..100_000 {
         let until = Deadline::after(bottom.now(), Duration::from_secs(60));
         bottom.poll(&mut out, until);
-        if let Some(at) = out.iter().position(|it| it.tag == tag) {
-            return Ok(Some(out.swap_remove(at).done));
+        for completion in out.drain(..) {
+            if completion.tag == tag {
+                return Ok(Some(completion.done));
+            }
         }
         if bottom.inner().cut {
             return Ok(None);
@@ -628,16 +639,8 @@ struct FlipProbe {
 }
 
 struct ProbeEvents {
-    slot_offsets: cap::Vec<u64>,
-    synthetic: cap::Vec<Completion>,
-}
-
-impl Drop for ProbeEvents {
-    fn drop(&mut self) {
-        let owner = Erased::new(System);
-        replace_linear(&mut self.slot_offsets, cap::Vec::new()).drop_with(owner.handle());
-        replace_linear(&mut self.synthetic, cap::Vec::new()).drop_with(owner.handle());
-    }
+    slot_offsets: OwnedVec<u64, System>,
+    synthetic: OwnedVec<Completion, System>,
 }
 
 impl FlipProbe {
@@ -649,14 +652,13 @@ impl FlipProbe {
             tear_next_slot: false,
             hold_next_sync: false,
             held_sync: None,
-            events: ProbeEvents { slot_offsets: cap::Vec::new(), synthetic: cap::Vec::new() },
+            events: ProbeEvents { slot_offsets: OwnedVec::new_in(System), synthetic: OwnedVec::new_in(System) },
         }
     }
 
     fn release_held_sync(&mut self) {
         if let Some(done) = self.held_sync.take() {
-            let owner = Erased::new(System);
-            with (alloc = owner.handle()) { self.events.synthetic.push(done); }
+            self.events.synthetic.push(done);
         }
     }
 }
@@ -664,20 +666,17 @@ impl FlipProbe {
 impl Driver for FlipProbe {
     fn submit(&mut self, effects: &mut Vec<Effect>) {
         let mut forward: Vec<Effect> = Vec::with_capacity(effects.len());
-        let owner = Erased::new(System);
         for effect in effects.drain(..) {
             if self.fail_next_sync {
                 if let Effect::Sync { tag, .. } = &effect {
                     self.fail_next_sync = false;
-                    with (alloc = owner.handle()) {
-                        self.events.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
-                    }
+                    self.events.synthetic.push(Completion { tag: *tag, done: Done::Failed(IoError("injected sync failure".to_string())) });
                     continue;
                 }
             }
             if let Effect::WriteAt { file, at, mut bytes, tag } = effect {
                 if at < 2 * self.super_bytes {
-                    with (alloc = owner.handle()) { self.events.slot_offsets.push(at); }
+                    self.events.slot_offsets.push(at);
                     if self.tear_next_slot {
                         self.tear_next_slot = false;
                         // Corrupt the slot bytes to simulate a torn superblock write.
@@ -698,10 +697,7 @@ impl Driver for FlipProbe {
 
     fn poll(&mut self, out: &mut Vec<Completion>, until: Deadline) -> usize {
         let mut count = self.events.synthetic.len();
-        self.events.synthetic.reverse();
-        while let Some(item) = self.events.synthetic.pop() {
-            out.push(item);
-        }
+        out.extend(self.events.synthetic.drain(..));
         let mut got: Vec<Completion> = Vec::new();
         self.sim.poll(&mut got, until);
         for item in got {
@@ -740,8 +736,10 @@ fn drive_one(bottom: &mut OverBlock<FlipProbe, System, BottomPlant>, effect: Eff
     for _ in 0..10_000 {
         let until = Deadline::after(bottom.now(), Duration::from_secs(60));
         bottom.poll(&mut out, until);
-        if let Some(at) = out.iter().position(|it| it.tag == tag) {
-            return out.swap_remove(at).done;
+        for completion in out.drain(..) {
+            if completion.tag == tag {
+                return completion.done;
+            }
         }
     }
     panic!("effect {tag:?} never completed");
@@ -900,8 +898,8 @@ fn superblock_snapshot_excludes_writes_landed_during_sync_data() {
     for _ in 0..10_000 {
         let until = Deadline::after(bottom.now(), Duration::from_secs(60));
         bottom.poll(&mut out, until);
-        if let Some(at) = out.iter().position(|it| it.tag == EffectTag(1)) {
-            done0 = Some(out.swap_remove(at).done);
+        done0 = out.drain(..).find(|item| item.tag == EffectTag(1)).map(|item| item.done);
+        if done0.is_some() {
             break;
         }
     }

@@ -16,7 +16,7 @@ use blaze_ids::{ContentId, crc32c};
 use blaze_int::Int;
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
-use blaze_own::{Arc, DropWith, Erased, LinearGuard, Share, cap::Vec as CapVec, replace_linear};
+use blaze_own::{Arc, DropWith, Erased, Share, cap::Vec as CapVec, replace_linear};
 use blaze_queue::SegQueue;
 
 use crate::Key;
@@ -847,14 +847,10 @@ impl SidecarIndex {
     pub(super) fn missing(&self) -> impl Iterator<Item = (ContentId, bool)> + '_ {
         // Backfill order determines the order of appended records.
         // The iterator owns its buffer beyond this scope, including when abandoned early.
-        let values = with (alloc = SIDECAR_OWNER.handle()) {
-            let mut missing = CapVec::with_capacity(self.missing_sidecar_segs.len());
-            missing.extend_from_iter(self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed)));
-            missing.sort_unstable_by_key(|&(digest, _)| core::cmp::Reverse(digest));
-            missing
-        };
-        let mut missing = LinearGuard::new(values, |v| v.drop_with(SIDECAR_OWNER.handle()));
-        core::iter::from_fn(move || missing.pop())
+        let mut missing = blaze_own::Vec::with_capacity_in(self.missing_sidecar_segs.len(), SIDECAR_ALLOC);
+        missing.extend(self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed)));
+        missing.sort_unstable_by_key(|&(digest, _)| digest);
+        missing.into_iter()
     }
 
     pub(super) fn drain_corrupt(&mut self, mapped: impl Fn(u64) -> bool) {
@@ -1256,8 +1252,8 @@ mod tests {
     fn sparse_live_root_offsets_borrow_their_exact_frames() {
         let mut bytes = SidecarRecord::new();
         with (alloc = SIDECAR_OWNER.handle()) {
-            let mut roots = CapVec::new();
-            let mut records = CapVec::new();
+            let mut roots = CapVec::with_capacity(256);
+            let mut records = CapVec::with_capacity(256);
             for i in 0..512u32 {
                 let key = ContentId::of("sidecar offset test", &i.to_le_bytes());
                 let digest = root_filter_digest(&key);

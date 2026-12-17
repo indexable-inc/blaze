@@ -334,7 +334,9 @@ impl<A: Allocator + Clone> RePgm<A> {
         alloc: A,
     ) -> Result<Self, Error> {
         let erased = Erased::new(&alloc);
-        let (bytes, split) = with (alloc = erased.handle()) { Self::encode(len, key_at, epsilon) }?;
+        let (bytes, split) = with alloc = erased.handle() {
+            Self::encode(len, key_at, epsilon)?
+        };
         Ok(Self { bytes, alloc, split, len, epsilon })
     }
 
@@ -344,7 +346,10 @@ impl<A: Allocator + Clone> RePgm<A> {
         epsilon: u16,
     ) -> Result<(Vec<u8>, usize), Error> using alloc: Alloc<'_> {
         let count = u32::try_from(len).map_err(Error::TooLarge)?;
-        let mut bytes = Vec::try_with_capacity(HEADER).map_err(Error::Allocation)?;
+        let mut bytes = match Vec::try_with_capacity(HEADER) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(Error::Allocation(error)),
+        };
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&count.to_le_bytes());
         bytes.extend_from_slice(&epsilon.to_le_bytes());
@@ -765,20 +770,23 @@ mod tests {
         const EPSILON: u16 = 16;
         let mut metrics = [(0, 0); 3];
         with alloc = blaze_own::testing::heap().alloc() {
+            let count = blaze_int::Cast::<usize, u64>::widen(N);
             let mut uniform = Vec::with_capacity(N);
+            uniform.extend_from_iter((0..count).map(|i| 11 + i * 4096));
             let mut skewed = Vec::with_capacity(N);
+            skewed.extend_from_iter((0..count).map(|i| {
+                must_ok(u64::try_from(u128::from(i).pow(4) / 8), "skewed key") + i + 13
+            }));
             let mut clustered = Vec::with_capacity(N);
             let mut key = 17u64;
-            for i in 0..blaze_int::Cast::<usize, u64>::widen(N) {
-                uniform.push(11 + i * 4096);
-                skewed.push(must_ok(u64::try_from(u128::from(i).pow(4) / 8), "skewed key") + i + 13);
+            for i in 0..count {
                 let group = i / 73;
                 key += if i % 73 == 0 { 1 << (20 + group % 20) } else { 1 + group % 7 };
                 clustered.push(key);
             }
             for (i, keys) in [uniform.as_slice(), skewed.as_slice(), clustered.as_slice()].into_iter().enumerate() {
                 let (bytes, height) = check_keys(keys, EPSILON);
-                assert!((1..=3).contains(&height));
+                assert!(height >= 1 && height <= 3);
                 assert!(bytes < N, "expected at least an eightfold reduction from 8 bytes/key");
                 if i != 0 {
                     assert!(height > 1, "exercise sampled routing on nonuniform keys");

@@ -620,19 +620,22 @@ enum IndexVec {
     Usize(CapVec<usize>),
 }
 
+impl<'a> DropWith<Alloc<'a>> for IndexVec {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::U32(v) => v.drop_with(alloc),
+            Self::Usize(v) => v.drop_with(alloc),
+        }
+    }
+}
+
 impl IndexVec {
     fn try_column(len: usize, compact: bool) -> Result<Self, blaze_own::AllocFailure> using alloc: Alloc<'_> {
         if compact {
             Ok(Self::U32(CapVec::try_with_capacity(len)?))
         } else {
             Ok(Self::Usize(CapVec::try_with_capacity(len)?))
-        }
-    }
-
-    fn release(&mut self, alloc: Alloc<'_>) {
-        match self {
-            Self::U32(v) => replace_linear(v, CapVec::new()).drop_with(alloc),
-            Self::Usize(v) => replace_linear(v, CapVec::new()).drop_with(alloc),
         }
     }
 
@@ -664,8 +667,7 @@ impl IndexVec {
                     let mut wide = CapVec::<usize>::with_capacity(v.len().saturating_add(1));
                     wide.extend_from_iter(v.iter().map(|&n| usize::try_from(n).unwrap_or(usize::MAX)));
                     wide.push(end);
-                    let mut old = replace_linear(self, Self::Usize(wide));
-                    old.release(alloc);
+                    replace_linear(self, Self::Usize(wide)).drop_with(alloc);
                 }
             },
             Self::Usize(v) => v.push(end),
@@ -694,8 +696,8 @@ impl Drop for Readers<'_> {
         let alloc = self.alloc.local();
         replace_linear(&mut self.keys, CapVec::new()).drop_with(alloc);
         replace_linear(&mut self.items, CapVec::new()).drop_with(alloc);
-        self.ends.release(alloc);
-        self.slots.release(alloc);
+        replace_linear(&mut self.ends, IndexVec::U32(CapVec::new())).drop_with(alloc);
+        replace_linear(&mut self.slots, IndexVec::U32(CapVec::new())).drop_with(alloc);
     }
 }
 
@@ -735,16 +737,16 @@ impl<'a> Readers<'a> {
     }
 
     fn reindex(&mut self) {
+        let alloc = self.alloc.local();
         let compact = Self::compact_slots(self.keys.len());
         if compact != matches!(&self.slots, IndexVec::U32(_)) {
-            self.slots.release(self.alloc.local());
-            self.slots = if compact {
+            let slots = if compact {
                 IndexVec::U32(CapVec::new())
             } else {
                 IndexVec::Usize(CapVec::new())
             };
+            replace_linear(&mut self.slots, slots).drop_with(alloc);
         }
-        let alloc = self.alloc.local();
         match &mut self.slots {
             IndexVec::U32(v) => Self::fill_slots(&self.keys, v, u32::MAX, 0u32.., alloc),
             IndexVec::Usize(v) => Self::fill_slots(&self.keys, v, usize::MAX, 0usize.., alloc),
@@ -928,10 +930,10 @@ impl<'a> Readers<'a> {
         with alloc = cap {
             out.keys.try_reserve_exact(cells)?;
             out.items.try_reserve_exact(pairs.len())?;
-            out.ends.release(cap);
-            out.ends = IndexVec::try_column(cells, u32::try_from(pairs.len()).is_ok())?;
-            out.slots.release(cap);
-            out.slots = IndexVec::try_column(slots, Self::compact_slots(cells))?;
+            let ends = IndexVec::try_column(cells, u32::try_from(pairs.len()).is_ok())?;
+            replace_linear(&mut out.ends, ends).drop_with(cap);
+            let index = IndexVec::try_column(slots, Self::compact_slots(cells))?;
+            replace_linear(&mut out.slots, index).drop_with(cap);
         }
         Ok(out.fill_sorted(pairs))
     }
@@ -1917,8 +1919,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let mut owed_before = LinearGuard::new(
             Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
             |mut map: Map<NameKey, CapVec<Name>, DigestState, SharedAlloc<'a>>| {
+                let local = alloc.local();
                 for names in map.values_mut() {
-                    replace_linear(names, CapVec::new()).drop_with(alloc.local());
+                    replace_linear(names, CapVec::new()).drop_with(local);
                 }
             },
         );
@@ -1926,10 +1929,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let prior_tasks = guard_column(with alloc = cap { engine.view.owed_tasks()? }, cap);
         for planned in prior_tasks.iter() {
             engine.has_prior_rows = true;
-            with alloc = alloc.local() {
-                owed_before.entry(NameKey(planned.file)).or_insert_with(CapVec::new)
-                    .try_push(planned.name).map_err(|refused| refused.why)?;
-            }
+            let names = owed_before.entry(NameKey(planned.file)).or_insert_with(CapVec::new);
+            with alloc = cap { names.try_push(planned.name).map_err(|refused| refused.why)?; }
         }
         drop(prior_tasks);
         let mut cells = guard_column(with alloc = cap { engine.view.owed_cells()? }, cap);

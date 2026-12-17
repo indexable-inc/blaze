@@ -236,12 +236,12 @@ impl<K: Copy + Eq + Hash> ZSet<K> {
     }
 
     fn narrow(wide: &OrderMap<K, i128>) -> Result<Self, ZSetError> using alloc: Alloc<'_> {
-        let mut result = LinearGuard::new(Self::new(), move |v: Self| v.drop_with(alloc));
+        let mut result = guard(Self::new(), alloc);
         for (&key, &weight) in wide.iter() {
             let narrow = ZWeight::try_from(weight).map_err(|cause| ZSetError::WeightOutOfRange { value: weight, cause })?;
-            result.set_weight(key, narrow);
+            result.0.set_weight(key, narrow);
         }
-        Ok(LinearGuard::dismiss(result))
+        Ok(LinearGuard::dismiss(result).0)
     }
 }
 
@@ -616,11 +616,11 @@ impl<'storage> DbspImplIndex<'storage> {
             .copied()
             .filter(|change| plant != DbspPlant::ForgetNegativeRetraction || change.weight >= 0);
         let batch = ZSet::consolidate(edits.map(ImplChange::entry))?;
-        let batch = LinearGuard::new(batch, move |v: ZSet<ImplKey>| v.drop_with(alloc));
-        let applied = stats.delta_impls_applied.checked_add(crate::len64(batch.len())).ok_or(ZSetError::DeltaCountOverflow)?;
+        let batch = guard(batch, alloc);
+        let applied = stats.delta_impls_applied.checked_add(crate::len64(batch.0.len())).ok_or(ZSetError::DeltaCountOverflow)?;
         let mut changes = guard((OrderSet::<Def>::new(), OrderSet::<Def>::new()), alloc);
         let (retired, added) = &mut changes.0;
-        for ZEntry { key, weight } in batch.entries() {
+        for ZEntry { key, weight } in batch.0.entries() {
             if key.head.0 != key.row.shape || matches!(key.head.0, Shape::AnyInt | Shape::AnyFloat) {
                 return Err(ZSetError::InvalidImplHead {
                     impl_def: key.row.impl_def,
@@ -653,7 +653,7 @@ impl<'storage> DbspImplIndex<'storage> {
         }
         let mut affected = guard((OrderSet::<(TraitId, SelfHeadKey)>::new(), OrderSet::<TraitId>::new()), alloc);
         let (touched, blankets) = &mut affected.0;
-        for ZEntry { key, weight } in batch.entries() {
+        for ZEntry { key, weight } in batch.0.entries() {
             let old = self.impl_weight(key.trait_id, key.head, &key.row);
             let next = old + weight;
             update_bucket(&mut self.impls, key.trait_id, TraitImpls::new, |rows| {
@@ -668,9 +668,9 @@ impl<'storage> DbspImplIndex<'storage> {
                 }
             }
         }
-        let mut invalid = LinearGuard::new(Set::<u128>::new(), move |v: Set<u128>| v.drop_with(alloc));
-        self.invalidate_impl_join(touched, blankets, retired.iter().chain(added.iter()).copied(), &mut invalid);
-        let mut rows = LinearGuard::new(Vec::<ImplRow>::new(), move |v: Vec<ImplRow>| v.drop_with(alloc));
+        let mut invalid = guard(Set::<u128>::new(), alloc);
+        self.invalidate_impl_join(touched, blankets, retired.iter().chain(added.iter()).copied(), &mut invalid.0);
+        let mut rows = guard(Vec::<ImplRow>::new(), alloc);
         for &trait_id in blankets.iter() {
             if let Some(impls) = self.impls.get_mut(&trait_id) {
                 impls.0.refresh_blankets();
@@ -682,7 +682,7 @@ impl<'storage> DbspImplIndex<'storage> {
         }
         for &(trait_id, head) in touched.iter() {
             if let Some(impls) = self.impls.get_mut(&trait_id) {
-                impls.0.refresh(head, &mut rows);
+                impls.0.refresh(head, &mut rows.0);
             }
         }
         for &(trait_id, _) in touched.iter() {
@@ -691,8 +691,8 @@ impl<'storage> DbspImplIndex<'storage> {
             }
         }
         stats.delta_impls_applied = applied;
-        stats.invalidated_goals = stats.invalidated_goals.saturating_add(crate::len64(invalid.len()));
-        Ok(LinearGuard::dismiss(invalid))
+        stats.invalidated_goals = stats.invalidated_goals.saturating_add(crate::len64(invalid.0.len()));
+        Ok(LinearGuard::dismiss(invalid).0)
     }
 
     /// The support projection of the bilinear join for an impl-only update.

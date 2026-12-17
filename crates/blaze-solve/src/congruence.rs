@@ -9,6 +9,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 use crate::{index, len64};
 use crate::canon::{self, WordKind};
+use crate::guarded::guard;
 use crate::share::{MOST_KEY_WORDS, SOLVER_CODE_ID};
 
 const GOAL: u16 = 256;
@@ -501,11 +502,11 @@ impl CongruenceTable {
         }
         let start = self.trail.len();
         let scratch = replace_linear(&mut self.parser, Vec::new());
-        let mut parser = LinearGuard::new(scratch, move |v: Vec<Parsed>| v.drop_with(alloc));
+        let mut parser = guard(scratch, alloc);
         let mut at = 0;
-        let result = self.read_form(words, &mut at, WordKind::Term, &mut parser);
-        parser.clear();
-        replace_linear(&mut self.parser, LinearGuard::dismiss(parser)).drop_with(alloc);
+        let result = self.read_form(words, &mut at, WordKind::Term, &mut parser.0);
+        parser.0.clear();
+        replace_linear(&mut self.parser, LinearGuard::dismiss(parser).0).drop_with(alloc);
         if result.is_err() {
             self.undo_to(start);
         }
@@ -529,10 +530,10 @@ impl CongruenceTable {
             .ok_or(CongruenceError::Malformed { at: 4 })?;
         let start = self.trail.len();
         let scratch = replace_linear(&mut self.parser, Vec::new());
-        let mut parser = LinearGuard::new(scratch, move |v: Vec<Parsed>| v.drop_with(alloc));
-        let result = self.read_goal_parts(words, env_end, &mut parser);
-        parser.clear();
-        replace_linear(&mut self.parser, LinearGuard::dismiss(parser)).drop_with(alloc);
+        let mut parser = guard(scratch, alloc);
+        let result = self.read_goal_parts(words, env_end, &mut parser.0);
+        parser.0.clear();
+        replace_linear(&mut self.parser, LinearGuard::dismiss(parser).0).drop_with(alloc);
         if result.is_err() {
             self.undo_to(start);
         }
@@ -973,7 +974,6 @@ impl<'a> DropWith<Alloc<'a>> for CongruenceTable {
 #[cfg(test)]
 #[test]
 fn wide_signatures_bound_rehash_work_and_rollback_the_whole_path() -> Result<(), CongruenceError> {
-    use crate::guarded::guard;
     use crate::testing::tys::TestTys;
     use crate::{TyKind, Tys};
 

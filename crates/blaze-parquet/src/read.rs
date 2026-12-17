@@ -352,11 +352,13 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
             }
             match leaf.physical {
                 physical::INT32 => {
-                    let raw = i32::from_le_bytes(raw.try_into().ok()?);
+                    let Ok(bytes) = raw.try_into() else { return None };
+                    let raw = i32::from_le_bytes(bytes);
                     Some(if unsigned { u32::from_ne_bytes(raw.to_ne_bytes()).into() } else { raw.into() })
                 }
                 physical::INT64 => {
-                    let raw = i64::from_le_bytes(raw.try_into().ok()?);
+                    let Ok(bytes) = raw.try_into() else { return None };
+                    let raw = i64::from_le_bytes(bytes);
                     Some(if unsigned { u64::from_ne_bytes(raw.to_ne_bytes()).into() } else { raw.into() })
                 }
                 _ => None,
@@ -396,9 +398,9 @@ impl<'a, A: Allocator + Copy> File<'a, A> {
     /// Every row group's columns `columns`, a batch each. Release the result with
     /// the same allocation capability. Each batch owns its column buffers.
     pub fn read(&self, columns: &[usize]) -> Result<cap::Vec<Batch<A>>, ParquetError> using alloc: Alloc<'_> {
-        let batches = cap::Vec::<Batch<A>>::try_with_capacity(self.row_groups().min(INITIAL_CAPACITY))
+        let mut out = scratch::<Batch<A>>(alloc);
+        out.try_reserve_exact(self.row_groups().min(INITIAL_CAPACITY))
             .map_err(|why| allocation("", why))?;
-        let mut out = LinearGuard::new(batches, move |v| v.drop_with(alloc));
         for group in 0..self.row_groups() {
             out.try_push(self.read_group(group, columns)?).map_err(|r| allocation("", r.why))?;
         }

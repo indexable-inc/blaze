@@ -1,7 +1,7 @@
 //! The cell index shared by a phase's workers. A view borrows it immutably. Insertion,
 //! replacement, removal and growth all require an exclusive borrow on the engine thread.
 
-use blaze_own::{AllocFailure, SharedAlloc, brand::replace_linear, cap::Vec};
+use blaze_own::{AllocFailure, DropWith, SharedAlloc, cap::Vec, replace_linear, take_option};
 
 use crate::engine::CellId;
 use crate::last::guard_column;
@@ -151,11 +151,12 @@ impl<'a, V> CellTable<'a, V> {
         self.get(id).is_some()
     }
 
-    fn replace_slots(&mut self, mut slots: Vec<Slot>) {
+    fn replace_slots(&mut self, #[blaze::consumes] mut slots: Vec<Slot>) {
+        let alloc = self.alloc.local();
         for slot in self.slots.iter().filter(|slot| slot.row != usize::MAX) {
             place(&mut slots, *slot);
         }
-        with alloc = self.alloc.local() { replace_linear(&mut self.slots, slots).free() };
+        replace_linear(&mut self.slots, slots).drop_with(alloc);
     }
 
     fn next_size(&self) -> usize {
@@ -296,8 +297,8 @@ struct OrderedRows<'t, 'a, V> {
 
 impl<V> Drop for OrderedRows<'_, '_, V> {
     fn drop(&mut self) {
-        if let Some(order) = self.scratch.as_mut() {
-            with alloc = self.table.alloc.local() { order.clear_and_free() };
+        if let Some(order) = take_option(&mut self.scratch) {
+            order.drop_with(self.table.alloc.local());
         }
     }
 }

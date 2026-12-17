@@ -49,7 +49,7 @@ use super::{
     format::record_crc,
     Temperature, test_root,
 };
-use crate::{Key, must_ok};
+use crate::{Key, must_ok, must_some};
 
 const TAG: Tag = Tag(1);
 const CAP: u64 = 64 << 10;
@@ -391,7 +391,8 @@ struct GcRecoveryRecord {
 /// store read or its reach planner. Keep the serialization independent of `sorted_keys`.
 #[derive(Clone, Default)]
 struct GcRecoveryOracle {
-    roots: std::vec::Vec<(&'static str, Key)>,
+    // The history has five retained roots and one eviction candidate.
+    roots: [Option<(&'static str, Key)>; 6],
     records: std::vec::Vec<GcRecoveryRecord>,
 }
 
@@ -424,14 +425,15 @@ impl GcRecoveryOracle {
 
     fn root(&mut self, name: &'static str, tag: ReservedTag, keys: &[Key]) {
         let key = self.edges(tag, keys);
-        self.roots.push((name, key));
+        let slot = must_some(self.roots.iter_mut().find(|slot| slot.is_none()), "GC fixture root slot");
+        *slot = Some((name, key));
     }
 
     fn check(&self, store: &Plain<&Frame>, step: &'static str) -> RecoveryResult<()> {
         // Inspect the manifest itself so even an expired damaged/evicted root is rejected.
         let roots = store.roots();
         for (name, key) in &roots {
-            let Some((_, expected)) = self.roots.iter().find(|(want, _)| *want == name.as_str()) else {
+            let Some((_, expected)) = self.roots.iter().flatten().find(|(want, _)| *want == name.as_str()) else {
                 return Err(Broken::Oracle(RecoveryBroken::DanglingRootStillPresent {
                     step, root: name.clone(),
                 }));
@@ -440,14 +442,14 @@ impl GcRecoveryOracle {
                 return Err(bad_history("GC recovery root names the wrong record"));
             }
         }
-        for (name, key) in &self.roots {
+        for (name, key) in self.roots.iter().flatten() {
             if store.root_named(name) != Some(*key) {
                 return Err(Broken::Oracle(RecoveryBroken::HealthyRootLost {
                     step, root: (*name).to_owned(),
                 }));
             }
         }
-        if roots.len() != self.roots.len() {
+        if roots.len() != self.roots.iter().flatten().count() {
             return Err(bad_history("GC recovery manifest has duplicate roots"));
         }
         // Check leaves first so the planted edge loss reports the exact missing child.

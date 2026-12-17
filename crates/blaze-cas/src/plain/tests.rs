@@ -27,7 +27,7 @@
 
 use std::{
     alloc::{Allocator, Global},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     time::Duration,
 };
@@ -37,6 +37,7 @@ use blaze_core::{
     sim::{Faults, Sim},
     wait::Deadline,
 };
+use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_keyed::{
     exec::RecordRef,
@@ -119,6 +120,8 @@ fn value(n: u32) -> Vec<u8> {
 }
 
 struct Actor<'f> {
+    /// The base of this actor's disjoint range of completion tags.
+    tags: u64,
     /// The process's store, its tables in the run's frame.
     store: Plain<&'f Frame>,
     effects: Vec<Effect>,
@@ -280,10 +283,11 @@ impl<'f> Actor<'f> {
     }
 
     fn injecting(cfg: PlainConfig<&'f Frame>, root: &'f Frame, plant: Plant, inject: Option<Place>) -> Actor<'f> {
+        let tags = cfg.tags;
         let mut store = Plain::planted(cfg, root, plant);
         let mut effects = Vec::new_in(Global);
         store.open_whole(&mut effects);
-        Actor { store, effects, inject, armed: false, fired: false, kinds: BTreeMap::new(), meter: Meter::default() }
+        Actor { tags, store, effects, inject, armed: false, fired: false, kinds: BTreeMap::new(), meter: Meter::default() }
     }
 
     /// Before submit: what each effect asked is, when this actor injects; the merge meter's
@@ -326,6 +330,11 @@ fn run(sim: &mut Sim, actors: &mut [Actor<'_>], budget: &mut Option<u32>) -> boo
 /// The trace only observes: every statement of the untraced run is the same, in the same
 /// order, and the trace reads (never takes) what the run holds.
 fn run_traced(sim: &mut Sim, actors: &mut [Actor<'_>], budget: &mut Option<u32>, taken: &mut u32, trace: &mut Option<Trace>) -> bool {
+    let mut owners = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: Global, capacity: Some(actors.len()) });
+    for (i, actor) in actors.iter().enumerate() {
+        assert_eq!(actor.tags % TAGS, 0);
+        assert!(owners.insert(actor.tags / TAGS, i).is_none());
+    }
     let mut done: Vec<Completion> = Vec::new_in(Global);
     for _ in 0..1_000_000 {
         for (i, actor) in actors.iter_mut().enumerate() {
@@ -360,7 +369,9 @@ fn run_traced(sim: &mut Sim, actors: &mut [Actor<'_>], budget: &mut Option<u32>,
                 *left -= 1;
             }
             *taken += 1;
-            let actor = must_some(actors.iter_mut().find(|it| it.store.owns(completion.tag)), "a store asked for it");
+            let index = must_some(owners.get(&(completion.tag.0 / TAGS)), "a store asked for it");
+            let actor = &mut actors[*index];
+            assert!(actor.store.owns(completion.tag));
             actor.injected(&mut completion);
             if let Some(trace) = trace {
                 trace.done(&completion);
@@ -529,7 +540,7 @@ struct Trace {
     dropped: u32,
     /// What each store asked, by effect tag, oldest first (a tag asked again before its
     /// completion queues behind).
-    asked: BTreeMap<u64, Vec<Asked>>,
+    asked: BTreeMap<u64, VecDeque<Asked>>,
     /// Every file an effect named.
     files: BTreeSet<String>,
     completions: u32,
@@ -562,20 +573,14 @@ impl Trace {
             if !asked.file.is_empty() {
                 self.files.insert(asked.file.clone());
             }
-            self.asked.entry(effect.tag().0).or_default().push(asked);
+            self.asked.entry(effect.tag().0).or_default().push_back(asked);
         }
     }
 
     /// The asked effect `completion` answers, and its outcome, rendered.
     fn answer(&mut self, completion: &Completion) -> (String, String, String) {
         let tag = completion.tag.0;
-        let asked = match self.asked.get_mut(&tag) {
-            Some(queue) if !queue.is_empty() => Some(queue.remove(0)),
-            Some(_) | None => None,
-        };
-        if self.asked.get(&tag).is_some_and(|it| it.is_empty()) {
-            self.asked.remove(&tag);
-        }
+        let asked = self.retire(tag);
         match asked {
             Some(asked) => {
                 let outcome = outcome(&asked, &completion.done);
@@ -604,15 +609,13 @@ impl Trace {
     }
 
     /// The asked effect of `tag` answered: off the queue of what is still in flight.
-    fn retire(&mut self, tag: u64) {
-        if let Some(queue) = self.asked.get_mut(&tag) {
-            if !queue.is_empty() {
-                queue.remove(0);
-            }
-        }
-        if self.asked.get(&tag).is_some_and(|it| it.is_empty()) {
+    fn retire(&mut self, tag: u64) -> Option<Asked> {
+        let queue = self.asked.get_mut(&tag)?;
+        let asked = queue.pop_front();
+        if queue.is_empty() {
             self.asked.remove(&tag);
         }
+        asked
     }
 
     /// A completion handed to its store.
@@ -632,7 +635,7 @@ impl Trace {
         self.push(Event::Cut { index: self.completions, who, tag: completion.tag.0, asked, outcome });
         let rest: Vec<(u64, String, String, String)> = self.poll.drain(..).skip(self.taken_in_poll + 1).collect();
         for (tag, who, asked, outcome) in rest {
-            self.retire(tag);
+            let _retired = self.retire(tag);
             self.push(Event::Unseen { who, tag, asked, outcome });
         }
     }
@@ -912,21 +915,18 @@ impl Ledger {
     /// The commit of `keys` (each in `maybe`) completed as `committed`: one segment for each
     /// namespace that held one of them, in the order of [`writes`].
     fn land<A: Allocator + Clone>(&mut self, keys: &[u32], committed: &Committed<A>) ->Result<(), String> {
-        let owner = Erased::new(Global);
-        with alloc = owner.handle() {
-            let mut spaces = cap::SmallVec::new();
-            let active = writes().into_iter().filter(|it| keys.iter().any(|n| self.maybe.get(n) == Some(it)));
-            must_ok(spaces.try_extend_from_iter(active), "list committed namespaces");
-            if spaces.len() != committed.segments.len() {
-                return Err(format!("a commit of records under {spaces:?} wrote segments {:x?}: one a namespace, in order", committed.segments));
-            }
-            for &n in keys {
-                let space = self.maybe.remove(&n).ok_or_else(|| format!("record {n} landed and was never put"))?;
-                let at = must_some(spaces.iter().position(|it| *it == space), "its namespace is listed");
-                self.committed.insert(n, Landed { segment: committed.segments[at], generation: committed.generation, space });
-            }
-            Ok(())
+        let active = writes().into_iter().filter(|space| keys.iter().any(|n| self.maybe.get(n) == Some(space)));
+        let slots: BTreeMap<_, _> = active.enumerate().map(|(at, space)| (space, at)).collect();
+        if slots.len() != committed.segments.len() {
+            return Err(format!("a commit of records under {slots:?} wrote segments {:x?}: one a namespace, in order", committed.segments));
         }
+        for &n in keys {
+            let space = self.maybe.remove(&n).ok_or_else(|| format!("record {n} landed and was never put"))?;
+            let at = *must_some(slots.get(&space), "its namespace is listed");
+            let segment = committed.segments[at];
+            self.committed.insert(n, Landed { segment, generation: committed.generation, space });
+        }
+        Ok(())
     }
 }
 
@@ -1894,8 +1894,10 @@ fn rot_segment(sim: &mut Sim, segment: u64) {
 /// is kept, not submitted, so another process can commit before this one's flip.
 fn run_until_it_asks_the_lock(sim: &mut Sim, actor: &mut Actor<'_>) {
     let mut done = Vec::new_in(Global);
+    let mut asks = false;
     for _ in 0..100_000 {
-        let asks = actor.effects.iter().any(|it| matches!(it, Effect::Lock { .. }));
+        // Once parked the batch stays in place as the last completions arrive.
+        asks = asks || actor.effects.iter().any(|it| matches!(it, Effect::Lock { .. }));
         if asks && sim.in_flight() == 0 {
             return;
         }
@@ -2575,15 +2577,19 @@ impl TierWorld {
         if out > most {
             return Err(format!("{CAUGHT_PAST_CAP}: a merge of {} rows is {out} bytes, past the cap of {most}", picked.len()));
         }
-        let newest = *must_some(picked.iter().max(), "not empty");
-        let place = (0..newest).filter(|i| !picked.contains(i)).count();
+        // Tiers::merge emits distinct indices in ascending order.
+        let newest = *must_some(picked.last(), "not empty");
+        let place = newest + 1 - picked.len();
         let copy = ModelRow { id: self.next_id, len: out, dead: 0, keys };
         self.next_id += 1;
+        let mut remaining = picked.iter().copied().peekable();
         let mut i = 0;
         self.rows.retain(|_| {
+            let removed = remaining.next_if_eq(&i).is_some();
             i += 1;
-            !picked.contains(&(i - 1))
+            !removed
         });
+        assert!(remaining.next().is_none());
         self.rows.insert(place, copy);
         self.merged += len;
         self.merges += 1;
@@ -2841,10 +2847,11 @@ fn tiered_actor_in<'f>(tiers: Tiers, n: u64, boot: u64, durable: bool, plant: Pl
     if sweep {
         config.liveness = super::Liveness::Reached;
     }
+    let tags = config.tags;
     let mut store = Plain::tiered(config, root, plant, tiers, TEST_MERGE_BUFFER, TEST_INDEX_CHUNK);
     let mut effects = Vec::new_in(Global);
     store.open_whole(&mut effects);
-    Actor { store, effects, inject: None, armed: false, fired: false, kinds: BTreeMap::new(), meter: Meter::default() }
+    Actor { tags, store, effects, inject: None, armed: false, fired: false, kinds: BTreeMap::new(), meter: Meter::default() }
 }
 
 /// `count` fresh keys of the local namespace ([`space`] of a multiple of three).
@@ -2935,8 +2942,10 @@ struct TierLog {
 /// The commit of `keys` landed: in the ledger, and its segments' bytes in the log.
 fn tier_landed(ledger: &mut Ledger, log: &mut TierLog, store: &Plain<&Frame>, keys: &[u32], committed: &Committed<&Frame>) -> Result<(), String> {
     ledger.land(keys, committed)?;
+    let mut rows = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: Global, capacity: Some(store.named_rows().len()) });
+    rows.extend(store.named_rows().iter().map(|row| (row.id, row)));
     for id in committed.segments.iter() {
-        let row = store.named_rows().iter().find(|it| it.id == *id).ok_or_else(|| format!("committed segment {id:016x} is not named"))?;
+        let row = rows.get(id).ok_or_else(|| format!("committed segment {id:016x} is not named"))?;
         log.written += row.file_len();
         log.commits += 1;
     }
@@ -4961,7 +4970,10 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
     }
 
     // Also run `Driven::commit_records` end-to-end and verify every record reads back equal!
-    let mut driven = Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(1, 1, true, &root), &root).map_err(|why| super::oracle_text("driven open", why))?;
+    let mut driven = match Driven::with(Sim::new(seed, Faults::default()), Path::new("/sim"), cfg(1, 1, true, &root), &root) {
+        Ok(store) => store,
+        Err(why) => return Err(super::oracle_text("driven open", why)),
+    };
     driven.core_mut().set_commit_piece_bytes(piece_bytes);
     for (k, v) in expected.iter().take(12) {
         driven.put(*k, Namespace::LOCAL, TAG, v).map_err(|why| super::oracle_text("driven put", why))?;

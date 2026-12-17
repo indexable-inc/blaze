@@ -385,6 +385,16 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
         let key = String::try_from_str_in(self.rows_key, alloc).map_err(|why| refused(why.what()))?;
         key_value.try_push(KeyValue { key, value: Some(rows) }).map_err(|r| refused(r.why.what()))?;
         let storage = Erased::new(&alloc);
+        let created_by = match &first.created_by {
+            Some(creator) => {
+                let copy = with alloc = storage.handle() { cap::String::try_from_str(creator.as_str()) };
+                match copy {
+                    Ok(name) => Some(name),
+                    Err(why) => return Err(refused(why.what())),
+                }
+            }
+            None => None,
+        };
         let mut footer = FileMeta {
             alloc,
             version: first.version,
@@ -392,16 +402,13 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
             num_rows: self.rows,
             row_groups: core::mem::replace(&mut self.groups, Vec::new_in(alloc)),
             key_value,
-            created_by: None,
+            created_by,
             column_orders: first.column_orders,
         };
         with alloc = storage.handle() {
             for element in first.schema.iter() {
                 let copy = element.try_clone_in(footer.alloc).map_err(|error| failed("copying a schema element", error))?;
                 footer.schema.try_push(copy).map_err(|r| refused(r.why.what()))?;
-            }
-            if let Some(creator) = &first.created_by {
-                footer.created_by = Some(cap::String::try_from_str(creator.as_str()).map_err(|why| refused(why.what()))?);
             }
         }
         let start = self.out.len();
@@ -433,19 +440,22 @@ impl<'i, B: AsRef<[u8]>, A: Allocator + Copy> Concat<'i, B, A> {
 }
 
 #[test]
-fn recoding_rejects_inconsistent_source_totals_and_page_offsets() {
+fn recoding_rejects_inconsistent_source_totals_and_page_offsets() -> Result<(), ParquetError> {
     use blaze_columns::{Batch, Column, Field, Scalar, Type};
     use blaze_own::testing::TestHeap;
 
     let field = Field::new("x", Type::One(Scalar::I32), false);
     let column = Column::values([1i32, 2], TestHeap);
-    let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap)).unwrap();
+    let batch = Batch::try_new(Vec::from_iter_in([field], TestHeap), Vec::from_iter_in([column], TestHeap))
+        .map_err(|error| ParquetError::Column { column: crate::column_name("x"), error })?;
     let options = crate::Options { encoding: crate::Encoding::Dictionary, page_rows: 1, ..crate::Options::DEFAULT };
-    let bytes = crate::write(batch.fields(), core::slice::from_ref(&batch), &[], options, TestHeap).unwrap();
+    let bytes = crate::write(batch.fields(), core::slice::from_ref(&batch), &[], options, TestHeap)?;
     for (count, size, offset) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, 0)] {
-        let mut input = Input::open(bytes.as_slice(), &TestHeap).unwrap();
-        let group = input.meta.row_groups.first_mut().unwrap();
-        let meta = group.columns.first_mut().unwrap().meta.as_mut().unwrap();
+        let mut input = Input::open(bytes.as_slice(), &TestHeap)?;
+        let meta = input.meta.row_groups.first_mut()
+            .and_then(|group| group.columns.first_mut())
+            .and_then(|chunk| chunk.meta.as_mut())
+            .ok_or(ParquetError::SchemaDiffers)?;
         meta.num_values += count;
         meta.total_uncompressed_size += size;
         meta.data_page_offset += offset;
@@ -453,7 +463,9 @@ fn recoding_rejects_inconsistent_source_totals_and_page_offsets() {
             meta.index_page_offset = Some(meta.data_page_offset);
         }
         let inputs = [input];
-        let result = Concat::new(&inputs, "rows", 1, Compression::Lz4, TestHeap).unwrap().all();
+        let merge = Concat::new(&inputs, "rows", 1, Compression::Lz4, TestHeap).map_err(|failure| failure.error)?;
+        let result = merge.all();
         assert!(matches!(result, Err(Failed { error: ParquetError::Corrupt { .. }, .. })));
     }
+    Ok(())
 }

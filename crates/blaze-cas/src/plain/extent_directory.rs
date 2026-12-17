@@ -8,7 +8,7 @@ use core::alloc::Allocator;
 
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::ContentId;
-use blaze_own::{DropWith, Erased, cap};
+use blaze_own::Vec;
 
 use super::{
     extent::ExtentLoc,
@@ -26,7 +26,7 @@ pub(super) struct Location {
 
 pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
     by_key: Map<[u8; 32], (Location, usize), BuildKeyHasher, A>,
-    by_segment: Map<[u8; 32], cap::Vec<Key>, BuildKeyHasher, A>,
+    by_segment: Map<[u8; 32], Vec<Key, A>, BuildKeyHasher, A>,
     positions: Map<u64, (ContentId, usize), BuildKeyHasher, A>,
     /// A negative lookup proves absence only for an entirely indexed generation.
     /// A non-tail edit can leave stale slots before retirement catches up.
@@ -34,12 +34,6 @@ pub(crate) struct ExtentDirectory<A: Allocator + Clone> {
     pub(super) bytes: usize,
     pub(super) synced_head: Option<(u64, [u8; 32])>,
     pub(super) repair: bool,
-}
-
-impl<A: Allocator + Clone> Drop for ExtentDirectory<A> {
-    fn drop(&mut self) {
-        self.clear_segments();
-    }
 }
 
 impl<A: Allocator + Clone> ExtentDirectory<A> {
@@ -64,7 +58,7 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
             self.complete_positions = false;
         }
         for (row, seg) in manifest.segments.iter().enumerate().skip(start) {
-            self.position(seg, row);
+            self.index_segment(seg, row);
         }
         self.complete_positions &= self.positions.len() == manifest.segments.len();
     }
@@ -79,7 +73,7 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
         (seg.id == id && seg.digest == digest).then_some(row)
     }
 
-    fn position(&mut self, seg: &Segment, row: usize) {
+    fn index_segment(&mut self, seg: &Segment, row: usize) {
         if seg.local && self.positions.get(&seg.id) != Some(&(seg.digest, row)) {
             self.positions.insert(seg.id, (seg.digest, row));
         }
@@ -111,15 +105,6 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
         keys.into_iter().filter_map(move |key| self.by_key.get(&key.0.0).map(|(location, _)| (key, location.loc)))
     }
 
-    // Map drops its entries in place. Release each reverse list with the same
-    // allocator borrowed for growth before the directory loses the lists.
-    fn clear_segments(&mut self) {
-        let owner = Erased::new(self.by_key.allocator());
-        for (_, keys) in self.by_segment.drain() {
-            keys.drop_with(owner.handle());
-        }
-    }
-
     pub(super) fn insert(&mut self, key: Key, loc: ExtentLoc, checked: bool) {
         if let Some((old, slot)) = self.by_key.get_mut(&key.0.0) {
             if old.loc.segment_digest == loc.segment_digest {
@@ -145,16 +130,16 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
                 Some(false) => {}
                 None => {
                     self.by_key.clear();
-                    self.clear_segments();
+                    self.by_segment.clear();
                     self.synced_head = None;
                     self.repair = true;
                 }
             }
         }
-        let keys = self.by_segment.entry(loc.segment_digest.0).or_insert_with(cap::Vec::new);
+        let keys = self.by_segment.entry(loc.segment_digest.0)
+            .or_insert_with(|| Vec::new_in(self.by_key.allocator().clone()));
         self.by_key.insert(key.0.0, (Location { loc, checked }, keys.len()));
-        let owner = Erased::new(self.by_key.allocator());
-        with alloc = owner.handle() { keys.push(key); }
+        keys.push(key);
     }
 
     pub(super) fn retire(&mut self, digest: ContentId) {
@@ -171,7 +156,6 @@ impl<A: Allocator + Clone> ExtentDirectory<A> {
             for key in keys.iter() {
                 self.by_key.remove(&key.0.0);
             }
-            keys.drop_with(Erased::new(self.by_key.allocator()).handle());
         }
     }
 
@@ -234,7 +218,7 @@ fn moved_keys_survive_retirement_but_a_matching_file_name_is_not_a_proof() {
     let old = segment(ContentId([1; 32]));
     let new = segment(ContentId([2; 32]));
     for (row, seg) in [old, new].into_iter().enumerate() {
-        directory.position(&seg, row);
+        directory.index_segment(&seg, row);
         manifest.push_segment(seg);
     }
     let mut keys = [Key(ContentId([0; 32])); 2];

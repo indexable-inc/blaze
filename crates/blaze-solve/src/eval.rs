@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_own::cap::{Arc, Vec as CapVec};
-use blaze_own::{Alloc, DropWith, Vec, replace_linear, swap_linear};
+use blaze_own::{Alloc, DropWith, Vec, replace_linear, swap_linear, take_option};
 
 use crate::DbspSolveStats;
 use crate::assembly::{AStep, Added, Cand, Clause, Cx, Done, EnvId, Goal, Langs, Merger, Rule as CandRule, Source, Step, Via};
@@ -581,9 +581,7 @@ impl<E> Drop for Solver<'_, E> {
         replace_linear(&mut self.share_got, Taken::new()).drop_with(self.alloc);
         replace_linear(&mut self.share_ids, CapVec::new()).drop_with(self.alloc);
         replace_linear(&mut self.share_new, CapVec::new()).drop_with(self.alloc);
-        if let Some(keys) = self.root_keys.take() {
-            keys.drop_with(self.alloc);
-        }
+        take_option(&mut self.root_keys).drop_with(self.alloc);
     }
 }
 
@@ -807,7 +805,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// of one body another body asks too). Off by default: it hashes every root goal's words.
     pub fn keep_root_keys(&mut self) {
         if self.root_keys.is_none() {
-            self.root_keys = Some(CapVec::new());
+            replace_linear(&mut self.root_keys, Some(CapVec::new())).drop_with(self.alloc);
         }
     }
 
@@ -936,7 +934,8 @@ impl<'a, E: Emit> Solver<'a, E> {
                     }
                     self.scratch.stats.pulls += 1;
                 }
-                r => return r,
+                Ok(env) => return Ok(env),
+                Err(stop) => return Err(stop),
             }
         }
         Err(Stop::Error(SolveError::Limit(Limit::Pulls)))
@@ -1616,7 +1615,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                     return Err(Stop::Error(SolveError::Malformed(Malformed::Canonical { at: 0 })));
                 };
                 let key = crate::search::hash_words(tail) ^ env.rotate_left(17) ^ u64::from(*mode_word);
-                if let Some(keys) = self.root_keys.as_mut() {
+                if let Some(keys) = &mut self.root_keys {
                     with alloc = self.alloc { keys.push(key); }
                 }
             }
@@ -2153,7 +2152,8 @@ impl<'a, E: Emit> Solver<'a, E> {
         if !opts.one_read_only {
             let replayed = match self.share_replay(tys, src, &got.reads, replay_mode, record_ids) {
                 Err(Stop::Need(_)) if self.dbsp_active => Ok(false),
-                replayed => replayed,
+                Ok(hit) => Ok(hit),
+                Err(stop) => Err(stop),
             };
             if !replayed? {
                 self.count_refused(Refuse::Scope);

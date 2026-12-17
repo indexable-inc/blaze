@@ -1463,7 +1463,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         let owner = Erased::new(&output_alloc);
         with (alloc = owner.handle()) {
             let segments = {
-                let mut missing = cap::Vec::try_with_capacity(keys.len()).map_err(|e| StoreError::Io {
+                let mut missing = cap::Vec::new();
+                missing.try_reserve_exact(keys.len()).map_err(|e| StoreError::Io {
                     doing: "allocating missing fetch records", file: StoreFile::Directory, error: format!("{} records: {e}", keys.len()),
                 })?;
                 for ask in keys {
@@ -1485,14 +1486,16 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 if missing.is_empty() {
                     return Ok(Vec::new_in(output_alloc.clone()));
                 }
-                let mut found = cap::Vec::try_with_capacity(missing.len()).map_err(|e| StoreError::Io {
+                let mut found = cap::Vec::new();
+                found.try_reserve_exact(missing.len()).map_err(|e| StoreError::Io {
                     doing: "allocating fetch locations", file: StoreFile::Directory, error: format!("{} locations: {e}", missing.len()),
                 })?;
                 found.resize(missing.len(), None);
                 source.find(namespace, &missing, &mut found)?;
                 fetch_segments(&found)?
             };
-            let mut wanted = cap::Vec::try_with_capacity(segments.len()).map_err(|e| StoreError::Io {
+            let mut wanted = cap::Vec::new();
+            wanted.try_reserve_exact(segments.len()).map_err(|e| StoreError::Io {
                 doing: "allocating fetch references", file: StoreFile::Directory, error: format!("{} segments: {e}", segments.len()),
             })?;
             wanted.extend_from_iter(segments.into_values());

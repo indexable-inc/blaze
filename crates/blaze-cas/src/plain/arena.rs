@@ -45,7 +45,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use blaze_int::Int;
 use blaze_keyed::kind::{Namespace, Tag};
 use blaze_mem::{AppendVec, Kept, MemError, OsError, Tag as MemTag};
-use blaze_own::{AllocFailure, Arc, Erased, Share, cap::Vec, replace_linear};
+use blaze_own::{AllocFailure, Arc, Share, Vec};
 
 use super::lent::LentError;
 
@@ -335,15 +335,7 @@ impl SlabView {
 
 enum ArenaViewSlabs {
     One(SlabView),
-    Many { views: Vec<SlabView>, alloc: Kept },
-}
-
-impl Drop for ArenaViewSlabs {
-    fn drop(&mut self) {
-        if let Self::Many { views, alloc } = self {
-            replace_linear(views, Vec::new()).drop_with_fn(*alloc, drop);
-        }
-    }
+    Many(Vec<SlabView, Kept>),
 }
 
 /// What a snapshot sees of its shared slabs at the take, in creation order.
@@ -357,15 +349,11 @@ impl ArenaView {
             [] => return Ok(None),
             [slab] => ArenaViewSlabs::One(SlabView::of(slab)),
             [_, _, ..] => {
-                let owner = Erased::new(alloc);
-                let views = with (alloc = owner.handle()) {
-                    let mut views = Vec::try_with_capacity(slabs.len()).map_err(|failure| LentError::ArenaReserve {
-                        what: "snapshot slab views", wanted: slabs.len(), why: Some(ArenaMemError::Allocation(failure)),
-                    })?;
-                    views.extend_from_iter(slabs.iter().map(SlabView::of));
-                    views
-                };
-                ArenaViewSlabs::Many { views, alloc }
+                let mut views = Vec::try_with_capacity_in(slabs.len(), alloc).map_err(|failure| LentError::ArenaReserve {
+                    what: "snapshot slab views", wanted: slabs.len(), why: Some(ArenaMemError::Allocation(failure)),
+                })?;
+                views.extend(slabs.iter().map(SlabView::of));
+                ArenaViewSlabs::Many(views)
             }
         };
         Ok(Some(Self { slabs }))
@@ -374,7 +362,7 @@ impl ArenaView {
     fn views(&self) -> &[SlabView] {
         match &self.slabs {
             ArenaViewSlabs::One(slab) => core::slice::from_ref(slab),
-            ArenaViewSlabs::Many { views, .. } => views.as_slice(),
+            ArenaViewSlabs::Many(views) => views.as_slice(),
         }
     }
 
@@ -384,7 +372,7 @@ impl ArenaView {
     pub(super) fn short(mut self) -> Self {
         let slabs = match &mut self.slabs {
             ArenaViewSlabs::One(slab) => core::slice::from_mut(slab),
-            ArenaViewSlabs::Many { views, .. } => views.as_mut_slice(),
+            ArenaViewSlabs::Many(views) => views.as_mut_slice(),
         };
         if let Some(last) = slabs.iter_mut().rfind(|slab| slab.blocks != 0) {
             last.blocks -= 1;

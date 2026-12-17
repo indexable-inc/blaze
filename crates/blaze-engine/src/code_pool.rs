@@ -262,6 +262,60 @@ enum WorkerState {
     Busy { row: RowId, speculative: bool },
 }
 
+// The same order in both trees makes the first matching worker the one a
+// front-to-back deque search would have found, without scanning other suites.
+type IdleOrder = (bool, u64, usize);
+type AffinitySlots = [Option<Affinity>; WORKER_AFFINITY_SLOTS];
+
+struct IdleWorkers<'a> {
+    order: SSet<'a, IdleOrder>,
+    by_suite: SSet<'a, (Option<u32>, IdleOrder)>,
+    ticket: u64,
+}
+
+impl IdleWorkers<'_> {
+    // None is the cold bucket. A worker returning from speculation can be
+    // recent in the global order but still have no resident suite.
+    fn suites([first, second]: AffinitySlots) -> impl Iterator<Item = Option<u32>> {
+        core::iter::once(first.map(|suite| suite.0)).chain(second.map(|suite| Some(suite.0)))
+    }
+
+    fn insert(&mut self, worker: Worker, warm: bool, slots: AffinitySlots) -> Result<(), Error> {
+        let ticket = self.ticket.checked_add(1).ok_or(Error::Capacity("idle worker tickets"))?;
+        // Returning workers go to the front, newly available workers to the back.
+        let order = (!warm, if warm { u64::MAX - ticket } else { ticket }, worker.0);
+        self.order.try_insert(order).map_err(|err| Error::Allocation { column: "idle workers", cause: err.why })?;
+        for suite in Self::suites(slots) {
+            if let Err(err) = self.by_suite.try_insert((suite, order)) {
+                self.remove(order, slots);
+                return Err(Error::Allocation { column: "idle worker affinity", cause: err.why });
+            }
+        }
+        self.ticket = ticket;
+        Ok(())
+    }
+
+    fn remove(&mut self, order: IdleOrder, slots: AffinitySlots) {
+        self.order.remove(&order);
+        for suite in Self::suites(slots) {
+            self.by_suite.remove(&(suite, order));
+        }
+    }
+
+    fn first_for(&self, suite: Option<u32>) -> Option<IdleOrder> {
+        let start = (suite, (false, 0, 0));
+        let end = (suite, (true, u64::MAX, usize::MAX));
+        self.by_suite.range(start..=end).next().map(|&(_, order)| order)
+    }
+
+    fn preferred(&self, affinity: Option<Affinity>) -> Option<IdleOrder> {
+        match affinity {
+            Some(target) => self.first_for(Some(target.0)).or_else(|| self.first_for(None)),
+            None => self.order.first().copied(),
+        }
+    }
+}
+
 pub struct CodePool<'a> {
     opts: Options<'a>,
     index: Table<Probe, RowId, SharedAlloc<'a>>,
@@ -272,8 +326,8 @@ pub struct CodePool<'a> {
     /// Demanded rows still draining, including after their last child exited.
     outstanding: SSet<'a, RowId>,
     workers: CapVec<WorkerState>,
-    worker_affinity: CapVec<[Option<Affinity>; WORKER_AFFINITY_SLOTS]>,
-    idle: VecDeque<Worker, SharedAlloc<'a>>,
+    worker_affinity: CapVec<AffinitySlots>,
+    idle: IdleWorkers<'a>,
     // Demands sort before hints. Tickets order each priority by enqueue time,
     // including retries and promotions, independently of row discovery order.
     queue: SSet<'a, (bool, u64, RowId)>,
@@ -312,7 +366,7 @@ impl<'a> CodePool<'a> {
             opts, index: Table::new_in(a), rows: CapVec::new(), children: CapVec::new(),
             live: SSet::new_in(a), waiting: SSet::new_in(a), outstanding: SSet::new_in(a),
             workers: CapVec::new(), worker_affinity: CapVec::new(),
-            idle: VecDeque::new_in(a),
+            idle: IdleWorkers { order: SSet::new_in(a), by_suite: SSet::new_in(a), ticket: 0 },
             queue: SSet::new_in(a), next_ticket: 0, frontier: SSet::new_in(a),
             background: 0, demands: 0, spec_claims: 0,
             #[cfg(test)]
@@ -366,7 +420,7 @@ impl<'a> CodePool<'a> {
         })
     }
 
-    /// Commit the relay's eviction after it has taken the matching queue slot.
+    /// Commit the relay's eviction after it has validated the matching queue slot.
     fn evict_ready(&mut self, id: RowId) -> Option<()> {
         let row = self.rows.get_mut(id)?;
         let key = row.key;
@@ -467,15 +521,8 @@ impl<'a> CodePool<'a> {
             Event::Free(worker) => match self.workers.get_mut(worker.0) {
                 Some(state @ WorkerState::Unavailable { .. }) => {
                     let warm = matches!(*state, WorkerState::Unavailable { warm: true });
-                    // Prefer most-recently-warm workers (MRU) so serial JIT demands reuse
-                    // already-hydrated `LazyProgram`/body caches instead of cold-starting every
-                    // worker in round-robin order; cold workers stay at the back in id order.
-                    let pushed = if warm {
-                        self.idle.try_push_front(worker)
-                    } else {
-                        self.idle.try_push_back(worker)
-                    };
-                    pushed.map_err(|err| Error::Allocation { column: "idle workers", cause: err.why })?;
+                    let slots = *self.worker_affinity.get(worker.0).ok_or(Error::WorkerNotAvailable(worker))?;
+                    self.idle.insert(worker, warm, slots)?;
                     *state = WorkerState::Free;
                 }
                 Some(WorkerState::Busy { .. } | WorkerState::Free) | None => return Err(Error::WorkerNotAvailable(worker)),
@@ -763,14 +810,6 @@ impl<'a> CodePool<'a> {
         Ok(())
     }
 
-    fn worker_has_affinity(&self, worker: Worker, affinity: Affinity) -> bool {
-        self.worker_affinity.get(worker.0).is_some_and(|slots| slots.contains(&Some(affinity)))
-    }
-
-    fn worker_is_cold(&self, worker: Worker) -> bool {
-        self.worker_affinity.get(worker.0).and_then(|slots| slots.first().copied()).flatten().is_none()
-    }
-
     fn record_worker_affinity(&mut self, worker: Worker, affinity: Option<Affinity>) {
         let Some(affinity) = affinity else { return };
         let Some([first, second]) = self.worker_affinity.get_mut(worker.0) else { return };
@@ -788,41 +827,21 @@ impl<'a> CodePool<'a> {
         }
     }
 
-    fn pick_worker(&mut self, affinity: Option<Affinity>) -> Option<Worker> {
-        if self.idle.is_empty() {
-            return None;
-        }
-        if let Some(target) = affinity {
-            // 1. Prefer the most-recently-warm idle worker already resident for `target`.
-            if let Some(pos) = self.idle.iter().position(|&w| self.worker_has_affinity(w, target)) {
-                return self.idle.remove_shift(pos);
-            }
-            // 2. Otherwise prefer a cold idle worker so warm workers stay dedicated to their suites.
-            if let Some(pos) = self.idle.iter().position(|&w| self.worker_is_cold(w)) {
-                return self.idle.remove_shift(pos);
-            }
-            // 3. All idle workers are warm for other suites: reuse the least-recently-used worker.
-            return self.idle.pop_back();
-        }
-        self.idle.pop_front()
-    }
-
     fn dispatch(&mut self, out: &mut CapVec<Action>) -> Result<(), Error> using alloc: Alloc<'_> {
         while let Some(&first) = self.queue.first() {
             let (speculative, _, head_id) = first;
             if speculative && self.background >= self.opts.workers - 1 {
                 break;
             }
-            if self.idle.is_empty() {
+            if self.idle.order.is_empty() {
                 break;
             }
             // No worker may become busy without a Build action for its driver.
             out.try_reserve(1).map_err(|cause| Error::Allocation { column: "actions", cause })?;
             let mut selected = first;
             let head = self.rows.get(head_id).ok_or(Error::InvalidRow(head_id))?;
-            if !speculative && head.affinity_skips < MAX_AFFINITY_SKIPS
-                && head.affinity.is_some_and(|aff| !self.idle.iter().any(|&w| self.worker_has_affinity(w, aff) || self.worker_is_cold(w)))
-            {
+            let mut preferred = self.idle.preferred(head.affinity);
+            if preferred.is_none() && !speculative && head.affinity_skips < MAX_AFFINITY_SKIPS {
                 // Bound the search too: all-cold suites otherwise rescan the entire tail
                 // on every dispatch, even when no head is ever bypassed.
                 for &candidate in self.queue.iter().skip(1).take(usize::from(MAX_AFFINITY_SKIPS)) {
@@ -830,16 +849,22 @@ impl<'a> CodePool<'a> {
                     if is_spec {
                         break;
                     }
-                    if self.rows.get(cand_id).ok_or(Error::InvalidRow(cand_id))?.affinity.is_some_and(|aff| self.idle.iter().any(|&w| self.worker_has_affinity(w, aff))) {
+                    let candidate_affinity = self.rows.get(cand_id).ok_or(Error::InvalidRow(cand_id))?.affinity;
+                    if let Some(order) = candidate_affinity.and_then(|aff| self.idle.first_for(Some(aff.0))) {
                         self.rows.get_mut(head_id).ok_or(Error::InvalidRow(head_id))?.affinity_skips += 1;
                         selected = candidate;
+                        preferred = Some(order);
                         break;
                     }
                 }
             }
             let (_, _, id) = selected;
             let affinity = self.rows.get(id).ok_or(Error::InvalidRow(id))?.affinity;
-            let Some(worker) = self.pick_worker(affinity) else { break };
+            // With no matching or cold worker, reuse the least recently used one.
+            let Some(order) = preferred.or_else(|| self.idle.order.last().copied()) else { break };
+            let worker = Worker(order.2);
+            let slots = *self.worker_affinity.get(worker.0).ok_or(Error::WorkerNotAvailable(worker))?;
+            self.idle.remove(order, slots);
             self.queue.remove(&selected);
             *self.workers.get_mut(worker.0).ok_or(Error::WorkerNotAvailable(worker))? = WorkerState::Busy { row: id, speculative };
             self.record_worker_affinity(worker, affinity);

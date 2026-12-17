@@ -2290,7 +2290,7 @@ mod tests {
             F: Fn(usize, &mut S) + Sync,
         {
             thread::scope(|s| {
-                for (worker_id, slot) in slots.iter_mut().enumerate() {
+                for (worker_id, slot) in (0usize..).zip(slots) {
                     let f = &worker_fn;
                     s.spawn(move || f(worker_id, slot));
                 }

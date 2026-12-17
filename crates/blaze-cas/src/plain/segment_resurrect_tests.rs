@@ -1070,8 +1070,12 @@ fn broke_m(fault: RematBroken) -> Broken<RematBroken> {
     Broken::Oracle(fault)
 }
 
-fn map_r<T>(res: ResurrectResult<T>) -> RematResult<T> {
-    res.map_err(|b| match b {
+fn map_r<T>(#[blaze::consumes] res: ResurrectResult<T>) -> RematResult<T> {
+    let fault = match res {
+        Ok(value) => return Ok(value),
+        Err(fault) => fault,
+    };
+    Err(match fault {
         Broken::Oracle(ResurrectBroken::Store { doing, why }) => broke_m(RematBroken::Store { doing, why }),
         Broken::Oracle(ResurrectBroken::Stalled { doing, phase }) => broke_m(RematBroken::Stalled { doing, phase }),
         Broken::Oracle(ResurrectBroken::ReaderOpenFailed { step, why }) => broke_m(RematBroken::ReaderOpenFailed { step, why }),

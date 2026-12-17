@@ -1365,6 +1365,17 @@ fn dead_pid_same_boot_lease_reclamation_dst() {
     assert!(!reaped_boot.other_boot_lease_kept, "oracle must catch Plant::ReapOtherBootPid reaping another boot's lease");
 }
 
+/// Submit each batch once in its original order, parking only the first lock.
+fn submit_before_lock(sim: &mut Sim, effects: &mut super::core::EffectList) -> Option<blaze_core::Effect> {
+    use blaze_core::{Driver, Effect};
+    let position = effects.iter().position(|e| matches!(e, Effect::Lock { .. }));
+    let parked = position.map(|index| effects.remove(index));
+    if !effects.is_empty() {
+        sim.submit(effects);
+    }
+    parked
+}
+
 /// Deterministic simulation test (Rule 43) proving the exact `CommitTooSlow` unlink-safety
 /// invariant under slow commits (`31..=300 s`, past `GRACE_NS / 2` and past `GRACE_NS`):
 ///
@@ -1402,15 +1413,8 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
     let run_until_lock = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList| -> Effect {
         let mut done = core::iter::empty().collect();
         for _ in 0..100_000u32 {
-            if let Some(pos) = effects.iter().position(|e| matches!(e, Effect::Lock { .. })) {
-                let lock = effects.remove(pos);
-                if !effects.is_empty() {
-                    sim.submit(effects);
-                }
+            if let Some(lock) = submit_before_lock(sim, effects) {
                 return lock;
-            }
-            if !effects.is_empty() {
-                sim.submit(effects);
             }
             assert!(sim.in_flight() > 0, "expected effects in flight before Lock (phase={})", store.what());
             let now = sim.now();
@@ -2164,17 +2168,21 @@ fn bounded_tier_slices_drain_284_segment_backlog_without_multi_gb_amplification(
             total_merged = total_merged.saturating_add(m.out_len);
             // Apply merge to model rows at the newest picked position.
             let newest = *must_some(m.rows.last(), "non-empty merge");
+            let mut picked = m.rows.iter().copied().peekable();
             let mut index = 0;
             rows.retain_mut(|row| {
                 let idx = index;
                 index += 1;
-                if idx == newest {
+                if picked.next_if_eq(&idx).is_none() {
+                    true
+                } else if idx == newest {
                     *row = TierRow { len: m.out_len, mergeable: true };
                     true
                 } else {
-                    !m.rows.contains(&idx)
+                    false
                 }
             });
+            assert!(picked.next().is_none());
             slices += 1;
             assert!(slices < 256, "bounded tier merges must converge well within 256 slices");
         }
@@ -2263,6 +2271,8 @@ fn bounded_tier_slices_drain_284_segment_backlog_without_multi_gb_amplification(
 ///    root updates and `.touched` bumps (`tier_aborts > 0`).
 #[test]
 fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_and_faults() {
+    use std::alloc::Global;
+    use blaze_hash::{BuildKeyHasher, Set, SetOpts};
     use core::time::Duration;
     use blaze_core::{Driver, Effect, wait::Deadline};
     use blaze_sim::Config as SimConfig;
@@ -2271,6 +2281,30 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
     const TINY_FLOOR: u64 = 512;
     const TINY_CAP: u64 = 32 << 10;
     const TINY_TIERS: Tiers = Tiers::capped(TINY_FLOOR, TINY_CAP, TierPlant::None);
+
+    fn local_ids(rows: &[super::format::Segment]) -> Set<u64, BuildKeyHasher, Global> {
+        let mut ids = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: Global, capacity: Some(rows.len()) });
+        ids.extend(rows.iter().filter(|row| row.local).map(|row| row.id));
+        ids
+    }
+
+    // If the output reused a candidate id, bound the slice by the largest open tier.
+    fn max_input_tier(before: &[(u64, u64, bool)], after: &Set<u64, BuildKeyHasher, Global>) -> usize {
+        let mut removed = None;
+        let mut open = 0;
+        for &(id, len, local) in before {
+            if local {
+                let tier = TINY_TIERS.tier(len);
+                if !after.contains(&id) {
+                    removed = removed.max(Some(tier));
+                }
+                if !TINY_TIERS.closed(len) {
+                    open = open.max(tier);
+                }
+            }
+        }
+        removed.unwrap_or(open)
+    }
 
     fn settle(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList) -> Result<(), String> {
         let mut done = core::iter::empty().collect();
@@ -2323,14 +2357,15 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
             let mut boot = 1u64;
             let mut next_nonce = 1u64;
             // Keep expected payloads together so each row is a slice, never a nested linear owner.
-            let mut payloads = cap::Lists::new();
-            let mut durable_keys = cap::Vec::new();
-            let mut committed_roots = cap::Vec::new();
+            let total_seed = must_ok(u32::try_from(WINDOW), "window fits u32") + extra_segs;
+            let seed_rows = blaze_int::idx(total_seed);
+            let mut payloads = cap::Lists::with_capacity(seed_rows + 6, seed_rows * payload_len + 6 * 128);
+            let mut durable_keys = cap::Vec::with_capacity(seed_rows + 6);
+            let mut committed_roots = cap::Vec::with_capacity(7);
 
             // Seed `WINDOW + extra_segs` aged segments (~payload_len each) so they cross tier
             // boundaries under `TINY_TIERS` AND exceed `WINDOW` (the exact condition where pre-fix
             // `Liveness::Reached` switched tiered merges to `SliceMode::Pruned`!).
-            let total_seed = must_ok(u32::try_from(WINDOW), "window fits u32") + extra_segs;
             for i in 0..total_seed {
                 next_nonce += 1;
                 let mut w = open_tiny(&mut sim, next_nonce, boot, plant, &root)?;
@@ -2381,11 +2416,8 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                 let mut held_lock: Option<Effect> = None;
                 let mut done = core::iter::empty().collect();
                 for _ in 0..200_000u32 {
-                    if let Some(pos) = fx.iter().position(|e| matches!(e, Effect::Lock { .. })) {
-                        held_lock = Some(fx.remove(pos));
-                        if !fx.is_empty() {
-                            sim.submit(&mut fx);
-                        }
+                    if let Some(lock) = submit_before_lock(&mut sim, &mut fx) {
+                        held_lock = Some(lock);
                         while sim.in_flight() > 0 {
                             let now = sim.now();
                             sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
@@ -2397,9 +2429,6 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                             }
                         }
                         break;
-                    }
-                    if !fx.is_empty() {
-                        sim.submit(&mut fx);
                     }
                     if gc.ready() || gc.broken().is_some() || sim.in_flight() == 0 {
                         break;
@@ -2486,15 +2515,18 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                     } else if sliced.segments > 0 {
                         tier_slices += 1;
                         let after_rows = gc.named_rows();
+                        let after = local_ids(after_rows);
                         // If `seg0` was replaced by this lossless merge after being touched concurrently,
                         // verify the replacement segment inherited `touched >= seg0_touched_after`!
                         if let Some((_, bumped_touched)) = touched_seg_after
-                            .filter(|&(seg0_id, _)| !after_rows.iter().any(|r| r.id == seg0_id && r.local))
+                            .filter(|&(seg0_id, _)| !after.contains(&seg0_id))
                         {
                             touched_candidate = true;
+                            let mut before = Set::new(SetOpts { hasher: BuildKeyHasher::default(), alloc: Global, capacity: Some(before_segs.len()) });
+                            before.extend(before_segs.iter().filter_map(|&(id, _, local)| local.then_some(id)));
                             let max_new_touched = after_rows
                                 .iter()
-                                .filter(|r| r.local && !before_segs.iter().any(|&(id, _, was_local)| was_local && id == r.id))
+                                .filter(|r| r.local && !before.contains(&r.id))
                                 .map(|r| r.touched)
                                 .max()
                                 .unwrap_or(0);
@@ -2504,22 +2536,7 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                                 ));
                             }
                         }
-                        // Exact per-slice bound: find the max tier among local segments actually
-                        // replaced by this slice (falling back to the lowest overfull open tier if the
-                        // merged output reused a candidate's exact ID).
-                        let max_in_tier = before_segs
-                            .iter()
-                            .filter(|&&(id, _, was_local)| was_local && !after_rows.iter().any(|r| r.id == id && r.local))
-                            .map(|&(_, len, _)| TINY_TIERS.tier(len))
-                            .max()
-                            .unwrap_or_else(|| {
-                                before_segs
-                                    .iter()
-                                    .filter(|&&(_, len, was_local)| was_local && !TINY_TIERS.closed(len))
-                                    .map(|&(_, len, _)| TINY_TIERS.tier(len))
-                                    .max()
-                                    .unwrap_or(0)
-                            });
+                        let max_in_tier = max_input_tier(&before_segs, &after);
                         let bound = TINY_TIERS.slice_cap(max_in_tier);
                         if sliced.bytes_out > bound {
                             return Err(format!(
@@ -2561,20 +2578,8 @@ fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_a
                     let Some(sliced) = gc.take_sliced() else { break };
                     if sliced.merged && !sliced.aborted && sliced.segments > 0 {
                         tier_slices += 1;
-                        let after_rows = gc.named_rows();
-                        let max_in_tier = before_segs
-                            .iter()
-                            .filter(|&&(id, _, was_local)| was_local && !after_rows.iter().any(|r| r.id == id && r.local))
-                            .map(|&(_, len, _)| TINY_TIERS.tier(len))
-                            .max()
-                            .unwrap_or_else(|| {
-                                before_segs
-                                    .iter()
-                                    .filter(|&&(_, len, was_local)| was_local && !TINY_TIERS.closed(len))
-                                    .map(|&(_, len, _)| TINY_TIERS.tier(len))
-                                    .max()
-                                    .unwrap_or(0)
-                            });
+                        let after = local_ids(gc.named_rows());
+                        let max_in_tier = max_input_tier(&before_segs, &after);
                         let bound = TINY_TIERS.slice_cap(max_in_tier);
                         if sliced.bytes_out > bound {
                             return Err(format!(

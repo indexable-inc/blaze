@@ -411,7 +411,8 @@ fn audit_history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             let kept = Kept::after(blaze_own::BTreeMap::new_in(alloc()), answer, &[], blaze_own::BTreeMap::new_in(alloc()));
             let bytes = crate::pages::encode(&kept, None, alloc())
                 .map_err(|error| Broke::Harness(format!("encoding the audit fixture: {error}")))?;
-            let restored = crate::pages::decode(bytes.root, |key| bytes.puts.iter().find(|p| p.0 == key).map(|p| crate::pages::Sealed::hashed(key, p.1.as_slice())), alloc())
+            let puts: BTreeMap<_, _> = bytes.puts.iter().map(|(key, data)| (*key, data.as_slice())).collect();
+            let restored = crate::pages::decode(bytes.root, |key| puts.get(&key).map(|&data| crate::pages::Sealed::hashed(key, data)), alloc())
                 .map_err(|error| Broke::Harness(format!("restoring the audit fixture: {error}")))?;
             let encoded_again = crate::pages::encode(&restored, None, alloc())
                 .map_err(|error| Broke::Harness(format!("re-encoding the audit fixture: {error}")))?;

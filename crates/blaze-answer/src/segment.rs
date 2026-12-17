@@ -165,11 +165,11 @@ pub(crate) struct DictBuilder {
 }
 
 impl<'a> DropWith<Alloc<'a>> for DictBuilder {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.kinds.drop_with(alloc);
-        self.subjects.drop_with(alloc);
-        self.definers.drop_with(alloc);
-        self.cells.drop_with(alloc);
+        let Self { first_task: _, first_cell: _, kinds, subjects, definers, cells } = self;
+        (kinds, subjects).drop_with(alloc);
+        (definers, cells).drop_with(alloc);
     }
 }
 
@@ -484,7 +484,8 @@ impl<'a> DictView<'a> {
 #[cfg(test)]
 #[test]
 fn a_dictionary_filter_cannot_hide_a_stored_task() {
-    with alloc = blaze_own::testing::heap().alloc() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
         let mut dict = DictBuilder::new(0, 0);
         let name = Name { kind: Kind::FileItems, subject: ContentId([9; 32]) };
         dict.push_task(name);
@@ -547,11 +548,11 @@ pub(crate) struct RowsBuilder {
 }
 
 impl<'a> DropWith<Alloc<'a>> for RowsBuilder {
+    #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        self.recs.drop_with(alloc);
-        self.reads.drop_with(alloc);
-        self.defines.drop_with(alloc);
-        self.tombs.drop_with(alloc);
+        let Self { recs, reads, defines, tombs } = self;
+        (recs, reads).drop_with(alloc);
+        (defines, tombs).drop_with(alloc);
     }
 }
 
@@ -1042,6 +1043,30 @@ impl Iterator for Reads<'_> {
 
 impl ExactSizeIterator for Reads<'_> {}
 
+/// Check the ID column once, giving order errors precedence over bounds errors.
+fn verify_ids(
+    ids: impl Iterator<Item = u32>,
+    segment: u32,
+    limit: u32,
+    (column, item): (&'static str, &'static str),
+) -> Result<(), AnswerError> {
+    let mut previous = None;
+    let mut first_invalid = None;
+    for (at, id) in ids.enumerate() {
+        if previous.is_some_and(|prev| prev >= id) {
+            return Err(AnswerError::Unsorted { segment, section: column, at });
+        }
+        if id >= limit && first_invalid.is_none() {
+            first_invalid = Some(at);
+        }
+        previous = Some(id);
+    }
+    if let Some(at) = first_invalid {
+        return Err(AnswerError::Bounds { segment, section: item, at });
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Cells.
 
@@ -1105,13 +1130,9 @@ impl<'a> CellsView<'a> {
         (0..n).map(move |i| (CellNo(u32_at(self.bytes, CELLS_HEAD + 4 * i)), Serial(u64_at(self.bytes, CELLS_HEAD + 4 * n + 8 * i))))
     }
 
-    pub(crate) fn verify(&self, segment: u32) -> Result<(), AnswerError> {
-        for i in 1..self.len() {
-            if u32_at(self.bytes, CELLS_HEAD + 4 * (i - 1)) >= u32_at(self.bytes, CELLS_HEAD + 4 * i) {
-                return Err(AnswerError::Unsorted { segment, section: "cells", at: i });
-            }
-        }
-        Ok(())
+    pub(crate) fn verify(&self, segment: u32, cells: u32) -> Result<(), AnswerError> {
+        let ids = (0..self.len()).map(|i| u32_at(self.bytes, CELLS_HEAD + 4 * i));
+        verify_ids(ids, segment, cells, ("cells", "cell id"))
     }
 }
 
@@ -1351,13 +1372,8 @@ impl<'a> OwedView<'a> {
         (0..self.len()).map(move |i| TaskId(u32_at(self.bytes, IDS_HEAD + 4 * i)))
     }
 
-    pub(crate) fn verify(&self, segment: u32) -> Result<(), AnswerError> {
-        for i in 1..self.len() {
-            if u32_at(self.bytes, IDS_HEAD + 4 * (i - 1)) >= u32_at(self.bytes, IDS_HEAD + 4 * i) {
-                return Err(AnswerError::Unsorted { segment, section: "owed tasks", at: i });
-            }
-        }
-        Ok(())
+    pub(crate) fn verify(&self, segment: u32, tasks: u32) -> Result<(), AnswerError> {
+        verify_ids(self.all().map(|task| task.0), segment, tasks, ("owed tasks", "owed task"))
     }
 }
 
@@ -1377,7 +1393,8 @@ mod tests {
 
     #[test]
     fn owed_cells_require_zero_padding_and_a_past_or_current_movement() {
-        with alloc = blaze_own::testing::heap().alloc() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
             let kind = SegmentKind::OwedCells;
             let mut bytes = must_ok(encode_cells(kind, &[(0, 1)], Serial(1)), "encode owed cells");
             assert!(CellsView::open(&bytes, kind, 0).is_ok());
@@ -1442,7 +1459,8 @@ mod tests {
 
     #[test]
     fn run_cannot_hide_a_key_in_an_empty_group() {
-        with alloc = blaze_own::testing::heap().alloc() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
             let mut entries = [(1, 0, 1), (2, 1, 1)];
             let bytes = encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1));
             let mut bytes = must_some(must_ok(bytes, "encode postings"), "nonempty run");

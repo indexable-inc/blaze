@@ -12,7 +12,7 @@ use blaze_own::Alloc;
 
 use super::parse::{CaseA, CaseError, CheckA, DeclA, Expect, FileA, Parsed, parse_file};
 use super::tys::TestTys;
-use super::world::{Arena, Scope, World};
+use super::world::{Arena, ScopeLookup, World, name_indices};
 use crate::assembly::{Clause, Goal};
 use crate::coherence::{self, Orphan, Overlap};
 use crate::error::Stop;
@@ -136,12 +136,13 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
     let mut vars: HashMap<String, crate::term::Ty> = HashMap::new();
     let mut solver = Solver::new_in(alloc);
     let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    let sc = Scope { params: &case.params, bound: &[] };
+    let param_indices = name_indices(&case.params);
+    let sc = ScopeLookup { params: &param_indices, bound: None };
     let mut clauses: Vec<Clause> = Vec::new();
     {
         let mut a = Arena { tys: &mut *tys, vars: &mut vars };
         for p in &case.env {
-            world.names.pred(&mut a, sc, case.line, p, &mut clauses)?;
+            world.names.pred_with_lookup(&mut a, sc, case.line, p, &mut clauses)?;
         }
         // `env T: ?Sized` takes `T`'s implicit `Sized` away, as on a generic parameter.
         let unsized_: Vec<bool> = case
@@ -165,7 +166,7 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
                 let mut cl = Vec::new();
                 {
                     let mut a = Arena { tys: &mut *tys, vars: &mut vars };
-                    world.names.pred(&mut a, sc, line, p, &mut cl)?;
+                    world.names.pred_with_lookup(&mut a, sc, line, p, &mut cl)?;
                 }
                 let [c]: [Clause; 1] = cl.try_into().map_err(|clauses: Vec<Clause>| CaseError {
                     line,
@@ -215,7 +216,10 @@ fn run_case<T: Tys>(case: &CaseA, decls: &[(u32, &DeclA)], tys: &mut T) -> Parse
                             Expect::Maybe => (line, matches!(a, Answer::Maybe(Certainty::Ambiguous)), "maybe".to_string(), got),
                             Expect::Overflow => (line, matches!(a, Answer::Maybe(c) if c.is_overflow()), "overflow".to_string(), got),
                             Expect::DynUndecided => (line, false, "dyn_undecided".to_string(), got),
-                            other => return Err(CaseError { line, what: format!("a goal cannot expect {other:?}") }),
+                            Expect::Overlap | Expect::Disjoint | Expect::MayOverlap | Expect::Ok | Expect::NotLocal
+                            | Expect::Uncovered(_) | Expect::CoherentNotScopable => {
+                                return Err(CaseError { line, what: format!("a goal cannot expect {:?}", g.expect) });
+                            }
                         }
                     }
                 };

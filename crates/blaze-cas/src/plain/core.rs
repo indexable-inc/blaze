@@ -37,7 +37,7 @@ type PieceVec<A> = Vec<(u64, Vec<u8>), A>;
 type SegDoneVec<A> = Vec<ReadySegment, A>;
 type RootEditVec<A> = Vec<RootEdit, A>;
 type RootName = String;
-use blaze_hash::{BuildKeyHasher, Map, MapOpts, hash_map::Entry as HashEntry};
+use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, hash_map::Entry as HashEntry};
 use blaze_ids::{ContentId, crc32c};
 use blaze_ids::extent::STORE_EXTENT_ALIGNMENT;
 use blaze_int::Int;
@@ -1864,6 +1864,18 @@ enum RootEdit {
     Release,
 }
 
+type LiveRoots<'a, A> = Map<&'a str, Key, FixedState, A>;
+
+fn live_root_keys<A: Allocator>(m: &Manifest, now_ns: u64, alloc: A) -> LiveRoots<'_, A> {
+    let mut live = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(m.roots.len()) });
+    for root in &m.roots {
+        if root.live_at(now_ns) {
+            live.entry(root.name.as_str()).or_insert(Key(root.key));
+        }
+    }
+    live
+}
+
 /// Whether a relied/renewed root edit (`renew_only: true` or `EnsureFresh`) needs restoration
 /// against the current on-disk manifest `m` at `now_ns`:
 /// - `must_match_key == true` (`rely_root` / `set_root` fresh shortcut): restore on any mismatch
@@ -1871,12 +1883,8 @@ enum RootEdit {
 ///   dependent roots remain self-consistent.
 /// - `must_match_key == false` (pure lease renewal via `renew_root`): restore ONLY when `name` is
 ///   absent/expired (GC eviction); NEVER roll back a concurrent writer's newer live key.
-fn relied_needs_restore(name: &str, key: Key, must_match_key: bool, m: &Manifest, now_ns: u64) -> bool {
-    if must_match_key {
-        !m.roots.iter().any(|cur| cur.name == name && cur.key == key.0 && cur.live_at(now_ns))
-    } else {
-        !m.roots.iter().any(|cur| cur.name == name && cur.live_at(now_ns))
-    }
+fn relied_needs_restore(current: Option<Key>, key: Key, must_match_key: bool) -> bool {
+    current.is_none() || (must_match_key && current != Some(key))
 }
 
 /// One root scheduled for budget eviction, with observed metadata so the flip aborts if a
@@ -3311,6 +3319,8 @@ pub struct Plain<A: Allocator + Clone> {
     /// Framed Sidecar records built for segments and large indexed roots written by this process,
     /// awaiting flip.
     pending_sidecar: CapVec<(ContentId, SidecarRecord)>,
+    /// Slots follow the ordered records through live-prefix partitioning and retention.
+    pending_sidecar_slots: Map<[u8; 32], usize, BuildKeyHasher, Kept>,
     /// Optional probe-order hints for [`Plain::reused`]: old index keys replaced by this commit's
     /// root edits. Verified against live unexpired roots before probing, so hints can only speed
     /// up `reused` and never affect soundness.
@@ -4045,6 +4055,7 @@ impl<A: Allocator + Clone> Plain<A> {
             sidecar_loading: false,
             open_parked: None,
             pending_sidecar: CapVec::new(),
+            pending_sidecar_slots: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: None }),
             replaced_index_hints: CapVec::new(),
             last_hit: None,
             hint_gen: None,
@@ -4773,18 +4784,36 @@ impl<A: Allocator + Clone> Plain<A> {
         if record.as_slice().is_empty() {
             return;
         }
-        if let Some((_, existing)) = self.pending_sidecar.iter_mut().find(|(d, _)| *d == digest) {
+        if let Some((_, existing)) = self.pending_sidecar_slots.get(&digest.0).and_then(|&at| self.pending_sidecar.get_mut(at)) {
             *existing = record;
         } else {
+            self.pending_sidecar_slots.insert(digest.0, self.pending_sidecar.len());
             with (alloc = SIDECAR_OWNER.handle()) {
                 self.pending_sidecar.push((digest, record));
             }
         }
     }
 
+    fn staged_digests(segments: &[StagedSegment]) -> Map<[u8; 32], (), BuildKeyHasher, Kept> {
+        let mut digests = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(), alloc: SIDECAR_ALLOC, capacity: Some(segments.len()),
+        });
+        for item in segments {
+            digests.insert(item.seg.digest.0, ());
+        }
+        digests
+    }
+
     fn keep_private_sidecars(&mut self) {
-        let staged = &self.staged_segments;
-        self.pending_sidecar.retain_mut(|(digest, _)| staged.iter().any(|item| item.seg.digest == *digest));
+        self.pending_sidecar_slots.clear();
+        if self.pending_sidecar.is_empty() {
+            return;
+        }
+        let staged = Self::staged_digests(self.staged_segments.as_slice());
+        self.pending_sidecar.retain_mut(|(digest, _)| staged.contains_key(&digest.0));
+        for (at, (digest, _)) in self.pending_sidecar.iter().enumerate() {
+            self.pending_sidecar_slots.insert(digest.0, at);
+        }
     }
 
     /// Project the generation only for a full rewrite. Appends inspect the pending
@@ -4811,15 +4840,6 @@ impl<A: Allocator + Clone> Plain<A> {
             return None;
         }
 
-        let mut pending_idx: Map<[u8; 32], usize, BuildKeyHasher, Kept> = Map::new(MapOpts {
-            hasher: BuildKeyHasher::default(),
-            alloc: SIDECAR_ALLOC,
-            capacity: Some(self.pending_sidecar.len()),
-        });
-        for (idx, (digest, _)) in self.pending_sidecar.iter().enumerate() {
-            pending_idx.insert(digest.0, idx);
-        }
-
         // A dropped id excludes the old segment but can be supplied anew by
         // this commit. Track both states in one table, preserving first writer.
         let mut projected: Map<u64, bool, BuildKeyHasher, Kept> = Map::new(MapOpts {
@@ -4836,7 +4856,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 let id = format::segment_id(&digest);
                 if (!payloads_only && self.dropped.contains(&id))
                     || projected.contains_key(&id)
-                    || pending_idx.contains_key(&digest.0)
+                    || self.pending_sidecar_slots.contains_key(&digest.0)
                 {
                     continue;
                 }
@@ -4853,7 +4873,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         with (alloc = SIDECAR_OWNER.handle()) {
                             self.pending_sidecar.push((digest, rec));
                         }
-                        pending_idx.insert(digest.0, idx);
+                        self.pending_sidecar_slots.insert(digest.0, idx);
                         backfilled_any = true;
                     }
                 }
@@ -4939,7 +4959,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             let mut bytes = effect_bytes(estimated);
             for want in proj_segs.iter().chain(proj_root_digests.iter()) {
-                if let Some(&idx) = pending_idx.get(&want.0) {
+                if let Some(&idx) = self.pending_sidecar_slots.get(&want.0) {
                     bytes.extend_from_slice(self.pending_sidecar.get(idx)?.1.as_slice());
                 } else if let Some(raw) = self.sidecar.raw_record_digest(want) {
                     bytes.extend_from_slice(raw);
@@ -7274,7 +7294,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if self.cfg.liveness == Liveness::Reached {
                     with (alloc = SIDECAR_OWNER.handle()) {
                         let mut sidecars = CapVec::new();
-                        match self.reused_par(&roots, now_ns, par, &mut sidecars, SIDECAR_OWNER.handle()) {
+                        match self.reused_par(&roots, now_ns, par, &mut sidecars) {
                             Ok(touches) => {
                                 replace_linear(&mut self.touches, touches).drop_with_fn(&self.alloc, drop);
                                 sidecars.reverse();
@@ -8828,8 +8848,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 superseded_tool_bases.sort_unstable();
             }
-            let retained = SIDECAR_OWNER.handle();
-            with (alloc = retained) {
+            with (alloc = SIDECAR_OWNER.handle()) {
                 let mut order = CapVec::new();
                 let mut has_foreign_roots = false;
                 let check_foreign = self.plant() != Plant::GcIgnoresForeignRoot;
@@ -9104,7 +9123,6 @@ impl<A: Allocator + Clone> Plain<A> {
         fifo_moves: &mut CapVec<FifoMove>,
         ghosts: &mut CapVec<usize>,
     ) {
-        let retained = SIDECAR_OWNER.handle();
         struct FateRow<'a> {
             group: &'a str,
             idx: usize,
@@ -9205,12 +9223,12 @@ impl<A: Allocator + Clone> Plain<A> {
                     if (probation && hits > 1) || (!probation && hits > 0) {
                         let hits = if probation { 0 } else { hits - 1 };
                         for row in rows.iter().skip(group.from).take(group.to - group.from) {
-                            with (alloc = retained) { fifo_moves.push(FifoMove { before: evicted_rows, root: row.idx, hits }); }
+                            with (alloc = SIDECAR_OWNER.handle()) { fifo_moves.push(FifoMove { before: evicted_rows, root: row.idx, hits }); }
                         }
                         main.push_back((group, hits));
                     } else {
                         if probation {
-                            with (alloc = retained) { ghosts.push(group.head); }
+                            with (alloc = SIDECAR_OWNER.handle()) { ghosts.push(group.head); }
                         }
                         victims.push((group.from, group.to, group.head, group.tier));
                         evicted_rows += group.to - group.from;
@@ -9221,8 +9239,10 @@ impl<A: Allocator + Clone> Plain<A> {
             order.clear();
             for &(from, to, head, tier) in victims.iter().rev() {
                 for row in rows.iter().skip(from).take(to - from) {
-                    with (alloc = retained) { order.push((row.idx, tier, 0)); }
-                    with (alloc = retained) { fates.push(head); }
+                    with (alloc = SIDECAR_OWNER.handle()) {
+                        order.push((row.idx, tier, 0));
+                        fates.push(head);
+                    }
                 }
             }
         }
@@ -9697,10 +9717,10 @@ impl<A: Allocator + Clone> Plain<A> {
             return;
         }
         let mut pending = PendingRoots::new();
-        let retained = SIDECAR_OWNER.handle();
-        with (alloc = retained) {
+        with (alloc = SIDECAR_OWNER.handle()) {
             let mut built = CapVec::new();
             {
+                let mut built_slots = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
                 let mut incoming = Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None });
                 let index_tags = |got: Tag| matches!(reach_of(got), TagReach::Indexes | TagReach::IndexKeys);
                 for record in records.iter().filter(|r| r.namespace == Namespace::LOCAL && index_tags(r.tag)) {
@@ -9717,11 +9737,11 @@ impl<A: Allocator + Clone> Plain<A> {
                     })
                 };
                 let arena = Erased::new(&self.alloc);
-                let scratch = arena.handle();
                 for root in edits {
                     let digest = pending.digest(&self.sidecar, &root.0);
                     if self.sidecar.has_digest(&digest)
-                        || self.pending_sidecar.iter().chain(built.iter()).any(|(id, _)| *id == digest)
+                        || self.pending_sidecar_slots.contains_key(&digest.0)
+                        || built_slots.contains_key(&digest.0)
                     {
                         continue;
                     }
@@ -9730,7 +9750,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         continue;
                     }
                     let count = payload.len() / 32;
-                    with (alloc = scratch) {
+                    with (alloc = arena.handle()) {
                         let mut indexes = CapVec::with_capacity(count.min(4096));
                         for chunk in payload.chunks_exact(32) {
                             let Some(&raw) = crate::prefix::<32>(chunk) else { break };
@@ -9741,7 +9761,8 @@ impl<A: Allocator + Clone> Plain<A> {
                             indexes.push((raw, bytes));
                         }
                         if indexes.len() == count {
-                            with (alloc = retained) { built.push((digest, self.build_root_sidecar(root.0, &digest, indexes.as_slice(), par))); }
+                            built_slots.insert(digest.0, built.len());
+                            with (alloc = SIDECAR_OWNER.handle()) { built.push((digest, self.build_root_sidecar(root.0, &digest, indexes.as_slice(), par))); }
                         }
                     }
                 }
@@ -9834,7 +9855,6 @@ impl<A: Allocator + Clone> Plain<A> {
         visited_indexes: &mut Map<[u8; 32], (), BuildKeyHasher, &A>,
         pending: &mut Map<[u8; 32], u64, BuildKeyHasher, &A>,
         new_sidecars: &mut CapVec<(ContentId, SidecarRecord)>,
-        sidecar_alloc: blaze_own::Alloc<'_>,
         par: &P,
     ) -> Result<(), StoreError> {
         let Some(root) = self.manifest.roots.get(idx) else { return Ok(()) };
@@ -9910,7 +9930,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     return Ok(());
                 }
                 let record = self.build_root_sidecar(root.key, &sidecar_id, index_payloads.as_slice(), par);
-                with (alloc = sidecar_alloc) { new_sidecars.push((sidecar_id, record)); }
+                with (alloc = SIDECAR_OWNER.handle()) { new_sidecars.push((sidecar_id, record)); }
                 return Ok(());
             }
         }
@@ -10131,14 +10151,13 @@ impl<A: Allocator + Clone> Plain<A> {
         now_ns: u64,
         par: &P,
         new_sidecars: &mut CapVec<(ContentId, SidecarRecord)>,
-        sidecar_alloc: blaze_own::Alloc<'_>,
     ) -> Result<CapVec<(u64, ContentId)>, StoreError> {
         let arena = Erased::new(&self.alloc);
         let scratch = arena.handle();
         with (alloc = scratch) {
             let mut out = CapVec::new();
-            let mut sets = CapVec::<Key>::new();
-            let mut edited_names = CapVec::<&str>::new();
+            let mut sets = CapVec::<Key>::with_capacity(edits.len());
+            let mut edited_names = CapVec::<&str>::with_capacity(edits.len());
             for edit in edits {
                 if let RootEdit::Set { name, key, renew_only: false, .. } = edit {
                     sets.push(*key);
@@ -10333,7 +10352,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 return Ok(out);
             }
             for &idx in prior_roots.iter() {
-                self.probe_live_root_par(idx, true, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, sidecar_alloc, par)?;
+                self.probe_live_root_par(idx, true, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
                 if pending.is_empty() {
                     return Ok(out);
                 }
@@ -10379,7 +10398,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 match self.sidecar.may_contain_any_digest(&sidecar_id, pending.keys(), trust_corrupt) {
                     Some(false) => continue,
                     Some(true) => {
-                        self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, sidecar_alloc, par)?;
+                        self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
                         if pending.is_empty() {
                             return Ok(out);
                         }
@@ -10399,14 +10418,14 @@ impl<A: Allocator + Clone> Plain<A> {
                 if is_large_indexed {
                     large_unfiltered.push(idx);
                 } else {
-                    self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, sidecar_alloc, par)?;
+                    self.probe_live_root_par(idx, false, false, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
                     if pending.is_empty() {
                         return Ok(out);
                     }
                 }
             }
             for &idx in large_unfiltered.iter() {
-                self.probe_live_root_par(idx, false, true, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, sidecar_alloc, par)?;
+                self.probe_live_root_par(idx, false, true, &sets_indexes, &mut visited_indexes, &mut pending, new_sidecars, par)?;
                 if pending.is_empty() {
                     return Ok(out);
                 }
@@ -10450,7 +10469,7 @@ impl<A: Allocator + Clone> Plain<A> {
         edits: &[RootEdit],
         segs: &[ReadySegment],
         m: &Manifest,
-        now_ns: u64,
+        live: &LiveRoots<'_, A>,
         restore_relied: bool,
         touches: &mut CapVec<u64>,
         carry: &mut CapVec<(u64, ContentId)>,
@@ -10513,7 +10532,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     RootEdit::Set { key, renew_only: false, .. } => *key,
                     RootEdit::Set { name, key, renew_only: true, must_match_key, .. }
                     | RootEdit::EnsureFresh { name, key, must_match_key, .. } => {
-                        if !restore_relied || !relied_needs_restore(name.as_str(), *key, *must_match_key, m, now_ns) {
+                        if !restore_relied || !relied_needs_restore(live.get(name.as_str()).copied(), *key, *must_match_key) {
                             continue;
                         }
                         *key
@@ -10856,24 +10875,28 @@ impl<A: Allocator + Clone> Plain<A> {
         // still pruning old (`>= WINDOW`) candidates. When any live root has a foreign/unknown
         // tag (`foreign_roots`), pruning is disabled altogether so records reachable from another
         // blaze version's root format are never deleted.
-        let planned = match self.cfg.liveness {
+        let (candidates, prune, merged) = match self.cfg.liveness {
             Liveness::Everything => {
                 if foreign_roots {
-                    Ok((self.plan_tiered(), false, true))
+                    (self.plan_tiered(), false, true)
                 } else {
-                    Ok(self.plan()).map(|(it, prune)| (it, prune, !prune))
+                    let (it, prune) = self.plan();
+                    (it, prune, !prune)
                 }
             }
-            Liveness::Reached => self.plan_reached(now_ns, over_or_evict).map(|(it, merged)| {
-                if foreign_roots {
-                    return (it, false, merged);
-                }
-                if merged {
+            Liveness::Reached => {
+                let (it, merged) = match self.plan_reached(now_ns, over_or_evict) {
+                    Ok(plan) => plan,
+                    Err(why) => return self.stop(why),
+                };
+                let prune = if foreign_roots {
+                    false
+                } else if merged {
                     // Tiered merges consolidate segment count losslessly (`SliceMode::Lossless`) so
                     // background compaction never aborts on concurrent foreground root updates or
                     // segment `.touched` bumps (livelock prevention), while keeping young and leased
                     // records intact. Dead bytes are reclaimed cleanly by sweep slices (`merged == false`).
-                    let prune = match self.plant() {
+                    match self.plant() {
                         Plant::ReachedIgnoresYoung => true,
                         Plant::TieredMergePrunesAndAbortsOnTouch => {
                             let protect_young_merge = !over_or_evict;
@@ -10906,15 +10929,12 @@ impl<A: Allocator + Clone> Plain<A> {
                         | Plant::RenewClobbersNewerRoot | Plant::SkipCarryProbe | Plant::CommitNoSplit
                         | Plant::PoisonOnDanglingRoot | Plant::RecheckIgnoresCommitKeys
                         | Plant::PhaseCommitDropsReliedReads => false,
-                    };
-                    return (it, prune, true);
-                }
-                (it, true, false)
-            }),
-        };
-        let (candidates, prune, merged) = match planned {
-            Ok(it) => it,
-            Err(why) => return self.stop(why),
+                    }
+                } else {
+                    true
+                };
+                (it, prune, merged)
+            }
         };
         if !self.eager {
             let mut rows = CapVec::new();
@@ -11522,9 +11542,19 @@ impl<A: Allocator + Clone> Plain<A> {
                 m.retired.push(Retired { id, log, since_ns: now_ns, lost: None });
             }
         };
+        // The locked name check proved that each incoming ID has one digest.
+        // Fill positions after dropping lost rows, which can move the survivors.
+        let mut adopting: Map<u64, Option<usize>, BuildKeyHasher, A> = Map::new(MapOpts {
+            hasher: BuildKeyHasher::default(), alloc: self.alloc.clone(), capacity: None,
+        });
+        if let Change::Adopt { segs } = &flip.change {
+            for (seg, _) in segs.iter() {
+                adopting.insert(seg.id, None);
+            }
+        }
         for seg in m.segments.iter_mut().filter(|_| !payloads_only) {
             if self.checked.contains(&seg.id) && self.plant() != Plant::ForgetCheck {
-                if matches!(&flip.change, Change::Adopt { segs } if seg.local && segs.iter().any(|(s, _)| s.digest == seg.digest)) {
+                if seg.local && adopting.contains_key(&seg.id) {
                     // Re-publishing an existing local copy preserves its original boot.
                     continue;
                 }
@@ -11872,12 +11902,19 @@ impl<A: Allocator + Clone> Plain<A> {
                     let draft = &mut m;
                     let m = if sparse { &self.manifest } else { &*draft };
                     let has_root_sets = roots.iter().any(|edit| matches!(edit, RootEdit::Set { renew_only: false, .. }));
+                    let live = if roots.iter().any(|edit| matches!(edit,
+                        RootEdit::Set { union: Some(_), .. } | RootEdit::Set { renew_only: true, .. } | RootEdit::EnsureFresh { .. }
+                    )) {
+                        live_root_keys(m, now_ns, self.alloc.clone())
+                    } else {
+                        Map::new(MapOpts { hasher: FixedState, alloc: self.alloc.clone(), capacity: None })
+                    };
                     let renew_drops_plant = self.plant() == Plant::RenewDropsEvictedRoot;
                     let missing_relied = !renew_drops_plant
                         && roots.iter().any(|edit| match edit {
                             RootEdit::Set { name, key, renew_only: true, must_match_key, .. }
                             | RootEdit::EnsureFresh { name, key, must_match_key, .. } => {
-                                relied_needs_restore(name.as_str(), *key, *must_match_key, m, now_ns)
+                                relied_needs_restore(live.get(name.as_str()).copied(), *key, *must_match_key)
                             }
                             RootEdit::Set { renew_only: false, .. } | RootEdit::Access { .. } | RootEdit::Unset(_)
                             | RootEdit::Lease { .. } | RootEdit::Release => false,
@@ -11885,7 +11922,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     let any_relied_present = missing_relied
                         && roots.iter().any(|edit| match edit {
                             RootEdit::Set { name, key, renew_only: true, .. } | RootEdit::EnsureFresh { name, key, .. } => {
-                                m.roots.iter().any(|cur| cur.name == *name && cur.key == key.0 && cur.live_at(now_ns))
+                                live.get(name.as_str()) == Some(key)
                             }
                             RootEdit::Set { renew_only: false, .. } | RootEdit::Access { .. } | RootEdit::Unset(_)
                             | RootEdit::Lease { .. } | RootEdit::Release => false,
@@ -11942,7 +11979,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         map_all_retry = true;
                     } else if roots_changed_under {
                         match self.recheck_roots_against_manifest(
-                            roots, segs, m, now_ns, should_restore_relied, &mut extra_touches, &mut still_missing, scratch,
+                            roots, segs, m, &live, should_restore_relied, &mut extra_touches, &mut still_missing, scratch,
                         ) {
                             Ok(()) => {
                                 if stale_reused_plant {
@@ -11967,12 +12004,13 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                     let union_conflict = roots.iter().any(|edit| {
                         if let RootEdit::Set { name, key, union: Some(u), renew_only: false, .. } = edit {
-                            let cur_key = m.roots.iter().find(|r| r.name == *name && r.live_at(now_ns)).map(|r| Key(r.key));
+                            let cur_key = live.get(name.as_str()).copied();
                             cur_key.is_some() && cur_key != u.expected_base && cur_key != Some(*key)
                         } else {
                             false
                         }
                     });
+                    drop(live);
                     // A segment covered by this process's own still-live lease in `m` can only have
                     // been replaced by a lossless tiered merge (which keeps 100% of leased segments'
                     // records and preserves lease generation), never swept — unless any segment loss
@@ -12096,33 +12134,81 @@ impl<A: Allocator + Clone> Plain<A> {
                         // `SweptUnder`), check whether another process's compaction slice already
                         // copied the key into a live segment in `m.segments` that we have mapped.
                         if !still_missing.is_empty() && self.plant() != Plant::SkipCarryProbe {
-                            let reads = &self.cfg.reads;
-                            let mut mapped_present = CapVec::<(u64, usize)>::new();
-                            for seg in m.segments.iter().rev() {
-                                if seg.local && reads.contains(&seg.namespace) {
-                                    if let Some(&at) = self.by_id.get(&seg.id) {
-                                        mapped_present.push((seg.id, at));
-                                    }
+                            // Index only the requested keys. The first verified hit in reverse
+                            // manifest order wins, even for keys missing from several originals.
+                            let namespace_of = |id: u64| {
+                                self.by_id.get(&id).and_then(|&at| self.maps.get(at)).map(|map| map.seg().namespace)
+                            };
+                            let mut missing_by_ns: Map<Namespace, Map<[u8; 32], (), BuildKeyHasher, &A>, BuildKeyHasher, &A> =
+                                Map::new(MapOpts {
+                                    hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: Some(reads.len()),
+                                });
+                            for &ns in reads.iter() {
+                                missing_by_ns.insert(ns, Map::new(MapOpts {
+                                    hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None,
+                                }));
+                            }
+                            for &(original, key) in still_missing.iter() {
+                                let Some(ns) = namespace_of(original) else { continue };
+                                if let Some(missing) = missing_by_ns.get_mut(&ns) {
+                                    missing.insert(key.0, ());
                                 }
                             }
-                            if !mapped_present.is_empty() {
-                                still_missing.retain_mut(|&mut (original, key)| {
-                                    let Some(ns) = self.by_id.get(&original).and_then(|&at| self.maps.get(at)).map(|m| m.seg().namespace) else {
-                                        return true;
-                                    };
-                                    if let Some(&(live_id, _)) = mapped_present.iter().find(|&&(_, at)| {
-                                        self.maps.get(at).is_some_and(|map| map.seg().namespace == ns) && self.probe(at, &Key(key)).is_some()
-                                    }) {
-                                        with (alloc = scratch) {
-                                            extra_touches.push(live_id);
-                                            moved_relied.push((ns, key, live_id));
+                            missing_by_ns.retain(|_, missing| !missing.is_empty());
+                            let mut copies: Map<(Namespace, [u8; 32]), u64, BuildKeyHasher, &A> = Map::new(MapOpts {
+                                hasher: BuildKeyHasher::default(), alloc: &self.alloc, capacity: None,
+                            });
+                            for seg in m.segments.iter().rev() {
+                                if missing_by_ns.is_empty() {
+                                    break;
+                                }
+                                if !seg.local {
+                                    continue;
+                                }
+                                let ns = seg.namespace;
+                                let Some(missing) = missing_by_ns.get_mut(&ns) else { continue };
+                                let Some(&at) = self.by_id.get(&seg.id) else { continue };
+                                let Some(map) = self.maps.get(at) else { continue };
+                                if map.boot() != self.boot || map.seg().namespace != ns {
+                                    continue;
+                                }
+                                let run = map.run();
+                                if missing.capacity() < run.len() / ENTRY {
+                                    // Sparse requests need only the index pages reached by the probes.
+                                    missing.retain(|&raw, _| {
+                                        if self.probe(at, &Key(ContentId(raw))).is_none() {
+                                            return true;
                                         }
+                                        copies.insert((ns, raw), seg.id);
                                         false
-                                    } else {
-                                        true
+                                    });
+                                } else {
+                                    for row in run.chunks_exact(ENTRY) {
+                                        let key = Entry::read(row).key;
+                                        if missing.contains_key(&key.0) && self.probe(at, &Key(key)).is_some() {
+                                            missing.remove(&key.0);
+                                            copies.insert((ns, key.0), seg.id);
+                                            if missing.is_empty() {
+                                                break;
+                                            }
+                                        }
                                     }
-                                });
+                                }
+                                if missing.is_empty() {
+                                    missing_by_ns.remove(&ns);
+                                }
                             }
+                            extra_touches.reserve(still_missing.len());
+                            moved_relied.reserve(still_missing.len());
+                            still_missing.retain_mut(|&mut (original, key)| {
+                                let Some(ns) = namespace_of(original) else { return true };
+                                let Some(&live_id) = copies.get(&(ns, key.0)) else { return true };
+                                with (alloc = scratch) {
+                                    extra_touches.push(live_id);
+                                    moved_relied.push((ns, key, live_id));
+                                }
+                                false
+                            });
                         }
                     }
                     let store_alloc = blaze_own::Erased::new(&self.alloc);
@@ -12258,36 +12344,35 @@ impl<A: Allocator + Clone> Plain<A> {
                                 }
                             }
                         }
+                        let mut rows = RootRows::new(roots, m, &self.alloc);
                         for edit in roots.iter() {
                             match edit {
                                 RootEdit::Set { name, key, life_ns, renew_only: false, union, .. } => {
                                     if union.as_ref().is_some_and(|u| u.fresh) {
-                                        if let Some(root) = m.roots.iter_mut().find(|it| it.name == *name && it.key == key.0 && it.live_at(now_ns)) {
+                                        if let Some(root) = rows.live_mut(m, name, now_ns).filter(|it| it.key == key.0) {
                                             root.fifo.hit();
                                             continue;
                                         }
                                     }
-                                    publish_root(m, &mut delta, &mut projection, name, *key, generation, now_ns, *life_ns);
+                                    rows.publish_root(m, &mut delta, &mut projection, name, *key, generation, now_ns, *life_ns);
                                 }
-                                RootEdit::Set { name, key, life_ns, renew_only: true, must_match_key, .. } => {
-                                    if let Some(root) = m.roots.iter_mut().find(|it| it.name == *name && it.key == key.0 && it.live_at(now_ns)) {
-                                        let expires_ns = format::expires_at(now_ns, *life_ns);
-                                        root.expires_ns = root.expires_ns.max(expires_ns);
-                                        root.generation = generation;
-                                        root.fifo.hit();
-                                    } else if should_restore_relied && relied_needs_restore(name.as_str(), *key, *must_match_key, m, now_ns) {
-                                        publish_root(m, &mut delta, &mut projection, name, *key, generation, now_ns, *life_ns);
-                                    }
-                                }
-                                RootEdit::EnsureFresh { name, key, life_ns, must_match_key } => {
-                                    if should_restore_relied && relied_needs_restore(name.as_str(), *key, *must_match_key, m, now_ns) {
-                                        publish_root(m, &mut delta, &mut projection, name, *key, generation, now_ns, *life_ns);
-                                    } else if let Some(root) = m.roots.iter_mut().find(|it| it.name == *name && it.key == key.0 && it.live_at(now_ns)) {
+                                RootEdit::Set { name, key, life_ns, renew_only: true, must_match_key, .. }
+                                | RootEdit::EnsureFresh { name, key, life_ns, must_match_key } => {
+                                    let current = rows.live_mut(m, name, now_ns);
+                                    if should_restore_relied && relied_needs_restore(
+                                        current.as_ref().map(|it| Key(it.key)), *key, *must_match_key,
+                                    ) {
+                                        rows.publish_root(m, &mut delta, &mut projection, name, *key, generation, now_ns, *life_ns);
+                                    } else if let Some(root) = current.filter(|it| it.key == key.0) {
+                                        if matches!(edit, RootEdit::Set { .. }) {
+                                            root.expires_ns = root.expires_ns.max(format::expires_at(now_ns, *life_ns));
+                                            root.generation = generation;
+                                        }
                                         root.fifo.hit();
                                     }
                                 }
                                 RootEdit::Access { name, key, hits } => {
-                                    if let Some(root) = m.roots.iter_mut().find(|it| it.name == *name && it.key == key.0 && it.live_at(now_ns)) {
+                                    if let Some(root) = rows.live_mut(m, name, now_ns).filter(|it| it.key == key.0) {
                                         for _ in 0..*hits {
                                             root.fifo.hit();
                                         }
@@ -12297,7 +12382,9 @@ impl<A: Allocator + Clone> Plain<A> {
                                     if let Some(view) = &mut projection {
                                         view.detached.insert(name.clone());
                                     }
-                                    delta.retain_roots(m, |it| it.name != *name);
+                                    if let Some(root) = rows.remove(m, name) {
+                                        delta.remove_root(root.key);
+                                    }
                                 }
                                 RootEdit::Lease { since, opened_ns } => {
                                     let holder = self.cfg.nonce;
@@ -12315,6 +12402,7 @@ impl<A: Allocator + Clone> Plain<A> {
                                 RootEdit::Release => m.leases.retain(|it| it.holder != self.cfg.nonce),
                             }
                         }
+                        rows.compact(m);
                         if let Some(slice) = folded.as_mut() {
                             if !split_fates {
                                 share_fate_expiry(&mut m.roots, &self.alloc);
@@ -12362,10 +12450,15 @@ impl<A: Allocator + Clone> Plain<A> {
                 }
                 Change::Stamp => {}
                 Change::Adopt { segs } => {
+                    m.retired.retain(|it| it.log || !adopting.contains_key(&it.id));
+                    for (i, named) in m.segments.iter().enumerate() {
+                        if let Some(at) = adopting.get_mut(&named.id) {
+                            *at = Some(i);
+                        }
+                    }
                     for (fetched, staged) in segs.iter_mut() {
                         let mut seg = *fetched;
-                        m.retired.retain(|it| !(it.id == seg.id && !it.log));
-                        let at = m.segments.iter().position(|it| it.id == seg.id);
+                        let at = adopting.get(&seg.id).copied().flatten();
                         if let Some(named) = at.and_then(|i| m.segments.get_mut(i)) {
                             // The locked name check includes the whole batch. A previous
                             // adoption in this flip is now local with this same digest.
@@ -12387,7 +12480,10 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                         match at {
                             Some(i) => m.replace_segment(i, seg),
-                            None => m.push_segment(seg),
+                            None => {
+                                adopting.insert(seg.id, Some(m.segments.len()));
+                                m.push_segment(seg);
+                            }
                         }
                         delta.set_segment(seg);
                     }
@@ -12623,6 +12719,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 if self.pending_sidecar.get(i).is_some_and(|item| delta.live(&self.sidecar, &item.0)) {
                     if i != flip.live_pending {
                         self.pending_sidecar.swap(i, flip.live_pending);
+                        for at in [i, flip.live_pending] {
+                            if let Some((digest, _)) = self.pending_sidecar.get(at) {
+                                self.pending_sidecar_slots.insert(digest.0, at);
+                            }
+                        }
                     }
                     flip.live_pending += 1;
                 }
@@ -13035,13 +13136,16 @@ impl<A: Allocator + Clone> Plain<A> {
             self.extents.synced_head = Some((self.manifest.generation, self.manifest.segment_set_checksum()));
         }
         self.sidecar.apply(flip.sidecar_delta, |id| self.by_id.contains_key(&id));
-        if flip.sidecar_written.is_some() {
+        if flip.sidecar_written.is_some() && !self.pending_sidecar.is_empty() {
+            let staged = Self::staged_digests(self.staged_segments.as_slice());
             with (alloc = SIDECAR_OWNER.handle()) {
                 let mut pending = replace_linear(&mut self.pending_sidecar, CapVec::new());
+                self.pending_sidecar_slots.clear();
                 pending.reverse();
                 let mut i = 0;
                 while let Some((digest, record)) = pending.pop() {
-                    if self.staged_segments.iter().any(|item| item.seg.digest == digest) {
+                    if staged.contains_key(&digest.0) {
+                        self.pending_sidecar_slots.insert(digest.0, self.pending_sidecar.len());
                         self.pending_sidecar.push((digest, record));
                     } else if i < flip.live_pending {
                         self.sidecar.insert_owned(record, |id| self.by_id.contains_key(&id));
@@ -13282,9 +13386,10 @@ impl<A: Allocator + Clone> Plain<A> {
     ) {
         let mut out = Batch::new(Namespace::LOCAL);
         let now_ns = self.now_ns;
+        let live = live_root_keys(&self.manifest, now_ns, self.alloc.clone());
         for edit in roots.iter_mut() {
             let RootEdit::Set { name, key, union: Some(u), renew_only: false, .. } = edit else { continue };
-            let cur_key = self.manifest.roots.iter().find(|r| r.name == *name && r.live_at(now_ns)).map(|r| Key(r.key));
+            let cur_key = live.get(name.as_str()).copied();
             if cur_key.is_none() || cur_key == u.expected_base || cur_key == Some(*key) {
                 continue;
             }
@@ -13339,11 +13444,12 @@ impl<A: Allocator + Clone> Plain<A> {
                 u.fresh = false;
             }
         }
+        drop(live);
         if self.cfg.liveness == Liveness::Reached {
             self.reused_now_ns = now_ns;
             with (alloc = SIDECAR_OWNER.handle()) {
                 let mut sidecars = CapVec::new();
-                match self.reused_par(&roots, now_ns, par, &mut sidecars, SIDECAR_OWNER.handle()) {
+                match self.reused_par(&roots, now_ns, par, &mut sidecars) {
                     Ok(touches) => {
                         replace_linear(&mut self.touches, touches).drop_with_fn(&self.alloc, drop);
                         sidecars.reverse();
@@ -14965,6 +15071,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
         }
         self.pending_sidecar.clear();
+        self.pending_sidecar_slots.clear();
         self.pending_root_digests = PendingRoots::new();
         self.late_sync.clear();
         if self.holds_lock {
@@ -15707,10 +15814,64 @@ impl SidecarDelta {
     }
 }
 
-fn publish_root(manifest: &mut Manifest, delta: &mut SidecarDelta, projection: &mut Option<Projection>, name: &str, key: Key, generation: u64, now_ns: u64, life_ns: u64) {
-    let expires_ns = format::expires_at(now_ns, life_ns);
-    if let Some((at, root)) = manifest.roots.iter_mut().enumerate().find(|(_, root)| root.name == name) {
-        if root.live_at(now_ns) {
+/// Borrow names from the edits so appending to the draft never invalidates the index.
+/// A removed row stays in place until all edits have observed their predecessors.
+struct RootRows<'a, A: Allocator> {
+    slots: Map<&'a str, Option<usize>, FixedState, A>,
+    // Counts of available and consumed occurrences, in FIFO order.
+    ghosts: Map<[u8; 32], (usize, usize), BuildKeyHasher, A>,
+    removed: usize,
+}
+
+impl<'a, A: Allocator + Clone> RootRows<'a, A> {
+    fn new(edits: &'a [RootEdit], manifest: &Manifest, alloc: A) -> Self {
+        let mut slots = Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(edits.len()) });
+        for edit in edits {
+            let name = match edit {
+                RootEdit::Set { name, .. } | RootEdit::EnsureFresh { name, .. }
+                | RootEdit::Access { name, .. } | RootEdit::Unset(name) => name,
+                RootEdit::Lease { .. } | RootEdit::Release => continue,
+            };
+            slots.insert(name.as_str(), None);
+        }
+        if !slots.is_empty() {
+            for (at, root) in manifest.roots.iter().enumerate() {
+                if let Some(slot) = slots.get_mut(root.name.as_str()) {
+                    *slot = Some(at);
+                }
+            }
+        }
+        Self {
+            slots,
+            ghosts: Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: None }),
+            removed: 0,
+        }
+    }
+
+    fn live_mut<'m>(&self, manifest: &'m mut Manifest, name: &str, now_ns: u64) -> Option<&'m mut Root> {
+        let at = self.slots.get(name).copied().flatten()?;
+        manifest.roots.get_mut(at).filter(|root| root.live_at(now_ns))
+    }
+
+    fn remove<'m>(&mut self, manifest: &'m Manifest, name: &str) -> Option<&'m Root> {
+        let at = self.slots.get_mut(name)?.take()?;
+        self.removed += 1;
+        manifest.roots.get(at)
+    }
+
+    fn publish_root(
+        &mut self,
+        manifest: &mut Manifest,
+        delta: &mut SidecarDelta,
+        projection: &mut Option<Projection>,
+        name: &'a str,
+        key: Key,
+        generation: u64,
+        now_ns: u64,
+        life_ns: u64,
+    ) {
+        let expires_ns = format::expires_at(now_ns, life_ns);
+        if let Some(root) = self.live_mut(manifest, name, now_ns) {
             if root.key != key.0 {
                 delta.remove_root(root.key);
                 delta.add_root(key.0);
@@ -15721,20 +15882,51 @@ fn publish_root(manifest: &mut Manifest, delta: &mut SidecarDelta, projection: &
             root.fifo.hit();
             return;
         }
-        if let Some(view) = projection {
-            view.detached.insert(name.to_owned());
+        if let Some(old) = self.remove(manifest, name) {
+            if let Some(view) = projection {
+                view.detached.insert(name.to_owned());
+            }
+            delta.remove_root(old.key);
         }
-        delta.remove_root(manifest.roots.remove(at).key);
+        if self.ghosts.is_empty() && !manifest.root_ghosts.is_empty() {
+            for ghost in &manifest.root_ghosts {
+                self.ghosts.entry(ghost.0).or_insert((0, 0)).0 += 1;
+            }
+        }
+        let mut fifo = RootFifo::default();
+        if let Some((available, consumed)) = self.ghosts.get_mut(&root_ghost(name).0) {
+            if *available > 0 {
+                *available -= 1;
+                *consumed += 1;
+                fifo = RootFifo::main(0);
+            }
+        }
+        delta.add_root(key.0);
+        self.slots.insert(name, Some(manifest.roots.len()));
+        manifest.roots.push(Root { name: name.to_owned(), key: key.0, generation, expires_ns, fifo });
     }
-    let ghost = root_ghost(name);
-    let fifo = if let Some(at) = manifest.root_ghosts.iter().position(|it| *it == ghost) {
-        manifest.root_ghosts.remove(at);
-        RootFifo::main(0)
-    } else {
-        RootFifo::default()
-    };
-    delta.add_root(key.0);
-    manifest.roots.push(Root { name: name.to_owned(), key: key.0, generation, expires_ns, fifo });
+
+    fn compact(mut self, manifest: &mut Manifest) {
+        if self.removed != 0 {
+            let mut at = 0;
+            manifest.roots.retain(|root| {
+                let keep = self.slots.get(root.name.as_str()).is_none_or(|slot| *slot == Some(at));
+                at += 1;
+                keep
+            });
+        }
+        if !self.ghosts.is_empty() {
+            manifest.root_ghosts.retain(|ghost| {
+                if let Some((_, consumed)) = self.ghosts.get_mut(&ghost.0) {
+                    if *consumed > 0 {
+                        *consumed -= 1;
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+    }
 }
 
 fn lost_orphan() -> String {
@@ -16159,12 +16351,11 @@ mod d3_gc_tests {
             assert_eq!(writer.map_for_commit_roots(sim.wall_ns(), &mut effects), Ok(CommitRootMap::Mapped));
             settle(&mut sim, &mut writer, &mut effects);
             assert_eq!(writer.map_for_commit_roots(sim.wall_ns(), &mut effects), Ok(CommitRootMap::Ready));
-            let alloc = super::SIDECAR_OWNER.handle();
-            with (alloc = alloc) {
+            with (alloc = super::SIDECAR_OWNER.handle()) {
                 let mut sidecars = super::CapVec::new();
                 let owner = super::Erased::new(&writer.alloc);
                 with alloc = owner.handle() {
-                    let reused = must_ok(writer.reused_par(&writer.roots_pending, sim.wall_ns(), &Serial, &mut sidecars, super::SIDECAR_OWNER.handle()), "reused keys");
+                    let reused = must_ok(writer.reused_par(&writer.roots_pending, sim.wall_ns(), &Serial, &mut sidecars), "reused keys");
                     assert!(reused.contains(&(id, leaf.0)));
                 }
             }

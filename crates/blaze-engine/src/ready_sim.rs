@@ -121,10 +121,11 @@ impl TaskKind<'static> for Model<'_> {
         }
         let Some(done) = buffer.done.pop() else { return Ran::Failed(Refusal::Unknown { name }) };
         // The cells of the records this run made inline: their digests are the run's own.
-        let mut made_cells: StdVec<(CellId, ContentId)> = StdVec::new();
+        let mut made_cells = BTreeMap::new();
         for made in buffer.made.iter() {
             for (cell, digest) in made.done.defines.iter() {
-                made_cells.push((CellId { of: made.planned.name, cell: *cell }, *digest));
+                let id = CellId { of: made.planned.name, cell: *cell };
+                made_cells.entry(id).or_insert(*digest);
             }
             // Made because no row stood: the same question asked of the host, which answers it
             // only when the record is final (K2); a row standing now is another answer (K1).
@@ -139,7 +140,7 @@ impl TaskKind<'static> for Model<'_> {
         // ([`Recorded::placed`]: a read not final is a need, one with another digest is K1).
         let mut placed = guard_column(CapVec::new(), alloc().local());
         for (read, digest) in done.reads.iter() {
-            if let Some((_, made)) = made_cells.iter().find(|(id, _)| id == read) {
+            if let Some(made) = made_cells.get(read) {
                 if made != digest {
                     return Ran::Failed(Refusal::ReadTwoDigests { name, read: *read });
                 }

@@ -155,10 +155,9 @@ struct Proc<'r> {
 
 impl<'r> Proc<'r> {
     fn open(sim: &mut Sim, n: u64, root: &'r Frame) -> Proc<'r> {
-        let mut it = [Proc { store: Plain::new(cfg(n, root), root), effects: Vec::new_in(Global) }];
-        it[0].store.open_whole(&mut it[0].effects);
+        let mut it = Proc { store: Plain::new(cfg(n, root), root), effects: Vec::new_in(Global) };
+        it.store.open_whole(&mut it.effects);
         settle(sim, &mut it);
-        let [mut it] = it;
         assert!(it.store.broken().is_none(), "the open broke");
         it.store.handed();
         it
@@ -169,25 +168,23 @@ impl<'r> Proc<'r> {
         let mut batch = Batch::new(Namespace::LOCAL);
         must_ok(batch.put(name(0), ReservedTag::Pointer.tag(), &target(t).0.0), "a pointer laid");
         must_ok(self.store.commit(&[&batch], sim.wall_ns(), &mut self.effects), "a commit asked");
-        settle(sim, core::slice::from_mut(self));
+        settle(sim, self);
         assert!(matches!(self.store.take_committed(), Some(Ok(_))), "the commit of name 0 to target {t}");
     }
 }
 
 /// Runs until nothing is in flight; bounded.
-fn settle(sim: &mut Sim, procs: &mut [Proc<'_>]) {
+fn settle(sim: &mut Sim, p: &mut Proc<'_>) {
     let mut done: Vec<Completion> = Vec::new_in(Global);
     for _ in 0..1_000_000 {
-        for p in procs.iter_mut() {
-            sim.submit(&mut p.effects);
-        }
+        sim.submit(&mut p.effects);
         if sim.in_flight() == 0 {
             return;
         }
         sim.poll(&mut done, Deadline::after(sim.now(), Duration::from_secs(1)));
         let wall = sim.wall_ns();
         for completion in done.drain(..) {
-            let p = must_some(procs.iter_mut().find(|it| it.store.owns(completion.tag)), "a store asked for it");
+            assert!(p.store.owns(completion.tag), "the active store asked for it");
             p.store.complete(completion, wall, &mut p.effects);
         }
     }

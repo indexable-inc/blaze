@@ -212,7 +212,7 @@ fn header(tag: u32, arity: u32) -> u32 {
     tag | (arity << 8)
 }
 
-fn push_wide(out: &mut impl WorkBuffer<u32>, value: u128) using alloc: Alloc<'_> {
+fn push_wide<#[blaze::linear] W: WorkBuffer<u32>>(out: &mut W, value: u128) using alloc: Alloc<'_> {
     let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = value.to_le_bytes();
     out.push(u32::from_le_bytes([a, b, c, d]));
     out.push(u32::from_le_bytes([e, f, g, h]));
@@ -314,8 +314,8 @@ impl<'a> Canon<'a> {
         with alloc = *out.allocator() { self.term_into(tys, out, root) }
     }
 
-    pub(crate) fn term_into<T: Tys>(
-        &mut self, tys: &T, out: &mut impl WorkBuffer<u32>, root: Ty,
+    pub(crate) fn term_into<T: Tys, #[blaze::linear] W: WorkBuffer<u32>>(
+        &mut self, tys: &T, out: &mut W, root: Ty,
     ) -> Result<(), SolveError> using alloc: Alloc<'_> {
         with alloc = self.work.1 {
             self.work.0.try_push((root, false)).map_err(|e| SolveError::Allocation(e.why))?;
@@ -392,7 +392,9 @@ impl<'a> Canon<'a> {
     }
 
     /// Writes the list `l` as its terms then a `T_LIST` header.
-    fn list<T: Tys>(&mut self, tys: &T, out: &mut impl WorkBuffer<u32>, l: List) -> Result<(), SolveError> using alloc: Alloc<'_> {
+    fn list<T: Tys, #[blaze::linear] W: WorkBuffer<u32>>(
+        &mut self, tys: &T, out: &mut W, l: List,
+    ) -> Result<(), SolveError> using alloc: Alloc<'_> {
         for i in 0..l.len {
             self.term_into(tys, out, tys.list_get(l, i))?;
         }
@@ -409,7 +411,7 @@ impl<'a> Canon<'a> {
         with alloc = *out.allocator() { self.pred_into(tys, out, p) }
     }
 
-    pub(crate) fn pred_into<T: Tys, W: WorkBuffer<u32>>(
+    pub(crate) fn pred_into<T: Tys, #[blaze::linear] W: WorkBuffer<u32>>(
         &mut self, tys: &T, out: &mut W, p: Pred,
     ) -> Result<(), SolveError> using alloc: Alloc<'_> {
         let two = |c: &mut Canon<'a>, out: &mut W, a: Ty, b: Ty, tag: u32| -> Result<(), SolveError> {
@@ -486,7 +488,9 @@ impl<'a> Canon<'a> {
 }
 
 /// Writes one level `k` (its children already written).
-fn emit<T: Tys>(tys: &T, out: &mut impl WorkBuffer<u32>, t: Ty) -> Result<(), SolveError> using alloc: Alloc<'_> {
+fn emit<T: Tys, #[blaze::linear] W: WorkBuffer<u32>>(
+    tys: &T, out: &mut W, t: Ty,
+) -> Result<(), SolveError> using alloc: Alloc<'_> {
     // The largest record is an enum constant: header, type code, def and value.
     out.try_reserve(2 + 4 + 4).map_err(SolveError::Allocation)?;
     match tys.kind(t) {

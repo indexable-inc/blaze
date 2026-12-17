@@ -212,19 +212,15 @@ struct Model {
     tree: [u8; 32],
     lines: [u8; 32],
     summary: StdVec<u8>,
-    tasks: StdVec<Name>,
-    cells: StdVec<(u32, [u8; 16])>,
+    tasks: BTreeMap<Name, u32>,
+    cells: BTreeMap<(u32, [u8; 16]), u32>,
+    definers: StdVec<u32>,
     rows: BTreeMap<u32, MRow>,
     moved: BTreeMap<u32, u64>,
     owed_cells: BTreeMap<u32, u64>,
 }
 
 impl Model {
-    /// The tasks `file`'s plan lists: its rows not made inline.
-    fn plan(&self, file: u32) -> StdVec<u32> {
-        self.rows.iter().filter(|(_, row)| row.head.file.0 == file && row.head.flags.0 & Flags::INLINE == 0).map(|(task, _)| *task).collect()
-    }
-
     fn with_findings(&self) -> StdVec<u32> {
         self.rows.iter().filter(|(_, row)| has_findings(row.head.findings, row.head.flags)).map(|(task, _)| *task).collect()
     }
@@ -234,31 +230,25 @@ impl Model {
     }
 
     fn task_of(&self, name: &Name) -> Option<u32> {
-        self.tasks.iter().position(|one| one == name).map(|at| must_ok(u32::try_from(at), "task index fits in u32"))
+        self.tasks.get(name).copied()
     }
 
     fn task(&mut self, name: Name) -> u32 {
-        match self.task_of(&name) {
-            Some(id) => id,
-            None => {
-                self.tasks.push(name);
-                must_ok(u32::try_from(self.tasks.len()), "task count fits in u32") - 1
-            }
-        }
+        let next = must_ok(u32::try_from(self.tasks.len()), "task index fits in u32");
+        *self.tasks.entry(name).or_insert(next)
     }
 
     fn cell(&mut self, definer: u32, cell: [u8; 16]) -> u32 {
-        match self.cells.iter().position(|one| *one == (definer, cell)) {
-            Some(at) => must_ok(u32::try_from(at), "cell index fits in u32"),
-            None => {
-                self.cells.push((definer, cell));
-                must_ok(u32::try_from(self.cells.len()), "cell count fits in u32") - 1
-            }
-        }
+        let definers = &mut self.definers;
+        *self.cells.entry((definer, cell)).or_insert_with(|| {
+            let next = must_ok(u32::try_from(definers.len()), "cell index fits in u32");
+            definers.push(definer);
+            next
+        })
     }
 
     fn digest(&self, cell: u32) -> [u8; 32] {
-        let (definer, _) = self.cells[must_ok(usize::try_from(cell), "cell index fits in usize")];
+        let definer = self.definers[must_ok(usize::try_from(cell), "cell index fits in usize")];
         self.rows.get(&definer).and_then(|row| row.defines.get(&cell)).copied().unwrap_or(ABSENT)
     }
 
@@ -269,10 +259,6 @@ impl Model {
     fn stands(&self, task: u32) -> Option<bool> {
         let row = self.rows.get(&task)?;
         Some(row.reads.iter().all(|cell| self.moved(*cell) <= row.serial))
-    }
-
-    fn readers(&self, cell: u32) -> StdVec<u32> {
-        self.rows.iter().filter(|(_, row)| row.reads.contains(&cell)).map(|(task, _)| *task).collect()
     }
 
     fn apply(&mut self, req: &Request) {
@@ -417,20 +403,32 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
     let tasks = must_ok(u32::try_from(model.tasks.len()), "task count fits in u32");
     let cells = must_ok(u32::try_from(model.cells.len()), "cell count fits in u32");
     oracle(view.tasks() == tasks, || format!("{at}: {} task ids, the model has {tasks}", view.tasks()))?;
-    for (i, name) in model.tasks.iter().enumerate() {
-        let task = TaskId(must_ok(u32::try_from(i), "task index fits in u32"));
+    for (name, i) in &model.tasks {
+        let task = TaskId(*i);
         oracle(view.name(task) == Some(*name) && view.task(name) == Some(task), || format!("{at}: task {i}'s name does not map both ways"))?;
     }
     oracle(view.cells() == cells, || format!("{at}: {} cells, the model has {cells}", view.cells()))?;
-    for (i, (definer, cell)) in model.cells.iter().enumerate() {
-        let no = CellNo(must_ok(u32::try_from(i), "cell index fits in u32"));
+    for ((definer, cell), i) in &model.cells {
+        let no = CellNo(*i);
         oracle(view.cell_key(no) == Some((TaskId(*definer), Cell(*cell))) && view.cell_of(TaskId(*definer), &Cell(*cell)) == Some(no), || format!("{at}: cell {i} does not map both ways"))?;
     }
+    let mut by_cell: StdVec<StdVec<u32>> = alloc::vec![StdVec::new(); model.cells.len()];
+    let mut by_file: StdVec<StdVec<u32>> = alloc::vec![StdVec::new(); model.tasks.len()];
     for t in 0..tasks {
         let task = TaskId(t);
         match (view.row(task), model.rows.get(&t)) {
             (None, None) => {}
             (Some(row), Some(m)) => {
+                // Derive both indexes from the model in task order, once per comparison.
+                if m.head.flags.0 & Flags::INLINE == 0 {
+                    by_file[must_ok(usize::try_from(m.head.file.0), "file index fits in usize")].push(t);
+                }
+                for cell in &m.reads {
+                    let list = &mut by_cell[must_ok(usize::try_from(*cell), "cell index fits in usize")];
+                    if list.last() != Some(&t) {
+                        list.push(t);
+                    }
+                }
                 let head = RowIn {
                     key: row.key(),
                     out: row.out(),
@@ -459,23 +457,21 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
             oracle(today == row.saw, || format!("{at}: the model's serial rule says task {t} stands but a read's digest changed"))?;
         }
     }
-    for c in 0..cells {
+    for (c, want) in (0..cells).zip(by_cell) {
         let cell = CellNo(c);
         oracle(view.moved(cell).0 == model.moved(c), || format!("{at}: cell {c} last moved at {}, the model's {}", view.moved(cell).0, model.moved(c)))?;
         oracle(view.digest(cell).0 == model.digest(c), || format!("{at}: cell {c}'s digest is not the model's"))?;
         let readers: StdVec<u32> = view.readers(cell, alloc()).map_err(refused("readers"))?.iter().map(|task| task.0).collect();
-        let want = model.readers(c);
         oracle(readers == want, || format!("{at}: readers of cell {c}: {readers:?}, the model's {want:?}"))?;
         // Point lookups must also agree with the forward rows, including retired tasks.
         for t in 0..tasks {
             let (found, _) = view.reads_cell(cell, TaskId(t)).map_err(refused("a read found by search"))?;
-            oracle(found == want.contains(&t), || format!("{at}: task {t}: reads_cell({c}) is {found}, the model's readers {want:?}"))?;
+            oracle(found == want.binary_search(&t).is_ok(), || format!("{at}: task {t}: reads_cell({c}) is {found}, the model's readers {want:?}"))?;
         }
     }
     // The columns of kinds 5 to 8: each against the model's derivation.
-    for t in 0..tasks {
+    for (t, want) in (0..tasks).zip(by_file) {
         let plan: StdVec<u32> = view.file_tasks(TaskId(t), alloc()).map_err(refused("a file's plan"))?.iter().map(|task| task.0).collect();
-        let want = model.plan(t);
         oracle(plan == want, || format!("{at}: plan of file {t}: {plan:?}, the model's {want:?}"))?;
     }
     let findings: StdVec<u32> = view.with_findings(alloc()).map_err(refused("the rows with findings"))?.iter().map(|task| task.0).collect();
@@ -485,7 +481,7 @@ fn compare(view: &AnswerView<'_>, model: &Model, at: &str) -> Result<(), Broke> 
     let want = model.owed();
     oracle(owed == want, || format!("{at}: owed tasks {owed:?}, the model's {want:?}"))?;
     for t in 0..tasks {
-        oracle(view.is_owed(TaskId(t)) == want.contains(&t), || format!("{at}: owed tasks: is_owed({t}) disagrees with the list"))?;
+        oracle(view.is_owed(TaskId(t)) == want.binary_search(&t).is_ok(), || format!("{at}: owed tasks: is_owed({t}) disagrees with the list"))?;
     }
     let owed_cells: StdVec<(u32, u64)> = view.owed_cells().map(|(cell, s)| (cell.0, s.0)).collect();
     let want: StdVec<(u32, u64)> = model.owed_cells.iter().map(|(cell, s)| (*cell, *s)).collect();
@@ -504,7 +500,8 @@ fn check_root(store: &Store, model: &Model, plant: Plant, at: &str) -> Result<()
     let adopted = AnswerView::adopt(&TreeDigest(model.tree), root, |one| store.segments.get(&one.id.0).map(|bytes| &bytes[..]), plant, shared()).map_err(refused("adopt"))?;
     compare(&adopted, model, at)?;
     // The root alone gives the summary the opened answer gives (blaze-cli's certificate reads it so).
-    oracle(summary_of(root).ok() == Some(adopted.summary()), || format!("{at}: summary_of disagrees with the opened root's summary"))?;
+    let summary = summary_of(root).map_err(refused("summary_of"))?;
+    oracle(summary == adopted.summary(), || format!("{at}: summary_of disagrees with the opened root's summary"))?;
     let wrong = AnswerView::adopt(&TreeDigest(other), root, |_| panic!("opened a child of another tree"), plant, shared());
     oracle(matches!(wrong, Err(AnswerError::TreeMismatch)), || format!("{at}: adopt took a root of another tree"))
 }
@@ -549,10 +546,11 @@ fn finish_step(tape: &Tape, store: &mut Store, model: &mut Model, req: &Request,
     }
     store.write(&effects, all);
     model.apply(req);
-    let view = store.open(plant).map_err(refused("open after a commit"))?;
-    compare(&view, model, at)?;
-    let due = view.health() != Health::Fine;
-    drop(view);
+    let due = {
+        let view = store.open(plant).map_err(refused("open after a commit"))?;
+        compare(&view, model, at)?;
+        view.health() != Health::Fine
+    };
     check_root(store, model, plant, at)?;
     if due || tape.one_in(4, "compact") {
         compact_store(store, model, plant, at)?;
@@ -637,9 +635,10 @@ fn reverse_index_lifecycle(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let req = Request {
             ops: StdVec::from([op]), tree: [(model.serial + 1).to_le_bytes()[0]; 32], lines: [0; 32], summary: StdVec::new(), owed_cells: None,
         };
-        let view = store.open(plant).map_err(refused("open"))?;
-        let effects = commit_request(&view, &req, plant).map_err(refused("commit"))?;
-        drop(view);
+        let effects = {
+            let view = store.open(plant).map_err(refused("open"))?;
+            commit_request(&view, &req, plant).map_err(refused("commit"))?
+        };
         store.write(&effects, effects.writes().len());
         model.apply(&req);
         compare(&store.open(plant).map_err(refused("reopen"))?, &model, at)?;
@@ -683,7 +682,10 @@ fn obsolete_answers_report_their_format_before_fetching_rows() {
         let why = AnswerError::Format { segment: crate::ROOT, found };
         assert_eq!(nothing_changed(&old, &TreeDigest([0; 32])), Err(why));
         let opened = AnswerView::open(&old, |_| panic!("opened an obsolete form {found} row"), Plant::None, shared());
-        assert_eq!(opened.err(), Some(why));
+        match opened {
+            Err(error) => assert_eq!(error, why),
+            Ok(_) => panic!("opened obsolete answer format {found}"),
+        }
     }
 }
 

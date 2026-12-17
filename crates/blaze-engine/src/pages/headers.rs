@@ -914,8 +914,7 @@ mod cold_fast_path_tests {
         }
 
         let (ref_pages, ref_puts) = encode_cold_reference(&kept, None, alloc).require("reference");
-        let (fast_pages, fast_puts) = HeaderPages::encode(&kept, None, |_| Ok(None), alloc).require("fast");
-        let fast_puts: ::alloc::vec::Vec<_> = fast_puts.collect();
+        let (fast_pages, mut fast_puts) = HeaderPages::encode(&kept, None, |_| Ok(None), alloc).require("fast");
         let mut stale = SVec::new_in(alloc);
         HeaderPages::encode_with(&kept, None, |_| Ok(None), alloc, |jobs| {
             let mut out = SVec::new_in(alloc);
@@ -945,20 +944,23 @@ mod cold_fast_path_tests {
         }
         assert_eq!(ref_pages, fast_pages, "HeaderPages keys must match reference");
         assert_eq!(ref_puts.len(), fast_puts.len());
-        for ((rk, rb), (fk, fb)) in ref_puts.iter().zip(fast_puts.iter()) {
-            assert_eq!(rk, fk);
-            assert_eq!(rb.as_slice(), fb.as_slice(), "cold header shard bytes must be bit-identical");
-        }
-        // Verify every produced shard passes full structural validation (`open_whole`).
+        // Both cold encoders emit exactly the nonempty shards in index order.
+        let mut reference = ref_puts.iter();
         for (index, &key) in fast_pages.keys.iter().enumerate() {
             if key == Key::default() {
                 continue;
             }
-            let (_, bytes) = fast_puts.iter().find(|(k, _)| *k == key).require("shard bytes");
+            let (expected, original) = reference.next().require("reference shard");
+            let (actual, bytes) = fast_puts.next().require("shard bytes");
+            assert_eq!(*expected, key);
+            assert_eq!(actual, key);
+            assert_eq!(original.as_slice(), bytes.as_slice(), "cold header shard bytes must be bit-identical");
             let sealed = Sealed::hashed(key, bytes.as_slice()).require("sealed shard");
             let opened = IndexedHeaders::open_whole(sealed, index).require("open_whole");
             assert_eq!(opened.key, key);
         }
+        assert!(reference.next().is_none());
+        assert!(fast_puts.next().is_none());
 
         // Verify worker-computed CRC parity and `last: Some(...)` unchanged-shard skipping.
         let synthetic_crc = |k: &[u8; 32], bytes: &[u8]| -> u32 {
