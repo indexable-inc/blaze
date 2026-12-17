@@ -37,6 +37,7 @@ use blaze_impls::{
     Mutability, NoImplsOfView, RecordKind, SelfShape, Shape, build_crate_graph, build_impl_index,
     build_lang_items, candidates, inherent_candidates, lang_item,
 };
+use blaze_int::Int;
 use blaze_own::{DropWith, LinearGuard};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -55,7 +56,7 @@ fn harness(what: impl fmt::Display) -> Broke {
 /// The key of the `n`th crate: its prefix `n + 1`, never zero.
 fn crate_key(n: usize) -> CrateItemKey {
     let mut bytes = ContentId::of("blaze-impls test crate", &n.to_le_bytes()).0;
-    bytes[..8].copy_from_slice(&(u64::try_from(n).expect("crate number fits in u64") + 1).to_le_bytes());
+    bytes[..8].copy_from_slice(&(n.widen_to::<u64>() + 1).to_le_bytes());
     CrateItemKey(ContentId(bytes))
 }
 
@@ -64,7 +65,7 @@ fn item(krate: CrateItemKey, kind: u8, n: usize) -> ItemKey {
     let mut seed = [0u8; 41];
     seed[..32].copy_from_slice(&krate.0.0);
     seed[32] = kind;
-    seed[33..].copy_from_slice(&u64::try_from(n).expect("item number fits in u64").to_le_bytes());
+    seed[33..].copy_from_slice(&n.widen_to::<u64>().to_le_bytes());
     let mut bytes = ContentId::of("blaze-impls test item", &seed).0;
     bytes[..8].copy_from_slice(&krate.prefix());
     bytes[8] &= !ItemKey::INNER;
@@ -133,7 +134,7 @@ impl World {
     }
 
     /// A new impl of crate `krate`, its `n`th: of a trait and for a type it can name.
-    fn draw_impl(&self, tape: &Tape, krate: usize, n: usize) -> ImplRow {
+    fn draw_impl(&self, tape: &Tape, krate: usize, n: usize) -> Result<ImplRow, Broke> {
         let members = self.members(krate);
         let impl_ = item(self.keys[krate], KIND_IMPL, n);
         let header = ContentId::of("blaze-impls test header", &impl_.0.0);
@@ -141,8 +142,8 @@ impl World {
         // What the writer did not read: a blind header, a trait path not resolved (at a shape
         // the crate can name, or at none), a self type not read to a shape.
         if tape.one_in(6, "unread") {
-            let why = u8::try_from(tape.below(10, "why")).expect("reason draw is below 10");
-            return match tape.below(4, "unread kind") {
+            let why = u8::try_from(tape.below(10, "why")).map_err(harness)?;
+            return Ok(match tape.below(4, "unread kind") {
                 0 => ImplRow { impl_, trait_: None, shape: SelfShape::BLANKET, flags: ImplFlags::BLIND.with_why(why), header },
                 1 => {
                     let shape = match tape.coin("unread shape read") {
@@ -159,14 +160,14 @@ impl World {
                     ImplRow { impl_, trait_: Some(trait_), shape: SelfShape::BLANKET, flags, header }
                 }
                 _ => ImplRow { impl_, trait_: None, shape: SelfShape::BLANKET, flags: ImplFlags::SELF_UNREAD, header },
-            };
+            });
         }
         if tape.one_in(4, "inherent") {
             let shape = match lang && tape.coin("primitive") {
                 true => plain_shapes()[tape.index(4, "primitive shape")],
                 false => shape(Shape::Def(self.adt_of(krate, tape.index(ADTS, "own adt")))),
             };
-            return ImplRow { impl_, trait_: None, shape, flags: ImplFlags::NONE, header };
+            return Ok(ImplRow { impl_, trait_: None, shape, flags: ImplFlags::NONE, header });
         }
         let trait_crate = members[tape.index(members.len(), "trait crate")];
         let trait_ = self.trait_of(trait_crate, tape.index(TRAITS, "trait"));
@@ -178,12 +179,9 @@ impl World {
                 shape(Shape::Def(self.adt_of(adt_crate, tape.index(ADTS, "adt"))))
             }
         };
-        let bits = u32::try_from(tape.below(64, "flags")).expect("flag draw is below 64");
-        let flags = match ImplFlags::from_bits(bits) {
-            Ok(flags) => flags,
-            Err(error) => panic!("the test drew unknown impl flags: {error:?}"),
-        };
-        ImplRow { impl_, trait_: Some(trait_), shape, flags, header }
+        let bits = u32::try_from(tape.below(64, "flags")).map_err(harness)?;
+        let flags = ImplFlags::from_bits(bits).map_err(harness)?;
+        Ok(ImplRow { impl_, trait_: Some(trait_), shape, flags, header })
     }
 
     /// A shape an impl of a crate whose closure is `members` can be filed under.
@@ -211,7 +209,7 @@ impl World {
     }
 }
 
-fn draw_world(tape: &Tape) -> World {
+fn draw_world(tape: &Tape) -> Result<World, Broke> {
     let n = 1 + tape.index(6, "crates");
     let mut world = World {
         keys: (0..n).map(crate_key).collect(),
@@ -229,10 +227,10 @@ fn draw_world(tape: &Tape) -> World {
     }
     for krate in 0..n {
         let count = tape.index(7, "impls");
-        let rows = (0..count).map(|at| world.draw_impl(tape, krate, at)).collect();
+        let rows = (0..count).map(|at| world.draw_impl(tape, krate, at)).collect::<Result<Vec<_>, _>>()?;
         world.impls.push(rows);
     }
-    world
+    Ok(world)
 }
 
 /// The world's crate graph's buffer, its dependencies named `d<n>`.
@@ -399,7 +397,7 @@ fn naive_candidates(
     let exact = |row: &ImplRow| !goal.files_no_impl() && row.shape == goal;
     for krate in world.members(from) {
         let at = index_of(graph, world.keys[krate])?.get();
-        let bit = usize::try_from(at).expect("crate index fits in usize");
+        let bit = at.widen_to::<usize>();
         let can_name = names_trait[bit / 64] & (1 << (bit % 64)) != 0;
         for row in &world.impls[krate] {
             // The documented order within a crate: shape, blanket, unread at the shape,
@@ -501,7 +499,7 @@ fn run_candidates(
 #[test]
 fn candidates_equal_a_naive_scan() {
     blaze_sim::check(Config::cases(512), |tape| {
-        let world = draw_world(tape);
+        let world = draw_world(tape)?;
         let graph_buffer = graph_of(&world)?;
         let graph = open_graph(&graph_buffer)?;
         let store = Store::of(&world)?;
@@ -538,7 +536,7 @@ fn candidates_equal_a_naive_scan() {
 #[test]
 fn a_miss_reads_no_bucket_and_every_read_is_noted() {
     blaze_sim::check(Config::cases(512), |tape| {
-        let world = draw_world(tape);
+        let world = draw_world(tape)?;
         let graph_buffer = graph_of(&world)?;
         let graph = open_graph(&graph_buffer)?;
         let store = Store::of(&world)?;
@@ -589,7 +587,7 @@ fn a_miss_reads_no_bucket_and_every_read_is_noted() {
 /// inherent impl. An impl refused (an inherent `unsafe impl`, an impl given twice) is a
 /// finding on that impl, and the crate's other impls are filed: one failure fails one impl.
 #[test]
-fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() {
+fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() -> Result<(), Broke> {
     let krate = crate_key(0);
     let flatten = shape(Shape::Def(item(krate, KIND_ADT, 0)));
     let row = |n: usize, trait_: Option<ItemKey>, flags: ImplFlags| ImplRow {
@@ -604,8 +602,7 @@ fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() {
     let twice = row(2, Some(item(krate, KIND_TRAIT, 0)), ImplFlags::NONE);
     let plain = row(3, Some(item(krate, KIND_TRAIT, 1)), ImplFlags::CONST);
     let rows = [twice, const_inherent, unsafe_inherent, plain, twice];
-    let built = test_index(krate, &rows)
-        .unwrap_or_else(|error| panic!("one refused impl refused the crate's index: {error}"));
+    let built = test_index(krate, &rows).map_err(harness)?;
     let mut refused: Vec<ImplIndexError> = built.refused.iter().copied().collect();
     refused.sort_by_key(|it| format!("{it:?}"));
     let mut expected = vec![
@@ -614,25 +611,23 @@ fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() {
     ];
     expected.sort_by_key(|it| format!("{it:?}"));
     assert_eq!(refused, expected);
-    let filed: Vec<ImplRow> = built
-        .buckets
-        .iter()
-        .flat_map(|bucket| {
-            let bytes = Aligned::copy_from(&bucket.bytes);
-            let view = BucketView::read(&bytes).expect("a built bucket reads back");
-            (0..view.len())
-                .map(|at| view.row(at).expect("a row in range").expect("a built row reads back"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    let mut filed = Vec::new();
+    for bucket in built.buckets.iter() {
+        let bytes = Aligned::copy_from(&bucket.bytes);
+        let view = BucketView::read(&bytes).map_err(harness)?;
+        for at in 0..view.len() {
+            filed.push(view.row(at).ok_or_else(|| harness("missing row in range"))?.map_err(harness)?);
+        }
+    }
     assert!(filed.contains(&const_inherent), "{filed:?}");
     assert!(filed.contains(&plain), "{filed:?}");
     assert_eq!(filed.len(), 2, "{filed:?}");
     // The same rows in another order write the same index and the same findings.
     let reversed: Vec<ImplRow> = rows.iter().rev().copied().collect();
-    let again = test_index(krate, &reversed).expect("as above");
+    let again = test_index(krate, &reversed).map_err(harness)?;
     assert_eq!(again.directory, built.directory);
     assert_eq!(again.refused[..], built.refused[..]);
+    Ok(())
 }
 
 /// What the writer read is filed, and read flags that do not go together are refused, each
@@ -640,7 +635,7 @@ fn an_inherent_const_impl_is_filed_and_a_refused_impl_fails_alone() {
 /// `BARE` on an inherent impl. An inherent impl whose self type was not read is filed under
 /// `Inherent { BLANKET }`; one for a parameter is still E0118.
 #[test]
-fn unread_rows_are_filed_and_read_flags_that_clash_are_refused() {
+fn unread_rows_are_filed_and_read_flags_that_clash_are_refused() -> Result<(), Broke> {
     let krate = crate_key(0);
     let adt = shape(Shape::Def(item(krate, KIND_ADT, 0)));
     let tr = item(krate, KIND_TRAIT, 0);
@@ -666,8 +661,7 @@ fn unread_rows_are_filed_and_read_flags_that_clash_are_refused() {
     let param = row(10, None, SelfShape::BLANKET, ImplFlags::NONE);
     let mut rows = vec![blind, unread_at, self_unread, no_type, param];
     rows.extend(refused);
-    let built = test_index(krate, &rows)
-        .unwrap_or_else(|error| panic!("refused rows refused the crate's index: {error}"));
+    let built = test_index(krate, &rows).map_err(harness)?;
     let mut expected: Vec<ImplIndexError> =
         refused.iter().map(|it| ImplIndexError::ReadFlags { impl_: it.impl_, flags: it.flags }).collect();
     expected.push(ImplIndexError::InherentBlanket { impl_: param.impl_ });
@@ -684,18 +678,19 @@ fn unread_rows_are_filed_and_read_flags_that_clash_are_refused() {
     ] {
         assert_eq!(BucketKey::of(&filed), key);
         assert!(keys.contains(&key), "{key:?} not built: {keys:?}");
-        let bucket = built.buckets.iter().find(|it| it.key == key).expect("as checked");
+        let bucket = built.buckets.iter().find(|it| it.key == key).ok_or_else(|| harness("missing bucket"))?;
         let bytes = Aligned::copy_from(&bucket.bytes);
-        let view = BucketView::read(&bytes).expect("a built bucket reads back");
-        assert_eq!(view.find(filed.impl_).map(|it| it.expect("reads")), Some(filed));
+        let view = BucketView::read(&bytes).map_err(harness)?;
+        assert_eq!(view.find(filed.impl_).transpose().map_err(harness)?, Some(filed));
     }
     assert_eq!(blind.flags.why(), 3);
     assert_eq!(unread_at.flags.why(), 2);
     // An unread row keeps its crate from being passed over for any trait.
     let filter_bytes = Aligned::copy_from(&built.no_impls_of);
-    let filter = NoImplsOfView::read(&filter_bytes).expect("reads back");
+    let filter = NoImplsOfView::read(&filter_bytes).map_err(harness)?;
     assert_eq!(filter.unread(), (1, 1));
     assert!(filter.may_hold_trait(item(crate_key(1), KIND_TRAIT, 2)));
+    Ok(())
 }
 
 /// Each bucket's key and content id, by key.
@@ -706,11 +701,11 @@ fn bucket_ids(built: &CrateImpls<'_>) -> BTreeMap<BucketKey, ContentId> {
 #[test]
 fn adding_an_impl_changes_its_one_bucket_and_the_directory() {
     blaze_sim::check(Config::cases(512), |tape| {
-        let world = draw_world(tape);
+        let world = draw_world(tape)?;
         let krate = tape.index(world.len(), "crate");
         let key = world.keys[krate];
         let rows = &world.impls[krate];
-        let added = world.draw_impl(tape, krate, rows.len());
+        let added = world.draw_impl(tape, krate, rows.len())?;
         let before = test_index(key, rows).map_err(harness)?;
         let mut more = rows.clone();
         more.push(added);
@@ -737,7 +732,7 @@ fn adding_an_impl_changes_its_one_bucket_and_the_directory() {
 #[test]
 fn bytes_are_the_same_under_any_order() {
     blaze_sim::check(Config::cases(512), |tape| {
-        let world = draw_world(tape);
+        let world = draw_world(tape)?;
         for (krate, rows) in world.keys.iter().zip(&world.impls) {
             let mut shuffled = rows.clone();
             tape.shuffle(&mut shuffled, "rows");
@@ -772,7 +767,7 @@ enum Filter {
 }
 
 fn no_impls_of_never_says_none(tape: &Tape, filter: Filter) -> Result<(), Broke> {
-    let world = draw_world(tape);
+    let world = draw_world(tape)?;
     for (krate, rows) in world.keys.iter().zip(&world.impls) {
         let built = test_index(*krate, rows).map_err(harness)?;
         let bytes = match (filter, tape.pick(rows, "dropped bucket")) {
@@ -979,7 +974,7 @@ fn a_duplicate_lang_item_is_the_typed_error() {
 #[test]
 fn graph_closure_and_depends_on_match_a_naive_traversal() {
     blaze_sim::check(Config::cases(512), |tape| {
-        let world = draw_world(tape);
+        let world = draw_world(tape)?;
         let graph_buffer = graph_of(&world)?;
         let graph = open_graph(&graph_buffer)?;
         if graph.len() != world.len() {

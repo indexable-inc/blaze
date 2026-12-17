@@ -620,6 +620,7 @@ impl World {
 
     /// Give a function a known effect row and capability requirements.
     pub fn fn_effects(&mut self, item: ItemKey, row: EffectRow, caps: ConstUsingCaps) {
+        let caps = blaze_typeck::effect_row::const_using_caps(row.base(), caps);
         if let Some(entry) = self.tables.effects.iter_mut().find(|entry| entry.0 == item) {
             *entry = (item, row, caps);
         } else {
@@ -1469,14 +1470,19 @@ impl ConstWorld for World {
         let Some(&(_, row, caps)) = self.tables.effects.iter().find(|entry| entry.0 == callee)
         else { return false };
         let EffectRow::Concrete(set) = row else { return true };
-        !evaluate_const_call_purity(explicit, self.fn_kind(callee) == FnKind::Const, set.bits(), caps).is_allowed()
+        !evaluate_const_call_purity(
+            explicit,
+            self.fn_kind(callee) == FnKind::Const,
+            set.ctfe_blocking_effects().bits(),
+            caps,
+        ).is_allowed()
     }
 
     fn is_pure_consteval(&self, _caller: ItemKey, callee: ItemKey) -> bool {
         let Some(&(_, EffectRow::Concrete(set), caps)) = self.tables.effects.iter().find(|entry| entry.0 == callee)
         else { return false };
         let explicit = self.blaze_edition.is_some_and(BlazeEdition::forces_explicit_effects);
-        evaluate_const_call_purity(explicit, false, set.bits(), caps).is_allowed()
+        evaluate_const_call_purity(explicit, false, set.ctfe_blocking_effects().bits(), caps).is_allowed()
     }
 
     fn requires_predicate(&self, callee: ItemKey, pred_expr: ExprId) -> Option<crate::const_requires::RequiresPredicate<'_>> {

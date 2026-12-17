@@ -144,13 +144,13 @@ impl EffectSet {
     /// Exact intrinsic effects to report in a CTFE refusal.
     #[inline]
     pub const fn ctfe_blocking_effects(self) -> EffectSet {
-        self.intrinsic_only()
+        self.intersection(Self::CTFE_FORBIDDEN)
     }
 
     /// Whether the intrinsic row permits CTFE, independent of capabilities.
     #[inline]
     pub const fn is_ctfe_eligible(self) -> bool {
-        self.intrinsic_only().is_pure()
+        self.ctfe_blocking_effects().is_pure()
     }
 
     /// Extract the legacy capability obligations from a packed row.
@@ -1663,8 +1663,8 @@ mod tests {
             assert_eq!(row.is_pure_intrinsic(), row == caps);
             assert_eq!(row.has_legacy_capability_bits(), row != intrinsic);
             let blocking = row.ctfe_blocking_effects();
-            assert_eq!(blocking, row.intersection(EffectSet::CTFE_FORBIDDEN));
-            assert_eq!(row.is_ctfe_eligible(), blocking.is_pure());
+            assert_eq!(blocking, intrinsic);
+            assert_eq!(row.is_ctfe_eligible(), row == caps);
         }
     }
 

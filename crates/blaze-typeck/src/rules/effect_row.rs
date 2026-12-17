@@ -1,6 +1,7 @@
 //! Effect rows on intrinsic operations and settled calls. A signature's single tail ranges over the
 //! union of its callbacks, including any variables they forward.
 
+use blaze_air::const_eval_seam::ConstUsingCaps;
 use blaze_own::{Alloc, blaze_int::idx, cap::Vec};
 use blaze_ty::effect_ty::{EffectPolyError, EffectRow, EffectRowSet, EffectSet, EffectVar};
 use blaze_zir::body::{BadRow, EffectEntryKind, EffectRowRef, NameIdx, TextAt};
@@ -10,6 +11,21 @@ use crate::error::{CheckError, Limit, Stop, table_alloc};
 use crate::machine::Machine;
 use crate::ty::{TyView, TypeCtx};
 use crate::world::World;
+
+/// Preserve legacy packed authority alongside explicit `using` inputs when
+/// CTFE projects the effect row onto its intrinsic bits.
+pub fn const_using_caps(row: EffectSet, mut caps: ConstUsingCaps) -> ConstUsingCaps {
+    for (bit, cap) in [
+        (EffectSet::ALLOC, ConstUsingCaps::ALLOC),
+        (EffectSet::FS, ConstUsingCaps::FS),
+        (EffectSet::NET, ConstUsingCaps::NET),
+    ] {
+        if row.contains(bit) {
+            caps = caps.union(cap);
+        }
+    }
+    caps
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct IndirectCall {

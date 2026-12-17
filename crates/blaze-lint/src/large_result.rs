@@ -7,10 +7,9 @@ use core::cell::Cell;
 use blaze_own::Alloc;
 use blaze_own::cap::{BTreeMap, Vec};
 
-use crate::dispatch::rules;
 use crate::engine::{Cand, K, Plan};
 use crate::loop_tokens::parse_uint_lit;
-use crate::rules::View;
+use crate::rules::{self, View};
 use crate::rules::scope_track::{is_locally_allowed, matching_angle_close};
 use crate::sequences::{W_ENUM, W_STRUCT};
 use crate::{Cost, Rule, RuleSet, Scope, Template};

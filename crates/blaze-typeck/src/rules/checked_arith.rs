@@ -55,7 +55,23 @@ impl DropWith<Alloc<'_>> for CheckedArithReport {
 }
 
 fn is_trapping_explicit_method_name(name: Name) -> bool {
-    blaze_air::checked_arith::TRAPPING_EXPLICIT_METHODS.iter().any(|&m| Name::of(m) == name)
+    use blaze_air::checked_arith::TRAPPING_EXPLICIT_METHODS;
+
+    // Method calls already carry interned names. Hash AIR's spellings once at compile time.
+    const NAMES: [Name; TRAPPING_EXPLICIT_METHODS.len()] = {
+        let mut names = [Name(0); TRAPPING_EXPLICIT_METHODS.len()];
+        let mut slots: &mut [Name] = &mut names;
+        let mut methods = TRAPPING_EXPLICIT_METHODS;
+        while let (Some((slot, tail)), Some((&spelling, rest))) =
+            (slots.split_first_mut(), methods.split_first())
+        {
+            *slot = Name::of(spelling);
+            slots = tail;
+            methods = rest;
+        }
+        names
+    };
+    NAMES.contains(&name)
 }
 
 fn operation(op: BinOp) -> Option<CheckedArithOp> {
