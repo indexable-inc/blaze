@@ -1,6 +1,8 @@
 //! io_uring's three calls: what the `Uring` driver and the wait ring are made with. The
 //! rings themselves (the mapped queues, the SQEs and CQEs) stay the driver's.
 
+use core::mem::{align_of, size_of};
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr, raw,
@@ -105,7 +107,7 @@ pub fn io_uring_setup(entries: u32, params: &mut UringParams) -> Result<OwnedFd,
     }
     // SAFETY: `params` is a live `io_uring_params` the kernel reads and writes.
     owned(unsafe {
-        raw::syscall2(nr::IO_URING_SETUP, entries as usize, core::ptr::from_mut(params) as usize)
+        raw::syscall2(nr::IO_URING_SETUP, entries as usize, params as *mut _ as usize)
     })
 }
 
@@ -166,12 +168,12 @@ struct GeteventsArg {
 
 const _: () = {
     assert!(size_of::<UringParams>() == 120);
-    assert!(core::mem::offset_of!(UringParams, sq_off) == 40);
-    assert!(core::mem::offset_of!(UringParams, cq_off) == 80);
-    assert!(core::mem::offset_of!(SqOffsets, array) == 24);
-    assert!(core::mem::offset_of!(CqOffsets, cqes) == 20);
+    assert!(abi_offset!(UringParams, sq_off) == 40);
+    assert!(abi_offset!(UringParams, cq_off) == 80);
+    assert!(abi_offset!(SqOffsets, array) == 24);
+    assert!(abi_offset!(CqOffsets, cqes) == 20);
     assert!(size_of::<GeteventsArg>() == 24);
-    assert!(core::mem::offset_of!(GeteventsArg, ts) == 16);
+    assert!(abi_offset!(GeteventsArg, ts) == 16);
     assert!(size_of::<SigSet>() == 8);
 };
 
@@ -202,12 +204,16 @@ pub unsafe fn io_uring_enter(
         None => (flags.bits(), 0, 0),
         Some(wait) => {
             argument = GeteventsArg {
-                sigmask: wait.mask.as_ref().map_or(0, |it| core::ptr::from_ref(it) as u64),
-                sigmask_sz: if wait.mask.is_some() { size_of::<SigSet>() as u32 } else { 0 },
+                sigmask: wait.mask.as_ref().map_or(0, |it| it as *const _ as u64),
+                sigmask_sz: if wait.mask.is_some() {
+                    u32::try_from(size_of::<SigSet>()).map_err(|_| Errno::Overflow)?
+                } else {
+                    0
+                },
                 pad: 0,
-                ts: wait.left.as_ref().map_or(0, |it| core::ptr::from_ref(it) as u64),
+                ts: wait.left.as_ref().map_or(0, |it| it as *const _ as u64),
             };
-            (flags.bits() | ENTER_EXT_ARG, core::ptr::from_ref(&argument) as usize, size_of::<GeteventsArg>())
+            (flags.bits() | ENTER_EXT_ARG, core::ptr::addr_of!(argument) as usize, size_of::<GeteventsArg>())
         }
     };
     // SAFETY: the argument (null for none) is a live `io_uring_getevents_arg` of the size
@@ -317,7 +323,7 @@ pub struct RegionDesc {
 pub struct MemRegionReg {
     /// `region_uptr`: the address of a live, writable [`RegionDesc`] for the call: the
     /// kernel copies it in and writes it back (`copy_to_user`, its `mmap_offset`), so it is
-    /// made from `ptr::from_mut`, never from a shared reference.
+    /// made from a mutable pointer, never from a shared reference.
     pub region_uptr: u64,
     /// `flags`: [`MEM_REGION_REG_WAIT_ARG`] or 0.
     pub flags: u64,
@@ -363,20 +369,20 @@ impl RegWait {
 // linux/io_uring.h's region structs on a 64-bit target (asserted against the header's sizes).
 const _: () = {
     assert!(size_of::<RegionDesc>() == 64);
-    assert!(core::mem::offset_of!(RegionDesc, size) == 8);
-    assert!(core::mem::offset_of!(RegionDesc, flags) == 16);
-    assert!(core::mem::offset_of!(RegionDesc, id) == 20);
-    assert!(core::mem::offset_of!(RegionDesc, mmap_offset) == 24);
-    assert!(core::mem::offset_of!(RegionDesc, resv) == 32);
+    assert!(abi_offset!(RegionDesc, size) == 8);
+    assert!(abi_offset!(RegionDesc, flags) == 16);
+    assert!(abi_offset!(RegionDesc, id) == 20);
+    assert!(abi_offset!(RegionDesc, mmap_offset) == 24);
+    assert!(abi_offset!(RegionDesc, resv) == 32);
     assert!(size_of::<MemRegionReg>() == 32);
-    assert!(core::mem::offset_of!(MemRegionReg, flags) == 8);
-    assert!(core::mem::offset_of!(MemRegionReg, resv) == 16);
+    assert!(abi_offset!(MemRegionReg, flags) == 8);
+    assert!(abi_offset!(MemRegionReg, resv) == 16);
     assert!(size_of::<RegWait>() == 64);
-    assert!(core::mem::offset_of!(RegWait, min_wait_usec) == 16);
-    assert!(core::mem::offset_of!(RegWait, flags) == 20);
-    assert!(core::mem::offset_of!(RegWait, sigmask) == 24);
-    assert!(core::mem::offset_of!(RegWait, sigmask_sz) == 32);
-    assert!(core::mem::offset_of!(RegWait, pad2) == 48);
+    assert!(abi_offset!(RegWait, min_wait_usec) == 16);
+    assert!(abi_offset!(RegWait, flags) == 20);
+    assert!(abi_offset!(RegWait, sigmask) == 24);
+    assert!(abi_offset!(RegWait, sigmask_sz) == 32);
+    assert!(abi_offset!(RegWait, pad2) == 48);
 };
 
 /// `IORING_ENTER_EXT_ARG_REG` (6.13): the extended argument is an offset into the ring's
@@ -500,31 +506,31 @@ pub struct BufReg {
 const _: () = {
     assert!(size_of::<RsrcRegister>() == 32);
     assert!(align_of::<RsrcRegister>() == 8);
-    assert!(core::mem::offset_of!(RsrcRegister, nr) == 0);
-    assert!(core::mem::offset_of!(RsrcRegister, flags) == 4);
-    assert!(core::mem::offset_of!(RsrcRegister, resv2) == 8);
-    assert!(core::mem::offset_of!(RsrcRegister, data) == 16);
-    assert!(core::mem::offset_of!(RsrcRegister, tags) == 24);
+    assert!(abi_offset!(RsrcRegister, nr) == 0);
+    assert!(abi_offset!(RsrcRegister, flags) == 4);
+    assert!(abi_offset!(RsrcRegister, resv2) == 8);
+    assert!(abi_offset!(RsrcRegister, data) == 16);
+    assert!(abi_offset!(RsrcRegister, tags) == 24);
     assert!(size_of::<RsrcUpdate2>() == 32);
     assert!(align_of::<RsrcUpdate2>() == 8);
-    assert!(core::mem::offset_of!(RsrcUpdate2, offset) == 0);
-    assert!(core::mem::offset_of!(RsrcUpdate2, resv) == 4);
-    assert!(core::mem::offset_of!(RsrcUpdate2, data) == 8);
-    assert!(core::mem::offset_of!(RsrcUpdate2, tags) == 16);
-    assert!(core::mem::offset_of!(RsrcUpdate2, nr) == 24);
-    assert!(core::mem::offset_of!(RsrcUpdate2, resv2) == 28);
+    assert!(abi_offset!(RsrcUpdate2, offset) == 0);
+    assert!(abi_offset!(RsrcUpdate2, resv) == 4);
+    assert!(abi_offset!(RsrcUpdate2, data) == 8);
+    assert!(abi_offset!(RsrcUpdate2, tags) == 16);
+    assert!(abi_offset!(RsrcUpdate2, nr) == 24);
+    assert!(abi_offset!(RsrcUpdate2, resv2) == 28);
     assert!(size_of::<FileIndexRange>() == 16);
     assert!(align_of::<FileIndexRange>() == 8);
-    assert!(core::mem::offset_of!(FileIndexRange, off) == 0);
-    assert!(core::mem::offset_of!(FileIndexRange, len) == 4);
-    assert!(core::mem::offset_of!(FileIndexRange, resv) == 8);
+    assert!(abi_offset!(FileIndexRange, off) == 0);
+    assert!(abi_offset!(FileIndexRange, len) == 4);
+    assert!(abi_offset!(FileIndexRange, resv) == 8);
     assert!(size_of::<BufReg>() == 40);
     assert!(align_of::<BufReg>() == 8);
-    assert!(core::mem::offset_of!(BufReg, ring_addr) == 0);
-    assert!(core::mem::offset_of!(BufReg, ring_entries) == 8);
-    assert!(core::mem::offset_of!(BufReg, bgid) == 12);
-    assert!(core::mem::offset_of!(BufReg, flags) == 14);
-    assert!(core::mem::offset_of!(BufReg, resv) == 16);
+    assert!(abi_offset!(BufReg, ring_addr) == 0);
+    assert!(abi_offset!(BufReg, ring_entries) == 8);
+    assert!(abi_offset!(BufReg, bgid) == 12);
+    assert!(abi_offset!(BufReg, flags) == 14);
+    assert!(abi_offset!(BufReg, resv) == 16);
 };
 
 /// `io_uring_register`, one typed request. Used by the ring's registered buffers
@@ -557,19 +563,19 @@ pub unsafe fn io_uring_register(ring: Fd, request: Register<'_>) -> Result<(), E
         Register::Files(files) => (2, files.as_ptr() as usize, files.len()),
         Register::UnregisterFiles => (3, 0, 0),
         Register::Files2(table) => {
-            (13, core::ptr::from_ref(table) as usize, size_of::<RsrcRegister>())
+            (13, table as *const _ as usize, size_of::<RsrcRegister>())
         }
         Register::FilesUpdate2(update) => {
             expected_update = Some(update.nr as usize);
-            (14, core::ptr::from_ref(update) as usize, size_of::<RsrcUpdate2>())
+            (14, update as *const _ as usize, size_of::<RsrcUpdate2>())
         }
-        Register::PbufRing(reg) => (22, core::ptr::from_ref(reg) as usize, 1),
-        Register::UnregisterPbufRing(reg) => (23, core::ptr::from_ref(reg) as usize, 1),
-        Register::FileAllocRange(range) => (25, core::ptr::from_ref(range) as usize, 0),
+        Register::PbufRing(reg) => (22, reg as *const _ as usize, 1),
+        Register::UnregisterPbufRing(reg) => (23, reg as *const _ as usize, 1),
+        Register::FileAllocRange(range) => (25, range as *const _ as usize, 0),
         Register::EnableRings => (12, 0, 0),
-        Register::MemRegion(reg) => (34, core::ptr::from_ref(reg) as usize, 1),
+        Register::MemRegion(reg) => (34, reg as *const _ as usize, 1),
         Register::ZcrxIfq(reg) => {
-            (IORING_REGISTER_ZCRX_IFQ as usize, core::ptr::from_mut(reg) as usize, 1)
+            (IORING_REGISTER_ZCRX_IFQ as usize, reg as *mut _ as usize, 1)
         }
     };
     // Linux takes an unsigned int nr_args, even on 64-bit targets.

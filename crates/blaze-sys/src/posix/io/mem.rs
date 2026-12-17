@@ -236,10 +236,12 @@ pub(in crate::posix::io) mod on_macos {
         let Ok(offset) = off_t::try_from(offset) else {
             return Err(Errno::Inval);
         };
+        let prot = c_int::from_ne_bytes(prot.bits().to_ne_bytes());
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: the caller permits replacement of any fixed pages. The hint is
         // an address only and mapped receives the fresh result with its exact length.
         unsafe {
-            let at = sys_mem::mmap(hint, len, prot.bits() as c_int, flags.bits() as c_int, fd, offset);
+            let at = sys_mem::mmap(hint, len, prot, flags, fd, offset);
             mapped(at, len)
         }
     }
@@ -260,9 +262,11 @@ pub(in crate::posix::io) mod on_macos {
     ) -> Result<NonNull<u8>, Errno> {
         let hint = hint.map_or(core::ptr::null_mut(), |it| it.as_ptr().cast::<c_void>());
         let flags = flags.private_anonymous();
+        let prot = c_int::from_ne_bytes(prot.bits().to_ne_bytes());
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: any fixed pages are unused by contract. Anonymous mappings
         // take fd -1 and offset 0. The result and length go straight to mapped.
-        unsafe { mapped(sys_mem::mmap(hint, len, prot.bits() as c_int, flags.bits() as c_int, -1, 0), len) }
+        unsafe { mapped(sys_mem::mmap(hint, len, prot, flags, -1, 0), len) }
     }
 
     /// `munmap`: the pages of `at..at + len` unmapped. replaces libc::munmap.
@@ -302,8 +306,9 @@ pub(in crate::posix::io) mod on_macos {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub unsafe fn mprotect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), Errno> {
+        let prot = c_int::from_ne_bytes(prot.bits().to_ne_bytes());
         // SAFETY: the caller guarantees all uses remain valid under the new permissions.
-        super::super::said(unsafe { sys_mem::mprotect(at.as_ptr().cast(), len, prot.bits() as c_int) }).map(|_| ())
+        super::super::said(unsafe { sys_mem::mprotect(at.as_ptr().cast(), len, prot) }).map(|_| ())
     }
 
     flag_set! {
@@ -335,8 +340,9 @@ pub use crate::linux::fdctl::{MsyncFlags, mincore, msync};
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub unsafe fn msync(at: NonNull<u8>, len: usize, flags: MsyncFlags) -> Result<(), Errno> {
+    let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
     // SAFETY: the caller supplies a page-aligned mapping and permits the specified invalidation.
-    let result = unsafe { on_macos::sys_mem::msync(at.as_ptr().cast::<c_void>(), len, flags.bits() as c_int) };
+    let result = unsafe { on_macos::sys_mem::msync(at.as_ptr().cast::<c_void>(), len, flags) };
     super::said(result).map(|_| ())
 }
 

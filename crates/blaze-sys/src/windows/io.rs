@@ -6,6 +6,7 @@
 //! so `DeviceIoControl` is used through its declaration.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::fs::{FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_128};
 use super::security::SECURITY_ATTRIBUTES;
@@ -428,88 +429,86 @@ unsafe extern "system" {
 // x86-64 and arm64 Windows lay these out alike.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = {
-    use core::mem::offset_of;
-
     assert!(size_of::<OVERLAPPED_0_0>() == 8);
     assert!(align_of::<OVERLAPPED_0_0>() == 4);
-    assert!(offset_of!(OVERLAPPED_0_0, OffsetHigh) == 4);
+    assert!(abi_offset!(OVERLAPPED_0_0, OffsetHigh) == 4);
     assert!(size_of::<OVERLAPPED_0>() == 8);
     assert!(align_of::<OVERLAPPED_0>() == 8);
     assert!(size_of::<OVERLAPPED>() == 32);
     assert!(align_of::<OVERLAPPED>() == 8);
-    assert!(offset_of!(OVERLAPPED, Internal) == 0);
-    assert!(offset_of!(OVERLAPPED, InternalHigh) == 8);
-    assert!(offset_of!(OVERLAPPED, Anonymous) == 16);
-    assert!(offset_of!(OVERLAPPED, hEvent) == 24);
+    assert!(abi_offset!(OVERLAPPED, Internal) == 0);
+    assert!(abi_offset!(OVERLAPPED, InternalHigh) == 8);
+    assert!(abi_offset!(OVERLAPPED, Anonymous) == 16);
+    assert!(abi_offset!(OVERLAPPED, hEvent) == 24);
 
     assert!(size_of::<OVERLAPPED_ENTRY>() == 32);
     assert!(align_of::<OVERLAPPED_ENTRY>() == 8);
-    assert!(offset_of!(OVERLAPPED_ENTRY, lpCompletionKey) == 0);
-    assert!(offset_of!(OVERLAPPED_ENTRY, lpOverlapped) == 8);
-    assert!(offset_of!(OVERLAPPED_ENTRY, Internal) == 16);
-    assert!(offset_of!(OVERLAPPED_ENTRY, dwNumberOfBytesTransferred) == 24);
+    assert!(abi_offset!(OVERLAPPED_ENTRY, lpCompletionKey) == 0);
+    assert!(abi_offset!(OVERLAPPED_ENTRY, lpOverlapped) == 8);
+    assert!(abi_offset!(OVERLAPPED_ENTRY, Internal) == 16);
+    assert!(abi_offset!(OVERLAPPED_ENTRY, dwNumberOfBytesTransferred) == 24);
 
     assert!(size_of::<DUPLICATE_EXTENTS_DATA>() == 32);
     assert!(align_of::<DUPLICATE_EXTENTS_DATA>() == 8);
-    assert!(offset_of!(DUPLICATE_EXTENTS_DATA, SourceFileOffset) == 8);
-    assert!(offset_of!(DUPLICATE_EXTENTS_DATA, TargetFileOffset) == 16);
-    assert!(offset_of!(DUPLICATE_EXTENTS_DATA, ByteCount) == 24);
+    assert!(abi_offset!(DUPLICATE_EXTENTS_DATA, SourceFileOffset) == 8);
+    assert!(abi_offset!(DUPLICATE_EXTENTS_DATA, TargetFileOffset) == 16);
+    assert!(abi_offset!(DUPLICATE_EXTENTS_DATA, ByteCount) == 24);
 
     assert!(size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>() == 16);
     assert!(align_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>() == 4);
-    assert!(offset_of!(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, Flags) == 4);
-    assert!(offset_of!(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, ChecksumChunkSizeInBytes) == 8);
-    assert!(offset_of!(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, ClusterSizeInBytes) == 12);
+    assert!(abi_offset!(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, Flags) == 4);
+    assert!(abi_offset!(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, ChecksumChunkSizeInBytes) == 8);
+    assert!(abi_offset!(FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, ClusterSizeInBytes) == 12);
     assert!(size_of::<FSCTL_SET_INTEGRITY_INFORMATION_BUFFER>() == 8);
     assert!(align_of::<FSCTL_SET_INTEGRITY_INFORMATION_BUFFER>() == 4);
-    assert!(offset_of!(FSCTL_SET_INTEGRITY_INFORMATION_BUFFER, Flags) == 4);
+    assert!(abi_offset!(FSCTL_SET_INTEGRITY_INFORMATION_BUFFER, Flags) == 4);
 
     assert!(size_of::<READ_USN_JOURNAL_DATA_V1>() == 48);
     assert!(align_of::<READ_USN_JOURNAL_DATA_V1>() == 8);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, ReasonMask) == 8);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, ReturnOnlyOnClose) == 12);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, Timeout) == 16);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, BytesToWaitFor) == 24);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, UsnJournalID) == 32);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, MinMajorVersion) == 40);
-    assert!(offset_of!(READ_USN_JOURNAL_DATA_V1, MaxMajorVersion) == 42);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, ReasonMask) == 8);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, ReturnOnlyOnClose) == 12);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, Timeout) == 16);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, BytesToWaitFor) == 24);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, UsnJournalID) == 32);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, MinMajorVersion) == 40);
+    assert!(abi_offset!(READ_USN_JOURNAL_DATA_V1, MaxMajorVersion) == 42);
 
     assert!(size_of::<USN_JOURNAL_DATA_V1>() == 64);
     assert!(align_of::<USN_JOURNAL_DATA_V1>() == 8);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, FirstUsn) == 8);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, NextUsn) == 16);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, LowestValidUsn) == 24);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, MaxUsn) == 32);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, MaximumSize) == 40);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, AllocationDelta) == 48);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, MinSupportedMajorVersion) == 56);
-    assert!(offset_of!(USN_JOURNAL_DATA_V1, MaxSupportedMajorVersion) == 58);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, FirstUsn) == 8);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, NextUsn) == 16);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, LowestValidUsn) == 24);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, MaxUsn) == 32);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, MaximumSize) == 40);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, AllocationDelta) == 48);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, MinSupportedMajorVersion) == 56);
+    assert!(abi_offset!(USN_JOURNAL_DATA_V1, MaxSupportedMajorVersion) == 58);
 
     assert!(size_of::<USN_RECORD_V2>() == 64);
     assert!(align_of::<USN_RECORD_V2>() == 8);
-    assert!(offset_of!(USN_RECORD_V2, MajorVersion) == 4);
-    assert!(offset_of!(USN_RECORD_V2, FileReferenceNumber) == 8);
-    assert!(offset_of!(USN_RECORD_V2, ParentFileReferenceNumber) == 16);
-    assert!(offset_of!(USN_RECORD_V2, Usn) == 24);
-    assert!(offset_of!(USN_RECORD_V2, TimeStamp) == 32);
-    assert!(offset_of!(USN_RECORD_V2, Reason) == 40);
-    assert!(offset_of!(USN_RECORD_V2, FileAttributes) == 52);
-    assert!(offset_of!(USN_RECORD_V2, FileNameLength) == 56);
-    assert!(offset_of!(USN_RECORD_V2, FileNameOffset) == 58);
-    assert!(offset_of!(USN_RECORD_V2, FileName) == 60);
+    assert!(abi_offset!(USN_RECORD_V2, MajorVersion) == 4);
+    assert!(abi_offset!(USN_RECORD_V2, FileReferenceNumber) == 8);
+    assert!(abi_offset!(USN_RECORD_V2, ParentFileReferenceNumber) == 16);
+    assert!(abi_offset!(USN_RECORD_V2, Usn) == 24);
+    assert!(abi_offset!(USN_RECORD_V2, TimeStamp) == 32);
+    assert!(abi_offset!(USN_RECORD_V2, Reason) == 40);
+    assert!(abi_offset!(USN_RECORD_V2, FileAttributes) == 52);
+    assert!(abi_offset!(USN_RECORD_V2, FileNameLength) == 56);
+    assert!(abi_offset!(USN_RECORD_V2, FileNameOffset) == 58);
+    assert!(abi_offset!(USN_RECORD_V2, FileName) == 60);
 
     assert!(size_of::<USN_RECORD_V3>() == 80);
     assert!(align_of::<USN_RECORD_V3>() == 8);
-    assert!(offset_of!(USN_RECORD_V3, MajorVersion) == 4);
-    assert!(offset_of!(USN_RECORD_V3, FileReferenceNumber) == 8);
-    assert!(offset_of!(USN_RECORD_V3, ParentFileReferenceNumber) == 24);
-    assert!(offset_of!(USN_RECORD_V3, Usn) == 40);
-    assert!(offset_of!(USN_RECORD_V3, TimeStamp) == 48);
-    assert!(offset_of!(USN_RECORD_V3, Reason) == 56);
-    assert!(offset_of!(USN_RECORD_V3, FileAttributes) == 68);
-    assert!(offset_of!(USN_RECORD_V3, FileNameLength) == 72);
-    assert!(offset_of!(USN_RECORD_V3, FileNameOffset) == 74);
-    assert!(offset_of!(USN_RECORD_V3, FileName) == 76);
+    assert!(abi_offset!(USN_RECORD_V3, MajorVersion) == 4);
+    assert!(abi_offset!(USN_RECORD_V3, FileReferenceNumber) == 8);
+    assert!(abi_offset!(USN_RECORD_V3, ParentFileReferenceNumber) == 24);
+    assert!(abi_offset!(USN_RECORD_V3, Usn) == 40);
+    assert!(abi_offset!(USN_RECORD_V3, TimeStamp) == 48);
+    assert!(abi_offset!(USN_RECORD_V3, Reason) == 56);
+    assert!(abi_offset!(USN_RECORD_V3, FileAttributes) == 68);
+    assert!(abi_offset!(USN_RECORD_V3, FileNameLength) == 72);
+    assert!(abi_offset!(USN_RECORD_V3, FileNameOffset) == 74);
+    assert!(abi_offset!(USN_RECORD_V3, FileName) == 76);
 };
 
 // ---- Typed wrappers --------------------------------------------------------------------------
@@ -585,7 +584,7 @@ pub fn create_pipe(buffer_size: u32) -> Result<(Handle, Handle), WinError> {
     // SAFETY: `read` and `write` are live `Handle` outputs; null security attributes produce
     // default non-inheritable handles.
     super::foundation::check_bool(unsafe {
-        CreatePipe(&raw mut read, &raw mut write, core::ptr::null(), buffer_size)
+        CreatePipe(core::ptr::addr_of_mut!(read), core::ptr::addr_of_mut!(write), core::ptr::null(), buffer_size)
     })?;
     Ok((read, write))
 }
@@ -629,7 +628,7 @@ pub fn peek_pipe_available(pipe: Handle) -> Result<u32, WinError> {
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
-            &raw mut avail,
+            core::ptr::addr_of_mut!(avail),
             core::ptr::null_mut(),
         )
     })?;

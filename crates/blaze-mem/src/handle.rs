@@ -49,7 +49,12 @@ impl<T> Handle<T> {
     /// The handle [`Handle::to_bits`] gave. Any `u64` is a handle; one no slab issued is just
     /// stale.
     pub const fn from_bits(bits: u64) -> Handle<T> {
-        Handle { index: bits as u32, generation: (bits >> 32) as u32, _of: PhantomData }
+        let [a, b, c, d, e, f, g, h] = bits.to_le_bytes();
+        Handle {
+            index: u32::from_le_bytes([a, b, c, d]),
+            generation: u32::from_le_bytes([e, f, g, h]),
+            _of: PhantomData,
+        }
     }
 }
 
@@ -153,10 +158,15 @@ impl<T> Slab<T> {
     ) -> Result<Handle<T>, MemError> {
         if self.free != NONE {
             let index = self.free;
-            let generation = self.entries[index as usize].generation + 1;
+            let tag = self.tag();
+            let entry = self.entries.get_mut(index as usize).ok_or(MemError::TooLarge {
+                tag,
+                what: "a slab's free slot index",
+                wanted: index as usize,
+            })?;
+            let generation = entry.generation + 1;
             let handle = Handle { index, generation, _of: PhantomData };
             let value = make(handle);
-            let entry = &mut self.entries[index as usize];
             self.free = entry.next;
             entry.value.write(value);
             entry.generation = generation;
@@ -252,10 +262,9 @@ impl<T> Slab<T> {
 
     /// Every value with its handle, in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (Handle<T>, &T)> {
-        self.entries.iter().enumerate().filter(|(_, entry)| entry.occupied()).map(
+        (0..NONE).zip(self.entries.iter()).filter(|(_, entry)| entry.occupied()).map(
             |(index, entry)| {
-                let handle =
-                    Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
+                let handle = Handle { index, generation: entry.generation, _of: PhantomData };
                 // SAFETY: the entry is occupied, so it holds a value.
                 (handle, unsafe { entry.value.assume_init_ref() })
             },
@@ -263,10 +272,9 @@ impl<T> Slab<T> {
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (Handle<T>, &mut T)> {
-        self.entries.iter_mut().enumerate().filter(|(_, entry)| entry.occupied()).map(
+        (0..NONE).zip(self.entries.iter_mut()).filter(|(_, entry)| entry.occupied()).map(
             |(index, entry)| {
-                let handle =
-                    Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
+                let handle = Handle { index, generation: entry.generation, _of: PhantomData };
                 // SAFETY: the filter proves initialization and iter_mut yields disjoint slots.
                 (handle, unsafe { entry.value.assume_init_mut() })
             },
@@ -275,11 +283,8 @@ impl<T> Slab<T> {
 
     /// Removes every value; every handle becomes stale.
     pub fn clear(&mut self) {
-        for index in 0..self.entries.len() {
-            let entry = &self.entries[index];
-            if entry.occupied() {
-                let handle =
-                    Handle { index: index as u32, generation: entry.generation, _of: PhantomData };
+        for index in (0..NONE).take(self.entries.len()) {
+            if let Some(handle) = self.handle_at(index) {
                 drop(self.remove(handle));
             }
         }

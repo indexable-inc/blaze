@@ -130,6 +130,7 @@ pub use on_macos::*;
 /// `fcntl` commands of Apple's systems.
 #[cfg(target_os = "macos")]
 mod on_macos {
+    use core::mem::{align_of, size_of};
     use core::ffi::{c_int, c_void};
 
     use crate::{
@@ -271,9 +272,10 @@ mod on_macos {
         } else {
             0
         };
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: Path lends a NUL-terminated string for the call. O_CREAT reads a
         // Darwin mode_t promoted to int, and other calls ignore the extra argument.
-        let fd = said(unsafe { cold::openat(dir.raw(), path.as_ptr().cast(), flags.bits() as c_int, mode) })?;
+        let fd = said(unsafe { cold::openat(dir.raw(), path.as_ptr().cast(), flags, mode) })?;
         // SAFETY: the call returned a new descriptor to this call alone.
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
@@ -398,10 +400,10 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<IoSlice<'_>>() == 16);
         assert!(align_of::<IoSlice<'_>>() == 8);
-        assert!(core::mem::offset_of!(IoSlice<'_>, len) == 8);
+        assert!(abi_offset!(IoSlice<'_>, len) == 8);
         assert!(size_of::<IoSliceMut<'_>>() == 16);
         assert!(align_of::<IoSliceMut<'_>>() == 8);
-        assert!(core::mem::offset_of!(IoSliceMut<'_>, len) == 8);
+        assert!(abi_offset!(IoSliceMut<'_>, len) == 8);
     };
 
     /// `F_PREALLOCATE` (sys/fcntl.h).
@@ -495,8 +497,8 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<Radvisory>() == 16);
         assert!(align_of::<Radvisory>() == 8);
-        assert!(core::mem::offset_of!(Radvisory, offset) == 0);
-        assert!(core::mem::offset_of!(Radvisory, count) == 8);
+        assert!(abi_offset!(Radvisory, offset) == 0);
+        assert!(abi_offset!(Radvisory, count) == 8);
     };
 
     /// `fcntl(F_RDADVISE)`: the system's read-ahead of `count` bytes of `fd` at `at` begun,
@@ -559,11 +561,11 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<Fstore>() == 32);
         assert!(align_of::<Fstore>() == 8);
-        assert!(core::mem::offset_of!(Fstore, flags) == 0);
-        assert!(core::mem::offset_of!(Fstore, posmode) == 4);
-        assert!(core::mem::offset_of!(Fstore, offset) == 8);
-        assert!(core::mem::offset_of!(Fstore, length) == 16);
-        assert!(core::mem::offset_of!(Fstore, bytes_alloc) == 24);
+        assert!(abi_offset!(Fstore, flags) == 0);
+        assert!(abi_offset!(Fstore, posmode) == 4);
+        assert!(abi_offset!(Fstore, offset) == 8);
+        assert!(abi_offset!(Fstore, length) == 16);
+        assert!(abi_offset!(Fstore, bytes_alloc) == 24);
     };
 
     /// `fcntl(F_PREALLOCATE)`: the blocks `store` asks for allocated to `fd` without changing
@@ -575,7 +577,7 @@ mod on_macos {
     pub fn preallocate(fd: Fd, store: &mut Fstore) -> Result<(), Errno> {
         // SAFETY: `F_PREALLOCATE` reads and writes one `fstore_t`, live for the call (the
         // layout asserted above).
-        said(unsafe { fcntl(fd.raw(), F_PREALLOCATE, core::ptr::from_mut(store).cast::<c_void>()) }).map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PREALLOCATE, (store as *mut Fstore).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `fpunchhole_t` (sys/fcntl.h): `F_PUNCHHOLE`'s argument.
@@ -593,10 +595,10 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<Fpunchhole>() == 24);
         assert!(align_of::<Fpunchhole>() == 8);
-        assert!(core::mem::offset_of!(Fpunchhole, flags) == 0);
-        assert!(core::mem::offset_of!(Fpunchhole, reserved) == 4);
-        assert!(core::mem::offset_of!(Fpunchhole, offset) == 8);
-        assert!(core::mem::offset_of!(Fpunchhole, length) == 16);
+        assert!(abi_offset!(Fpunchhole, flags) == 0);
+        assert!(abi_offset!(Fpunchhole, reserved) == 4);
+        assert!(abi_offset!(Fpunchhole, offset) == 8);
+        assert!(abi_offset!(Fpunchhole, length) == 16);
     };
 
     /// `fcntl(F_PUNCHHOLE)`: deallocate `len` bytes starting at `at`, reading back as zeros;
@@ -610,7 +612,7 @@ mod on_macos {
         };
         let mut hole = Fpunchhole { flags: 0, reserved: 0, offset, length };
         // SAFETY: `F_PUNCHHOLE` reads one `fpunchhole_t` (layout asserted above), live for the call.
-        said(unsafe { fcntl(fd.raw(), F_PUNCHHOLE, (&raw mut hole).cast::<c_void>()) }).map(|_| ())
+        said(unsafe { fcntl(fd.raw(), F_PUNCHHOLE, core::ptr::addr_of_mut!(hole).cast::<c_void>()) }).map(|_| ())
     }
 
     /// `IOPOL_TYPE_DISK` (sys/resource.h, macOS).
@@ -768,7 +770,7 @@ fn fcntl_int(fd: Fd, command: c_int, arg: c_int) -> Result<c_int, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
-    fcntl_int(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(flags as u32))
+    fcntl_int(fd, F_GETFL, 0).map(|flags| OpenFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
 }
 
 /// `fcntl(F_SETFL)`: the descriptor's status flags set to `flags` (only `O_APPEND`,
@@ -778,7 +780,7 @@ pub fn status_flags(fd: Fd) -> Result<OpenFlags, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn set_status_flags(fd: Fd, flags: OpenFlags) -> Result<(), Errno> {
-    fcntl_int(fd, F_SETFL, flags.bits() as c_int).map(|_| ())
+    fcntl_int(fd, F_SETFL, c_int::from_ne_bytes(flags.bits().to_ne_bytes())).map(|_| ())
 }
 
 /// `fcntl(F_GETFL)` then `fcntl(F_SETFL)` with `O_NONBLOCK` added (`on`) or taken away, the
@@ -898,7 +900,7 @@ pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg: *mut c_void) -> Result<c_int,
 pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
     let mut on = c_int::from(on);
     // SAFETY: `FIONBIO` reads one `int`, a live local.
-    unsafe { ioctl(fd, FIONBIO, (&raw mut on).cast()) }.map(|_| ())
+    unsafe { ioctl(fd, FIONBIO, core::ptr::addr_of_mut!(on).cast()) }.map(|_| ())
 }
 
 /// `preadv`: up to the slices' total from offset `at`, filling them in order; 0 at the end.

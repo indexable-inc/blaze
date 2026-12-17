@@ -153,6 +153,7 @@
 //! 1. the driver's ring (6.0) against the `threads` driver (blaze-core `threads/`).
 //! 2. fanotify with names (5.9) against inotify (2.6.13).
 
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
@@ -529,7 +530,9 @@ impl RingFacts {
     pub fn supported_ops(&self) -> u16 {
         let mut count = 0u16;
         for &byte in &self.ops {
-            count = count.wrapping_add(byte.count_ones() as u16);
+            // A byte contributes at most eight bits to the 256-bit set.
+            let [bits, ..] = byte.count_ones().to_le_bytes();
+            count = count.wrapping_add(u16::from(bits));
         }
         count
     }
@@ -715,10 +718,10 @@ struct UringProbe {
 const _: () = {
     assert!(size_of::<ProbeOp>() == 8);
     assert!(align_of::<ProbeOp>() == 4);
-    assert!(core::mem::offset_of!(ProbeOp, flags) == 2);
+    assert!(abi_offset!(ProbeOp, flags) == 2);
     assert!(size_of::<UringProbe>() == 16 + 8 * PROBE_OPS);
-    assert!(core::mem::offset_of!(UringProbe, ops_len) == 1);
-    assert!(core::mem::offset_of!(UringProbe, ops) == 16);
+    assert!(abi_offset!(UringProbe, ops_len) == 1);
+    assert!(abi_offset!(UringProbe, ops) == 16);
 };
 
 impl UringProbe {
@@ -770,16 +773,16 @@ struct Cqe {
 const _: () = {
     assert!(size_of::<Sqe>() == 64);
     assert!(align_of::<Sqe>() == 8);
-    assert!(core::mem::offset_of!(Sqe, fd) == 4);
-    assert!(core::mem::offset_of!(Sqe, off) == 8);
-    assert!(core::mem::offset_of!(Sqe, addr) == 16);
-    assert!(core::mem::offset_of!(Sqe, len) == 24);
-    assert!(core::mem::offset_of!(Sqe, op_flags) == 28);
-    assert!(core::mem::offset_of!(Sqe, user_data) == 32);
-    assert!(core::mem::offset_of!(Sqe, file_index) == 44);
-    assert!(core::mem::offset_of!(Sqe, addr3) == 48);
+    assert!(abi_offset!(Sqe, fd) == 4);
+    assert!(abi_offset!(Sqe, off) == 8);
+    assert!(abi_offset!(Sqe, addr) == 16);
+    assert!(abi_offset!(Sqe, len) == 24);
+    assert!(abi_offset!(Sqe, op_flags) == 28);
+    assert!(abi_offset!(Sqe, user_data) == 32);
+    assert!(abi_offset!(Sqe, file_index) == 44);
+    assert!(abi_offset!(Sqe, addr3) == 48);
     assert!(size_of::<Cqe>() == 16);
-    assert!(core::mem::offset_of!(Cqe, res) == 8);
+    assert!(abi_offset!(Cqe, res) == 8);
 };
 
 /// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE`.
@@ -946,7 +949,7 @@ impl ProbeRing {
         }
         // Mapping::word takes a u32 offset. Check the entire array in that domain
         // before mapping or writing any of its slots.
-        let stride = size_of::<u32>() as u32;
+        let stride = u32::try_from(size_of::<u32>()).map_err(|_| Errno::Overflow)?;
         let sq_bytes = params.sq_entries.checked_mul(stride).ok_or(Errno::Overflow)?;
         let sq_len = sq.array.checked_add(sq_bytes).ok_or(Errno::Overflow)? as usize;
         let cq_bytes = (params.cq_entries as usize).checked_mul(size_of::<Cqe>()).ok_or(Errno::Overflow)?;
@@ -1147,7 +1150,7 @@ pub fn probe_ring() -> Result<RingFacts, ProbeError> {
             nr::IO_URING_REGISTER,
             arg(ring.fd()),
             REGISTER_PROBE,
-            core::ptr::from_mut(&mut probe) as usize,
+            core::ptr::addr_of_mut!(probe) as usize,
             PROBE_OPS,
         )
     };
@@ -1201,7 +1204,7 @@ fn probe_wait_ring() -> Result<(Presence, Presence), ProbeError> {
         resv: [0; 4],
     };
     let reg = MemRegionReg {
-        region_uptr: core::ptr::from_mut(&mut desc) as u64,
+        region_uptr: core::ptr::addr_of_mut!(desc) as u64,
         flags: MEM_REGION_REG_WAIT_ARG,
         resv: [0; 2],
     };
@@ -1210,7 +1213,7 @@ fn probe_wait_ring() -> Result<(Presence, Presence), ProbeError> {
     // multiple of the page size, which the kernel pins until the ring closes below and which
     // is unmapped only after that. The ring is disabled: nothing can wait on it.
     let asked = unsafe {
-        raw::syscall4(nr::IO_URING_REGISTER, arg(ring.fd()), REGISTER_MEM_REGION, core::ptr::from_ref(&reg) as usize, 1)
+        raw::syscall4(nr::IO_URING_REGISTER, arg(ring.fd()), REGISTER_MEM_REGION, core::ptr::addr_of!(reg) as usize, 1)
     };
     let mem_region = match raw::check(asked) {
         Ok(_) => Ok(Presence::Present),
@@ -1373,7 +1376,7 @@ fn probe_calls() -> Result<(u16, u16), ProbeError> {
     // names nothing, and the reserved mask bit is refused, so the (null) buffer is never
     // written. Which refusal comes first differs by kernel; each listed one is presence.
     let result =
-        unsafe { raw::syscall5(nr::STATX, none, c"".as_ptr() as usize, 0, STATX_RESERVED, 0) };
+        unsafe { raw::syscall5(nr::STATX, none, cstr!("").as_ptr() as usize, 0, STATX_RESERVED, 0) };
     set(STATX, answered(Fact::Statx, result, &[Errno::Inval, Errno::NoEnt, Errno::BadF, Errno::Fault])?);
     // SAFETY: unknown flags, then pid 0: refused with EINVAL; no descriptor is made.
     let result = unsafe { raw::syscall2(nr::PIDFD_OPEN, 0, UINT_ALL) };

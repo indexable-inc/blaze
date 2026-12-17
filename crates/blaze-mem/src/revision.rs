@@ -53,7 +53,7 @@ impl core::fmt::Display for PublishError {
     }
 }
 
-impl core::error::Error for PublishError {}
+impl std::error::Error for PublishError {}
 
 /// A revision as placed in its arena: what a reader reaches with one load.
 struct Placed<'a, B: Built> {
@@ -151,8 +151,12 @@ impl<B: Built> Revisions<B> {
         let current = self.state.load(Ordering::Acquire);
         let number = (current >> 1) + 1;
         assert!(number <= (u64::MAX >> 1), "revision number exhausted");
-        let next_slot = if current == 0 { 0 } else { 1 - (current & 1) as usize };
-        let slot = &self.slots[next_slot];
+        let [first, second] = &self.slots;
+        let (next_slot, slot, before) = if current == 0 || current & 1 != 0 {
+            (0u64, first, second)
+        } else {
+            (1u64, second, first)
+        };
         if let Some(grace) = slot.retired.get() {
             if !grace.passed() {
                 return Err(PublishError::Readers);
@@ -184,9 +188,8 @@ impl<B: Built> Revisions<B> {
 
         // Release: the record's bytes are seen by a reader that loads the pointer.
         self.current.store(placed, Ordering::Release);
-        self.state.store((number << 1) | next_slot as u64, Ordering::Release);
+        self.state.store((number << 1) | next_slot, Ordering::Release);
         if current != 0 {
-            let before = &self.slots[(current & 1) as usize];
             before.retired.set(Some(Grace::start()));
         }
         Ok(number)

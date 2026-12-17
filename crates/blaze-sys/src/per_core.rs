@@ -115,7 +115,7 @@ pub fn sample_per_core_ticks(out: &mut [CoreTicks]) -> Result<usize, Errno> {
         const MAX_READS: usize = 16;
 
         let mut buf = [0u8; STAT_BUF];
-        let len = read_proc_file(crate::Path::new(c"/proc/stat"), &mut buf, MAX_READS)?;
+        let len = read_proc_file(crate::Path::new(cstr!("/proc/stat")), &mut buf, MAX_READS)?;
         let slice = buf.get(..len).unwrap_or(&[]);
         Ok(parse_linux_proc_stat(slice, out))
     }

@@ -148,20 +148,21 @@ pub fn sample_proc_telemetry(pid: i32) -> Result<ProcTelemetry, Errno> {
         // Linux USER_HZ is 100 ticks/sec across arm64 and x86_64.
         const LINUX_CLK_TCK: u64 = 100;
 
+        let pid = u32::try_from(pid).map_err(|_| Errno::Inval)?;
         let mut path_buf = [0u8; 40];
         let mut data_buf = [0u8; PROC_BUF];
 
-        let stat_path = format_proc_path(pid as u32, b"stat", &mut path_buf)?;
+        let stat_path = format_proc_path(pid, b"stat", &mut path_buf)?;
         let stat_len = read_proc_file(stat_path, &mut data_buf, 8)?;
         let (cpu_time_ns, stat_threads) =
             parse_linux_proc_pid_stat(data_buf.get(..stat_len).unwrap_or(&[]), LINUX_CLK_TCK);
 
-        let status_path = format_proc_path(pid as u32, b"status", &mut path_buf)?;
+        let status_path = format_proc_path(pid, b"status", &mut path_buf)?;
         let status_len = read_proc_file(status_path, &mut data_buf, 8)?;
         let (phys_footprint_bytes, rss_bytes, status_threads) =
             parse_linux_proc_pid_status_with_rss(data_buf.get(..status_len).unwrap_or(&[]));
 
-        let io_path = format_proc_path(pid as u32, b"io", &mut path_buf)?;
+        let io_path = format_proc_path(pid, b"io", &mut path_buf)?;
         let io_len = read_proc_file(io_path, &mut data_buf, 8)?;
         let (disk_read_bytes, disk_write_bytes) =
             parse_linux_proc_pid_io(data_buf.get(..io_len).unwrap_or(&[]));
@@ -222,7 +223,7 @@ pub fn format_proc_path<'a>(pid: u32, leaf: &[u8], buf: &'a mut [u8]) -> Result<
     let mut dlen = 0usize;
     let mut rem = pid;
     loop {
-        let d = (rem % 10) as u8;
+        let d = u8::try_from(rem % 10).map_err(|_| Errno::Inval)?;
         if let Some(slot) = digits.get_mut(dlen) {
             *slot = b'0'.wrapping_add(d);
             dlen = dlen.wrapping_add(1);
@@ -293,7 +294,7 @@ pub fn parse_linux_proc_pid_stat(data: &[u8], clk_tck: u64) -> (u64, u32) {
     let stime = fields.next().and_then(parse_digits).unwrap_or(0);
     let threads = fields.nth(4).and_then(parse_digits).unwrap_or(0);
     let cpu_time_ns = ticks_to_ns(utime.saturating_add(stime), clk_tck).unwrap_or(0);
-    (cpu_time_ns, threads.min(u64::from(u32::MAX)) as u32)
+    (cpu_time_ns, u32::try_from(threads).unwrap_or(u32::MAX))
 }
 
 /// Parses Linux `/proc/<pid>/status` bytes into `(phys_footprint_bytes, threads)`.
@@ -328,7 +329,7 @@ pub fn parse_linux_proc_pid_status_with_rss(data: &[u8]) -> (u64, u64, u32) {
             vm_rss_kb = parse_leading_u64(rest);
         } else if key == b"Threads" {
             let n = parse_leading_u64(rest);
-            threads = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
+            threads = u32::try_from(n).unwrap_or(u32::MAX);
         }
     }
 
@@ -433,8 +434,8 @@ impl<'a> Iterator for StatFields<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub(crate) fn ticks_to_ns(ticks: u64, clk_tck: u64) -> Option<u64> {
-    let ns = (ticks as u128).saturating_mul(1_000_000_000).checked_div(clk_tck as u128)?;
-    Some(ns.min(u64::MAX as u128) as u64)
+    let ns = u128::from(ticks).saturating_mul(1_000_000_000).checked_div(u128::from(clk_tck))?;
+    Some(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
 #[blaze::noalloc]

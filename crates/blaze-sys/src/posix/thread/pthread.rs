@@ -21,6 +21,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_char;
 use core::ffi::{c_int, c_uint, c_ulong, c_void};
+use core::mem::{align_of, size_of};
 
 use crate::Errno;
 #[cfg(target_os = "macos")]
@@ -533,7 +534,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[blaze::nopanic]
 fn key_bit(key: pthread_key_t) -> Option<(&'static AtomicU64, u64)> {
     static LIVE: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-    Some((LIVE.get((key >> 6) as usize)?, 1u64 << (key & 63)))
+    let Ok(index) = usize::try_from(key >> 6) else { return None };
+    Some((LIVE.get(index)?, 1u64 << (key & 63)))
 }
 
 /// A new thread key with `destructor`: `pthread_key_create`. [`Errno::Again`] when the
@@ -548,7 +550,7 @@ pub fn key_create(destructor: pthread_key_destructor) -> Result<pthread_key_t, E
     let mut key: pthread_key_t = 0;
     // SAFETY: the output is exclusive. All values start null, so only an unsafe
     // setspecific call can enable the C-ABI destructor for a thread.
-    returned(unsafe { pthread_key_create(&raw mut key, destructor) })?;
+    returned(unsafe { pthread_key_create(core::ptr::addr_of_mut!(key), destructor) })?;
     let Some((word, mask)) = key_bit(key) else {
         // SAFETY: this newly allocated key has never been published.
         returned(unsafe { pthread_key_delete(key) })?;
@@ -629,14 +631,7 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
-        if b == needle {
-            return Some(i);
-        }
-        i = i.saturating_add(1);
-    }
-    None
+    bytes.iter().position(|&byte| byte == needle)
 }
 
 #[cfg(target_os = "linux")]
@@ -647,16 +642,14 @@ fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
         return None;
     }
     let mut value = 0usize;
-    let mut i = 0usize;
-    while let Some(&b) = bytes.get(i) {
+    for &b in bytes {
         let digit = match b {
-            b'0'..=b'9' => b.wrapping_sub(b'0') as usize,
-            b'a'..=b'f' => b.wrapping_sub(b'a').wrapping_add(10) as usize,
-            b'A'..=b'F' => b.wrapping_sub(b'A').wrapping_add(10) as usize,
+            b'0'..=b'9' => usize::from(b.wrapping_sub(b'0')),
+            b'a'..=b'f' => usize::from(b.wrapping_sub(b'a').wrapping_add(10)),
+            b'A'..=b'F' => usize::from(b.wrapping_sub(b'A').wrapping_add(10)),
             _ => return None,
         };
         value = value.checked_mul(16)?.checked_add(digit)?;
-        i = i.saturating_add(1);
     }
     Some(value)
 }
@@ -688,10 +681,10 @@ pub fn this_thread_stack() -> Result<StackRange, Errno> {
     use crate::linux::{CWD, OpenFlags, openat, read};
 
     let local = 0u8;
-    let sp = core::hint::black_box(&raw const local) as usize;
+    let sp = core::hint::black_box(core::ptr::addr_of!(local)) as usize;
     let file = openat(
         CWD,
-        crate::Path::new(c"/proc/self/maps"),
+        crate::Path::new(cstr!("/proc/self/maps")),
         OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC),
         0,
     )?;
@@ -773,7 +766,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
     let range = this_thread_stack()?;
     let mut words = [0usize; 256];
     let mut copied = 0u64;
-    let below = (words.as_ptr() as usize).min(&raw const copied as usize);
+    let below = (words.as_ptr() as usize).min(core::ptr::addr_of!(copied) as usize);
     if below < range.low || below >= range.high {
         return Err(Errno::Range);
     }
@@ -789,7 +782,7 @@ pub fn stack_high_water() -> Result<usize, Errno> {
         let status = unsafe {
             crate::macos::cold::mach_vm_read_overwrite()(
                 super::mach_task_self(), at as u64, bytes,
-                words.as_mut_ptr() as usize as u64, &raw mut copied,
+                words.as_mut_ptr() as usize as u64, core::ptr::addr_of_mut!(copied),
             )
         };
         if status != 0 || copied != bytes {
@@ -818,7 +811,7 @@ pub fn thread_id() -> u64 {
     {
         let mut id = 0u64;
         // SAFETY: a null thread is the calling one; `id` is a live local written once.
-        unsafe { pthread_threadid_np(core::ptr::null_mut(), &raw mut id) };
+        unsafe { pthread_threadid_np(core::ptr::null_mut(), core::ptr::addr_of_mut!(id)) };
         id
     }
     #[cfg(target_os = "linux")]

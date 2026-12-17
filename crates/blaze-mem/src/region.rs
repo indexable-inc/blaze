@@ -676,7 +676,7 @@ impl Region {
         let mut total = 0usize;
 
         let coalesce = |buf: &mut [Range<usize>], count: usize| -> usize {
-            let (active, _) = buf.split_at_mut(count);
+            let active = buf.get_mut(..count).unwrap_or_else(|| crate::sync::abort());
             active.sort_unstable_by_key(|r| r.start);
             let mut merged = 0usize;
             for i in 0..count {
@@ -718,7 +718,7 @@ impl Region {
         // flushing. Revisit only the unprocessed suffix of the address space.
         // Clipping both ends also splits any run straddling a window boundary.
         let ordered = ranges.len() > os::EVICT_BATCH
-            && ranges.windows(2).all(|w| w[0].start <= w[1].start);
+            && ranges.iter().zip(ranges.iter().skip(1)).all(|(a, b)| a.start <= b.start);
         let mut floor = 0;
         'windows: while floor < limit {
             let mut ceiling = limit;
@@ -729,29 +729,37 @@ impl Region {
                 if end <= start {
                     continue;
                 }
-                buf[len] = start..end;
+                let slot = buf.get_mut(len).unwrap_or_else(|| crate::sync::abort());
+                *slot = start..end;
                 len += 1;
                 if len == os::EVICT_BATCH {
                     len = coalesce(&mut buf, len);
                     if len >= os::EVICT_BATCH / 2 {
                         if ordered {
                             // Later ranges cannot start before the final run.
-                            let last = len - 1;
-                            floor = buf[last].start;
-                            if !flush(&buf[..last], &mut total) {
+                            let (last, prefix) = buf.get(..len)
+                                .and_then(|runs| runs.split_last())
+                                .unwrap_or_else(|| crate::sync::abort());
+                            floor = last.start;
+                            if !flush(prefix, &mut total) {
                                 break 'windows;
                             }
-                            buf.swap(0, last);
+                            let carry = last.clone();
+                            *buf.first_mut().unwrap_or_else(|| crate::sync::abort()) = carry;
                             len = 1;
                         } else if ranges.len() > os::EVICT_BATCH {
                             len /= 2;
-                            ceiling = buf[len - 1].end;
+                            ceiling = buf.get(..len)
+                                .and_then(|runs| runs.last())
+                                .unwrap_or_else(|| crate::sync::abort())
+                                .end;
                         }
                     }
                 }
             }
             len = coalesce(&mut buf, len);
-            if !flush(&buf[..len], &mut total) {
+            let batch = buf.get(..len).unwrap_or_else(|| crate::sync::abort());
+            if !flush(batch, &mut total) {
                 break;
             }
             len = 0;

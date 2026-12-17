@@ -17,7 +17,7 @@
 //! The bit-by-bit mappings ([`CpuFeatures::from_hwcap`], [`CpuFeatures::from_cpuid`]) are pure
 //! and built on every target, so their tests run on every host.
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
 use core::ffi::CStr;
 
 use crate::Errno;
@@ -310,14 +310,14 @@ impl CpuFeatures {
     pub fn detect() -> Result<CpuFeatures, CpuError> {
         /// The `hw.optional` names of each feature (sys/sysctl.h's `hw.optional.arm.*`).
         const NAMES: [(&CStr, CpuFeatures); 8] = [
-            (c"hw.optional.arm.FEAT_AES", CpuFeatures::AES),
-            (c"hw.optional.arm.FEAT_PMULL", CpuFeatures::PMULL),
-            (c"hw.optional.arm.FEAT_SHA1", CpuFeatures::SHA1),
-            (c"hw.optional.arm.FEAT_SHA256", CpuFeatures::SHA2),
-            (c"hw.optional.arm.FEAT_SHA512", CpuFeatures::SHA512),
-            (c"hw.optional.arm.FEAT_SHA3", CpuFeatures::SHA3),
-            (c"hw.optional.arm.FEAT_LSE", CpuFeatures::LSE),
-            (c"hw.optional.armv8_crc32", CpuFeatures::CRC32),
+            (cstr!("hw.optional.arm.FEAT_AES"), CpuFeatures::AES),
+            (cstr!("hw.optional.arm.FEAT_PMULL"), CpuFeatures::PMULL),
+            (cstr!("hw.optional.arm.FEAT_SHA1"), CpuFeatures::SHA1),
+            (cstr!("hw.optional.arm.FEAT_SHA256"), CpuFeatures::SHA2),
+            (cstr!("hw.optional.arm.FEAT_SHA512"), CpuFeatures::SHA512),
+            (cstr!("hw.optional.arm.FEAT_SHA3"), CpuFeatures::SHA3),
+            (cstr!("hw.optional.arm.FEAT_LSE"), CpuFeatures::LSE),
+            (cstr!("hw.optional.armv8_crc32"), CpuFeatures::CRC32),
         ];
         let mut found = CpuFeatures::NEON;
         for (name, feature) in NAMES {

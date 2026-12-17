@@ -2,6 +2,8 @@
 //! structs, Mach's `time_value_t`, the broken-down local time (`tm`, `localtime_r`), and on
 //! Linux the thread CPU-time timer of the sampler ([`crate::linux::sample`]).
 
+use core::mem::{align_of, size_of};
+
 use crate::Errno;
 use crate::posix::types::clockid_t;
 
@@ -88,8 +90,8 @@ pub struct Timeval {
 const _: () = {
     assert!(size_of::<Timeval>() == 16);
     assert!(align_of::<Timeval>() == 8);
-    assert!(core::mem::offset_of!(Timeval, sec) == 0);
-    assert!(core::mem::offset_of!(Timeval, usec) == 8);
+    assert!(abi_offset!(Timeval, sec) == 0);
+    assert!(abi_offset!(Timeval, usec) == 8);
 };
 
 // ---- macOS ----
@@ -185,7 +187,7 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
     let mut now = Timespec::ZERO;
     // SAFETY: `now` is a live `struct timespec` (two 64-bit integers, any bytes valid) the
     // call writes and keeps no pointer to.
-    super::said(unsafe { crate::macos::cold::clock_gettime(clock.raw(), (&raw mut now).cast()) })?;
+    super::said(unsafe { crate::macos::cold::clock_gettime(clock.raw(), core::ptr::addr_of_mut!(now).cast()) })?;
     Ok(now)
 }
 
@@ -206,8 +208,8 @@ pub struct TimeValue {
 const _: () = {
     assert!(size_of::<TimeValue>() == 8);
     assert!(align_of::<TimeValue>() == 4);
-    assert!(core::mem::offset_of!(TimeValue, seconds) == 0);
-    assert!(core::mem::offset_of!(TimeValue, microseconds) == 4);
+    assert!(abi_offset!(TimeValue, seconds) == 0);
+    assert!(abi_offset!(TimeValue, microseconds) == 4);
 };
 
 #[cfg(target_os = "macos")]
@@ -270,7 +272,7 @@ pub fn nanosleep(span: Timespec) -> Result<(), Errno> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: `span` is a live `struct timespec` the call reads; no remainder is asked for.
-        super::said(unsafe { sys_time::nanosleep(&raw const span, core::ptr::null_mut()) }).map(|_| ())
+        super::said(unsafe { sys_time::nanosleep(core::ptr::addr_of!(span), core::ptr::null_mut()) }).map(|_| ())
     }
 }
 
@@ -307,12 +309,12 @@ pub struct Tm {
 const _: () = {
     assert!(size_of::<Tm>() == 56);
     assert!(align_of::<Tm>() == 8);
-    assert!(core::mem::offset_of!(Tm, sec) == 0);
-    assert!(core::mem::offset_of!(Tm, mday) == 12);
-    assert!(core::mem::offset_of!(Tm, year) == 20);
-    assert!(core::mem::offset_of!(Tm, isdst) == 32);
-    assert!(core::mem::offset_of!(Tm, gmtoff) == 40);
-    assert!(core::mem::offset_of!(Tm, zone) == 48);
+    assert!(abi_offset!(Tm, sec) == 0);
+    assert!(abi_offset!(Tm, mday) == 12);
+    assert!(abi_offset!(Tm, year) == 20);
+    assert!(abi_offset!(Tm, isdst) == 32);
+    assert!(abi_offset!(Tm, gmtoff) == 40);
+    assert!(abi_offset!(Tm, zone) == 48);
 };
 
 #[cfg(target_os = "macos")]
@@ -337,7 +339,7 @@ pub fn localtime(at: i64) -> Result<Tm, Errno> {
     // SAFETY: `at` and `into` are live locals the call reads and writes (`struct tm`, the
     // layout asserted above); the call keeps no pointer to either (`tm_zone` points at the C
     // library's own storage).
-    let filled = unsafe { sys_time::localtime_r(&raw const at, &raw mut into) };
+    let filled = unsafe { sys_time::localtime_r(core::ptr::addr_of!(at), core::ptr::addr_of_mut!(into)) };
     if filled.is_null() {
         return Err(crate::posix::signal::last_errno_or(Errno::Overflow));
     }

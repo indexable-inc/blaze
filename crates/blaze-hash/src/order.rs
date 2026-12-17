@@ -29,11 +29,11 @@
 //! insert appends; iteration is a walk of a vector. [`OrderMap::with_capacity_in`] makes two
 //! allocations (the entries, the table) and none after while the map stays within it.
 
-use core::{alloc::Allocator, fmt, mem::DropGuard, ops::Index};
+use core::{alloc::Allocator, fmt, ops::Index};
 
 use blaze_own::{AllocFailure, Vec};
 
-use crate::{Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
+use crate::{DropGuard, Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
 
 /// One entry: the key's hash, kept so that the table is rebuilt and searched without the key.
 #[derive(Clone)]
@@ -57,7 +57,9 @@ pub struct OrderMap<K, V, S, A: Allocator + Clone> {
 #[inline]
 fn held(at: usize) -> u32 {
     match u32::try_from(at) {
-        Ok(u32::MAX) | Err(_) => panic!("an insertion-ordered table holds at most {} entries", u32::MAX),
+        Ok(u32::MAX) | Err(_) => crate::raw::fail(AllocFailure::CapacityOverflow {
+            what: "OrderMap", len: at, additional: 1,
+        }),
         Ok(it) => it,
     }
 }
@@ -583,7 +585,7 @@ impl<K, V, S, A: Allocator + Clone> Index<usize> for OrderMap<K, V, S, A> {
 
     #[inline]
     fn index(&self, index: usize) -> &V {
-        &self.entries[index].value
+        &linked(self.entries.get(index)).value
     }
 }
 
@@ -879,6 +881,6 @@ impl<T, S, A: Allocator + Clone> Index<usize> for OrderSet<T, S, A> {
 
     #[inline]
     fn index(&self, index: usize) -> &T {
-        &self.0.entries[index].key
+        &linked(self.0.entries.get(index)).key
     }
 }

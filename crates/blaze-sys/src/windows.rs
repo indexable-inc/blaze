@@ -47,6 +47,7 @@
 )]
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicU32;
 
@@ -227,11 +228,12 @@ impl GUID {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub const fn from_u128(value: u128) -> GUID {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = value.to_be_bytes();
         GUID {
-            data1: (value >> 96) as u32,
-            data2: (value >> 80 & 0xffff) as u16,
-            data3: (value >> 64 & 0xffff) as u16,
-            data4: (value as u64).to_be_bytes(),
+            data1: u32::from_be_bytes([a, b, c, d]),
+            data2: u16::from_be_bytes([e, f]),
+            data3: u16::from_be_bytes([g, h]),
+            data4: [i, j, k, l, m, n, o, p],
         }
     }
 }
@@ -256,7 +258,7 @@ impl WinError {
     #[blaze::nopanic]
     pub fn last_socket() -> WinError {
         // SAFETY: as `last`; `WSAGetLastError` reads the thread's Winsock error.
-        WinError(unsafe { net::WSAGetLastError() } as u32)
+        WinError(u32::from_ne_bytes(unsafe { net::WSAGetLastError() }.to_ne_bytes()))
     }
 
     /// The Win32 code an `NTSTATUS` means (`RtlNtStatusToDosError`; `ERROR_MR_MID_NOT_FOUND`,
@@ -591,7 +593,7 @@ pub fn make_dir(path: fs::WideCStr<'_>) -> Result<(), WinError> {
 pub fn stat(file: Handle) -> Result<fs::BY_HANDLE_FILE_INFORMATION, WinError> {
     let mut info = fs::BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `info` is a live `BY_HANDLE_FILE_INFORMATION` written by `GetFileInformationByHandle`.
-    foundation::check_bool(unsafe { fs::GetFileInformationByHandle(file, &raw mut info) })?;
+    foundation::check_bool(unsafe { fs::GetFileInformationByHandle(file, core::ptr::addr_of_mut!(info)) })?;
     Ok(info)
 }
 
@@ -717,7 +719,7 @@ pub unsafe fn protect(
     // SAFETY: caller covers the page-rounded range and protection change. The
     // exclusive output word receives the first page's flags on success.
     foundation::check_bool(unsafe {
-        memory::VirtualProtect(address.as_ptr(), bytes, prot.bits(), &raw mut old)
+        memory::VirtualProtect(address.as_ptr(), bytes, prot.bits(), core::ptr::addr_of_mut!(old))
     })?;
     Ok(old)
 }
@@ -733,7 +735,7 @@ pub fn park(word: &AtomicU32, expected: u32, timeout_ms: u32) -> Result<ParkOutc
     let ok = unsafe {
         threading::WaitOnAddress(
             word.as_ptr().cast(),
-            core::ptr::from_ref(&expected).cast(),
+            core::ptr::addr_of!(expected).cast(),
             size_of::<u32>(),
             timeout_ms,
         )
@@ -875,7 +877,7 @@ pub unsafe fn spawn(
             core::ptr::null(),
             dir_ptr,
             startup,
-            &raw mut pi,
+            core::ptr::addr_of_mut!(pi),
         )
     })?;
     // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.

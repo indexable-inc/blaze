@@ -24,10 +24,11 @@ use core::{
     cell::Cell,
     fmt,
     marker::PhantomData,
-    mem::{self, align_of, size_of},
+    mem::{align_of, size_of},
     ptr::{self, NonNull},
 };
 
+use blaze_own::blaze_int::Int;
 use blaze_own::{Alloc, ExtendTop, Extension, Headed, Header};
 
 use crate::{
@@ -294,9 +295,9 @@ impl ChunkBump {
         // mapping's provenance for header_from_ptr before handing out any payloads.
         let _ = chunk_base.as_ptr() as usize;
 
-        // SAFETY: `chunk_base` is a 64 KiB-aligned, 2 MiB-committed block owned by `self`;
+        // `chunk_base` is a 64 KiB-aligned, 2 MiB-committed block owned by `self`;
         // bytes `64..128` are 64-byte aligned and reserved exclusively for `ChunkMeta`.
-        let meta_ptr: NonNull<ChunkMeta> = unsafe { chunk_base.add(SUB_HEADER_SIZE) }.cast();
+        let meta_ptr: NonNull<ChunkMeta> = crate::arena::offset(chunk_base, SUB_HEADER_SIZE).cast();
         // SAFETY: `meta_ptr` is valid, 64-byte aligned, and unaliased.
         unsafe {
             meta_ptr.as_ptr().write(ChunkMeta {
@@ -337,15 +338,15 @@ impl ChunkBump {
         }
 
         let floor = if sub_idx == 0 {
-            (SUB_HEADER_SIZE + CHUNK_META_SIZE) as u32
+            (SUB_HEADER_SIZE + CHUNK_META_SIZE).narrow_or_stop::<u32>()
         } else {
-            SUB_HEADER_SIZE as u32
+            SUB_HEADER_SIZE.narrow_or_stop::<u32>()
         };
 
-        // SAFETY: `sub_idx < 32`, so `sub_idx * SUB_CHUNK < CHUNK`; `chunk_base` is 64 KiB aligned
+        // `sub_idx < 32`, so `sub_idx * SUB_CHUNK < CHUNK`; `chunk_base` is 64 KiB aligned
         // so `sub_ptr` is 64 KiB aligned and within the 2 MiB committed chunk.
         let sub_ptr: NonNull<SubChunkHeader> =
-            unsafe { meta.chunk_base.add(sub_idx * SUB_CHUNK) }.cast();
+            crate::arena::offset(meta.chunk_base, sub_idx * SUB_CHUNK).cast();
         // SAFETY: sub-chunk `sub_idx` was free (bit was set in `free_mask`), so no live pointer
         // aliases its header; writing `SubChunkHeader` initializes bytes `0..64` of the sub-chunk.
         unsafe {
@@ -354,7 +355,7 @@ impl ChunkBump {
                 live: Cell::new(0),
                 cursor: Cell::new(floor),
                 floor,
-                sub_idx: sub_idx as u8,
+                sub_idx: sub_idx.narrow_or_stop::<u8>(),
                 sealed: Cell::new(false),
                 _pad: [0; 2],
                 magic: SUB_MAGIC,
@@ -432,16 +433,16 @@ impl ChunkBump {
         if end > SUB_CHUNK {
             return None;
         }
-        sub.cursor.set(end as u32);
+        sub.cursor.set(end.narrow_or_stop::<u32>());
         sub.live.set(sub.live.get() + 1);
         self.live_allocs.set(self.live_allocs.get() + 1);
         self.live_bytes.set(self.live_bytes.get() + layout.size());
 
-        // SAFETY: `start >= sub.floor`, `end <= SUB_CHUNK`, and `sub_ptr` carries provenance
+        // `start >= sub.floor`, `end <= SUB_CHUNK`, and `sub_ptr` carries provenance
         // over the entire 2 MiB chunk (derived from `meta.chunk_base`); the sub-chunk base is
         // 64 KiB aligned and `layout.align() <= 4096`, so `sub_ptr + start` is aligned to
         // `layout.align()` and disjoint from all other live allocations.
-        let ptr = unsafe { sub_ptr.cast::<u8>().add(start) };
+        let ptr = crate::arena::offset(sub_ptr.cast::<u8>(), start);
         Some(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
 
@@ -480,9 +481,9 @@ impl ChunkBump {
                     return false;
                 }
                 let sub_base = base + sub_idx * SUB_CHUNK;
-                // SAFETY: the nonempty range fits this chunk, so its index is below 32.
+                // The nonempty range fits this chunk, so its index is below 32.
                 let sub_ptr: NonNull<SubChunkHeader> =
-                    unsafe { meta.chunk_base.add(sub_idx * SUB_CHUNK) }.cast();
+                    crate::arena::offset(meta.chunk_base, sub_idx * SUB_CHUNK).cast();
                 // SAFETY: the clear bit identifies an initialized, aligned header.
                 let sub = unsafe { sub_ptr.as_ref() };
                 if sub.magic != SUB_MAGIC || sub.live.get() == 0 {
@@ -606,7 +607,7 @@ unsafe impl Allocator for ChunkBump {
         let new_live = prev_live - 1;
         // A moving resize still has the old pointer in the caller until it returns.
         // Once retirement starts, unwinding through chunk publication would revive it.
-        let retiring = mem::DropGuard::new((), |()| crate::sync::abort());
+        let retiring = crate::sync::DropGuard::new((), |()| crate::sync::abort());
         sub.live.set(new_live);
 
         self.live_allocs.set(self.live_allocs.get() - 1);
@@ -632,9 +633,9 @@ unsafe impl Allocator for ChunkBump {
             }
         } else if !sub.sealed.get() && ptr_off + layout.size() == sub.cursor.get() as usize {
             // LIFO deallocation of the newest block in the active sub-chunk: rewind bump cursor.
-            sub.cursor.set(ptr_off as u32);
+            sub.cursor.set(ptr_off.narrow_or_stop::<u32>());
         }
-        mem::DropGuard::dismiss(retiring);
+        crate::sync::DropGuard::dismiss(retiring);
     }
 
     #[inline]
@@ -691,7 +692,7 @@ unsafe impl Allocator for ChunkBump {
         let extra = block.len().saturating_sub(old.size());
         if extra > 0 {
             // SAFETY: the caller owns the full returned block, including any class slack.
-            unsafe { block.cast::<u8>().add(old.size()).as_ptr().write_bytes(0, extra) };
+            unsafe { block.cast::<u8>().as_ptr().add(old.size()).write_bytes(0, extra) };
         }
         Ok(block)
     }
@@ -722,7 +723,7 @@ unsafe impl Allocator for ChunkBump {
             let sub = unsafe { sub_ptr.as_ref() };
             debug_assert_eq!(sub.magic, SUB_MAGIC);
             if !sub.sealed.get() && ptr_off + old.size() == sub.cursor.get() as usize {
-                sub.cursor.set((ptr_off + new.size()) as u32);
+                sub.cursor.set((ptr_off + new.size()).narrow_or_stop::<u32>());
             }
             self.live_bytes.set(self.live_bytes.get().saturating_sub(old.size() - new.size()));
             return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
@@ -777,11 +778,11 @@ impl ExtendTop for ChunkBump {
         if new_end > SUB_CHUNK {
             return Ok(None);
         }
-        sub.cursor.set(new_end as u32);
+        sub.cursor.set(new_end.narrow_or_stop::<u32>());
         self.live_bytes.set(self.live_bytes.get() + (new.size() - old.size()));
         // Re-derive from `sub_ptr` so the returned slice has full sub-chunk provenance.
-        // SAFETY: `ptr_off >= sub.floor` and `new_end <= SUB_CHUNK`.
-        let at = unsafe { sub_ptr.cast::<u8>().add(ptr_off) };
+        // `ptr_off >= sub.floor` and `new_end <= SUB_CHUNK`.
+        let at = crate::arena::offset(sub_ptr.cast::<u8>(), ptr_off);
         Ok(Some(NonNull::slice_from_raw_parts(at, new.size())))
     }
 }

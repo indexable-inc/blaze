@@ -2,7 +2,7 @@
 //! `IORING_REGISTER_FILES` + linked `OPENAT -> READ_FIXED -> CLOSE` + parallel `WRITE_FIXED`).
 
 use core::{
-    mem::{offset_of, size_of},
+    mem::size_of,
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -76,25 +76,25 @@ const _: () = {
     // The read-batch disjointness bitmap has two words. This also bounds u16 slot IDs.
     assert!(MAX_RING_BATCH <= 128);
     assert!(size_of::<Sqe>() == 64);
-    assert!(offset_of!(Sqe, flags) == 1);
-    assert!(offset_of!(Sqe, fd) == 4);
-    assert!(offset_of!(Sqe, off) == 8);
-    assert!(offset_of!(Sqe, addr) == 16);
-    assert!(offset_of!(Sqe, len) == 24);
-    assert!(offset_of!(Sqe, op_flags) == 28);
-    assert!(offset_of!(Sqe, user_data) == 32);
-    assert!(offset_of!(Sqe, buf_index) == 40);
-    assert!(offset_of!(Sqe, file_index) == 44);
-    assert!(offset_of!(Sqe, addr3) == 48);
+    assert!(abi_offset!(Sqe, flags) == 1);
+    assert!(abi_offset!(Sqe, fd) == 4);
+    assert!(abi_offset!(Sqe, off) == 8);
+    assert!(abi_offset!(Sqe, addr) == 16);
+    assert!(abi_offset!(Sqe, len) == 24);
+    assert!(abi_offset!(Sqe, op_flags) == 28);
+    assert!(abi_offset!(Sqe, user_data) == 32);
+    assert!(abi_offset!(Sqe, buf_index) == 40);
+    assert!(abi_offset!(Sqe, file_index) == 44);
+    assert!(abi_offset!(Sqe, addr3) == 48);
     assert!(size_of::<Cqe>() == 16);
-    assert!(offset_of!(Cqe, res) == 8);
-    assert!(offset_of!(Cqe, flags) == 12);
+    assert!(abi_offset!(Cqe, res) == 8);
+    assert!(abi_offset!(Cqe, flags) == 12);
 };
 
 impl Sqe {
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn open_direct(dir: Fd, path: *const u8, direct_slot: u32) -> Self {
+    fn open_direct(dir: Fd, path: *const u8, direct_slot: u16) -> Self {
         Self {
             opcode: OP_OPENAT,
             flags: IO_LINK,
@@ -102,7 +102,7 @@ impl Sqe {
             addr: path as u64,
             // Direct opens install no process fd and reject O_CLOEXEC on older 6.x kernels.
             op_flags: OpenFlags::READ.bits(),
-            file_index: direct_slot.wrapping_add(1),
+            file_index: u32::from(direct_slot).wrapping_add(1),
             ..Self::default()
         }
     }
@@ -110,7 +110,7 @@ impl Sqe {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn read_fixed(
-        direct_slot: u32,
+        direct_slot: u16,
         buf_index: u16,
         addr: *mut u8,
         len: u32,
@@ -119,7 +119,7 @@ impl Sqe {
         Self {
             opcode: OP_READ_FIXED,
             flags: FIXED_FILE,
-            fd: direct_slot as i32,
+            fd: i32::from(direct_slot),
             off: offset,
             addr: addr as u64,
             len,
@@ -130,11 +130,11 @@ impl Sqe {
 
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn read_probe_1b(direct_slot: u32, addr: *mut u8, offset: u64) -> Self {
+    fn read_probe_1b(direct_slot: u16, addr: *mut u8, offset: u64) -> Self {
         Self {
             opcode: OP_READ,
             flags: FIXED_FILE,
-            fd: direct_slot as i32,
+            fd: i32::from(direct_slot),
             off: offset,
             addr: addr as u64,
             len: 1,
@@ -144,10 +144,10 @@ impl Sqe {
 
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn close_direct(direct_slot: u32) -> Self {
+    fn close_direct(direct_slot: u16) -> Self {
         Self {
             opcode: OP_CLOSE,
-            file_index: direct_slot.wrapping_add(1),
+            file_index: u32::from(direct_slot).wrapping_add(1),
             ..Self::default()
         }
     }
@@ -155,7 +155,7 @@ impl Sqe {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn write_fixed(
-        direct_slot: u32,
+        direct_slot: u16,
         buf_index: u16,
         addr: *const u8,
         len: u32,
@@ -164,7 +164,7 @@ impl Sqe {
         Self {
             opcode: OP_WRITE_FIXED,
             flags: FIXED_FILE,
-            fd: direct_slot as i32,
+            fd: i32::from(direct_slot),
             off: offset,
             addr: addr as u64,
             len,
@@ -193,7 +193,7 @@ fn completion(res: i32) -> Result<usize, Errno> {
         let code = u16::try_from(res.unsigned_abs()).map_err(|_| Errno::Overflow)?;
         Err(Errno::from_raw(code))
     } else {
-        Ok(res as usize)
+        usize::try_from(res).map_err(|_| Errno::Overflow)
     }
 }
 
@@ -282,17 +282,20 @@ impl LinuxBulkRing {
             flags: flags.bits(),
             ..UringParams::default()
         };
-        let fd = io_uring_setup(MAX_RING_BATCH as u32, &mut params)
+        let capacity = u32::try_from(MAX_RING_BATCH)
+            .map_err(|_| invalid(BulkOp::RingSetup, "queue capacity"))?;
+        let fd = io_uring_setup(capacity, &mut params)
             .map_err(|errno| os(BulkOp::RingSetup, errno))?;
-        if params.sq_entries < MAX_RING_BATCH as u32
-            || params.cq_entries < MAX_RING_BATCH as u32
+        if params.sq_entries < capacity
+            || params.cq_entries < capacity
             || !params.sq_entries.is_power_of_two()
             || !params.cq_entries.is_power_of_two()
         {
             return Err(invalid(BulkOp::RingSetup, "queue capacity"));
         }
         let files = RsrcRegister {
-            nr: (READ_BATCH + 1) as u32,
+            nr: u32::try_from(READ_BATCH + 1)
+                .map_err(|_| invalid(BulkOp::RingRegister, "file count"))?,
             flags: RSRC_REGISTER_SPARSE,
             ..RsrcRegister::default()
         };
@@ -336,7 +339,7 @@ impl LinuxBulkRing {
         let update = RsrcUpdate2 {
             offset: slot,
             nr: 1,
-            data: core::ptr::from_ref(&fd) as u64,
+            data: core::ptr::addr_of!(fd) as u64,
             ..RsrcUpdate2::default()
         };
         // SAFETY: `update` points to one live `i32` descriptor; the kernel takes its own file ref.
@@ -404,7 +407,8 @@ impl LinuxBulkRing {
         if sqes.len() != results.len() || sqes.len() > MAX_RING_BATCH {
             return Err(invalid(BulkOp::RingSetup, "submission batch size"));
         }
-        let count = sqes.len() as u32;
+        let count = u32::try_from(sqes.len())
+            .map_err(|_| invalid(BulkOp::RingSetup, "submission batch size"))?;
         if count == 0 {
             return Ok(());
         }
@@ -432,14 +436,14 @@ impl LinuxBulkRing {
         let cq_mask = self.params.cq_entries.wrapping_sub(1);
         let array = self.sq.at::<u32>(self.params.sq_off.array);
         let entries = self.sqes.at::<Sqe>(0);
-        for (index, mut tagged) in sqes.iter().copied().enumerate() {
-            let slot = (start.wrapping_add(index as u32) & sq_mask) as usize;
-            tagged.user_data = index as u64;
+        for (index, mut tagged) in (0..count).zip(sqes.iter().copied()) {
+            let slot = start.wrapping_add(index) & sq_mask;
+            tagged.user_data = u64::from(index);
             // SAFETY: both mappings cover sq_entries slots. The mask selects a free slot
             // owned solely by this producer until the Release store to sq_tail.
             unsafe {
-                entries.add(slot).write_volatile(tagged);
-                array.add(slot).write_volatile(slot as u32);
+                entries.add(slot as usize).write_volatile(tagged);
+                array.add(slot as usize).write_volatile(slot);
             }
         }
         sq_tail.store(end, Ordering::Release);
@@ -455,7 +459,10 @@ impl LinuxBulkRing {
                 // SAFETY: the mask bounds the aligned slot in the CQ mapping. Acquire sees
                 // its initialized CQE and the kernel cannot reuse it until cq_head advances.
                 let entry = unsafe { completions.add(slot).read_volatile() };
-                match results.get_mut(entry.user_data as usize) {
+                let Ok(index) = usize::try_from(entry.user_data) else {
+                    abort();
+                };
+                match results.get_mut(index) {
                     Some(result) => *result = entry.res,
                     None => abort(),
                 }
@@ -560,7 +567,7 @@ impl LinuxBulkReader<'_> {
         let mut sqes = [Sqe::default(); MAX_RING_BATCH];
         let mut results = [0i32; MAX_RING_BATCH];
         // Maps active linked-chain index `k` -> index within `requests`.
-        let mut chain_req = [0usize; READ_BATCH];
+        let mut chain_req = [(0usize, 0u16); READ_BATCH];
         let mut chain_path_off = [0usize; READ_BATCH];
         let mut chain_slot_ptr = [core::ptr::null_mut::<u8>(); READ_BATCH];
         let mut chains = 0usize;
@@ -612,7 +619,10 @@ impl LinuxBulkReader<'_> {
             };
             let read_len = req.max_bytes.min(MAX_RW_BYTES);
             // Direct file slot 0 is reserved for writer; reader chains use `1..=READ_BATCH`.
-            let direct_slot = (chains as u32).wrapping_add(1);
+            let direct_slot = u16::try_from(chains.wrapping_add(1))
+                .map_err(|_| invalid(BulkOp::ReadFixed, "direct file slot"))?;
+            let buf_index = u16::try_from(req.slot_index)
+                .map_err(|_| invalid(BulkOp::ReadFixed, "buffer index"))?;
             let sqe_base = chains.wrapping_mul(2);
             if let Some(s) = sqes.get_mut(sqe_base) {
                 *s = Sqe::open_direct(self.dir, core::ptr::null(), direct_slot);
@@ -620,14 +630,14 @@ impl LinuxBulkReader<'_> {
             if let Some(s) = sqes.get_mut(sqe_base.wrapping_add(1)) {
                 *s = Sqe::read_fixed(
                     direct_slot,
-                    req.slot_index as u16,
+                    buf_index,
                     slot_ptr,
-                    read_len as u32,
+                    u32::try_from(read_len).map_err(|_| os(BulkOp::ReadFixed, Errno::Overflow))?,
                     0,
                 );
             }
             if let Some(entry) = chain_req.get_mut(chains) {
-                *entry = local_idx;
+                *entry = (local_idx, buf_index);
             }
             if let Some(entry) = chain_path_off.get_mut(chains) {
                 *entry = path_off;
@@ -640,11 +650,8 @@ impl LinuxBulkReader<'_> {
 
         // Derive every path pointer from one shared base borrow after all arena writes finish.
         let arena_base = path_arena.as_ptr();
-        for chain_idx in 0..chains {
-            let sqe_base = chain_idx.wrapping_mul(2);
-            if let Some(s) = sqes.get_mut(sqe_base) {
-                s.addr = arena_base.wrapping_add(chain_path_off[chain_idx]) as u64;
-            }
+        for (open, &path_off) in sqes.iter_mut().step_by(2).zip(&chain_path_off).take(chains) {
+            open.addr = arena_base.wrapping_add(path_off) as u64;
         }
 
         let sqe_count = chains.wrapping_mul(2);
@@ -665,18 +672,21 @@ impl LinuxBulkReader<'_> {
         let mut close_count = 0usize;
         let mut successes = 0usize;
 
-        for chain_idx in 0..chains {
-            let local_idx = chain_req[chain_idx];
-            let direct_slot = (chain_idx as u32).wrapping_add(1);
-            let sqe_base = chain_idx.wrapping_mul(2);
-            let open_res = completion(results[sqe_base]);
-            let read_res = completion(results[sqe_base.wrapping_add(1)]);
+        let metadata = chain_req.iter().zip(&chain_slot_ptr).take(chains);
+        for ((direct_slot, (&(local_idx, buf_index), &slot_ptr)), pair) in
+            (1u16..).zip(metadata).zip(results.chunks_exact(2))
+        {
+            let &[open, read] = pair else {
+                return Err(invalid(BulkOp::ReadFixed, "linked completion pair"));
+            };
+            let open_res = completion(open);
+            let read_res = completion(read);
             if open_res.is_ok() {
                 if let Some(s) = close_sqes.get_mut(close_count) {
                     *s = Sqe::close_direct(direct_slot);
                 }
                 if let Some(slot) = close_slots.get_mut(close_count) {
-                    *slot = direct_slot;
+                    *slot = u32::from(direct_slot);
                 }
                 close_count = close_count.wrapping_add(1);
             }
@@ -698,11 +708,14 @@ impl LinuxBulkReader<'_> {
                     loop {
                         match progress.next_action() {
                             ReadAction::Read { offset, len } => {
+                                let Ok(len) = u32::try_from(len) else {
+                                    break Err(os(BulkOp::ReadFixed, Errno::Overflow));
+                                };
                                 let sqe = [Sqe::read_fixed(
                                     direct_slot,
-                                    req.slot_index as u16,
-                                    chain_slot_ptr[chain_idx].wrapping_add(offset),
-                                    len as u32,
+                                    buf_index,
+                                    slot_ptr.wrapping_add(offset),
+                                    len,
                                     offset as u64,
                                 )];
                                 let mut res = [0i32; 1];
@@ -711,7 +724,8 @@ impl LinuxBulkReader<'_> {
                                 if let Err(err) = unsafe { ring.run(&sqe, &mut res, stats) } {
                                     break Err(err);
                                 }
-                                progress.on_read(completion(res[0]), stats);
+                                let [result] = res;
+                                progress.on_read(completion(result), stats);
                             }
                             ReadAction::ProbeCap { offset } => {
                                 let mut probe = [0u8; 1];
@@ -725,7 +739,8 @@ impl LinuxBulkReader<'_> {
                                 if let Err(err) = unsafe { ring.run(&sqe, &mut res, stats) } {
                                     break Err(err);
                                 }
-                                progress.on_probe(completion(res[0]), stats);
+                                let [result] = res;
+                                progress.on_probe(completion(result), stats);
                             }
                             ReadAction::Complete(outcome) => break Ok(outcome),
                             ReadAction::Error(err) => break Err(err),
@@ -799,10 +814,12 @@ impl BulkReader for LinuxBulkReader<'_> {
                 if req.slot_index < MAX_RING_BATCH {
                     let word = req.slot_index >> 6;
                     let bit = 1u64 << (req.slot_index & 63);
-                    if count > 0 && (used_slots[word] & bit) != 0 {
+                    let used = used_slots.get_mut(word)
+                        .ok_or(invalid(BulkOp::ReadFixed, "slot bitmap"))?;
+                    if count > 0 && (*used & bit) != 0 {
                         break;
                     }
-                    used_slots[word] |= bit;
+                    *used |= bit;
                 }
                 path_bytes = path_bytes.saturating_add(needed);
                 count = count.wrapping_add(1);
@@ -832,7 +849,8 @@ impl BulkReader for LinuxBulkReader<'_> {
         let req = [BatchReadReq { path, slot_index, max_bytes, expected_len: None }];
         let mut out = [Err(invalid(BulkOp::ReadFixed, "uninitialized"))];
         let _ = self.read_batch_into_slab(&req, pool, &mut out)?;
-        out[0]
+        let [result] = out;
+        result
     }
 
     #[blaze::noalloc]
@@ -971,8 +989,7 @@ impl LinuxSliceWriter<'_> {
 
         while active > 0 {
             let mut batch = 0usize;
-            for idx in 0..active {
-                let item = pending[idx];
+            for (idx, item) in pending.iter().take(active).enumerate() {
                 let remaining = item.expected.saturating_sub(item.transferred);
                 if remaining == 0 {
                     continue;
@@ -983,9 +1000,10 @@ impl LinuxSliceWriter<'_> {
                 if let Some(s) = sqes.get_mut(batch) {
                     *s = Sqe::write_fixed(
                         0,
-                        item.slot_index as u16,
+                        u16::try_from(item.slot_index)
+                            .map_err(|_| invalid(BulkOp::WriteFixed, "buffer index"))?,
                         addr,
-                        step as u32,
+                        u32::try_from(step).map_err(|_| os(BulkOp::WriteFixed, Errno::Overflow))?,
                         item.file_offset.wrapping_add(item.transferred as u64),
                     );
                 }
@@ -1009,10 +1027,10 @@ impl LinuxSliceWriter<'_> {
 
             let stats = self.stats.get_mut();
             let mut next_active = 0usize;
-            for sqe_idx in 0..batch {
-                let p_idx = sqe_to_pending[sqe_idx];
-                let mut item = pending[p_idx];
-                match completion(results[sqe_idx]) {
+            for (&p_idx, &result) in sqe_to_pending.iter().zip(res_slice.iter()) {
+                let mut item = *pending.get(p_idx)
+                    .ok_or(invalid(BulkOp::WriteFixed, "pending write index"))?;
+                match completion(result) {
                     Ok(0) => {
                         return Err(BulkError::ShortIoExhausted {
                             op: BulkOp::WriteFixed,

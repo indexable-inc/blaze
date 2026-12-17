@@ -14,6 +14,7 @@ use blaze_blake3::{
     CHUNK_END, CHUNK_START, DERIVE_KEY_MATERIAL, ROOT, broadcast, bytes_of, words_of,
     lanes::{block_words, columns, padded_words, rows_of},
 };
+use blaze_int::idx;
 
 use crate::{
     ContentId,
@@ -60,9 +61,12 @@ impl<A: Allocator + Clone> ManyScratch<A> {
     }
 }
 
-/// Blocks a one-chunk input has before its last: 0 for one of at most a block.
-fn leading(len: usize) -> usize {
-    len.saturating_sub(1) / BLOCK_LEN
+/// Blocks before the final block, or None for inputs handled by the long path.
+fn leading(len: usize) -> Option<u32> {
+    match u32::try_from(len) {
+        Ok(n) if len <= CHUNK_LEN => Some(n.saturating_sub(1) / b3::BLOCK_LEN_U32),
+        Ok(_) | Err(_) => None,
+    }
 }
 
 /// The content IDs of `inputs` in a vector of `alloc`, the call's scratch in `alloc` too.
@@ -88,21 +92,21 @@ pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
 ) {
     // Beyond the CSR's u32 positions and prefix sums, use the stack-only lane path.
     // A later batch must not need to grow scratch after earlier output was written.
-    if inputs.is_empty() || inputs.len() > u32::MAX as usize {
+    let Ok(count) = u32::try_from(inputs.len()) else {
         out.resize(inputs.len(), ContentId::default());
-        crate::each::each_under(key, inputs, out.as_mut_slice()).expect("one slot per input");
+        crate::each::fill_slots(key, inputs, out.as_mut_slice());
+        return;
+    };
+    crate::hashed_many(inputs);
+    if count == 0 {
+        out.clear();
         return;
     }
-    crate::hashed_many(inputs);
     let words = words_of(key);
     let ManyScratch { groups, cursors, cvs } = scratch;
     groups.rebuild(
         CHUNK_LEN / BLOCK_LEN,
-        inputs
-            .iter()
-            .enumerate()
-            .filter(|(_, input)| input.len() <= CHUNK_LEN)
-            .map(|(at, input)| (leading(input.len()) as u32, at as u32)),
+        (0..count).zip(inputs).filter_map(|(at, input)| Some((leading(input.len())?, at))),
         cursors,
     );
     // Only groups with leading blocks need chaining values. Reserve the largest
@@ -112,7 +116,7 @@ pub(crate) fn of_many_into<L: Leading, A: Allocator, B: Allocator + Clone>(
     cvs.reserve(largest);
     out.resize(inputs.len(), ContentId::default());
     for (slot, input) in out.iter_mut().zip(inputs) {
-        if input.len() > CHUNK_LEN {
+        if leading(input.len()).is_none() {
             *slot = ContentId(L::long(key, input));
         }
     }
@@ -174,19 +178,17 @@ fn last_blocks_of<const N: usize>(
 ) {
     let first = if group == 0 { CHUNK_START } else { 0 };
     let flags = DERIVE_KEY_MATERIAL | first | CHUNK_END | ROOT;
-    for batch in members.chunks(N) {
+    let result = members.chunks(N).try_for_each(|batch| {
         let cv: [[u32; N]; 8] = match start {
             Start::Key(key) => broadcast(key),
             Start::After(cvs) => {
-                if cvs.len() < batch.len() {
-                    panic!("missing BLAKE3 chaining values for batch");
-                }
-                let (previous, rest) = cvs.split_at(batch.len());
+                let previous = cvs.get(..batch.len()).ok_or("missing chaining values")?;
+                let rest = cvs.get(batch.len()..).ok_or("missing chaining values")?;
                 start = Start::After(rest);
                 let mut cv = [[0; N]; 8];
-                for (lane, words) in previous.iter().enumerate() {
-                    for (column, &value) in cv.iter_mut().zip(words) {
-                        column[lane] = value;
+                for (word, column) in cv.iter_mut().enumerate() {
+                    for (lane, words) in column.iter_mut().zip(previous) {
+                        *lane = *words.get(word).ok_or("invalid chaining word")?;
                     }
                 }
                 cv
@@ -195,23 +197,25 @@ fn last_blocks_of<const N: usize>(
         let mut rows = [[0; 16]; N];
         let mut block_len = [0; N];
         for ((row, len), &at) in rows.iter_mut().zip(&mut block_len).zip(batch) {
-            let Some(&input) = inputs.get(at as usize) else {
-                panic!("missing BLAKE3 input {at}");
-            };
-            let Some(last) = input.get(group * BLOCK_LEN..) else {
-                panic!("invalid BLAKE3 input {at} in block group {group}");
-            };
-            // The group is leading(input.len()), leaving at most BLOCK_LEN bytes.
-            *len = last.len() as u32;
+            let input = inputs.get(idx(at)).ok_or("missing input")?;
+            let offset = group.checked_mul(BLOCK_LEN).ok_or("block offset overflow")?;
+            let last = input
+                .get(offset..)
+                .filter(|last| last.len() <= BLOCK_LEN)
+                .ok_or("invalid final block")?;
+            *len = u32::try_from(last.len()).map_err(|_| "block length overflow")?;
             *row = padded_words(last);
         }
         let ids = rows_of(&compress_lanes(&cv, &columns(&rows), block_len, flags));
         for (id, &at) in ids.iter().zip(batch) {
-            let Some(slot) = out.get_mut(at as usize) else {
-                panic!("missing BLAKE3 output {at}");
-            };
+            let slot = out.get_mut(idx(at)).ok_or("missing output")?;
             *slot = ContentId(bytes_of(id));
         }
+        Ok::<(), &str>(())
+    });
+    if let Err(reason) = result {
+        // An invalid internal grouping must never publish a partially hashed batch.
+        panic!("BLAKE3 block group {group}: {reason}");
     }
 }
 
@@ -265,7 +269,7 @@ fn leading_lanes_of<const N: usize>(
         // Resolve each input once. Empty lanes stay zero throughout the block loop.
         let mut lanes: [&[u8]; N] = [&[]; N];
         for (lane, &at) in lanes.iter_mut().zip(batch) {
-            let Some(&input) = inputs.get(at as usize) else {
+            let Some(&input) = inputs.get(idx(at)) else {
                 panic!("missing BLAKE3 input {at}");
             };
             assert!(input.len() / BLOCK_LEN >= blocks, "BLAKE3 input {at} lacks {blocks} whole blocks");
@@ -281,7 +285,7 @@ fn leading_lanes_of<const N: usize>(
                 }
             }
             let first = if block == 0 { CHUNK_START } else { 0 };
-            cv = compress_lanes(&cv, &columns(&rows), [BLOCK_LEN as u32; N], flags | first);
+            cv = compress_lanes(&cv, &columns(&rows), [b3::BLOCK_LEN_U32; N], flags | first);
         }
         cvs.extend(rows_of(&cv).iter().take(batch.len()).copied());
     }

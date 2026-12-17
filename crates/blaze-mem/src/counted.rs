@@ -71,7 +71,7 @@ extern "C" fn moved() {
     LOCAL.with(|local| {
         let into = allocated.wrapping_sub(local.allocated.get());
         let out = freed.wrapping_sub(local.freed.get());
-        let moved = (into as i64).wrapping_sub(out as i64);
+        let moved = i64::from_ne_bytes(into.wrapping_sub(out).to_ne_bytes());
         if moved >= BATCH || moved <= -BATCH {
             fold(local, (allocated, freed), (into, out), moved);
         }

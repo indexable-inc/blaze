@@ -10,6 +10,7 @@
 //! - Virtual processors borrow their owning [`WhvPartition`] so no VP can run after teardown.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 
 use super::foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
@@ -153,7 +154,6 @@ impl Default for WHV_RUN_VP_EXIT_CONTEXT {
 }
 
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<WHV_PARTITION_HANDLE>() == size_of::<usize>());
     assert!(size_of::<WHV_UINT128>() == 16 && align_of::<WHV_UINT128>() == 16);
     assert!(size_of::<WHV_REGISTER_VALUE>() == 16 && align_of::<WHV_REGISTER_VALUE>() == 16);
@@ -162,9 +162,9 @@ const _: () = {
     assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 224);
     #[cfg(target_arch = "aarch64")]
     assert!(size_of::<WHV_RUN_VP_EXIT_CONTEXT>() == 272);
-    assert!(offset_of!(WHV_RUN_VP_EXIT_CONTEXT, ExitReason) == 0);
-    assert!(offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Reserved) == 4);
-    assert!(offset_of!(WHV_RUN_VP_EXIT_CONTEXT, Payload) == 8);
+    assert!(abi_offset!(WHV_RUN_VP_EXIT_CONTEXT, ExitReason) == 0);
+    assert!(abi_offset!(WHV_RUN_VP_EXIT_CONTEXT, Reserved) == 4);
+    assert!(abi_offset!(WHV_RUN_VP_EXIT_CONTEXT, Payload) == 8);
 };
 
 // ---- Raw `WinHvPlatform.dll` imports ---------------------------------------------------------
@@ -402,9 +402,9 @@ pub fn hypervisor_present() -> Result<bool, WhvError> {
     check_hr(unsafe {
         WHvGetCapability(
             WHvCapabilityCodeHypervisorPresent,
-            (&raw mut present).cast(),
+            core::ptr::addr_of_mut!(present).cast(),
             size,
-            &raw mut written,
+            core::ptr::addr_of_mut!(written),
         )
     })?;
     if written != size {
@@ -424,7 +424,7 @@ impl WhvPartition {
     pub fn create() -> Result<WhvPartition, WhvError> {
         let mut handle = WHV_PARTITION_HANDLE::NULL;
         // SAFETY: `handle` is a live output pointer written by `WHvCreatePartition`.
-        check_hr(unsafe { WHvCreatePartition(&raw mut handle) })?;
+        check_hr(unsafe { WHvCreatePartition(core::ptr::addr_of_mut!(handle)) })?;
         if handle.is_null() {
             return Err(WhvError::Os(WinError(ERROR_NOT_SUPPORTED)));
         }
@@ -447,7 +447,7 @@ impl WhvPartition {
             WHvSetPartitionProperty(
                 self.0,
                 WHvPartitionPropertyCodeProcessorCount,
-                (&raw const count).cast(),
+                core::ptr::addr_of!(count).cast(),
                 size,
             )
         })
@@ -557,7 +557,12 @@ impl WhvVirtualProcessor<'_> {
         // 16-aligned output spans the native context and remains exclusively
         // writable for the call. Mappers guarantee guest memory access.
         check_hr(unsafe {
-            WHvRunVirtualProcessor(self.partition.0, self.vp_index, core::ptr::from_mut(exit).cast(), size)
+            WHvRunVirtualProcessor(
+                self.partition.0,
+                self.vp_index,
+                (exit as *mut WHV_RUN_VP_EXIT_CONTEXT).cast(),
+                size,
+            )
         })
     }
 

@@ -3,6 +3,7 @@
 //! reserving, committing and freeing.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 
 use super::security::SECURITY_ATTRIBUTES;
@@ -195,36 +196,34 @@ impl Default for MEM_EXTENDED_PARAMETER_1 {
 const _: () = {
     assert!(size_of::<MEMORY_BASIC_INFORMATION>() == 28);
     assert!(align_of::<MEMORY_BASIC_INFORMATION>() == 4);
-    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, RegionSize) == 12);
-    assert!(core::mem::offset_of!(MEMORY_BASIC_INFORMATION, Type) == 24);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, RegionSize) == 12);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, Type) == 24);
 };
 
 // Win32 API: memoryapi.h and winnt.h. LLP64: x86-64 and arm64 Windows lay these out alike.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = {
-    use core::mem::offset_of;
-
     assert!(size_of::<MEMORY_BASIC_INFORMATION>() == 48);
     assert!(align_of::<MEMORY_BASIC_INFORMATION>() == 8);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, BaseAddress) == 0);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, AllocationBase) == 8);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, AllocationProtect) == 16);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, PartitionId) == 20);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, RegionSize) == 24);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, State) == 32);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, Protect) == 36);
-    assert!(offset_of!(MEMORY_BASIC_INFORMATION, Type) == 40);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, BaseAddress) == 0);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, AllocationBase) == 8);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, AllocationProtect) == 16);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, PartitionId) == 20);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, RegionSize) == 24);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, State) == 32);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, Protect) == 36);
+    assert!(abi_offset!(MEMORY_BASIC_INFORMATION, Type) == 40);
     assert!(size_of::<MEM_EXTENDED_PARAMETER_1>() == 8);
     assert!(size_of::<MEM_EXTENDED_PARAMETER>() == 16);
     assert!(align_of::<MEM_EXTENDED_PARAMETER>() == 8);
-    assert!(offset_of!(MEM_EXTENDED_PARAMETER, Anonymous2) == 8);
+    assert!(abi_offset!(MEM_EXTENDED_PARAMETER, Anonymous2) == 8);
 
     assert!(size_of::<MEMORY_MAPPED_VIEW_ADDRESS>() == 8);
     assert!(align_of::<MEMORY_MAPPED_VIEW_ADDRESS>() == 8);
     assert!(size_of::<WIN32_MEMORY_RANGE_ENTRY>() == 16);
     assert!(align_of::<WIN32_MEMORY_RANGE_ENTRY>() == 8);
-    assert!(offset_of!(WIN32_MEMORY_RANGE_ENTRY, VirtualAddress) == 0);
-    assert!(offset_of!(WIN32_MEMORY_RANGE_ENTRY, NumberOfBytes) == 8);
+    assert!(abi_offset!(WIN32_MEMORY_RANGE_ENTRY, VirtualAddress) == 0);
+    assert!(abi_offset!(WIN32_MEMORY_RANGE_ENTRY, NumberOfBytes) == 8);
 };
 
 // ---- Functions -------------------------------------------------------------------------------
@@ -511,7 +510,7 @@ pub unsafe fn virtual_protect(
     let mut old: PAGE_PROTECTION_FLAGS = 0;
     // SAFETY: caller controls the complete affected pages and their accesses.
     // `old` is a separate writable DWORD, consumed only on success.
-    unsafe { VirtualProtect(address.as_ptr(), bytes, protect.bits(), &raw mut old) }.ok()?;
+    unsafe { VirtualProtect(address.as_ptr(), bytes, protect.bits(), core::ptr::addr_of_mut!(old)) }.ok()?;
     Ok(old)
 }
 

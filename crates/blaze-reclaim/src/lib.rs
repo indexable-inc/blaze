@@ -586,21 +586,15 @@ impl Limbo {
             self.held_visits += self.held.len();
         }
         let mut next_min = None;
-        let mut kept = 0;
-        for read in 0..self.held.len() {
-            let (grace, value) = &mut self.held[read];
+        self.held.retain_mut(|(grace, value)| {
             if horizon.passed(*grace) {
+                // Only the empty entry is dropped here, while the caller holds the lock.
                 values.push(value.take().expect("a held retirement owns its value"));
-            } else {
-                grace.include_in_min(&mut next_min);
-                // Move survivors in order over the empty entries left by take.
-                if kept != read {
-                    self.held.swap(kept, read);
-                }
-                kept += 1;
+                return false;
             }
-        }
-        self.held.truncate(kept);
+            grace.include_in_min(&mut next_min);
+            true
+        });
         self.min_grace = next_min;
         Passed(values)
     }

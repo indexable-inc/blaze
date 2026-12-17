@@ -11,7 +11,9 @@
 //! `getloadavg`, `__error`).
 
 use core::ffi::{CStr, c_int, c_void};
-use core::mem::{MaybeUninit, offset_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
+#[cfg(test)]
+use core::mem::offset_of;
 
 use crate::Errno;
 use crate::posix::signal::last_errno_or;
@@ -242,52 +244,52 @@ struct RawKinfoProc([u8; KINFO_PROC_SIZE]);
 const _: () = {
     assert!(size_of::<RawMachTimebaseInfo>() == 8);
     assert!(align_of::<RawMachTimebaseInfo>() == 4);
-    assert!(offset_of!(RawMachTimebaseInfo, numer) == 0);
-    assert!(offset_of!(RawMachTimebaseInfo, denom) == 4);
+    assert!(abi_offset!(RawMachTimebaseInfo, numer) == 0);
+    assert!(abi_offset!(RawMachTimebaseInfo, denom) == 4);
 
     assert!(size_of::<RawVmStatistics64Rev1>() == 152);
     assert!(size_of::<RawVmStatistics64Rev1>() == (HOST_VM_INFO64_REV1_COUNT as usize) * 4);
-    assert!(offset_of!(RawVmStatistics64Rev1, wire_count) == 12);
-    assert!(offset_of!(RawVmStatistics64Rev1, purgeable_count) == 88);
-    assert!(offset_of!(RawVmStatistics64Rev1, compressor_page_count) == 128);
-    assert!(offset_of!(RawVmStatistics64Rev1, external_page_count) == 136);
-    assert!(offset_of!(RawVmStatistics64Rev1, internal_page_count) == 140);
+    assert!(abi_offset!(RawVmStatistics64Rev1, wire_count) == 12);
+    assert!(abi_offset!(RawVmStatistics64Rev1, purgeable_count) == 88);
+    assert!(abi_offset!(RawVmStatistics64Rev1, compressor_page_count) == 128);
+    assert!(abi_offset!(RawVmStatistics64Rev1, external_page_count) == 136);
+    assert!(abi_offset!(RawVmStatistics64Rev1, internal_page_count) == 140);
 
     assert!(size_of::<RawXswUsage>() == 32);
-    assert!(offset_of!(RawXswUsage, xsu_total) == 0);
-    assert!(offset_of!(RawXswUsage, xsu_used) == 16);
+    assert!(abi_offset!(RawXswUsage, xsu_total) == 0);
+    assert!(abi_offset!(RawXswUsage, xsu_used) == 16);
 
     assert!(size_of::<RawTimeval>() == 16);
-    assert!(offset_of!(RawTimeval, tv_sec) == 0);
-    assert!(offset_of!(RawTimeval, tv_usec) == 8);
+    assert!(abi_offset!(RawTimeval, tv_sec) == 0);
+    assert!(abi_offset!(RawTimeval, tv_usec) == 8);
 
     assert!(size_of::<RawProcBsdInfo>() == 136);
-    assert!(offset_of!(RawProcBsdInfo, pbi_pid) == 12);
-    assert!(offset_of!(RawProcBsdInfo, pbi_ppid) == 16);
-    assert!(offset_of!(RawProcBsdInfo, pbi_uid) == 20);
-    assert!(offset_of!(RawProcBsdInfo, pbi_comm) == 48);
-    assert!(offset_of!(RawProcBsdInfo, pbi_name) == 64);
-    assert!(offset_of!(RawProcBsdInfo, pbi_start_tvsec) == 120);
+    assert!(abi_offset!(RawProcBsdInfo, pbi_pid) == 12);
+    assert!(abi_offset!(RawProcBsdInfo, pbi_ppid) == 16);
+    assert!(abi_offset!(RawProcBsdInfo, pbi_uid) == 20);
+    assert!(abi_offset!(RawProcBsdInfo, pbi_comm) == 48);
+    assert!(abi_offset!(RawProcBsdInfo, pbi_name) == 64);
+    assert!(abi_offset!(RawProcBsdInfo, pbi_start_tvsec) == 120);
 
     assert!(size_of::<RawProcTaskInfo>() == 96);
-    assert!(offset_of!(RawProcTaskInfo, pti_resident_size) == 8);
-    assert!(offset_of!(RawProcTaskInfo, pti_total_user) == 16);
-    assert!(offset_of!(RawProcTaskInfo, pti_total_system) == 24);
-    assert!(offset_of!(RawProcTaskInfo, pti_threadnum) == 84);
+    assert!(abi_offset!(RawProcTaskInfo, pti_resident_size) == 8);
+    assert!(abi_offset!(RawProcTaskInfo, pti_total_user) == 16);
+    assert!(abi_offset!(RawProcTaskInfo, pti_total_system) == 24);
+    assert!(abi_offset!(RawProcTaskInfo, pti_threadnum) == 84);
 
     assert!(size_of::<RawRusageInfoV4>() == 296);
-    assert!(offset_of!(RawRusageInfoV4, ri_user_time) == 16);
-    assert!(offset_of!(RawRusageInfoV4, ri_system_time) == 24);
-    assert!(offset_of!(RawRusageInfoV4, ri_phys_footprint) == 72);
-    assert!(offset_of!(RawRusageInfoV4, ri_diskio_bytesread) == 144);
-    assert!(offset_of!(RawRusageInfoV4, ri_diskio_byteswritten) == 152);
+    assert!(abi_offset!(RawRusageInfoV4, ri_user_time) == 16);
+    assert!(abi_offset!(RawRusageInfoV4, ri_system_time) == 24);
+    assert!(abi_offset!(RawRusageInfoV4, ri_phys_footprint) == 72);
+    assert!(abi_offset!(RawRusageInfoV4, ri_diskio_bytesread) == 144);
+    assert!(abi_offset!(RawRusageInfoV4, ri_diskio_byteswritten) == 152);
 
     assert!(size_of::<RawVnodeInfoPath>() == 1176);
-    assert!(offset_of!(RawVnodeInfoPath, vip_path) == 152);
+    assert!(abi_offset!(RawVnodeInfoPath, vip_path) == 152);
 
     assert!(size_of::<RawProcVnodePathInfo>() == 2352);
-    assert!(offset_of!(RawProcVnodePathInfo, pvi_cdir) == 0);
-    assert!(offset_of!(RawProcVnodePathInfo, pvi_rdir) == 1176);
+    assert!(abi_offset!(RawProcVnodePathInfo, pvi_cdir) == 0);
+    assert!(abi_offset!(RawProcVnodePathInfo, pvi_rdir) == 1176);
 
     assert!(size_of::<RawKinfoProc>() == KINFO_PROC_SIZE);
     assert!(align_of::<RawKinfoProc>() == 8);
@@ -445,9 +447,9 @@ enum SysctlOutput<'a> {
 #[blaze::nopanic]
 fn sysctl_pod(output: SysctlOutput<'_>) -> Result<(), Errno> {
     let (name, ptr, expected): (&CStr, *mut c_void, usize) = match output {
-        SysctlOutput::Memory(v) => (c"hw.memsize", (&raw mut *v).cast(), size_of::<u64>()),
-        SysctlOutput::Swap(v) => (c"vm.swapusage", (&raw mut *v).cast(), size_of::<RawXswUsage>()),
-        SysctlOutput::Boot(v) => (c"kern.boottime", (&raw mut *v).cast(), size_of::<RawTimeval>()),
+        SysctlOutput::Memory(v) => (cstr!("hw.memsize"), core::ptr::addr_of_mut!(*v).cast(), size_of::<u64>()),
+        SysctlOutput::Swap(v) => (cstr!("vm.swapusage"), core::ptr::addr_of_mut!(*v).cast(), size_of::<RawXswUsage>()),
+        SysctlOutput::Boot(v) => (cstr!("kern.boottime"), core::ptr::addr_of_mut!(*v).cast(), size_of::<RawTimeval>()),
     };
     let mut size = expected;
     crate::posix::signal::set_errno(Errno::from_raw(0));
@@ -457,7 +459,7 @@ fn sysctl_pod(output: SysctlOutput<'_>) -> Result<(), Errno> {
         crate::macos::cold::sysctlbyname(
             name.as_ptr(),
             ptr,
-            &raw mut size,
+            core::ptr::addr_of_mut!(size),
             core::ptr::null_mut(),
             0,
         )
@@ -503,9 +505,9 @@ pub fn cpu_core_ticks(out: &mut [CpuCoreTicks]) -> Result<usize, Errno> {
         ffi::host_processor_info(
             host.0,
             PROCESSOR_CPU_LOAD_INFO,
-            &raw mut num_cpus,
-            &raw mut info_ptr,
-            &raw mut info_cnt,
+            core::ptr::addr_of_mut!(num_cpus),
+            core::ptr::addr_of_mut!(info_ptr),
+            core::ptr::addr_of_mut!(info_cnt),
         )
     };
     if kr != KERN_SUCCESS {
@@ -578,7 +580,7 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
 
     let mut page_size_raw: usize = 0;
     // SAFETY: `host.0` is a valid Mach host port and `page_size_raw` is a live writable local.
-    let ps_kr = unsafe { ffi::host_page_size(host.0, &raw mut page_size_raw) };
+    let ps_kr = unsafe { ffi::host_page_size(host.0, core::ptr::addr_of_mut!(page_size_raw)) };
     if ps_kr != KERN_SUCCESS {
         return Err(mach_kern_to_errno(ps_kr));
     }
@@ -592,7 +594,7 @@ pub fn vm_mem_info() -> Result<VmMemInfo, Errno> {
     // SAFETY: `RawVmStatistics64Rev1` is 152 bytes = 38 `u32` words matching
     // `HOST_VM_INFO64_REV1_COUNT`; `count` is a live local updated by the call.
     let vm_kr = unsafe {
-        ffi::host_statistics64(host.0, HOST_VM_INFO64, (&raw mut vm).cast::<c_int>(), &raw mut count)
+        ffi::host_statistics64(host.0, HOST_VM_INFO64, core::ptr::addr_of_mut!(vm).cast::<c_int>(), core::ptr::addr_of_mut!(count))
     };
     if vm_kr != KERN_SUCCESS {
         return Err(mach_kern_to_errno(vm_kr));
@@ -667,7 +669,7 @@ pub struct MachTimebase {
 pub fn mach_timebase() -> Result<MachTimebase, Errno> {
     let mut raw = RawMachTimebaseInfo::default();
     // SAFETY: `raw` is a live 8-byte `mach_timebase_info_data_t`.
-    let kr = unsafe { crate::macos::cold::mach_timebase_info((&raw mut raw).cast::<c_void>()) };
+    let kr = unsafe { crate::macos::cold::mach_timebase_info(core::ptr::addr_of_mut!(raw).cast::<c_void>()) };
     if kr != KERN_SUCCESS {
         return Err(mach_kern_to_errno(kr));
     }
@@ -702,7 +704,7 @@ pub fn count_all_pids() -> Result<usize, Errno> {
     if count < 0 {
         return Err(last_errno_or(Errno::Io));
     }
-    Ok(count as usize)
+    usize::try_from(count).map_err(|_| Errno::Io)
 }
 
 /// Fills `out` with active process IDs via `proc_listallpids` and returns the count written.
@@ -714,14 +716,15 @@ pub fn list_all_pids(out: &mut [i32]) -> Result<usize, Errno> {
     }
     const MAX_PIDS: usize = (c_int::MAX as usize) / size_of::<i32>();
     let cap = out.len().min(MAX_PIDS);
-    let buf_bytes = cap.wrapping_mul(size_of::<i32>()) as c_int;
+    let bytes = cap.checked_mul(size_of::<i32>()).ok_or(Errno::Range)?;
+    let buf_bytes = c_int::try_from(bytes).map_err(|_| Errno::Range)?;
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `out` has at least `cap` writable `i32` slots (`buf_bytes` bytes).
     let count = unsafe { ffi::proc_listallpids(out.as_mut_ptr().cast::<c_void>(), buf_bytes) };
     if count < 0 {
         return Err(last_errno_or(Errno::Io));
     }
-    Ok((count as usize).min(cap))
+    Ok(usize::try_from(count).map_err(|_| Errno::Io)?.min(cap))
 }
 
 /// BSD process metadata from `proc_pidinfo(PROC_PIDTBSDINFO)`.
@@ -750,17 +753,17 @@ impl ProcBsdInfo {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_bsd_info(pid: i32) -> Result<ProcBsdInfo, Errno> {
-    const SIZE: c_int = size_of::<RawProcBsdInfo>() as c_int;
+    let size = c_int::try_from(size_of::<RawProcBsdInfo>()).map_err(|_| Errno::Range)?;
     let mut raw = RawProcBsdInfo::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 136 writable bytes matching `PROC_PIDTBSDINFO`.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, (&raw mut raw).cast::<c_void>(), SIZE)
+        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, core::ptr::addr_of_mut!(raw).cast::<c_void>(), size)
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    if said != SIZE {
+    if said != size {
         return Err(Errno::Inval);
     }
     Ok(ProcBsdInfo {
@@ -812,9 +815,9 @@ pub fn proc_kinfo_basic(pid: i32) -> Result<ProcKinfoBasic, Errno> {
     let rc = unsafe {
         ffi::sysctl(
             mib.as_mut_ptr(),
-            mib.len() as u32,
+            u32::try_from(mib.len()).map_err(|_| Errno::Range)?,
             raw.0.as_mut_ptr().cast::<c_void>(),
-            &raw mut len,
+            core::ptr::addr_of_mut!(len),
             core::ptr::null_mut(),
             0,
         )
@@ -853,17 +856,17 @@ pub struct ProcTaskInfo {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_task_info(pid: i32) -> Result<ProcTaskInfo, Errno> {
-    const SIZE: c_int = size_of::<RawProcTaskInfo>() as c_int;
+    let size = c_int::try_from(size_of::<RawProcTaskInfo>()).map_err(|_| Errno::Range)?;
     let mut raw = RawProcTaskInfo::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` is a live 96-byte `RawProcTaskInfo` matching `PROC_PIDTASKINFO`.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTASKINFO, 0, (&raw mut raw).cast::<c_void>(), SIZE)
+        crate::posix::thread::proc_pidinfo(pid, PROC_PIDTASKINFO, 0, core::ptr::addr_of_mut!(raw).cast::<c_void>(), size)
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    if said != SIZE {
+    if said != size {
         return Err(Errno::Inval);
     }
     let threads = u32::try_from(raw.pti_threadnum).unwrap_or(0);
@@ -892,7 +895,7 @@ pub fn proc_rusage_v4(pid: i32) -> Result<ProcRusage, Errno> {
     let mut raw = RawRusageInfoV4::default();
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `raw` points to 296 writable bytes matching `RUSAGE_INFO_V4`.
-    let rc = unsafe { crate::macos::cold::proc_pid_rusage(pid, RUSAGE_INFO_V4, (&raw mut raw).cast::<c_void>()) };
+    let rc = unsafe { crate::macos::cold::proc_pid_rusage(pid, RUSAGE_INFO_V4, core::ptr::addr_of_mut!(raw).cast::<c_void>()) };
     if rc != 0 {
         return Err(last_errno_or(Errno::Inval));
     }
@@ -916,17 +919,19 @@ pub fn proc_exe_path(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     if buf.len() < MAXPATHLEN {
         return Err(Errno::NoMem);
     }
-    let buf_len = buf.len().min(4 * MAXPATHLEN) as u32;
+    let cap = buf.len().min(4 * MAXPATHLEN);
+    let buf_len = u32::try_from(cap).map_err(|_| Errno::Range)?;
     crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: The exclusive prefix has 1024..=4096 bytes, the libproc size range.
     let said = unsafe { ffi::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), buf_len) };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    if said as u32 >= buf_len || buf.get(said as usize) != Some(&0) {
+    let len = usize::try_from(said).map_err(|_| Errno::Io)?;
+    if len >= cap || buf.get(len) != Some(&0) {
         return Err(Errno::Io);
     }
-    Ok(said as usize)
+    Ok(len)
 }
 
 /// Reads the current working directory of `pid` via `proc_pidinfo(PROC_PIDVNODEPATHINFO = 9)`,
@@ -936,7 +941,7 @@ pub fn proc_exe_path(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
-    const SIZE: c_int = size_of::<RawProcVnodePathInfo>() as c_int;
+    let size = c_int::try_from(size_of::<RawProcVnodePathInfo>()).map_err(|_| Errno::Range)?;
     let mut raw = RawProcVnodePathInfo {
         pvi_cdir: RawVnodeInfoPath { vip_vi: MaybeUninit::uninit(), vip_path: [0; MAXPATHLEN] },
         pvi_rdir: MaybeUninit::uninit(),
@@ -945,12 +950,12 @@ pub fn proc_cwd(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     // SAFETY: The exclusive output matches PROC_PIDVNODEPATHINFO in size and alignment.
     // Only the preinitialized path is read. Opaque vnode bytes may contain padding.
     let said = unsafe {
-        crate::posix::thread::proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, (&raw mut raw).cast::<c_void>(), SIZE)
+        crate::posix::thread::proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, core::ptr::addr_of_mut!(raw).cast::<c_void>(), size)
     };
     if said <= 0 {
         return Err(last_errno_or(Errno::Inval));
     }
-    if said != SIZE {
+    if said != size {
         return Err(Errno::Inval);
     }
     let path = trim_nul(&raw.pvi_cdir.vip_path);
@@ -979,9 +984,9 @@ pub fn proc_args2_len(pid: i32) -> Result<usize, Errno> {
     let rc = unsafe {
         ffi::sysctl(
             mib.as_mut_ptr(),
-            mib.len() as u32,
+            u32::try_from(mib.len()).map_err(|_| Errno::Range)?,
             core::ptr::null_mut(),
-            &raw mut needed,
+            core::ptr::addr_of_mut!(needed),
             core::ptr::null_mut(),
             0,
         )
@@ -1010,9 +1015,9 @@ pub fn proc_args2(pid: i32, buf: &mut [u8]) -> Result<usize, Errno> {
     let rc = unsafe {
         ffi::sysctl(
             mib.as_mut_ptr(),
-            mib.len() as u32,
+            u32::try_from(mib.len()).map_err(|_| Errno::Range)?,
             buf.as_mut_ptr().cast::<c_void>(),
-            &raw mut size,
+            core::ptr::addr_of_mut!(size),
             core::ptr::null_mut(),
             0,
         )

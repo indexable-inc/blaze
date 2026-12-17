@@ -39,6 +39,13 @@ fn bit_capacity(words: usize) -> usize {
     words.checked_mul(64).expect("bit set capacity overflow")
 }
 
+// Infallible mutations have a fixed-capacity contract. Never skip an out-of-range write.
+#[inline]
+#[track_caller]
+fn word_mut(words: &mut [u64], index: usize) -> &mut u64 {
+    words.get_mut(index).expect("write past bit set capacity")
+}
+
 /// The word bit `bit` is in, and its mask in that word.
 #[inline]
 pub const fn locate(bit: usize) -> (usize, u64) {
@@ -269,7 +276,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
         let words = self.words();
         let word = bit / 64;
         let partial = words.get(word).map_or(0, |it| (it & below(bit)).count_ones() as usize);
-        count_words(&words[..word.min(words.len())]) + partial
+        count_words(words.split_at(word.min(words.len())).0) + partial
     }
 
     /// The members, ascending (or descending, from the back).
@@ -348,8 +355,9 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
     pub fn is_subset<T: Words>(&self, other: &Bits<T, I>) -> bool {
         let (ours, theirs) = (self.words(), other.words());
         let shared = ours.len().min(theirs.len());
-        let outside = ours[..shared].iter().zip(theirs).fold(0, |acc, (a, b)| acc | (a & !b));
-        outside == 0 && is_zero(&ours[shared..])
+        let (head, tail) = ours.split_at(shared);
+        let outside = head.iter().zip(theirs).fold(0, |acc, (a, b)| acc | (a & !b));
+        outside == 0 && is_zero(tail)
     }
 
     /// Whether no member is one of `other`'s.
@@ -373,7 +381,7 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
     #[inline]
     pub fn insert(&mut self, at: I) -> bool {
         let (word, mask) = locate(at.to_bit());
-        let word = &mut self.words_mut()[word];
+        let word = word_mut(self.words_mut(), word);
         let added = *word & mask == 0;
         *word |= mask;
         added
@@ -397,7 +405,7 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
     #[inline]
     pub fn set(&mut self, at: I, on: bool) {
         let bit = at.to_bit();
-        let word = &mut self.words_mut()[bit / 64];
+        let word = word_mut(self.words_mut(), bit / 64);
         *word = (*word & !(1 << (bit % 64))) | (u64::from(on) << (bit % 64));
     }
 
@@ -406,7 +414,7 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
         let words = self.words_mut();
         let range = range.start.to_bit()..range.end.to_bit();
         assert!(range.is_empty() || words_for(range.end) <= words.len(), "insert past bit set capacity");
-        range_masks(range, |word, mask| words[word] |= mask);
+        range_masks(range, |word, mask| *word_mut(words, word) |= mask);
     }
 
     /// Takes out every member of `range`, a word at a time. Panics past the capacity.
@@ -414,7 +422,7 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
         let words = self.words_mut();
         let range = range.start.to_bit()..range.end.to_bit();
         assert!(range.is_empty() || words_for(range.end) <= words.len(), "remove past bit set capacity");
-        range_masks(range, |word, mask| words[word] &= !mask);
+        range_masks(range, |word, mask| *word_mut(words, word) &= !mask);
     }
 
     /// Takes out every member, keeping the words.
@@ -459,14 +467,17 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
             range.len(),
             dst.len()
         );
+        if range.is_empty() {
+            return;
+        }
         let (mut bit, mut to) = (range.start, at);
-        while bit < range.end {
+        for &source in src.iter().take(words_for(range.end)).skip(bit / 64) {
             let n = (64 - bit % 64).min(range.end - bit);
-            let bits = (src[bit / 64] >> (bit % 64)) & (u64::MAX >> (64 - n));
+            let bits = (source >> (bit % 64)) & (u64::MAX >> (64 - n));
             let shift = to % 64;
-            dst[to / 64] |= bits << shift;
+            *word_mut(dst, to / 64) |= bits << shift;
             if shift + n > 64 {
-                dst[to / 64 + 1] |= bits >> (64 - shift);
+                *word_mut(dst, to / 64 + 1) |= bits >> (64 - shift);
             }
             bit += n;
             to += n;
@@ -477,13 +488,15 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
     pub fn copy_from<T: Words>(&mut self, other: &Bits<T, I>) {
         let (ours, theirs) = (self.words_mut(), other.words());
         let shared = ours.len().min(theirs.len());
+        let (source, extra) = theirs.split_at(shared);
         assert!(
-            is_zero(&theirs[shared..]),
+            is_zero(extra),
             "a copy of a set with a member past {} bits",
             ours.len() * 64
         );
-        ours[..shared].copy_from_slice(&theirs[..shared]);
-        ours[shared..].fill(0);
+        let (head, tail) = ours.split_at_mut(shared);
+        head.copy_from_slice(source);
+        tail.fill(0);
     }
 }
 
@@ -501,7 +514,7 @@ impl<S: GrowWords + Default, I: BitIndex> Bits<S, I> {
     pub fn filled(len: usize) -> Self {
         let mut out = Self::new(len);
         let words = out.words_mut();
-        range_masks(0..len, |word, mask| words[word] |= mask);
+        range_masks(0..len, |word, mask| *word_mut(words, word) |= mask);
         out
     }
 }
@@ -546,7 +559,7 @@ impl<S: GrowWords, I: BitIndex> Bits<S, I> {
         let words = words_for(len);
         let retained = words.min(self.words().len());
         self.words.resize_words(words);
-        self.words_mut()[..retained].fill(0);
+        self.words_mut().split_at_mut(retained).0.fill(0);
     }
 
     /// Makes its words `words`, keeping its buffer.
@@ -597,6 +610,7 @@ impl<const W: usize, I> Bits<[u64; W], I> {
     /// The set with bit `bit` too.
     #[inline]
     pub const fn with_bit(mut self, bit: usize) -> Self {
+        assert!(bit / 64 < W, "write past bit set capacity");
         self.words[bit / 64] |= 1 << (bit % 64);
         self
     }
@@ -819,9 +833,10 @@ fn count_words(words: &[u64]) -> usize {
 #[inline]
 fn union_words(into: &mut [u64], from: &[u64]) -> bool {
     let shared = into.len().min(from.len());
-    assert!(is_zero(&from[shared..]), "a union with a member past {} bits", into.len() * 64);
+    let (source, extra) = from.split_at(shared);
+    assert!(is_zero(extra), "a union with a member past {} bits", into.len() * 64);
     let mut changed = 0;
-    for (word, &other) in into.iter_mut().zip(&from[..shared]) {
+    for (word, &other) in into.iter_mut().zip(source) {
         changed |= other & !*word;
         *word |= other;
     }
@@ -884,7 +899,7 @@ impl<I: BitIndex> BitMatrix<I> {
         let (row_words, total) = matrix_words(rows, columns);
         let retained = total.min(self.data.len());
         self.data.resize(total, 0); // alloc: grown to the largest analysis, then reused
-        self.data[..retained].fill(0);
+        self.data.split_at_mut(retained).0.fill(0);
         self.rows = rows;
         self.row_words = row_words;
     }
@@ -926,7 +941,9 @@ impl<I: BitIndex, S: Words> BitMatrix<I, S> {
 
     #[inline]
     pub fn row(&self, row: usize) -> BitSlice<'_, I> {
-        Bits::from_words(&self.data.words()[self.row_range(row)])
+        let range = self.row_range(row);
+        let (_, rest) = self.data.words().split_at(range.start);
+        Bits::from_words(rest.split_at(range.len()).0)
     }
 
     #[inline]
@@ -936,7 +953,7 @@ impl<I: BitIndex, S: Words> BitMatrix<I, S> {
 
     /// The members of `row`, ascending.
     pub fn iter_row(&self, row: usize) -> Ones<'_, I> {
-        Ones::new(&self.data.words()[self.row_range(row)])
+        Ones::new(self.row(row).into_words())
     }
 
     /// Every row's words, row after row.
@@ -949,7 +966,8 @@ impl<I: BitIndex, S: WordsMut> BitMatrix<I, S> {
     #[inline]
     pub fn row_mut(&mut self, row: usize) -> BitSliceMut<'_, I> {
         let range = self.row_range(row);
-        Bits::from_words(&mut self.data.words_mut()[range])
+        let (_, rest) = self.data.words_mut().split_at_mut(range.start);
+        Bits::from_words(rest.split_at_mut(range.len()).0)
     }
 
     /// Adds `at` to `row`; whether it was not there.
@@ -975,14 +993,15 @@ impl<I: BitIndex, S: WordsMut> BitMatrix<I, S> {
         }
         let words = self.row_words;
         let data = self.data.words_mut();
-        let (into, from) = if into < from {
-            let (low, high) = data.split_at_mut(from * words);
-            (&mut low[into * words..(into + 1) * words], &high[..words])
+        let (low, high) = data.split_at_mut(into.max(from) * words);
+        let (_, low) = low.split_at_mut(into.min(from) * words);
+        let (first, _) = low.split_at_mut(words);
+        let (second, _) = high.split_at_mut(words);
+        if into < from {
+            union_words(first, second)
         } else {
-            let (low, high) = data.split_at_mut(into * words);
-            (&mut high[..words], &low[from * words..(from + 1) * words])
-        };
-        union_words(into, from)
+            union_words(second, first)
+        }
     }
 
     /// Row `row` gains `other`'s members; whether it gained any.
@@ -1031,9 +1050,12 @@ impl<I, S: Words> fmt::Debug for BitMatrix<I, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let words = self.row_words;
         let data = self.data.words();
-        let rows =
-            (0..self.rows).map(|row| DebugOnes(Ones::new(&data[row * words..(row + 1) * words])));
-        f.debug_list().entries(rows).finish()
+        let mut list = f.debug_list();
+        for row in 0..self.rows {
+            let slice = data.get(row * words..(row + 1) * words).ok_or(fmt::Error)?;
+            list.entry(&DebugOnes(Ones::new(slice)));
+        }
+        list.finish()
     }
 }
 
@@ -1092,12 +1114,17 @@ impl Ranked {
         // alloc: a ranked set's words, made once at its length when `bits` knows it
         let mut words: Vec<u64> = Vec::with_capacity(words_for(bits.size_hint().0));
         let mut len = 0usize;
+        let mut word = 0u64;
         for bit in bits {
-            if len % 64 == 0 {
-                words.push(0);
-            }
-            words[len / 64] |= u64::from(bit) << (len % 64);
+            word |= u64::from(bit) << (len % 64);
             len = len.checked_add(1).expect("ranked bit set length overflow");
+            if len % 64 == 0 {
+                words.push(word);
+                word = 0;
+            }
+        }
+        if len % 64 != 0 {
+            words.push(word);
         }
         Ranked::from_words(words, len).expect("a ranked set of more than u32::MAX members")
     }
@@ -1133,7 +1160,7 @@ impl Ranked {
     }
 
     pub fn bits(&self) -> BitSlice<'_> {
-        Bits::from_words(&self.words[..])
+        Bits::from_words(self.words.as_ref())
     }
 
     /// Whether `at` is a member. Panics at or past its length.
@@ -1141,7 +1168,7 @@ impl Ranked {
     #[inline]
     pub fn contains(&self, at: usize) -> bool {
         assert!(at < self.len, "bit {at} of a ranked set of {}", self.len);
-        self.words[at / 64] >> (at % 64) & 1 == 1
+        self.bits().contains(at)
     }
 
     /// How many members are below `at`. Panics at or past its length.
@@ -1272,11 +1299,16 @@ impl<'a> AtomicBitSlice<'a> {
         self.words.get(word).is_some_and(|it| it.load(order) & mask != 0)
     }
 
+    #[inline]
+    fn word(&self, index: usize) -> &AtomicU64 {
+        self.words.get(index).expect("write past atomic bit set capacity")
+    }
+
     /// Sets bit `at`; whether this call set it. Panics past the capacity.
     #[inline]
     pub fn insert(&self, at: usize, order: Ordering) -> bool {
         let (word, mask) = locate(at);
-        self.words[word].fetch_or(mask, order) & mask == 0
+        self.word(word).fetch_or(mask, order) & mask == 0
     }
 
     /// [`AtomicBitSlice::insert`] after a relaxed load finds the bit clear: a bit set already
@@ -1285,7 +1317,7 @@ impl<'a> AtomicBitSlice<'a> {
     #[inline]
     pub fn insert_if_clear(&self, at: usize, order: Ordering) -> bool {
         let (word, mask) = locate(at);
-        let word = &self.words[word];
+        let word = self.word(word);
         word.load(Ordering::Relaxed) & mask == 0 && word.fetch_or(mask, order) & mask == 0
     }
 
@@ -1293,7 +1325,7 @@ impl<'a> AtomicBitSlice<'a> {
     #[inline]
     pub fn remove(&self, at: usize, order: Ordering) -> bool {
         let (word, mask) = locate(at);
-        self.words[word].fetch_and(!mask, order) & mask != 0
+        self.word(word).fetch_and(!mask, order) & mask != 0
     }
 
     /// Moves every bit into `to`, a word at a time, leaving these clear: a period of flags

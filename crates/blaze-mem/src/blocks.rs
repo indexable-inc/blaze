@@ -124,18 +124,18 @@ const PURGE_BATCH: usize = 256;
 
 const MIN_SHIFT: u32 = SMALLEST.trailing_zeros();
 const MAX_SHIFT: u32 = LARGEST.trailing_zeros();
-const CLASSES: usize = (MAX_SHIFT - MIN_SHIFT) as usize * STEPS + 1;
+const CLASSES: usize = idx(MAX_SHIFT - MIN_SHIFT) * STEPS + 1;
 
 const _: () = assert!(SMALLEST.is_power_of_two() && LARGEST.is_power_of_two());
 const _: () = assert!(MIN_SHIFT >= STEP_BITS);
-const _: () = assert!((CLASS_BYTES >> MIN_SHIFT) < crate::stack::NONE as usize);
+const _: () = assert!((CLASS_BYTES >> MIN_SHIFT) < idx(crate::stack::NONE));
 
 /// The size of class `index`: `STEPS + step` times `2^(shift - STEP_BITS)` for the class's
 /// doubling `shift` and its step within it.
 const fn class_size(index: usize) -> usize {
-    let shift = MIN_SHIFT as usize + index / STEPS;
+    let shift = idx(MIN_SHIFT) + index / STEPS;
     let step = index % STEPS;
-    (STEPS + step) << (shift - STEP_BITS as usize)
+    (STEPS + step) << (shift - idx(STEP_BITS))
 }
 
 /// The alignment every block of class `index` has: the largest power of two dividing its size,
@@ -249,12 +249,12 @@ enum Free {
 /// Folds the thread's gathered counts of every class in ([`tag::Gathered`]), trimming none:
 /// at a [`snapshot`] and when the thread ends.
 pub(crate) fn fold_thread(gathered: &tag::Gathered) {
-    for slot in 0..CLASSES {
-        let (warm, cold) = (gathered.warm[slot].replace(0), gathered.cold[slot].replace(0));
+    for ((warm, cold), slot) in gathered.warm.iter().zip(&gathered.cold).zip(&CLASS) {
+        let (warm, cold) = (warm.replace(0), cold.replace(0));
         if warm == 0 && cold == 0 {
             continue;
         }
-        if let Some(class) = CLASS[slot].get() {
+        if let Some(class) = slot.get() {
             class.fold(Free::Warm, warm, false);
             class.fold(Free::Cold, cold, false);
         }
@@ -304,7 +304,7 @@ impl Class {
         Ok(Class {
             size,
             free,
-            region: Region::reserve(max as usize * size, free)?,
+            region: Region::reserve(idx(max) * size, free)?,
             links: LinkTable::new(max, free)?,
             max,
             slot,
@@ -344,11 +344,11 @@ impl Class {
         let Some(index) = self.warm.pop(&self.links) else {
             return self.take_cold(fill).map(|at| (at, false));
         };
-        let at = self.region.at(index as usize * self.size);
+        let at = self.region.at(idx(index) * self.size);
         if fill == Fill::Zeroed {
             // SAFETY: a block on the free stack was carved, so it is committed, and the pop
             // just now made it this caller's alone: no `Owned` names it.
-            unsafe { at.write_bytes(0, self.size()) };
+            unsafe { at.as_ptr().write_bytes(0, self.size()) };
         }
         Ok((at, true))
     }
@@ -357,7 +357,7 @@ impl Class {
     #[inline(never)]
     fn take_cold(&self, fill: Fill) -> Result<NonNull<u8>, MemError> {
         let Some(index) = self.cold.pop(&self.links) else { return self.carve() };
-        let offset = index as usize * self.size;
+        let offset = idx(index) * self.size;
         if let Err(error) = self.region.reuse(offset, self.size) {
             self.cold.push(index, &self.links);
             return Err(error);
@@ -367,7 +367,7 @@ impl Class {
         if fill == Fill::Zeroed {
             // SAFETY: the cold pop acquired this entire carved block exclusively, and
             // reuse recommitted every page it spans. Writing requires no prior contents.
-            unsafe { at.write_bytes(0, self.size()) };
+            unsafe { at.as_ptr().write_bytes(0, self.size()) };
         }
         Ok(at)
     }
@@ -381,7 +381,7 @@ impl Class {
         }?;
         // Committed (counted to `free` by the region), now its taker's: the taker counts it.
         tag::sub(self.free, self.size);
-        Ok(self.region.at(index as usize * self.size))
+        Ok(self.region.at(idx(index) * self.size))
     }
 
     /// Gives the block at `at` back: onto the warm stack (`true`: the caller counts it there,
@@ -439,10 +439,11 @@ impl Class {
     #[inline]
     fn gather_in(&self, gathered: &tag::Gathered, free: Free, blocks: i32) -> i32 {
         let Some(slot) = self.slot else { return blocks };
-        let cell = match free {
-            Free::Warm => &gathered.warm[slot],
-            Free::Cold => &gathered.cold[slot],
+        let counts = match free {
+            Free::Warm => &gathered.warm,
+            Free::Cold => &gathered.cold,
         };
+        let Some(cell) = counts.get(slot) else { crate::sync::abort() };
         let now = cell.get() + blocks;
         if now.unsigned_abs() < self.gather {
             cell.set(now);
@@ -466,7 +467,7 @@ impl Class {
         if blocks == 0 {
             return;
         }
-        let bytes = i64::from(blocks) * self.size as i64;
+        let bytes = i64::from(blocks) * self.size.narrow_or_stop::<i64>();
         // A fold fits the class reservation. Never turn a credit into a debit
         // on a failed conversion.
         let Ok(magnitude) = usize::try_from(bytes.unsigned_abs()) else { crate::sync::abort() };
@@ -522,7 +523,7 @@ impl Class {
         let scratch = match self.scratch.get() {
             Some(scratch) => scratch,
             None => {
-                let bytes = TRIM_MOST * size_of::<u32>();
+                let bytes = TRIM_MOST * mem::size_of::<u32>();
                 let region = match Region::reserve(bytes, self.free)
                     .and_then(|region| region.ensure(bytes).map(|()| region))
                 {
@@ -564,7 +565,7 @@ impl Class {
             taken += popped;
             warm -= (popped * self.size).narrow_or_stop::<i64>();
         }
-        let (held, _) = held.split_at_mut(taken);
+        let Some(held) = held.get_mut(..taken) else { crate::sync::abort() };
         held.sort_unstable();
         let mut trimmed = Trimmed::default();
         // Cold blocks are packed to the front of `held` as each batch is flushed.
@@ -573,7 +574,7 @@ impl Class {
         let mut stays: Option<(u32, u32)> = None;
         let page = crate::os::page_size();
         let committed = self.region.committed();
-        let mut ranges: [core::ops::Range<usize>; PURGE_BATCH] = [const { 0..0 }; PURGE_BATCH];
+        let mut ranges: [core::ops::Range<usize>; PURGE_BATCH] = core::array::from_fn(|_| 0..0);
         let mut spans: [(u32, u32); PURGE_BATCH] = [(0, 0); PURGE_BATCH];
         let mut batch_len = 0usize;
 
@@ -604,8 +605,9 @@ impl Class {
                 return;
             }
             *batch_len = 0;
-            let (batch_ranges, _) = ranges.split_at(count);
-            let (batch_spans, _) = spans.split_at(count);
+            let Some((batch_ranges, batch_spans)) = ranges.get(..count).zip(spans.get(..count)) else {
+                crate::sync::abort()
+            };
             // SAFETY: every block of every run in `batch_ranges` came off the warm stack in
             // this trim, so it is this thread's alone and holds nothing anyone reads; it is
             // touched again only through a take off a stack, which `reuse`s a cold block first.
@@ -699,7 +701,7 @@ impl Class {
 
     /// Its counts now, the calling thread's gathered ones folded in by the caller.
     fn counters(&self) -> ClassCounters {
-        let bytes = |count: &AtomicI64| count.load(Ordering::Relaxed).max(0) as u64;
+        let bytes = |count: &AtomicI64| count.load(Ordering::Relaxed).max(0).unsigned_abs();
         ClassCounters {
             size: self.size as u64,
             carved: u64::from(self.carved.0.load(Ordering::Relaxed).min(self.max)) * self.size as u64,
@@ -845,7 +847,7 @@ fn class_of(bytes: usize, align: usize, tag: Tag) -> Result<usize, MemError> {
     let shift = usize::BITS - 1 - size.leading_zeros();
     let unit = 1usize << (shift - STEP_BITS);
     let step = crate::align::units_for(size, unit) - STEPS;
-    let mut index = (shift - MIN_SHIFT) as usize * STEPS + step;
+    let mut index = idx(shift - MIN_SHIFT) * STEPS + step;
     // A class of a size `align` does not divide: the next one that is aligned, at most the
     // next power of two (whose blocks are aligned to `size.next_power_of_two() >= align`).
     while class_align(index) < align {
@@ -1062,7 +1064,7 @@ unsafe impl core::alloc::Allocator for Kept {
         let Ok(class) = self.class(layout) else { crate::sync::abort() };
         // A resize caller still holds the old pointer until success. Once give can purge
         // or publish it, a panic (e.g. a stalled trim) must never unwind to that caller.
-        let retiring = mem::DropGuard::new((), |()| crate::sync::abort());
+        let retiring = crate::sync::DropGuard::new((), |()| crate::sync::abort());
         let warm = i32::from(class.give(ptr));
         let size = class.size();
         // The tag's freed bytes and the class's warm blocks, gathered in one thread-local
@@ -1077,7 +1079,7 @@ unsafe impl core::alloc::Allocator for Kept {
         if fold != 0 {
             class.fold(Free::Warm, fold, true);
         }
-        mem::DropGuard::dismiss(retiring);
+        crate::sync::DropGuard::dismiss(retiring);
     }
 
     unsafe fn grow(
@@ -1171,7 +1173,7 @@ impl Kept {
                 if fill == Fill::Zeroed && size > old.size() {
                     // SAFETY: both layouts select this live block. Its region pointer covers
                     // the full class, and the caller transferred exclusive access to the tail.
-                    unsafe { block.add(old.size()).write_bytes(0, size - old.size()) };
+                    unsafe { block.as_ptr().add(old.size()).write_bytes(0, size - old.size()) };
                 }
                 return Ok(NonNull::slice_from_raw_parts(block, size));
             }

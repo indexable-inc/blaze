@@ -9,6 +9,8 @@
 //!   (`perf_event_paranoid` above 2, a seccomp filter, no PMU in the VM) answers with an
 //!   [`Errno`], which the meter keeps as the counter's typed unavailability.
 
+use core::mem::{align_of, size_of, size_of_val};
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr,
@@ -39,7 +41,7 @@ pub fn getrusage(who: Who) -> Result<Rusage, Errno> {
     let mut usage = Rusage { user: [0; 2], system: [0; 2], max_rss_kb: 0, rest: [0; 13] };
     // SAFETY: the kernel writes one `struct rusage` (144 bytes of integers, any bytes valid)
     // into the live local given and keeps nothing.
-    raw::check(unsafe { raw::syscall2(nr::GETRUSAGE, who, core::ptr::from_mut(&mut usage) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::GETRUSAGE, who, core::ptr::addr_of_mut!(usage) as usize) })?;
     Ok(usage)
 }
 
@@ -60,7 +62,8 @@ struct PerfAttr {
     bp_addr: u64,
 }
 
-const _: () = assert!(size_of::<PerfAttr>() == 64);
+const PERF_ATTR_SIZE_VER0: u32 = 64;
+const _: () = assert!(size_of::<PerfAttr>() == PERF_ATTR_SIZE_VER0 as usize);
 
 /// `PERF_TYPE_HARDWARE`, and its `PERF_COUNT_HW_CPU_CYCLES` and `PERF_COUNT_HW_INSTRUCTIONS`.
 const HARDWARE: u32 = 0;
@@ -84,7 +87,7 @@ pub struct PerfCounters {
 fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
     let mut attr = PerfAttr {
         kind: HARDWARE,
-        size: size_of::<PerfAttr>() as u32,
+        size: PERF_ATTR_SIZE_VER0,
         config,
         sample_period: 0,
         sample_type: 0,
@@ -98,7 +101,7 @@ fn open_one(config: u64, group: Option<Fd>) -> Result<OwnedFd, Errno> {
     // SAFETY: the kernel can read all 64 bytes and write its expected size on
     // E2BIG. It retains no pointer and returns a fresh descriptor on success.
     owned(unsafe {
-        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::from_mut(&mut attr) as usize, 0, usize::MAX, group, FD_CLOEXEC)
+        raw::syscall5(nr::PERF_EVENT_OPEN, core::ptr::addr_of_mut!(attr) as usize, 0, usize::MAX, group, FD_CLOEXEC)
     })
 }
 
@@ -162,11 +165,13 @@ pub struct PerfEventAttr {
     pub reserved_2: u16,
 }
 
+const PERF_ATTR_SIZE_VER5: u32 = 112;
+
 impl PerfEventAttr {
     /// Every field 0 and `size` this struct's: the start of an attribute.
     pub const ZERO: PerfEventAttr = PerfEventAttr {
         kind: 0,
-        size: size_of::<PerfEventAttr>() as u32,
+        size: PERF_ATTR_SIZE_VER5,
         config: 0,
         sample_period_or_freq: 0,
         sample_type: 0,
@@ -189,27 +194,27 @@ impl PerfEventAttr {
 
 // linux/perf_event.h, PERF_ATTR_SIZE_VER5; the same on x86-64 and aarch64.
 const _: () = {
-    assert!(size_of::<PerfEventAttr>() == 112);
+    assert!(size_of::<PerfEventAttr>() == PERF_ATTR_SIZE_VER5 as usize);
     assert!(align_of::<PerfEventAttr>() == 8);
-    assert!(core::mem::offset_of!(PerfEventAttr, kind) == 0);
-    assert!(core::mem::offset_of!(PerfEventAttr, size) == 4);
-    assert!(core::mem::offset_of!(PerfEventAttr, config) == 8);
-    assert!(core::mem::offset_of!(PerfEventAttr, sample_period_or_freq) == 16);
-    assert!(core::mem::offset_of!(PerfEventAttr, sample_type) == 24);
-    assert!(core::mem::offset_of!(PerfEventAttr, read_format) == 32);
-    assert!(core::mem::offset_of!(PerfEventAttr, flags) == 40);
-    assert!(core::mem::offset_of!(PerfEventAttr, wakeup_events_or_watermark) == 48);
-    assert!(core::mem::offset_of!(PerfEventAttr, bp_type) == 52);
-    assert!(core::mem::offset_of!(PerfEventAttr, config1) == 56);
-    assert!(core::mem::offset_of!(PerfEventAttr, config2) == 64);
-    assert!(core::mem::offset_of!(PerfEventAttr, branch_sample_type) == 72);
-    assert!(core::mem::offset_of!(PerfEventAttr, sample_regs_user) == 80);
-    assert!(core::mem::offset_of!(PerfEventAttr, sample_stack_user) == 88);
-    assert!(core::mem::offset_of!(PerfEventAttr, clockid) == 92);
-    assert!(core::mem::offset_of!(PerfEventAttr, sample_regs_intr) == 96);
-    assert!(core::mem::offset_of!(PerfEventAttr, aux_watermark) == 104);
-    assert!(core::mem::offset_of!(PerfEventAttr, sample_max_stack) == 108);
-    assert!(core::mem::offset_of!(PerfEventAttr, reserved_2) == 110);
+    assert!(abi_offset!(PerfEventAttr, kind) == 0);
+    assert!(abi_offset!(PerfEventAttr, size) == 4);
+    assert!(abi_offset!(PerfEventAttr, config) == 8);
+    assert!(abi_offset!(PerfEventAttr, sample_period_or_freq) == 16);
+    assert!(abi_offset!(PerfEventAttr, sample_type) == 24);
+    assert!(abi_offset!(PerfEventAttr, read_format) == 32);
+    assert!(abi_offset!(PerfEventAttr, flags) == 40);
+    assert!(abi_offset!(PerfEventAttr, wakeup_events_or_watermark) == 48);
+    assert!(abi_offset!(PerfEventAttr, bp_type) == 52);
+    assert!(abi_offset!(PerfEventAttr, config1) == 56);
+    assert!(abi_offset!(PerfEventAttr, config2) == 64);
+    assert!(abi_offset!(PerfEventAttr, branch_sample_type) == 72);
+    assert!(abi_offset!(PerfEventAttr, sample_regs_user) == 80);
+    assert!(abi_offset!(PerfEventAttr, sample_stack_user) == 88);
+    assert!(abi_offset!(PerfEventAttr, clockid) == 92);
+    assert!(abi_offset!(PerfEventAttr, sample_regs_intr) == 96);
+    assert!(abi_offset!(PerfEventAttr, aux_watermark) == 104);
+    assert!(abi_offset!(PerfEventAttr, sample_max_stack) == 108);
+    assert!(abi_offset!(PerfEventAttr, reserved_2) == 110);
 };
 
 flag_set! {
@@ -288,14 +293,14 @@ pub fn perf_event_open(
 ) -> Result<OwnedFd, Errno> {
     let group = group.map_or(usize::MAX, arg);
     // The size is this struct's, whatever the caller wrote: the kernel reads no byte past it.
-    let mut attr = PerfEventAttr { size: size_of::<PerfEventAttr>() as u32, ..*attr };
+    let mut attr = PerfEventAttr { size: PERF_ATTR_SIZE_VER5, ..*attr };
     // SAFETY: the initialized local is readable for size bytes and writable
     // for size negotiation on E2BIG. The kernel checks probe names itself,
     // retains no user pointer and returns a fresh descriptor on success.
     owned(unsafe {
         raw::syscall5(
             nr::PERF_EVENT_OPEN,
-            core::ptr::from_mut(&mut attr) as usize,
+            core::ptr::addr_of_mut!(attr) as usize,
             pid as isize as usize,
             cpu as isize as usize,
             group,

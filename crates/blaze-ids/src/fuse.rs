@@ -14,6 +14,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_int::{Int, idx};
 use blaze_own::Vec as OwnVec;
 
 use crate::rng::{SplitMix64, mix};
@@ -105,7 +106,8 @@ impl<A: Allocator + Clone> Fuse8<A> {
         let mut keys = OwnVec::from_slice_in(keys, alloc.clone());
         keys.sort_unstable();
         keys.dedup();
-        let (segment_length, mut segments) = sizes(keys.len());
+        let (segment_length, mut segments) =
+            sizes(keys.len()).expect("filter size exceeds its u32 slot space");
         let mut seeds = SplitMix64::new(SEEDS);
         let mut failed: u32 = 0;
         loop {
@@ -118,7 +120,7 @@ impl<A: Allocator + Clone> Fuse8<A> {
                 // alloc: the filter's fingerprints, once per seed tried
                 fingerprints: OwnVec::from_elem_in(
                     0,
-                    usize::try_from(total_slots).expect("filter slot count must fit in usize"),
+                    idx(total_slots),
                     alloc.clone(),
                 ),
             };
@@ -128,7 +130,8 @@ impl<A: Allocator + Clone> Fuse8<A> {
             failed += 1;
             if failed == TRIES_PER_SIZE {
                 failed = 0;
-                segments = segments.checked_add(1).expect("filter segment count overflow");
+                // The count above fit two more segments of nonzero length.
+                segments += 1;
             }
         }
     }
@@ -150,7 +153,7 @@ impl<A: Allocator + Clone> Fuse8<A> {
         }
         let (first_slots, total_slots) =
             checked_slot_counts(segments, segment_length).ok_or(FuseError::SegmentCount)?;
-        if fingerprints.len() as u64 != u64::from(total_slots) {
+        if fingerprints.len() != idx(total_slots) {
             return Err(FuseError::FingerprintLength);
         }
         // alloc: the decoded filter owns its fingerprints, once per filter received
@@ -162,19 +165,11 @@ impl<A: Allocator + Clone> Fuse8<A> {
 impl<A: Allocator> Fuse8<A> {
     /// Its encoding, appended to `out`: [`HEADER`] bytes, then the fingerprints.
     pub fn encode_into(&self, out: &mut OwnVec<u8, impl Allocator>) {
-        let additional = HEADER.checked_add(self.fingerprints.len()).expect("filter encoding size overflow");
-        out.reserve(additional);
-        out.extend_from_slice(&self.header());
+        out.reserve(self.encoded_len());
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.segment_length.to_le_bytes());
+        out.extend_from_slice(&(self.first_slots / self.segment_length).to_le_bytes());
         out.extend_from_slice(&self.fingerprints);
-    }
-
-    /// The first [`HEADER`] bytes of its encoding: seed, segment length, segment count.
-    fn header(&self) -> [u8; HEADER] {
-        let mut header = [0; HEADER];
-        header[..8].copy_from_slice(&self.seed.to_le_bytes());
-        header[8..12].copy_from_slice(&self.segment_length.to_le_bytes());
-        header[12..].copy_from_slice(&(self.first_slots / self.segment_length).to_le_bytes());
-        header
     }
 
     /// Whether `key` may be in it: always when it was built of `key`.
@@ -194,6 +189,7 @@ impl<A: Allocator> Fuse8<A> {
 
     /// The bytes of its encoding.
     pub fn encoded_len(&self) -> usize {
+        // A byte slice is at most isize::MAX bytes, leaving room for HEADER.
         HEADER + self.fingerprints.len()
     }
 
@@ -201,15 +197,15 @@ impl<A: Allocator> Fuse8<A> {
     /// other two one and two segments on, moved within their segment by other bits of it.
     #[inline]
     fn slots(&self, hash: u64) -> [usize; 3] {
-        let first = ((u128::from(hash) * u128::from(self.first_slots)) >> 64) as u64;
-        let length = u64::from(self.segment_length);
+        let first = ((u128::from(hash) * u128::from(self.first_slots)) >> 64).truncate_to::<u32>();
+        let length = self.segment_length;
         let mask = length - 1;
         // The high product is below first_slots. XOR changes only the in-segment
         // offset, so all three indices fit the validated usize fingerprint length.
         [
-            first as usize,
-            ((first + length) ^ ((hash >> 18) & mask)) as usize,
-            ((first + 2 * length) ^ (hash & mask)) as usize,
+            idx(first),
+            idx((first + length) ^ ((hash >> 18).truncate_to::<u32>() & mask)),
+            idx((first + 2 * length) ^ (hash.truncate_to::<u32>() & mask)),
         ]
     }
 
@@ -295,7 +291,7 @@ impl<A: Allocator> Fuse8<A> {
 
 #[inline]
 fn fingerprint(hash: u64) -> u8 {
-    (hash ^ (hash >> 32)) as u8
+    (hash ^ (hash >> 32)).truncate_to::<u8>()
 }
 
 /// The peel stack uses u32 indices, including for the two trailing segments.
@@ -311,16 +307,18 @@ fn checked_slot_counts(segments: u32, segment_length: u32) -> Option<(u32, u32)>
 /// The segment length and count for `keys` keys, as the reference sizes a filter of three
 /// slots a key: segments longer as the filter grows, and a little more room than keys, more
 /// for a small filter, which peels less readily.
-fn sizes(keys: usize) -> (u32, u32) {
+fn sizes(keys: usize) -> Result<(u32, u32), core::num::TryFromIntError> {
     if keys <= 1 {
-        return (4, 1);
+        return Ok((4, 1));
     }
-    let size = keys as f64;
-    let length =
-        (1u32 << ((size.ln() / 3.33f64.ln() + 2.25).floor() as u32).min(18)).min(SEGMENT_MOST);
+    // More distinct keys than slots cannot peel. This bound also makes
+    // conversion to f64 exact and keeps the rounded room well within u64.
+    let size = f64::from(u32::try_from(keys)?);
+    let exponent = (size.ln() / 3.33f64.ln() + 2.25).floor().min(18.0);
+    let length = (1u32 << (exponent as u32)).min(SEGMENT_MOST);
     let factor = (0.875 + 0.25 * 1e6f64.ln() / size.ln()).max(1.125);
     let room = (size * factor).round() as u64;
     let width = u64::from(length);
     let segments = (room / width + u64::from(room % width != 0)).saturating_sub(2).max(1);
-    (length, u32::try_from(segments).expect("a filter of fewer than 2^31 keys"))
+    Ok((length, u32::try_from(segments)?))
 }

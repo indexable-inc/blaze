@@ -56,34 +56,51 @@ pub const WHV_ARM64_REG_SPSR_EL1: WHV_REGISTER_NAME = 0x0004_0014;
 pub const WHV_ARM64_REG_ELR_EL1: WHV_REGISTER_NAME = 0x0004_0015;
 
 /// Batched ARM64 register list read on every VM exit (31 GPRs + 8 EL0/EL1 control/trap regs).
-const READ_REG_NAMES: [WHV_REGISTER_NAME; 39] = {
-    let mut names = [WHV_ARM64_REG_X0; 39];
-    let mut i = 1;
-    while i < 29 {
-        names[i] = names[i - 1] + 1;
-        i += 1;
-    }
-    names[29] = WHV_ARM64_REG_FP;
-    names[30] = WHV_ARM64_REG_LR;
-    names[31] = WHV_ARM64_REG_PC;
-    names[32] = WHV_ARM64_REG_PSTATE;
-    names[33] = WHV_ARM64_REG_SP_EL0;
-    names[34] = WHV_ARM64_REG_TPIDR_EL0;
-    names[35] = WHV_ARM64_REG_ELR_EL1;
-    names[36] = WHV_ARM64_REG_SPSR_EL1;
-    names[37] = WHV_ARM64_REG_ESR_EL1;
-    names[38] = WHV_ARM64_REG_FAR_EL1;
-    names
-};
+const READ_REG_NAMES: [WHV_REGISTER_NAME; 39] = [
+    WHV_ARM64_REG_X0,
+    WHV_ARM64_REG_X0 + 1,
+    WHV_ARM64_REG_X0 + 2,
+    WHV_ARM64_REG_X0 + 3,
+    WHV_ARM64_REG_X0 + 4,
+    WHV_ARM64_REG_X0 + 5,
+    WHV_ARM64_REG_X0 + 6,
+    WHV_ARM64_REG_X0 + 7,
+    WHV_ARM64_REG_X0 + 8,
+    WHV_ARM64_REG_X0 + 9,
+    WHV_ARM64_REG_X0 + 10,
+    WHV_ARM64_REG_X0 + 11,
+    WHV_ARM64_REG_X0 + 12,
+    WHV_ARM64_REG_X0 + 13,
+    WHV_ARM64_REG_X0 + 14,
+    WHV_ARM64_REG_X0 + 15,
+    WHV_ARM64_REG_X0 + 16,
+    WHV_ARM64_REG_X0 + 17,
+    WHV_ARM64_REG_X0 + 18,
+    WHV_ARM64_REG_X0 + 19,
+    WHV_ARM64_REG_X0 + 20,
+    WHV_ARM64_REG_X0 + 21,
+    WHV_ARM64_REG_X0 + 22,
+    WHV_ARM64_REG_X0 + 23,
+    WHV_ARM64_REG_X0 + 24,
+    WHV_ARM64_REG_X0 + 25,
+    WHV_ARM64_REG_X0 + 26,
+    WHV_ARM64_REG_X0 + 27,
+    WHV_ARM64_REG_X0 + 28,
+    WHV_ARM64_REG_FP,
+    WHV_ARM64_REG_LR,
+    WHV_ARM64_REG_PC,
+    WHV_ARM64_REG_PSTATE,
+    WHV_ARM64_REG_SP_EL0,
+    WHV_ARM64_REG_TPIDR_EL0,
+    WHV_ARM64_REG_ELR_EL1,
+    WHV_ARM64_REG_SPSR_EL1,
+    WHV_ARM64_REG_ESR_EL1,
+    WHV_ARM64_REG_FAR_EL1,
+];
 
 /// The writable prefix excludes the two read-only trap registers.
 const WRITE_REG_NAMES: [WHV_REGISTER_NAME; 37] = {
-    let mut names = [WHV_ARM64_REG_X0; 37];
-    let mut i = 0;
-    while i < names.len() {
-        names[i] = READ_REG_NAMES[i];
-        i += 1;
-    }
+    let [names @ .., _, _] = READ_REG_NAMES;
     names
 };
 

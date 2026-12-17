@@ -18,13 +18,18 @@ use crate::radix;
 /// keys need the bytes compared. `intern` re-exports it as `intern::order_key`.
 #[inline]
 pub const fn order_key(bytes: &[u8]) -> u64 {
-    let mut key = [0u8; 8];
-    let mut i = 0;
-    while i < 8 && i < bytes.len() {
-        key[i] = bytes[i];
-        i += 1;
+    let mut remaining = bytes;
+    let mut key = 0u64;
+    let mut shift = 64;
+    while let [byte, rest @ ..] = remaining {
+        shift -= 8;
+        key |= (*byte as u64) << shift;
+        if shift == 0 {
+            break;
+        }
+        remaining = rest;
     }
-    u64::from_be_bytes(key)
+    key
 }
 
 /// Sorts `items` by the bytes of `name`, stably: the order of
@@ -49,17 +54,15 @@ fn sort_by_key_then<T>(items: &mut [T], key: impl Fn(&T) -> u64, cmp: impl Fn(&T
         return;
     }
     radix::sort_by_key(items, &key);
-    let mut start = 0;
-    while start < items.len() {
-        let run = key(&items[start]);
-        let mut end = start + 1;
-        while end < items.len() && key(&items[end]) == run {
-            end += 1;
+    let mut remaining = items;
+    while let Some((first, rest)) = remaining.split_first() {
+        let run = key(first);
+        let len = 1 + rest.iter().take_while(|item| key(*item) == run).count();
+        let (group, tail) = remaining.split_at_mut(len);
+        if len > 1 {
+            group.sort_by(&cmp);
         }
-        if end - start > 1 {
-            items[start..end].sort_by(&cmp);
-        }
-        start = end;
+        remaining = tail;
     }
 }
 

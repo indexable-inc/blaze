@@ -9,6 +9,8 @@
 //! ([`landlock_add_rule_path`], [`landlock_add_rule_port`]); then, in the process to confine,
 //! `prctl(NoNewPrivs)` and [`landlock_restrict_self`].
 
+use core::mem::{align_of, size_of};
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr, raw,
@@ -103,7 +105,7 @@ const _: () = {
     assert!(size_of::<RulesetAttr>() == 24);
     assert!(size_of::<PathBeneath>() == 12);
     assert!(align_of::<PathBeneath>() == 1);
-    assert!(core::mem::offset_of!(PathBeneath, parent_fd) == 8);
+    assert!(abi_offset!(PathBeneath, parent_fd) == 8);
     assert!(size_of::<NetPort>() == 16);
 };
 
@@ -136,7 +138,7 @@ pub fn landlock_create_ruleset(attr: &RulesetAttr) -> Result<OwnedFd, Errno> {
     // SAFETY: `attr` is a live `struct landlock_ruleset_attr` of the size passed, which the
     // kernel reads and does not keep.
     owned(unsafe {
-        raw::syscall3(nr::LANDLOCK_CREATE_RULESET, core::ptr::from_ref(attr) as usize, size_of::<RulesetAttr>(), 0)
+        raw::syscall3(nr::LANDLOCK_CREATE_RULESET, attr as *const _ as usize, size_of::<RulesetAttr>(), 0)
     })
 }
 
@@ -149,7 +151,7 @@ pub fn landlock_add_rule_path(ruleset: Fd, rule: &PathBeneath) -> Result<(), Err
     // SAFETY: `rule` is a live packed `struct landlock_path_beneath_attr` the kernel reads and
     // does not keep.
     raw::check(unsafe {
-        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_PATH_BENEATH, core::ptr::from_ref(rule) as usize, 0)
+        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_PATH_BENEATH, rule as *const _ as usize, 0)
     })
     .map(|_| ())
 }
@@ -162,7 +164,7 @@ pub fn landlock_add_rule_port(ruleset: Fd, rule: &NetPort) -> Result<(), Errno> 
     // SAFETY: `rule` is a live `struct landlock_net_port_attr` the kernel reads and does not
     // keep.
     raw::check(unsafe {
-        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_NET_PORT, core::ptr::from_ref(rule) as usize, 0)
+        raw::syscall4(nr::LANDLOCK_ADD_RULE, arg(ruleset), RULE_NET_PORT, rule as *const _ as usize, 0)
     })
     .map(|_| ())
 }

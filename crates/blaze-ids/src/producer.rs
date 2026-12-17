@@ -107,12 +107,12 @@ impl Row {
         const EDGES: [u16; Row::COUNT] = {
             let mut edges = [0u16; Row::COUNT];
             let mut i = 0;
+            // Stage-0 has no const get_mut. Both arrays have Row::COUNT elements.
             while i < Row::COUNT {
-                let deps = Row::ALL[i].direct_deps();
-                let mut j = 0;
-                while j < deps.len() {
-                    edges[i] |= 1u16 << deps[j].index();
-                    j += 1;
+                let mut deps = Row::ALL[i].direct_deps();
+                while let [dep, rest @ ..] = deps {
+                    edges[i] |= 1u16 << dep.index();
+                    deps = rest;
                 }
                 i += 1;
             }
@@ -160,11 +160,36 @@ const fn reachable_rows(root: Row, edges: &[u16; Row::COUNT]) -> u16 {
     let mut pending = 1u16 << root.index();
     let mut seen = 0u16;
     while pending != 0 {
+        // Only Row bits enter the worklist, so the low bit is below Row::COUNT.
+        // Stage-0 has no const slice::get.
         let i = pending.trailing_zeros() as usize;
         seen |= 1u16 << i;
         pending = (pending | edges[i]) & !seen;
     }
     seen
+}
+
+// Select either a shared or a mutable slot. The pattern checks the table width,
+// and exhaustiveness requires a slot for every producer, including Whole.
+macro_rules! row_slot {
+    ($table:expr, $row:expr) => {{
+        let [expander, lowering, body, names, code, whole, files, heads, units, scripts, lint, native] =
+            $table;
+        match $row {
+            Row::Expander => expander,
+            Row::Lowering => lowering,
+            Row::BodyChecker => body,
+            Row::Names => names,
+            Row::CodeBuilder => code,
+            Row::Whole => whole,
+            Row::FileItems => files,
+            Row::Heads => heads,
+            Row::Units => units,
+            Row::Scripts => scripts,
+            Row::Lint => lint,
+            Row::Native => native,
+        }
+    }};
 }
 
 /// A producer's marker: names its [`Row`]. Sealed: the rows are this file's.
@@ -280,20 +305,22 @@ impl SubsystemCodeIds {
     pub const fn with(mut self, row: Row, code_id: [u8; 32]) -> Self {
         let index = row.index();
         let bit = 1u16 << index;
-        if index == Row::Whole.index() || is_zero_digest(&code_id) {
+        // Every Row discriminant fits this table. Stage-0 const functions
+        // cannot take a mutable reference to the array for row_slot!.
+        self.entries[index] = if index == Row::Whole.index() || is_zero_digest(&code_id) {
             self.present_mask &= !bit;
-            self.entries[index] = [0u8; 32];
+            [0u8; 32]
         } else {
             self.present_mask |= bit;
-            self.entries[index] = code_id;
-        }
+            code_id
+        };
         self
     }
 
     /// The supplied identity for a single subsystem, independent of its dependencies.
     pub const fn get(&self, row: Row) -> Option<[u8; 32]> {
         if self.present_mask & (1u16 << row.index()) != 0 {
-            Some(self.entries[row.index()])
+            Some(*row_slot!(&self.entries, row))
         } else {
             None
         }
@@ -301,13 +328,12 @@ impl SubsystemCodeIds {
 
     /// Validate the entire set before hashing anything, including in const contexts.
     pub const fn validate(&self) -> Result<(), MissingSubsystem> {
-        let mut i = 0;
-        while i < Row::SUBSYSTEMS.len() {
-            let row = Row::SUBSYSTEMS[i];
+        let mut rows: &[Row] = &Row::SUBSYSTEMS;
+        while let [row, rest @ ..] = rows {
             if self.present_mask & (1u16 << row.index()) == 0 {
-                return Err(MissingSubsystem(row));
+                return Err(MissingSubsystem(*row));
             }
-            i += 1;
+            rows = rest;
         }
         Ok(())
     }
@@ -318,12 +344,12 @@ impl SubsystemCodeIds {
 pub struct MissingSubsystem(pub Row);
 
 const fn is_zero_digest(digest: &[u8; 32]) -> bool {
-    let mut i = 0;
-    while i < 32 {
-        if digest[i] != 0 {
+    let mut bytes: &[u8] = digest;
+    while let [byte, rest @ ..] = bytes {
+        if *byte != 0 {
             return false;
         }
-        i += 1;
+        bytes = rest;
     }
     true
 }
@@ -354,13 +380,13 @@ impl Producers {
             if row == Row::Whole {
                 return row_digest(BUILD_DOMAIN, row, build_id);
             }
-            let mut mask = row.transitive_closure_mask();
+            let mask = row.transitive_closure_mask();
             let mut hasher = Hasher::new(SUBSYSTEM_CODE_DOMAIN);
             hasher.part(row.name().as_bytes()).part(cfg_digest);
-            while mask != 0 {
-                let i = mask.trailing_zeros() as usize;
-                hasher.part(Row::ALL[i].name().as_bytes()).part(&code_ids.entries[i]);
-                mask &= mask - 1;
+            for (dep, id) in Row::ALL.into_iter().zip(&code_ids.entries) {
+                if mask & (1u16 << dep.index()) != 0 {
+                    hasher.part(dep.name().as_bytes()).part(id);
+                }
             }
             hasher.finish()
         });
@@ -374,7 +400,7 @@ impl Producers {
     pub fn of_code(build_id: &[u8], entries: &[(Row, [u8; 32])]) -> Producers {
         let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
         for &(row, code_id) in entries {
-            rows[row.index()] = row_digest(CODE_DOMAIN, row, &code_id);
+            *row_slot!(&mut rows, row) = row_digest(CODE_DOMAIN, row, &code_id);
         }
         Producers { rows }
     }
@@ -388,19 +414,19 @@ impl Producers {
     /// This table with `row` alone made from `seed`: the causal test's one moved producer.
     pub fn planted_for_tests(self, row: Row, seed: &[u8]) -> Producers {
         let mut rows = self.rows;
-        rows[row.index()] = row_digest(TEST_DOMAIN, row, seed);
+        *row_slot!(&mut rows, row) = row_digest(TEST_DOMAIN, row, seed);
         Producers { rows }
     }
 
     /// Producer `P`'s id.
     pub fn get<P: Producer>(&self) -> ProducerId<P> {
-        ProducerId { id: self.rows[P::ROW.index()], of: PhantomData }
+        ProducerId { id: *self.row(P::ROW), of: PhantomData }
     }
 
     /// The id of `row`, untyped: for a table that maps another key space onto rows (the drive's
     /// kinds), never for a key of one producer (take [`Producers::get`] there).
     pub fn row(&self, row: Row) -> &ContentId {
-        &self.rows[row.index()]
+        row_slot!(&self.rows, row)
     }
 
     /// The whole table as one digest, rows in order: for a key that every producer's change

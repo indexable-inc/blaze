@@ -13,6 +13,7 @@
 //! aarch64 and x86-64, Linux and macOS (AAPCS64 and System V x86-64 records: the caller's
 //! frame pointer, then the return address). One checked record per frame, no allocation.
 
+use core::mem::size_of;
 use crate::posix::thread::StackRange;
 use crate::sample::{SamplePlant, Stack, Stop, walk_with_records};
 
@@ -31,7 +32,7 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]
     {
         use crate::linux::{IoSliceMut, getpid, task::{RemoteSlice, process_vm_readv}};
-        let remote = RemoteSlice { base: at as usize, len: bytes.len() };
+        let remote = RemoteSlice { base: usize::from_ne_bytes(at.to_ne_bytes()), len: bytes.len() };
         match process_vm_readv(getpid(), &mut [IoSliceMut::new(&mut bytes)], &[remote]) {
             Ok(16) => {}
             Err(crate::Errno::Perm | crate::Errno::NoSys) => {
@@ -71,8 +72,8 @@ pub(crate) fn read_frame(stack: Stack, at: u64) -> Option<(u64, u64)> {
             return None;
         }
     }
-    let record = u128::from_le_bytes(bytes);
-    Some((record as u64, (record >> 64) as u64))
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    Some((u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p])))
 }
 
 /// What a [`capture`] took: `into[..depth]` are return addresses, nearest caller first, and
@@ -146,7 +147,7 @@ pub fn capture(stack: StackRange, into: &mut [usize]) -> Captured {
     let room = into.len();
     let (depth, stop) = walk_with_records(fp, bounds, |at| read_frame(bounds, at), SamplePlant::None, room, |at, ret| {
         if let Some(slot) = into.get_mut(at) {
-            *slot = ret as usize;
+            *slot = usize::from_ne_bytes(ret.to_ne_bytes());
         }
     });
     Captured { depth, stop }

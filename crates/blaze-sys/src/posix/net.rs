@@ -22,6 +22,7 @@
 pub mod c;
 
 use core::ffi::{c_char, c_int, c_uint};
+use core::mem::{align_of, size_of};
 use core::ptr;
 
 use super::io::IoSliceMut;
@@ -373,7 +374,7 @@ const fn cmsg_align(len: usize) -> Option<usize> {
 
 /// Both ABIs already pad the header to the control message alignment.
 const CMSG_HEADER: usize = size_of::<cmsghdr>();
-const _: () = assert!(CMSG_HEADER % CMSG_ALIGNMENT == 0);
+const _: () = assert!(CMSG_HEADER <= c_uint::MAX as usize && CMSG_HEADER % CMSG_ALIGNMENT == 0);
 
 /// `CMSG_LEN(len)`: a control message's `cmsg_len` for `len` bytes of data.
 /// replaces libc::CMSG_LEN
@@ -451,7 +452,7 @@ pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     }
     let current = base.wrapping_add(offset).cast::<cmsghdr>();
     // SAFETY: a whole header fits above and its length is initialized by contract.
-    let len = unsafe { (&raw const (*current).cmsg_len).read_unaligned() } as usize;
+    let len = unsafe { ptr::addr_of!((*current).cmsg_len).read_unaligned() } as usize;
     if len < size_of::<cmsghdr>() {
         return ptr::null_mut();
     }
@@ -464,7 +465,7 @@ pub unsafe fn CMSG_NXTHDR(mhdr: &msghdr, cmsg: *const cmsghdr) -> *mut cmsghdr {
     }
     let next_header = current.cast::<u8>().wrapping_add(step).cast::<cmsghdr>();
     // SAFETY: the next header fits and its length is initialized even during construction.
-    let next_len = unsafe { (&raw const (*next_header).cmsg_len).read_unaligned() } as usize;
+    let next_len = unsafe { ptr::addr_of!((*next_header).cmsg_len).read_unaligned() } as usize;
     // A final control message need not include trailing alignment padding.
     if next_len <= available { next_header } else { ptr::null_mut() }
 }
@@ -797,8 +798,8 @@ pub struct ucred {
 #[cfg(target_os = "linux")]
 const _: () = {
     assert!(size_of::<ucred>() == 12 && align_of::<ucred>() == 4);
-    assert!(core::mem::offset_of!(ucred, uid) == 4);
-    assert!(core::mem::offset_of!(ucred, gid) == 8);
+    assert!(abi_offset!(ucred, uid) == 4);
+    assert!(abi_offset!(ucred, gid) == 8);
 };
 
 /// `send`'s and `recv`'s flags: Linux's typed set.
@@ -867,47 +868,48 @@ pub const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 // Layouts, checked at compile time.
 // ---------------------------------------------------------------------------------------------
 
+const SUN_PATH_OFFSET: usize = abi_offset!(sockaddr_un, sun_path);
+
 // Linux, aarch64 and x86-64 alike (LP64): netinet/in.h, sys/socket.h, sys/un.h,
 // bits/socket.h (glibc; musl's 64-bit layouts are the same sizes and offsets).
 #[cfg(target_os = "linux")]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<in_addr>() == 4 && align_of::<in_addr>() == 4);
     assert!(size_of::<in6_addr>() == 16 && align_of::<in6_addr>() == 4);
     assert!(size_of::<sockaddr>() == 16 && align_of::<sockaddr>() == 2);
     assert!(size_of::<sockaddr_storage>() == 128 && align_of::<sockaddr_storage>() == 8);
-    assert!(offset_of!(sockaddr_storage, ss_family) == 0);
+    assert!(abi_offset!(sockaddr_storage, ss_family) == 0);
     assert!(size_of::<sockaddr_in>() == 16 && align_of::<sockaddr_in>() == 4);
-    assert!(offset_of!(sockaddr_in, sin_family) == 0);
-    assert!(offset_of!(sockaddr_in, sin_port) == 2);
-    assert!(offset_of!(sockaddr_in, sin_addr) == 4);
+    assert!(abi_offset!(sockaddr_in, sin_family) == 0);
+    assert!(abi_offset!(sockaddr_in, sin_port) == 2);
+    assert!(abi_offset!(sockaddr_in, sin_addr) == 4);
     assert!(size_of::<sockaddr_in6>() == 28 && align_of::<sockaddr_in6>() == 4);
-    assert!(offset_of!(sockaddr_in6, sin6_family) == 0);
-    assert!(offset_of!(sockaddr_in6, sin6_port) == 2);
-    assert!(offset_of!(sockaddr_in6, sin6_flowinfo) == 4);
-    assert!(offset_of!(sockaddr_in6, sin6_addr) == 8);
-    assert!(offset_of!(sockaddr_in6, sin6_scope_id) == 24);
+    assert!(abi_offset!(sockaddr_in6, sin6_family) == 0);
+    assert!(abi_offset!(sockaddr_in6, sin6_port) == 2);
+    assert!(abi_offset!(sockaddr_in6, sin6_flowinfo) == 4);
+    assert!(abi_offset!(sockaddr_in6, sin6_addr) == 8);
+    assert!(abi_offset!(sockaddr_in6, sin6_scope_id) == 24);
     assert!(size_of::<sockaddr_un>() == 110 && align_of::<sockaddr_un>() == 2);
-    assert!(offset_of!(sockaddr_un, sun_path) == 2);
+    assert!(SUN_PATH_OFFSET == 2);
     assert!(size_of::<in_pktinfo>() == 12 && align_of::<in_pktinfo>() == 4);
-    assert!(offset_of!(in_pktinfo, ipi_spec_dst) == 4);
-    assert!(offset_of!(in_pktinfo, ipi_addr) == 8);
+    assert!(abi_offset!(in_pktinfo, ipi_spec_dst) == 4);
+    assert!(abi_offset!(in_pktinfo, ipi_addr) == 8);
     assert!(size_of::<in6_pktinfo>() == 20 && align_of::<in6_pktinfo>() == 4);
-    assert!(offset_of!(in6_pktinfo, ipi6_ifindex) == 16);
+    assert!(abi_offset!(in6_pktinfo, ipi6_ifindex) == 16);
     assert!(size_of::<linger>() == 8 && align_of::<linger>() == 4);
-    assert!(offset_of!(linger, l_linger) == 4);
+    assert!(abi_offset!(linger, l_linger) == 4);
     assert!(size_of::<msghdr>() == 56 && align_of::<msghdr>() == 8);
-    assert!(offset_of!(msghdr, msg_namelen) == 8);
-    assert!(offset_of!(msghdr, msg_iov) == 16);
-    assert!(offset_of!(msghdr, msg_iovlen) == 24);
-    assert!(offset_of!(msghdr, msg_control) == 32);
-    assert!(offset_of!(msghdr, msg_controllen) == 40);
-    assert!(offset_of!(msghdr, msg_flags) == 48);
+    assert!(abi_offset!(msghdr, msg_namelen) == 8);
+    assert!(abi_offset!(msghdr, msg_iov) == 16);
+    assert!(abi_offset!(msghdr, msg_iovlen) == 24);
+    assert!(abi_offset!(msghdr, msg_control) == 32);
+    assert!(abi_offset!(msghdr, msg_controllen) == 40);
+    assert!(abi_offset!(msghdr, msg_flags) == 48);
     assert!(size_of::<mmsghdr>() == 64 && align_of::<mmsghdr>() == 8);
-    assert!(offset_of!(mmsghdr, msg_len) == 56);
+    assert!(abi_offset!(mmsghdr, msg_len) == 56);
     assert!(size_of::<cmsghdr>() == 16 && align_of::<cmsghdr>() == 8);
-    assert!(offset_of!(cmsghdr, cmsg_level) == 8);
-    assert!(offset_of!(cmsghdr, cmsg_type) == 12);
+    assert!(abi_offset!(cmsghdr, cmsg_level) == 8);
+    assert!(abi_offset!(cmsghdr, cmsg_type) == 12);
     assert!(CMSG_HEADER == 16);
 };
 
@@ -915,43 +917,42 @@ const _: () = {
 // length byte before a one-byte family).
 #[cfg(target_os = "macos")]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<in_addr>() == 4 && align_of::<in_addr>() == 4);
     assert!(size_of::<in6_addr>() == 16 && align_of::<in6_addr>() == 4);
     assert!(size_of::<sockaddr>() == 16 && align_of::<sockaddr>() == 1);
     assert!(size_of::<sockaddr_storage>() == 128 && align_of::<sockaddr_storage>() == 8);
-    assert!(offset_of!(sockaddr_storage, ss_len) == 0);
-    assert!(offset_of!(sockaddr_storage, ss_family) == 1);
+    assert!(abi_offset!(sockaddr_storage, ss_len) == 0);
+    assert!(abi_offset!(sockaddr_storage, ss_family) == 1);
     assert!(size_of::<sockaddr_in>() == 16 && align_of::<sockaddr_in>() == 4);
-    assert!(offset_of!(sockaddr_in, sin_family) == 1);
-    assert!(offset_of!(sockaddr_in, sin_port) == 2);
-    assert!(offset_of!(sockaddr_in, sin_addr) == 4);
+    assert!(abi_offset!(sockaddr_in, sin_family) == 1);
+    assert!(abi_offset!(sockaddr_in, sin_port) == 2);
+    assert!(abi_offset!(sockaddr_in, sin_addr) == 4);
     assert!(size_of::<sockaddr_in6>() == 28 && align_of::<sockaddr_in6>() == 4);
-    assert!(offset_of!(sockaddr_in6, sin6_family) == 1);
-    assert!(offset_of!(sockaddr_in6, sin6_port) == 2);
-    assert!(offset_of!(sockaddr_in6, sin6_flowinfo) == 4);
-    assert!(offset_of!(sockaddr_in6, sin6_addr) == 8);
-    assert!(offset_of!(sockaddr_in6, sin6_scope_id) == 24);
+    assert!(abi_offset!(sockaddr_in6, sin6_family) == 1);
+    assert!(abi_offset!(sockaddr_in6, sin6_port) == 2);
+    assert!(abi_offset!(sockaddr_in6, sin6_flowinfo) == 4);
+    assert!(abi_offset!(sockaddr_in6, sin6_addr) == 8);
+    assert!(abi_offset!(sockaddr_in6, sin6_scope_id) == 24);
     assert!(size_of::<sockaddr_un>() == 106 && align_of::<sockaddr_un>() == 1);
-    assert!(offset_of!(sockaddr_un, sun_family) == 1);
-    assert!(offset_of!(sockaddr_un, sun_path) == 2);
+    assert!(abi_offset!(sockaddr_un, sun_family) == 1);
+    assert!(SUN_PATH_OFFSET == 2);
     assert!(size_of::<in_pktinfo>() == 12 && align_of::<in_pktinfo>() == 4);
-    assert!(offset_of!(in_pktinfo, ipi_spec_dst) == 4);
-    assert!(offset_of!(in_pktinfo, ipi_addr) == 8);
+    assert!(abi_offset!(in_pktinfo, ipi_spec_dst) == 4);
+    assert!(abi_offset!(in_pktinfo, ipi_addr) == 8);
     assert!(size_of::<in6_pktinfo>() == 20 && align_of::<in6_pktinfo>() == 4);
-    assert!(offset_of!(in6_pktinfo, ipi6_ifindex) == 16);
+    assert!(abi_offset!(in6_pktinfo, ipi6_ifindex) == 16);
     assert!(size_of::<linger>() == 8 && align_of::<linger>() == 4);
-    assert!(offset_of!(linger, l_linger) == 4);
+    assert!(abi_offset!(linger, l_linger) == 4);
     assert!(size_of::<msghdr>() == 48 && align_of::<msghdr>() == 8);
-    assert!(offset_of!(msghdr, msg_namelen) == 8);
-    assert!(offset_of!(msghdr, msg_iov) == 16);
-    assert!(offset_of!(msghdr, msg_iovlen) == 24);
-    assert!(offset_of!(msghdr, msg_control) == 32);
-    assert!(offset_of!(msghdr, msg_controllen) == 40);
-    assert!(offset_of!(msghdr, msg_flags) == 44);
+    assert!(abi_offset!(msghdr, msg_namelen) == 8);
+    assert!(abi_offset!(msghdr, msg_iov) == 16);
+    assert!(abi_offset!(msghdr, msg_iovlen) == 24);
+    assert!(abi_offset!(msghdr, msg_control) == 32);
+    assert!(abi_offset!(msghdr, msg_controllen) == 40);
+    assert!(abi_offset!(msghdr, msg_flags) == 44);
     assert!(size_of::<cmsghdr>() == 12 && align_of::<cmsghdr>() == 4);
-    assert!(offset_of!(cmsghdr, cmsg_level) == 4);
-    assert!(offset_of!(cmsghdr, cmsg_type) == 8);
+    assert!(abi_offset!(cmsghdr, cmsg_level) == 4);
+    assert!(abi_offset!(cmsghdr, cmsg_type) == 8);
     assert!(CMSG_HEADER == 12);
 };
 
@@ -995,7 +996,7 @@ pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> Result<Fd, Errno> 
             5 => SockKind::SeqPacket,
             _ => return Err(Errno::Inval),
         };
-        let flags = SockFlags::from_bits((kind & !TYPE_MASK) as u32);
+        let flags = SockFlags::from_bits(u32::from_ne_bytes((kind & !TYPE_MASK).to_ne_bytes()));
         if !SockFlags::NONBLOCK.with(SockFlags::CLOSE_ON_EXEC).contains(flags) {
             return Err(Errno::Inval);
         }
@@ -1039,14 +1040,14 @@ pub fn socketpair(domain: c_int, kind: c_int, protocol: c_int) -> Result<[Fd; 2]
 fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::SockAddr, Errno> {
     use crate::linux::SockAddr;
     let len = within_storage(len)? as usize;
-    match at.ss_family as c_int {
+    match c_int::from(at.ss_family) {
         AF_INET => {
             if len < size_of::<sockaddr_in>() {
                 return Err(Errno::Inval);
             }
             // SAFETY: a `sockaddr_storage` is larger and more aligned than a `sockaddr_in`,
             // and every bit pattern of its plain integer fields is one.
-            let v4 = unsafe { &*ptr::from_ref(at).cast::<sockaddr_in>() };
+            let v4 = unsafe { &*(at as *const sockaddr_storage).cast::<sockaddr_in>() };
             Ok(SockAddr::v4(v4.sin_addr.s_addr.to_ne_bytes(), u16::from_be(v4.sin_port)))
         }
         AF_INET6 => {
@@ -1055,7 +1056,7 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
             }
             // SAFETY: storage has 128 initialized bytes aligned to 8. IPv6 needs
             // 28 aligned to 4 and consists entirely of integers and byte arrays.
-            let v6 = unsafe { &*ptr::from_ref(at).cast::<sockaddr_in6>() };
+            let v6 = unsafe { &*(at as *const sockaddr_storage).cast::<sockaddr_in6>() };
             if v6.sin6_flowinfo != 0 {
                 return Err(Errno::Inval);
             }
@@ -1063,7 +1064,7 @@ fn linux_addr(at: &sockaddr_storage, len: socklen_t) -> Result<crate::linux::Soc
         }
         AF_UNIX => {
             // Linux's sun_path starts directly after ss_family, in storage's byte array.
-            let given = len.saturating_sub(core::mem::offset_of!(sockaddr_un, sun_path));
+            let given = len.saturating_sub(SUN_PATH_OFFSET);
             let mut path = [0u8; 108];
             // The path ends at its NUL or at the length given, whichever is first.
             let mut end = 0usize;
@@ -1100,7 +1101,7 @@ pub fn bind(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), Err
         let len = within_storage(len)?;
         // SAFETY: `at` is a live `sockaddr_storage` of which the call reads `len` bytes, at
         // most all of it, and keeps nothing.
-        said(unsafe { c::bind(socket.raw(), ptr::from_ref(at).cast(), len) }).map(|_| ())
+        said(unsafe { c::bind(socket.raw(), (at as *const sockaddr_storage).cast(), len) }).map(|_| ())
     }
 }
 
@@ -1120,7 +1121,7 @@ pub fn connect(socket: Fd, at: &sockaddr_storage, len: socklen_t) -> Result<(), 
     {
         let len = within_storage(len)?;
         // SAFETY: the checked length fits the initialized storage borrowed until connect returns.
-        said(unsafe { c::connect(socket.raw(), ptr::from_ref(at).cast(), len) }).map(|_| ())
+        said(unsafe { c::connect(socket.raw(), (at as *const sockaddr_storage).cast(), len) }).map(|_| ())
     }
 }
 
@@ -1146,8 +1147,8 @@ fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
         }
         i = i.wrapping_add(1);
     }
-    un.sun_family = AF_UNIX as sa_family_t;
-    let addr_len = core::mem::offset_of!(sockaddr_un, sun_path).wrapping_add(path.len()).wrapping_add(1);
+    un.sun_family = sa_family_t::try_from(AF_UNIX).map_err(|_| Errno::AfNoSupport)?;
+    let addr_len = SUN_PATH_OFFSET.wrapping_add(path.len()).wrapping_add(1);
     #[cfg(target_os = "macos")]
     {
         un.sun_len = match u8::try_from(addr_len) {
@@ -1159,7 +1160,7 @@ fn unix_sockaddr(path: &[u8]) -> Result<(sockaddr_storage, socklen_t), Errno> {
     // SAFETY: distinct locals, no padding in sockaddr_un, and the 128-byte destination
     // accepts all bit patterns. The byte copy requires alignment one.
     unsafe {
-        ptr::copy_nonoverlapping(ptr::from_ref(&un).cast::<u8>(), ptr::from_mut(&mut storage).cast::<u8>(), size_of::<sockaddr_un>());
+        ptr::copy_nonoverlapping(ptr::addr_of!(un).cast::<u8>(), ptr::addr_of_mut!(storage).cast::<u8>(), size_of::<sockaddr_un>());
     }
     let socklen = match socklen_t::try_from(addr_len) {
         Ok(len) => len,
@@ -1261,18 +1262,19 @@ pub fn listen(socket: Fd, backlog: c_int) -> Result<(), Errno> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, socklen_t), Errno> {
+    let capacity = socklen_t::try_from(size_of::<sockaddr_storage>()).map_err(|_| Errno::Overflow)?;
     #[cfg(target_os = "linux")]
     let (at, len) = crate::linux::sock::getsockname(socket)?;
     #[cfg(target_os = "macos")]
     let (at, len) = {
         let mut at = sockaddr_storage::ZERO;
-        let mut len = size_of::<sockaddr_storage>() as socklen_t;
+        let mut len = capacity;
         // SAFETY: `at` is a live `sockaddr_storage` and `len` its size; the call writes at
         // most that many bytes and the length, and keeps nothing.
-        said(unsafe { c::getsockname(socket.raw(), ptr::from_mut(&mut at).cast(), &raw mut len) })?;
+        said(unsafe { c::getsockname(socket.raw(), ptr::addr_of_mut!(at).cast(), ptr::addr_of_mut!(len)) })?;
         (at, len)
     };
-    Ok((at, len.min(size_of::<sockaddr_storage>() as socklen_t)))
+    Ok((at, len.min(capacity)))
 }
 
 /// `send`: `bytes` sent on the socket: how many, which may be fewer than all. On Linux,
@@ -1292,9 +1294,10 @@ pub fn send(socket: Fd, bytes: &[u8], flags: MsgFlags) -> Result<usize, Errno> {
     }
     #[cfg(target_os = "macos")]
     {
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: `bytes` is live for the call, which reads at most its length and keeps
         // nothing.
-        counted(unsafe { c::send(socket.raw(), bytes.as_ptr().cast(), bytes.len(), flags.bits() as c_int) })
+        counted(unsafe { c::send(socket.raw(), bytes.as_ptr().cast(), bytes.len(), flags) })
     }
 }
 
@@ -1310,9 +1313,10 @@ pub fn recv(socket: Fd, into: &mut [u8], flags: MsgFlags) -> Result<usize, Errno
     }
     #[cfg(target_os = "macos")]
     {
+        let flags = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: `into` is held exclusively for the call, which writes at most its length
         // and keeps nothing.
-        counted(unsafe { c::recv(socket.raw(), into.as_mut_ptr().cast(), into.len(), flags.bits() as c_int) })
+        counted(unsafe { c::recv(socket.raw(), into.as_mut_ptr().cast(), into.len(), flags) })
     }
 }
 
@@ -1398,7 +1402,7 @@ unsafe fn get_raw(socket: Fd, level: c_int, name: c_int, into: *mut u8, len: usi
     {
         // SAFETY: got is a separate writable count for the caller's exclusive output.
         // The option uses only this extent and retains neither pointer.
-        said(unsafe { c::getsockopt(socket.raw(), level, name, into.cast(), &raw mut got) })?;
+        said(unsafe { c::getsockopt(socket.raw(), level, name, into.cast(), ptr::addr_of_mut!(got)) })?;
     }
     if got as usize > len { Err(Errno::Inval) } else { Ok(got as usize) }
 }
@@ -1513,7 +1517,7 @@ pub fn peer_pid(socket: Fd) -> Result<pid_t, Errno> {
 // SAFETY: the caller establishes the inline ABI and initialization of the representation.
 pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, value: &T) -> Result<(), Errno> {
     // SAFETY: the shared borrow covers the caller-certified readable representation.
-    unsafe { set_raw(socket, level, name, ptr::from_ref(value).cast(), size_of::<T>()) }
+    unsafe { set_raw(socket, level, name, (value as *const T).cast(), size_of::<T>()) }
 }
 
 /// `getsockopt` of a value of the option's own C type. [`Errno::Inval`] when the system
@@ -1530,7 +1534,7 @@ pub unsafe fn setsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, v
 // SAFETY: the caller establishes the option's byte ABI and validity of partial writes.
 pub unsafe fn getsockopt_value<T: Copy>(socket: Fd, level: c_int, name: c_int, into: &mut T) -> Result<(), Errno> {
     // SAFETY: the exclusive borrow covers the caller-certified output representation.
-    let got = unsafe { get_raw(socket, level, name, ptr::from_mut(into).cast(), size_of::<T>()) }?;
+    let got = unsafe { get_raw(socket, level, name, (into as *mut T).cast(), size_of::<T>()) }?;
     if got != size_of::<T>() {
         return Err(Errno::Inval);
     }
@@ -1558,7 +1562,7 @@ pub fn peer_cred(socket: Fd) -> Result<ucred, Errno> {
 pub fn peer_ids(socket: Fd) -> Result<(super::types::uid_t, super::types::gid_t), Errno> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: `uid` and `gid` are live and writable for the call, which keeps nothing.
-    said(unsafe { c::getpeereid(socket.raw(), &raw mut uid, &raw mut gid) })?;
+    said(unsafe { c::getpeereid(socket.raw(), ptr::addr_of_mut!(uid), ptr::addr_of_mut!(gid)) })?;
     Ok((uid, gid))
 }
 
@@ -1608,7 +1612,7 @@ pub unsafe fn sendmsg(socket: Fd, message: &msghdr, flags: MsgFlags) -> Result<u
     #[cfg(target_os = "macos")]
     {
         // SAFETY: Darwin reads the borrowed header and caller-backed buffers synchronously.
-        counted(unsafe { c::sendmsg(socket.raw(), ptr::from_ref(message), flags.bits() as c_int) })
+        counted(unsafe { c::sendmsg(socket.raw(), message, c_int::from_ne_bytes(flags.bits().to_ne_bytes())) })
     }
 }
 
@@ -1636,7 +1640,7 @@ pub unsafe fn recvmsg(socket: Fd, message: &mut msghdr, flags: MsgFlags) -> Resu
     #[cfg(target_os = "macos")]
     {
         // SAFETY: Darwin writes to the exclusive header and caller-validated disjoint buffers.
-        counted(unsafe { c::recvmsg(socket.raw(), ptr::from_mut(message), flags.bits() as c_int) })
+        counted(unsafe { c::recvmsg(socket.raw(), message, c_int::from_ne_bytes(flags.bits().to_ne_bytes())) })
     }
 }
 

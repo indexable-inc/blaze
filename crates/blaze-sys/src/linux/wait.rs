@@ -2,6 +2,7 @@
 //! makes each of its calls with. Nothing here loops or recomputes a time: `wait::until` does,
 //! from the wait's clock, before each call (rules deadline-waits, bounded-progress).
 
+use core::mem::size_of;
 use core::sync::atomic::AtomicU32;
 
 use super::{nr, raw};
@@ -30,7 +31,7 @@ pub fn futex_wait_bitset(
     at: Option<Timespec>,
     bitset: u32,
 ) -> Result<(), Errno> {
-    let at = at.as_ref().map_or(0, |it| core::ptr::from_ref(it) as usize);
+    let at = at.as_ref().map_or(0, |it| it as *const _ as usize);
     // SAFETY: `word` is a live `u32` of this process the kernel only reads; the timespec
     // (null for no limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
@@ -84,7 +85,7 @@ const FUTEX_WAKE_SHARED: usize = 1;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn futex_wait_shared(word: &AtomicU32, expected: u32, left: Option<Timespec>) -> Result<(), Errno> {
-    let left = left.as_ref().map_or(0, |it| core::ptr::from_ref(it) as usize);
+    let left = left.as_ref().map_or(0, |it| it as *const _ as usize);
     // SAFETY: `word` is a live, aligned `u32` the kernel only reads; the timespec (null for no
     // limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
@@ -111,7 +112,7 @@ pub fn futex_wait_bitset_shared(
     at: Option<Timespec>,
     bitset: u32,
 ) -> Result<(), Errno> {
-    let at = at.as_ref().map_or(0, |it| core::ptr::from_ref(it) as usize);
+    let at = at.as_ref().map_or(0, |it| it as *const _ as usize);
     // SAFETY: `word` is a live, aligned `u32` the kernel only reads; the timespec (null for no
     // limit) is a live local it reads; it keeps no pointer after the call.
     raw::check(unsafe {
@@ -223,9 +224,9 @@ pub fn ppoll(fds: &mut [PollFd], left: Option<Timespec>, mask: Option<SigSet>) -
     let count = u32::try_from(fds.len()).map_err(|_| Errno::Inval)?;
     // The kernel writes what was left into the timespec: a copy, so the caller's is its own.
     let mut left = left;
-    let ts = left.as_mut().map_or(0, |it| core::ptr::from_mut(it) as usize);
+    let ts = left.as_mut().map_or(0, |it| it as *mut _ as usize);
     let (set, size) = match mask.as_ref() {
-        Some(mask) => (core::ptr::from_ref(mask) as usize, size_of::<SigSet>()),
+        Some(mask) => (mask as *const _ as usize, size_of::<SigSet>()),
         None => (0, 0),
     };
     // SAFETY: the kernel can write revents in all count pollfds and update the exclusive
@@ -266,6 +267,13 @@ pub enum ClockId {
 
 impl ClockId {
     const fn syscall_arg(self) -> usize {
+        self.raw() as isize as usize
+    }
+
+    /// The clock's raw `clockid_t` (`i32` on Linux).
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn raw(self) -> crate::posix::types::clockid_t {
         match self {
             ClockId::Realtime => 0,
             ClockId::Monotonic => 1,
@@ -276,19 +284,12 @@ impl ClockId {
             ClockId::Boottime => 7,
             // The kernel's MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED): a negative clockid_t,
             // passed sign-extended as the register value.
-            ClockId::ProcessCpuOf(pid) => (((!pid) << 3) | 2) as isize as usize,
+            ClockId::ProcessCpuOf(pid) => ((!pid) << 3) | 2,
             // MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED): CPUCLOCK_PERTHREAD_MASK (4) | SCHED (2).
-            ClockId::ThreadCpuOf(tid) => (((!tid) << 3) | 6) as isize as usize,
+            ClockId::ThreadCpuOf(tid) => ((!tid) << 3) | 6,
         }
     }
 
-    /// The clock's raw `clockid_t` (`i32` on Linux).
-    #[blaze::noalloc]
-    #[blaze::nopanic]
-    pub const fn raw(self) -> crate::posix::types::clockid_t {
-        // Every number is a sign-extended `clockid_t` (an `int`): the cut gives it back.
-        self.syscall_arg() as crate::posix::types::clockid_t
-    }
 
     /// The clock's `clockid_t`: for a caller that writes it into a kernel struct itself, as
     /// `perf_event_attr`'s `clockid` with `use_clockid` (`PerfEventAttr::clockid`).
@@ -312,7 +313,7 @@ pub fn clock_gettime(clock: ClockId) -> Result<Timespec, Errno> {
     // SAFETY: `now` is a live `__kernel_timespec` (two 64-bit integers, any bytes valid) the
     // kernel writes and keeps no pointer to.
     raw::check(unsafe {
-        raw::syscall2(nr::CLOCK_GETTIME, clock.syscall_arg(), core::ptr::from_mut(&mut now) as usize)
+        raw::syscall2(nr::CLOCK_GETTIME, clock.syscall_arg(), core::ptr::addr_of_mut!(now) as usize)
     })?;
     Ok(now)
 }
@@ -336,7 +337,7 @@ pub fn clock_gettime_vdso(vdso: &super::vdso::Vdso, clock: ClockId) -> Result<Ti
     // executable for the process's life, with the C ABI vdso(7) documents. `now` is a live
     // `struct timespec` (two `i64`s on a 64-bit Linux, any bytes valid) it writes and keeps no
     // pointer to. The ABI accepts any clockid_t, returning an error for unsupported IDs.
-    let said = unsafe { read(clock.raw(), core::ptr::from_mut(&mut now)) };
+    let said = unsafe { read(clock.raw(), core::ptr::addr_of_mut!(now)) };
     // 0, or `-errno`: sign-extended, the raw call's result form `raw::check` reads.
     raw::check(said as isize as usize)?;
     Ok(now)
@@ -353,7 +354,7 @@ pub fn clock_nanosleep_until(clock: ClockId, at: Timespec) -> Result<(), Errno> 
     // SAFETY: `at` is a live timespec the kernel reads; no remainder is asked for, as the
     // time is absolute.
     raw::check(unsafe {
-        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.syscall_arg(), ABSOLUTE, core::ptr::from_ref(&at) as usize, 0)
+        raw::syscall4(nr::CLOCK_NANOSLEEP, clock.syscall_arg(), ABSOLUTE, core::ptr::addr_of!(at) as usize, 0)
     })
     .map(|_| ())
 }

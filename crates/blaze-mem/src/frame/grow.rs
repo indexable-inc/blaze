@@ -76,7 +76,7 @@ impl Abandoned {
         }
         let peak = peak_bytes as u128;
         let bps = (self.bytes as u128).saturating_mul(10_000) / peak;
-        if bps > 10_000 { 10_000 } else { bps as u32 }
+        if bps > 10_000 { 10_000 } else { blaze_own::blaze_int::Cast::<u128, u32>::narrow_or_stop(bps) }
     }
 
     /// Whether abandoned reallocation bytes crossed the high-waste threshold (`>= 256 KiB` and

@@ -3,6 +3,8 @@
 //! `Win32::System::ProcessStatus` (a process's modules), declared from the Win32 API reference
 //! (libloaderapi.h, sysinfoapi.h, psapi.h) as windows-sys 0.61.2 has them.
 
+use core::mem::{align_of, size_of};
+
 use super::foundation::{FARPROC, FILETIME, HMODULE};
 use super::{Bool, Handle, PCSTR, PCWSTR, PWSTR, WinError};
 
@@ -78,20 +80,19 @@ pub struct SYSTEM_INFO_0_0 {
 // sysinfoapi.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers and `DWORD_PTR`): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<SYSTEM_INFO_0_0>() == 4 && align_of::<SYSTEM_INFO_0_0>() == 2);
     assert!(size_of::<SYSTEM_INFO_0>() == 4 && align_of::<SYSTEM_INFO_0>() == 4);
     assert!(size_of::<SYSTEM_INFO>() == 48 && align_of::<SYSTEM_INFO>() == 8);
-    assert!(offset_of!(SYSTEM_INFO, Anonymous) == 0);
-    assert!(offset_of!(SYSTEM_INFO, dwPageSize) == 4);
-    assert!(offset_of!(SYSTEM_INFO, lpMinimumApplicationAddress) == 8);
-    assert!(offset_of!(SYSTEM_INFO, lpMaximumApplicationAddress) == 16);
-    assert!(offset_of!(SYSTEM_INFO, dwActiveProcessorMask) == 24);
-    assert!(offset_of!(SYSTEM_INFO, dwNumberOfProcessors) == 32);
-    assert!(offset_of!(SYSTEM_INFO, dwProcessorType) == 36);
-    assert!(offset_of!(SYSTEM_INFO, dwAllocationGranularity) == 40);
-    assert!(offset_of!(SYSTEM_INFO, wProcessorLevel) == 44);
-    assert!(offset_of!(SYSTEM_INFO, wProcessorRevision) == 46);
+    assert!(abi_offset!(SYSTEM_INFO, Anonymous) == 0);
+    assert!(abi_offset!(SYSTEM_INFO, dwPageSize) == 4);
+    assert!(abi_offset!(SYSTEM_INFO, lpMinimumApplicationAddress) == 8);
+    assert!(abi_offset!(SYSTEM_INFO, lpMaximumApplicationAddress) == 16);
+    assert!(abi_offset!(SYSTEM_INFO, dwActiveProcessorMask) == 24);
+    assert!(abi_offset!(SYSTEM_INFO, dwNumberOfProcessors) == 32);
+    assert!(abi_offset!(SYSTEM_INFO, dwProcessorType) == 36);
+    assert!(abi_offset!(SYSTEM_INFO, dwAllocationGranularity) == 40);
+    assert!(abi_offset!(SYSTEM_INFO, wProcessorLevel) == 44);
+    assert!(abi_offset!(SYSTEM_INFO, wProcessorRevision) == 46);
 };
 
 // ---- Functions -------------------------------------------------------------------------------
@@ -217,7 +218,7 @@ pub fn get_system_info() -> SYSTEM_INFO {
     let mut info = SYSTEM_INFO::default();
     // SAFETY: the call only writes the `SYSTEM_INFO` it is given, which is live for the call,
     // and keeps no pointer to it.
-    unsafe { GetSystemInfo(&raw mut info) };
+    unsafe { GetSystemInfo(core::ptr::addr_of_mut!(info)) };
     info
 }
 
@@ -267,7 +268,7 @@ pub unsafe fn free_library(module: HMODULE) -> Result<(), WinError> {
 pub fn query_performance_counter() -> Result<i64, WinError> {
     let mut ticks = 0i64;
     // SAFETY: `ticks` is a live `i64` written by `QueryPerformanceCounter`.
-    unsafe { QueryPerformanceCounter(&raw mut ticks) }.ok()?;
+    unsafe { QueryPerformanceCounter(core::ptr::addr_of_mut!(ticks)) }.ok()?;
     Ok(ticks)
 }
 
@@ -277,7 +278,7 @@ pub fn query_performance_counter() -> Result<i64, WinError> {
 pub fn query_performance_frequency() -> Result<i64, WinError> {
     let mut freq = 0i64;
     // SAFETY: `freq` is a live `i64` written by `QueryPerformanceFrequency`.
-    unsafe { QueryPerformanceFrequency(&raw mut freq) }.ok()?;
+    unsafe { QueryPerformanceFrequency(core::ptr::addr_of_mut!(freq)) }.ok()?;
     Ok(freq)
 }
 
@@ -302,7 +303,7 @@ pub fn monotonic_nanos() -> Result<u64, WinError> {
 pub fn system_time_precise() -> FILETIME {
     let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     // SAFETY: `ft` is a live `FILETIME` written by `GetSystemTimePreciseAsFileTime`.
-    unsafe { GetSystemTimePreciseAsFileTime(&raw mut ft) };
+    unsafe { GetSystemTimePreciseAsFileTime(core::ptr::addr_of_mut!(ft)) };
     ft
 }
 
@@ -320,7 +321,7 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
     // SAFETY: `Handle::INVALID` is the current-process pseudo-handle; `modules` has `buf_bytes`
     // writable bytes and `needed` is a live output `u32`.
     let ok = unsafe {
-        K32EnumProcessModules(Handle::INVALID, modules.as_mut_ptr(), buf_bytes, &raw mut needed)
+        K32EnumProcessModules(Handle::INVALID, modules.as_mut_ptr(), buf_bytes, core::ptr::addr_of_mut!(needed))
     };
     if !ok.is_true() {
         return None;
@@ -334,7 +335,7 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
         // SAFETY: FROM_ADDRESS treats the snapshot value as an address, never a string.
         // The loader checks membership and writes a counted reference into our local on success.
         let acquired = unsafe {
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, module.cast(), &raw mut held)
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, module.cast(), core::ptr::addr_of_mut!(held))
         };
         if !acquired.is_true() {
             continue;
@@ -350,7 +351,7 @@ pub fn find_process_symbol(name: &core::ffi::CStr) -> Option<usize> {
                 GetModuleHandleExW(
                     GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     ptr.cast(),
-                    &raw mut pinned,
+                    core::ptr::addr_of_mut!(pinned),
                 )
             };
             ok.is_true().then(|| ptr as usize)
@@ -441,7 +442,7 @@ pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
     let mut region = MEMORY_BASIC_INFORMATION::default();
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: query the current process at its image base with one full writable output record.
-    let written = unsafe { VirtualQueryEx(Handle::INVALID, base.cast(), &raw mut region, size) };
+    let written = unsafe { VirtualQueryEx(Handle::INVALID, base.cast(), core::ptr::addr_of_mut!(region), size) };
     if written != size
         || region.BaseAddress.cast_const() != base.cast()
         || region.AllocationBase.cast_const() != base.cast()
@@ -480,7 +481,7 @@ pub fn current_image_build_id() -> Option<crate::win_pure::PeBuildId> {
                 base.wrapping_add(offset).cast(),
                 out.as_mut_ptr().cast(),
                 out.len(),
-                &raw mut copied,
+                core::ptr::addr_of_mut!(copied),
             )
         };
         (ok.is_true() && copied == out.len()).then_some(())

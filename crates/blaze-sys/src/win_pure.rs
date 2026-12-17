@@ -6,6 +6,8 @@
 //! CodeView `RSDS` / header identity parsing, and WHPX guest-RAM bounds checks are unit-tested
 //! on every host (Rule 14, Rule 25, Rule 73).
 
+use core::mem::size_of;
+
 use crate::fs_watch::{WatchEvent, WatchEventKind, WatchToken};
 use crate::{CoreTicks, Errno, Timespec};
 

@@ -135,9 +135,9 @@ impl MacFacts {
         // The initial length is the buffer capacity and null newp requests a read.
         let said = unsafe {
             cold::sysctlbyname(
-                c"kern.osproductversion".as_ptr(),
+                cstr!("kern.osproductversion").as_ptr(),
                 text.as_mut_ptr().cast::<c_void>(),
-                &raw mut len,
+                core::ptr::addr_of_mut!(len),
                 core::ptr::null_mut(),
                 0,
             )

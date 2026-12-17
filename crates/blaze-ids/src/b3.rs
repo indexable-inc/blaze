@@ -55,6 +55,11 @@ pub fn derive_key_with(key: &ContextKey, material: &[u8]) -> [u8; 32] {
 /// Four scalar lanes on AArch64. AVX-512 short-input dispatch overrides the x86 width.
 pub(crate) const LANES: usize = if cfg!(target_arch = "aarch64") { 4 } else { 8 };
 
+pub(crate) const BLOCK_LEN_U32: u32 = {
+    assert!(BLOCK_LEN <= u32::MAX as usize);
+    BLOCK_LEN as u32
+};
+
 type Cv = [u32; 8];
 
 /// A full vector of chunks or more. The optional extent header occupies part of
@@ -104,12 +109,16 @@ pub(crate) fn subtree<const N: usize>(
 }
 
 fn parent(key: &Cv, flags: u32, left: Cv, right: Cv) -> Cv {
-    let block = [
-        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
-        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
-    ];
-    let output = blaze_blake3::compress(key, &block, 0, BLOCK_LEN as u32, flags | PARENT);
-    [output[0], output[1], output[2], output[3], output[4], output[5], output[6], output[7]]
+    let block = parent_words(left, right);
+    let [a, b, c, d, e, f, g, h, ..] =
+        blaze_blake3::compress(key, &block, 0, BLOCK_LEN_U32, flags | PARENT);
+    [a, b, c, d, e, f, g, h]
+}
+
+fn parent_words<T>(left: [T; 8], right: [T; 8]) -> [T; 16] {
+    let [a, b, c, d, e, f, g, h] = left;
+    let [i, j, k, l, m, n, o, p] = right;
+    [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p]
 }
 
 /// With two vectors, lane i of the first holds chunk 2i and lane i of the
@@ -126,11 +135,12 @@ fn stripe<const N: usize>(
         let mut tails = [[&[0u8; BLOCK_LEN]; N]; TRAILING];
         let mut lo = [0u32; N];
         let mut hi = [0u32; N];
-        for lane in 0..N {
+        for (lane, ((row, low), high)) in rows.iter_mut().zip(&mut lo).zip(&mut hi).enumerate() {
             let chunk = step * lane + odd;
             let number = counter.checked_add(chunk as u64)?;
-            lo[lane] = number as u32;
-            hi[lane] = (number >> 32) as u32;
+            let [a, b, c, d, e, f, g, h] = number.to_le_bytes();
+            *low = u32::from_le_bytes([a, b, c, d]);
+            *high = u32::from_le_bytes([e, f, g, h]);
             let end = ((chunk + 1) * CHUNK_LEN).checked_sub(prefix.len())?;
             let begin = end.saturating_sub(CHUNK_LEN);
             let data = bytes.get(begin..end)?;
@@ -141,21 +151,21 @@ fn stripe<const N: usize>(
                 for (dst, src) in first.iter_mut().zip(prefix.iter().chain(head)) {
                     *dst = *src;
                 }
-                rows[lane] = block_words(&first);
+                *row = block_words(&first);
                 data.get(take..)?
             } else {
                 let (head, rest) = crate::split_prefix::<BLOCK_LEN>(data)?;
-                rows[lane] = block_words(head);
+                *row = block_words(head);
                 rest
             };
             let mut remaining = trailing;
             for batch in &mut tails {
                 let (block, rest) = crate::split_prefix::<BLOCK_LEN>(remaining)?;
-                batch[lane] = block;
+                *batch.get_mut(lane)? = block;
                 remaining = rest;
             }
         }
-        let full = [BLOCK_LEN as u32; N];
+        let full = [BLOCK_LEN_U32; N];
         let mut cv = compress(&initial, &columns(&rows), lo, hi, full, flags | CHUNK_START);
         for (index, batch) in tails.iter().enumerate() {
             for (row, &block) in rows.iter_mut().zip(batch) {
@@ -169,21 +179,20 @@ fn stripe<const N: usize>(
     let mut cv = chunks(0)?;
     if step == 2 {
         let right = chunks(1)?;
-        let message = [
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-            right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
-        ];
-        cv = compress(&initial, &message, [0; N], [0; N], [BLOCK_LEN as u32; N], flags | PARENT);
+        let message = parent_words(cv, right);
+        cv = compress(&initial, &message, [0; N], [0; N], [BLOCK_LEN_U32; N], flags | PARENT);
     }
     let mut nodes = rows_of(&cv);
     let mut count = N;
     while count > 2 {
         count /= 2;
         for i in 0..count {
-            nodes[i] = parent(key, flags, nodes[2 * i], nodes[2 * i + 1]);
+            let &[left, right, ..] = nodes.get(2 * i..)? else { return None };
+            *nodes.get_mut(i)? = parent(key, flags, left, right);
         }
     }
-    Some(parent(key, flags | root, nodes[0], nodes[1]))
+    let &[left, right, ..] = nodes.as_slice() else { return None };
+    Some(parent(key, flags | root, left, right))
 }
 
 /// The first eight words of each compression. Only AVX2 uses a specialized kernel here.
@@ -295,42 +304,41 @@ mod native {
         // are identity swizzles and need no runtime slice length checks.
         let load = |words: &[u32; N]| Word::from(Simd::<u32, N>::from_array(*words).resize::<WIDTH>(0));
         let splat = |word| Word::from(Simd::<u32, WIDTH>::splat(word));
-        let m = [
-            load(&message[0]), load(&message[1]), load(&message[2]), load(&message[3]),
-            load(&message[4]), load(&message[5]), load(&message[6]), load(&message[7]),
-            load(&message[8]), load(&message[9]), load(&message[10]), load(&message[11]),
-            load(&message[12]), load(&message[13]), load(&message[14]), load(&message[15]),
-        ];
-        let mut s = [
-            load(&cv[0]), load(&cv[1]), load(&cv[2]), load(&cv[3]),
-            load(&cv[4]), load(&cv[5]), load(&cv[6]), load(&cv[7]),
-            splat(IV[0]), splat(IV[1]), splat(IV[2]), splat(IV[3]),
+        let m = message.map(|words| load(&words));
+        let [a, b, c, d, e, f, g, h] = cv.map(|words| load(&words));
+        let [i, j, k, l, ..] = IV;
+        let [
+            mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7,
+            mut s8, mut s9, mut s10, mut s11, mut s12, mut s13, mut s14, mut s15,
+        ] = [
+            a, b, c, d, e, f, g, h,
+            splat(i), splat(j), splat(k), splat(l),
             load(&low), load(&high), load(&len), splat(flags),
         ];
         macro_rules! g {
-            ($a:literal, $b:literal, $c:literal, $d:literal, $x:expr, $y:expr) => {{
-                s[$a] = add(add(s[$a], s[$b]), $x);
-                s[$d] = rotate!(xor(s[$d], s[$a]), 16);
-                s[$c] = add(s[$c], s[$d]);
-                s[$b] = rotate!(xor(s[$b], s[$c]), 12);
-                s[$a] = add(add(s[$a], s[$b]), $y);
-                s[$d] = rotate!(xor(s[$d], s[$a]), 8);
-                s[$c] = add(s[$c], s[$d]);
-                s[$b] = rotate!(xor(s[$b], s[$c]), 7);
+            ($a:ident, $b:ident, $c:ident, $d:ident, $x:expr, $y:expr) => {{
+                $a = add(add($a, $b), $x);
+                $d = rotate!(xor($d, $a), 16);
+                $c = add($c, $d);
+                $b = rotate!(xor($b, $c), 12);
+                $a = add(add($a, $b), $y);
+                $d = rotate!(xor($d, $a), 8);
+                $c = add($c, $d);
+                $b = rotate!(xor($b, $c), 7);
             }};
         }
         // Constant indices keep the permutation out of the register data path.
         macro_rules! round {
             ($order:expr) => {{
                 const T: [usize; 16] = $order;
-                g!(0, 4, 8, 12, m[T[0]], m[T[1]]);
-                g!(1, 5, 9, 13, m[T[2]], m[T[3]]);
-                g!(2, 6, 10, 14, m[T[4]], m[T[5]]);
-                g!(3, 7, 11, 15, m[T[6]], m[T[7]]);
-                g!(0, 5, 10, 15, m[T[8]], m[T[9]]);
-                g!(1, 6, 11, 12, m[T[10]], m[T[11]]);
-                g!(2, 7, 8, 13, m[T[12]], m[T[13]]);
-                g!(3, 4, 9, 14, m[T[14]], m[T[15]]);
+                g!(s0, s4, s8, s12, m[T[0]], m[T[1]]);
+                g!(s1, s5, s9, s13, m[T[2]], m[T[3]]);
+                g!(s2, s6, s10, s14, m[T[4]], m[T[5]]);
+                g!(s3, s7, s11, s15, m[T[6]], m[T[7]]);
+                g!(s0, s5, s10, s15, m[T[8]], m[T[9]]);
+                g!(s1, s6, s11, s12, m[T[10]], m[T[11]]);
+                g!(s2, s7, s8, s13, m[T[12]], m[T[13]]);
+                g!(s3, s4, s9, s14, m[T[14]], m[T[15]]);
             }};
         }
         round!([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
@@ -341,8 +349,10 @@ mod native {
         round!(permutation(5));
         round!(permutation(6));
         let mut out = [[0; N]; 8];
-        for i in 0..8 {
-            out[i] = Simd::<u32, WIDTH>::from(xor(s[i], s[i + 8])).resize::<N>(0).to_array();
+        let left = [s0, s1, s2, s3, s4, s5, s6, s7];
+        let right = [s8, s9, s10, s11, s12, s13, s14, s15];
+        for ((dst, left), right) in out.iter_mut().zip(left).zip(right) {
+            *dst = Simd::<u32, WIDTH>::from(xor(left, right)).resize::<N>(0).to_array();
         }
         out
     }

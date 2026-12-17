@@ -269,7 +269,7 @@ impl SpawnActions {
         let mut actions: posix_spawn_file_actions_t = core::ptr::null_mut();
         // SAFETY: `actions` is a live pointer the call fills with its own list (libSystem's
         // allocation, freed by `posix_spawn_file_actions_destroy` in `Drop`).
-        returned(unsafe { posix_spawn_file_actions_init(&raw mut actions) })?;
+        returned(unsafe { posix_spawn_file_actions_init(core::ptr::addr_of_mut!(actions)) })?;
         Ok(SpawnActions(actions))
     }
 
@@ -279,14 +279,14 @@ impl SpawnActions {
     #[blaze::nopanic]
     pub fn dup2(&mut self, from: crate::Fd, to: crate::Fd) -> Result<(), Errno> {
         // SAFETY: `self.0` is a list `init` made and `Drop` has not destroyed.
-        returned(unsafe { posix_spawn_file_actions_adddup2(&raw mut self.0, from.raw(), to.raw()) })
+        returned(unsafe { posix_spawn_file_actions_adddup2(core::ptr::addr_of_mut!(self.0), from.raw(), to.raw()) })
     }
 
     /// The pointer `posix_spawn` takes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_ptr(&self) -> *const posix_spawn_file_actions_t {
-        &raw const self.0
+        core::ptr::addr_of!(self.0)
     }
 }
 
@@ -295,7 +295,7 @@ impl Drop for SpawnActions {
     fn drop(&mut self) {
         // SAFETY: the list `init` made, destroyed once, here; its only error is `EINVAL` for a
         // list never made, which this type cannot hold.
-        _ = unsafe { posix_spawn_file_actions_destroy(&raw mut self.0) };
+        _ = unsafe { posix_spawn_file_actions_destroy(core::ptr::addr_of_mut!(self.0)) };
     }
 }
 
@@ -312,7 +312,7 @@ impl SpawnAttr {
     pub fn new() -> Result<SpawnAttr, Errno> {
         let mut attr: posix_spawnattr_t = core::ptr::null_mut();
         // SAFETY: init writes one exclusive handle slot. Only success transfers ownership to Drop.
-        returned(unsafe { posix_spawnattr_init(&raw mut attr) })?;
+        returned(unsafe { posix_spawnattr_init(core::ptr::addr_of_mut!(attr)) })?;
         Ok(SpawnAttr(attr))
     }
 
@@ -321,7 +321,7 @@ impl SpawnAttr {
     #[blaze::nopanic]
     pub fn set_flags(&mut self, flags: core::ffi::c_short) -> Result<(), Errno> {
         // SAFETY: `self.0` is an object `init` made and `Drop` has not destroyed.
-        returned(unsafe { posix_spawnattr_setflags(&raw mut self.0, flags) })
+        returned(unsafe { posix_spawnattr_setflags(core::ptr::addr_of_mut!(self.0), flags) })
     }
 
     /// `posix_spawnattr_setsigdefault`: the signals reset to their defaults in the child (with
@@ -330,7 +330,7 @@ impl SpawnAttr {
     #[blaze::nopanic]
     pub fn set_signal_defaults(&mut self, signals: &crate::posix::signal::sigset_t) -> Result<(), Errno> {
         // SAFETY: the initialized handle is exclusive and the call copies the borrowed signal set.
-        returned(unsafe { posix_spawnattr_setsigdefault(&raw mut self.0, signals) })
+        returned(unsafe { posix_spawnattr_setsigdefault(core::ptr::addr_of_mut!(self.0), signals) })
     }
 
     /// `posix_spawnattr_setsigmask`: the child's signal mask (with [`POSIX_SPAWN_SETSIGMASK`]).
@@ -338,14 +338,14 @@ impl SpawnAttr {
     #[blaze::nopanic]
     pub fn set_signal_mask(&mut self, mask: &crate::posix::signal::sigset_t) -> Result<(), Errno> {
         // SAFETY: the initialized handle is exclusive and the call copies the borrowed mask.
-        returned(unsafe { posix_spawnattr_setsigmask(&raw mut self.0, mask) })
+        returned(unsafe { posix_spawnattr_setsigmask(core::ptr::addr_of_mut!(self.0), mask) })
     }
 
     /// The pointer `posix_spawn` takes.
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn as_ptr(&self) -> *const posix_spawnattr_t {
-        &raw const self.0
+        core::ptr::addr_of!(self.0)
     }
 }
 
@@ -353,7 +353,7 @@ impl SpawnAttr {
 impl Drop for SpawnAttr {
     fn drop(&mut self) {
         // SAFETY: only successful init constructs this owner. Drop destroys its handle once.
-        _ = unsafe { posix_spawnattr_destroy(&raw mut self.0) };
+        _ = unsafe { posix_spawnattr_destroy(core::ptr::addr_of_mut!(self.0)) };
     }
 }
 

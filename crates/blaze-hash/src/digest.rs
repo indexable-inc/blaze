@@ -78,11 +78,24 @@ impl<K: DigestKey + ?Sized> KeyHash<K> for DigestState {
 /// `DigestState` and `FixedState`. A digest of fewer than eight bytes does not compile.
 #[inline(always)]
 pub const fn digest_word<const N: usize>(digest: &[u8; N]) -> u64 {
-    const { assert!(N >= 8, "a digest's word is read from its first eight bytes") };
-    // The const assertion proves all eight fixed offsets at instantiation.
-    u64::from_le_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ])
+    struct Width<const M: usize>;
+    impl<const M: usize> Width<M> {
+        const CHECK: () = assert!(M >= 8, "a digest's word is read from its first eight bytes");
+    }
+    let () = Width::<N>::CHECK;
+    // The width proof guarantees eight rounds, even in a const context.
+    let mut remaining: &[u8] = digest;
+    let mut word = 0u64;
+    let mut shift = 0;
+    while let [byte, rest @ ..] = remaining {
+        word |= (*byte as u64) << shift;
+        shift += 8;
+        if shift == 64 {
+            break;
+        }
+        remaining = rest;
+    }
+    word
 }
 
 /// `word` with `part`, a field of the key beside its digest, folded in by one 64 by 64-bit

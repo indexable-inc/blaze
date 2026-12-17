@@ -2,6 +2,7 @@
 //! setup use.
 
 use core::ffi::CStr;
+use core::mem::size_of;
 
 use super::{
     fs::{OwnedFd, arg, owned},
@@ -106,7 +107,7 @@ pub fn waitid(children: Children, options: WaitOptions) -> Result<Option<Waited>
             nr::WAITID,
             which,
             id,
-            core::ptr::from_mut(&mut info) as usize,
+            core::ptr::addr_of_mut!(info) as usize,
             options.bits() as usize,
             0,
         )
@@ -153,9 +154,9 @@ pub fn wait4_now(pid: i32) -> Result<Option<(i32, Rusage)>, Errno> {
         raw::syscall4(
             nr::WAIT4,
             pid as isize as usize,
-            core::ptr::from_mut(&mut status) as usize,
+            core::ptr::addr_of_mut!(status) as usize,
             NO_HANG,
-            core::ptr::from_mut(&mut rusage) as usize,
+            core::ptr::addr_of_mut!(rusage) as usize,
         )
     })?;
     if reaped == 0 {
@@ -247,7 +248,7 @@ pub unsafe fn clone3_process(args: &CloneArgs) -> Result<Cloned, Errno> {
     // kernel copies the live 88-byte clone_args. The checks above preserve the stack,
     // TLS and private fd table on return and rule out a delayed child_tid write.
     let pid = raw::check(unsafe {
-        raw::syscall2(nr::CLONE3, core::ptr::from_ref(args) as usize, size_of::<CloneArgs>())
+        raw::syscall2(nr::CLONE3, args as *const _ as usize, size_of::<CloneArgs>())
     })?;
     Ok(match pid {
         0 => Cloned::Child,
@@ -282,7 +283,10 @@ pub fn exit_group(status: i32) -> ! {
 #[blaze::nonblocking]
 pub fn getpid() -> i32 {
     // SAFETY: `getpid` takes nothing, cannot fail, and reads `current->tgid` without blocking.
-    (unsafe { raw::syscall0_nonblocking(nr::GETPID) }) as i32
+    let word = unsafe { raw::syscall0_nonblocking(nr::GETPID) };
+    // Linux pid_t occupies the low 32 bits of the return register.
+    let [a, b, c, d, ..] = word.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d])
 }
 
 /// `kill`: `signal` sent to the process `pid`. `Effect::Kill`.
@@ -475,7 +479,7 @@ const _: () = {
     assert!(size_of::<Rusage>() == 144);
     assert!(size_of::<CloneArgs>() == 88);
     assert!(size_of::<SockFilter>() == 8);
-    assert!(core::mem::offset_of!(SockFprog, filter) == 8);
+    assert!(abi_offset!(SockFprog, filter) == 8);
     assert!(size_of::<SockFprog>() == 16);
 };
 
@@ -509,7 +513,7 @@ pub fn seccomp_filter(filter: &[SockFilter], flags: SeccompFlags) -> Result<(), 
     // SAFETY: every byte of sock_fprog is initialized. Its checked length matches
     // the borrowed instruction array and the kernel copies both synchronously.
     filter_status(unsafe {
-        raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags.bits() as usize, core::ptr::from_ref(&program) as usize)
+        raw::syscall3(nr::SECCOMP, SET_MODE_FILTER, flags.bits() as usize, core::ptr::addr_of!(program) as usize)
     })
 }
 
@@ -573,8 +577,8 @@ pub fn rt_sigprocmask(how: MaskHow, set: SigSet) -> Result<SigSet, Errno> {
         raw::syscall4(
             nr::RT_SIGPROCMASK,
             how,
-            core::ptr::from_ref(&set) as usize,
-            core::ptr::from_mut(&mut before) as usize,
+            core::ptr::addr_of!(set) as usize,
+            core::ptr::addr_of_mut!(before) as usize,
             size_of::<SigSet>(),
         )
     })?;
@@ -606,7 +610,7 @@ pub fn rt_sigaction(signal: u32, disposition: Disposition) -> Result<(), Errno> 
     // SAFETY: `action` is a live kernel `sigaction` the kernel reads; no old action is asked
     // for (null); the set's size is the kernel's own. With no handler, no restorer is needed.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, signal as usize, core::ptr::from_ref(&action) as usize, 0, size_of::<SigSet>())
+        raw::syscall4(nr::RT_SIGACTION, signal as usize, core::ptr::addr_of!(action) as usize, 0, size_of::<SigSet>())
     })
     .map(|_| ())
 }

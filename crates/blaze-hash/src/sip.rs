@@ -238,8 +238,9 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn write_u128(&mut self, it: u128) {
-        self.short_write(it as u64, 8);
-        self.short_write((it >> 64) as u64, 8);
+        let (lo, hi) = crate::fold::halves(it);
+        self.short_write(lo, 8);
+        self.short_write(hi, 8);
     }
 
     #[inline]
@@ -249,32 +250,32 @@ impl Hasher for SipHasher {
 
     #[inline]
     fn write_i8(&mut self, it: i8) {
-        self.write_u8(it as u8);
+        self.write_u8(u8::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i16(&mut self, it: i16) {
-        self.write_u16(it as u16);
+        self.write_u16(u16::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i32(&mut self, it: i32) {
-        self.write_u32(it as u32);
+        self.write_u32(u32::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i64(&mut self, it: i64) {
-        self.write_u64(it as u64);
+        self.write_u64(u64::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_i128(&mut self, it: i128) {
-        self.write_u128(it as u128);
+        self.write_u128(u128::from_ne_bytes(it.to_ne_bytes()));
     }
 
     #[inline]
     fn write_isize(&mut self, it: isize) {
-        self.write_u64(it as u64);
+        self.write_i64(it as i64);
     }
 }
 
@@ -291,16 +292,17 @@ fn load(bytes: &[u8]) -> u64 {
 
 #[inline(always)]
 fn round(v: &mut [u64; 4]) {
-    v[0] = v[0].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(13) ^ v[0];
-    v[0] = v[0].rotate_left(32);
-    v[2] = v[2].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(16) ^ v[2];
-    v[0] = v[0].wrapping_add(v[3]);
-    v[3] = v[3].rotate_left(21) ^ v[0];
-    v[2] = v[2].wrapping_add(v[1]);
-    v[1] = v[1].rotate_left(17) ^ v[2];
-    v[2] = v[2].rotate_left(32);
+    let [a, b, c, d] = v;
+    *a = a.wrapping_add(*b);
+    *b = b.rotate_left(13) ^ *a;
+    *a = a.rotate_left(32);
+    *c = c.wrapping_add(*d);
+    *d = d.rotate_left(16) ^ *c;
+    *a = a.wrapping_add(*d);
+    *d = d.rotate_left(21) ^ *a;
+    *c = c.wrapping_add(*b);
+    *b = b.rotate_left(17) ^ *c;
+    *c = c.rotate_left(32);
 }
 
 /// The state SipHash starts from under `key`.
@@ -317,9 +319,11 @@ fn init(key: SipKey) -> [u64; 4] {
 /// Takes in one word: `C` rounds.
 #[inline(always)]
 fn compress<const C: usize>(v: &mut [u64; 4], m: u64) {
-    v[3] ^= m;
+    let [.., last] = v;
+    *last ^= m;
     (0..C).for_each(|_| round(v));
-    v[0] ^= m;
+    let [first, ..] = v;
+    *first ^= m;
 }
 
 /// Takes in the last word (the bytes left, little-endian, and the length's low byte on top)
@@ -327,9 +331,11 @@ fn compress<const C: usize>(v: &mut [u64; 4], m: u64) {
 #[inline(always)]
 fn finish<const C: usize, const D: usize>(mut v: [u64; 4], last: u64) -> u64 {
     compress::<C>(&mut v, last);
-    v[2] ^= 0xff;
+    let [_, _, third, _] = &mut v;
+    *third ^= 0xff;
     (0..D).for_each(|_| round(&mut v));
-    v[0] ^ v[1] ^ v[2] ^ v[3]
+    let [a, b, c, d] = v;
+    a ^ b ^ c ^ d
 }
 
 /// SipHash-`C`-`D`: `C` rounds a word, `D` to finish.

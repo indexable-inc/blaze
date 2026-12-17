@@ -151,13 +151,18 @@ impl<T> Column<T> {
         loop {
             let end = start.checked_add(count).filter(|&end| end <= self.max)
                 .ok_or_else(|| self.exhausted(start.saturating_add(count)))?;
+            let block = Block {
+                column: self.id,
+                next: u32::try_from(start).map_err(|_| self.exhausted(start))?,
+                end: u32::try_from(end).map_err(|_| self.exhausted(end))?,
+            };
             // A single push cannot return a retryable block on commit failure. Prepare
             // its pages first. Losing the CAS only leaves those pages warm for the winner.
             prepare(end)?;
             match self.claimed.0.compare_exchange_weak(
                 start, end, Ordering::Relaxed, Ordering::Relaxed,
             ) {
-                Ok(_) => return Ok(Block { column: self.id, next: start as u32, end: end as u32 }),
+                Ok(_) => return Ok(block),
                 Err(now) => start = now,
             }
         }
@@ -196,7 +201,7 @@ impl<T> Column<T> {
         let slot = self.values.at(index * Self::SIZE).cast::<T>();
         // SAFETY: the slot is committed, aligned and owned by one successful atomic claim.
         // A Block names its column and cannot be cloned. Readers wait for the ready byte.
-        unsafe { slot.write(value) };
+        unsafe { slot.as_ptr().write(value) };
         // Release: the value's bytes are seen by a reader that sees the byte. The byte is this
         // pusher's alone, so a plain store publishes it.
         ready.store(READY, Ordering::Release);
@@ -230,7 +235,7 @@ impl<T> Column<T> {
 
     /// Every published value with its index, in index order.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
-        (0..self.len() as u32).filter_map(|index| Some((index, self.get(index)?)))
+        (0..u32::MAX).take(self.len()).filter_map(|index| Some((index, self.get(index)?)))
     }
 }
 
@@ -243,11 +248,11 @@ impl<T> DropReady<'_, T> {
     fn drain(&mut self) {
         // Advance before calling user code so unwinding resumes at the next claim.
         for index in self.remaining.by_ref() {
-            if self.column.get(index as u32).is_some() {
+            if self.column.ready(index).is_some_and(|byte| byte.load(Ordering::Acquire) == READY) {
                 let slot = self.column.values.at(index * Column::<T>::SIZE).cast::<T>();
                 // SAFETY: exclusive access excludes readers. Each published slot is visited
                 // once, and both regions outlive this guard even during unwind.
-                unsafe { slot.drop_in_place() };
+                unsafe { slot.as_ptr().drop_in_place() };
             }
         }
     }

@@ -4,6 +4,7 @@
 //! zero allocation, and zero panics (Rule 87, Rule 99).
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{
     Bool, WinError,
@@ -55,13 +56,12 @@ pub struct CERT_CONTEXT {
 // wincrypt.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<CERT_CONTEXT>() == 40 && align_of::<CERT_CONTEXT>() == 8);
-    assert!(offset_of!(CERT_CONTEXT, dwCertEncodingType) == 0);
-    assert!(offset_of!(CERT_CONTEXT, pbCertEncoded) == 8);
-    assert!(offset_of!(CERT_CONTEXT, cbCertEncoded) == 16);
-    assert!(offset_of!(CERT_CONTEXT, pCertInfo) == 24);
-    assert!(offset_of!(CERT_CONTEXT, hCertStore) == 32);
+    assert!(abi_offset!(CERT_CONTEXT, dwCertEncodingType) == 0);
+    assert!(abi_offset!(CERT_CONTEXT, pbCertEncoded) == 8);
+    assert!(abi_offset!(CERT_CONTEXT, cbCertEncoded) == 16);
+    assert!(abi_offset!(CERT_CONTEXT, pCertInfo) == 24);
+    assert!(abi_offset!(CERT_CONTEXT, hCertStore) == 32);
 };
 
 // SAFETY: wincrypt.h uses WINAPI, pointer-sized store/provider handles, DWORD

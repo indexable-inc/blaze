@@ -28,16 +28,16 @@ use crate::posix::signal::errno;
 /// Every symbol this module declares, with why and whether Apple declares it.
 pub const SYMBOLS: &[(&CStr, crate::macos::Api, &str)] = &[
     (
-        c"sandbox_init_with_parameters",
+        cstr!("sandbox_init_with_parameters"),
         crate::macos::Api::Private,
         "a hermetic child's Seatbelt profile, given as text, applied in the child before exec \
          (the call sandbox-exec makes); public sandbox_init takes no profile text",
     ),
-    (c"sandbox_free_error", crate::macos::Api::Private, "frees sandbox_init_with_parameters' error text"),
-    (c"killpg", crate::macos::Api::Public, "a hermetic run's deadline or budget stop sent to its whole group"),
-    (c"proc_pid_rusage", crate::macos::Api::Public, "a hermetic child's CPU time and footprint, its budget's meter"),
+    (cstr!("sandbox_free_error"), crate::macos::Api::Private, "frees sandbox_init_with_parameters' error text"),
+    (cstr!("killpg"), crate::macos::Api::Public, "a hermetic run's deadline or budget stop sent to its whole group"),
+    (cstr!("proc_pid_rusage"), crate::macos::Api::Public, "a hermetic child's CPU time and footprint, its budget's meter"),
     (
-        c"proc_listpgrppids",
+        cstr!("proc_listpgrppids"),
         crate::macos::Api::Public,
         "enumerates live PIDs in a hermetic child's process group so metering covers helpers too",
     ),
@@ -85,7 +85,7 @@ pub fn child_usage(pid: i32) -> Result<RusageInfoV4, Errno> {
     const INFO_V4: c_int = 4;
     let mut info = RusageInfoV4 { uuid: [0; 16], words: [0; 35] };
     // SAFETY: `RUSAGE_INFO_V4` writes one `struct rusage_info_v4` (blaze-sys macos.rs's layout).
-    if unsafe { crate::macos::cold::proc_pid_rusage(pid, INFO_V4, (&raw mut info).cast::<c_void>()) } != 0 {
+    if unsafe { crate::macos::cold::proc_pid_rusage(pid, INFO_V4, core::ptr::addr_of_mut!(info).cast::<c_void>()) } != 0 {
         return Err(errno());
     }
     Ok(info)
@@ -137,20 +137,23 @@ pub unsafe fn apply_to_self<'b>(profile: &CStr, why: &'b mut [u8]) -> Result<(),
     let mut error: *mut c_char = core::ptr::null_mut();
     // SAFETY: a live NUL-ended profile, an empty NULL-ended parameter list, and a pointer the
     // library writes its error text to (or leaves null).
-    let said = unsafe { ffi::sandbox_init_with_parameters(profile.as_ptr(), 0, parameters.as_ptr(), &raw mut error) };
+    let said = unsafe { ffi::sandbox_init_with_parameters(profile.as_ptr(), 0, parameters.as_ptr(), core::ptr::addr_of_mut!(error)) };
     if said == 0 {
         return Ok(());
     }
-    let mut len = 0;
+    let mut said: &[u8] = &[];
     if !error.is_null() {
         // SAFETY: the library's error is NUL-ended text it owns until `sandbox_free_error`.
         let text = unsafe { CStr::from_ptr(error) }.to_bytes();
-        len = text.len().min(why.len());
-        why[..len].copy_from_slice(&text[..len]);
+        let len = text.len().min(why.len());
+        if let (Some(dst), Some(src)) = (why.get_mut(..len), text.get(..len)) {
+            dst.copy_from_slice(src);
+            said = dst;
+        }
         // SAFETY: the error the call above returned, freed once.
         unsafe { ffi::sandbox_free_error(error) };
     }
-    Err(Refused { said: &why[..len] })
+    Err(Refused { said })
 }
 
 #[cfg(test)]
