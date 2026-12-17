@@ -223,64 +223,56 @@ const BACKUP_FILE_SVG: &str = r##"<svg width="16" height="16" viewBox="0 0 16 16
 <path d="M9.6 10.2L10.0 11.4L11.2 11.0" stroke="#F0C987" stroke-width="1.05" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>"##;
 
-macro_rules! intellij_dark {
-    ($($name:literal),* $(,)?) => {
-        &[
-            // Two-tone macOS blue folder & RustRover excluded amber folder.
-            ("folder_macos", MACOS_FOLDER_SVG),
-            ("folder_target", EXCLUDED_FOLDER_SVG),
-            // Modern MacBook Pro & remote server icons for prompt host segment & Agent Hub.
-            ("macbook_pro", MACBOOK_PRO_SVG),
-            ("server_rack", SERVER_RACK_SVG),
-            // RustRover / IntelliJ New UI Cargo, Blaze, & Backup file icons.
-            ("cargo_toml", CARGO_TOML_SVG),
-            ("cargo_lock", CARGO_LOCK_SVG),
-            ("blaze_lock", BLAZE_LOCK_SVG),
-            ("backup_dark", BACKUP_FILE_SVG),
-            // Open-source IntelliJ New UI dark file icons (Apache-2.0, see harness-native-render/icons/files/NOTICE).
-            ("gitignore", include_str!("../../harness/harness-native-render/icons/files/gitignore.svg")),
-            $(($name, include_str!(concat!("../../harness/harness-native-render/icons/files/", $name, ".svg")))),*
-        ]
-    };
-}
-
 /// All vendored SVG icons embedded directly in the binary (zero external runtime files).
-pub const SVG_SOURCES: &[(&str, &str)] = intellij_dark![
-    "archive_dark",
-    "binaryData_dark",
-    "c_dark",
-    "config_dark",
-    "cpp_dark",
-    "css_dark",
-    "csv_dark",
-    "docker_dark",
-    "editorConfig_dark",
-    "folderGithub_dark",
-    "font_dark",
-    "go_dark",
-    "graphql_dark",
-    "h_dark",
-    "html_dark",
-    "image_dark",
-    "java_dark",
-    "javaScript_dark",
-    "json_dark",
-    "kotlin_dark",
-    "lockFile_dark",
-    "markdown_dark",
-    "nix_dark",
-    "python_dark",
-    "ruby_dark",
-    "rust_dark",
-    "shell_dark",
-    "sql_dark",
-    "swiftLang_dark",
-    "terraform_dark",
-    "text_dark",
-    "toml_dark",
-    "typeScript_dark",
-    "xml_dark",
-    "yaml_dark",
+pub const SVG_SOURCES: &[(&str, &str)] = &[
+    // Two-tone macOS blue folder & RustRover excluded amber folder.
+    ("folder_macos", MACOS_FOLDER_SVG),
+    ("folder_target", EXCLUDED_FOLDER_SVG),
+    // Modern MacBook Pro & remote server icons for prompt host segment & Agent Hub.
+    ("macbook_pro", MACBOOK_PRO_SVG),
+    ("server_rack", SERVER_RACK_SVG),
+    // RustRover / IntelliJ New UI Cargo, Blaze, & Backup file icons.
+    ("cargo_toml", CARGO_TOML_SVG),
+    ("cargo_lock", CARGO_LOCK_SVG),
+    ("blaze_lock", BLAZE_LOCK_SVG),
+    ("backup_dark", BACKUP_FILE_SVG),
+    // Open-source IntelliJ New UI dark file icons (Apache-2.0, see harness-native-render/icons/files/NOTICE).
+    ("gitignore", include_str!("../../harness/harness-native-render/icons/files/gitignore.svg")),
+    ("archive_dark", include_str!("../../harness/harness-native-render/icons/files/archive_dark.svg")),
+    ("binaryData_dark", include_str!("../../harness/harness-native-render/icons/files/binaryData_dark.svg")),
+    ("c_dark", include_str!("../../harness/harness-native-render/icons/files/c_dark.svg")),
+    ("config_dark", include_str!("../../harness/harness-native-render/icons/files/config_dark.svg")),
+    ("cpp_dark", include_str!("../../harness/harness-native-render/icons/files/cpp_dark.svg")),
+    ("css_dark", include_str!("../../harness/harness-native-render/icons/files/css_dark.svg")),
+    ("csv_dark", include_str!("../../harness/harness-native-render/icons/files/csv_dark.svg")),
+    ("docker_dark", include_str!("../../harness/harness-native-render/icons/files/docker_dark.svg")),
+    ("editorConfig_dark", include_str!("../../harness/harness-native-render/icons/files/editorConfig_dark.svg")),
+    ("folderGithub_dark", include_str!("../../harness/harness-native-render/icons/files/folderGithub_dark.svg")),
+    ("font_dark", include_str!("../../harness/harness-native-render/icons/files/font_dark.svg")),
+    ("go_dark", include_str!("../../harness/harness-native-render/icons/files/go_dark.svg")),
+    ("graphql_dark", include_str!("../../harness/harness-native-render/icons/files/graphql_dark.svg")),
+    ("h_dark", include_str!("../../harness/harness-native-render/icons/files/h_dark.svg")),
+    ("html_dark", include_str!("../../harness/harness-native-render/icons/files/html_dark.svg")),
+    ("image_dark", include_str!("../../harness/harness-native-render/icons/files/image_dark.svg")),
+    ("java_dark", include_str!("../../harness/harness-native-render/icons/files/java_dark.svg")),
+    ("javaScript_dark", include_str!("../../harness/harness-native-render/icons/files/javaScript_dark.svg")),
+    ("json_dark", include_str!("../../harness/harness-native-render/icons/files/json_dark.svg")),
+    ("kotlin_dark", include_str!("../../harness/harness-native-render/icons/files/kotlin_dark.svg")),
+    ("lockFile_dark", include_str!("../../harness/harness-native-render/icons/files/lockFile_dark.svg")),
+    ("markdown_dark", include_str!("../../harness/harness-native-render/icons/files/markdown_dark.svg")),
+    ("nix_dark", include_str!("../../harness/harness-native-render/icons/files/nix_dark.svg")),
+    ("python_dark", include_str!("../../harness/harness-native-render/icons/files/python_dark.svg")),
+    ("ruby_dark", include_str!("../../harness/harness-native-render/icons/files/ruby_dark.svg")),
+    ("rust_dark", include_str!("../../harness/harness-native-render/icons/files/rust_dark.svg")),
+    ("shell_dark", include_str!("../../harness/harness-native-render/icons/files/shell_dark.svg")),
+    ("sql_dark", include_str!("../../harness/harness-native-render/icons/files/sql_dark.svg")),
+    ("swiftLang_dark", include_str!("../../harness/harness-native-render/icons/files/swiftLang_dark.svg")),
+    ("terraform_dark", include_str!("../../harness/harness-native-render/icons/files/terraform_dark.svg")),
+    ("text_dark", include_str!("../../harness/harness-native-render/icons/files/text_dark.svg")),
+    ("toml_dark", include_str!("../../harness/harness-native-render/icons/files/toml_dark.svg")),
+    ("typeScript_dark", include_str!("../../harness/harness-native-render/icons/files/typeScript_dark.svg")),
+    ("xml_dark", include_str!("../../harness/harness-native-render/icons/files/xml_dark.svg")),
+    ("yaml_dark", include_str!("../../harness/harness-native-render/icons/files/yaml_dark.svg")),
 ];
 
 /// Parse the vendored SVG icon called `name` into `alloc`; `None` when no icon has that name.

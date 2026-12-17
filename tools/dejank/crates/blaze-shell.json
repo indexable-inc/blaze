@@ -470,6 +470,23 @@
         "crates/blaze-shell/src/svg_icons.rs",
         "crates/blaze-shell/src/yazi.rs"
       ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P2",
+      "summary": "Keep shell input, terminal replies and configuration reloads consistent at malformed or changing boundaries.",
+      "mechanism": "Reject empty PTY programs, invalid history fields and NUL requests. Recover text after malformed escape prefixes and consume charset selectors. Validate the terminal reply status before reporting success. Recheck file metadata before parsing and distinguish Unix file replacements. Replace the four private macros with explicit text methods, an icon table, key classification and action dispatch.",
+      "files": [
+        "crates/blaze-shell/src/config.rs",
+        "crates/blaze-shell/src/editor.rs",
+        "crates/blaze-shell/src/host.rs",
+        "crates/blaze-shell/src/layout.rs",
+        "crates/blaze-shell/src/main.rs",
+        "crates/blaze-shell/src/pty.rs",
+        "crates/blaze-shell/src/svg_icons.rs",
+        "crates/blaze-shell/src/term_server.rs",
+        "crates/blaze-shell/src/view.rs"
+      ]
     }
   ],
   "open": [],
@@ -491,6 +508,7 @@
     "H361 static audit. Kept four private macros. content_actions and non_shortcut_keys supply exhaustive match patterns, styled_text generates eight public methods and intellij_dark builds literal paths for include_str!. No allow attributes. Remaining discards include diagnostic writes, formatting, prefetch, teardown and UI return values.",
     "H392 static audit found no outside callers for the changed PTY and render errors. Updated the shell for fallible config parsing. No legacy blaze-own containers found. Kept host std buffers and four syntax-generating macros. No blaze-std dependency.",
     "H413 Non-finite numeric results now surface a JSON encoding error instead of silently becoming null. The shell host remains on Rust 2024 without adding a blaze-std dependency.",
-    "H444 Static review. The apps workspace supplies Rust 2024. main.rs and pty.rs require Rust std for host I/O, processes and threads. AppKit and Metal use unsafe objc2 bindings. Four macro_rules! definitions remain across main.rs, view.rs and svg_icons.rs. #4277 generated cells have their own edition and the host owns the result before clearing input. No direct blaze-std dependency."
+    "H444 Static review. The apps workspace supplies Rust 2024. main.rs and pty.rs require Rust std for host I/O, processes and threads. AppKit and Metal use unsafe objc2 bindings. Four macro_rules! definitions remain across main.rs, view.rs and svg_icons.rs. #4277 generated cells have their own edition and the host owns the result before clearing input. No direct blaze-std dependency.",
+    "H465 Static review removed styled_text, content_actions, non_shortcut_keys and intellij_dark. Host I/O and platform bindings still require the Rust host edition. Added regression cases for PTY startup, escape recovery, terminal replies, history and config reloads. No builds or tests ran."
   ]
 }

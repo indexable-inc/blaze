@@ -93,6 +93,55 @@ fn initialize_notification_and_ping_lifecycle() {
 }
 
 #[test]
+fn initialize_and_ping_reject_unexpected_params_before_dispatch() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut core = McpCore::new();
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVerison":"v"}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"_meta":{},"cursor":1}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":[]}"#,
+        ] {
+            let step = core.step(frame.as_bytes());
+            assert!(matches!(&step, Step::Reply(s) if s.as_str().contains(r#""id":7,"#)));
+            assert_error_code(step, ERR_INVALID_PARAMS, None);
+            assert!(!core.is_initialized());
+        }
+        let ping = core.step(
+            br#"{"jsonrpc":"2.0","id":8,"method":"ping","params":{"_meta":{"client/custom":true}}}"#,
+        );
+        assert!(matches!(&ping, Step::Reply(s) if s.as_str().contains(r#""result":{}"#)));
+        ping.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn malformed_frames_do_not_initialize_or_poison_the_next_request() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut core = McpCore::new();
+        for frame in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize""#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}{}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping","meth\u006fd":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"_meta":{},"_meta":{}}}"#,
+        ] {
+            assert_error_code(core.step(frame.as_bytes()), ERR_PARSE, None);
+            assert!(!core.is_initialized());
+        }
+        let init = core.step(
+            br#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{"experimental":{}},"_meta":{}}}"#,
+        );
+        assert!(core.is_initialized());
+        init.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn tools_list_exposes_exactly_two_tools() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);

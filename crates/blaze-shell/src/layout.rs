@@ -5442,6 +5442,18 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
                     i += 2;
                     continue;
                 }
+                0x20..=0x2f => {
+                    // ESC intermediates (e.g. charset selection ESC ( B)
+                    // take one final byte. Leave an invalid suffix for text.
+                    i += 2;
+                    while matches!(bytes.get(i), Some(0x20..=0x2f)) {
+                        i += 1;
+                    }
+                    if matches!(bytes.get(i), Some(0x30..=0x7e)) {
+                        i += 1;
+                    }
+                    continue;
+                }
                 next => {
                     // Preserve a new ESC or Unicode scalar after an invalid escape.
                     i += if (0x20..=0x7e).contains(&next) { 2 } else { 1 };
@@ -10366,6 +10378,14 @@ mod tests {
         assert!(!spans[0].style.bold);
         assert_eq!(spans[1].text, "b");
         assert!(spans[1].style.bold);
+    }
+
+    #[test]
+    fn charset_escapes_hide_finals_and_preserve_invalid_suffixes() {
+        let mut style = super::AnsiStyle::default();
+        let spans = super::parse_ansi_sgr_spans("a\x1b(Bb\x1b$(@c\x1b(雪\x1b(", &mut style);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "abc雪");
     }
 
     #[test]

@@ -525,26 +525,6 @@ mod macos_app {
         };
         cursor.set();
     }
-    // Shared alternatives keep the workspace and agent hit tests exhaustive.
-    macro_rules! content_actions {
-        () => {
-            (HitAction::ForkBlock(_) | HitAction::ToggleFold(_) | HitAction::ToggleTableView(_)
-            | HitAction::ToggleHiddenCols(_) | HitAction::TogglePtyFullscreen
-            | HitAction::FindToggleCase | HitAction::FindNext | HitAction::FindPrev
-            | HitAction::FindClose | HitAction::SysMonToggleTree(_)
-            | HitAction::SysMonToggleCumulative(_) | HitAction::SysMonRequestKill(_)
-            | HitAction::SysMonTogglePause(_) | HitAction::SysMonSort { .. }
-            | HitAction::SysMonSelectRow { .. } | HitAction::SysMonToggleCollapse { .. }
-            | HitAction::SysMonClose(_) | HitAction::FocusPaneBlock { .. }
-            | HitAction::InspectProcessPid(_) | HitAction::KillProcessPid(_)
-            | HitAction::SortTableColumn { .. } | HitAction::ToggleExpandCell { .. }
-            | HitAction::SelectCompletion(_) | HitAction::SelectHistory(_)
-            | HitAction::SelectPalette(_) | HitAction::CycleHistoryScope | HitAction::OpenBranchPicker
-            | HitAction::SwitchGitBranch(_) | HitAction::ChangeDir(_) | HitAction::InsertToken(_)
-            | HitAction::InsertLiveHint { .. } | HitAction::RunCommand(_) | HitAction::OpenLink { .. }
-            | HitAction::CopyText(_))
-        };
-    }
 
     fn cursor_for_point(
         scene: &Scene,
@@ -585,7 +565,22 @@ mod macos_app {
                     CursorKind::ResizeEW
                 }
                 HitAction::FocusInlinePty(_) => CursorKind::IBeam,
-                content_actions!() | HitAction::SwitchBranch(_) | HitAction::ForkActiveBranch
+                HitAction::ForkBlock(_) | HitAction::ToggleFold(_) | HitAction::ToggleTableView(_)
+                | HitAction::ToggleHiddenCols(_) | HitAction::TogglePtyFullscreen
+                | HitAction::FindToggleCase | HitAction::FindNext | HitAction::FindPrev
+                | HitAction::FindClose | HitAction::SysMonToggleTree(_)
+                | HitAction::SysMonToggleCumulative(_) | HitAction::SysMonRequestKill(_)
+                | HitAction::SysMonTogglePause(_) | HitAction::SysMonSort { .. }
+                | HitAction::SysMonSelectRow { .. } | HitAction::SysMonToggleCollapse { .. }
+                | HitAction::SysMonClose(_) | HitAction::FocusPaneBlock { .. }
+                | HitAction::InspectProcessPid(_) | HitAction::KillProcessPid(_)
+                | HitAction::SortTableColumn { .. } | HitAction::ToggleExpandCell { .. }
+                | HitAction::SelectCompletion(_) | HitAction::SelectHistory(_)
+                | HitAction::SelectPalette(_) | HitAction::CycleHistoryScope | HitAction::OpenBranchPicker
+                | HitAction::SwitchGitBranch(_) | HitAction::ChangeDir(_) | HitAction::InsertToken(_)
+                | HitAction::InsertLiveHint { .. } | HitAction::RunCommand(_) | HitAction::OpenLink { .. }
+                | HitAction::CopyText(_)
+                | HitAction::SwitchBranch(_) | HitAction::ForkActiveBranch
                 | HitAction::ResetZoom | HitAction::SwitchTab(_) | HitAction::SwitchTabBranch { .. }
                 | HitAction::ToggleSidebar | HitAction::NewTab | HitAction::CloseTab(_)
                 | HitAction::SplitPane(_) | HitAction::NewWindow | HitAction::FocusPane(_)
@@ -1401,11 +1396,35 @@ mod macos_app {
         })
     }
 
-    // These keys have no dedicated arm in the editor, sysmon or overlay key
-    // dispatchers. They can still supply text or trigger application shortcuts.
-    macro_rules! non_shortcut_keys {
-        () => {
-            (Key::Unidentified | Key::Backquote | Key::Backslash | Key::BracketRight | Key::Comma
+    // Keep physical keys for application and Ctrl shortcuts. For navigation,
+    // let AppKit supply the text for all other keys in the active layout.
+    #[derive(Clone, Copy)]
+    enum EditKey {
+        Backspace, Enter, NumpadEnter, Tab, Delete, End, Home, PageDown, PageUp,
+        ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Escape, Space, Text,
+    }
+
+    fn edit_key(key: Key) -> EditKey {
+        match key {
+            Key::Backspace => EditKey::Backspace,
+            Key::Enter => EditKey::Enter,
+            Key::NumpadEnter => EditKey::NumpadEnter,
+            Key::Tab => EditKey::Tab,
+            Key::Delete => EditKey::Delete,
+            Key::End => EditKey::End,
+            Key::Home => EditKey::Home,
+            Key::PageDown => EditKey::PageDown,
+            Key::PageUp => EditKey::PageUp,
+            Key::ArrowDown => EditKey::ArrowDown,
+            Key::ArrowLeft => EditKey::ArrowLeft,
+            Key::ArrowRight => EditKey::ArrowRight,
+            Key::ArrowUp => EditKey::ArrowUp,
+            Key::Escape => EditKey::Escape,
+            Key::Space => EditKey::Space,
+            Key::BracketLeft | Key::KeyA | Key::KeyB | Key::KeyC | Key::KeyE
+            | Key::KeyF | Key::KeyK | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
+            | Key::KeyW
+            | Key::Unidentified | Key::Backquote | Key::Backslash | Key::BracketRight | Key::Comma
             | Key::Digit0 | Key::Digit1 | Key::Digit2 | Key::Digit3 | Key::Digit4 | Key::Digit5
             | Key::Digit6 | Key::Digit7 | Key::Digit8 | Key::Digit9 | Key::Equal | Key::IntlBackslash
             | Key::IntlRo | Key::IntlYen | Key::KeyD | Key::KeyG | Key::KeyH | Key::KeyI | Key::KeyJ
@@ -1433,8 +1452,8 @@ mod macos_app {
             | Key::MediaPlayPause | Key::MediaSelect | Key::MediaStop | Key::MediaTrackNext
             | Key::MediaTrackPrevious | Key::Power | Key::Sleep | Key::AudioVolumeDown
             | Key::AudioVolumeMute | Key::AudioVolumeUp | Key::WakeUp | Key::Copy | Key::Cut
-            | Key::Paste)
-        };
+            | Key::Paste => EditKey::Text,
+        }
     }
 
     fn digit_slot(key: Key) -> Option<usize> {
@@ -1460,21 +1479,19 @@ mod macos_app {
 
     fn to_vim_key(key: Key, text: &str, ctrl: bool, alt: bool, shift: bool) -> Option<VimKeyEvent> {
         let mods = VimMods { ctrl, alt, shift };
-        let code = match key {
-            Key::Escape => VimKeyCode::Escape,
-            Key::Enter | Key::NumpadEnter => VimKeyCode::Enter,
-            Key::Backspace => VimKeyCode::Backspace,
-            Key::Delete => VimKeyCode::Delete,
-            Key::ArrowLeft => VimKeyCode::Left,
-            Key::ArrowRight => VimKeyCode::Right,
-            Key::ArrowUp => VimKeyCode::Up,
-            Key::ArrowDown => VimKeyCode::Down,
-            Key::Home => VimKeyCode::Home,
-            Key::End => VimKeyCode::End,
-            Key::Tab => VimKeyCode::Tab,
-            non_shortcut_keys!() | Key::BracketLeft | Key::KeyA | Key::KeyB | Key::KeyC | Key::KeyE
-            | Key::KeyF | Key::KeyK | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-            | Key::KeyW | Key::Space | Key::PageDown | Key::PageUp => {
+        let code = match edit_key(key) {
+            EditKey::Escape => VimKeyCode::Escape,
+            EditKey::Enter | EditKey::NumpadEnter => VimKeyCode::Enter,
+            EditKey::Backspace => VimKeyCode::Backspace,
+            EditKey::Delete => VimKeyCode::Delete,
+            EditKey::ArrowLeft => VimKeyCode::Left,
+            EditKey::ArrowRight => VimKeyCode::Right,
+            EditKey::ArrowUp => VimKeyCode::Up,
+            EditKey::ArrowDown => VimKeyCode::Down,
+            EditKey::Home => VimKeyCode::Home,
+            EditKey::End => VimKeyCode::End,
+            EditKey::Tab => VimKeyCode::Tab,
+            EditKey::Text | EditKey::Space | EditKey::PageDown | EditKey::PageUp => {
                 if ctrl {
                     let ch = if key == Key::KeyR {
                         'r'
@@ -4723,58 +4740,52 @@ mod macos_app {
                                 }
                                 // Navigation & editing inside the composer when no PTY accepts input.
                                 if !shell.pty_accepts_input() {
-                                    match key {
-                                        Key::ArrowLeft => {
+                                    match edit_key(key) {
+                                        EditKey::ArrowLeft => {
                                             shell.editor.move_home(shift);
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                             continue;
                                         }
-                                        Key::ArrowRight => {
+                                        EditKey::ArrowRight => {
                                             shell.editor.move_end(shift);
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                             continue;
                                         }
-                                        Key::Backspace => {
+                                        EditKey::Backspace => {
                                             shell.editor.kill_to_line_start();
                                             popup_engaged = false;
                                             shell.refresh_editor_assist(false);
                                             dirty = true;
                                             continue;
                                         }
-                                        non_shortcut_keys!() | Key::BracketLeft | Key::KeyA
-                                        | Key::KeyB | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK
-                                        | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-                                        | Key::KeyW | Key::Enter | Key::Space | Key::Tab | Key::Delete
-                                        | Key::End | Key::Home | Key::PageDown | Key::PageUp
-                                        | Key::ArrowDown | Key::ArrowUp | Key::NumpadEnter
-                                        | Key::Escape => {}
+                                        EditKey::Text | EditKey::Enter | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                        | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                        | EditKey::ArrowDown | EditKey::ArrowUp | EditKey::NumpadEnter
+                                        | EditKey::Escape => {}
                                     }
                                 } else if let Some(ap) = &shell.active_pty {
                                     // Standard macOS terminal Command line-editing shortcuts inside PTYs
                                     // (Claude Code, zsh, vim, etc.): Cmd+Backspace -> Ctrl+U,
                                     // Cmd+Left -> Ctrl+A, Cmd+Right -> Ctrl+E.
-                                    match key {
-                                        Key::Backspace => {
+                                    match edit_key(key) {
+                                        EditKey::Backspace => {
                                             ap.pty.write_all(b"\x15");
                                             continue;
                                         }
-                                        Key::ArrowLeft => {
+                                        EditKey::ArrowLeft => {
                                             ap.pty.write_all(b"\x01");
                                             continue;
                                         }
-                                        Key::ArrowRight => {
+                                        EditKey::ArrowRight => {
                                             ap.pty.write_all(b"\x05");
                                             continue;
                                         }
-                                        non_shortcut_keys!() | Key::BracketLeft | Key::KeyA
-                                        | Key::KeyB | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK
-                                        | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-                                        | Key::KeyW | Key::Enter | Key::Space | Key::Tab | Key::Delete
-                                        | Key::End | Key::Home | Key::PageDown | Key::PageUp
-                                        | Key::ArrowDown | Key::ArrowUp | Key::NumpadEnter
-                                        | Key::Escape => {}
+                                        EditKey::Text | EditKey::Enter | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                        | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                        | EditKey::ArrowDown | EditKey::ArrowUp | EditKey::NumpadEnter
+                                        | EditKey::Escape => {}
                                     }
                                 }
 
@@ -4901,22 +4912,19 @@ mod macos_app {
                                     .map(|blk| &mut blk.body)
                                 {
                                     let handled = if sm.confirm_kill.is_some() {
-                                        match key {
-                                            Key::Escape => {
+                                        match edit_key(key) {
+                                            EditKey::Escape => {
                                                 sm.cancel_kill();
                                                 true
                                             }
-                                            Key::Enter | Key::NumpadEnter => {
+                                            EditKey::Enter | EditKey::NumpadEnter => {
                                                 sm.confirm_kill_selected(false);
                                                 true
                                             }
-                                            non_shortcut_keys!() | Key::BracketLeft | Key::KeyA
-                                            | Key::KeyB | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK
-                                            | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-                                            | Key::KeyW | Key::Backspace | Key::Space | Key::Tab
-                                            | Key::Delete | Key::End | Key::Home | Key::PageDown
-                                            | Key::PageUp | Key::ArrowDown | Key::ArrowLeft
-                                            | Key::ArrowRight | Key::ArrowUp => {
+                                            EditKey::Text | EditKey::Backspace | EditKey::Space | EditKey::Tab
+                                            | EditKey::Delete | EditKey::End | EditKey::Home | EditKey::PageDown
+                                            | EditKey::PageUp | EditKey::ArrowDown | EditKey::ArrowLeft
+                                            | EditKey::ArrowRight | EditKey::ArrowUp => {
                                                 let txt = keys::text_of(&ev);
                                                 if txt == "y" || txt == "Y" {
                                                     sm.confirm_kill_selected(false);
@@ -4929,17 +4937,17 @@ mod macos_app {
                                             }
                                         }
                                     } else if sm.filter_focused {
-                                        match key {
-                                            Key::Escape => {
+                                        match edit_key(key) {
+                                            EditKey::Escape => {
                                                 sm.filter_focused = false;
                                                 sm.clear_filter();
                                                 true
                                             }
-                                            Key::Enter | Key::NumpadEnter => {
+                                            EditKey::Enter | EditKey::NumpadEnter => {
                                                 sm.filter_focused = false;
                                                 true
                                             }
-                                            Key::Backspace => {
+                                            EditKey::Backspace => {
                                                 if flags.contains(NSEventModifierFlags::Command) {
                                                     sm.clear_filter();
                                                 } else {
@@ -4947,20 +4955,17 @@ mod macos_app {
                                                 }
                                                 true
                                             }
-                                            Key::ArrowUp => {
+                                            EditKey::ArrowUp => {
                                                 sm.move_selection(-1, vis_rows);
                                                 true
                                             }
-                                            Key::ArrowDown => {
+                                            EditKey::ArrowDown => {
                                                 sm.move_selection(1, vis_rows);
                                                 true
                                             }
-                                            non_shortcut_keys!() | Key::BracketLeft | Key::KeyA
-                                            | Key::KeyB | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK
-                                            | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-                                            | Key::KeyW | Key::Space | Key::Tab | Key::Delete
-                                            | Key::End | Key::Home | Key::PageDown | Key::PageUp
-                                            | Key::ArrowLeft | Key::ArrowRight if !flags.contains(NSEventModifierFlags::Command)
+                                            EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                            | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                            | EditKey::ArrowLeft | EditKey::ArrowRight if !flags.contains(NSEventModifierFlags::Command)
                                                 && !ctrl
                                                 && !alt =>
                                             {
@@ -4974,17 +4979,14 @@ mod macos_app {
                                                 }
                                                 any
                                             }
-                                            non_shortcut_keys!() | Key::BracketLeft | Key::KeyA
-                                            | Key::KeyB | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK
-                                            | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-                                            | Key::KeyW | Key::Space | Key::Tab | Key::Delete
-                                            | Key::End | Key::Home | Key::PageDown | Key::PageUp
-                                            | Key::ArrowLeft | Key::ArrowRight => false,
+                                            EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete
+                                            | EditKey::End | EditKey::Home | EditKey::PageDown | EditKey::PageUp
+                                            | EditKey::ArrowLeft | EditKey::ArrowRight => false,
                                         }
                                     } else if !flags.contains(NSEventModifierFlags::Command) && !alt {
                                         let txt = keys::text_of(&ev);
-                                        match key {
-                                            Key::Escape => {
+                                        match edit_key(key) {
+                                            EditKey::Escape => {
                                                 if !sm.filter_input.is_empty() {
                                                     sm.clear_filter();
                                                 } else {
@@ -4993,44 +4995,41 @@ mod macos_app {
                                                 }
                                                 true
                                             }
-                                            Key::ArrowUp => {
+                                            EditKey::ArrowUp => {
                                                 sm.move_selection(-1, vis_rows);
                                                 true
                                             }
-                                            Key::ArrowDown => {
+                                            EditKey::ArrowDown => {
                                                 sm.move_selection(1, vis_rows);
                                                 true
                                             }
-                                            Key::ArrowLeft => {
+                                            EditKey::ArrowLeft => {
                                                 sm.collapse_or_parent(vis_rows);
                                                 true
                                             }
-                                            Key::ArrowRight => {
+                                            EditKey::ArrowRight => {
                                                 sm.expand_or_child(vis_rows);
                                                 true
                                             }
-                                            Key::PageUp => {
+                                            EditKey::PageUp => {
                                                 sm.move_selection(-(isize::try_from(vis_rows).unwrap_or(isize::MAX)), vis_rows);
                                                 true
                                             }
-                                            Key::PageDown => {
+                                            EditKey::PageDown => {
                                                 sm.move_selection(isize::try_from(vis_rows).unwrap_or(isize::MAX), vis_rows);
                                                 true
                                             }
-                                            Key::Space | Key::Enter | Key::NumpadEnter => {
+                                            EditKey::Space | EditKey::Enter | EditKey::NumpadEnter => {
                                                 sm.toggle_selected_collapse();
                                                 true
                                             }
-                                            Key::KeyC if ctrl => {
+                                            EditKey::Text if ctrl && key == Key::KeyC => {
                                                 sm.running = false;
                                                 close_sysmon = true;
                                                 true
                                             }
-                                            non_shortcut_keys!() | Key::KeyC | Key::BracketLeft | Key::KeyA
-                                            | Key::KeyB | Key::KeyE | Key::KeyF | Key::KeyK | Key::KeyL
-                                            | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU | Key::KeyW
-                                            | Key::Backspace | Key::Tab | Key::Delete | Key::End
-                                            | Key::Home if !ctrl => match txt.as_str() {
+                                            EditKey::Text | EditKey::Backspace | EditKey::Tab | EditKey::Delete | EditKey::End
+                                            | EditKey::Home if !ctrl => match txt.as_str() {
                                                 "q" => {
                                                     sm.running = false;
                                                     close_sysmon = true;
@@ -5100,11 +5099,8 @@ mod macos_app {
                                                 }
                                                 _ => false,
                                             },
-                                            non_shortcut_keys!() | Key::KeyC | Key::BracketLeft | Key::KeyA
-                                            | Key::KeyB | Key::KeyE | Key::KeyF | Key::KeyK | Key::KeyL
-                                            | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU | Key::KeyW
-                                            | Key::Backspace | Key::Tab | Key::Delete | Key::End
-                                            | Key::Home => false,
+                                            EditKey::Text | EditKey::Backspace | EditKey::Tab | EditKey::Delete | EditKey::End
+                                            | EditKey::Home => false,
                                         }
                                     } else {
                                         false
@@ -5123,19 +5119,16 @@ mod macos_app {
                             // 0a. Native `y` (Yazi 3-column file manager) keyboard handling.
                             if let Some(yazi) = &mut shell.yazi {
                                 let text = keys::text_of(&ev);
-                                let kname = match key {
-                                    Key::Escape => "Escape",
-                                    Key::Enter | Key::NumpadEnter => "Enter",
-                                    Key::Backspace => "Backspace",
-                                    Key::ArrowUp => "Up",
-                                    Key::ArrowDown => "Down",
-                                    Key::ArrowLeft => "Left",
-                                    Key::ArrowRight => "Right",
-                                    non_shortcut_keys!() | Key::BracketLeft | Key::KeyA | Key::KeyB
-                                    | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK | Key::KeyL
-                                    | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU | Key::KeyW
-                                    | Key::Space | Key::Tab | Key::Delete | Key::End | Key::Home
-                                    | Key::PageDown | Key::PageUp => "",
+                                let kname = match edit_key(key) {
+                                    EditKey::Escape => "Escape",
+                                    EditKey::Enter | EditKey::NumpadEnter => "Enter",
+                                    EditKey::Backspace => "Backspace",
+                                    EditKey::ArrowUp => "Up",
+                                    EditKey::ArrowDown => "Down",
+                                    EditKey::ArrowLeft => "Left",
+                                    EditKey::ArrowRight => "Right",
+                                    EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete | EditKey::End | EditKey::Home
+                                    | EditKey::PageDown | EditKey::PageUp => "",
                                 };
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
                                 let act = yazi.handle_key(kname, ch);
@@ -5168,19 +5161,16 @@ mod macos_app {
                             // 0b. Native `agent` multi-server interactive fleet hub keyboard handling.
                             if let Some(hub) = &mut shell.agent_hub {
                                 let text = keys::text_of(&ev);
-                                let kname = match key {
-                                    Key::Escape => "Escape",
-                                    Key::Enter | Key::NumpadEnter => "Enter",
-                                    Key::Backspace => "Backspace",
-                                    Key::ArrowUp => "Up",
-                                    Key::ArrowDown => "Down",
-                                    Key::PageUp => "PageUp",
-                                    Key::PageDown => "PageDown",
-                                    non_shortcut_keys!() | Key::BracketLeft | Key::KeyA | Key::KeyB
-                                    | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK | Key::KeyL
-                                    | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU | Key::KeyW
-                                    | Key::Space | Key::Tab | Key::Delete | Key::End | Key::Home
-                                    | Key::ArrowLeft | Key::ArrowRight => "",
+                                let kname = match edit_key(key) {
+                                    EditKey::Escape => "Escape",
+                                    EditKey::Enter | EditKey::NumpadEnter => "Enter",
+                                    EditKey::Backspace => "Backspace",
+                                    EditKey::ArrowUp => "Up",
+                                    EditKey::ArrowDown => "Down",
+                                    EditKey::PageUp => "PageUp",
+                                    EditKey::PageDown => "PageDown",
+                                    EditKey::Text | EditKey::Space | EditKey::Tab | EditKey::Delete | EditKey::End | EditKey::Home
+                                    | EditKey::ArrowLeft | EditKey::ArrowRight => "",
                                 };
                                 let ch = if !ctrl && !alt { text.chars().next() } else { None };
                                 match hub.handle_key(kname, ch) {
@@ -5240,8 +5230,8 @@ mod macos_app {
                                 }
 
                                 let mut keep = true;
-                                match (key, ch) {
-                                    (Key::Escape, _) => {
+                                match (edit_key(key), ch) {
+                                    (EditKey::Escape, _) => {
                                         if nav.visual.is_some() {
                                             nav.visual = None;
                                         } else {
@@ -5254,13 +5244,13 @@ mod macos_app {
                                             shell.editor.enter_vim_insert();
                                         }
                                     }
-                                    (Key::ArrowLeft, _) | (_, Some('h')) => {
+                                    (EditKey::ArrowLeft, _) | (_, Some('h')) => {
                                         nav.col = nav.col.saturating_sub(1);
                                     }
-                                    (Key::ArrowRight, _) | (_, Some('l')) => {
+                                    (EditKey::ArrowRight, _) | (_, Some('l')) => {
                                         nav.col = (nav.col + 1).min(max_col);
                                     }
-                                    (Key::ArrowUp, _) | (_, Some('k')) => {
+                                    (EditKey::ArrowUp, _) | (_, Some('k')) => {
                                         if nav.line > 0 {
                                             nav.line -= 1;
                                         } else if shell.scroll_y > 0.0 {
@@ -5268,7 +5258,7 @@ mod macos_app {
                                             shell.auto_scroll_bottom = false;
                                         }
                                     }
-                                    (Key::ArrowDown, _) | (_, Some('j')) => {
+                                    (EditKey::ArrowDown, _) | (_, Some('j')) => {
                                         if nav.line + 1 < vlines.len() {
                                             nav.line += 1;
                                         } else if nav.visual.is_none() {
@@ -5316,7 +5306,7 @@ mod macos_app {
                                             }
                                         };
                                     }
-                                    (_, Some('y')) | (Key::Enter, _) => {
+                                    (_, Some('y')) | (EditKey::Enter, _) => {
                                         let (_, _, yanked) = output_nav_geometry(&vlines, m, nav);
                                         if !yanked.is_empty() {
                                             copy_to_pasteboard(&yanked);
@@ -5325,12 +5315,9 @@ mod macos_app {
                                         keep = false;
                                     }
                                     (
-                                        non_shortcut_keys!() | Key::BracketLeft | Key::KeyA
-                                        | Key::KeyB | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK
-                                        | Key::KeyL | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU
-                                        | Key::KeyW | Key::Backspace | Key::Space | Key::Tab
-                                        | Key::Delete | Key::End | Key::Home | Key::PageDown
-                                        | Key::PageUp | Key::NumpadEnter,
+                                        EditKey::Text | EditKey::Backspace | EditKey::Space | EditKey::Tab
+                                        | EditKey::Delete | EditKey::End | EditKey::Home | EditKey::PageDown
+                                        | EditKey::PageUp | EditKey::NumpadEnter,
                                         Some(_) | None,
                                     ) => {}
                                 }
@@ -5481,100 +5468,81 @@ mod macos_app {
                                     }
                                 }
                             } else if ctrl {
-                                match key {
-                                    Key::KeyR => {
-                                        let cwd = shell.prompt.cwd.clone();
-                                        let host = shell.prompt.host.clone();
-                                        shell.editor.start_reverse_search_for(&host, &cwd);
+                                if key == Key::KeyR {
+                                    let cwd = shell.prompt.cwd.clone();
+                                    let host = shell.prompt.host.clone();
+                                    shell.editor.start_reverse_search_for(&host, &cwd);
+                                } else if key == Key::KeyL {
+                                    shell.store.clear_active_branch();
+                                    shell.scroll_y = 0.0;
+                                    overlays.selection = None;
+                                    overlays.nav = None;
+                                } else if key == Key::Space {
+                                    let st = shell.store.active_state().fork();
+                                    let cols = shell.recent_table_columns();
+                                    shell.editor.trigger_completion_with_cols(&st, &cols);
+                                    popup_engaged = !shell.editor.completions.is_empty();
+                                } else if key == Key::KeyP {
+                                    if !shell.editor.completions.is_empty() {
+                                        popup_engaged = true;
                                     }
-                                    Key::KeyL => {
-                                        shell.store.clear_active_branch();
-                                        shell.scroll_y = 0.0;
-                                        overlays.selection = None;
-                                        overlays.nav = None;
+                                    shell.editor.move_up();
+                                    if shell.editor.completions.is_empty() {
+                                        shell.refresh_editor_assist(false);
                                     }
-                                    Key::Space => {
-                                        let st = shell.store.active_state().fork();
-                                        let cols = shell.recent_table_columns();
-                                        shell.editor.trigger_completion_with_cols(&st, &cols);
-                                        popup_engaged = !shell.editor.completions.is_empty();
+                                } else if key == Key::KeyN {
+                                    if !shell.editor.completions.is_empty() {
+                                        popup_engaged = true;
                                     }
-                                    Key::KeyP => {
-                                        if !shell.editor.completions.is_empty() {
-                                            popup_engaged = true;
-                                        }
-                                        shell.editor.move_up();
-                                        if shell.editor.completions.is_empty() {
-                                            shell.refresh_editor_assist(false);
-                                        }
+                                    shell.editor.move_down();
+                                    if shell.editor.completions.is_empty() {
+                                        shell.refresh_editor_assist(false);
                                     }
-                                    Key::KeyN => {
-                                        if !shell.editor.completions.is_empty() {
-                                            popup_engaged = true;
-                                        }
-                                        shell.editor.move_down();
-                                        if shell.editor.completions.is_empty() {
-                                            shell.refresh_editor_assist(false);
-                                        }
+                                } else if key == Key::BracketLeft {
+                                    if !shell.editor.completions.is_empty() {
+                                        shell.editor.suppress_completions();
+                                        popup_engaged = false;
+                                    } else {
+                                        shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
                                     }
-                                    Key::BracketLeft => {
-                                        if !shell.editor.completions.is_empty() {
-                                            shell.editor.suppress_completions();
-                                            popup_engaged = false;
-                                        } else {
-                                            shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
-                                        }
-                                    }
-                                    Key::KeyC => {
-                                        // At an empty prompt Ctrl-C cancels the running command.
-                                        if !shell.editor.text.is_empty() || !shell.cancel_newest_running() {
-                                            shell.editor.dismiss_completions();
-                                            shell.editor.clear_line();
-                                            popup_engaged = false;
-                                        }
-                                    }
-                                    Key::KeyU => {
+                                } else if key == Key::KeyC {
+                                    // At an empty prompt Ctrl-C cancels the running command.
+                                    if !shell.editor.text.is_empty() || !shell.cancel_newest_running() {
+                                        shell.editor.dismiss_completions();
                                         shell.editor.clear_line();
                                         popup_engaged = false;
                                     }
-                                    Key::KeyK => {
-                                        shell.editor.kill_to_end();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyW => {
-                                        shell.editor.kill_word_back();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyA => {
-                                        shell.editor.move_home(shift);
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyE => {
-                                        shell.editor.move_end(shift);
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyF => {
-                                        shell.editor.move_right(shift);
-                                        shell.editor.dismiss_completions();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    Key::KeyB => {
-                                        shell.editor.move_left(shift);
-                                        shell.editor.dismiss_completions();
-                                        popup_engaged = false;
-                                        shell.refresh_editor_assist(false);
-                                    }
-                                    non_shortcut_keys!() | Key::Backspace | Key::Enter | Key::Tab
-                                    | Key::Delete | Key::End | Key::Home | Key::PageDown | Key::PageUp
-                                    | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp
-                                    | Key::NumpadEnter | Key::Escape => {}
+                                } else if key == Key::KeyU {
+                                    shell.editor.clear_line();
+                                    popup_engaged = false;
+                                } else if key == Key::KeyK {
+                                    shell.editor.kill_to_end();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyW {
+                                    shell.editor.kill_word_back();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyA {
+                                    shell.editor.move_home(shift);
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyE {
+                                    shell.editor.move_end(shift);
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyF {
+                                    shell.editor.move_right(shift);
+                                    shell.editor.dismiss_completions();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
+                                } else if key == Key::KeyB {
+                                    shell.editor.move_left(shift);
+                                    shell.editor.dismiss_completions();
+                                    popup_engaged = false;
+                                    shell.refresh_editor_assist(false);
                                 }
                             } else {
-                                match key {
-                                    Key::Enter | Key::NumpadEnter => {
+                                match edit_key(key) {
+                                    EditKey::Enter | EditKey::NumpadEnter => {
                                         if shift || shell.editor.is_incomplete() {
                                             shell.editor.insert_char('\n');
                                             popup_engaged = false;
@@ -5593,7 +5561,7 @@ mod macos_app {
                                             shell.submit_command(&cmd, cols, rows, cpx, true);
                                         }
                                     }
-                                    Key::Tab => {
+                                    EditKey::Tab => {
                                         if shift && !shell.editor.completions.is_empty() {
                                             // Shift+Tab cycles backward through the completion popup.
                                             popup_engaged = true;
@@ -5620,7 +5588,7 @@ mod macos_app {
                                             }
                                         }
                                     }
-                                    Key::Escape => {
+                                    EditKey::Escape => {
                                         if !shell.editor.completions.is_empty() {
                                             shell.editor.suppress_completions();
                                             popup_engaged = false;
@@ -5628,7 +5596,7 @@ mod macos_app {
                                             shell.editor.feed_vim_key(VimKeyEvent::key(VimKeyCode::Escape));
                                         }
                                     }
-                                    Key::Backspace => {
+                                    EditKey::Backspace => {
                                         let keep_open = !shell.editor.completions.is_empty();
                                         if alt {
                                             shell.editor.kill_word_back();
@@ -5638,7 +5606,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(keep_open);
                                     }
-                                    Key::Delete => {
+                                    EditKey::Delete => {
                                         let keep_open = !shell.editor.completions.is_empty();
                                         if alt {
                                             shell.editor.kill_word_forward();
@@ -5648,7 +5616,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(keep_open);
                                     }
-                                    Key::ArrowLeft => {
+                                    EditKey::ArrowLeft => {
                                         if alt {
                                             shell.editor.move_word_left(shift);
                                         } else {
@@ -5658,7 +5626,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::ArrowRight => {
+                                    EditKey::ArrowRight => {
                                         if alt {
                                             shell.editor.move_word_right(shift);
                                         } else {
@@ -5668,7 +5636,7 @@ mod macos_app {
                                         popup_engaged = false;
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::ArrowUp => {
+                                    EditKey::ArrowUp => {
                                         if !shell.editor.completions.is_empty() {
                                             popup_engaged = true;
                                         }
@@ -5677,7 +5645,7 @@ mod macos_app {
                                             shell.refresh_editor_assist(false);
                                         }
                                     }
-                                    Key::ArrowDown => {
+                                    EditKey::ArrowDown => {
                                         if !shell.editor.completions.is_empty() {
                                             popup_engaged = true;
                                         }
@@ -5686,21 +5654,21 @@ mod macos_app {
                                             shell.refresh_editor_assist(false);
                                         }
                                     }
-                                    Key::Home => {
+                                    EditKey::Home => {
                                         shell.editor.move_home(shift);
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::End => {
+                                    EditKey::End => {
                                         shell.editor.move_end(shift);
                                         shell.refresh_editor_assist(false);
                                     }
-                                    Key::PageUp => {
+                                    EditKey::PageUp => {
                                         shell.scroll_y = (shell.scroll_y
                                             - shell.last_scene.scroll_viewport_height * 0.75)
                                             .max(0.0);
                                         shell.auto_scroll_bottom = false;
                                     }
-                                    Key::PageDown => {
+                                    EditKey::PageDown => {
                                         let max_s = (shell.last_scene.total_content_height
                                             - shell.last_scene.scroll_viewport_height)
                                             .max(0.0);
@@ -5709,10 +5677,7 @@ mod macos_app {
                                             .min(max_s);
                                         shell.auto_scroll_bottom = false;
                                     }
-                                    non_shortcut_keys!() | Key::BracketLeft | Key::KeyA | Key::KeyB
-                                    | Key::KeyC | Key::KeyE | Key::KeyF | Key::KeyK | Key::KeyL
-                                    | Key::KeyN | Key::KeyP | Key::KeyR | Key::KeyU | Key::KeyW
-                                    | Key::Space => {
+                                    EditKey::Text | EditKey::Space => {
                                         if !text.is_empty() {
                                             let keep_open = !shell.editor.completions.is_empty() && text != " ";
                                             if text == " " {
@@ -6039,101 +6004,78 @@ mod macos_app {
                                 if in_header {
                                     if let Some(action) = composite_scene.hit_test(x, y) {
                                         overlays = WorkspaceOverlays::default();
-                                        match action {
-                                            HitAction::ToggleSidebar => {
-                                                sidebar.toggle_dock(now_s);
+                                        if let HitAction::ToggleSidebar = action {
+                                            sidebar.toggle_dock(now_s);
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        } else if let HitAction::SwitchTab(tid) = action {
+                                            if wm.select_tab_by_id(tid).is_some() {
                                                 pty_sizes_dirty = true;
                                                 dirty = true;
                                             }
-                                            HitAction::SwitchTab(tid) => {
-                                                if wm.select_tab_by_id(tid).is_some() {
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
-                                                }
-                                            }
-                                            HitAction::NewTab => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                let (_, new_pid) = wm.new_tab();
-                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                                pty_sizes_dirty = true;
-                                                dirty = true;
-                                            }
-                                            HitAction::CloseTab(tid) => {
-                                                if let CloseOutcome::TabClosed { closed_panes, .. } =
-                                                    wm.close_tab(tid)
-                                                {
-                                                    for pid in closed_panes {
-                                                        if let Some(mut p) = panes.remove(&pid) {
-                                                            if let Some(ap) = p.active_pty.take() {
-                                                                ap.pty.hangup();
-                                                            }
+                                        } else if let HitAction::NewTab = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            let (_, new_pid) = wm.new_tab();
+                                            panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        } else if let HitAction::CloseTab(tid) = action {
+                                            if let CloseOutcome::TabClosed { closed_panes, .. } =
+                                                wm.close_tab(tid)
+                                            {
+                                                for pid in closed_panes {
+                                                    if let Some(mut p) = panes.remove(&pid) {
+                                                        if let Some(ap) = p.active_pty.take() {
+                                                            ap.pty.hangup();
                                                         }
                                                     }
-                                                    pty_sizes_dirty = true;
-                                                    dirty = true;
                                                 }
-                                            }
-                                            HitAction::SplitPane(axis) => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                let new_pid = wm.split_focused(axis);
-                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
                                                 pty_sizes_dirty = true;
                                                 dirty = true;
                                             }
-                                            HitAction::NewWindow => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                spawn_new_window(&cwd);
+                                        } else if let HitAction::SplitPane(axis) = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            let new_pid = wm.split_focused(axis);
+                                            panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                        } else if let HitAction::NewWindow = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            spawn_new_window(&cwd);
+                                        } else if let HitAction::ToggleZoomPane(pid) = action {
+                                            if pid == wm.focused_pane() && wm.toggle_zoom() {
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                             }
-                                            HitAction::ToggleZoomPane(pid) => {
-                                                if pid == wm.focused_pane() && wm.toggle_zoom() {
-                                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
-                                                }
-                                            }
-                                            HitAction::SwitchBranch(bid) => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
-                                                    if shell.store.switch_branch(bid) {
-                                                        shell.yazi = None;
-                                                        shell.agent_hub = None;
-                                                        shell.scroll_y = 0.0;
-                                                        shell.auto_scroll_bottom = true;
-                                                        shell.refresh_prompt(shell.store.active_state().last_exit, 0);
-                                                        dirty = true;
-                                                    }
-                                                }
-                                            }
-                                            HitAction::ForkActiveBranch => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
-                                                    shell.fork_branch();
+                                        } else if let HitAction::SwitchBranch(bid) = action {
+                                            if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                if shell.store.switch_branch(bid) {
+                                                    shell.yazi = None;
+                                                    shell.agent_hub = None;
+                                                    shell.scroll_y = 0.0;
+                                                    shell.auto_scroll_bottom = true;
+                                                    shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                     dirty = true;
                                                 }
                                             }
-                                            HitAction::ResetZoom => {
-                                                let Some(pane) = panes.get_mut(&wm.focused_pane()) else { continue };
-                                                pane.font_points = FONT_POINTS;
-                                                zoom_changed = true;
+                                        } else if let HitAction::ForkActiveBranch = action {
+                                            if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                shell.fork_branch();
                                                 dirty = true;
                                             }
-                                            content_actions!() | HitAction::FocusInlinePty(_)
-                                            | HitAction::ResizeTableColumn { .. }
-                                            | HitAction::SwitchTabBranch { .. }
-                                            | HitAction::FocusPane(_) | HitAction::ClosePane(_)
-                                            | HitAction::ResizeAgentSidebar | HitAction::SelectAgent(_)
-                                            | HitAction::AgentToggleOffline
-                                            | HitAction::AgentReprobeServers
-                                            | HitAction::AgentAttachSelected
-                                            | HitAction::AgentNewTaskSelected
-                                            | HitAction::AgentRequestKill
-                                            | HitAction::AgentConfirmKill { .. }
-                                            | HitAction::AgentCancelKill => {}
+                                        } else if let HitAction::ResetZoom = action {
+                                            let Some(pane) = panes.get_mut(&wm.focused_pane()) else { continue };
+                                            pane.font_points = FONT_POINTS;
+                                            zoom_changed = true;
+                                            dirty = true;
                                         }
                                         continue;
                                     }
@@ -6147,58 +6089,86 @@ mod macos_app {
                                 //    sidebar tab/fork switches, pane chrome buttons, and focus.
                                 if !in_header {
                                     if let Some(action) = composite_scene.hit_test(x, y) {
-                                        match action {
-                                            HitAction::ToggleSidebar => {
-                                                sidebar.toggle_dock(now_s);
-                                                overlays.popover = None;
-                                                pty_sizes_dirty = true;
-                                                dirty = true;
+                                        if let HitAction::ToggleSidebar = action {
+                                            sidebar.toggle_dock(now_s);
+                                            overlays.popover = None;
+                                            pty_sizes_dirty = true;
+                                            dirty = true;
+                                            continue;
+                                        } else if let HitAction::SwitchTab(tid) = action {
+                                            if wm.select_tab_by_id(tid).is_some() {
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            }
+                                            continue;
+                                        } else if let HitAction::SwitchTabBranch { tab, branch } = action {
+                                            // A hit can outlive its tab. Branch IDs are local to a pane.
+                                            if !wm.tabs().iter().any(|t| {
+                                                t.id == tab && sidebar_owners.contains(&(tab, t.focused))
+                                            }) {
                                                 continue;
                                             }
-                                            HitAction::SwitchTab(tid) => {
-                                                if wm.select_tab_by_id(tid).is_some() {
-                                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
-                                                }
+                                            let Some(pid) = wm.select_tab_by_id(tab) else {
                                                 continue;
-                                            }
-                                            HitAction::SwitchTabBranch { tab, branch } => {
-                                                // A hit can outlive its tab. Branch IDs are local to a pane.
-                                                if !wm.tabs().iter().any(|t| {
-                                                    t.id == tab && sidebar_owners.contains(&(tab, t.focused))
-                                                }) {
-                                                    continue;
+                                            };
+                                            if let Some(shell) = panes.get_mut(&pid) {
+                                                if shell.store.switch_branch(branch) {
+                                                    shell.yazi = None;
+                                                    shell.agent_hub = None;
+                                                    shell.scroll_y = 0.0;
+                                                    shell.auto_scroll_bottom = true;
+                                                    shell.refresh_prompt(shell.store.active_state().last_exit, 0);
                                                 }
-                                                let Some(pid) = wm.select_tab_by_id(tab) else {
-                                                    continue;
-                                                };
-                                                if let Some(shell) = panes.get_mut(&pid) {
-                                                    if shell.store.switch_branch(branch) {
-                                                        shell.yazi = None;
-                                                        shell.agent_hub = None;
-                                                        shell.scroll_y = 0.0;
-                                                        shell.auto_scroll_bottom = true;
-                                                        shell.refresh_prompt(shell.store.active_state().last_exit, 0);
+                                            }
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            continue;
+                                        } else if let HitAction::NewTab = action {
+                                            let cwd = panes
+                                                .get(&wm.focused_pane())
+                                                .map(|p| p.cwd().to_owned())
+                                                .unwrap_or_else(|| "/".to_owned());
+                                            let (_, new_pid) = wm.new_tab();
+                                            panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
+                                            overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            continue;
+                                        } else if let HitAction::CloseTab(tid) = action {
+                                            if let CloseOutcome::TabClosed { closed_panes, .. } =
+                                                wm.close_tab(tid)
+                                            {
+                                                for pid in closed_panes {
+                                                    if let Some(mut p) = panes.remove(&pid) {
+                                                        if let Some(ap) = p.active_pty.take() {
+                                                            ap.pty.hangup();
+                                                        }
                                                     }
                                                 }
-                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
-                                                continue;
+                                                overlays.popover = None;
+                                                overlays.selection = None;
+                                                pty_sizes_dirty = true;
+                                                dirty = true;
                                             }
-                                            HitAction::NewTab => {
-                                                let cwd = panes
-                                                    .get(&wm.focused_pane())
-                                                    .map(|p| p.cwd().to_owned())
-                                                    .unwrap_or_else(|| "/".to_owned());
-                                                let (_, new_pid) = wm.new_tab();
-                                                panes.insert(new_pid, ShellApp::new_in(Some(&cwd)));
-                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
-                                                continue;
+                                            continue;
+                                        } else if let HitAction::ForkActiveBranch = action {
+                                            if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
+                                                shell.fork_branch();
+                                                dirty = true;
                                             }
-                                            HitAction::CloseTab(tid) => {
-                                                if let CloseOutcome::TabClosed { closed_panes, .. } =
-                                                    wm.close_tab(tid)
-                                                {
-                                                    for pid in closed_panes {
-                                                        if let Some(mut p) = panes.remove(&pid) {
+                                            continue;
+                                        } else if let HitAction::ClosePane(pid) = action {
+                                            match wm.close_pane(pid) {
+                                                CloseOutcome::PaneClosed { closed, .. } => {
+                                                    if let Some(mut p) = panes.remove(&closed) {
+                                                        if let Some(ap) = p.active_pty.take() {
+                                                            ap.pty.hangup();
+                                                        }
+                                                    }
+                                                    overlays.popover = None;
+                                                    overlays.selection = None;
+                                                    pty_sizes_dirty = true;
+                                                    dirty = true;
+                                                }
+                                                CloseOutcome::TabClosed { closed_panes, .. } => {
+                                                    for cid in closed_panes {
+                                                        if let Some(mut p) = panes.remove(&cid) {
                                                             if let Some(ap) = p.active_pty.take() {
                                                                 ap.pty.hangup();
                                                             }
@@ -6209,73 +6179,23 @@ mod macos_app {
                                                     pty_sizes_dirty = true;
                                                     dirty = true;
                                                 }
-                                                continue;
+                                                CloseOutcome::LastPaneInLastTab | CloseOutcome::NotFound => {}
                                             }
-                                            HitAction::ForkActiveBranch => {
-                                                if let Some(shell) = panes.get_mut(&wm.focused_pane()) {
-                                                    shell.fork_branch();
-                                                    dirty = true;
+                                            continue;
+                                        } else if let HitAction::ToggleZoomPane(pid) = action {
+                                            if pid == wm.focused_pane() && wm.toggle_zoom() {
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
+                                            }
+                                            continue;
+                                        } else if let HitAction::FocusPane(pid) = action {
+                                            let prev_pid = wm.focused_pane();
+                                            if wm.focus_pane(pid) {
+                                                if let Some(prev) = panes.get_mut(&prev_pid) {
+                                                    prev.set_pty_focus(false);
                                                 }
-                                                continue;
+                                                overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
                                             }
-                                            HitAction::ClosePane(pid) => {
-                                                match wm.close_pane(pid) {
-                                                    CloseOutcome::PaneClosed { closed, .. } => {
-                                                        if let Some(mut p) = panes.remove(&closed) {
-                                                            if let Some(ap) = p.active_pty.take() {
-                                                                ap.pty.hangup();
-                                                            }
-                                                        }
-                                                        overlays.popover = None;
-                                                        overlays.selection = None;
-                                                        pty_sizes_dirty = true;
-                                                        dirty = true;
-                                                    }
-                                                    CloseOutcome::TabClosed { closed_panes, .. } => {
-                                                        for cid in closed_panes {
-                                                            if let Some(mut p) = panes.remove(&cid) {
-                                                                if let Some(ap) = p.active_pty.take() {
-                                                                    ap.pty.hangup();
-                                                                }
-                                                            }
-                                                        }
-                                                        overlays.popover = None;
-                                                        overlays.selection = None;
-                                                        pty_sizes_dirty = true;
-                                                        dirty = true;
-                                                    }
-                                                    CloseOutcome::LastPaneInLastTab | CloseOutcome::NotFound => {}
-                                                }
-                                                continue;
-                                            }
-                                            HitAction::ToggleZoomPane(pid) => {
-                                                if pid == wm.focused_pane() && wm.toggle_zoom() {
-                                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
-                                                }
-                                                continue;
-                                            }
-                                            HitAction::FocusPane(pid) => {
-                                                let prev_pid = wm.focused_pane();
-                                                if wm.focus_pane(pid) {
-                                                    if let Some(prev) = panes.get_mut(&prev_pid) {
-                                                        prev.set_pty_focus(false);
-                                                    }
-                                                    overlays.workspace_changed(&mut pty_sizes_dirty, &mut dirty);
-                                                }
-                                                continue;
-                                            }
-                                            content_actions!() | HitAction::SwitchBranch(_)
-                                            | HitAction::FocusInlinePty(_)
-                                            | HitAction::ResizeTableColumn { .. }
-                                            | HitAction::ResetZoom | HitAction::SplitPane(_)
-                                            | HitAction::NewWindow | HitAction::ResizeAgentSidebar
-                                            | HitAction::SelectAgent(_) | HitAction::AgentToggleOffline
-                                            | HitAction::AgentReprobeServers
-                                            | HitAction::AgentAttachSelected
-                                            | HitAction::AgentNewTaskSelected
-                                            | HitAction::AgentRequestKill
-                                            | HitAction::AgentConfirmKill { .. }
-                                            | HitAction::AgentCancelKill => {}
+                                            continue;
                                         }
                                     }
                                     if chrome.sidebar_contains(x, y, ui_coord(size.height)) {
@@ -6305,84 +6225,66 @@ mod macos_app {
                                 && shell.agent_hub.is_some()
                             {
                                 if let Some(action) = composite_scene.hit_test(x, y) {
-                                    match action {
-                                        HitAction::ResizeAgentSidebar => {
-                                            dragging_agent_sidebar = true;
-                                            apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
-                                        }
-                                        HitAction::SelectAgent(idx) => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                if hub.select_index(idx) {
-                                                    dirty = true;
-                                                }
-                                            }
-                                        }
-                                        HitAction::AgentToggleOffline => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.toggle_show_offline();
+                                    if let HitAction::ResizeAgentSidebar = action {
+                                        dragging_agent_sidebar = true;
+                                        apply_cursor(&mut cur_cursor, CursorKind::ResizeEW);
+                                    } else if let HitAction::SelectAgent(idx) = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            if hub.select_index(idx) {
                                                 dirty = true;
                                             }
                                         }
-                                        HitAction::AgentReprobeServers => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.reprobe_servers();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentToggleOffline = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.toggle_show_offline();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentAttachSelected => {
-                                            if let Some(AgentHubAction::EnterAgent {
-                                                host,
-                                                is_remote,
-                                                cwd,
-                                                prompt,
-                                                ..
-                                            }) = shell
-                                                .agent_hub
-                                                .as_ref()
-                                                .and_then(|hub| hub.attach_selected_action())
-                                            {
-                                                shell.agent_hub = None;
-                                                let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
-                                                let cpx = cell_px_of(fonts.metrics(shell.font_points));
-                                                shell.launch_agent_session(
-                                                    &host, is_remote, &cwd, prompt, cols, rows,
-                                                    cpx,
-                                                );
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentReprobeServers = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.reprobe_servers();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentNewTaskSelected => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.start_compose_new();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentAttachSelected = action {
+                                        if let Some(AgentHubAction::EnterAgent {
+                                            host,
+                                            is_remote,
+                                            cwd,
+                                            prompt,
+                                            ..
+                                        }) = shell
+                                            .agent_hub
+                                            .as_ref()
+                                            .and_then(|hub| hub.attach_selected_action())
+                                        {
+                                            shell.agent_hub = None;
+                                            let (cols, rows) = grid_for(size, fonts.metrics(shell.font_points), scale);
+                                            let cpx = cell_px_of(fonts.metrics(shell.font_points));
+                                            shell.launch_agent_session(
+                                                &host, is_remote, &cwd, prompt, cols, rows,
+                                                cpx,
+                                            );
+                                            dirty = true;
                                         }
-                                        HitAction::AgentRequestKill => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.begin_kill_selected();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentNewTaskSelected = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.start_compose_new();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentConfirmKill { sigkill } => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.confirm_kill_selected(sigkill);
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentRequestKill = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.begin_kill_selected();
+                                            dirty = true;
                                         }
-                                        HitAction::AgentCancelKill => {
-                                            if let Some(hub) = &mut shell.agent_hub {
-                                                hub.cancel_kill();
-                                                dirty = true;
-                                            }
+                                    } else if let HitAction::AgentConfirmKill { sigkill } = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.confirm_kill_selected(sigkill);
+                                            dirty = true;
                                         }
-                                        content_actions!() | HitAction::SwitchBranch(_)
-                                        | HitAction::ForkActiveBranch | HitAction::FocusInlinePty(_)
-                                        | HitAction::ResizeTableColumn { .. } | HitAction::ResetZoom
-                                        | HitAction::SwitchTab(_) | HitAction::SwitchTabBranch { .. }
-                                        | HitAction::ToggleSidebar | HitAction::NewTab
-                                        | HitAction::CloseTab(_) | HitAction::SplitPane(_)
-                                        | HitAction::NewWindow | HitAction::FocusPane(_)
-                                        | HitAction::ClosePane(_) | HitAction::ToggleZoomPane(_) => {}
+                                    } else if let HitAction::AgentCancelKill = action {
+                                        if let Some(hub) = &mut shell.agent_hub {
+                                            hub.cancel_kill();
+                                            dirty = true;
+                                        }
                                     }
                                 }
                                 continue;

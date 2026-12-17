@@ -918,17 +918,6 @@ fn push_text_run(
     }
 }
 
-macro_rules! styled_text {
-    ($layer:ident, $method:ident, $face:ident) => {
-        pub fn $method(
-            &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
-            italic: bool, clip_id: u32,
-        ) {
-            self.$layer(x, y, text, color, bold, italic, TextFace::$face, clip_id);
-        }
-    };
-}
-
 impl Scene {
     pub fn new() -> Self {
         let infinite_clip = ClipRectGpu {
@@ -1048,14 +1037,61 @@ impl Scene {
         push_text_run(&mut self.overlay_text, x, y, text.into(), color, bold, italic, face, clip_id);
     }
 
-    styled_text!(text_with_face, text, Mono);
-    styled_text!(text_with_face, mono_small, MonoSmall);
-    styled_text!(text_with_face, ui_text, Ui);
-    styled_text!(text_with_face, ui_small, UiSmall);
-    styled_text!(overlay_text_with_face, overlay_text_run, Mono);
-    styled_text!(overlay_text_with_face, overlay_mono_small, MonoSmall);
-    styled_text!(overlay_text_with_face, overlay_ui_text, Ui);
-    styled_text!(overlay_text_with_face, overlay_ui_small, UiSmall);
+    pub fn text(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
+    }
+
+    pub fn mono_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
+    }
+
+    pub fn ui_text(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
+    }
+
+    pub fn ui_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
+    }
+
+    pub fn overlay_text_run(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Mono, clip_id);
+    }
+
+    pub fn overlay_mono_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::MonoSmall, clip_id);
+    }
+
+    pub fn overlay_ui_text(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::Ui, clip_id);
+    }
+
+    pub fn overlay_ui_small(
+        &mut self, x: f32, y: f32, text: impl Into<String>, color: [f32; 4], bold: bool,
+        italic: bool, clip_id: u32,
+    ) {
+        self.overlay_text_with_face(x, y, text, color, bold, italic, TextFace::UiSmall, clip_id);
+    }
 
     pub fn over_round_rect(
         &mut self,

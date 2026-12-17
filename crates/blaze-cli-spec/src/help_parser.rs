@@ -224,7 +224,7 @@ fn parse_flag_line(
     true
 }
 
-fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
+pub(super) fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
     let mut angle_depth = 0usize;
     let mut bracket_depth = 0usize;
     for (i, b) in trimmed.bytes().enumerate() {
@@ -234,9 +234,13 @@ fn split_spec_and_desc(trimmed: &str) -> (&str, &str) {
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
             b'\t' | b' ' if i > 0 && angle_depth == 0 && bracket_depth == 0
-                && (b == b'\t' || trimmed.as_bytes().get(i + 1) == Some(&b' ')) =>
+                && !matches!(trimmed.as_bytes().get(i - 1), Some(b' ' | b'\t'))
+                && (b == b'\t' || matches!(trimmed.as_bytes().get(i + 1), Some(b' ' | b'\t'))) =>
             {
                 if let (Some(spec), Some(desc)) = (trimmed.get(..i), trimmed.get(i..)) {
+                    if spec.ends_with(',') && desc.trim_start().starts_with('-') {
+                        continue;
+                    }
                     return (spec.trim_end(), desc.trim());
                 }
             }
@@ -274,7 +278,7 @@ fn parse_flag_spec_chunk(
             b'>' | b']' => {
                 depth = depth.saturating_sub(1);
             }
-            b' ' | b',' | b'/' | b'|' if depth == 0 => {
+            b' ' | b'\t' | b',' | b'/' | b'|' if depth == 0 => {
                 if let Some(token) = start.take().and_then(|s| spec_part.get(s..i)) {
                     raw_tokens.push(token);
                 }
@@ -351,8 +355,8 @@ fn parse_flag_spec_chunk(
     parsed
 }
 
-fn split_inline_value(tok: &str) -> (&str, Option<&str>) {
-    if let Some((name, rest)) = tok.find(['=', '[']).and_then(|pos| tok.get(..pos).zip(tok.get(pos..))) {
+pub(super) fn split_inline_value(tok: &str) -> (&str, Option<&str>) {
+    if let Some((name, rest)) = tok.find(['=', '[', '<']).and_then(|pos| tok.get(..pos).zip(tok.get(pos..))) {
         let val = rest.trim_start_matches('=');
         let hint = if val.is_empty() { None } else { Some(val) };
         (name, hint)
@@ -373,11 +377,11 @@ fn is_valid_long_flag(s: &str) -> bool {
         && rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
-fn is_valid_short_flag(s: &str) -> bool {
+pub(super) fn is_valid_short_flag(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('-') else {
         return false;
     };
-    rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '?')
+    rest.len() == 1 && rest.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '?' | '.'))
 }
 
 fn parse_subcommand_line(trimmed: &str) -> Option<SubcommandSpec> using alloc: Alloc<'_> {
@@ -431,6 +435,17 @@ mod tests {
             assert_eq!(clean.as_str(), "é! \nnext");
             clean.free();
         }
+    }
+
+    #[test]
+    fn attached_value_hints_end_before_the_description() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let spec = parse_help_output_in("tool", "  -o<FILE>, --output=<FILE>\tWrite output", alloc);
+        assert_eq!(spec.flags.len(), 1);
+        assert_eq!(spec.flags[0].short.as_deref(), Some("-o"));
+        assert_eq!(spec.flags[0].long.as_deref(), Some("--output"));
+        assert_eq!(spec.flags[0].value_hint.as_deref(), Some("<FILE>"));
+        assert_eq!(spec.flags[0].description.as_str(), "Write output");
     }
 
     #[test]

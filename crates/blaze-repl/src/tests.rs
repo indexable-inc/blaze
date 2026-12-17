@@ -695,6 +695,50 @@ fn property_multi_turn_session_invariants_across_500_random_ops() {
 }
 
 #[test]
+fn comptime_functions_wait_for_bodies_and_invalidate_dependent_slots_on_commit() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut session = ReplSession::default();
+        for raw in [
+            "comptime fn", "pub comptime fn Id(T: type)", "comptime fn Id(T: type) ->",
+            "pub(crate) comptime /* header */ fn Id(T: type) -> type // body follows",
+            "comptime fn Id(T: type) -> type {", "b'x", r"'\n", "'", "'!", "'7",
+        ] {
+            let err = stage_err(&session, raw);
+            assert!(matches!(&err, ReplError::Incomplete), "{raw}");
+            err.free();
+        }
+        assert!(!needs_continuation("fn view<'a>(x: &'a str) {}"));
+        assert!(!needs_continuation("let c = '!';"));
+        let units = split_snippet_units(
+            "pub comptime fn Id(T: type) -> type { T }\nx |> f.match { _ => 0 }",
+        );
+        assert_eq!(units.len(), 2);
+        let item = stage_ok(&session, units.first().expect("definition").as_str());
+        assert!(matches!(&item.snippet, Snippet::Item { key, .. }
+            if key.kind == ItemKind::Fn && key.name.as_str() == "Id"));
+        session.commit(item).free();
+        units.drop_with_alloc_elems(alloc);
+        let binding = stage_ok(&session, "let x: Id(u8) = 1;");
+        session.commit(binding).free();
+        let revised = "comptime fn Id(T: type) -> type { u32 }";
+        let item = stage_ok(&session, revised);
+        assert_eq!(item.stale_var_names.len(), 1);
+        session.rollback(item);
+        assert_eq!(session.turn(), 2);
+        assert!(session.var("x").is_some());
+        let item = stage_ok(&session, revised);
+        session.commit(item).free();
+        assert_eq!(session.items().len(), 1);
+        assert!(session.var("x").is_none());
+        session.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn pipe_and_postfix_match_continuation_uses_tokens() {
     for src in [
         "x|>", "x |> // target", "let y = x |> /* next */", "x |> f |>",
@@ -2300,6 +2344,9 @@ fn snapshot_refuses_ambiguous_tables_and_partial_crate_sets() {
         let catalog = sample_workspace();
         for (value, cause) in [
             (r#"{"kind":"closure","params":["x\u0000"],"body_src":"x"}"#, "invalid binding name"),
+            (r#"{"kind":"closure","params":["x","x"],"body_src":"x"}"#, "invalid binding name"),
+            (r#"{"kind":"closure","params":["x"],"body_src":"x /*"}"#, "unterminated"),
+            (r#"{"kind":"closure","params":["x"],"body_src":"x","captures":[{"name":"x","value":{"kind":"null"}}]}"#, "invalid binding name"),
             (r#"{"kind":"table","columns":["x","x"],"rows":[]}"#, "duplicate column"),
             (r#"{"kind":"crate_set","packages":["blaze-anchor","missing"]}"#, "unknown or duplicate"),
             (r#"{"kind":"crate_set","packages":["blaze-anchor","blaze-anchor"]}"#, "unknown or duplicate"),
@@ -2579,6 +2626,38 @@ fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
 }
 
 #[test]
+fn malformed_pipeline_input_cannot_dispatch_or_replace_a_binding() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut host = RecordingHost::new();
+        let mut env = crate::PipelineEnv::new();
+        env.set("x", crate::PipelineValue::Int(7));
+        for src in [
+            "let x = 0 /* nested /* */", "crates.check() /*", "crates.check() \"",
+            "crates.check() '", "let x = |a, a| a",
+        ] {
+            crate::eval_pipeline(src, &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                .map(|out| out.free())
+                .expect_err("malformed input")
+                .free();
+            assert!(matches!(env.get("x"), Some(crate::PipelineValue::Int(7))));
+        }
+        assert_eq!(host.check_calls, 0);
+        crate::eval_pipeline("let x = 0 /* done */", &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+            .unwrap_or_else(|err| unexpected(err.message, "complete input"))
+            .free();
+        assert!(matches!(env.get("x"), Some(crate::PipelineValue::Int(0))));
+        env.free();
+        host.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -2687,6 +2766,8 @@ fn session_frames_reject_prefixes_and_excess_diagnostics() {
         line.free();
         for bad in [
             br#"{"op":"eval","code":"x\u0000","reset":true}"#.as_slice(),
+            br#"{"op":"ping","o\u0070":"reset"}"#,
+            br#"{"op":"ping"}{"op":"reset"}"#,
             b"{\"op\":\"eval\",\"code\":\"\xff\"}",
             b"{\"op\":\n\"reset\"}",
             b"{\"op\":\"close\"}\n\n",

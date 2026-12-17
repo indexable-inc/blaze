@@ -845,11 +845,22 @@ fn validate_wire_text(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+// A selector or path is one CLI option value. A standalone separator
+// would instead end option parsing before the rest of the generated argv.
+#[blaze::pure]
+fn validate_option_value(text: &str) -> Result<(), &'static str> {
+    validate_wire_text(text)?;
+    if text.is_empty() || text == "--" {
+        return Err("expected a nonempty option value other than '--'");
+    }
+    Ok(())
+}
+
 fn wire_text<A: Allocator + Clone>(
     c: &Cursor<'_, '_, A>,
 ) -> Result<String<A>, ShapeError<A>> {
     let text = c.get::<String<A>>()?;
-    validate_wire_text(text.as_str()).map_err(|msg| c.invalid("request text", &msg))?;
+    validate_option_value(text.as_str()).map_err(|msg| c.invalid("request text", &msg))?;
     Ok(text)
 }
 
@@ -916,11 +927,12 @@ fn take_test_filter<A: Allocator + Clone>(
 // An empty selection is valid for a build spec. Only the packages target requires names.
 fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
     for name in names.iter() {
-        validate_wire_text(name.as_str())?;
-        if name.as_str().is_empty() {
-            return Err("package names must not be empty");
-        }
+        validate_option_value(name.as_str())?;
     }
+    validate_distinct_packages(names)
+}
+
+fn validate_distinct_packages<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
     if names.len() < 2 {
         return Ok(());
     }
@@ -1352,6 +1364,14 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Response<A> {
 // Match the blaze-cli RPC stdin budget even when a caller supplies text directly.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+fn decode_input_json<A: Allocator + Clone, T: FromValue<A>>(
+    json: &str,
+    alloc: A,
+) -> Result<T, ApiDecodeError<A>> {
+    let limits = JsonLimits { most_bytes: MAX_REQUEST_BYTES, ..JsonLimits::SHIPPED };
+    from_slice_in::<T, A>(json.as_bytes(), limits, alloc).map_err(Into::into)
+}
+
 /// Strictly decode a canonical JSON [`Request`] of at most 1 MiB in `alloc`.
 ///
 /// Refuses syntax errors, duplicate keys, unknown keys, missing required fields (such as `mode` on
@@ -1360,8 +1380,7 @@ pub fn decode_request_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<Request<A>, ApiDecodeError<A>> {
-    let limits = JsonLimits { most_bytes: MAX_REQUEST_BYTES, ..JsonLimits::SHIPPED };
-    from_slice_in::<Request<A>, A>(json.as_bytes(), limits, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 // API values contain neither bytes nor non-finite floats. If that changes, return
@@ -1395,7 +1414,7 @@ pub fn decode_compile_mode_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<CompileMode, ApiDecodeError<A>> {
-    from_slice_in::<CompileMode, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `mode` as deterministic compact JSON (sorted keys) in `alloc`.
@@ -1424,18 +1443,17 @@ pub fn decode_request_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<Request<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, MAX_REQUEST_BYTES, alloc)
+    decode_tab(tab, alloc)
 }
 
 fn decode_tab<'a, T: FromValue<Alloc<'a>>>(
     tab: &str,
-    max_bytes: usize,
     alloc: Alloc<'a>,
 ) -> Result<T, ApiTabDecodeError<Alloc<'a>>> {
     // TAB expands repeated column names before schema validation can reject a table.
     // Base that budget on the message while retaining the absolute input limit.
     let limits = TabLimits {
-        most_bytes: tab.len().min(max_bytes),
+        most_bytes: tab.len().min(MAX_REQUEST_BYTES),
         ..TabLimits::SHIPPED
     };
     read_typed(tab.as_bytes(), limits, alloc).map_err(Into::into)

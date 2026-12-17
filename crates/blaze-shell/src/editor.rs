@@ -4096,12 +4096,17 @@ fn parse_history_jsonl_line(line: &str) -> Option<HistoryEntry> {
             ("host", blaze_data::Value::Text(s)) => host = s.as_str().to_owned(),
             ("cwd", blaze_data::Value::Text(s)) => cwd = s.as_str().to_owned(),
             ("branch", blaze_data::Value::Text(s)) => git_branch = Some(s.as_str().to_owned()),
-            ("dur", blaze_data::Value::Int(n)) => duration_ms = u64::try_from(n.as_i64().unwrap_or(0)).unwrap_or(0),
+            ("branch", blaze_data::Value::Null) => git_branch = None,
+            ("dur", blaze_data::Value::Int(n)) => duration_ms = n.as_u64()?,
             ("exit", blaze_data::Value::Int(n)) => exit_code = i32::try_from(n.as_i64()?).ok()?,
-            ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64().unwrap_or(0),
-            (_, blaze_data::Value::Null | blaze_data::Value::Bool(_) | blaze_data::Value::Int(_)
+            ("ts", blaze_data::Value::Int(n)) => timestamp_ns = n.as_i64()?,
+            (key, blaze_data::Value::Null | blaze_data::Value::Bool(_) | blaze_data::Value::Int(_)
                 | blaze_data::Value::Float(_) | blaze_data::Value::Text(_) | blaze_data::Value::Bytes(_)
-                | blaze_data::Value::List(_) | blaze_data::Value::Map(_)) => {}
+                | blaze_data::Value::List(_) | blaze_data::Value::Map(_)) => {
+                if matches!(key, "cmd" | "host" | "cwd" | "branch" | "dur" | "exit" | "ts") {
+                    return None;
+                }
+            }
         }
     }
     if cmd.is_empty() {
@@ -6042,6 +6047,22 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_rejects_invalid_fields_and_keeps_unsigned_durations() {
+        for bad in [
+            r#"{"cmd":"x","dur":-1}"#,
+            r#"{"cmd":"x","ts":9223372036854775808}"#,
+            r#"{"cmd":"x","exit":"1"}"#,
+            r#"{"cmd":"x","cwd":false}"#,
+        ] {
+            assert!(parse_history_jsonl_line(bad).is_none());
+        }
+        let entry = parse_history_jsonl_line(
+            r#"{"cmd":"x","dur":18446744073709551615,"branch":null,"future":true}"#,
+        ).unwrap();
+        assert_eq!(entry.duration_ms, u64::MAX);
+    }
 
     #[test]
     fn inserted_text_lexes_as_one_literal() {

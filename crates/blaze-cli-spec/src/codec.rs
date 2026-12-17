@@ -87,8 +87,10 @@ pub fn decode_cache_in<'a>(
                     let hint = parts.next()?;
                     let desc = parts.next()?;
                     if parts.next().is_some() || (long.is_empty() && short.is_empty())
-                        || (!long.is_empty() && !crate::literal_name(long))
-                        || (!short.is_empty() && short != "-?" && !crate::literal_name(short))
+                        // Fish old-style long flags use a single dash.
+                        || (!long.is_empty() && (!long.starts_with('-') || long.starts_with("---")
+                            || !crate::literal_name(long.trim_start_matches('-'))))
+                        || (!short.is_empty() && !crate::help_parser::is_valid_short_flag(short))
                     {
                         return None;
                     }
@@ -102,7 +104,7 @@ pub fn decode_cache_in<'a>(
                 Some("S") => {
                     let name = parts.next()?;
                     let desc = parts.next()?;
-                    if parts.next().is_some() || !crate::literal_name(name) {
+                    if parts.next().is_some() || name.starts_with('-') || !crate::literal_name(name) {
                         return None;
                     }
                     spec.subcommands.push(SubcommandSpec {
@@ -166,6 +168,26 @@ mod tests {
         ] {
             assert!(decode_cache_in("tool", invalid, 0, 0, alloc).is_none());
         }
+    }
+
+    #[test]
+    fn cache_rejects_misclassified_names() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for raw in [
+            "v2\t0\t0\nF\tword\t\t\t\nE\n",
+            "v2\t0\t0\nF\t--\t\t\t\nE\n",
+            "v2\t0\t0\nF\t---bad\t\t\t\nE\n",
+            "v2\t0\t0\nF\t\t--long\t\t\nE\n",
+            "v2\t0\t0\nS\t--flag\t\nE\n",
+        ] {
+            assert!(decode_cache_in("tool", raw, 0, 0, alloc).is_none());
+        }
+        let old = "v2\t0\t0\nF\t-legacy\t-?\t\t\nE\n";
+        assert!(decode_cache_in("tool", old, 0, 0, alloc).is_some());
+        let rg = manual_spec_in("rg", None, alloc).expect("rg spec");
+        let encoded = encode_cache_in(&rg, 0, 0, alloc);
+        let decoded = decode_cache_in("rg", encoded.as_str(), 0, 0, alloc).expect("rg cache");
+        assert!(decoded.flags.iter().any(|flag| flag.short.as_deref() == Some("-.")));
     }
 
     #[test]

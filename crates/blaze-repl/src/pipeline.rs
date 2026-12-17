@@ -693,10 +693,13 @@ fn charge_value(
             valid
         }
         PipelineValue::Closure(cl) => {
-            charge_text(cl.body_src.as_str(), remaining)
+            let mut names = BTreeSet::new();
+            let valid = charge_text(cl.body_src.as_str(), remaining)
                 && crate::validate_session_code(cl.body_src.as_str()).is_ok()
                 && charge_strings(cl.params.as_slice(), remaining)
-                && cl.params.iter().all(|p| valid_binding_name(p.as_str()))
+                && cl.params.iter().all(|p| {
+                    valid_binding_name(p.as_str()) && (names.insert(p.as_str()) || p.as_str() == "_")
+                })
                 && charge_strings(cl.using_caps.as_slice(), remaining)
                 && cl.using_caps.iter().all(|u| valid_binding_name(u.as_str()))
                 && cl.compiled.as_ref().map_or(true, |c| {
@@ -707,8 +710,11 @@ fn charge_value(
                 && cl.captures.iter().all(|cap| {
                     charge_bytes(remaining, 24) && charge_text(cap.name.as_str(), remaining)
                         && valid_binding_name(cap.name.as_str())
+                        && names.insert(cap.name.as_str())
                         && charge_value(&cap.value, depth + 1, remaining, catalog)
-                })
+                });
+            names.free();
+            valid
         }
         PipelineValue::EphemeralHandle { kind, label } => {
             charge_bytes(remaining, kind.len()) && charge_bytes(remaining, label.len())
@@ -920,7 +926,8 @@ fn pipeline_tokens<'s>(
     // input before it can replace a binding or dispatch an earlier action.
     let mut toks = CompactVec::new();
     let mut open = CompactVec::new();
-    for tok in TokenIter::new(src) {
+    let mut tokens = TokenIter::new(src);
+    for tok in tokens.by_ref() {
         if toks.len() == MAX_TOKENS {
             open.free();
             toks.free();
@@ -944,6 +951,10 @@ fn pipeline_tokens<'s>(
     }
     let complete = open.is_empty();
     open.free();
+    if tokens.unterminated {
+        toks.free();
+        return Err(PipelineError::new_in("unterminated pipeline literal or comment"));
+    }
     if !complete {
         toks.free();
         return Err(PipelineError::new_in("unclosed pipeline delimiter"));
@@ -2133,8 +2144,11 @@ fn parse_closure_literal<H: PipelineHost>(
         return Err(PipelineError::new_in("invalid closure body range"));
     };
     let mut referenced = BTreeSet::new();
-    for param in params.iter() {
-        referenced.insert(param.as_str());
+    if params.iter().any(|p| !referenced.insert(p.as_str()) && p.as_str() != "_") {
+        referenced.free();
+        params.drop_with_alloc_elems(alloc);
+        captures.drop_with_alloc_elems(alloc);
+        return Err(PipelineError::new_in("duplicate closure parameter"));
     }
     let mut bindings = BTreeMap::new();
     for binding in ctx.env.bindings() {

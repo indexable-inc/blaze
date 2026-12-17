@@ -732,7 +732,7 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
         return Err(format!("terminal request exceeds {MAX_MESSAGE_BYTES} bytes"));
     }
     let request_json = request_json.trim_matches([' ', '\t', '\r', '\n']);
-    if request_json.is_empty() || request_json.contains(['\r', '\n']) {
+    if request_json.is_empty() || request_json.contains(['\r', '\n', '\0']) {
         return Err("expected a single nonempty line of terminal request JSON".to_owned());
     }
     let mut stream = UnixStream::connect(sock_path)
@@ -765,6 +765,29 @@ pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<Strin
         return Err(format!("invalid terminal response from {}", sock_path.display()));
     }
     Ok(body.to_owned())
+}
+
+// Validate the whole reply without building a second copy of a large symbol list.
+fn response_status(body: &str) -> Result<bool, String> {
+    use blaze_json::{Event, Limits, Reader};
+    let limits = Limits { most_bytes: MAX_MESSAGE_BYTES, ..Limits::SHIPPED };
+    let invalid = |error: blaze_json::Error| format!("invalid terminal reply: {error}");
+    let alloc = Alloc::global();
+    let mut reader = Reader::new_in(body.as_bytes(), limits, alloc).map_err(invalid)?;
+    let mut status = None;
+    while let Some(item) = reader.next().map_err(invalid)? {
+        let Event::Key(key) = item.event else { continue };
+        if reader.depth() == 1 && key.to_string_in(alloc).as_str() == "ok" {
+            if status.is_some() {
+                return Err("duplicate terminal reply status".to_owned());
+            }
+            let Some(Event::Bool(ok)) = reader.next().map_err(invalid)?.map(|item| item.event) else {
+                return Err("expected boolean terminal reply status".to_owned());
+            };
+            status = Some(ok);
+        }
+    }
+    status.ok_or_else(|| "missing terminal reply status".to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1376,10 +1399,13 @@ pub fn run_cli_api(args: &[String]) -> i32 {
         }
     };
 
-    match send_socket_request(&sock, &payload) {
-        Ok(resp) => {
+    match send_socket_request(&sock, &payload).and_then(|resp| {
+        let ok = response_status(&resp)?;
+        Ok((resp, ok))
+    }) {
+        Ok((resp, ok)) => {
             println!("{resp}");
-            0
+            if ok { 0 } else { 1 }
         }
         Err(e) => {
             eprintln!("blaze-shell api: {e}");
@@ -1410,6 +1436,21 @@ pub(crate) fn json_quote(s: &str) -> String {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn terminal_reply_requires_one_top_level_boolean_status() {
+        assert_eq!(response_status(UNSAVED_JSON), Ok(false));
+        assert_eq!(response_status(r#"{"nested":{"ok":false},"ok":true}"#), Ok(true));
+        for bad in [
+            r#"{"nested":{"ok":true}}"#,
+            r#"{"ok":true,"\u006fk":false}"#,
+            r#"{"ok":"true"}"#,
+            r#"{"ok":true"#,
+            r#"{"ok":true}{}"#,
+        ] {
+            assert!(response_status(bad).is_err());
+        }
+    }
 
     #[test]
     fn native_words_require_complete_quoting() {

@@ -246,6 +246,18 @@
         "crates/blaze-sh/src/tests.rs",
         "crates/blaze-sh/src/value.rs"
       ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P2",
+      "summary": "Keep multiline comptime function headers intact and reject malformed host replies.",
+      "mechanism": "Keep :rs input open through the function body even after the parameter list balances. Reject empty and NUL-containing paths from cd and which, distinguish a lookup miss from a wrong answer variant, and decode structured Rust output before adding its source to history.",
+      "files": [
+        "crates/blaze-sh/src/builtins.rs",
+        "crates/blaze-sh/src/lex.rs",
+        "crates/blaze-sh/src/machine.rs",
+        "crates/blaze-sh/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -268,6 +280,7 @@
     "H361 static audit found no macro definitions or allow attributes. Remaining discards cover infallible in-memory formatting, collection updates and test probes. Both the shell host and the fake host acknowledge sleep with Answer::Ok.",
     "H392 improved conversion diagnostics and bounded formatting. Static review found no production panic calls or macro definitions. Kept scoped cap containers and the allocator-bearing blaze_data and blaze_toml wire buffers. No public signature changes or blaze-std dependency.",
     "H413 Rust operators stay inside explicit cells. Ordinary shell | and > retain their Pipe and Gt tokens.",
-    "H444 Static review. No external consumer of Scoped auto-deref beyond blaze-shell was found. The edition flag covers source gates. Independently, standalone builds need blaze-toml/data for builtins.rs (Document::to_value_in, write_document and DocumentOptions). The apps workspace dependency does not request it. Remaining formatting discards use infallible in-memory writers and do not match ignored_fallible_result. No direct blaze-std dependency."
+    "H444 Static review. No external consumer of Scoped auto-deref beyond blaze-shell was found. The edition flag covers source gates. Independently, standalone builds need blaze-toml/data for builtins.rs (Document::to_value_in, write_document and DocumentOptions). The apps workspace dependency does not request it. Remaining formatting discards use infallible in-memory writers and do not match ignored_fallible_result. No direct blaze-std dependency.",
+    "H465 Static review covered tokenization, highlighting and host replay. Regression cases cover multiline type functions, invalid host paths, wrong lookup replies and recovery after truncated Rust output."
   ]
 }

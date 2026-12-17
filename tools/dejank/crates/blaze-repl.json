@@ -185,6 +185,18 @@
         "crates/blaze-repl/src/syntax.rs",
         "crates/blaze-repl/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H465",
+      "severity": "P1",
+      "summary": "Persist comptime functions and reject incomplete input before pipeline dispatch.",
+      "mechanism": "Wait for the type function body and unfinished character literals. Split and stage type functions under their function keys and track them in dependent layout hashes. Reject unterminated pipeline tokens before evaluation or snapshot restore and reject ambiguous closure parameter and capture names.",
+      "files": [
+        "crates/blaze-repl/src/pipeline.rs",
+        "crates/blaze-repl/src/session.rs",
+        "crates/blaze-repl/src/syntax.rs",
+        "crates/blaze-repl/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -207,6 +219,7 @@
     "H361 static audit found no allow attributes. The generated crate-local __blaze_declare_cells macro must emit module items inside defs so separately compiled cells can access private definitions. Remaining discards ignore replaced entries, popped values, unused cell parameters or replay output.",
     "H392 Preserved option diagnostics and unified session paths. Kept cap storage, blaze-data wire containers and externally used session path signatures. The generated cell macro emits modules. No blaze-std dependency.",
     "H413 ReplSession defaults to blaze-2026.11 and accepts explicit 2024. The interactive CellBalance reader in blaze-tool-repl is separate from the core continuation query and remains unchanged.",
-    "H444 Static review. Reviewed #4277 pipeline, syntax, session rendering and tests against both blaze-tool-repl stage callers. They handle and release ReplError. The generated entry points match the selected edition and preserve the driver splice marker. No source fix or edition regression identified. No direct blaze-std dependency."
+    "H444 Static review. Reviewed #4277 pipeline, syntax, session rendering and tests against both blaze-tool-repl stage callers. They handle and release ReplError. The generated entry points match the selected edition and preserve the driver splice marker. No source fix or edition regression identified. No direct blaze-std dependency.",
+    "H465 Static review added rollback and recovery coverage for type function redefinition and failed pipeline input, plus malformed closure snapshots, duplicate escaped request keys and concatenated frames. No builds or tests executed."
   ]
 }

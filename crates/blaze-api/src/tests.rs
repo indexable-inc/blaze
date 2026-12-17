@@ -444,17 +444,35 @@ fn request_byte_limit_includes_whitespace_before_decoding() {
         }
         decode_request_json(text.as_str(), a).expect("exactly 1 MiB");
         text.push(' ');
-        match decode_request_json(text.as_str(), a).expect_err("oversized JSON") {
-            ApiDecodeError::Syntax(e) => {
-                assert_eq!(e.what, blaze_json::What::TooLarge { len: most + 1, most });
+        let input = text.as_str();
+        for error in [
+            decode_request_json(input, a).expect_err("request"),
+            decode_compile_mode_json(input, a).expect_err("compile mode"),
+            decode_emit_mode_json(input, a).expect_err("emit mode"),
+            decode_build_spec_json(input, a).expect_err("build"),
+            decode_run_spec_json(input, a).expect_err("run"),
+            decode_check_spec_json(input, a).expect_err("check"),
+            decode_test_spec_json(input, a).expect_err("test"),
+        ] {
+            match error {
+                ApiDecodeError::Syntax(e) => {
+                    assert_eq!(e.what, blaze_json::What::TooLarge { len: most + 1, most });
+                }
+                ApiDecodeError::Schema(e) => panic!("parsed oversized JSON: {e}"),
             }
-            ApiDecodeError::Schema(e) => panic!("parsed oversized JSON: {e}"),
         }
-        match decode_request_tab(text.as_str(), a).expect_err("oversized TAB") {
-            crate::ApiTabDecodeError::Syntax(e) => {
-                assert_eq!(e.what, blaze_tab::What::TooLarge { len: most + 1, most });
+        for error in [
+            decode_request_tab(input, a).expect_err("request"),
+            decode_build_spec_tab(input, a).expect_err("build"),
+            decode_check_spec_tab(input, a).expect_err("check"),
+            decode_test_spec_tab(input, a).expect_err("test"),
+        ] {
+            match error {
+                crate::ApiTabDecodeError::Syntax(e) => {
+                    assert_eq!(e.what, blaze_tab::What::TooLarge { len: most + 1, most });
+                }
+                crate::ApiTabDecodeError::Schema(e) => panic!("parsed oversized TAB: {e}"),
             }
-            crate::ApiTabDecodeError::Schema(e) => panic!("parsed oversized TAB: {e}"),
         }
     }
 }
@@ -855,6 +873,44 @@ fn tab_decoders_bound_expansion_before_rejecting_unknown_fields() {
             }
         }
     }
+}
+
+#[test]
+fn package_selections_reject_empty_duplicate_and_separator_names() {
+    let a = heap();
+    for (json, path) in [
+        (r#"{"packages":["a",""]}"#, "packages[1]"),
+        (r#"{"packages":["--"]}"#, "packages[0]"),
+        (r#"{"packages":["a","b","a"]}"#, "packages"),
+    ] {
+        for error in [
+            decode_run_spec_json(json, a).expect_err("run"),
+            decode_test_spec_json(json, a).expect_err("test"),
+            decode_check_spec_json(json, a).expect_err("check"),
+        ] {
+            assert_eq!(error.path(), Some(path));
+        }
+    }
+    for (json, path) in [
+        (r#"{"cmd":"check","target":{"kind":"package","name":""}}"#, "target.name"),
+        (r#"{"cmd":"run","target":{"kind":"bin","package":"--","name":"a"}}"#, "target.package"),
+    ] {
+        assert_eq!(decode_request_json(json, a).expect_err("invalid selector").path(), Some(path));
+    }
+}
+
+#[test]
+fn options_cannot_end_parsing_but_program_arguments_can_contain_separators() {
+    let a = heap();
+    let err = decode_build_spec_json(r#"{"out_dir":"--"}"#, a).expect_err("separator");
+    assert_eq!(err.path(), Some("out_dir"));
+    let err = decode_run_spec_json(r#"{"bin":"--"}"#, a).expect_err("separator");
+    assert_eq!(err.path(), Some("bin"));
+    let mut spec = BuildSpec::default_in(a);
+    spec.pgo_profile = Some(String::from_str_in("a\0b", a));
+    assert!(matches!(spec.validate(), Err(("pgo_profile", _))));
+    let run = decode_run_spec_json(r#"{"args":["","--"]}"#, a).expect("literal arguments");
+    assert_eq!(run.args.len(), 2);
 }
 
 #[test]

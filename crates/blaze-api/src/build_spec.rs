@@ -20,12 +20,11 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_data::{Cursor, Fields, FromValue, Kind, Map, ShapeError, ToValue, Value};
-use blaze_json::{Limits as JsonLimits, from_slice_in};
 use blaze_own::{Alloc, AllocFailure, String, Vec};
 
 use crate::{
     ApiDecodeError, ApiTabDecodeError, CompileMode, DebugOpts, Request, SafetyPolicy, Target,
-    JsonEncoding, TabEncoding, decode_tab, encode_json, encode_tab, opt_str_eq, put,
+    JsonEncoding, TabEncoding, decode_input_json, decode_tab, encode_json, encode_tab, opt_str_eq, put,
     take_bool_or_false, take_debug_or_none, take_optional_text, take_vec_or_empty,
 };
 
@@ -294,6 +293,16 @@ impl<A: Allocator> BuildSpec<A> {
     /// Validate cross-field invariants shared by strict JSON/TAB decoding and REPL pipeline actions.
     pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {
         crate::validate_package_names(&self.packages).map_err(|msg| ("packages", msg))?;
+        for (field, value) in [
+            ("bin", &self.bin),
+            ("out", &self.out),
+            ("out_dir", &self.out_dir),
+            ("pgo_profile", &self.pgo_profile),
+        ] {
+            if let Some(text) = value {
+                crate::validate_option_value(text.as_str()).map_err(|msg| (field, msg))?;
+            }
+        }
         for target in self.targets.iter() {
             validate_target_entry(target.as_str()).map_err(|msg| ("targets", msg))?;
         }
@@ -953,10 +962,7 @@ fn take_workers_opt<A: Allocator + Clone>(
 /// and treats a standalone `--` as the start of passthrough arguments.
 #[blaze::pure]
 pub fn validate_target_entry(entry: &str) -> Result<(), &'static str> {
-    crate::validate_wire_text(entry)?;
-    if entry == "--" {
-        return Err("a target triple cannot be the passthrough separator '--'");
-    }
+    crate::validate_option_value(entry)?;
     if entry.trim().is_empty() || entry.contains(',') {
         return Err("each targets entry must contain one nonempty target triple");
     }
@@ -967,7 +973,11 @@ fn take_packages<A: Allocator + Clone>(
     f: &Fields<'_, '_, '_, A>,
     alloc: A,
 ) -> Result<Vec<String<A>, A>, ShapeError<A>> {
-    crate::take_text_list(f, "packages", alloc, "package name", crate::validate_wire_text)
+    let names = crate::take_text_list(f, "packages", alloc, "package name", crate::validate_option_value)?;
+    if let Err(msg) = crate::validate_distinct_packages(&names) {
+        return Err(f.cursor("packages")?.invalid("packages", &msg));
+    }
+    Ok(names)
 }
 
 fn take_targets<A: Allocator + Clone>(
@@ -1234,7 +1244,7 @@ pub fn decode_emit_mode_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<EmitMode, ApiDecodeError<A>> {
-    from_slice_in::<EmitMode, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `mode` as deterministic compact JSON.
@@ -1247,8 +1257,7 @@ pub fn decode_build_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<BuildSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<BuildSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON (sorted keys).
@@ -1261,7 +1270,7 @@ pub fn decode_build_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<BuildSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, crate::TabLimits::SHIPPED.most_bytes, alloc)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1274,7 +1283,7 @@ pub fn decode_test_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<TestSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<TestSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON.
@@ -1287,7 +1296,7 @@ pub fn decode_test_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<TestSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, crate::TabLimits::SHIPPED.most_bytes, alloc)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1300,8 +1309,7 @@ pub fn decode_check_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<CheckSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<CheckSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc)
-        .map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON.
@@ -1314,7 +1322,7 @@ pub fn decode_check_spec_tab<'a>(
     tab: &str,
     alloc: Alloc<'a>,
 ) -> Result<CheckSpec<Alloc<'a>>, ApiTabDecodeError<Alloc<'a>>> {
-    decode_tab(tab, crate::TabLimits::SHIPPED.most_bytes, alloc)
+    decode_tab(tab, alloc)
 }
 
 /// Encode `spec` as compact LLM-first `blaze-tab`.
@@ -1327,7 +1335,7 @@ pub fn decode_run_spec_json<A: Allocator + Clone>(
     json: &str,
     alloc: A,
 ) -> Result<RunSpec<A>, ApiDecodeError<A>> {
-    from_slice_in::<RunSpec<A>, A>(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(Into::into)
+    decode_input_json(json, alloc)
 }
 
 /// Encode `spec` as deterministic compact JSON.

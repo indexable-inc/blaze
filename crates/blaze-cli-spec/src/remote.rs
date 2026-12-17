@@ -1136,18 +1136,18 @@ impl<'b> JsonScanner<'b> {
         field: &str,
         mut on_item: impl FnMut(&mut Self) -> bool,
     ) -> bool using alloc: Alloc<'_> {
+        // A provider message may omit the results field. If present, it
+        // must be one array of objects, never multiple concatenated pages.
+        let mut seen = false;
         self.visit_object(|key, sc| {
-            if key == field && sc.peek_non_ws() == Some(b'[') {
-                sc.visit_array(|sc| {
-                    if sc.peek_non_ws() == Some(b'{') {
-                        on_item(sc)
-                    } else {
-                        sc.skip_value()
-                    }
-                })
-            } else {
-                sc.skip_value()
+            if key != field {
+                return sc.skip_value();
             }
+            if seen {
+                return false;
+            }
+            seen = true;
+            sc.visit_array(|sc| on_item(sc))
         })
     }
 
@@ -1756,6 +1756,20 @@ mod tests {
         assert_eq!(format_compact_count(340_000_000).as_str(), "340M");
         assert_eq!(format_compact_count(2_300_000_000).as_str(), "2.3B");
         assert_eq!(format_compact_count(u64::MAX).as_str(), "18446744073B");
+    }
+
+    #[test]
+    fn malformed_result_arrays_never_publish_partial_candidates() {
+        with_test_alloc(|alloc| {
+            for body in [
+                br#"{"crates":{}}"#.as_slice(),
+                br#"{"crates":[{"name":"serde"},null]}"#.as_slice(),
+                br#"{"crates":[{"name":"serde"}],"cr\u0061tes":[]}"#.as_slice(),
+            ] {
+                let result = parse_response(RemoteProvider::CratesIo, body, alloc);
+                assert!(result.map(|rows| rows.drop_with(alloc)).is_err());
+            }
+        });
     }
 
     #[test]
